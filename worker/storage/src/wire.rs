@@ -2,8 +2,9 @@ use virtax_host_module::MemoryLayerName;
 use virtax_machine::VolumeName;
 
 use crate::engine::{
-    AnyLayer, Chain, LayerName, LiveLeft, NewestCheckpoint, NoSuchLayer, NoSuchPoint, NoSuchVolume,
-    NodeName, PointId, PoolFull, PoolName, SeenFile, Segment, Tail, Told, Use, Volume,
+    AnyLayer, Chain, LayerName, LiveLeft, NewestCheckpoint, NoSuchDiskLayer, NoSuchLayer,
+    NoSuchPoint, NoSuchVolume, NodeName, PointId, PoolFull, PoolName, SeenFile, Segment, Tail,
+    Told, Use, Volume,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -239,6 +240,37 @@ pub fn layer_answer(
     }
 }
 
+/// The places of a disk layer asked for a pin. A worker of a build before
+/// reads the ask as one for a layer of memory with no name: whatever it
+/// answers about a layer of memory is taken as no answer, never as one to
+/// ask again.
+pub fn disk_layer_answer(
+    layer: &LayerName,
+) -> impl Fn(crate::answered::To) -> Result<Result<Vec<Segment>, NoSuchDiskLayer>, Unreadable> + '_
+{
+    move |to| {
+        let missing = || NoSuchDiskLayer {
+            layer: layer.clone(),
+        };
+        match to {
+            crate::answered::To::Layer(answer) => {
+                let segments = segments(answer.segments)?;
+                let wanted = AnyLayer::Disk(layer.clone());
+                match !segments.is_empty()
+                    && segments
+                        .iter()
+                        .all(|segment| segment.layer() == Some(&wanted))
+                {
+                    true => Ok(Ok(segments)),
+                    false => Ok(Err(missing())),
+                }
+            }
+            crate::answered::To::MissingLayer(_) => Ok(Err(missing())),
+            _ => Err(Unreadable("not an answer about a layer")),
+        }
+    }
+}
+
 pub fn state_answer(
     to: crate::answered::To,
 ) -> Result<Result<Vec<Segment>, NoSuchPoint>, Unreadable> {
@@ -288,6 +320,9 @@ pub fn told(told: &Told) -> crate::Told {
                 })
             }
             Told::Dropped(volume) => crate::told::Told::Dropped(crate::TellDropped {
+                volume: volume.as_str().to_owned(),
+            }),
+            Told::LetGo(volume) => crate::told::Told::LetGo(crate::TellLetGo {
                 volume: volume.as_str().to_owned(),
             }),
             Told::Behind { volume, live } => crate::told::Told::Behind(crate::TellBehind {
@@ -352,6 +387,11 @@ pub fn told(told: &Told) -> crate::Told {
                     .map(|volume| volume.as_str().to_owned())
                     .collect(),
             }),
+            Told::Pinned { of, whole, lacks } => crate::told::Told::Pinned(crate::TellPinned {
+                of: Some(any_layer_out(of)),
+                whole: *whole,
+                lacks: *lacks,
+            }),
             Told::Saving { layer, saved, of } => crate::told::Told::Saving(crate::TellSaving {
                 layer: layer.as_str().to_owned(),
                 saved: *saved,
@@ -396,6 +436,9 @@ pub fn told(told: &Told) -> crate::Told {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Order {
+    /// Layers and points' states to keep whole on this worker's disk.
+    Pin(Vec<AnyLayer>),
+    Unpin(Vec<AnyLayer>),
     Warm {
         volume: VolumeName,
         /// Held released until the volume is resumed, if this opens it.
@@ -438,6 +481,12 @@ pub enum Order {
     Release(VolumeName),
     Resume(VolumeName),
     GiveUp(VolumeName),
+    /// A volume served here whose record is gone, and those of its layers
+    /// no other user in the record has.
+    LetGo {
+        volume: VolumeName,
+        layers: Vec<LayerName>,
+    },
     Follow(VolumeName),
     FollowTo {
         volume: VolumeName,
@@ -515,6 +564,14 @@ pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
         Some(crate::ordered::Order::GiveUp(give_up)) => {
             volume_name(give_up.volume).map(Order::GiveUp)
         }
+        Some(crate::ordered::Order::LetGo(let_go)) => Ok(Order::LetGo {
+            volume: volume_name(let_go.volume)?,
+            layers: let_go
+                .layers
+                .into_iter()
+                .map(layer_name)
+                .collect::<Result<_, _>>()?,
+        }),
         Some(crate::ordered::Order::Follow(follow)) => {
             volume_name(follow.volume).map(Order::Follow)
         }
@@ -559,6 +616,10 @@ pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
             live: LayerName::from(keep.live.as_str()),
             from: keep.from,
         }),
+        Some(crate::ordered::Order::Pin(pin)) => pinned(pin.layers, pin.states).map(Order::Pin),
+        Some(crate::ordered::Order::Unpin(unpin)) => {
+            pinned(unpin.layers, unpin.states).map(Order::Unpin)
+        }
         Some(crate::ordered::Order::Delete(delete)) => Ok(Order::Delete(
             delete
                 .segments
@@ -568,6 +629,18 @@ pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
         )),
         None => Err(Unreadable("an order of no kind")),
     }
+}
+
+fn pinned(layers: Vec<crate::AnyLayer>, states: Vec<String>) -> Result<Vec<AnyLayer>, Unreadable> {
+    layers
+        .into_iter()
+        .map(|layer| any_layer(Some(layer)))
+        .chain(
+            states
+                .into_iter()
+                .map(|point| point_id(point).map(AnyLayer::State)),
+        )
+        .collect()
 }
 
 fn places_out(places: Option<&[(PoolName, u64)]>) -> Option<crate::Places> {

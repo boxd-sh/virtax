@@ -132,6 +132,36 @@ fn swap_pages(vmstat: &str) -> Option<SwapPages> {
     })
 }
 
+/// What the worker reports of what is pinned to it: each layer's word, as the
+/// storage server last told it: whole, or the room its own disk lacks for it
+/// (none while it is being fetched).
+fn told_pinned(
+    pinned: &std::collections::BTreeMap<crate::state::AnyLayer, crate::link::PinnedHere>,
+) -> Vec<virtax_cluster::proto::PinnedHere> {
+    use virtax_cluster::proto::stored_layer_name::Name;
+    pinned
+        .iter()
+        .map(|(of, here)| {
+            let name = match of {
+                crate::state::AnyLayer::Disk(layer) => Name::Disk(layer.0.clone()),
+                crate::state::AnyLayer::Memory(layer) => Name::Memory(layer.0.clone()),
+                crate::state::AnyLayer::State(point) => Name::State(point.0.clone()),
+            };
+            let (whole, lacks) = match here {
+                crate::link::PinnedHere::Whole => (true, None),
+                crate::link::PinnedHere::Lacking { room } => {
+                    (false, Some(*room).filter(|room| *room > 0))
+                }
+            };
+            virtax_cluster::proto::PinnedHere {
+                of: Some(virtax_cluster::proto::StoredLayerName { name: Some(name) }),
+                whole,
+                lacks,
+            }
+        })
+        .collect()
+}
+
 fn page_size() -> u64 {
     // SAFETY: sysconf(_SC_PAGESIZE) is a standard POSIX query with no pointers.
     let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
@@ -257,6 +287,7 @@ async fn measure<C: Cluster>(
             disk_used: disk.map(|disk| disk.used),
             disk_unpushed: disk.map(|disk| disk.unpushed),
             disk_cached: disk.map(|disk| disk.cached),
+            pinned: heard.read(|heard| told_pinned(&heard.pinned)),
         };
         before = after;
 
@@ -306,6 +337,39 @@ mod own_thread_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The report says of each pinned layer what the storage server last
+    /// told: whole; not yet, with no room named while it is being fetched;
+    /// or not, with the room the worker's own disk lacks for it.
+    #[test]
+    fn the_report_says_how_far_each_pinned_layer_is_here() {
+        use crate::link::PinnedHere;
+        use crate::state::AnyLayer;
+        use virtax_cluster::proto::stored_layer_name::Name;
+        let told = told_pinned(&std::collections::BTreeMap::from([
+            (AnyLayer::Disk("image".into()), PinnedHere::Whole),
+            (
+                AnyLayer::Memory("mch_a.1".into()),
+                PinnedHere::Lacking { room: 0 },
+            ),
+            (
+                AnyLayer::State("p".into()),
+                PinnedHere::Lacking { room: 4096 },
+            ),
+        ]));
+        let said: Vec<(Option<Name>, bool, Option<u64>)> = told
+            .into_iter()
+            .map(|here| (here.of.and_then(|of| of.name), here.whole, here.lacks))
+            .collect();
+        assert_eq!(
+            said,
+            vec![
+                (Some(Name::Disk("image".into())), true, None),
+                (Some(Name::Memory("mch_a.1".into())), false, None),
+                (Some(Name::State("p".into())), false, Some(4096)),
+            ]
+        );
+    }
 
     #[test]
     fn memory_in_use_is_all_but_what_the_kernel_could_hand_out() {

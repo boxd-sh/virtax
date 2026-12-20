@@ -50,6 +50,8 @@ mod carry;
 mod deleted;
 #[path = "server/known_store.rs"]
 mod known_store;
+#[path = "server/pin.rs"]
+mod pin;
 #[path = "server/stop_stall.rs"]
 mod stop_stall;
 
@@ -693,6 +695,7 @@ async fn a_saved_layer_of_memory_is_told_whole_and_a_brought_one_is_handed_in_an
         Some(asked::Ask::Layer(virtax_storage::AskLayer {
             layer: "point-1".to_owned(),
             writing: true,
+            any: None,
         })),
         "a save first asks whether the pool has the layer already"
     );
@@ -720,6 +723,7 @@ async fn a_saved_layer_of_memory_is_told_whole_and_a_brought_one_is_handed_in_an
         Some(asked::Ask::Layer(virtax_storage::AskLayer {
             layer: "point-1".to_owned(),
             writing: false,
+            any: None,
         })),
         "a bring reads a layer saved before: its question waits for nothing"
     );

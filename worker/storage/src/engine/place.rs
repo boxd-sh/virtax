@@ -15,6 +15,19 @@ pub struct PoolPlace {
     losses: Arc<AtomicU64>,
 }
 
+impl PoolPlace {
+    /// A place in `pool`, a copy on this worker of what the cluster's pool
+    /// holds, named `name`.
+    pub(super) fn local(pool: Arc<dyn PoolIo>, name: PoolName, at: u64) -> Self {
+        Self {
+            pool,
+            name,
+            at,
+            losses: Arc::default(),
+        }
+    }
+}
+
 impl std::fmt::Debug for PoolPlace {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}@{}", self.name, self.at)
@@ -590,10 +603,16 @@ impl Stream {
         let (sender, receiver) = mpsc::channel();
         let spans = self.spans(from, data.len() as u64);
         let mut offset = 0;
+        let mut issued = 0;
         for &(ordinal, within, len) in &spans {
-            let place = places.get(&ordinal).ok_or_else(|| {
-                EngineError::Invalid(format!("no segment {ordinal} to write {len} bytes into"))
-            })?;
+            let Some(place) = places.get(&ordinal) else {
+                drop(sender);
+                every_answer(&receiver, issued)?;
+                return Err(EngineError::Invalid(format!(
+                    "no segment {ordinal} to write {len} bytes into"
+                )));
+            };
+            issued += 1;
             let piece: Arc<[u8]> = Arc::from(&data[offset..offset + len as usize]);
             offset += len as usize;
             let sender = sender.clone();
@@ -606,13 +625,33 @@ impl Stream {
             );
         }
         drop(sender);
-        for _ in 0..spans.len() {
-            receiver
-                .recv()
-                .map_err(|_| PoolFailure("a write was dropped".to_owned()))??;
-        }
+        every_answer(&receiver, issued)?;
         Ok(())
     }
+}
+
+/// Waits for the answer of every one of `issued` writes to the pool, then
+/// answers the first that failed: none is on its way once this returns, so
+/// that a place given back after is never written by one landing late.
+pub fn every_answer(
+    receiver: &mpsc::Receiver<Result<(), PoolFailure>>,
+    issued: usize,
+) -> Result<(), PoolFailure> {
+    let mut first = None;
+    for _ in 0..issued {
+        match receiver.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(failure)) => {
+                first.get_or_insert(failure);
+            }
+            // Every write's answer is dropped: none of them is left to land.
+            Err(_) => {
+                first.get_or_insert_with(|| PoolFailure("a write was dropped".to_owned()));
+                break;
+            }
+        }
+    }
+    first.map_or(Ok(()), Err)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -634,5 +673,38 @@ pub fn flush_all(places: &[&PoolPlace], since: Mark) -> Result<(), PoolFailure> 
             "a flush failed since these writes were made, so they may not be safe; they are written again".to_owned(),
         )),
         Some(_) | None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod every_answer_tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_write_is_answered_only_once_every_other_write_has_landed() {
+        let (sender, receiver) = mpsc::channel();
+        let landed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        sender
+            .send(Err(PoolFailure("the first piece failed".to_owned())))
+            .unwrap();
+        let late = sender.clone();
+        let landing = Arc::clone(&landed);
+        let writing = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            landing.store(true, Ordering::SeqCst);
+            late.send(Ok(())).unwrap();
+        });
+        drop(sender);
+        let answered = every_answer(&receiver, 2);
+        assert!(
+            landed.load(Ordering::SeqCst),
+            "answered with a write on its way"
+        );
+        assert_eq!(
+            answered.unwrap_err().0,
+            "the first piece failed",
+            "the first failure is the one answered"
+        );
+        writing.join().unwrap();
     }
 }

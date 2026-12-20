@@ -26,8 +26,13 @@ a prefix of the run's own; the runner empties both buckets when it destroys them
 Steps 2 and 3 measure: nothing of them passes or fails the stage but a figure that could not be measured at all.
 
 Figures (judged night to night): up_seconds, storage_kills_survived (of 3), writes_synced; in pairs, express_X and
-standard_X for cold_boot_ms, stop_start_ms, wake_ms, write_1gib_ms, read_1gib_ms (the proof's on Express, step 3's
-on the general purpose bucket), and the bench's. The pool's requests and bytes come when the cluster's own export of
+standard_X for cold_boot_ms, stop_start_ms, wake_ms, write_1gib_ms, read_1gib_ms, and what a pin saves:
+start_unpinned_seconds beside start_pinned_pool_out_of_reach_seconds, wake_unpinned_seconds beside
+wake_pinned_pool_out_of_reach_seconds (a machine from a point), pin_disk_seconds and pin_point_seconds: the pinned
+ones with the worker's host refused by the bucket for the seconds of the start, after a control (a disk not pinned)
+did not start so within 20 s; and what each read from the pool (start_ and wake_, pinned and unpinned, _fetched_mib,
+from the storage server's own lines) (the proof's on Express, step 3's on the general purpose bucket), and the
+bench's. The pool's requests and bytes come when the cluster's own export of
 the storage server's counters is there.
 
     bucket --out DIR --budget SECONDS --run RUN --aws FILE
@@ -55,6 +60,24 @@ PAIRED = {
     "wake_ms_a_running_machine": ("wake_ms", "ms", "lower"),
     "write_1gib_ms": ("write_1gib_ms", "ms", "lower"),
     "read_1gib_ms": ("read_1gib_ms", "ms", "lower"),
+}
+# What a pin saves, said for each store as express_NAME and standard_NAME too, but gating nothing: on one host the
+# pin's gating proofs are elsewhere (the staging pin stage, on two workers), so a figure missing here fails no check.
+PIN = {
+    # What a pin saves: a start from a fresh disk and a machine from a point, unpinned with the bucket in reach, and
+    # pinned to the worker with the bucket out of its reach (its outgoing 443 refused for the seconds of the start:
+    # the worker reads nothing from the bucket then); and how long each pin took to be whole.
+    "start_unpinned_seconds": ("start_unpinned_seconds", "s", "lower"),
+    "start_pinned_pool_out_of_reach_seconds": ("start_pinned_pool_out_of_reach_seconds", "s", "lower"),
+    "wake_unpinned_seconds": ("wake_unpinned_seconds", "s", "lower"),
+    "wake_pinned_pool_out_of_reach_seconds": ("wake_pinned_pool_out_of_reach_seconds", "s", "lower"),
+    "pin_disk_seconds": ("pin_disk_seconds", "s", "lower"),
+    "pin_point_seconds": ("pin_point_seconds", "s", "lower"),
+    # ... and what each read from the pool, by the storage server's own lines (as the pin stage counts them).
+    "start_unpinned_fetched_mib": ("start_unpinned_fetched_mib", "MiB", "lower"),
+    "start_pinned_fetched_mib": ("start_pinned_fetched_mib", "MiB", "lower"),
+    "wake_unpinned_fetched_mib": ("wake_unpinned_fetched_mib", "MiB", "lower"),
+    "wake_pinned_fetched_mib": ("wake_pinned_fetched_mib", "MiB", "lower"),
 }
 NAMES = ("SINGLE",)
 BENCH_ARGS = "nightly --endpoint {endpoint} --bucket {bucket} --prefix {prefix} --region {region}"
@@ -129,6 +152,21 @@ def paired(stage, figures, store):
             stage.check(f"the {store} bucket's {as_named} is measured", False, "no figure")
 
 
+def pin(stage, figures, store):
+    """The pin's figures for STORE, with no check."""
+    for name, (as_named, unit, better) in PIN.items():
+        stage.figure(f"{store}_{as_named}", aws.number(figures.get(name)), unit, better)
+
+
+def pin_said(stage):
+    """What hosts-proof said of the pin ("pin: (BUCKET) ..."), into the notes, each line cut short, and whole into
+    OUT/pin.txt: none of it is a check."""
+    lines = [line.split(" pin: ", 1)[1] for line in (stage.out / "log.txt").read_text().splitlines() if " pin: " in line]
+    if lines:
+        (stage.out / "pin.txt").write_text("\n".join(lines) + "\n")
+        stage.notes.append("Pin (no check): " + " | ".join(line[:160] for line in lines) + ".")
+
+
 def body(stage):
     path, file, host = prepared(stage)
     stage.notes.append(f"release {aws.release(file)}; a single node on {host.get('type')}; Express "
@@ -136,6 +174,7 @@ def body(stage):
     figures, verdict, _ = aws.run(stage, ["bucket", str(path)], max(60, stage.left()))
     aws.keep(stage, figures, FIGURES)
     paired(stage, figures, "express")
+    pin(stage, figures, "express")
     aws.finish(stage, path, NAMES, verdict)
     if verdict is None:
         return
@@ -166,6 +205,8 @@ def body(stage):
         stage.say(f"the general purpose bucket is refused: {refused}")
     else:
         paired(stage, figures, "standard")
+        pin(stage, figures, "standard")
+    pin_said(stage)
     if verdict is None:
         aws.down(stage, short, NAMES)
 

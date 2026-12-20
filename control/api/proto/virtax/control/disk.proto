@@ -16,6 +16,8 @@ service Disk {
   rpc Update(UpdateRequest) returns (virtax.machine.Disk);
   rpc Ready(ReadyRequest) returns (virtax.machine.Disk);
   rpc Remove(RemoveRequest) returns (RemoveAnswer);
+  rpc Pin(PinRequest) returns (virtax.machine.Disk);
+  rpc Unpin(UnpinRequest) returns (virtax.machine.Disk);
 }
 
 message CreateRequest {
@@ -85,4 +87,15 @@ message RemoveRequest {
 
 message RemoveAnswer {
   string removed = 1;
+}
+
+message PinRequest {
+  string disk = 1;
+  // The workers to keep it on; every worker of its architecture when none
+  // is given.
+  repeated string on = 2;
+}
+
+message UnpinRequest {
+  string disk = 1;
 }

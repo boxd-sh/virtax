@@ -115,6 +115,13 @@ message AskLayer {
   // the worker's program started. A read of a layer saved long before does
   // not wait for that. False from a storage server of a build before.
   bool writing = 2;
+  // Set for a pin: the places the worker's view has for this layer, of any
+  // kind, a disk's among them; `layer` is then unset. Never set by a storage
+  // server of a build before, nor before the worker has ordered a pin. A
+  // worker of a build before answers as for an unset `layer`, which the
+  // server takes as no answer: the pin is told not whole, lacking 0, and
+  // asked again later.
+  AnyLayer any = 3;
 }
 
 message AskState {
@@ -271,6 +278,13 @@ message TellSizes {
   // store until then. A server of a build before leaves it unset and never
   // tells it, so a worker holds nothing for it.
   bool answers_known_store = 5;
+  // This server takes OrderPin and OrderUnpin and tells TellPinned. A server
+  // of a build before leaves it unset, and a worker sends it no pin order: it
+  // would refuse it as an order of no kind.
+  bool keeps_pins = 6;
+  // This server takes OrderLetGo. A server of a build before leaves it unset,
+  // and a worker sends it none.
+  bool lets_go = 7;
 }
 
 message Told {
@@ -294,8 +308,25 @@ message Told {
     TellSaving saving = 15;
     TellReleased released = 16;
     TellBehind behind = 19;
+    TellPinned pinned = 20;
     TellDeleted deleted = 21;
+    TellLetGo let_go = 22;
   }
+}
+
+// A volume ordered let go is: nothing of the layers named with it is on its
+// way to the pool.
+message TellLetGo {
+  string volume = 1;
+}
+
+// How far a layer, or a point's state, that was ordered pinned is on this
+// worker's own disk: whole once all of it is there; lacks, when it is not, the
+// room this worker's own disk is short of for it, 0 while it is being fetched.
+message TellPinned {
+  AnyLayer of = 1;
+  bool whole = 2;
+  uint64 lacks = 3;
 }
 
 // The segments of an OrderDelete whose deletes have ended: every request of
@@ -467,6 +498,22 @@ message OrderForget {
 
 message OrderLocal {}
 
+// Have all of each of these finished layers, and these points' states with
+// the assets each was taken on, on this worker's own disk, fetched from the
+// pool behind what machines read, and never let them go for room. The layers
+// are of disks or of memory. Sent only to a server that said keeps_pins.
+message OrderPin {
+  repeated AnyLayer layers = 1;
+  repeated string states = 2;
+}
+
+// Keep these layers and states as anything that is in the pool again: while
+// there is room. Sent only to a server that said keeps_pins.
+message OrderUnpin {
+  repeated AnyLayer layers = 1;
+  repeated string states = 2;
+}
+
 message OrderGrow {
   string volume = 1;
   uint64 size = 2;
@@ -507,6 +554,9 @@ message Ordered {
     OrderRelease release = 12;
     OrderKnownStore known_store = 20;
     OrderDelete delete = 21;
+    OrderPin pin = 22;
+    OrderUnpin unpin = 23;
+    OrderLetGo let_go = 24;
   }
   optional TraceContext trace = 11;
 }
@@ -581,6 +631,15 @@ message OrderResume {
 // TellDropped.
 message OrderGiveUp {
   string volume = 1;
+}
+
+// Let go of a volume served here whose record is gone: its blocks end, and
+// of `layers` (those of its layers no other user in the record has) nothing
+// is frozen, pushed or kept. Answered with TellLetGo once nothing of them is
+// on its way to the pool, or with TellFailed, the places still held.
+message OrderLetGo {
+  string volume = 1;
+  repeated string layers = 2;
 }
 
 // Get a volume open on another worker ready to be opened here: its frozen

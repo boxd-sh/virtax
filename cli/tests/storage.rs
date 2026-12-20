@@ -40,6 +40,8 @@ fn disk_lists_its_commands() {
         "get",
         "list",
         "update",
+        "pin",
+        "unpin",
         "wait",
         "remove",
     ] {
@@ -50,7 +52,7 @@ fn disk_lists_its_commands() {
 #[test]
 fn point_and_network_list_their_commands() {
     let points = usage(&["point", "--help"]);
-    for command in ["get", "list", "update", "wait", "remove"] {
+    for command in ["get", "list", "update", "pin", "unpin", "wait", "remove"] {
         assert!(points.contains(command), "{command}");
     }
     let networks = usage(&["network", "--help"]);
@@ -690,4 +692,166 @@ async fn a_connected_networks_targets_are_changed_and_a_networks_of_the_clusters
             && one.contains("export: Some(Targets { targets: [\"65000:7\"] })")),
         "{heard:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pinned_disk_says_how_far_the_cluster_has_got() {
+    let fake = serve("127.41.0.41").await;
+    let output = fake.vx(&["disk", "pin", "d-1"]).await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stdout).contains("\n   Pinned: on 1 of 2 workers: worker-2 is fetching it\n"),
+        "{}",
+        text(&output.stdout)
+    );
+    let output = fake.vx(&["disk", "pin", "d-1", "--json"]).await;
+    let answer: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    assert_eq!(
+        answer["pinned"],
+        serde_json::json!({ "on": ["worker-1"], "workers": 2, "waiting": "worker-2 is fetching it" })
+    );
+    let output = fake.vx(&["disk", "unpin", "d-1"]).await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(
+        !text(&output.stdout).contains("Pinned"),
+        "{}",
+        text(&output.stdout)
+    );
+    let output = fake.vx(&["disk", "unpin", "d-1", "--json"]).await;
+    let answer: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    assert!(answer.get("pinned").is_none(), "{answer}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pin_a_worker_has_no_room_for_is_refused_naming_the_worker() {
+    let fake = serve("127.41.0.42").await;
+    let output = fake.vx(&["disk", "pin", "d-full"]).await;
+    assert_eq!(output.status.code(), Some(5));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        text(&output.stderr),
+        "error: a worker's own disk has no room to keep all of it\n  lacks: 3 GiB\n  worker: worker-2\n"
+    );
+    let output = fake.vx(&["disk", "pin", "d-full", "--json"]).await;
+    let problem: serde_json::Value = serde_json::from_slice(&output.stderr).expect("JSON");
+    assert_eq!(
+        problem,
+        serde_json::json!({
+            "failure": "exhausted",
+            "reason": "a worker's own disk has no room to keep all of it",
+            "worker": "worker-2",
+            "lacks": 3_221_225_472_u64,
+        })
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_point_pinned_on_every_worker_says_so() {
+    let fake = serve("127.41.0.43").await;
+    let output = fake.vx(&["point", "pin", "p-1"]).await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stdout).contains("Pinned: on every worker\n"),
+        "{}",
+        text(&output.stdout)
+    );
+    let output = fake.vx(&["point", "unpin", "p-1"]).await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(
+        !text(&output.stdout).contains("Pinned"),
+        "{}",
+        text(&output.stdout)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pin_with_no_worker_of_its_architecture_says_so() {
+    let fake = serve("127.41.0.44").await;
+    let output = fake.vx(&["disk", "pin", "d-arm"]).await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stdout).contains("Pinned: no worker of its architecture yet\n"),
+        "{}",
+        text(&output.stdout)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pin_to_named_workers_says_how_many_of_them_have_it() {
+    let fake = serve("127.41.0.45").await;
+    let output = fake
+        .vx(&[
+            "point", "pin", "p-1", "--on", "worker-1", "--on", "worker-2",
+        ])
+        .await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stdout).contains("Pinned: on 2 of 2 workers\n"),
+        "{}",
+        text(&output.stdout)
+    );
+    let output = fake
+        .vx(&[
+            "disk",
+            "pin",
+            "d-1",
+            "--on=worker-1",
+            "--on",
+            "worker-3",
+            "--json",
+        ])
+        .await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let answer: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    assert_eq!(
+        answer["pinned"],
+        serde_json::json!({ "on": ["worker-1"], "to": ["worker-1", "worker-3"], "workers": 2, "waiting": "worker-2 is fetching it" })
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pin_to_a_worker_of_another_architecture_is_refused() {
+    let fake = serve("127.41.0.46").await;
+    let output = fake.vx(&["disk", "pin", "d-1", "--on", "pi-one"]).await;
+    assert_eq!(output.status.code(), Some(4));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        text(&output.stderr),
+        "error: the worker is of another architecture than what is pinned\n  architecture: arm64\n  pinned: x86-64\n  worker: pi-one\n"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pin_is_refused_in_the_words_of_each_failure() {
+    let fake = serve("127.41.0.47").await;
+    let rules = "error: the cluster's nodes do not all run a build that can do this yet\n  agreed: 8\n  needs: 9\n  waitsFor: worker-2\n";
+    for (words, code, said) in [
+        (
+            &["disk", "pin", "d-making"][..],
+            4,
+            "error: it is still being made\n  disk: d-making\n",
+        ),
+        (
+            &["disk", "pin", "d-1", "--on", "nobody"][..],
+            3,
+            "error: no such node\n  node: nobody\n",
+        ),
+        (
+            &["disk", "pin", "d-1", "--on", "c-1"][..],
+            2,
+            "error: the node is not a worker\n  node: c-1\n",
+        ),
+        (&["disk", "pin", "d-rules"][..], 7, rules),
+        (&["point", "unpin", "p-rules"][..], 7, rules),
+    ] {
+        let output = fake.vx(words).await;
+        assert_eq!(
+            output.status.code(),
+            Some(code),
+            "{words:?}: {}",
+            text(&output.stderr)
+        );
+        assert!(output.stdout.is_empty(), "{words:?}");
+        assert_eq!(text(&output.stderr), said, "{words:?}");
+    }
 }

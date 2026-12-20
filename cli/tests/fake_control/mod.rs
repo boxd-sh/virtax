@@ -100,6 +100,20 @@ fn has(architecture: virtax_machine::proto::Architecture) -> virtax_machine::pro
     }
 }
 
+/// The cluster has not agreed to the rules the pin needs.
+fn rules_not_agreed() -> Status {
+    virtax_program::failure(
+        Code::Unavailable,
+        "the cluster's nodes do not all run a build that can do this yet",
+        "virtax.control.machine.RulesNotAgreed",
+        &virtax_control_api::machine::RulesNotAgreed {
+            needs: 9,
+            agreed: 8,
+            waits_for: vec!["worker-2".to_owned()],
+        },
+    )
+}
+
 /// The address of a fake whose cluster has workers of x86-64 alone.
 pub const X86_ONLY: &str = "127.42.0.50";
 
@@ -394,6 +408,7 @@ impl Cluster for Answers {
 pub fn disk(id: &str) -> model::Disk {
     model::Disk {
         architecture: None,
+        pinned: None,
         id: id.to_owned(),
         size: 20 << 30,
         ready: true,
@@ -487,6 +502,100 @@ impl Disk for Answers {
             ..disk(&id)
         }))
     }
+
+    async fn pin(
+        &self,
+        request: Request<virtax_control_api::disk::PinRequest>,
+    ) -> Result<Response<model::Disk>, Status> {
+        let request = request.into_inner();
+        if request.on.iter().any(|worker| worker == "nobody") {
+            return Err(virtax_program::failure(
+                Code::NotFound,
+                "no such node",
+                "virtax.cluster.NoSuchNode",
+                &virtax_cluster_proto::NoSuchNode {
+                    node: "nobody".to_owned(),
+                },
+            ));
+        }
+        if request.on.iter().any(|worker| worker == "c-1") {
+            return Err(virtax_program::failure(
+                Code::InvalidArgument,
+                "the node is not a worker",
+                "virtax.cluster.NotWorker",
+                &virtax_cluster_proto::NotWorker {
+                    node: "c-1".to_owned(),
+                },
+            ));
+        }
+        if request.disk == "d-rules" {
+            return Err(rules_not_agreed());
+        }
+        if request.disk == "d-making" {
+            return Err(virtax_program::failure(
+                Code::FailedPrecondition,
+                "it is still being made",
+                "virtax.machine.NotReady",
+                &model::NotReady {
+                    what: Some(model::not_ready::What::Disk("d-making".to_owned())),
+                },
+            ));
+        }
+        if request.on.iter().any(|worker| worker == "pi-one") {
+            return Err(virtax_program::failure(
+                Code::FailedPrecondition,
+                "the worker is of another architecture than what is pinned",
+                "virtax.machine.WorkerOtherArchitecture",
+                &model::WorkerOtherArchitecture {
+                    worker: "pi-one".to_owned(),
+                    architecture: model::Architecture::Arm64.into(),
+                    pinned: model::Architecture::X8664.into(),
+                },
+            ));
+        }
+        let to = request.on;
+        match request.disk.as_str() {
+            "d-full" => Err(virtax_program::failure(
+                Code::ResourceExhausted,
+                "a worker's own disk has no room to keep all of it",
+                "virtax.machine.NoRoomToPin",
+                &model::NoRoomToPin {
+                    worker: "worker-2".to_owned(),
+                    lacks: 3 << 30,
+                },
+            )),
+            "d-arm" => Ok(Response::new(model::Disk {
+                architecture: Some(model::Architecture::Arm64.into()),
+                pinned: Some(model::Pinned {
+                    on: Vec::new(),
+                    workers: 0,
+                    waiting: None,
+                    to: Vec::new(),
+                }),
+                ..disk("d-arm")
+            })),
+            id => Ok(Response::new(model::Disk {
+                pinned: Some(model::Pinned {
+                    on: vec!["worker-1".to_owned()],
+                    workers: if to.is_empty() {
+                        2
+                    } else {
+                        u32::try_from(to.len()).unwrap_or(u32::MAX)
+                    },
+                    waiting: Some("worker-2 is fetching it".to_owned()),
+                    to,
+                }),
+                ..disk(id)
+            })),
+        }
+    }
+
+    async fn unpin(
+        &self,
+        request: Request<virtax_control_api::disk::UnpinRequest>,
+    ) -> Result<Response<model::Disk>, Status> {
+        Ok(Response::new(disk(&request.into_inner().disk)))
+    }
 }
 
 #[tonic::async_trait]
@@ -503,6 +612,33 @@ impl Point for Answers {
         request: Request<virtax_control_api::point::ReadyRequest>,
     ) -> Result<Response<model::Point>, Status> {
         Ok(Response::new(a_point(request.into_inner().point)))
+    }
+
+    async fn pin(
+        &self,
+        request: Request<virtax_control_api::point::PinRequest>,
+    ) -> Result<Response<model::Point>, Status> {
+        let request = request.into_inner();
+        Ok(Response::new(model::Point {
+            pinned: Some(model::Pinned {
+                on: vec!["worker-1".to_owned(), "worker-2".to_owned()],
+                workers: 2,
+                waiting: None,
+                to: request.on,
+            }),
+            ..a_point(request.point)
+        }))
+    }
+
+    async fn unpin(
+        &self,
+        request: Request<virtax_control_api::point::UnpinRequest>,
+    ) -> Result<Response<model::Point>, Status> {
+        let point = request.into_inner().point;
+        if point == "p-rules" {
+            return Err(rules_not_agreed());
+        }
+        Ok(Response::new(a_point(point)))
     }
 }
 

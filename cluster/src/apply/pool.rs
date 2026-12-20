@@ -51,12 +51,27 @@ pub enum Release {
     HeldToo,
 }
 
+impl Release {
+    /// What a layer let go of without its holder saying so loses: below the
+    /// ninth rules its held places too; from them only its sealed ones, as
+    /// a place a member holds is free again only once it gives it back.
+    pub fn unsaid(state: &State) -> Self {
+        match crate::rules::ninth(state) {
+            true => Self::Sealed,
+            false => Self::HeldToo,
+        }
+    }
+}
+
 pub fn release(state: &mut State, layers: &[proto::StoredLayerName], release: Release) {
     for layer in layers {
         if referenced(state, layer) {
             continue;
         }
         free(state, layer, release);
+        if crate::rules::ninth(state) && state.segments().has_layer(layer) {
+            continue;
+        }
         let key = LayerKey::named(layer);
         match state
             .table::<Layers>()
@@ -76,6 +91,16 @@ pub fn release(state: &mut State, layers: &[proto::StoredLayerName], release: Re
 
 pub fn free(state: &mut State, layer: &proto::StoredLayerName, release: Release) {
     state.free_layer(layer, release == Release::HeldToo);
+}
+
+/// Frees what `by` said it is done with of `layer`: its sealed places,
+/// and below the ninth rules every place held for it, whoever holds it;
+/// from them only those `by` itself holds.
+pub fn free_said(state: &mut State, layer: &proto::StoredLayerName, by: &str) {
+    match crate::rules::ninth(state) {
+        true => state.free_layer_of(layer, by),
+        false => free(state, layer, Release::HeldToo),
+    }
 }
 
 /// A hash for the sets the collection only asks "is it in?", which is many
@@ -195,6 +220,7 @@ pub fn local(state: &mut State, by: &str, local: &proto::reported::Local) -> sup
             "the worker whose storage tells what it keeps",
         ));
     }
+    let ninth = crate::rules::ninth(state);
     let freed: Vec<u64> = {
         let referenced = Referenced::of(state);
         let kept: HashSet<&proto::StoredLayerName> = local.layers.iter().collect();
@@ -211,7 +237,8 @@ pub fn local(state: &mut State, by: &str, local: &proto::reported::Local) -> sup
                     && held.by == by
                     && (held.incarnation, held.sequence) <= (local.incarnation, local.sequence)
                     && let Some(layer) = held.layer.as_ref()
-                    && matches!(layer.name, Some(Name::Memory(_) | Name::State(_)))
+                    && (matches!(layer.name, Some(Name::Memory(_) | Name::State(_)))
+                        || (ninth && named_first(layer)))
                     && !referenced.holds(layer)
                     && let_go(layer)
                 {
@@ -379,9 +406,10 @@ fn refers_to_layer(derived: &Derived, layer: &proto::StoredLayerName) -> bool {
 }
 
 /// The places to free: held or sealed for a layer nothing refers to, held
-/// by a member gone or for a disk layer; of the layers `looked` names, or of
-/// every layer with places.
+/// by a member gone or, below the ninth rules, for a disk layer; of the
+/// layers `looked` names, or of every layer with places.
 fn freed(state: &State, looked: Option<&Looked>) -> Vec<u64> {
+    let ninth = crate::rules::ninth(state);
     let derived = state.derived();
     let members = state.table::<crate::state::Members>();
     let places = state.segments();
@@ -393,10 +421,9 @@ fn freed(state: &State, looked: Option<&Looked>) -> Vec<u64> {
         .flat_map(|layer| places.on_key(layer))
         .filter(|(_, segment)| match &segment.r#use {
             Some(Use::Sealed(_)) => true,
-            Some(Use::Held(held)) => held
-                .layer
-                .as_ref()
-                .is_some_and(|layer| members.get(&held.by).is_none() || named_first(layer)),
+            Some(Use::Held(held)) => held.layer.as_ref().is_some_and(|layer| {
+                members.get(&held.by).is_none() || (!ninth && named_first(layer))
+            }),
             Some(Use::Free(_)) | None => false,
         })
         .map(|(position, _)| position)
@@ -524,6 +551,12 @@ pub(super) fn forget_taken(state: &mut State, carried: &[String]) {
     }
 }
 
-pub fn seal(state: &mut State, layer: &proto::StoredLayerName) {
-    state.seal_layer(layer);
+/// Seals for `layer` the places `by` said it is done with: below the
+/// ninth rules every place held for it, whoever holds it; from them only
+/// those `by` itself holds.
+pub fn seal(state: &mut State, layer: &proto::StoredLayerName, by: &str) {
+    match crate::rules::ninth(state) {
+        true => state.seal_layer_of(layer, by),
+        false => state.seal_layer(layer),
+    }
 }
