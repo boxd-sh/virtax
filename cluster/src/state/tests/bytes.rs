@@ -284,6 +284,10 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
             vec![proto::ReportsUpTo::default().encode_to_vec()],
         ),
         (
+            "pins_held",
+            vec![proto::PinnedSaid::default().encode_to_vec()],
+        ),
+        (
             "regions",
             vec![proto::MachineRegion::default().encode_to_vec()],
         ),

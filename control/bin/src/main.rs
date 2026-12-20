@@ -39,6 +39,7 @@ mod machines_held;
 mod network;
 mod operator;
 mod own;
+mod pinned;
 mod point;
 mod port;
 mod range;

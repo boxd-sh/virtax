@@ -978,3 +978,31 @@ message NotItsVolume {
   string volume = 1;
   string node = 2;
 }
+
+// From rules 9: a disk or a point is pinned, to the workers named or to
+// every worker of its architecture when none is, or pinned no longer.
+// Pinning one that is pinned already pins it to what this change says;
+// unpinning one that is not leaves it as it is.
+message Pin {
+  oneof thing {
+    string disk = 1;
+    string point = 2;
+  }
+  bool pinned = 3;
+  repeated string to = 4;
+}
+
+// From rules 9: what a worker has on its own disk of what is pinned to it,
+// as it said it: the layers it has whole, and those it has not all of yet,
+// with the room its disk is short of for each when that is why. A point's
+// state is named as its state layer.
+message PinnedSaid {
+  string node = 1;
+  repeated StoredLayerName whole = 2;
+  repeated PinLacking lacking = 3;
+}
+
+message PinLacking {
+  StoredLayerName layer = 1;
+  optional uint64 lacks = 2;
+}

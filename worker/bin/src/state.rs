@@ -1269,6 +1269,30 @@ impl State {
             .collect())
     }
 
+    /// Where a frozen layer of a disk is in the pool.
+    pub fn disk_layer(&self, name: &LayerName) -> Result<Vec<wire::Segment>, Refused> {
+        let layer = self
+            .layers
+            .get(name)
+            .ok_or_else(|| Refused::NoSuchLayer(name.clone()))?;
+        let mut seen = BTreeSet::new();
+        Ok(layer
+            .segments
+            .iter()
+            .filter(|placed| seen.insert((placed.on.clone(), placed.at)))
+            .map(|placed| segment(placed, wire_disk(name), layer.is_whole()))
+            .collect())
+    }
+
+    /// Where any layer is in the pool, of whichever kind.
+    pub fn places(&self, layer: &AnyLayer) -> Result<Vec<wire::Segment>, Refused> {
+        match layer {
+            AnyLayer::Disk(name) => self.disk_layer(name),
+            AnyLayer::Memory(name) => self.memory_layer(name),
+            AnyLayer::State(point) => self.state_segments(point),
+        }
+    }
+
     /// Every layer, layer of memory and point's state this state has at
     /// `on:at`, held or sealed, as its storage server reads a segment.
     pub fn at_place(&self, on: &PoolVolumeName, at: u64) -> Vec<wire::Segment> {

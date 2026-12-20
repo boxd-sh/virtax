@@ -25,6 +25,7 @@ mod alter;
 mod arrived;
 mod back;
 mod behind;
+mod ended_states;
 mod fabric;
 
 /// A worker's peers as the tests serve them: what `Peers` answers, and a
@@ -1994,6 +1995,13 @@ struct FakeStorage {
 #[derive(Default)]
 struct Here {
     local: Vec<wire::AnyLayer>,
+    /// Says it takes LetGo.
+    lets_go: bool,
+    /// The LetGo orders come: volume, and the layers named with it.
+    let_go: Vec<(String, Vec<String>)>,
+    /// A LetGo is not answered: a write of the volume is still on its way
+    /// to the pool, until the test tells it let go itself.
+    writes_on_their_way: bool,
     forgotten: Vec<wire::AnyLayer>,
     /// How many Forget orders came.
     forget_orders: usize,
@@ -2271,6 +2279,18 @@ impl FakeStorage {
                 vec![told(wire::told::Told::Resumed(wire::TellResumed {
                     volume: resume.volume,
                 }))]
+            }
+            O::LetGo(let_go) => {
+                let mut here = self.here.lock().unwrap();
+                here.disks.push(("let go", let_go.volume.clone()));
+                here.let_go
+                    .push((let_go.volume.clone(), let_go.layers.clone()));
+                match here.writes_on_their_way {
+                    true => Vec::new(),
+                    false => vec![told(wire::told::Told::LetGo(wire::TellLetGo {
+                        volume: let_go.volume,
+                    }))],
+                }
             }
             O::GiveUp(give_up) => {
                 self.here.lock().unwrap().held.remove(&give_up.volume);
@@ -2562,6 +2582,7 @@ impl FakeStorage {
                     })
                     .collect()
             }
+            O::Pin(_) | O::Unpin(_) => Vec::new(),
         }
     }
 
@@ -2601,6 +2622,7 @@ impl StorageLink for FakeStorage {
                 .await
                 .map_err(|_| Status::internal("the fake storage server cannot talk"))?;
         }
+        let lets_go = storage.here.lock().unwrap().lets_go;
         if !storage.here.lock().unwrap().never_sized {
             saying
                 .send(told(wire::told::Told::Sizes(wire::TellSizes {
@@ -2609,6 +2631,8 @@ impl StorageLink for FakeStorage {
                     store: store.as_ref().map(|(id, _)| id.clone()).unwrap_or_default(),
                     fresh: store.is_some_and(|(_, fresh)| fresh),
                     answers_known_store: false,
+                    keeps_pins: false,
+                    lets_go,
                 })))
                 .await
                 .map_err(|_| Status::internal("the fake storage server cannot talk"))?;
@@ -2807,6 +2831,7 @@ impl Maker for FakeMaker {
                 Ok(MadeDisk {
                     size: *size,
                     says: None,
+                    settled: true,
                 })
             }
             Source::Image { .. } | Source::Url { .. } => bail!("no such image"),
@@ -3258,6 +3283,7 @@ impl Maker for CountingMaker {
         Ok(MadeDisk {
             size: 1 << 30,
             says: None,
+            settled: true,
         })
     }
 
@@ -3278,6 +3304,7 @@ struct Recorded {
     registered: Mutex<Vec<Change>>,
     full: std::sync::atomic::AtomicBool,
     no_piece: Mutex<Option<String>>,
+    ninth: std::sync::atomic::AtomicBool,
 }
 
 impl Cluster for Recorded {
@@ -3332,6 +3359,32 @@ impl Cluster for Recorded {
     async fn usage(&self, usage: virtax_cluster::Usage) {
         self.local.usage(usage).await;
     }
+
+    fn rules(&self) -> u32 {
+        if self.ninth.load(std::sync::atomic::Ordering::SeqCst) {
+            9
+        } else {
+            0
+        }
+    }
+
+    fn held_here(
+        &self,
+        layer: &crate::state::AnyLayer,
+    ) -> Vec<(crate::names::PoolVolumeName, u64)> {
+        let crate::state::AnyLayer::Disk(name) = layer else {
+            return Vec::new();
+        };
+        let state = self.state();
+        state
+            .layers
+            .get(name)
+            .into_iter()
+            .flat_map(|found| &found.segments)
+            .filter(|placed| placed.by == *self.node())
+            .map(|placed| (placed.on.clone(), placed.at))
+            .collect()
+    }
 }
 
 fn recorded(directory: &Path) -> Arc<Recorded> {
@@ -3350,13 +3403,14 @@ fn recorded(directory: &Path) -> Arc<Recorded> {
         registered: Mutex::new(Vec::new()),
         full: std::sync::atomic::AtomicBool::new(false),
         no_piece: Mutex::new(None),
+        ninth: std::sync::atomic::AtomicBool::new(false),
     })
 }
 
 fn maker_worker(
     directory: &Path,
     cluster: Arc<Recorded>,
-    maker: Arc<CountingMaker>,
+    maker: Arc<dyn Maker>,
 ) -> Worker<Recorded, FakeProcesses> {
     Worker::new(Parts {
         cluster: cluster.clone(),
@@ -6319,6 +6373,15 @@ impl Bench {
 
     /// A bench whose worker waits this long on a quiet storage server.
     async fn with_silences(silences: Silences) -> Self {
+        Self::prepared(silences, |_, _, _| {}).await
+    }
+
+    /// A bench whose worker starts once `before` has had its directory, its
+    /// cluster and its storage server: as a worker started again finds them.
+    async fn prepared(
+        silences: Silences,
+        before: impl FnOnce(&Path, &Arc<Local>, &Arc<Mutex<Here>>),
+    ) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let local = Arc::new(
             Local::open(
@@ -6347,6 +6410,7 @@ impl Bench {
             )
             .await
         });
+        before(directory.path(), &local, &here);
         let processes = Arc::new(FakeProcesses::default());
         let memory = FakeMemory::default();
         let worker = Worker::new(Parts {
@@ -7472,4 +7536,481 @@ fn a_worker_whose_state_moved_a_thousand_positions_with_no_net_changed_applies_n
         super::applies(Some(&applied), &routes(1003, [10, 64, 0, 4]), false),
         "a net changed is applied"
     );
+}
+
+/// A make that has its place and then writes until it is no longer wanted,
+/// or a second has passed.
+#[derive(Default)]
+struct UntilUnwanted {
+    granted: std::sync::atomic::AtomicBool,
+    unwanted: std::sync::atomic::AtomicBool,
+    returned: std::sync::atomic::AtomicBool,
+}
+
+impl Maker for UntilUnwanted {
+    fn resolve(&self, _: &Image) -> anyhow::Result<ImageDigest> {
+        Ok(DIGEST.into())
+    }
+
+    fn make(
+        &self,
+        _: &Source,
+        layer: &LayerName,
+        hooks: Arc<dyn Hooks>,
+    ) -> anyhow::Result<MadeDisk> {
+        hooks.grant(layer)?;
+        self.granted
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let since = std::time::Instant::now();
+        while hooks.wanted() {
+            if since.elapsed() >= Duration::from_secs(1) {
+                self.returned
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                return Ok(MadeDisk {
+                    size: 64 * MIB,
+                    says: None,
+                    settled: true,
+                });
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.unwanted
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(300));
+        self.returned
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        Err(crate::maker::NotWanted { settled: true }.into())
+    }
+
+    fn readability(
+        &self,
+        _: &LayerName,
+        _: &[crate::state::Placed],
+    ) -> anyhow::Result<Readability> {
+        Ok(Readability::Readable)
+    }
+}
+
+#[tokio::test]
+async fn a_disk_removed_while_it_is_made_gives_its_places_back_only_once_its_make_has_ended() {
+    let directory = tempfile::tempdir().unwrap();
+    let cluster = recorded(directory.path());
+    cluster
+        .ninth
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let maker = Arc::new(UntilUnwanted::default());
+    let mut worker = maker_worker(directory.path(), cluster.clone(), maker.clone());
+    let disk = VolumeName::from("dsk_a");
+    cluster
+        .local
+        .change(|state| {
+            state.make(
+                disk.clone(),
+                Wanted::Empty { size: 64 * MIB },
+                "worker-0".into(),
+            )
+        })
+        .unwrap()
+        .unwrap();
+    let Step::Make { layer, .. } = &cluster.state().making[&disk].step else {
+        panic!("an empty disk is made at once");
+    };
+    let layer = layer.clone();
+    worker.make_disks(&cluster.state());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !maker.granted.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the make has its place");
+    let held = cluster.held_here(&crate::state::AnyLayer::Disk(layer.clone()));
+    assert!(!held.is_empty());
+
+    cluster
+        .local
+        .change(|state| state.making.remove(&disk))
+        .unwrap();
+    worker.make_disks(&cluster.state());
+
+    let given_back = |cluster: &Recorded| {
+        cluster
+            .registered
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|change| matches!(change, Change::GivenBack { .. }))
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !maker.returned.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(
+                !given_back(&cluster),
+                "a place is given back while its make still writes"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the make ends");
+    assert!(maker.unwanted.load(std::sync::atomic::Ordering::SeqCst));
+    until_state(&cluster, |state| state.layers[&layer].segments.is_empty()).await;
+
+    let registered = cluster.registered.lock().unwrap().clone();
+    assert_eq!(
+        registered,
+        [Change::GivenBack {
+            layer: crate::state::AnyLayer::Disk(layer.clone()),
+            segments: held,
+            by: "worker-0".into(),
+        }]
+    );
+}
+
+#[tokio::test]
+async fn below_the_ninth_rules_a_disk_removed_while_it_is_made_is_made_to_its_end_as_before() {
+    let directory = tempfile::tempdir().unwrap();
+    let cluster = recorded(directory.path());
+    let maker = Arc::new(UntilUnwanted::default());
+    let mut worker = maker_worker(directory.path(), cluster.clone(), maker.clone());
+    let disk = VolumeName::from("dsk_a");
+    cluster
+        .local
+        .change(|state| {
+            state.make(
+                disk.clone(),
+                Wanted::Empty { size: 64 * MIB },
+                "worker-0".into(),
+            )
+        })
+        .unwrap()
+        .unwrap();
+    worker.make_disks(&cluster.state());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !maker.granted.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the make has its place");
+    cluster
+        .local
+        .change(|state| state.making.remove(&disk))
+        .unwrap();
+    worker.make_disks(&cluster.state());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while lock(&worker.making).contains_key(&disk) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the make ends");
+    assert!(!maker.unwanted.load(std::sync::atomic::Ordering::SeqCst));
+    let registered = cluster.registered.lock().unwrap().clone();
+    assert!(
+        matches!(registered.as_slice(), [Change::DiskReady { disk: ready, .. }] if *ready == disk),
+        "{registered:?}"
+    );
+}
+
+/// What the worker reports its storage keeps lists, with the storage server's
+/// own layers, every layer a make of this program still writes to the pool,
+/// and drops it once the make wrote its last.
+#[tokio::test]
+async fn a_layer_a_make_here_still_writes_is_reported_kept_with_what_the_storage_keeps() {
+    let bench = Bench::new().await;
+    let stored = wire::AnyLayer {
+        kind: Some(wire::any_layer::Kind::Disk("lyr_stored".to_owned())),
+    };
+    bench.here.lock().unwrap().local = vec![stored];
+    let made = crate::state::AnyLayer::Disk("lyr_made".into());
+    let heard = Arc::clone(&bench.shared.parts.link.heard);
+    let reported = |local: &Arc<Local>, since: usize| {
+        let local = Arc::clone(local);
+        async move {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let found =
+                        local.registered().into_iter().skip(since).find_map(
+                            |change| match change {
+                                Change::Local { kept, .. } => Some(kept),
+                                _ => None,
+                            },
+                        );
+                    if let Some(kept) = found {
+                        return kept;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("what the storage keeps is reported")
+        }
+    };
+
+    heard.writes(made.clone());
+    let since = bench.local.registered().len();
+    bench.shared.parts.link.order(Order::Local);
+    let kept = reported(&bench.local, since).await;
+    assert!(
+        !kept.contains(&made),
+        "below the ninth rules what is reported is what the storage keeps alone: {kept:?}"
+    );
+
+    bench.local.at_the_ninth_rules();
+    let since = bench.local.registered().len();
+    bench.shared.parts.link.order(Order::Local);
+    let kept = reported(&bench.local, since).await;
+    assert!(kept.contains(&crate::state::AnyLayer::Disk("lyr_stored".into())));
+    assert!(kept.contains(&made), "{kept:?}");
+
+    heard.wrote(&made);
+    let since = bench.local.registered().len();
+    bench.shared.parts.link.order(Order::Local);
+    let kept = reported(&bench.local, since).await;
+    assert!(kept.contains(&crate::state::AnyLayer::Disk("lyr_stored".into())));
+    assert!(!kept.contains(&made), "{kept:?}");
+    bench.end().await;
+}
+
+/// A make that fails with a write of its layer that may still reach the pool.
+struct FailsUnsettled {
+    settled: bool,
+}
+
+impl Maker for FailsUnsettled {
+    fn resolve(&self, _: &Image) -> anyhow::Result<ImageDigest> {
+        Ok(DIGEST.into())
+    }
+
+    fn make(
+        &self,
+        _: &Source,
+        layer: &LayerName,
+        hooks: Arc<dyn Hooks>,
+    ) -> anyhow::Result<MadeDisk> {
+        hooks.grant(layer)?;
+        match self.settled {
+            true => Err(anyhow!("the pool refused a write")),
+            false => Err(crate::maker::Unsettled {
+                why: String::from("the pool refused a write"),
+            }
+            .into()),
+        }
+    }
+
+    fn readability(
+        &self,
+        _: &LayerName,
+        _: &[crate::state::Placed],
+    ) -> anyhow::Result<Readability> {
+        Ok(Readability::Readable)
+    }
+}
+
+/// The layer of a make that failed with a write that may still reach the
+/// pool stays told as written here, until the program starts again; that of
+/// one whose writes all ended is not.
+#[tokio::test]
+async fn a_make_that_failed_with_a_write_on_its_way_keeps_its_layer_told_written_here() {
+    for settled in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let cluster = recorded(directory.path());
+        let mut worker = maker_worker(
+            directory.path(),
+            cluster.clone(),
+            Arc::new(FailsUnsettled { settled }),
+        );
+        let disk = VolumeName::from("dsk_a");
+        cluster
+            .local
+            .change(|state| {
+                state.make(
+                    disk.clone(),
+                    Wanted::Empty { size: 64 * MIB },
+                    "worker-0".into(),
+                )
+            })
+            .unwrap()
+            .unwrap();
+        let Step::Make { layer, .. } = &cluster.state().making[&disk].step else {
+            panic!("an empty disk is made at once");
+        };
+        let layer = crate::state::AnyLayer::Disk(layer.clone());
+        worker.make_disks(&cluster.state());
+        until_state(&cluster, |state| state.failed.contains_key(&disk)).await;
+        let heard = &worker.shared.parts.link.heard;
+        assert_eq!(heard.written_here().contains(&layer), !settled, "{settled}");
+    }
+}
+
+/// Two makes of one layer here: the first fetches until it is no longer
+/// wanted and has no place; the second has its place and makes the layer
+/// once told to.
+#[derive(Default)]
+struct TwoMakes {
+    calls: std::sync::atomic::AtomicUsize,
+    first_ended: std::sync::atomic::AtomicBool,
+    second_granted: std::sync::atomic::AtomicBool,
+    finish: std::sync::atomic::AtomicBool,
+}
+
+impl Maker for TwoMakes {
+    fn resolve(&self, _: &Image) -> anyhow::Result<ImageDigest> {
+        Ok(DIGEST.into())
+    }
+
+    fn make(
+        &self,
+        _: &Source,
+        layer: &LayerName,
+        hooks: Arc<dyn Hooks>,
+    ) -> anyhow::Result<MadeDisk> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let since = std::time::Instant::now();
+        if self.calls.fetch_add(1, SeqCst) == 0 {
+            while hooks.wanted() {
+                assert!(
+                    since.elapsed() < Duration::from_secs(5),
+                    "the first make is told it is unwanted"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            self.first_ended.store(true, SeqCst);
+            return Err(crate::maker::NotWanted { settled: true }.into());
+        }
+        hooks.grant(layer)?;
+        self.second_granted.store(true, SeqCst);
+        while !self.finish.load(SeqCst) {
+            assert!(
+                since.elapsed() < Duration::from_secs(10),
+                "the second make is told to finish"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        hooks.whole(layer);
+        Ok(MadeDisk {
+            size: 64 * MIB,
+            says: None,
+            settled: true,
+        })
+    }
+
+    fn readability(
+        &self,
+        _: &LayerName,
+        _: &[crate::state::Placed],
+    ) -> anyhow::Result<Readability> {
+        Ok(Readability::Readable)
+    }
+}
+
+/// Two disks of one layer made on this worker, the first removed while it
+/// still fetches: the second make's places stay held and told written here,
+/// nothing is given back for the first, and the second makes the layer.
+#[tokio::test]
+async fn a_make_ended_while_another_here_makes_its_layer_gives_back_none_of_its_places() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let directory = tempfile::tempdir().unwrap();
+    let cluster = recorded(directory.path());
+    cluster.ninth.store(true, SeqCst);
+    let maker = Arc::new(TwoMakes::default());
+    let mut worker = maker_worker(directory.path(), cluster.clone(), maker.clone());
+    let (first, second) = (VolumeName::from("dsk_a"), VolumeName::from("dsk_b"));
+    cluster
+        .local
+        .change(|state| {
+            state.make(
+                first.clone(),
+                Wanted::Empty { size: 64 * MIB },
+                "worker-0".into(),
+            )
+        })
+        .unwrap()
+        .unwrap();
+    let step = cluster.state().making[&first].step.clone();
+    let Step::Make { layer, .. } = &step else {
+        panic!("an empty disk is made at once");
+    };
+    let (layer, any) = (layer.clone(), crate::state::AnyLayer::Disk(layer.clone()));
+    worker.make_disks(&cluster.state());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while maker.calls.load(SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the first make begins");
+    cluster
+        .local
+        .change(|state| {
+            state.making.insert(
+                second.clone(),
+                crate::state::Making {
+                    on: "worker-0".into(),
+                    step: step.clone(),
+                },
+            )
+        })
+        .unwrap();
+    worker.make_disks(&cluster.state());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !maker.second_granted.load(SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the second make has its place");
+    let held = cluster.held_here(&any);
+    assert_eq!(held.len(), 1);
+
+    cluster
+        .local
+        .change(|state| state.making.remove(&first))
+        .unwrap();
+    worker.make_disks(&cluster.state());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while lock(&worker.making).contains_key(&first) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the first make ends");
+    assert!(maker.first_ended.load(SeqCst));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !cluster
+            .registered
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|change| matches!(change, Change::GivenBack { .. })),
+        "a place of the second make is given back"
+    );
+    assert_eq!(
+        cluster.held_here(&any),
+        held,
+        "the second make's place stays held"
+    );
+    let heard = &worker.shared.parts.link.heard;
+    assert!(
+        heard.written_here().contains(&any),
+        "the layer is still written here"
+    );
+
+    maker.finish.store(true, SeqCst);
+    until_state(&cluster, |state| state.volumes.contains_key(&second)).await;
+    assert!(
+        !heard.written_here().contains(&any),
+        "written here no more once both ended"
+    );
+    assert!(
+        cluster
+            .registered
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|change| matches!(change, Change::DiskReady { disk, .. } if *disk == second)),
+        "the second disk is made"
+    );
+    let _ = layer;
 }

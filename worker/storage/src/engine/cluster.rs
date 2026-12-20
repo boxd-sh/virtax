@@ -198,6 +198,9 @@ pub enum Told {
         seen: Option<SeenFile>,
     },
     Dropped(VolumeName),
+    /// A volume whose record is gone is let go: nothing of the layers named
+    /// with it is on its way to the pool.
+    LetGo(VolumeName),
     /// The volume is not served here: its live layer, open on this worker,
     /// is not in the local store, which is new to the server.
     Behind {
@@ -225,6 +228,14 @@ pub enum Told {
     /// their logs to come within their bound in the pool; all of them, each
     /// time the set changes.
     Waiting(Vec<VolumeName>),
+    /// How far a layer ordered pinned is on this worker's disk: whole once
+    /// all of it is here; else what the disk lacks for it, 0 while it is
+    /// being fetched.
+    Pinned {
+        of: AnyLayer,
+        whole: bool,
+        lacks: u64,
+    },
     /// How far a save of a layer of memory has come: `saved` of its `of`
     /// bytes are in the pool.
     Saving {
@@ -256,6 +267,12 @@ pub struct PoolFull;
 #[error("no such layer of memory {layer}")]
 pub struct NoSuchLayer {
     pub layer: MemoryLayerName,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("no such disk layer {layer}")]
+pub struct NoSuchDiskLayer {
+    pub layer: LayerName,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -298,6 +315,15 @@ pub trait Cluster: Send + Sync {
     fn state_to_write(&self, point: &PointId) -> Result<Vec<Segment>, Asking<NoSuchPoint>> {
         self.state(point)
     }
+    /// Every place the cluster has for disk layer `layer`: for a pin, which
+    /// brings a finished layer whole here. Unanswered by a worker that does
+    /// not say them.
+    fn disk_layer(&self, _layer: &LayerName) -> Result<Vec<Segment>, Asking<NoSuchDiskLayer>> {
+        Err(Asking::Unanswered(
+            "the worker does not say a disk layer's places".to_owned(),
+        ))
+    }
+
     /// Every segment the record has at `on:at`, held or sealed, with this
     /// worker's grants still on their way: none when the place is no one's.
     /// Asked where a put there is refused, of every kind of layer alike.

@@ -148,6 +148,7 @@ fn usage() -> Usage {
         disk_used: None,
         disk_unpushed: None,
         disk_cached: None,
+        pinned: Vec::new(),
     }
 }
 

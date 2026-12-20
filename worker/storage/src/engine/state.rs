@@ -1,13 +1,16 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::mem::DropGuard;
+use std::path::PathBuf;
 use std::sync::PoisonError;
 
 use super::EngineError;
 use super::cluster::{AnyLayer, PointId, SeenFile, Told};
 use super::engine::Engine;
 use super::format::{AssetsPart, BLOCK, BLOCK_U64, SegmentKind, StateHeader, data_crc, tag};
+use super::pin::Said;
 use super::place::{PoolPlace, Stream, flush_all};
+use super::store::escaped;
 
 const MAX_STATE: u64 = 1 << 30;
 const TRIES: u32 = 3;
@@ -164,11 +167,29 @@ impl Engine {
         seen: bool,
     ) -> Result<(Vec<u8>, Option<SeenFile>), EngineError> {
         let any = AnyLayer::State(point.clone());
-        let segments = self.shared.cluster.state(point)?;
-        let found = self.shared.pools.find(&any, &segments)?;
-        let (state, header) = self.read_state_with(point, &found.state)?;
+        let (state, header, mut places) = match self.local_state(point) {
+            Some((state, header)) => (state, header, None),
+            None => {
+                let segments = self.shared.cluster.state(point)?;
+                let found = self.shared.pools.find(&any, &segments)?;
+                let (state, header) = self.read_state_with(point, &found.state)?;
+                (state, header, Some(found.state))
+            }
+        };
         let seen = match (seen, header.assets) {
-            (true, Some(part)) => Some(self.read_assets(point, &found.state, &header, &part)?),
+            (true, Some(part)) => Some(match self.assets_here(point, &part)? {
+                Some(seen) => seen,
+                None => {
+                    let places = match places.take() {
+                        Some(places) => places,
+                        None => {
+                            let segments = self.shared.cluster.state(point)?;
+                            self.shared.pools.find(&any, &segments)?.state
+                        }
+                    };
+                    self.read_assets(point, &places, &header, &part)?
+                }
+            }),
             (true, None) => {
                 tracing::info!(%point, "the point's state names no assets kept beside it");
                 None
@@ -192,16 +213,7 @@ impl Engine {
         part: &AssetsPart,
     ) -> Result<SeenFile, EngineError> {
         let any = AnyLayer::State(point.clone());
-        let name = std::str::from_utf8(&part.name)
-            .ok()
-            .filter(|name| name.bytes().all(|byte| byte.is_ascii_hexdigit()))
-            .ok_or_else(|| {
-                EngineError::Corrupt(
-                    any.clone(),
-                    "the assets beside it are named wrongly".to_owned(),
-                )
-            })?
-            .to_owned();
+        let (name, directory, file) = self.assets_file(point, part)?;
         let at = BLOCK_U64 + header.len.next_multiple_of(BLOCK_U64);
         let layout = self.state_layout();
         let wanted = layout.segments_for(at + part.len);
@@ -216,14 +228,143 @@ impl Engine {
                 "the assets beside it do not match their checksum".to_owned(),
             ));
         }
-        let directory = self.shared.memory_root.with_file_name("seen");
-        let file = directory.join(format!("{name}.assets"));
         let written = unpacked(&bytes, &directory, &file);
         written.map_err(|source| EngineError::Io {
             what: format!("writing the assets {name} into {}", directory.display()),
             source,
         })?;
         Ok(SeenFile { assets: name, file })
+    }
+
+    /// The name of the assets `part` names, the directory the assets seen
+    /// here are in, and their file there.
+    fn assets_file(
+        &self,
+        point: &PointId,
+        part: &AssetsPart,
+    ) -> Result<(String, PathBuf, PathBuf), EngineError> {
+        let name = std::str::from_utf8(&part.name)
+            .ok()
+            .filter(|name| name.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .ok_or_else(|| {
+                EngineError::Corrupt(
+                    AnyLayer::State(point.clone()),
+                    "the assets beside it are named wrongly".to_owned(),
+                )
+            })?
+            .to_owned();
+        let directory = self.shared.memory_root.with_file_name("seen");
+        let file = directory.join(format!("{name}.assets"));
+        Ok((name, directory, file))
+    }
+
+    /// The assets `part` names, when they are on this worker already.
+    fn assets_here(
+        &self,
+        point: &PointId,
+        part: &AssetsPart,
+    ) -> Result<Option<SeenFile>, EngineError> {
+        let (name, _, file) = self.assets_file(point, part)?;
+        Ok(file.exists().then_some(SeenFile { assets: name, file }))
+    }
+
+    fn pinned_state_file(&self, point: &PointId) -> PathBuf {
+        self.pinned_states_dir().join(escaped(point.as_str()))
+    }
+
+    /// `point`'s state as its pin keeps it on this worker, when it is
+    /// pinned and its copy here reads whole.
+    fn local_state(&self, point: &PointId) -> Option<(Vec<u8>, StateHeader)> {
+        if !self.is_state_pinned(point) {
+            return None;
+        }
+        let bytes = std::fs::read(self.pinned_state_file(point)).ok()?;
+        let header = StateHeader::decode(bytes.get(..BLOCK)?).ok()?;
+        if header.tag != tag(point.as_str()) || header.len > MAX_STATE {
+            return None;
+        }
+        let state = bytes.get(BLOCK..BLOCK + usize::try_from(header.len).ok()?)?;
+        (data_crc(state) == header.crc).then(|| (state.to_vec(), header))
+    }
+
+    /// Whether pinned `point`'s state is whole here: itself, and the assets
+    /// it was taken on.
+    pub(super) fn pinned_state_here(&self, point: &PointId) -> bool {
+        self.local_state(point)
+            .is_some_and(|(_, header)| match header.assets {
+                Some(part) => self
+                    .assets_here(point, &part)
+                    .is_ok_and(|here| here.is_some()),
+                None => true,
+            })
+    }
+
+    /// Brings pinned `point`'s state, and the assets it was taken on, from
+    /// the pool to this worker's disk, unless the disk is tight; answers how
+    /// far it is.
+    pub(super) fn bring_pinned_state(&self, point: &PointId) -> Said {
+        if self.pinned_state_here(point) {
+            return Said::WHOLE;
+        }
+        match self.fetch_pinned_state(point) {
+            Ok(said) => said,
+            Err(error) => {
+                tracing::info!(%point, %error, "a pinned point's state did not come");
+                Said::COMING
+            }
+        }
+    }
+
+    fn fetch_pinned_state(&self, point: &PointId) -> Result<Said, EngineError> {
+        let any = AnyLayer::State(point.clone());
+        let segments = self.shared.cluster.state(point)?;
+        let places = self.shared.pools.find(&any, &segments)?.state;
+        let header = self.read_state_header(point, &places)?;
+        let assets = match header.assets {
+            Some(part) if self.assets_here(point, &part)?.is_none() => part.len,
+            Some(_) | None => 0,
+        };
+        let need = BLOCK_U64 + header.len.next_multiple_of(BLOCK_U64) + assets;
+        if !self.room_for(need) {
+            return Ok(Said {
+                whole: false,
+                lacks: need,
+            });
+        }
+        let (state, header) = virtax_pool::in_background(|| self.read_state_with(point, &places))?;
+        if let Some(part) = header.assets
+            && self.assets_here(point, &part)?.is_none()
+        {
+            virtax_pool::in_background(|| self.read_assets(point, &places, &header, &part))?;
+        }
+        let file = self.pinned_state_file(point);
+        let mut kept = header.encode();
+        kept.extend_from_slice(&state);
+        write_whole(&file, &kept).map_err(|source| EngineError::Io {
+            what: format!(
+                "keeping the pinned state of point {point} in {}",
+                file.display()
+            ),
+            source,
+        })?;
+        if !self.is_state_pinned(point) {
+            self.unpin_state(point);
+            return Ok(Said::COMING);
+        }
+        Ok(Said::WHOLE)
+    }
+
+    /// Lets go of the copy of `point`'s state its pin kept here; the assets
+    /// it was taken on stay, as every assets seen here do.
+    pub(super) fn unpin_state(&self, point: &PointId) {
+        let file = self.pinned_state_file(point);
+        match std::fs::remove_file(&file) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::warn!(%point, file = %file.display(), %error, "an unpinned state's copy was not removed")
+            }
+        }
     }
 
     fn state_layout(&self) -> Stream {
@@ -240,6 +381,24 @@ impl Engine {
         Ok(self.read_state_with(point, places)?.0)
     }
 
+    fn read_state_header(
+        &self,
+        point: &PointId,
+        places: &BTreeMap<u32, PoolPlace>,
+    ) -> Result<StateHeader, EngineError> {
+        let not_whole = || EngineError::NotWhole(AnyLayer::State(point.clone()));
+        if !places.contains_key(&0) {
+            return Err(not_whole());
+        }
+        let mut head = vec![0; BLOCK];
+        self.state_layout().read(places, 0, &mut head)?;
+        let header = StateHeader::decode(&head).map_err(|_| not_whole())?;
+        if header.tag != tag(point.as_str()) || header.len > MAX_STATE {
+            return Err(not_whole());
+        }
+        Ok(header)
+    }
+
     fn read_state_with(
         &self,
         point: &PointId,
@@ -247,16 +406,8 @@ impl Engine {
     ) -> Result<(Vec<u8>, StateHeader), EngineError> {
         let any = AnyLayer::State(point.clone());
         let not_whole = || EngineError::NotWhole(any.clone());
-        if !places.contains_key(&0) {
-            return Err(not_whole());
-        }
+        let header = self.read_state_header(point, places)?;
         let layout = self.state_layout();
-        let mut head = vec![0; BLOCK];
-        layout.read(places, 0, &mut head)?;
-        let header = StateHeader::decode(&head).map_err(|_| not_whole())?;
-        if header.tag != tag(point.as_str()) || header.len > MAX_STATE {
-            return Err(not_whole());
-        }
         let wanted = layout.segments_for(BLOCK_U64 + header.len);
         if (0..wanted).any(|ordinal| !places.contains_key(&ordinal)) {
             return Err(not_whole());
@@ -358,6 +509,26 @@ fn packed(seen: &SeenFile) -> Result<(AssetsPart, Vec<u8>), EngineError> {
         crc: data_crc(&bytes),
     };
     Ok((part, bytes))
+}
+
+/// Writes `bytes` as `file` whole: aside, synced, then renamed over it.
+fn write_whole(file: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let directory = file
+        .parent()
+        .ok_or_else(|| std::io::Error::other("no directory"))?;
+    std::fs::create_dir_all(directory)?;
+    let making = directory.join(format!(
+        ".{}.{}",
+        std::process::id(),
+        tag(&file.display().to_string())
+    ));
+    let written = std::fs::write(&making, bytes)
+        .and_then(|()| std::fs::File::open(&making)?.sync_all())
+        .and_then(|()| std::fs::rename(&making, file));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&making);
+    }
+    written
 }
 
 fn unpacked(

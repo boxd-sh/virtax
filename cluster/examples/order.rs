@@ -420,6 +420,10 @@ mod tests {
     use virtax_cluster::proto;
     use virtax_cluster::state::Tables;
 
+    /// Kinds written only from the ninth rules, which no log of this run
+    /// reaches: they stand in key order, as every kind does from the fifth.
+    const FROM_THE_NINTH_RULES: &[&str] = &["pins_held"];
+
     #[test]
     fn the_order_run_runs_and_reorders_every_held_kind() {
         let all = super::tallied(&[5, 7, 29, 74, 141, 172, 333, 364], &[5], 300);
@@ -430,6 +434,7 @@ mod tests {
             .iter()
             .chain(Tables::FIELDS)
             .filter(|held| !virtax_cluster::state::KEPT_BESIDE.contains(held))
+            .filter(|held| !FROM_THE_NINTH_RULES.contains(held))
         {
             let reordered = all.keys().any(|(_, list, _)| list == held)
                 || (super::MAPS.contains(held) && maps_tried);

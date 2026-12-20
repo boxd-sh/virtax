@@ -327,6 +327,7 @@ impl Pool {
                         disk_used: None,
                         disk_unpushed: None,
                         disk_cached: None,
+                        pinned: Vec::new(),
                     })
                     .await;
                     tokio::time::sleep(Duration::from_millis(300)).await;

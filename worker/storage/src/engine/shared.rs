@@ -123,15 +123,20 @@ impl Shared {
         self.stopped.load(Ordering::Acquire)
     }
 
-    pub fn spawn(&self, name: String, work: impl FnOnce() + Send + 'static) {
+    /// Starts `work` on a thread of its own: whether it started.
+    pub fn spawn(&self, name: String, work: impl FnOnce() + Send + 'static) -> bool {
         match thread::Builder::new().name(name).spawn(work) {
             Ok(handle) => {
                 if let Ok(mut threads) = self.threads.lock() {
                     threads.retain(|thread| !thread.is_finished());
                     threads.push(handle);
                 }
+                true
             }
-            Err(error) => tracing::error!(%error, "an engine thread did not start"),
+            Err(error) => {
+                tracing::error!(%error, "an engine thread did not start");
+                false
+            }
         }
     }
 
@@ -148,8 +153,9 @@ impl Shared {
     /// Waits for the engine's threads to end, each for what is left of
     /// `within`: a thread still working after that, one held in a pool
     /// write that never answers, is left to end with the program, and named.
-    /// What it had not pushed is on this worker's disk.
-    pub fn join(&self, within: Duration) {
+    /// What it had not pushed is on this worker's disk. Whether every thread
+    /// ended: none is left writing to the pool.
+    pub fn join(&self, within: Duration) -> bool {
         let threads = self
             .threads
             .lock()
@@ -183,6 +189,7 @@ impl Shared {
                 "the engine stops with threads still working, held in the pool's answers: they end with the program; what they had not pushed is on this worker's disk and is pushed when the layer is opened again"
             );
         }
+        left.is_empty()
     }
 
     pub fn tell(&self, told: Told) {

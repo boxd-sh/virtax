@@ -9,8 +9,8 @@ use virtax_host_module::MemoryLayerName;
 use virtax_machine::VolumeName;
 
 use crate::engine::{
-    AnyLayer, Asking, Cluster, LayerName, NoSuchLayer, NoSuchPoint, NoSuchVolume, PointId,
-    PoolFull, PoolName, SeenFile, Segment, Told, Volume,
+    AnyLayer, Asking, Cluster, LayerName, NoSuchDiskLayer, NoSuchLayer, NoSuchPoint, NoSuchVolume,
+    PointId, PoolFull, PoolName, SeenFile, Segment, Told, Volume,
 };
 use crate::orders::Orders;
 use crate::wire;
@@ -36,6 +36,9 @@ struct Said {
     /// link, as a worker holds them in use until it hears it.
     unheard_deleted: Vec<(PoolName, u64)>,
     kept: BTreeMap<PointId, Option<Vec<(PoolName, u64)>>>,
+    /// Each pin as last told, told again on each new link: the worker
+    /// unpins what it no longer wants of what it hears pinned.
+    pinned: HashMap<AnyLayer, (bool, u64)>,
     fetched: BTreeMap<PointId, (Vec<u8>, Option<SeenFile>)>,
     frozen: BTreeMap<VolumeName, LayerName>,
     pushed: BTreeMap<LayerName, u64>,
@@ -84,6 +87,7 @@ impl Said {
     fn remember(&mut self, told: &Told, heard: bool) {
         if let Told::Warm { volume, .. }
         | Told::Dropped(volume)
+        | Told::LetGo(volume)
         | Told::Resumed(volume)
         | Told::Followed { volume, .. } = told
         {
@@ -106,7 +110,7 @@ impl Said {
                     false => self.held.remove(volume),
                 };
             }
-            Told::Dropped(volume) => {
+            Told::Dropped(volume) | Told::LetGo(volume) => {
                 self.followed.remove(volume);
                 self.warm.remove(volume);
                 self.frozen.remove(volume);
@@ -172,6 +176,9 @@ impl Said {
             Told::Behind { volume, live } => {
                 self.behind.insert(volume.clone(), live.clone());
             }
+            Told::Pinned { of, whole, lacks } => {
+                self.pinned.insert(of.clone(), (*whole, *lacks));
+            }
             Told::Local(_) | Told::Disk(_) | Told::Waiting(_) | Told::Deleted(_) => {}
         }
     }
@@ -221,6 +228,11 @@ impl Said {
                 volume: volume.clone(),
                 followed: *followed,
             });
+        let pinned = self.pinned.iter().map(|(of, (whole, lacks))| Told::Pinned {
+            of: of.clone(),
+            whole: *whole,
+            lacks: *lacks,
+        });
         let kept = self.kept.iter().map(|(point, of)| Told::Kept {
             point: point.clone(),
             of: of.clone(),
@@ -257,6 +269,7 @@ impl Said {
             .chain(kept)
             .chain(fetched)
             .chain(released)
+            .chain(pinned)
             .map(|told| wire::told(&told))
             .chain(failed)
             .chain(sizes)
@@ -471,6 +484,15 @@ impl Link {
         }
     }
 
+    /// Forgets what was told of `layers`' pins, unpinned: a worker opening
+    /// the link again is not told they are pinned.
+    pub fn unpinned(&self, layers: &[AnyLayer]) {
+        let mut state = self.state();
+        for layer in layers {
+            state.said.pinned.remove(layer);
+        }
+    }
+
     /// Forgets that `volume` is followed here, so that a worker opening the
     /// link again is not told it is.
     pub fn unfollowed(&self, volume: &VolumeName) {
@@ -573,6 +595,8 @@ impl Link {
                 .unwrap_or_default(),
             fresh: self.identity.get().is_some_and(|identity| identity.fresh()),
             answers_known_store: true,
+            keeps_pins: true,
+            lets_go: true,
         };
         let mut state = self.state();
         state.said.sizes = Some(told.clone());
@@ -675,8 +699,20 @@ impl Cluster for Link {
             crate::asked::Ask::Layer(crate::AskLayer {
                 layer: layer.as_str().to_owned(),
                 writing: false,
+                any: None,
             }),
             wire::layer_answer,
+        )
+    }
+
+    fn disk_layer(&self, layer: &LayerName) -> Result<Vec<Segment>, Asking<NoSuchDiskLayer>> {
+        self.ask_until_read(
+            crate::asked::Ask::Layer(crate::AskLayer {
+                layer: String::new(),
+                writing: false,
+                any: Some(wire::any_layer_out(&AnyLayer::Disk(layer.clone()))),
+            }),
+            wire::disk_layer_answer(layer),
         )
     }
 
@@ -695,6 +731,7 @@ impl Cluster for Link {
             crate::asked::Ask::Layer(crate::AskLayer {
                 layer: layer.as_str().to_owned(),
                 writing: true,
+                any: None,
             }),
             wire::layer_answer,
         )

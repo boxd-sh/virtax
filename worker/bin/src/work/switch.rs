@@ -275,6 +275,15 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             })
             .collect();
         self.give_back_unnamed(id, &ready.released);
+        {
+            let mut switched = lock(&self.switched_held);
+            for released in &ready.released {
+                switched
+                    .entry(released.volume.clone())
+                    .or_default()
+                    .extend(released.held.iter().cloned());
+            }
+        }
         let switch = Switch {
             machine: id.clone(),
             from: self.node(),
