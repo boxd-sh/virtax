@@ -3,6 +3,9 @@ use super::*;
 const SEGMENT: u64 = 4 * MIB;
 const KEPT: usize = 8;
 const DISK: u64 = 8 * MIB;
+/// What the worker keeps for what is new once room from outside came: a
+/// reserve a loan comes from.
+const RESERVE_ONCE_ROOM_CAME: usize = 2;
 /// How long a test here may take before its watch says the layer's state
 /// and last decisions about room, and the test binary exits: no wait of a
 /// test that stops can hang the suite.
@@ -562,10 +565,14 @@ fn a_write_waiting_where_the_layer_holds_more_than_its_room_waits_and_nothing_sp
             .contains(&volume),
         "the engine says the volume waits"
     );
-    // Room from outside, enough for all it will hold: every other layer's
-    // segment, and nothing kept for what is new.
+    // Room from outside: every other layer's segment, with a reserve still
+    // kept for what is new, as a worker always keeps one: what the layer is
+    // lent comes from it. With none kept, a layer whose log outruns its
+    // checkpoints can be granted the whole pool, and then nothing can be
+    // lent the tail whose push the checkpoint that gives room back waits
+    // for.
     hand_back(&place, usize::MAX);
-    place.record.state.lock().expect("record").kept = 0;
+    place.record.state.lock().expect("record").kept = RESERVE_ONCE_ROOM_CAME;
     let mut moving = Moving::traced(&source, "v-0");
     while !writing.is_finished() {
         let now = stats(&source, "v-0");
@@ -686,7 +693,7 @@ fn a_tail_longer_than_every_return_at_the_reserve_begins_nothing_and_nothing_spi
         );
     }
     hand_back(&place, usize::MAX);
-    place.record.state.lock().expect("record").kept = 0;
+    place.record.state.lock().expect("record").kept = RESERVE_ONCE_ROOM_CAME;
     let mut moving = Moving::new();
     while !writing.is_finished() {
         let now = stats(&source, "v-0");
