@@ -6,6 +6,8 @@ struct Going {
     pool: Arc<FilePool>,
     gone: AtomicBool,
     reads: AtomicU64,
+    /// The bytes asked of the pool.
+    bytes: AtomicU64,
 }
 
 impl Going {
@@ -14,6 +16,7 @@ impl Going {
             pool,
             gone: AtomicBool::new(false),
             reads: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
         })
     }
 
@@ -35,6 +38,7 @@ impl PoolIo for Going {
     }
 
     fn read(&self, at: u64, into: &mut [u8]) -> Result<(), PoolFailure> {
+        self.bytes.fetch_add(into.len() as u64, Ordering::SeqCst);
         match self.failure() {
             Some(failure) => Err(failure),
             None => self.pool.read(at, into),
@@ -54,6 +58,7 @@ impl PoolIo for Going {
     }
 
     fn read_then(&self, at: u64, len: usize, done: ReadDone) {
+        self.bytes.fetch_add(len as u64, Ordering::SeqCst);
         match self.failure() {
             Some(failure) => done(Err(failure)),
             None => self.pool.read_then(at, len, done),
@@ -748,4 +753,144 @@ fn a_pins_fetch_stops_short_of_making_room_from_what_a_machine_reads() {
         "the machine's cache is as it was"
     );
     assert!(files(&pinned_memory_dir(&place, "worker-1")).is_empty());
+}
+
+/// v-0 frozen whole in the pool, pinned on worker-1 while the place of its
+/// log's segment 0, which its map reaches, is missing from the worker's
+/// answers (a view behind): the layer opens warned, and every chunk it has
+/// a place for comes, but it is not told whole: only COMING, until a later
+/// answer names the place, which the pin's next turn learns. Then it is
+/// whole, and the volume reads as written.
+#[test]
+fn a_pinned_layer_whose_map_reaches_a_segment_with_no_place_is_whole_only_once_a_later_answer_names_it()
+ {
+    let place = Place::small();
+    let (model, lost, usage) = frozen_then_left(&place);
+    record_at(&place, &lost, Use::Free);
+    let engine = place.worker("worker-1");
+    engine.pin(&[v0()]);
+    until("the pin is told coming", || {
+        pinned(&place, &v0()).contains(&(false, 0))
+    });
+    thread::sleep(Duration::from_secs(3));
+    assert!(
+        pinned(&place, &v0()).iter().all(|(whole, _)| !whole),
+        "never told whole while a segment it reaches has no place: {:?}",
+        pinned(&place, &v0())
+    );
+    record_at(&place, &lost, usage);
+    until(
+        "the pinned layer is told whole once the place is named",
+        || pinned(&place, &v0()).last() == Some(&(true, 0)),
+    );
+    place
+        .record
+        .put("v", 32 * MIB, &["v-0"], Some("v-2"), Some("worker-1"));
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    model.check(&disk);
+}
+
+/// The same pin when the place is never named: it stays COMING, and is
+/// never told whole.
+#[test]
+fn a_pinned_layer_whose_map_reaches_a_segment_never_named_is_never_told_whole() {
+    let place = Place::small();
+    let (_, lost, _) = frozen_then_left(&place);
+    record_at(&place, &lost, Use::Free);
+    let engine = place.worker("worker-1");
+    engine.pin(&[v0()]);
+    until("the pin is told coming", || {
+        pinned(&place, &v0()).contains(&(false, 0))
+    });
+    thread::sleep(Duration::from_secs(5));
+    assert_eq!(
+        pinned(&place, &v0()),
+        vec![(false, 0)],
+        "told coming once, and never whole"
+    );
+}
+
+/// A point's state copy kept across a restart is claimed by its pin with
+/// the pool gone: told whole, fetched from here as it was kept, and the
+/// copy no pin claims goes.
+#[test]
+fn a_state_copy_kept_across_a_restart_is_claimed_by_its_pin_without_a_fetch() {
+    let place = Place::small();
+    copies_left(&place);
+    let state = pattern(71, 3 * MIB as usize + 5);
+    let pool = Going::new(Arc::clone(&place.pool));
+    let engine = place.worker_on("worker-1", Arc::clone(&pool) as Arc<dyn PoolIo>);
+    engine.conversation_began();
+    pool.gone.store(true, Ordering::SeqCst);
+    let reads = pool.reads.load(Ordering::SeqCst);
+    let before = pinned(&place, &pinned_state()).len();
+    engine.pin(std::slice::from_ref(&pinned_state()));
+    told_whole_after(&place, &pinned_state(), before);
+    until("the copy no pin claimed goes", || {
+        files(&pinned_memory_dir(&place, "worker-1")).is_empty()
+    });
+    let (fetched, _) = engine
+        .fetch_state_seeing(&point(), true)
+        .expect("fetched from the copy kept");
+    assert!(fetched == state, "the copy kept is the state");
+    assert_eq!(
+        pool.reads.load(Ordering::SeqCst),
+        reads,
+        "claimed, nothing is fetched again"
+    );
+    assert_eq!(files(&pinned_states_dir(&place, "worker-1")).len(), 1);
+}
+
+/// v-0 pinned whole on worker-1, which restarts. Pinned again, it is told
+/// whole from the chunks kept here: opening it reads its segments' headers
+/// from the pool, and none of its chunks; or, its chunks made room of before
+/// the pin comes again, they are fetched again. Either way it then reads as
+/// written with the pool gone.
+fn pinned_again_after_a_restart(room_made: bool) {
+    let place = Place::small();
+    let model = written_and_whole(&place);
+    let engine = place.worker("worker-1");
+    engine.pin(&[v0()]);
+    until("the pinned layer is told whole", || {
+        pinned(&place, &v0()).last() == Some(&(true, 0))
+    });
+    engine.stop();
+    drop(engine);
+    let pool = Going::new(Arc::clone(&place.pool));
+    let engine = place.worker_on("worker-1", Arc::clone(&pool) as Arc<dyn PoolIo>);
+    engine.conversation_began();
+    if room_made {
+        let total = 1 << 40;
+        engine.room_seen(0, 0, total);
+        engine.make_room(u64::MAX);
+        engine.room_seen(total, 0, total);
+    }
+    let bytes = pool.bytes.load(Ordering::SeqCst);
+    let before = pinned(&place, &v0()).len();
+    engine.pin(&[v0()]);
+    told_whole_after(&place, &v0(), before);
+    let read = pool.bytes.load(Ordering::SeqCst) - bytes;
+    match room_made {
+        true => assert!(
+            read >= SIZE / 2,
+            "made room of, it is fetched again: {read}"
+        ),
+        false => assert!(read < MIB, "kept, only headers are read: {read}"),
+    }
+    pool.gone.store(true, Ordering::SeqCst);
+    place
+        .record
+        .put("v", SIZE, &["v-0"], None, Some("worker-1"));
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    model.check(&disk);
+}
+
+#[test]
+fn a_pinned_layer_whose_chunks_were_kept_across_a_restart_is_whole_again_without_a_fetch() {
+    pinned_again_after_a_restart(false);
+}
+
+#[test]
+fn a_pinned_layer_whose_chunks_were_made_room_of_after_a_restart_is_fetched_whole_again() {
+    pinned_again_after_a_restart(true);
 }

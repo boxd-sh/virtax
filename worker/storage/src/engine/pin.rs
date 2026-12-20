@@ -39,6 +39,9 @@ impl Said {
 pub(super) struct Pins {
     layers: Mutex<HashMap<AnyLayer, Option<Said>>>,
     changed: Condvar,
+    /// The pinned disk layers said to lack places their maps reach: warned
+    /// of once, until they are whole.
+    holed: Mutex<BTreeSet<LayerName>>,
 }
 
 impl Pins {
@@ -154,9 +157,9 @@ impl Engine {
     /// what it had here.
     fn whole_still(&self, layer: &AnyLayer) -> bool {
         match layer {
-            AnyLayer::Disk(name) => self
-                .known(name)
-                .is_some_and(|layer| layer.store.chunks_lacking().is_empty()),
+            AnyLayer::Disk(name) => self.known(name).is_some_and(|layer| {
+                layer.store.chunks_lacking().is_empty() && layer.reached_unplaced().is_empty()
+            }),
             AnyLayer::State(point) => self.pinned_state_here(point),
             // Whole until unpinned, or until a bring finds it read wrong:
             // nothing else writes or removes it.
@@ -175,7 +178,7 @@ impl Engine {
         };
         let chunks = layer.store.chunks_lacking();
         if chunks.is_empty() {
-            return Said::WHOLE;
+            return self.whole_unless_holed(name, &layer);
         }
         let chunk = layer.store.chunk_size();
         let want = chunks.len() as u64 * chunk;
@@ -198,9 +201,32 @@ impl Engine {
             }
         }
         match layer.store.chunks_lacking().is_empty() {
-            true => Said::WHOLE,
+            true => self.whole_unless_holed(name, &layer),
             false => lacking,
         }
+    }
+
+    /// Whole, for pinned layer `name` whose every chunk with a place is
+    /// here; unless its map reaches a segment with no place.
+    fn whole_unless_holed(&self, name: &LayerName, layer: &Layer) -> Said {
+        // Chunks are lacking only of segments the layer has places for. One
+        // its map reaches with none (a layer opened warned, a view behind)
+        // is not here, and could not be read: not whole until a later
+        // answer names it, which the next turn's open learns.
+        let holes = layer.reached_unplaced();
+        let mut holed = self
+            .pins
+            .holed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if holes.is_empty() {
+            holed.remove(name);
+            return Said::WHOLE;
+        }
+        if holed.insert(name.clone()) {
+            tracing::warn!(layer = %name, segments = ?holes, "a pinned layer's map reaches segments no place the worker answers holds: it is not whole here until an answer names them");
+        }
+        Said::COMING
     }
 
     /// The pinned layer `name`, open here: whole in the pool, read from the
