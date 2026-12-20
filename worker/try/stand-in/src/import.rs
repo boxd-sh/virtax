@@ -204,6 +204,17 @@ impl engine::Cluster for RecordCluster {
         }
     }
 
+    fn place(&self, on: &engine::PoolName, at: u64) -> Result<Vec<engine::Segment>, String> {
+        let on = PoolVolumeName::from(on.as_str());
+        let segments = self.0.read(|record| record.at_place(&on, at));
+        let to = virtax_storage::answered::To::Place(virtax_storage::PlaceAnswer { segments });
+        match virtax_storage::place_answer(to) {
+            Ok(Some(segments)) => Ok(segments),
+            Ok(None) => Err(String::from("no answer of who holds the place")),
+            Err(unreadable) => Err(unreadable.to_string()),
+        }
+    }
+
     fn tell(&self, told: engine::Told) {
         let change = match told {
             engine::Told::Frozen { volume, live } => Change::Frozen {

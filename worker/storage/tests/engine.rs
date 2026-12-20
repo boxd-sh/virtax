@@ -31,6 +31,10 @@ struct State {
     /// Set by a test: a segment asked for is answered only once it is let
     /// go, as a worker slow to answer would.
     grants_held: bool,
+    /// Set by a test: how many loans are lent before one waits, as a worker
+    /// slow to answer would leave a push to place what a copy began; none,
+    /// every loan is answered at once.
+    lends_before_held: Option<usize>,
 }
 
 impl State {
@@ -96,6 +100,7 @@ impl Record {
                 agreed_at_freeze: std::collections::VecDeque::new(),
                 kept: 0,
                 grants_held: false,
+                lends_before_held: None,
             })),
         }
     }
@@ -254,6 +259,20 @@ impl Cluster for View {
     }
 
     fn lend(&self, layer: AnyLayer, count: u32, returns: u32) -> Vec<Segment> {
+        loop {
+            let mut state = self.record.state.lock().expect("record");
+            match state.lends_before_held {
+                Some(0) => {
+                    drop(state);
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Some(left) => {
+                    state.lends_before_held = Some(left - 1);
+                    break;
+                }
+                None => break,
+            }
+        }
         let mut state = self.record.state.lock().expect("record");
         let lendable = state.writes_of_an_existing_disk(&layer) && count > 0 && count <= returns;
         if !lendable || state.free() < count as usize {
@@ -305,6 +324,17 @@ impl Cluster for View {
             .segments
             .iter()
             .filter(|segment| segment.layer() == Some(&wanted))
+            .cloned()
+            .collect())
+    }
+
+    fn place(&self, on: &PoolName, at: u64) -> Result<Vec<Segment>, String> {
+        let state = self.record.state.lock().expect("record");
+        Ok(state
+            .segments
+            .iter()
+            .filter(|segment| segment.on == *on && segment.at == at)
+            .filter(|segment| segment.usage != Use::Free)
             .cloned()
             .collect())
     }
@@ -1044,6 +1074,11 @@ impl Model {
 
     fn write(&mut self, disk: &Disk, at: u64, data: &[u8]) {
         disk.write(at, data).expect("a write");
+        self.bytes[at as usize..at as usize + data.len()].copy_from_slice(data);
+    }
+
+    /// Records `data` written at `at` by another, straight to the disk.
+    fn wrote(&mut self, at: u64, data: &[u8]) {
         self.bytes[at as usize..at as usize + data.len()].copy_from_slice(data);
     }
 
@@ -4500,6 +4535,10 @@ impl Cluster for LosingGivenBack {
         self.inner.state(point)
     }
 
+    fn place(&self, on: &PoolName, at: u64) -> Result<Vec<Segment>, String> {
+        self.inner.place(on, at)
+    }
+
     fn tell(&self, told: Told) {
         if matches!(told, Told::GivenBack { .. }) && self.losing.load(Ordering::Acquire) {
             self.lost.fetch_add(1, Ordering::AcqRel);
@@ -4588,6 +4627,9 @@ fn a_segment_given_back_whose_tell_was_lost_is_given_back_again_after_a_restart(
 
 #[path = "engine/bound.rs"]
 mod bound;
+
+#[path = "engine/reused.rs"]
+mod reused;
 struct CrashingAtFrozen {
     inner: Arc<View>,
     armed: Arc<AtomicBool>,
@@ -4611,6 +4653,10 @@ impl Cluster for CrashingAtFrozen {
 
     fn state(&self, point: &PointId) -> Result<Vec<Segment>, Asking<NoSuchPoint>> {
         self.inner.state(point)
+    }
+
+    fn place(&self, on: &PoolName, at: u64) -> Result<Vec<Segment>, String> {
+        self.inner.place(on, at)
     }
 
     fn tell(&self, told: Told) {
@@ -4920,6 +4966,10 @@ impl Cluster for SilentAfterCrash {
 
     fn state(&self, point: &PointId) -> Result<Vec<Segment>, Asking<NoSuchPoint>> {
         self.inner.state(point)
+    }
+
+    fn place(&self, on: &PoolName, at: u64) -> Result<Vec<Segment>, String> {
+        self.inner.place(on, at)
     }
 
     fn tell(&self, told: Told) {
@@ -5432,6 +5482,10 @@ impl Cluster for Watching {
         self.inner.state(point)
     }
 
+    fn place(&self, on: &PoolName, at: u64) -> Result<Vec<Segment>, String> {
+        self.inner.place(on, at)
+    }
+
     fn tell(&self, told: Told) {
         self.inner.tell(told);
     }
@@ -5508,6 +5562,10 @@ impl Cluster for Noting {
 
     fn state(&self, point: &PointId) -> Result<Vec<Segment>, Asking<NoSuchPoint>> {
         self.inner.state(point)
+    }
+
+    fn place(&self, on: &PoolName, at: u64) -> Result<Vec<Segment>, String> {
+        self.inner.place(on, at)
     }
 
     fn tell(&self, told: Told) {
@@ -6351,6 +6409,10 @@ impl Cluster for SlowWhole {
 
     fn state(&self, point: &PointId) -> Result<Vec<Segment>, Asking<NoSuchPoint>> {
         self.inner.state(point)
+    }
+
+    fn place(&self, on: &PoolName, at: u64) -> Result<Vec<Segment>, String> {
+        self.inner.place(on, at)
     }
 
     fn tell(&self, told: Told) {

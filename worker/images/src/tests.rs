@@ -379,6 +379,24 @@ mod made {
         fn whole(&self, layer: &LayerName) {
             self.whole.lock().expect("not poisoned").push(layer.clone());
         }
+
+        fn place(&self, on: &PoolName, at: u64) -> Result<Vec<Segment>, String> {
+            Ok(self
+                .granted
+                .lock()
+                .expect("not poisoned")
+                .iter()
+                .filter(|granted| granted.on == *on && granted.at == at)
+                .map(|granted| Segment {
+                    on: granted.on.clone(),
+                    at: granted.at,
+                    usage: engine::Use::Held {
+                        by: NodeName::from(NODE),
+                        layer: engine::AnyLayer::Disk(LayerName::from("made")),
+                    },
+                })
+                .collect())
+        }
     }
 
     struct Over {
@@ -440,6 +458,10 @@ mod made {
             }))
         }
 
+        fn place(&self, _on: &PoolName, _at: u64) -> Result<Vec<Segment>, String> {
+            Err(String::from("a frozen volume takes no writes"))
+        }
+
         fn tell(&self, _told: engine::Told) {}
     }
 
@@ -473,6 +495,24 @@ mod made {
 
         fn wanted(&self) -> bool {
             !self.removed.load(Ordering::Acquire)
+        }
+
+        fn place(&self, on: &PoolName, at: u64) -> Result<Vec<Segment>, String> {
+            Ok(self
+                .granted
+                .lock()
+                .expect("not poisoned")
+                .iter()
+                .filter(|granted| granted.on == *on && granted.at == at)
+                .map(|granted| Segment {
+                    on: granted.on.clone(),
+                    at: granted.at,
+                    usage: engine::Use::Held {
+                        by: NodeName::from(NODE),
+                        layer: engine::AnyLayer::Disk(LayerName::from("made")),
+                    },
+                })
+                .collect())
         }
     }
 

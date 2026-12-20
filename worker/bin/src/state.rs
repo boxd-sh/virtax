@@ -1293,6 +1293,34 @@ impl State {
         }
     }
 
+    /// Every layer, layer of memory and point's state this state has at
+    /// `on:at`, held or sealed, as its storage server reads a segment.
+    pub fn at_place(&self, on: &PoolVolumeName, at: u64) -> Vec<wire::Segment> {
+        let here = |placed: &&Placed| placed.on == *on && placed.at == at;
+        let disks = self.layers.iter().flat_map(|(name, layer)| {
+            layer
+                .segments
+                .iter()
+                .filter(here)
+                .map(|placed| segment(placed, wire_disk(name), layer.is_whole()))
+        });
+        let memory = self.memory.iter().flat_map(|(name, layer)| {
+            layer
+                .segments
+                .iter()
+                .filter(here)
+                .map(|placed| segment(placed, wire_memory(name), layer.whole))
+        });
+        let points = self.points.iter().flat_map(|(point, found)| {
+            found
+                .segments
+                .iter()
+                .filter(here)
+                .map(|placed| segment(placed, wire_state(point), found.kept_in_pool))
+        });
+        disks.chain(memory).chain(points).collect()
+    }
+
     pub fn state_segments(&self, point: &PointId) -> Result<Vec<wire::Segment>, Refused> {
         let found = self
             .points
@@ -2566,5 +2594,62 @@ mod tests {
         let kept: Image = serde_json::from_str(&serde_json::to_string(&arm).unwrap()).unwrap();
         assert_eq!(kept, arm);
         assert_eq!(kept.architecture(), virtax_images::Architecture::Arm64);
+    }
+
+    /// Who holds a place is answered by the place, for an image's layer
+    /// being made as for any other: held by its node, sealed once whole,
+    /// and nothing where no layer is.
+    #[test]
+    fn a_place_is_answered_for_an_image_layer_being_made_and_for_a_layer_of_memory() {
+        let mut state = State::new(64 * MIB, Vec::new());
+        let on = PoolVolumeName::from("storage-1");
+        let placed = |at: u64| Placed {
+            on: on.clone(),
+            at,
+            by: NodeName::from("worker-1"),
+        };
+        state.layers.insert(
+            LayerName::from("an-image"),
+            Layer {
+                is: LayerIs::Frozen { whole: false },
+                segments: vec![placed(0)],
+            },
+        );
+        state.memory.insert(
+            MemoryLayerName::from("point-a"),
+            MemoryLayer {
+                size: MIB,
+                segments: vec![placed(64 * MIB)],
+                whole: true,
+                here: BTreeSet::new(),
+            },
+        );
+        let held = state.at_place(&on, 0);
+        assert_eq!(
+            held,
+            vec![segment(
+                &placed(0),
+                wire_disk(&LayerName::from("an-image")),
+                false
+            )]
+        );
+        assert!(matches!(
+            &held[0].r#use,
+            Some(wire::segment::Use::Held(held)) if held.by == "worker-1"
+        ));
+        let sealed = state.at_place(&on, 64 * MIB);
+        assert!(matches!(
+            &sealed[..],
+            [wire::Segment {
+                r#use: Some(wire::segment::Use::Sealed(_)),
+                ..
+            }]
+        ));
+        assert!(state.at_place(&on, 128 * MIB).is_empty());
+        assert!(
+            state
+                .at_place(&PoolVolumeName::from("storage-2"), 0)
+                .is_empty()
+        );
     }
 }

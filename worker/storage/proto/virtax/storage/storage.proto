@@ -135,6 +135,21 @@ message AskState {
 // answers PoolFull: no answer, and the storage server goes on as before.
 message AskRoom {}
 
+// Who holds a place of the pool, as the record has it with the grants of
+// this worker on their way: asked where a put there was refused, before
+// what is there is written over. A worker of a build before answers
+// PoolFull: not known.
+message AskPlace {
+  string on = 1;
+  uint64 at = 2;
+}
+
+// Every layer, layer of memory or point's state the record has at the
+// place, held or sealed: none when the place is no one's.
+message PlaceAnswer {
+  repeated Segment segments = 1;
+}
+
 message RoomAnswer {
   uint64 free = 1;
   uint64 kept = 2;
@@ -148,6 +163,7 @@ message Asked {
     AskLayer layer = 4;
     AskState state = 5;
     AskRoom room = 6;
+    AskPlace place = 7;
   }
 }
 
@@ -421,6 +437,7 @@ message Answered {
     NoSuchPoint missing_point = 9;
     SegmentsAnswer lent = 10;
     RoomAnswer room = 11;
+    PlaceAnswer place = 12;
   }
 }
 
