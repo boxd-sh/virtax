@@ -882,6 +882,9 @@ struct WritesHeld {
     pool: Arc<dyn PoolIo>,
     held: Mutex<Option<Vec<HeldWrite>>>,
     failing: AtomicBool,
+    /// Writes at the start of a segment this large pass, held never: a
+    /// segment's header, written as it is granted. 0: none pass.
+    passes_headers_of: AtomicU64,
 }
 
 impl WritesHeld {
@@ -890,6 +893,7 @@ impl WritesHeld {
             pool,
             held: Mutex::new(Some(Vec::new())),
             failing: AtomicBool::new(false),
+            passes_headers_of: AtomicU64::new(0),
         }
     }
 
@@ -903,6 +907,34 @@ impl WritesHeld {
     /// How many writes it holds now.
     fn holds(&self) -> usize {
         self.held.lock().expect("held").as_ref().map_or(0, Vec::len)
+    }
+
+    /// Fails the first write it holds, holding the others still.
+    fn fail_one(&self) {
+        let first = self
+            .held
+            .lock()
+            .expect("held")
+            .as_mut()
+            .filter(|held| !held.is_empty())
+            .map(|held| held.remove(0));
+        if let Some((_, _, done)) = first {
+            done(Err(PoolFailure(String::from("the pool fails this write"))));
+        }
+    }
+
+    /// Lets the first write it holds land, holding the others still.
+    fn let_one_go(&self) {
+        let first = self
+            .held
+            .lock()
+            .expect("held")
+            .as_mut()
+            .filter(|held| !held.is_empty())
+            .map(|held| held.remove(0));
+        if let Some((at, data, done)) = first {
+            self.pool.write_then(at, data, done);
+        }
     }
 
     fn let_go(&self) {
@@ -966,6 +998,11 @@ impl PoolIo for WritesHeld {
     fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone) {
         if self.failing.load(Ordering::SeqCst) {
             done(Err(PoolFailure(String::from("the pool fails every write"))));
+            return;
+        }
+        let segment = self.passes_headers_of.load(Ordering::SeqCst);
+        if segment > 0 && at.is_multiple_of(segment) {
+            self.pool.write_then(at, data, done);
             return;
         }
         let mut held = self.held.lock().expect("held");
@@ -7866,4 +7903,104 @@ fn a_volume_whose_record_is_gone_is_let_go_only_once_no_write_of_it_is_on_its_wa
         "nothing of it is frozen"
     );
     gated.let_go();
+}
+
+/// A save of a layer of memory one of whose writes to the pool fails ends
+/// that try only once every other write of it has answered: nothing of the
+/// failed try is left on its way while the save tries again (or, out of
+/// tries, gives its places up). Its next try writes nothing before then.
+#[test]
+fn a_save_whose_write_fails_writes_nothing_again_until_every_write_of_its_try_has_answered() {
+    let place = Place::small();
+    let gated = Arc::new(WritesHeld::new(place.base()));
+    gated
+        .passes_headers_of
+        .store(place.segment, Ordering::SeqCst);
+    let engine = place.worker_on("worker-0", Arc::clone(&gated) as Arc<dyn PoolIo>);
+    let size = 8 * MIB;
+    let source = Source {
+        pages: vec![Pages {
+            from: Bytes(0),
+            size: Bytes(size),
+        }],
+        memory: pattern(93, size as usize),
+        fail_after: None,
+        reads: AtomicU64::new(0),
+    };
+    let layer = MemoryLayerName::try_from("point-failing").expect("a name");
+    let saving = {
+        let engine = Arc::clone(&engine);
+        std::thread::spawn(move || engine.save_memory(&layer, &source))
+    };
+    let until = Instant::now() + Duration::from_secs(10);
+    let mut held = 0;
+    loop {
+        std::thread::sleep(Duration::from_millis(100));
+        let now = gated.holds();
+        if now >= 2 && now == held {
+            break;
+        }
+        held = now;
+        assert!(Instant::now() < until, "the save has writes on their way");
+    }
+    gated.fail_one();
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        gated.holds(),
+        held - 1,
+        "the save wrote again while writes of its failed try were on their way"
+    );
+    assert!(!saving.is_finished());
+    gated.let_go();
+    saving
+        .join()
+        .expect("the save ran")
+        .expect("the next try saves the layer");
+}
+
+/// A save stopped with writes of it on their way returns only once every one
+/// has answered.
+#[test]
+fn a_stopped_save_returns_only_once_every_write_it_issued_has_answered() {
+    let place = Place::small();
+    let gated = Arc::new(WritesHeld::new(place.base()));
+    gated
+        .passes_headers_of
+        .store(place.segment, Ordering::SeqCst);
+    let engine = place.worker_on("worker-0", Arc::clone(&gated) as Arc<dyn PoolIo>);
+    let size = 32 * MIB;
+    let source = Source {
+        pages: vec![Pages {
+            from: Bytes(0),
+            size: Bytes(size),
+        }],
+        memory: pattern(94, size as usize),
+        fail_after: None,
+        reads: AtomicU64::new(0),
+    };
+    let layer = MemoryLayerName::try_from("point-stopped").expect("a name");
+    let saving = {
+        let engine = Arc::clone(&engine);
+        std::thread::spawn(move || engine.save_memory(&layer, &source))
+    };
+    let until = Instant::now() + Duration::from_secs(10);
+    let mut held = 0;
+    loop {
+        std::thread::sleep(Duration::from_millis(100));
+        let now = gated.holds();
+        if now >= 2 && now == held {
+            break;
+        }
+        held = now;
+        assert!(Instant::now() < until, "the save has writes on their way");
+    }
+    engine.stop_within(Duration::from_millis(100));
+    gated.let_one_go();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        !saving.is_finished(),
+        "the stopped save returned with writes of it on their way"
+    );
+    gated.let_go();
+    assert!(saving.join().expect("the save ran").is_err());
 }

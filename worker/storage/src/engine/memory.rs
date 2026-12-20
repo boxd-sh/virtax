@@ -396,6 +396,11 @@ impl Engine {
         Ok((header, index))
     }
 
+    /// One try of a save. Whatever way it ends, every write it issued has
+    /// answered first: the layer's places are given back only after it (by
+    /// the cluster once this storage server no longer tells the layer kept,
+    /// or by the worker for a point no one finishes), and nothing of the try
+    /// reaches the pool then.
     fn save_memory_once(
         &self,
         layer: &MemoryLayerName,
@@ -498,18 +503,19 @@ impl Engine {
         };
         self.shared.tell(saving(resumed * PIECE));
         let mut told_at = Instant::now();
-        for piece in resumed..pieces {
-            let len = runs.piece_len(piece);
-            let waited = Instant::now();
-            let mut data = pieces_held
-                .take(len as usize, &stopped)
-                .ok_or(EngineError::Stopped)?;
-            buffers += waited.elapsed();
-            let reading = Instant::now();
-            let read =
-                runs.parts(piece * PIECE, len)
-                    .into_iter()
-                    .try_for_each(|(from, offset, part)| {
+        // Every write issued is answered before the try returns, whatever
+        // way it ends: nothing of it is on its way once it has.
+        let mut written = || -> Result<(), EngineError> {
+            for piece in resumed..pieces {
+                let len = runs.piece_len(piece);
+                let waited = Instant::now();
+                let mut data = pieces_held
+                    .take(len as usize, &stopped)
+                    .ok_or(EngineError::Stopped)?;
+                buffers += waited.elapsed();
+                let reading = Instant::now();
+                let read = runs.parts(piece * PIECE, len).into_iter().try_for_each(
+                    |(from, offset, part)| {
                         source
                             .read(from, &mut data[offset..offset + part])
                             .map_err(|source| EngineError::Io {
@@ -518,72 +524,76 @@ impl Engine {
                                 ),
                                 source,
                             })
-                    });
-            module += reading.elapsed();
-            if let Err(error) = read {
-                pieces_held.give(data);
-                return Err(error);
-            }
-            crcs[piece as usize] = data_crc(&data);
-            let data = bytes::Bytes::from(data);
-            let mut offset = 0usize;
-            let mut issued = Ok(());
-            for (ordinal, within, span) in layout.spans(data_at + piece * PIECE, len) {
-                let Some(place) = places.get(&ordinal) else {
-                    issued = Err(EngineError::Invalid(format!(
-                        "no segment {ordinal} for {any}"
-                    )));
-                    break;
-                };
-                let (sender, shared) = (sender.clone(), Arc::clone(&self.shared));
-                place.pool.write_bytes_then(
-                    place.at + within,
-                    data.slice(offset..offset + span as usize),
-                    Box::new(move |written| {
-                        let _ = sender.send(written);
-                        shared.pieces.nudge();
-                    }),
+                    },
                 );
-                offset += span as usize;
-                in_flight += 1;
-            }
-            pieces_held.lend(data);
-            issued?;
-            let waited = Instant::now();
-            while in_flight >= in_flight_most {
-                receiver.recv().map_err(|_| EngineError::Stopped)??;
-                in_flight -= 1;
-            }
-            pool += waited.elapsed();
-            if told_at.elapsed() >= SAVING_EVERY {
-                told_at = Instant::now();
-                self.shared
-                    .tell(saving((piece + 1).saturating_sub(in_flight as u64) * PIECE));
-            }
-            since_flush += len;
-            if since_flush >= flush_every {
-                let waited = Instant::now();
-                while in_flight > 0 {
-                    receiver.recv().map_err(|_| EngineError::Stopped)??;
-                    in_flight -= 1;
+                module += reading.elapsed();
+                if let Err(error) = read {
+                    pieces_held.give(data);
+                    return Err(error);
                 }
-                flush_all(&places.values().collect::<Vec<_>>(), mark)?;
+                crcs[piece as usize] = data_crc(&data);
+                let data = bytes::Bytes::from(data);
+                let mut offset = 0usize;
+                let mut issued = Ok(());
+                for (ordinal, within, span) in layout.spans(data_at + piece * PIECE, len) {
+                    let Some(place) = places.get(&ordinal) else {
+                        issued = Err(EngineError::Invalid(format!(
+                            "no segment {ordinal} for {any}"
+                        )));
+                        break;
+                    };
+                    let (sender, shared) = (sender.clone(), Arc::clone(&self.shared));
+                    place.pool.write_bytes_then(
+                        place.at + within,
+                        data.slice(offset..offset + span as usize),
+                        Box::new(move |written| {
+                            let _ = sender.send(written);
+                            shared.pieces.nudge();
+                        }),
+                    );
+                    offset += span as usize;
+                    in_flight += 1;
+                }
+                pieces_held.lend(data);
+                issued?;
+                let waited = Instant::now();
+                while in_flight >= in_flight_most {
+                    one_answer(&receiver, &mut in_flight)?;
+                }
                 pool += waited.elapsed();
-                mark = self.shared.pools.mark();
-                since_flush = 0;
-                self.save_saving(layer, sum, (piece + 1) * PIECE, &places)?;
+                if told_at.elapsed() >= SAVING_EVERY {
+                    told_at = Instant::now();
+                    self.shared
+                        .tell(saving((piece + 1).saturating_sub(in_flight as u64) * PIECE));
+                }
+                since_flush += len;
+                if since_flush >= flush_every {
+                    let waited = Instant::now();
+                    while in_flight > 0 {
+                        one_answer(&receiver, &mut in_flight)?;
+                    }
+                    flush_all(&places.values().collect::<Vec<_>>(), mark)?;
+                    pool += waited.elapsed();
+                    mark = self.shared.pools.mark();
+                    since_flush = 0;
+                    self.save_saving(layer, sum, (piece + 1) * PIECE, &places)?;
+                }
+                if self.shared.is_stopped() {
+                    return Err(EngineError::Stopped);
+                }
             }
-            if self.shared.is_stopped() {
-                return Err(EngineError::Stopped);
+            let waited = Instant::now();
+            while in_flight > 0 {
+                one_answer(&receiver, &mut in_flight)?;
             }
+            flush_all(&places.values().collect::<Vec<_>>(), mark)?;
+            pool += waited.elapsed();
+            Ok(())
+        };
+        if let Err(error) = written() {
+            let _ = super::place::every_answer(&receiver, in_flight);
+            return Err(error);
         }
-        let waited = Instant::now();
-        while in_flight > 0 {
-            receiver.recv().map_err(|_| EngineError::Stopped)??;
-            in_flight -= 1;
-        }
-        flush_all(&places.values().collect::<Vec<_>>(), mark)?;
-        pool += waited.elapsed();
         let mark = self.shared.pools.mark();
         let index = MemoryIndex {
             tag: tag(layer.as_str()),
@@ -1052,6 +1062,23 @@ impl Engine {
             Err(error) => {
                 tracing::warn!(%layer, file = %file.display(), %error, "an unpinned layer of memory's copy was not removed")
             }
+        }
+    }
+}
+
+/// Takes the answer of one write of a save on its way: counted as answered
+/// before its failure is said, so that what is left to drain is right.
+fn one_answer(
+    receiver: &mpsc::Receiver<Result<(), super::pool::PoolFailure>>,
+    in_flight: &mut usize,
+) -> Result<(), EngineError> {
+    let answer = receiver.recv();
+    *in_flight -= 1;
+    match answer {
+        Ok(answered) => answered.map_err(EngineError::from),
+        Err(_) => {
+            *in_flight = 0;
+            Err(EngineError::Stopped)
         }
     }
 }

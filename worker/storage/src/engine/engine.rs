@@ -934,10 +934,14 @@ impl Engine {
         let shared = Arc::clone(&self.shared);
         let pushed = Arc::clone(layer);
         layer.push_began();
-        self.shared
+        let started = self
+            .shared
             .spawn(format!("virtax-push-{}", layer.name), move || {
                 virtax_pool::in_background(|| push(&shared, &pushed));
             });
+        if !started {
+            layer.push_never_began();
+        }
         if layer.phase() == Phase::Live {
             let shared = Arc::clone(&self.shared);
             let cleaned = Arc::clone(layer);

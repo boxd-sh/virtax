@@ -24,6 +24,9 @@ impl Engine {
     /// to the pool: every push thread of theirs returned, and every place
     /// they hold let go of by its pool (a bucket's puts of it settled). Not
     /// within `within`, it fails and lets nothing go: the places stay held.
+    /// A bucket's patience with a put on its way (150 s) can outlast
+    /// `within` (60 s from the worker's order): the let-go then fails and
+    /// holds the places, rightly, and says so, until it is ordered again.
     pub fn let_go_removed(
         &self,
         volume: &VolumeName,

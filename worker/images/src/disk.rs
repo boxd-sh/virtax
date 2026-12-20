@@ -93,8 +93,12 @@ pub struct Made {
     pub says: Option<ImageSays>,
     pub size: u64,
     pub data: u64,
-    /// Whether every write of the make ended: nothing of it is still on its
-    /// way to the pool.
+    /// Whether every thread of the make ended: no write of it waits for a
+    /// block pool's answer. A bucket's put the make gave up on may still
+    /// land after, and that is harmless: it carries its condition (on the
+    /// object's tag, or that there is none) and the writing's own header, so
+    /// once another holder has written the place it is refused, and if it
+    /// lands first, that holder's first write finds a life before it.
     pub settled: bool,
 }
 
