@@ -96,6 +96,19 @@ impl Cluster for View {
             .collect())
     }
 
+    fn place(&self, on: &PoolName, at: u64) -> Result<Vec<Segment>, String> {
+        Ok(self
+            .0
+            .segments
+            .lock()
+            .expect("record")
+            .iter()
+            .filter(|segment| segment.on == *on && segment.at == at)
+            .filter(|segment| segment.usage != Use::Free)
+            .cloned()
+            .collect())
+    }
+
     fn tell(&self, told: Told) {
         let sealed = match &told {
             Told::Whole { layer, .. } => Some(layer.clone()),

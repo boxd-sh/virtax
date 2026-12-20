@@ -30,7 +30,7 @@ pub use cluster::{
 };
 pub use disk::{Chunks, Disk};
 pub use engine::{
-    DropFor, Engine, Followed, InUse, Marks, Refused, Released, STOP_WAITS_MOST, Tail,
+    DropFor, Engine, Followed, InUse, Marks, Refused, Released, STOP_WAITS_MOST, Tail, holding,
 };
 pub use import::Imported;
 pub use layer::NewestCheckpoint;

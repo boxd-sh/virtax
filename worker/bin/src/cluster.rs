@@ -81,6 +81,12 @@ pub trait Cluster: Send + Sync + 'static {
     /// agreed state does not hold yet: what an answer to the storage server
     /// adds to [`Cluster::state`], so that it never misses a place of a layer
     /// whose only trace is a grant still on its way.
+    /// The layer this worker granted `on:at` to that the agreed state does
+    /// not hold yet, as [`Cluster::granted_to`] has it by layer.
+    fn granted_at(&self, _on: &crate::names::PoolVolumeName, _at: u64) -> Option<AnyLayer> {
+        None
+    }
+
     fn granted_to(&self, _layer: &AnyLayer) -> Vec<crate::state::Placed> {
         Vec::new()
     }

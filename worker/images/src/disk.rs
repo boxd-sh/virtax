@@ -76,6 +76,15 @@ pub trait ClusterHooks: Send + Sync {
     fn wanted(&self) -> bool {
         true
     }
+
+    /// Every segment the record has at `on:at`, held or sealed, with the
+    /// making node's grants still on their way: what a put refused there asks,
+    /// before what an earlier life left there is written over.
+    ///
+    /// # Errors
+    ///
+    /// Why it could not be known.
+    fn place(&self, on: &PoolName, at: u64) -> Result<Vec<Segment>, String>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,19 +148,37 @@ pub fn make(
     if !hooks.wanted() {
         return Err(MakeError::NotWanted { settled: true });
     }
+    let cluster = Arc::new(Hooked {
+        layer: layer.clone(),
+        node: making.node.clone(),
+        hooks: Arc::clone(&hooks),
+    });
+    let _made_here = MadeHere::begin(layer);
     let engine = Arc::new(Engine::new(EngineConfig {
         node: making.node.clone(),
         local: scratch.path().join("engine"),
         pools: making.pools.clone(),
         chunk: engine::CHUNK,
         segment: engine::SEGMENT,
-        cluster: Arc::new(Hooked {
-            layer: layer.clone(),
-            node: making.node.clone(),
-            hooks: Arc::clone(&hooks),
-        }),
+        cluster: Arc::clone(&cluster) as Arc<dyn engine::Cluster>,
         pieces: engine::PIECES,
     })?);
+    // The pools are this program's, shared by every make at once, and each
+    // engine made puts its own holder on them: the one put here answers for
+    // every layer being made on this node, so that a make's put refused
+    // after another make began is answered as its own.
+    for (name, pool) in making.pools {
+        let (cluster, node, name) = (Arc::clone(&cluster), making.node.clone(), name.clone());
+        pool.held_by(Arc::new(move |at| {
+            engine::holding(
+                cluster.as_ref(),
+                &node,
+                &name,
+                at,
+                &|layer| matches!(layer, AnyLayer::Disk(made) if MadeHere::is(made)),
+            )
+        }));
+    }
     let watching = ended_when_not_wanted(&engine, &hooks);
     let imported = engine.import(layer, &path);
     let watched = watching.done();
@@ -280,6 +307,39 @@ fn length(path: &Path) -> Result<u64, MakeError> {
     Ok(std::fs::metadata(path).map_err(MakeError::Scratch)?.len())
 }
 
+/// The layers being made on this node now, by every make at once.
+static MADE_HERE: std::sync::Mutex<std::collections::BTreeSet<LayerName>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// A layer marked as being made here while its make goes on.
+struct MadeHere(LayerName);
+
+impl MadeHere {
+    fn begin(layer: &LayerName) -> Self {
+        MADE_HERE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(layer.clone());
+        Self(layer.clone())
+    }
+
+    fn is(layer: &LayerName) -> bool {
+        MADE_HERE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(layer)
+    }
+}
+
+impl Drop for MadeHere {
+    fn drop(&mut self) {
+        MADE_HERE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.0);
+    }
+}
+
 struct Hooked {
     layer: LayerName,
     node: NodeName,
@@ -325,6 +385,10 @@ impl engine::Cluster for Hooked {
 
     fn state(&self, _point: &PointId) -> Result<Vec<Segment>, Asking<NoSuchPoint>> {
         Err(unasked("point's state"))
+    }
+
+    fn place(&self, on: &PoolName, at: u64) -> Result<Vec<Segment>, String> {
+        self.hooks.place(on, at)
     }
 
     fn tell(&self, told: Told) {

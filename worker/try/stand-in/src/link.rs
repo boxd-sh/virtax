@@ -322,6 +322,12 @@ pub fn answer(cluster: &Cluster, asked: wire::Asked) -> wire::Answered {
                 }
             }
         }
+        Some(wire::asked::Ask::Place(ask)) => {
+            let on = PoolVolumeName::from(ask.on.as_str());
+            let segments = cluster.read(|record| record.at_place(&on, ask.at));
+            tracing::info!(question, %on, at = ask.at, segments = segments.len(), "answered who holds a place");
+            To::Place(wire::PlaceAnswer { segments })
+        }
         Some(wire::asked::Ask::Room(_)) => To::Room(wire::RoomAnswer {
             free: cluster.read(Record::free_segments),
             kept: 0,

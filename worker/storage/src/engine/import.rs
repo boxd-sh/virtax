@@ -48,6 +48,9 @@ impl Engine {
                 path.display()
             )));
         }
+        // Written by this engine from here: a refused put of its places is
+        // asked of the record as this engine's own until the import ends.
+        let _importing = Importing::begin(&self.importing, layer);
         let fresh = self.fresh_layer(layer)?;
         let mut buffer = vec![0; STEP];
         let mut at = 0u64;
@@ -114,5 +117,36 @@ impl Engine {
             size,
             data,
         })
+    }
+}
+
+/// A layer marked as imported here while it is.
+struct Importing<'a> {
+    importing: &'a std::sync::Mutex<std::collections::BTreeSet<LayerName>>,
+    layer: LayerName,
+}
+
+impl<'a> Importing<'a> {
+    fn begin(
+        importing: &'a std::sync::Mutex<std::collections::BTreeSet<LayerName>>,
+        layer: &LayerName,
+    ) -> Self {
+        importing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(layer.clone());
+        Self {
+            importing,
+            layer: layer.clone(),
+        }
+    }
+}
+
+impl Drop for Importing<'_> {
+    fn drop(&mut self) {
+        self.importing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.layer);
     }
 }

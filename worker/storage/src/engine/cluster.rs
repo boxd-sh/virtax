@@ -323,5 +323,15 @@ pub trait Cluster: Send + Sync {
             "the worker does not say a disk layer's places".to_owned(),
         ))
     }
+
+    /// Every segment the record has at `on:at`, held or sealed, with this
+    /// worker's grants still on their way: none when the place is no one's.
+    /// Asked where a put there is refused, of every kind of layer alike.
+    ///
+    /// # Errors
+    ///
+    /// Why it could not be known: the record out of reach, or a worker of
+    /// a build that does not answer it.
+    fn place(&self, on: &PoolName, at: u64) -> Result<Vec<Segment>, String>;
     fn tell(&self, told: Told);
 }

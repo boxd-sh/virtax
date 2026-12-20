@@ -153,6 +153,10 @@ impl engine::Cluster for Reader {
         Err(Asking::Unanswered("the reader reads no point".into()))
     }
 
+    fn place(&self, _: &engine::PoolName, _: u64) -> Result<Vec<Segment>, String> {
+        Err(String::from("a reader writes nothing"))
+    }
+
     fn tell(&self, _: Told) {}
 }
 
