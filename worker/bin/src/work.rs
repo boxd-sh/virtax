@@ -1075,9 +1075,9 @@ struct Shared<C, P> {
     /// it has not yet made sure of: a TakeOver an earlier run of it ordered
     /// may still land. Nothing is said or promised of their guests meanwhile.
     unsettled: Mutex<BTreeSet<MachineId>>,
-    /// When it was last said that what the storage server holds is not known
-    /// yet, at most once a minute.
-    unsettled_said: Mutex<Option<Instant>>,
+    /// When it was last said, of each machine, that what the storage server
+    /// holds is not known yet: at most once a minute for each.
+    unsettled_said: Mutex<BTreeMap<MachineId, Instant>>,
     /// The machines whose last came straight and which are not yet run here,
     /// nor failed to: a move's run is answered only once each has.
     landing: Landing,
@@ -8150,8 +8150,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         });
         if !sized {
             let mut said = lock(&self.shared.unsettled_said);
-            if said.is_none_or(|at| at.elapsed() >= Duration::from_secs(60)) {
-                *said = Some(Instant::now());
+            if said
+                .get(id)
+                .is_none_or(|at| at.elapsed() >= Duration::from_secs(60))
+            {
+                said.insert(id.clone(), Instant::now());
                 tracing::warn!(%id, "the storage server has not said what it holds since this worker started: a machine on its way here is not said to run or not until it has");
             }
             bail!(
@@ -8182,11 +8185,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         while let Err(not) = self.give_up_disks(&volumes).await {
             tracing::warn!(%id, "the disks of a machine on its way here are not given up yet after this worker started again: nothing is said of it until they are: {not:#}");
         }
-        let took_over = self
-            .parts
-            .link
-            .heard
-            .read(|heard| volumes.iter().any(|volume| heard.warm.contains(volume)));
+        let took_over = self.parts.link.heard.read(|heard| {
+            volumes
+                .iter()
+                .any(|volume| heard.landed_while_giving_up.contains(volume))
+        });
         self.unfollow_disks(&volumes);
         if took_over {
             lock(&self.shared.unopened).insert(
@@ -8327,7 +8330,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         {
             // What came of it is here: it is not one this worker started
             // again without.
-            lock(&self.shared.unsettled).remove(id);
+            if lock(&self.shared.unsettled).remove(id) {
+                runs::opening(&self.shared.runs, id, false);
+            }
             waits = waited;
             mapped = Some(mapping);
             tracing::info!(%id, "the machine was switched here with no point: it is carried on from what came straight");
