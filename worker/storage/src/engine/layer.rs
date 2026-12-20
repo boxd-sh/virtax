@@ -750,9 +750,9 @@ impl Layer {
                 self.trace(|| "copy refused: it would take the waiting write's room".to_owned());
                 return Ok(None);
             }
-            if begun > 0 && copy_for == CopyFor::Cleaning && !self.a_begun_segment_gains(&log) {
+            if begun > 0 && copy_for == CopyFor::Cleaning {
                 self.trace(|| {
-                    "copy refused: ordinary cleaning would begin a segment for no gain".to_owned()
+                    "copy refused: ordinary cleaning begins no segment at a short pool".to_owned()
                 });
                 return Ok(None);
             }
@@ -775,57 +775,27 @@ impl Layer {
         appended.map(|()| Some(moved))
     }
 
-    /// Whether, at a short pool, cleaning not for room may begin a segment:
-    /// only as part of a batch that empties more segments than it begins.
-    /// The batch is counted as `copy_refused_for_the_write` counts it, with no
-    /// write's room to leave: the segments below what is pushed, read least
-    /// first, copied into the end segment's room and one segment more.
+    /// Whether ordinary cleaning's first step of `step` bytes (its data and
+    /// its batch's headers) would begin a segment with no place at a short
+    /// pool, which it never does (see `relocate_step`): a pass that would only
+    /// be refused reads nothing.
     ///
-    /// This is what closes the chain of makings of room (see `victim`): each
-    /// making of room copies each of a fixed set at most once and ends with
-    /// its write landed, the tail lent, or an honest wait; what opens the next
-    /// one, with the guest writing nothing, is a segment begun outside it.
-    /// A segment ordinary cleaning begins at a short pool empties two or more,
-    /// so the segments the layer holds strictly fall with each, and with the
-    /// guest quiet the chain is finite by that count. Copies that fit in the
-    /// end segment's room begin nothing, and stay allowed.
-    fn a_begun_segment_gains(&self, log: &Log) -> bool {
-        let segment = self.store.segment_size();
-        let left = (log.end / segment + 1) * segment - log.end;
-        let room = left + segment;
-        let before = self.store.ordinal(log.pushed.min(log.end));
-        let mut read: Vec<u64> = self
-            .map
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .live()
-            .range(..before)
-            .map(|(_, bytes)| copied_bytes(*bytes))
-            .collect();
-        read.sort_unstable();
-        let mut batch = 0u64;
-        let mut emptied = 0u64;
-        for bytes in read {
-            if batch + bytes > room {
-                break;
-            }
-            batch += bytes;
-            emptied += 1;
-        }
-        emptied > u64::from(batch > left)
-    }
-
-    /// Whether ordinary cleaning's first step of `step` bytes would begin a
-    /// segment at a short pool that `a_begun_segment_gains` refuses: a pass
-    /// that would only be refused reads nothing.
+    /// At a short pool only cleaning for room begins segments, and that is
+    /// all a layer needs there: a write that waits, or a tail lent nothing,
+    /// is for room. Such a making of room copies each of a fixed set at most
+    /// once (see `victim`) and ends: its write landed, its tail lent, or an
+    /// honest wait. With the guest writing nothing more, nothing outside a
+    /// making of room begins a segment, so nothing opens another: at most one
+    /// follows a write. Ordinary cleaning copies only into the end segment's
+    /// spare room until the pool is no longer short.
     fn ordinary_begin_refused(&self, step: u64) -> bool {
         if !self.is_short() {
             return false;
         }
         let log = self.log();
         let segment = self.store.segment_size();
-        let left = (log.end / segment + 1) * segment - log.end;
-        step > left && !self.a_begun_segment_gains(&log)
+        log.end % segment + step > segment
+            && self.store.place(self.store.ordinal(log.end) + 1).is_none()
     }
 
     /// Whether a copy step that appends `step` bytes to the log (its data
@@ -3296,8 +3266,8 @@ fn clean(shared: &Arc<Shared>, layer: &Arc<Layer>, written: u64) -> bool {
         {
             return cleaned;
         }
-        // Ordinary cleaning whose first step would begin a segment for no
-        // gain at a short pool reads nothing (see `a_begun_segment_gains`).
+        // Ordinary cleaning whose first step would begin a segment at a short
+        // pool reads nothing (see `Layer::ordinary_begin_refused`).
         if chosen.copy_for() == CopyFor::Cleaning
             && layer.ordinary_begin_refused(copied_bytes(chosen.live.min(RELOCATE_STEP)))
         {
