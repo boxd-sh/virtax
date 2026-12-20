@@ -7990,7 +7990,11 @@ fn a_save_whose_write_fails_writes_nothing_again_until_every_write_of_its_try_ha
 }
 
 /// A save stopped with writes of it on their way returns only once every one
-/// has answered.
+/// has answered. The save is twice what the pool lets be on its way at once
+/// (16 MiB on a file or memory pool, 64 MiB on a bucket through Remote), so
+/// the stop comes with pieces still to issue and the save fails: on a pool
+/// that took the whole save at once, nothing would be left to stop, and the
+/// save, every write answered, would rightly have saved.
 #[test]
 fn a_stopped_save_returns_only_once_every_write_it_issued_has_answered() {
     let place = Place::small();
@@ -7999,7 +8003,7 @@ fn a_stopped_save_returns_only_once_every_write_it_issued_has_answered() {
         .passes_headers_of
         .store(place.segment, Ordering::SeqCst);
     let engine = place.worker_on("worker-0", Arc::clone(&gated) as Arc<dyn PoolIo>);
-    let size = 32 * MIB;
+    let size = (2 * gated.writes_in_flight()).max(32 * MIB);
     let source = Source {
         pages: vec![Pages {
             from: Bytes(0),
@@ -8124,4 +8128,28 @@ fn with_a_give_back_kept() -> (Place, Arc<Engine>, Arc<WritesHeld>, VolumeName) 
     gated.hold_give_backs(false);
     drop(disk);
     (place, engine, gated, volume)
+}
+
+/// The same for a volume given up once another worker has it: released for
+/// a switch, its live layer's give-back still kept for a put on its way, it
+/// is told dropped only once that put has landed and it has gone back.
+#[test]
+fn a_volume_given_up_is_told_dropped_only_once_its_give_backs_kept_for_a_put_have_gone_back() {
+    let (place, engine, gated, volume) = with_a_give_back_kept();
+    engine
+        .release(&volume, Duration::from_secs(30))
+        .expect("released");
+    engine.kept_waits_most(Duration::from_millis(300));
+    assert!(
+        engine.give_up_volume(&volume).is_err(),
+        "given up while a give-back of its layer is kept for a put on its way"
+    );
+    assert!(!told_dropped(&place, &volume), "nothing told dropped");
+    gated.let_held_give_backs_go();
+    engine.kept_waits_most(Duration::from_secs(10));
+    engine
+        .give_up_volume(&volume)
+        .expect("given up once the put has landed");
+    assert!(told_dropped(&place, &volume));
+    assert_eq!(engine.kept_back(), 0, "the give-back went back first");
 }
