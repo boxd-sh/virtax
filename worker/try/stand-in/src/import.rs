@@ -305,7 +305,7 @@ pub fn import(
         pieces: engine::PIECES,
     })?;
     let imported = engine.import(&layer.0.as_str().into(), file);
-    engine.stop();
+    let _ = engine.stop();
     let imported = imported?;
     cluster.change(|record| {
         if let Some(found) = record.layers.get_mut(layer) {
@@ -408,6 +408,6 @@ mod tests {
             assert_eq!(root.live, Some("root.next".into()));
             assert_eq!(root.frozen, vec!["base".into(), live.clone()]);
         });
-        engine.stop();
+        let _ = engine.stop();
     }
 }

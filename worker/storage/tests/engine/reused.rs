@@ -44,7 +44,7 @@ fn reads_as(place: &Place, volume: &str, layer: &str, content: &[u8]) {
     disk.read(0, &mut read).expect("a read");
     assert!(read == content, "{volume} reads as {layer} was made");
     drop(disk);
-    reader.stop();
+    let _ = reader.stop();
 }
 
 /// An image's layer made, the disk removed, and another image's layer made
@@ -80,7 +80,7 @@ fn an_image_layer_made_where_a_removed_one_was_writes_over_it_and_reads_back() {
         .import(&LayerName::from("image-c"), &third)
         .expect("a third, the pool not fenced");
     reads_as(&place, "w", "image-c", &content);
-    maker.stop();
+    let _ = maker.stop();
 }
 
 /// The same with the maker started again between the two: a pool that
@@ -94,7 +94,7 @@ fn an_image_layer_made_where_a_removed_one_was_after_the_maker_restarts_writes_o
     maker
         .import(&LayerName::from("image-a"), &first)
         .expect("the first image's layer");
-    maker.stop();
+    let _ = maker.stop();
     drop(maker);
     freed(&place, &AnyLayer::Disk(LayerName::from("image-a")));
     let again = place.worker("worker-0");
@@ -103,7 +103,7 @@ fn an_image_layer_made_where_a_removed_one_was_after_the_maker_restarts_writes_o
         .import(&LayerName::from("image-b"), &second)
         .expect("the second image's layer, after a restart");
     reads_as(&place, "v", "image-b", &content);
-    again.stop();
+    let _ = again.stop();
 }
 
 /// A volume's live layer written where a removed volume's was, by another
@@ -120,7 +120,7 @@ fn a_live_layer_written_where_a_removed_volume_was_writes_over_it_and_reads_back
     v.flush().expect("a flush");
     assert!(first.settle(Duration::from_secs(60)));
     drop(v);
-    first.stop();
+    let _ = first.stop();
     drop(first);
     let before = freed(&place, &AnyLayer::Disk(LayerName::from("v-0")));
     assert!(!before.is_empty());
@@ -141,7 +141,7 @@ fn a_live_layer_written_where_a_removed_volume_was_writes_over_it_and_reads_back
         "w's layer is written where v's was"
     );
     drop(w);
-    second.stop();
+    let _ = second.stop();
     drop(second);
     place
         .record
@@ -154,7 +154,7 @@ fn a_live_layer_written_where_a_removed_volume_was_writes_over_it_and_reads_back
     w.read(0, &mut read).expect("a read");
     assert!(read == content, "w reads as written");
     drop(w);
-    reader.stop();
+    let _ = reader.stop();
 }
 
 /// A layer of memory saved where a removed point's was: written over, and
@@ -196,8 +196,8 @@ fn a_layer_of_memory_saved_where_a_removed_one_was_writes_over_it_and_is_brought
     };
     bringer.bring_memory(&second, &sink).expect("brought");
     assert!(*sink.memory.lock().expect("sink") == memory);
-    saver.stop();
-    bringer.stop();
+    let _ = saver.stop();
+    let _ = bringer.stop();
 }
 
 /// A point's state kept where a removed point's was: written over, and
@@ -222,8 +222,8 @@ fn a_state_kept_where_a_removed_one_was_writes_over_it_and_is_fetched_back() {
     );
     let other = place.worker("worker-1");
     assert_eq!(other.fetch_state(&second).expect("fetched"), state);
-    keeper.stop();
-    other.stop();
+    let _ = keeper.stop();
+    let _ = other.stop();
 }
 
 /// Who holds a place is asked of the record by the place, and answered by
@@ -290,7 +290,7 @@ fn a_place_is_answered_by_the_layer_the_record_names_for_every_kind() {
         "a place no one's is not known"
     );
     drop(v);
-    engine.stop();
+    let _ = engine.stop();
 }
 
 /// The seam: an image's layer being made at place X on worker-0, its places
@@ -373,6 +373,6 @@ fn a_late_put_of_a_layer_freed_under_its_writer_never_lands_over_the_layer_grant
     place.pool_read(at, &mut after);
     assert!(after == before, "v's bytes stand at X");
     drop(v);
-    server.stop();
-    maker.stop();
+    let _ = server.stop();
+    let _ = maker.stop();
 }

@@ -652,7 +652,7 @@ mod made {
                 .expect("the copy is written");
             at += len as u64;
         }
-        engine.stop();
+        let _ = engine.stop();
         Back {
             _directory: directory,
             made,

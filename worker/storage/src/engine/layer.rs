@@ -2179,7 +2179,11 @@ impl Layer {
     }
 
     /// Every place the layer holds: its log's segments, both checkpoint
-    /// slots' places and its map's.
+    /// slots' places and its map's. Those kept for a follower are among the
+    /// log's segments (a give-back passes them by), and a place lent is set
+    /// in the log's or a slot's: none is left out at a let-go. A segment
+    /// already given back whose put is still on its way is the engine's, not
+    /// the layer's (see `Shared::keep_for_later`).
     pub fn every_place(&self) -> Vec<PoolPlace> {
         let mut places = self.store.places();
         places.extend(
@@ -3800,10 +3804,8 @@ fn log_place(
             layer
                 .starved
                 .store(false, std::sync::atomic::Ordering::Release);
-            return Err(EngineError::Invalid(format!(
-                "layer {} is let go: its volume is gone",
-                layer.name
-            )));
+            // An ordered end, as a stop: the push returns, saying nothing.
+            return Err(EngineError::Stopped);
         }
         match shared.segment(any.clone()) {
             Ok(segment) => break segment,

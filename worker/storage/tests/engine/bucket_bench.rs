@@ -199,7 +199,7 @@ fn bucket_bench() {
     )
     .expect("a row");
     drop(disk);
-    writer.stop();
+    let _ = writer.stop();
 
     // A cold read in order, on another worker: 1 MiB reads, one at a time.
     place
@@ -234,7 +234,7 @@ fn bucket_bench() {
     println!("{}", shape("the cold read", &client.reads(), &lags));
     drop(lags);
     drop(disk);
-    reader.stop();
+    let _ = reader.stop();
 
     // A burst: 64 readers at once over the whole disk, on a third worker.
     place
@@ -280,7 +280,7 @@ fn bucket_bench() {
     println!("{}", shape("the burst", &client.reads(), &lags));
     drop(lags);
     drop(disk);
-    burst.stop();
+    let _ = burst.stop();
 
     // A wake: a memory layer saved by one worker, brought whole by another.
     let wakes: Vec<u64> =
@@ -308,7 +308,7 @@ fn bucket_bench() {
         let started = Instant::now();
         saver.save_memory(&layer, &source).expect("saved");
         let saved = started.elapsed();
-        saver.stop();
+        let _ = saver.stop();
         let waker = place.worker(&format!("waker-{n}"));
         let landing = Landing::new(size);
         client.record_first_bytes();
@@ -344,7 +344,7 @@ fn bucket_bench() {
         after.opened - before.opened
         )
         .expect("a row");
-        waker.stop();
+        let _ = waker.stop();
     }
 
     // Everything under the prefix goes.

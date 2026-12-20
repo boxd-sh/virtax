@@ -121,7 +121,7 @@ fn written_and_whole(place: &Place) -> Model {
     settle(&engine);
     drop(disk);
     engine.drop_volume(&volume).expect("drop");
-    engine.stop();
+    let _ = engine.stop();
     assert!(
         place.record.whole(&v0()),
         "the frozen layer is whole in the pool"
@@ -296,7 +296,7 @@ fn state_kept(place: &Place) -> (Vec<u8>, Vec<u8>) {
             }),
         )
         .expect("keep");
-    engine.stop();
+    let _ = engine.stop();
     (state, assets)
 }
 
@@ -385,7 +385,7 @@ fn memory_saved(place: &Place, size: u64) -> Vec<u8> {
     };
     let saver = place.worker("worker-0");
     saver.save_memory(&memory_layer(), &source).expect("save");
-    saver.stop();
+    let _ = saver.stop();
     memory
 }
 
@@ -587,7 +587,7 @@ fn copies_left(place: &Place) -> Vec<u8> {
     engine.pin(&[pinned_memory(), pinned_state()]);
     told_whole_after(place, &pinned_memory(), before.0);
     told_whole_after(place, &pinned_state(), before.1);
-    engine.stop();
+    let _ = engine.stop();
     assert_eq!(files(&pinned_memory_dir(place, "worker-1")).len(), 1);
     assert_eq!(files(&pinned_states_dir(place, "worker-1")).len(), 1);
     memory
@@ -667,7 +667,7 @@ fn what_a_copy_in_the_making_left_is_removed_at_start() {
     let engine = place.worker("worker-1");
     assert_eq!(files(&memory), vec!["point-pinned".to_owned()]);
     assert_eq!(files(&states), vec!["p-0".to_owned()]);
-    engine.stop();
+    let _ = engine.stop();
 }
 
 #[test]
@@ -894,7 +894,7 @@ fn pinned_again_after_a_restart(room_made: bool) {
     until("the pinned layer is told whole", || {
         pinned(&place, &v0()).last() == Some(&(true, 0))
     });
-    engine.stop();
+    let _ = engine.stop();
     drop(engine);
     let pool = Going::new(place.base());
     let engine = place.worker_on("worker-1", Arc::clone(&pool) as Arc<dyn PoolIo>);
@@ -952,7 +952,7 @@ fn pinned_and_kept(place: &Place) -> (Model, String) {
     let opened = engine
         .opened_as(&LayerName::from("v-0"))
         .expect("v-0 open here");
-    engine.stop();
+    let _ = engine.stop();
     (model, opened)
 }
 
@@ -1005,7 +1005,7 @@ fn a_pinned_layer_whose_kept_place_is_no_longer_its_own_opens_from_the_pool_as_t
         pinned(&place, &v0()).last() == Some(&(true, 0))
             && engine.keeps_pinned_open(&LayerName::from("v-0"))
     });
-    engine.stop();
+    let _ = engine.stop();
     record_at(&place, &lost, Use::Free);
     let pool = Going::new(place.base());
     let engine = place.worker_on("worker-1", Arc::clone(&pool) as Arc<dyn PoolIo>);
@@ -1081,7 +1081,7 @@ fn an_unpinned_layer_no_longer_keeps_its_open_and_is_opened_from_the_pool() {
         !pin_record(&place, "worker-1").exists(),
         "unpinned, what its pin kept goes"
     );
-    engine.stop();
+    let _ = engine.stop();
     let pool = Going::new(place.base());
     let engine = place.worker_on("worker-1", Arc::clone(&pool) as Arc<dyn PoolIo>);
     place

@@ -342,7 +342,14 @@ impl Engine {
             .lock()
             .map(|pushing| pushing.clone())
             .unwrap_or_default();
+        // With no live layer here the room is not looked at, and the last
+        // look is no longer the room's: a layer opened later is not seeded
+        // from a look of any age (a short spell long over), but starts as on
+        // a first look.
         if layers.is_empty() {
+            if let Ok(mut look) = self.last_look.lock() {
+                *look = None;
+            }
             return;
         }
         let Some((free, kept)) = self.shared.cluster.room() else {
@@ -2635,6 +2642,10 @@ impl Engine {
             if !self.shared.keeps_any_of(layers) {
                 return Ok(());
             }
+            // Stopped: nothing is told, and the wait does not hold the stop.
+            if self.shared.is_stopped() {
+                return Err(EngineError::Stopped);
+            }
             if Instant::now() >= until {
                 return Err(EngineError::Invalid(format!(
                     "volume {volume}: a segment of its layers given back is still kept for a put on its way; it is not told let go of"
@@ -3009,7 +3020,8 @@ impl Engine {
                 "the engine stops with what was written when the stop was told not all in the pool; it is on this worker's disk and is pushed when opened here again"
             ),
         }
-        self.stop();
+        // A thread left running is said by `Shared::join`, by name.
+        let _ = self.stop();
         pushed
     }
 
@@ -3052,13 +3064,15 @@ impl Engine {
                 );
             }
         }
-        self.stop();
+        // A thread left running is said by `Shared::join`, by name.
+        let _ = self.stop();
         pushed
     }
 
     /// Stops the engine: see [`Self::stop_within`], with [`STOP_WAITS_MOST`].
     /// Stops the engine; whether every thread of it ended (see
     /// [`Engine::stop_within`]).
+    #[must_use = "a thread left running may still write to the pool"]
     pub fn stop(&self) -> bool {
         self.stop_within(STOP_WAITS_MOST)
     }
@@ -3066,6 +3080,7 @@ impl Engine {
     /// Stops the engine, waiting at most `within` for its threads: one held
     /// in a pool write that never answers is left to end with the program.
     /// Whether every thread ended: nothing of the engine still writes.
+    #[must_use = "a thread left running may still write to the pool"]
     pub fn stop_within(&self, within: Duration) -> bool {
         self.shared.halt();
         self.pins.wake();
@@ -3210,7 +3225,8 @@ fn remove_layer_dir(layer: &Layer) -> Result<(), EngineError> {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        self.stop();
+        // A thread left running is said by `Shared::join`, by name.
+        let _ = self.stop();
     }
 }
 

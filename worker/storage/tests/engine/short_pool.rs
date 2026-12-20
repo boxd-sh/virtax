@@ -1941,7 +1941,7 @@ fn a_loan_met(ending: Ending) -> bool {
             None
         }
         Ending::Crashed => {
-            source.stop();
+            let _ = source.stop();
             let again = place.worker("worker-0");
             let disk = again.warm(&volume).expect("warm after the crash");
             let opened = stats(&again, "v-0");
@@ -2087,7 +2087,7 @@ fn a_checkpoint_lent_its_place_leaves_nothing_open_at_a_crash() {
             thread::sleep(Duration::from_millis(1));
         }
         let lent = stats(&source, "v-0").borrowed_for_checkpoints > 0;
-        source.stop();
+        let _ = source.stop();
         let written = done.load(Ordering::SeqCst);
         hand_back(&place, usize::MAX);
         let again = place.worker("worker-0");
@@ -4641,4 +4641,47 @@ fn a_live_layer_opened_between_looks_starts_from_what_the_last_look_said() {
     let _c = source.warm(&VolumeName::from("c")).expect("warm");
     let said = seeded("c-0").expect("c-0 starts from the last look");
     assert!(said.contains("short: false, may begin 1"), "{said}");
+}
+
+/// A layer opened after a spell with no live layer here starts as on a first
+/// look, not from the last look before that spell: the pool was short then,
+/// the room came back while no layer was here to look, and the new layer is
+/// not seeded short from a look of any age.
+#[test]
+fn a_layer_opened_after_no_layer_was_here_is_not_seeded_from_an_old_look() {
+    let place = short_place(48);
+    let source = place.worker("worker-0");
+    fill_to(&place, KEPT);
+    place
+        .record
+        .put("a", DISK, &[], Some("a-0"), Some("worker-0"));
+    let _a = source.warm(&VolumeName::from("a")).expect("warm");
+    let began = Instant::now();
+    while !stats(&source, "a-0").pool_short {
+        assert!(
+            began.elapsed() < Duration::from_secs(10),
+            "a look says the pool short"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    drop(_a);
+    source
+        .drop_volume(&VolumeName::from("a"))
+        .expect("a dropped: no live layer is here");
+    // Looks with no live layer here, while the room comes back.
+    thread::sleep(Duration::from_millis(500));
+    hand_back(&place, 24);
+    place
+        .record
+        .put("b", DISK, &[], Some("b-0"), Some("worker-0"));
+    let _b = source.warm(&VolumeName::from("b")).expect("warm");
+    let seeded: Vec<String> = source
+        .traced(&LayerName::from("b-0"))
+        .into_iter()
+        .filter(|line| line.contains("opened between looks"))
+        .collect();
+    assert!(
+        seeded.iter().all(|line| !line.contains("short: true")),
+        "b-0 is seeded short from a look before no layer was here: {seeded:?}"
+    );
 }

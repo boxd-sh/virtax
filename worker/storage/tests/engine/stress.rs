@@ -457,7 +457,7 @@ impl Run {
     fn restart(&mut self) {
         self.disk.flush().expect("a flush");
         self.compare("read before a stop");
-        self.engine.stop();
+        let _ = self.engine.stop();
         self.reopen(self.node);
         self.compare("replayed after a stop");
     }
@@ -470,7 +470,7 @@ impl Run {
         let engine = Arc::clone(&self.engine);
         let stopping = thread::spawn(move || {
             thread::sleep(after);
-            engine.stop();
+            let _ = engine.stop();
         });
         stopping.join().expect("a stop");
         self.place.set_delay(Duration::ZERO);
@@ -488,7 +488,7 @@ impl Run {
                 break;
             }
         }
-        self.engine.stop();
+        let _ = self.engine.stop();
         self.faults.losing.store(false, Ordering::Release);
         self.reopen(self.node);
         self.compare("replayed after a stop between giving segments back and telling it");
@@ -581,7 +581,7 @@ impl Run {
             ));
         }
         drop(disk);
-        other.stop();
+        let _ = other.stop();
         drop(other);
         let _ = std::fs::remove_dir_all(self.place.dir.path().join(&reader));
     }
@@ -657,7 +657,7 @@ impl Run {
             let dropping = scope.spawn(|| engine.drop_volume(&VolumeName::from(VOLUME)));
             while !dropping.is_finished() {
                 if faults.halt.load(Ordering::Acquire) {
-                    engine.stop();
+                    let _ = engine.stop();
                 }
                 thread::sleep(Duration::from_millis(1));
             }
@@ -680,7 +680,7 @@ impl Run {
             if lose { "lost" } else { "kept" },
         );
         if halted || dropped.is_err() {
-            self.engine.stop();
+            let _ = self.engine.stop();
             self.engine = engine_for(&self.place, &self.node(), &self.faults);
             let mut tries = 0;
             loop {
@@ -706,7 +706,7 @@ impl Run {
                 }
             }
         }
-        self.engine.stop();
+        let _ = self.engine.stop();
         self.take_over("warm on another worker after a drop");
     }
 
@@ -769,7 +769,7 @@ impl Run {
         if let Err(error) = dropped {
             self.fail(&format!("{from}'s drop fails: {error}"));
         }
-        self.engine.stop();
+        let _ = self.engine.stop();
         self.engine = other;
         self.disk = disk;
         self.node = to_node;
@@ -785,7 +785,7 @@ impl Run {
         }
         self.disk.flush().expect("a flush");
         self.settle();
-        self.engine.stop();
+        let _ = self.engine.stop();
         self.open(None);
         self.moved += 1;
         let to = self.target();
@@ -796,7 +796,7 @@ impl Run {
     fn fail_over_to(&mut self, to: u64, what: &str) {
         self.disk.flush().expect("a flush");
         self.settle();
-        self.engine.stop();
+        let _ = self.engine.stop();
         self.moved += 1;
         self.reopen(to);
         self.compare(what);
@@ -911,7 +911,7 @@ impl Run {
         });
         self.place.set_delay(Duration::ZERO);
         for engine in engines {
-            engine.stop();
+            let _ = engine.stop();
         }
         let writers = self
             .faults
@@ -1151,7 +1151,7 @@ fn one(seed: u64, steps: usize, size: u64) {
             most / MIB
         ),
     }
-    run.engine.stop();
+    let _ = run.engine.stop();
 }
 
 fn parallel() -> usize {

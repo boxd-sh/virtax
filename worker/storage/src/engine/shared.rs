@@ -163,6 +163,7 @@ impl Shared {
     /// write that never answers, is left to end with the program, and named.
     /// What it had not pushed is on this worker's disk. Whether every thread
     /// ended: none is left writing to the pool.
+    #[must_use = "a thread left running may still write to the pool"]
     pub fn join(&self, within: Duration) -> bool {
         let threads = self
             .threads
