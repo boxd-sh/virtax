@@ -210,7 +210,7 @@ enum Outside {
 fn at_the_reserve_slowed(cleaned: bool, paced: bool, slowed: Duration, outside: Outside) {
     let place = short_place(16);
     if !slowed.is_zero() {
-        place.pool.set_delay(slowed);
+        place.set_delay(slowed);
     }
     let volume = VolumeName::from("v");
     place
@@ -361,7 +361,7 @@ fn the_guest_and_the_cleaner_at_the_reserve_of_a_slow_pool_end_with_no_room_from
 #[test]
 fn a_write_waiting_where_every_segment_is_partly_read_ends_at_the_reserve_of_a_slow_pool() {
     let place = short_place(16);
-    place.pool.set_delay(Duration::from_millis(5));
+    place.set_delay(Duration::from_millis(5));
     let volume = VolumeName::from("v");
     const SIZE: u64 = 32 * MIB;
     place
@@ -474,7 +474,7 @@ fn a_write_waiting_where_every_segment_is_partly_read_ends_at_the_reserve_of_a_s
 #[test]
 fn a_write_waiting_where_the_layer_holds_more_than_its_room_waits_and_nothing_spins() {
     let place = short_place(16);
-    place.pool.set_delay(Duration::from_millis(5));
+    place.set_delay(Duration::from_millis(5));
     let volume = VolumeName::from("v");
     const SIZE: u64 = 64 * MIB;
     place
