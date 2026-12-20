@@ -111,7 +111,10 @@ pub struct Layer {
     /// last looked at: whether the layer is writing.
     pub(super) begun_since_look: std::sync::atomic::AtomicU64,
     /// What the push last needed and the layer would have given back when
-    /// it was lent nothing: (needed, would give back).
+    /// it was lent nothing: (needed, would give back). Needing more than it
+    /// gives back, it is refused a loan; needing no more, the pool had too
+    /// few places to lend. Set at each loan refused, so that it says the
+    /// last one as it was, not one from before.
     unlent: Mutex<Option<(u32, u32)>>,
     /// One past the last segment a guest's write waits for room in, or 0.
     room_wanted: std::sync::atomic::AtomicU64,
@@ -297,6 +300,12 @@ const CLEAN_LOOKUP_PIECE: usize = 256;
 /// The most the cleaner writes again of a layer under the log's lock at once.
 const RELOCATE_STEP: u64 = 256 << 10;
 
+/// What copying `live` bytes takes in the log: the bytes, and two header
+/// blocks for each step of at most [`RELOCATE_STEP`] that carries them.
+fn copied_bytes(live: u64) -> u64 {
+    live + live.div_ceil(RELOCATE_STEP) * 2 * BLOCK_U64
+}
+
 fn copied(layer: &Layer) -> Vec<Extent> {
     let mut all = Vec::new();
     let mut after = 0;
@@ -377,7 +386,8 @@ pub struct LogStats {
     /// When a guest's write began to wait (ms since the epoch), or 0.
     pub waiting_since: u64,
     /// What the push last needed and the layer would have given back, when
-    /// it was lent nothing and waits.
+    /// it was lent nothing and waits: refused as needing more than it gives
+    /// back, or, needing no more, for want of places in the pool.
     pub unlent: Option<(u32, u32)>,
 }
 
@@ -652,6 +662,10 @@ impl Layer {
                     self.room_needed.load(std::sync::atomic::Ordering::Acquire),
                 )
             });
+            if self.copy_refused_for_the_write(&log, self.needs(&writes)) {
+                self.trace(|| "copy refused: it would take the waiting write's room".to_owned());
+                return Ok(None);
+            }
             if begun > 0 && self.refuses_to_begin(&log) {
                 self.cleaning_refused_at
                     .store(log.end, std::sync::atomic::Ordering::Release);
@@ -665,6 +679,85 @@ impl Layer {
         drop(log);
         self.changed.notify_all();
         appended.map(|()| Some(moved))
+    }
+
+    /// Whether a copy step that appends `step` bytes to the log (its data
+    /// and its batches' headers) would take the room the segment the log
+    /// ends in holds for a guest's write that waits, where the copy it is part
+    /// of is not a plan that makes the tail's loan whole by itself.
+    ///
+    /// With a write waiting, a copy may take the end segment's room held for
+    /// it only as part of a batch that reaches the end alone: copying the
+    /// segments below what is pushed, read least first, into the end
+    /// segment's room and at most one segment more, beside the write, the
+    /// returns and the segments the batch empties pay for every segment the
+    /// tail lacks, the one segment the batch and the write begin, and the
+    /// next checkpoint's place:
+    ///
+    ///   returns + emptied ≥ unplaced + begun + checkpoint's place
+    ///
+    /// A copy is charged its data and each step's batch headers, so the count
+    /// holds as the batch runs: each step leaves the room and the batch by
+    /// the same bytes, a segment the batch begins moves from `begun` to
+    /// `unplaced`, and a victim emptied from `emptied` to `returns`. Derived
+    /// from four states, and not to be widened without one like them:
+    /// - the spin: whole-segment victims (3.9 MB), the loan whole. Each
+    ///   segment begun empties one, and the batch of one never pays for the
+    ///   write's spill: 0 + 1 < 1 + 1. Refused. Before this rule it copied on,
+    ///   3.9 MB moved to free 3.9 MB, the log walking a segment a cycle and
+    ///   the write never landing.
+    /// - three segments with no place against two returns, the end segment
+    ///   with room for the write, one victim of 2.7 MB: 2 + 1 < 3 + 1.
+    ///   Refused: the layer cannot end the write without room from outside,
+    ///   and waits, saying so.
+    /// - a push that lagged, one segment from outside: three with no place
+    ///   against one return, victims of 256 KiB, 1 MiB and 1 MiB that fit
+    ///   beside the write: 1 + 3 ≥ 3 + 1. Allowed, and every write ends.
+    /// - the quiet layer: no write waits, so nothing is taken; a copy into
+    ///   the tail's room is the return its loan lacks (see `victim`).
+    ///
+    /// The room is the write's only while it waits: once it lands, or the end
+    /// segment no longer holds what it needs, copies go on, so the rule never
+    /// holds the cleaner off past the write it waits for. A batch refused
+    /// half way, which only a step the count did not foresee can do, leaves
+    /// the write waiting and the layer saying so: refused again at each pass,
+    /// before anything is read, it never cycles.
+    fn copy_refused_for_the_write(&self, log: &Log, step: u64) -> bool {
+        if !self.wants_room() || !self.room_for_the_write(log) {
+            return false;
+        }
+        let segment = self.store.segment_size();
+        let left = (log.end / segment + 1) * segment - log.end;
+        let needed = self.room_needed.load(std::sync::atomic::Ordering::Acquire);
+        if left.saturating_sub(step) >= needed {
+            return false;
+        }
+        let returns = self
+            .unreached_below(log.pushed)
+            .saturating_sub(self.owed.load(std::sync::atomic::Ordering::Acquire));
+        let before = self.store.ordinal(log.pushed.min(log.end));
+        let mut read: Vec<u64> = self
+            .map
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .live()
+            .range(..before)
+            .map(|(_, bytes)| copied_bytes(*bytes))
+            .collect();
+        read.sort_unstable();
+        let room = (left + segment).saturating_sub(needed);
+        let mut batch = 0u64;
+        let mut emptied = 0u64;
+        for bytes in read {
+            if batch + bytes > room {
+                break;
+            }
+            batch += bytes;
+            emptied += 1;
+        }
+        let begun = u64::from(batch + needed > left);
+        returns + emptied
+            < self.unplaced_in(log) + begun + u64::from(self.checkpoint_room_lacking())
     }
 
     /// Keeps what `what` says among the layer's last decisions about room,
@@ -2948,6 +3041,13 @@ fn clean(shared: &Arc<Shared>, layer: &Arc<Layer>, written: u64) -> bool {
                 chosen.ordinal, chosen.live, chosen.for_room, chosen.over
             )
         });
+        // A pass whose first step the rule for a waiting write's room would
+        // refuse reads nothing (see `Layer::copy_refused_for_the_write`).
+        if layer
+            .copy_refused_for_the_write(&layer.log(), copied_bytes(chosen.live.min(RELOCATE_STEP)))
+        {
+            return cleaned;
+        }
         let left = budget.get_or_insert_with(|| allowance(written, shared.segment, &chosen));
         if *left == 0 {
             return cleaned;
@@ -3481,6 +3581,12 @@ fn borrow(shared: &Shared, layer: &Layer, ordinal: u32) -> Result<Option<PoolPla
     let lent = shared.cluster.lend(any.clone(), count, returns);
     layer.trace(|| format!("lend {wanted:?} on {returns} returns: lent {}", lent.len()));
     if lent.len() != wanted.len() {
+        // Lent nothing though the layer gives back enough: the pool had too
+        // few places. Said as it is now, not as an earlier refusal had it.
+        *layer
+            .unlent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((count, returns));
         if !lent.is_empty() {
             tracing::info!(layer = %layer.name, asked = count, lent = lent.len(), "a loan lent in part is given back");
             shared.tell(Told::GivenBack {
