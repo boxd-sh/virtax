@@ -43,7 +43,12 @@ message TelemetryBatch {
   bytes bytes = 2;
 }
 
-message HoldingRequest {}
+message HoldingRequest {
+  // Say, with how the machine is built, the MSRs its state carries (msrs):
+  // asked for a move only, since the first time a vmm reads them takes a
+  // processor of a machine of its own. A vmm of a build before says none.
+  bool msrs = 1;
+}
 
 message Spare {
   // arm64: every interrupt controller this host's KVM gives a machine, as the
@@ -87,6 +92,11 @@ message AsBuilt {
   // 0x80" joined by ", ". Empty from a vmm that does not say: then it is not
   // compared before the restore.
   string shown = 9;
+  // The MSRs the machine's state carries when it is saved where it runs: a
+  // worker whose KVM does not take each of them cannot restore it. Said only
+  // in the answer to a Holding that asks for them. Empty from a vmm that does
+  // not say, and on arm64: then they are not compared before the restore.
+  repeated uint32 msrs = 10;
 }
 
 message BlockQueues {

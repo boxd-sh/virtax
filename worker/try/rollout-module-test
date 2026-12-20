@@ -360,7 +360,7 @@ return_down() {
 }
 return_case() {
     (
-        eval "$(sed -n '/^return_worker() {/,/^}/p;/^worker_returnable() {/,/^}/p' "$tool")"
+        eval "$(sed -n '/^shipped() {/,/^}/p;/^return_worker() {/,/^}/p;/^worker_returnable() {/,/^}/p' "$tool")"
         echo "${MEMBERSHIP:-drained}" > "$root/membership"
         node_dir=${RETURN_NODE:-/node} dry_run=${DRY:-}
         export VIRTAX_BOOT_ID_FILE=$root/boot && echo after-restart > "$VIRTAX_BOOT_ID_FILE"

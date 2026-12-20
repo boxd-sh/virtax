@@ -34,6 +34,8 @@ pub use engine::{
 };
 pub use import::Imported;
 pub use layer::NewestCheckpoint;
+#[cfg(feature = "testing")]
+pub use layer::Twice;
 pub use layer::{KEPT_FOR_FOLLOWER_MOST, LOG_BOUND_PERCENT, LogStats};
 pub use place::{Readability, readability};
 pub use pool::{FilePool, PoolFailure, PoolIo, ReadDone, WriteDone};
@@ -104,6 +106,16 @@ pub enum EngineError {
     TakesWrites(VolumeName),
     #[error("{0} in the pool is not readable: {1}")]
     Corrupt(AnyLayer, String),
+    /// A live layer whose map reaches segments of its log that no place the
+    /// cluster names for it holds: refused at its open, and answered so once
+    /// asking again for a while has not named them.
+    #[error(
+        "live layer {layer}'s map reaches segments {segments:?} of its log, which no place the cluster names for it holds"
+    )]
+    Unplaced {
+        layer: LayerName,
+        segments: Vec<u32>,
+    },
     #[error(transparent)]
     Pool(#[from] PoolFailure),
     #[error("{what}: {source}")]

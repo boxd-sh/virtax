@@ -690,6 +690,7 @@ impl ClusterSpec {
         }
 
         check_file_pools(&self.worker)?;
+        check_machines_block(self, &[])?;
         check_evpn(self)?;
 
         for (nguid, mut spans) in by_nguid {
@@ -853,6 +854,125 @@ fn check_control_count(count: usize) -> Result<()> {
 /// reaches, while the cluster hands any worker room in any pool volume by the
 /// volume's name and reads a machine's disk on whichever worker the machine
 /// runs on: a file pool is for a cluster of one worker.
+/// The machines' block the file gives, or the default, as a block.
+pub(crate) fn machines_block(
+    spec: &ClusterSpec,
+) -> (Option<crate::one_host::Prefix>, &'static str, String) {
+    match &spec.cluster.addresses {
+        Some(block) => (
+            crate::one_host::Prefix::parse(block),
+            "the file's [cluster] addresses",
+            block.clone(),
+        ),
+        None => (
+            crate::one_host::Prefix::parse(MACHINE_ADDRESSES),
+            "the cluster's default, as the file says no [cluster] addresses",
+            MACHINE_ADDRESSES.to_owned(),
+        ),
+    }
+}
+
+/// The host part of an ssh target (`user@host`, `host`, `user@host:port` is not ssh's), when it is an address.
+fn ssh_address(ssh: &str) -> Option<Ipv4Addr> {
+    ssh.rsplit_once('@')
+        .map_or(ssh, |(_, host)| host)
+        .parse()
+        .ok()
+}
+
+/// Every address the file gives a node, with what it is to the node: the one it is reached at, listens at or is at,
+/// a control node's API's, and an ingress node's public addresses, which are on its host's card (a range's spans are
+/// ports, not addresses).
+fn node_addresses(spec: &ClusterSpec) -> Vec<(String, &'static str, Ipv4Addr)> {
+    let mut said = Vec::new();
+    let mut add = |name: &str, what: &'static str, address: Option<Ipv4Addr>| {
+        if let Some(address) = address {
+            said.push((name.to_owned(), what, address));
+        }
+    };
+    for node in &spec.control {
+        add(&node.name, "is at", node.at.parse().ok());
+        add(&node.name, "listens at", node.listen.and_then(v4));
+        add(
+            &node.name,
+            "has its API listen at",
+            node.api_listen.map(|at| at.ip()).and_then(v4),
+        );
+        add(&node.name, "is reached at", ssh_address(&node.ssh));
+    }
+    for node in &spec.worker {
+        add(&node.name, "is at", Some(node.at));
+        add(&node.name, "listens at", node.listen.and_then(v4));
+        add(&node.name, "is reached at", ssh_address(&node.ssh));
+    }
+    for node in &spec.ingress {
+        add(&node.name, "is at", node.at.parse().ok());
+        add(&node.name, "listens at", node.listen.and_then(v4));
+        add(&node.name, "is reached at", ssh_address(&node.ssh));
+        for public in &node.addresses {
+            add(
+                &node.name,
+                "carries the public address",
+                public.split('/').next().and_then(|at| at.parse().ok()),
+            );
+        }
+    }
+    said
+}
+
+fn v4(address: std::net::IpAddr) -> Option<Ipv4Addr> {
+    match address {
+        std::net::IpAddr::V4(address) => Some(address),
+        std::net::IpAddr::V6(_) => None,
+    }
+}
+
+/// The nodes the file gives at a name, not an address: (node, name). The file alone cannot say whether the machines'
+/// block holds them; the run resolves each before it reaches any host.
+pub(crate) fn named_nodes(spec: &ClusterSpec) -> Vec<(String, String)> {
+    spec.control
+        .iter()
+        .map(|node| (node.name.clone(), node.at.clone()))
+        .chain(
+            spec.ingress
+                .iter()
+                .map(|node| (node.name.clone(), node.at.clone())),
+        )
+        .filter(|(_, at)| at.parse::<std::net::IpAddr>().is_err())
+        .collect()
+}
+
+/// A host's own address inside the machines' block is refused, before any host is reached: the host's machines
+/// would take its address for one of theirs and never reach it. `resolved` adds what the run found of the nodes the
+/// file gives at a name: (node, name, address).
+pub(crate) fn check_machines_block(
+    spec: &ClusterSpec,
+    resolved: &[(String, String, Ipv4Addr)],
+) -> Result<()> {
+    let (Some(block), whose, written) = machines_block(spec) else {
+        return Ok(());
+    };
+    let mut inside: Vec<String> = node_addresses(spec)
+        .into_iter()
+        .filter(|(_, _, address)| block.contains(*address))
+        .map(|(node, what, address)| format!("node '{node}' {what} {address}"))
+        .collect();
+    inside.extend(
+        resolved
+            .iter()
+            .filter(|(_, _, address)| block.contains(*address))
+            .map(|(node, name, address)| format!("node '{node}' is at {name}, which is {address}")),
+    );
+    inside.dedup();
+    if inside.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "{}, inside the machines' block {written} ({whose}): a host inside the block its machines take their addresses from is one they cannot reach. Give the cluster a block that holds no host's address ([cluster] addresses = \"…\")",
+        inside.join("; ")
+    )
+}
+
 fn check_file_pools(workers: &[WorkerNode]) -> Result<()> {
     if workers.len() < 2 {
         return Ok(());

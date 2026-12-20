@@ -32,6 +32,17 @@ impl Host {
     }
 }
 
+/// An arm64 processor has no MSRs: its state is its registers, which the ID
+/// registers shown decide.
+pub fn msrs_here() -> anyhow::Result<Vec<u32>> {
+    Ok(Vec::new())
+}
+
+/// None on arm64.
+pub fn msrs_carried() -> Vec<u32> {
+    Vec::new()
+}
+
 fn identity(register: Register) -> u64 {
     let (op0, op1, crn, crm, op2) = register.encoding();
     KVM_REG_ARM64

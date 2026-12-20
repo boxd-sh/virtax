@@ -96,7 +96,11 @@ impl<C: Cluster> Hooks for ClusterHooks<C> {
             .block_on(self.cluster.grant(&AnyLayer::Disk(layer.clone())));
         match &granted {
             Err(Refused::PoolFull) if !self.short.swap(true, Ordering::AcqRel) => {
-                self.waiting(Some("the pool has no room for it".into()));
+                let why = self
+                    .cluster
+                    .no_piece()
+                    .unwrap_or_else(|| String::from("the pool has no room for it"));
+                self.waiting(Some(why));
             }
             Ok(_) if self.short.swap(false, Ordering::AcqRel) => {
                 self.waiting(self.meanwhile.clone());

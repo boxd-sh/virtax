@@ -2,7 +2,7 @@
 //! the worker it moved from, in the order the spec gives against sending it
 //! again.
 
-use super::handover::{BROUGHT_BACK, RUNS_ASKED, hand_over_ending};
+use super::handover::{BROUGHT_BACK, CALLED_OFF, RUNS_ASKED, hand_over_ending};
 use super::*;
 
 fn built() -> vmm::AsBuilt {
@@ -209,5 +209,340 @@ async fn a_machine_whose_sending_again_fails_each_time_is_brought_back_and_runs_
         handed.phases,
         vec![i32::from(machine::Phase::Running)],
         "it runs on here"
+    );
+}
+
+/// A switch undone is asked back and nothing else: the worker the machine
+/// moved from reports nothing of it while the cluster has it on the other
+/// worker, which the cluster would refuse, and the machine is brought back
+/// and runs on here.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_undone_is_brought_back_with_nothing_of_it_reported_from_here() {
+    let name = "prepared-never-runs-back-called-off";
+    let handed = hand_over_ending(name, Some(built()), "worker-0").await;
+    assert_eq!(asked_back(name), 1);
+    assert_eq!(
+        CALLED_OFF
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|of| *of == name)
+            .count(),
+        0,
+        "no call-off of the move is reported from here"
+    );
+    assert_eq!(
+        handed.phases,
+        vec![i32::from(machine::Phase::Running)],
+        "it runs on here"
+    );
+}
+
+/// A cluster that applies every change as the cluster's own apply does, to
+/// its agreed state: a report as the worker `node` makes it, and a
+/// bring-back as `node` asks it. What it refuses is kept.
+struct Applied {
+    node: NodeName,
+    agreed: Mutex<virtax_cluster::state::State>,
+    refused: Mutex<Vec<String>>,
+    sequence: std::sync::atomic::AtomicU64,
+    changed: tokio::sync::watch::Sender<u64>,
+}
+
+impl Applied {
+    /// At rules 8: `machine` switched to worker-1 from worker-0, arriving there,
+    /// running as it is wanted; this cluster seen from worker-0.
+    fn switched(machine: &str) -> Self {
+        let mut agreed = virtax_cluster::state::State::default();
+        virtax_cluster::rules::fifth::raised(&mut agreed);
+        let _ = agreed.take_touched();
+        let mut agreed = agreed.with_rules(8);
+        let mut placed = virtax_cluster::proto::Placed {
+            id: machine.into(),
+            on: Some("worker-1".into()),
+            arriving: Some(virtax_cluster::proto::Arriving {
+                from: "worker-0".into(),
+            }),
+            ..Default::default()
+        };
+        placed.set_wanted(virtax_machine::proto::Phase::Running);
+        placed.set_phase(virtax_machine::proto::Phase::Running);
+        crate::machines_held::put(&mut agreed, placed);
+        Self {
+            node: NodeName::from("worker-0"),
+            agreed: Mutex::new(agreed),
+            refused: Mutex::default(),
+            sequence: std::sync::atomic::AtomicU64::new(0),
+            changed: tokio::sync::watch::channel(0).0,
+        }
+    }
+
+    fn apply(
+        &self,
+        change: virtax_cluster::proto::change::Change,
+    ) -> Result<(), virtax_cluster::apply::Refusal> {
+        let outcome = virtax_cluster::apply::apply_to(
+            &mut self.agreed.lock().unwrap(),
+            virtax_cluster::proto::Change {
+                change: Some(change),
+            },
+        );
+        self.changed.send_modify(|generation| *generation += 1);
+        match outcome {
+            virtax_cluster::apply::Outcome::Done(_) => Ok(()),
+            virtax_cluster::apply::Outcome::Refused(refusal) => {
+                self.refused.lock().unwrap().push(refusal.reason.clone());
+                Err(refusal)
+            }
+        }
+    }
+
+    fn report(&self, change: &Change) -> Result<(), String> {
+        let crate::reported::Reporting::Reported(mut reported) = crate::reported::reporting(change)
+        else {
+            return Err(format!("the cluster has no change for {change:?}"));
+        };
+        reported.by = self.node.0.clone();
+        reported.incarnation = 1;
+        reported.sequence = self
+            .sequence
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        self.apply(virtax_cluster::proto::change::Change::Reported(reported))
+            .map_err(|refusal| refusal.reason)
+    }
+
+    fn placed(&self, machine: &str) -> virtax_cluster::proto::Placed {
+        self.agreed
+            .lock()
+            .unwrap()
+            .table::<virtax_cluster::state::Machines>()
+            .get(&String::from(machine))
+            .cloned()
+            .expect("the machine is in the agreed state")
+    }
+}
+
+impl Cluster for Applied {
+    fn node(&self) -> &NodeName {
+        &self.node
+    }
+
+    fn state(&self) -> Arc<State> {
+        Arc::new(State::new(64 * MIB, Vec::new()))
+    }
+
+    fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changed.subscribe()
+    }
+
+    fn position(&self) -> u64 {
+        *self.changed.borrow()
+    }
+
+    fn register(&self, change: Change) {
+        let _ = self.report(&change);
+    }
+
+    async fn decide(&self, change: Change) -> Result<(), String> {
+        self.report(&change)
+    }
+
+    async fn grant(
+        &self,
+        _: &crate::state::AnyLayer,
+    ) -> Result<crate::state::Placed, crate::state::Refused> {
+        Err(crate::state::Refused::PoolFull)
+    }
+
+    async fn usage(&self, _: virtax_cluster::Usage) {}
+
+    async fn runs_there(&self, _: &NodeName, _: &MachineId) -> Option<bool> {
+        Some(false)
+    }
+
+    async fn bring_back(
+        &self,
+        machine: &MachineId,
+        to: &NodeName,
+    ) -> Result<(), crate::cluster::Unbrought> {
+        self.apply(virtax_cluster::proto::change::Change::BringBack(
+            virtax_cluster::proto::BringBack {
+                machine: machine.0.clone(),
+                from: self.node.0.clone(),
+                to: to.0.clone(),
+            },
+        ))
+        .map_err(|refusal| crate::cluster::Unbrought::Refused(refusal.reason))
+    }
+}
+
+/// Against the cluster's own apply, at rules 8: the switch was agreed (the
+/// machine on worker-1, arriving from here), worker-1 says it does not run
+/// it, and this worker asks it back. The machine is back on this worker, as
+/// it is wanted, and no report of this worker is refused on the way. A
+/// worker that reported the move's call-off first, as the cluster takes from
+/// no worker but the machine's, waited on a call-off that never came and
+/// never asked it back.
+#[tokio::test]
+async fn a_machine_asked_back_is_back_here_by_the_cluster_s_own_apply() {
+    let cluster = Applied::switched("mch_back");
+    let back = crate::work::switch::ask_back(
+        &cluster,
+        &MachineId::from("mch_back"),
+        &NodeName::from("worker-1"),
+    )
+    .await;
+    assert_eq!(back, crate::work::switch::Back::Brought);
+    let placed = cluster.placed("mch_back");
+    assert_eq!(placed.on.as_deref(), Some("worker-0"), "it is back here");
+    assert!(placed.arriving.is_none(), "it arrives nowhere any more");
+    assert_eq!(
+        placed.phase(),
+        virtax_machine::proto::Phase::Running,
+        "it runs on"
+    );
+    assert_eq!(
+        cluster.refused.lock().unwrap().as_slice(),
+        &[] as &[String],
+        "nothing this worker said was refused"
+    );
+}
+
+/// The cluster's own apply refuses this worker's report of a machine it has
+/// on another worker, and so does the worker's stand-in for the cluster: no
+/// test can again rest on a report the cluster would refuse.
+#[tokio::test]
+async fn a_report_of_a_machine_on_another_worker_is_refused_by_the_apply_and_by_the_stand_in() {
+    let call_off = Change::Stayed {
+        machine: MachineId::from("mch_back"),
+        why: String::from("called off"),
+        doing: crate::state::Doing::Move,
+        point: None,
+    };
+    let applied = Applied::switched("mch_back");
+    assert!(applied.decide(call_off.clone()).await.is_err());
+    let directory = tempfile::tempdir().unwrap();
+    let local = Local::open(
+        "worker-0".into(),
+        directory.path().join("record.json"),
+        || State::new(64 * MIB, Vec::new()),
+    )
+    .unwrap();
+    local
+        .change(|state| {
+            state.machines.insert(
+                MachineId::from("mch_back"),
+                crate::state::Machine {
+                    interrupt_controller: crate::state::InterruptController::GicV3,
+                    most: None,
+                    shape: Shape {
+                        cpus: 1,
+                        memory: MIB,
+                        boot: "root".into(),
+                        nets: Vec::new(),
+                    },
+                    boot: Boot::Kernel {
+                        kernel: "/kernel".into(),
+                        command_line: String::new(),
+                        assets: None,
+                    },
+                    disks: Vec::new(),
+                    on: Some("worker-1".into()),
+                    phase: Phase::Running,
+                    wanted: Phase::Running,
+                    from: None,
+                    regions: Vec::new(),
+                    moving: None,
+                    gently: None,
+                    held_still_at_most: None,
+                    arriving: Some("worker-0".into()),
+                    begin: None,
+                },
+            );
+        })
+        .unwrap();
+    let refused = local
+        .decide(call_off)
+        .await
+        .expect_err("the stand-in refuses it as the cluster does");
+    assert!(refused.contains("on worker-1"), "{refused}");
+}
+
+/// The regions of a machine sent again, which the switch let go, are the
+/// worker's to tell that has the machine: the cluster's own apply takes them
+/// from the worker it moved to, and refuses them from the one it moved from.
+#[tokio::test]
+async fn a_machine_s_regions_are_taken_from_the_worker_it_moved_to_and_not_from_the_one_it_left() {
+    let regions = Change::Regions {
+        machine: MachineId::from("mch_back"),
+        regions: vec![crate::state::Region {
+            at: 0,
+            size: 64 * MIB,
+            layers: vec![MemoryLayerName::from("mch_back.1")],
+        }],
+    };
+    let source = Applied::switched("mch_back");
+    assert!(
+        source.decide(regions.clone()).await.is_err(),
+        "the worker it moved from is refused"
+    );
+    let destination = Applied {
+        node: NodeName::from("worker-1"),
+        ..Applied::switched("mch_back")
+    };
+    destination
+        .decide(regions)
+        .await
+        .expect("the worker it moved to tells them");
+    assert!(destination.refused.lock().unwrap().is_empty());
+}
+
+/// The worker a machine moved to says it cannot run it (it could not open its
+/// disks, and let go of all it had of them): the machine is asked back at
+/// once, never sent again, has its disks again, and runs on here, the cluster
+/// having it on this worker.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_whose_disks_the_other_worker_cannot_open_is_asked_back_at_once_and_runs_on_here()
+{
+    let name = "prepared-never-runs-cannot-open-back";
+    let handed = hand_over_ending(name, Some(built()), "worker-0").await;
+    assert_eq!(asked_back(name), 1, "asked back once");
+    let refused = super::CANNOT_RUN_SINCE.lock().unwrap()[name];
+    let back = super::handover::BROUGHT_BACK_AT.lock().unwrap()[name];
+    assert!(
+        back.duration_since(refused) < crate::work::BACK_AFTER / 2,
+        "asked back at once, not after the few seconds a worker that does not run it is given: {:?}",
+        back.duration_since(refused)
+    );
+    let sent = LASTS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(machine, part, _)| machine == name && *part == 0)
+        .count();
+    assert_eq!(sent, 1, "never sent again: {sent} lasts");
+    assert_eq!(
+        handed.phases,
+        vec![i32::from(machine::Phase::Running)],
+        "it runs on here"
+    );
+    let machine = &handed.state.machines[&MachineId::from(name)];
+    assert_eq!(
+        machine.on,
+        Some("worker-0".into()),
+        "the cluster has it here"
+    );
+    assert_eq!(machine.arriving, None);
+    let volume = format!("{name}.root");
+    assert!(
+        handed
+            .here
+            .lock()
+            .unwrap()
+            .disks
+            .iter()
+            .any(|(what, of)| *what == "resume" && *of == volume),
+        "its disk is taken back as it was let go"
     );
 }

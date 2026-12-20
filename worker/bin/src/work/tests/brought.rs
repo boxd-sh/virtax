@@ -166,6 +166,7 @@ impl Destination {
             .clone()
             .expect(tonic::Request::new(crate::proto::ExpectRequest {
                 position: 0,
+                regions: Vec::new(),
                 assets: false,
                 attempt: String::new(),
                 machine: "m".into(),
@@ -228,6 +229,7 @@ async fn a_layer_the_pool_is_slow_to_give_is_waited_for_and_the_machine_is_expec
             client
                 .expect(tonic::Request::new(crate::proto::ExpectRequest {
                     position: 0,
+                    regions: Vec::new(),
                     assets: false,
                     attempt: String::new(),
                     machine: "m".into(),
@@ -708,6 +710,7 @@ async fn a_layer_whose_bring_a_storage_restart_cuts_is_ordered_again_and_the_mac
             client
                 .expect(tonic::Request::new(crate::proto::ExpectRequest {
                     position: 0,
+                    regions: Vec::new(),
                     assets: false,
                     attempt: String::new(),
                     machine: "m".into(),

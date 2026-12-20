@@ -65,7 +65,7 @@ struct Row {
     name: String,
     kind: Kind,
     architecture: Option<&'static str>,
-    interrupt_controllers: Option<String>,
+    features: Option<String>,
     at: String,
     membership: Option<&'static str>,
     placement: Option<&'static str>,
@@ -97,10 +97,11 @@ fn architecture(has: Option<&virtax_machine::proto::Has>) -> Option<&'static str
     words::architecture(has?.architecture)
 }
 
-/// For a worker that says them, the interrupt controllers its host gives, joined
-/// with a comma and a space, such as gic-v3, gic-v2; nothing for any other
-/// node, and for a worker of x86-64, which says none.
-fn interrupt_controllers(has: Option<&virtax_machine::proto::Has>) -> Option<String> {
+/// What a worker gives that not every worker of its architecture does, joined
+/// with a comma and a space: today the interrupt controllers its host gives,
+/// such as gic-v3, gic-v2. Nothing for any other node, and nothing for a worker
+/// that says none, as every worker of x86-64.
+fn features(has: Option<&virtax_machine::proto::Has>) -> Option<String> {
     let said: Vec<&str> = has?
         .interrupt_controllers
         .iter()
@@ -136,7 +137,7 @@ fn control_row(control: &model::Control) -> Row {
         name: control.name.clone(),
         kind: Kind::Control,
         architecture: architecture(control.has.as_ref()),
-        interrupt_controllers: None,
+        features: None,
         at: control.at.clone(),
         membership: None,
         placement: None,
@@ -176,8 +177,7 @@ fn member_row(member: &model::Member) -> Row {
         name,
         kind,
         architecture: architecture(member.has.as_ref()),
-        interrupt_controllers: interrupt_controllers(member.has.as_ref())
-            .filter(|_| kind == Kind::Worker),
+        features: features(member.has.as_ref()).filter(|_| kind == Kind::Worker),
         at,
         membership: membership(member),
         placement: placement(member),
@@ -250,35 +250,44 @@ fn rules(applies: Option<model::Applies>) -> Shown {
     }
 }
 
+/// The list of nodes; its FEATURES column is left out where no node has any,
+/// as in a cluster whose workers are all of x86-64.
 fn node_table(nodes: &[Row]) -> View {
+    let featured = nodes.iter().any(|node| node.features.is_some());
+    let mut headings = vec!["NAME", "KIND", "ARCHITECTURE"];
+    if featured {
+        headings.push("FEATURES");
+    }
+    headings.extend([
+        "ADDRESS",
+        "MEMBERSHIP",
+        "PLACEMENT",
+        "HEALTH",
+        "BUILD",
+        "RULES",
+    ]);
     View::Table(Table {
-        headings: vec![
-            "NAME",
-            "KIND",
-            "ARCHITECTURE",
-            "INTERRUPT CONTROLLERS",
-            "ADDRESS",
-            "MEMBERSHIP",
-            "PLACEMENT",
-            "HEALTH",
-            "BUILD",
-            "RULES",
-        ],
+        headings,
         rows: nodes
             .iter()
             .map(|node| {
-                vec![
+                let mut row = vec![
                     node.name.as_str().into(),
                     node.kind.word().into(),
                     shown(node.architecture),
-                    node.interrupt_controllers.clone().into(),
+                ];
+                if featured {
+                    row.push(node.features.clone().into());
+                }
+                row.extend([
                     node.at.as_str().into(),
                     shown(node.membership),
                     shown(node.placement),
                     shown(node.health),
                     build(node),
                     rules(node.applies),
-                ]
+                ]);
+                row
             })
             .collect(),
         empty: "No nodes.",
@@ -291,10 +300,7 @@ fn node_item(node: &Row) -> View {
             ("Name", node.name.as_str().into()),
             ("Kind", node.kind.word().into()),
             ("Architecture", shown(node.architecture)),
-            (
-                "Interrupt controllers",
-                node.interrupt_controllers.clone().into(),
-            ),
+            ("Features", node.features.clone().into()),
             ("Address", node.at.as_str().into()),
             ("Membership", shown(node.membership)),
             ("Placement", shown(node.placement)),

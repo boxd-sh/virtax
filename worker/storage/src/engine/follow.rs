@@ -10,11 +10,27 @@ use std::time::{Duration, Instant};
 use super::super::EngineError;
 use super::super::cluster::{AnyLayer, LayerName, NodeName, PoolName, Segment, Use, VolumeName};
 use super::super::disk::{Chain, Disk};
+use super::super::extents::ExtentMap;
 use super::super::format::{BLOCK_U64, tag};
+use super::super::layer::referenced;
 use super::super::layer::{
     Layer, Log, LogBytes, NewestCheckpoint, Phase, ReleasedLog, Replay, Stopped, newest_checkpoint,
 };
 use super::super::place::PoolPlace;
+
+/// The segments of the log a replayed map reaches.
+fn reached(map: &ExtentMap, segment: u64) -> BTreeSet<u32> {
+    let mut extents = Vec::new();
+    let mut cursor = (0, 0);
+    loop {
+        let (piece, next) = map.extents_placed_from(cursor, u64::MAX, 4096);
+        extents.extend(piece);
+        match next {
+            Some(next) => cursor = next,
+            None => return referenced(&extents, segment),
+        }
+    }
+}
 use super::super::store::{LayerStore, Opening, StoreError};
 use super::Engine;
 
@@ -65,6 +81,10 @@ struct Following {
     /// name yet: read as the layer's until the view names them, and then as
     /// the view says. Only what a place's own header says is taken from it.
     carried: BTreeSet<(PoolName, u64)>,
+    /// Places of a checkpoint slot this worker, taking the layer over,
+    /// settled against: known, never read again as the layer's, and given
+    /// back once it carries the layer on.
+    set_aside: BTreeSet<(PoolName, u64)>,
     /// The bound the last follow read short of, and how many follows in a
     /// row read short of it: the worker asks again for the same bound when
     /// a disk let go for a switch is not read up to where it was let go.
@@ -310,7 +330,8 @@ impl Engine {
                 (follower, false, None)
             }
             _ => {
-                let (replay, log, checkpoint, known) = self.read_from_newest(&live, &segments)?;
+                let (replay, log, checkpoint, known) =
+                    self.read_from_newest(&live, &segments, &BTreeSet::new())?;
                 let follower = Arc::new(Follower {
                     live: live.clone(),
                     frozen: record.chain.frozen.clone(),
@@ -322,6 +343,7 @@ impl Engine {
                         checkpoint,
                         known,
                         carried: BTreeSet::new(),
+                        set_aside: BTreeSet::new(),
                         short: None,
                     }),
                 });
@@ -451,6 +473,18 @@ impl Engine {
         tail: &Tail,
         until_resumed: bool,
     ) -> Result<Arc<Disk>, EngineError> {
+        self.asking_again(volume, super::TAKEN_OVER_ASKED_AGAIN_MOST, |last| {
+            self.take_over_once(volume, tail, until_resumed, last)
+        })
+    }
+
+    fn take_over_once(
+        &self,
+        volume: &VolumeName,
+        tail: &Tail,
+        until_resumed: bool,
+        last: bool,
+    ) -> Result<Arc<Disk>, EngineError> {
         if self.shared.is_stopped() {
             return Err(EngineError::Stopped);
         }
@@ -492,11 +526,35 @@ impl Engine {
             _ => segments,
         };
         for (at, name) in follower.frozen.iter().enumerate() {
-            if following.frozen[at].is_none() {
-                following.frozen[at] = Some(self.frozen_layer(name, &segments, None)?);
+            match &following.frozen[at] {
+                None => following.frozen[at] = Some(self.frozen_layer(name, &segments, None)?),
+                // Opened while followed, maybe on a view behind: what it
+                // lacked may be named now.
+                Some(layer) if layer.phase() == Phase::Whole => {
+                    self.learn_places(layer, &segments)?;
+                }
+                Some(_) => {}
             }
         }
-        self.learn(&tail.live, following, &segments)?;
+        if !last {
+            let frozen: Vec<Arc<Layer>> = following.frozen.iter().flatten().cloned().collect();
+            super::refuse_frozen_unplaced(&frozen)?;
+        }
+        // Every place of the layer is read again, one header each: what the
+        // follower read while another worker wrote the layer (a place
+        // granted again since, read under its life before's header as a
+        // segment of the log or another checkpoint slot) is taken as its
+        // header says now, so that the layer carries on in the places and
+        // slots the pool has. Of what the follower read before, nothing is
+        // kept that is not read again: a place given back since, and free or
+        // granted again for another segment, is not the layer's under the
+        // ordinal it was read as, and carried on under it, it would be given
+        // back for that ordinal once judged dead, freeing whatever segment
+        // holds the place then.
+        following.known.clear();
+        following.checkpoint.clear();
+        following.log.clear();
+        let (settled, given_up) = self.learned(&tail.live, following, &segments, true)?;
         self.catch_up(&tail.live, following, Some(tail.end), &segments)?;
         if following.replay.seq != tail.seq || following.replay.at < tail.end {
             return Err(EngineError::Invalid(format!(
@@ -504,8 +562,30 @@ impl Engine {
                 tail.live, following.replay.seq, following.replay.at, tail.seq, tail.end
             )));
         }
+        // Refused before anything of the follower is spent on it, so that it
+        // can be tried again: a segment the map reaches with no place read
+        // for it.
+        let lost: Vec<u32> = reached(&following.replay.map, self.shared.segment)
+            .into_iter()
+            .filter(|ordinal| !following.log.contains_key(ordinal))
+            .collect();
+        if !lost.is_empty() {
+            return Err(EngineError::Unplaced {
+                layer: tail.live.clone(),
+                segments: lost,
+            });
+        }
         let frozen: Vec<Arc<Layer>> = following.frozen.iter().flatten().cloned().collect();
         let live = self.carried_on(&tail.live, following, tail.newest, until_resumed)?;
+        // Carried on from the checkpoint it took: the places of the slot it
+        // did not take are given back.
+        super::say_settled(&tail.live, &settled);
+        if !given_up.is_empty() {
+            self.shared.tell(super::super::cluster::Told::GivenBack {
+                layer: AnyLayer::Disk(tail.live.clone()),
+                segments: given_up,
+            });
+        }
         let extents: usize = frozen
             .iter()
             .chain(std::iter::once(&live))
@@ -641,12 +721,13 @@ impl Engine {
 
     /// The live layer's log read from its newest checkpoint in the pool:
     /// the replay, the places of its log and of its checkpoints, and every
-    /// place the cluster has for it.
+    /// place read as the layer's.
     #[allow(clippy::type_complexity)]
     fn read_from_newest(
         &self,
         live: &LayerName,
         segments: &[Segment],
+        set_aside: &BTreeSet<(PoolName, u64)>,
     ) -> Result<
         (
             Replay,
@@ -657,7 +738,10 @@ impl Engine {
         EngineError,
     > {
         let any = AnyLayer::Disk(live.clone());
-        let mine: Vec<Segment> = of_layer(&any, segments).cloned().collect();
+        let mine: Vec<Segment> = of_layer(&any, segments)
+            .filter(|segment| !set_aside.contains(&(segment.on.clone(), segment.at)))
+            .cloned()
+            .collect();
         let found = self.shared.pools.find(&any, &mine)?;
         if let Some(by) = found.map_writers.values().next() {
             return Err(EngineError::FrozenInPool {
@@ -668,22 +752,42 @@ impl Engine {
         let layer_tag = tag(live.as_str());
         let newest = newest_checkpoint(None, &found.checkpoint, self.shared.segment, layer_tag);
         let replay = Replay::starting(layer_tag, self.shared.segment, newest.as_ref());
-        let known = mine
-            .iter()
-            .map(|segment| (segment.on.clone(), segment.at))
-            .collect();
+        // Known: the places read as the layer's. One read before its header
+        // was written, or still holding another life's, is read again at the
+        // next follow and at the take-over.
+        let overwritten: Vec<(PoolName, u64)> = found.overwritten_places().collect();
+        let mut known = found.read;
+        known.extend(overwritten);
         Ok((replay, found.log, found.checkpoint, known))
     }
 
     /// Takes up what the cluster has of the live layer that it did not have
-    /// when last asked: places granted since are read for which segment of
-    /// the layer they are, and places given back are forgotten.
+    /// when last asked: places granted since, and places not read as the
+    /// layer's yet (a header not written when last read), are read for which
+    /// segment of the layer they are, and places given back are forgotten.
     fn learn(
         &self,
         live: &LayerName,
         following: &mut Following,
         segments: &[Segment],
     ) -> Result<(), EngineError> {
+        self.learned(live, following, segments, false).map(|_| ())
+    }
+
+    /// As [`Self::learn`]; `writing`, as the worker that takes the layer
+    /// over and writes it from now on, it settles a checkpoint slot a
+    /// released build left with two places for one of its segments
+    /// ([`super::super::layer::settle_checkpoint_slots`]), where a follower refuses
+    /// it: answers what it settled, and the places it did not take, to be
+    /// given back once the layer is carried on from what it took.
+    #[allow(clippy::type_complexity)]
+    fn learned(
+        &self,
+        live: &LayerName,
+        following: &mut Following,
+        segments: &[Segment],
+        writing: bool,
+    ) -> Result<(Vec<super::super::layer::Settled>, Vec<(PoolName, u64)>), EngineError> {
         let any = AnyLayer::Disk(live.clone());
         let now: BTreeSet<(PoolName, u64)> = of_layer(&any, segments)
             .map(|segment| (segment.on.clone(), segment.at))
@@ -703,21 +807,35 @@ impl Engine {
             .cloned()
             .collect();
         if new.is_empty() {
-            return Ok(());
+            return Ok((Vec::new(), Vec::new()));
         }
-        let found = self.shared.pools.find(&any, &new)?;
+        let (found, settled) = match writing {
+            true => self.shared.pools.find_writing(&any, &new)?,
+            false => (self.shared.pools.find(&any, &new)?, Vec::new()),
+        };
         if let Some(by) = found.map_writers.values().next() {
             return Err(EngineError::FrozenInPool {
                 layer: live.clone(),
                 by: by.clone(),
             });
         }
+        let given_up: Vec<(PoolName, u64)> = settled
+            .iter()
+            .flat_map(|slot| {
+                slot.places
+                    .iter()
+                    .filter(|place| !slot.took.contains(place))
+            })
+            .cloned()
+            .collect();
+        following.known.extend(found.overwritten_places());
         following.log.extend(found.log);
         following.checkpoint.extend(found.checkpoint);
-        following
-            .known
-            .extend(new.iter().map(|segment| (segment.on.clone(), segment.at)));
-        Ok(())
+        following.known.extend(found.read);
+        // Set aside: known, so never read again, and in no slot.
+        following.known.extend(given_up.iter().cloned());
+        following.set_aside.extend(given_up.iter().cloned());
+        Ok((settled, given_up))
     }
 
     /// Reads the live layer's log on, from its newest checkpoint again once
@@ -792,7 +910,9 @@ impl Engine {
                 Stopped::Lacks(_) | Stopped::Broken(_) => {
                     tracing::info!(layer = %live, at = following.replay.at, ?stopped, "a followed live layer is read again from its newest checkpoint");
                     let since = Instant::now();
-                    let (replay, log, checkpoint, known) = self.read_from_newest(live, segments)?;
+                    let (replay, log, checkpoint, mut known) =
+                        self.read_from_newest(live, segments, &following.set_aside)?;
+                    known.extend(following.set_aside.iter().cloned());
                     caught.again_for = Some(stopped);
                     reading_again = Some((replay.at, since));
                     following.replay = replay;

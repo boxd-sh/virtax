@@ -801,3 +801,57 @@ async fn a_late_switch_after_the_undo_is_refused_and_the_machine_stays_here() {
     );
     worker.end().await;
 }
+
+/// Leaves `machine` as [`a_still_copy`] does, but arriving on worker-1 from
+/// here, as a switch agreed and not yet run there leaves it.
+async fn an_arriving_still_copy(worker: &mut Restartable, machine: &str) {
+    a_still_copy(worker, machine).await;
+    worker
+        .local
+        .change(|state| {
+            let moved = state.machines.get_mut(&MachineId::from(machine)).unwrap();
+            moved.arriving = Some("worker-0".into());
+        })
+        .unwrap();
+}
+
+/// Waits until the still copy of `machine` is brought back here.
+async fn brought_back(worker: &Restartable, machine: &str) {
+    for n in 0..60 {
+        if super::handover::BROUGHT_BACK
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|back| back == machine)
+        {
+            return;
+        }
+        worker.nudge(&format!("{machine}-nudge-{n}")).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    panic!("{machine} is never asked back");
+}
+
+/// The still copy's pass asks to have the machine back and nothing else: it
+/// reports nothing of a machine the cluster has on another worker, which the
+/// cluster would take from no worker but that one.
+#[tokio::test]
+async fn a_still_copy_asked_back_is_brought_back_and_reports_nothing_of_the_machine() {
+    let mut worker = Restartable::new().await;
+    let worker_1 = worker.serve_worker_1();
+    let name = "copy-never-runs-back";
+    an_arriving_still_copy(&mut worker, name).await;
+    brought_back(&worker, name).await;
+    assert_eq!(
+        super::handover::CALLED_OFF
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|off| *off == name)
+            .count(),
+        0,
+        "no call-off of the move is reported from here"
+    );
+    worker_1.cancel();
+    worker.end().await;
+}

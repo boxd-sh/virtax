@@ -16,7 +16,7 @@ set -uo pipefail
 tool=${1:-$(cd "$(dirname "$0")" && pwd)/rollout}
 here=$(mktemp -d)
 mkdir -p "$here/worker" "$here/bin"
-eval "$(sed -n '/^say() {/p;/^fail() {/p;/^record_lines() {/,/^}/p;/^node_holds() {/,/^}/p;/^drained() {/,/^}/p;/^verify() {/,/^}/p' "$tool")"
+eval "$(sed -n '/^say() {/p;/^fail() {/p;/^shipped() {/,/^}/p;/^record_lines() {/,/^}/p;/^node_holds() {/,/^}/p;/^drained() {/,/^}/p;/^verify() {/,/^}/p' "$tool")"
 # worker_down, with /var/tmp/ under this test's directory.
 eval "$(sed -n '/^worker_down() {/,/^}/p;/^marks_cleared() {/,/^}/p' "$tool" | sed "s|/var/tmp/|$here/var/|g")"
 speaker_down() { :; } # these workers name no endpoint; rollout-speaker-test tests the speaker

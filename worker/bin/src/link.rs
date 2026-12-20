@@ -1446,6 +1446,9 @@ async fn hear<C: Cluster>(
                     let volumes: std::collections::BTreeSet<String> =
                         waiting.volumes.into_iter().collect();
                     let state = cluster.state();
+                    let why = cluster.no_piece().unwrap_or_else(|| {
+                        String::from("its disk waits for room in the pool to be freed")
+                    });
                     for (id, machine) in &state.machines {
                         if machine.on.as_ref() != Some(cluster.node()) {
                             continue;
@@ -1455,11 +1458,9 @@ async fn hear<C: Cluster>(
                             .iter()
                             .any(|disk| volumes.contains(&disk.volume.0))
                         {
-                            true => crate::waiting::says(
-                                id,
-                                crate::waiting::Source::PoolRoom,
-                                "its disk waits for room in the pool to be freed",
-                            ),
+                            true => {
+                                crate::waiting::says(id, crate::waiting::Source::PoolRoom, &why)
+                            }
                             false => crate::waiting::over(id, crate::waiting::Source::PoolRoom),
                         }
                     }

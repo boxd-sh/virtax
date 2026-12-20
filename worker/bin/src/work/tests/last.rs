@@ -7,6 +7,7 @@ mod redirected;
 mod restarted;
 mod transport;
 mod unfrozen;
+mod unopened;
 mod unsaved;
 
 /// A worker a machine is moving to, with the machine expected and its regions
@@ -195,6 +196,7 @@ async fn coming_networked(
     client
         .expect(crate::proto::ExpectRequest {
             position: 0,
+            regions: Vec::new(),
             assets: false,
             attempt: String::new(),
             machine: "m".into(),
@@ -486,6 +488,7 @@ impl Coming {
         self.client
             .expect(crate::proto::ExpectRequest {
                 position: 0,
+                regions: Vec::new(),
                 assets: false,
                 machine: "m".into(),
                 from: "worker-0".into(),
@@ -884,6 +887,7 @@ async fn a_worker_that_lost_a_machines_last_runs_it_once_it_is_sent_again() {
     client
         .expect(crate::proto::ExpectRequest {
             position: 0,
+            regions: Vec::new(),
             assets: false,
             attempt: "again".into(),
             machine: "m".into(),
@@ -1104,6 +1108,7 @@ async fn sent_again(
     client
         .expect(crate::proto::ExpectRequest {
             position: 0,
+            regions: Vec::new(),
             assets: false,
             attempt: attempt.into(),
             machine: "m".into(),

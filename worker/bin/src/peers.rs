@@ -9,7 +9,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 use virtax_vmm::vm::arch::Shown as Processors;
 
-use crate::names::{MachineId, NodeName};
+use crate::names::{MachineId, MemoryLayerName, NodeName};
 use crate::proto::{self as wire, workers_server::Workers};
 
 pub type Client = wire::workers_client::WorkersClient<
@@ -35,6 +35,8 @@ pub enum Asked {
         /// The agreed position at which the other worker saw the move; 0
         /// when it does not say.
         position: u64,
+        /// The machine's regions, with a machine sent again; none otherwise.
+        regions: Vec<crate::state::Region>,
     },
     Bring(wire::Coming),
     Forget {
@@ -93,6 +95,9 @@ pub struct Last {
 pub enum NotRun {
     Refused(String),
     Lost(String),
+    /// This worker cannot run the machine at all: it could not open its disks
+    /// and has let go of everything it had of them.
+    Cannot(String),
 }
 
 /// What one call of a round's pages came to here.
@@ -144,6 +149,10 @@ pub struct Peers {
     /// a coming machine is taken without asking, and only its restore says
     /// whether it can run here.
     processors: Option<Arc<Processors>>,
+    /// The MSRs this host's KVM takes; when they are not known, the MSRs a
+    /// coming machine's state carries are not compared, and its restore
+    /// decides.
+    msrs: Option<Arc<std::collections::BTreeSet<u32>>>,
 }
 
 pub fn peers() -> (Peers, mpsc::Receiver<Asking>) {
@@ -153,6 +162,7 @@ pub fn peers() -> (Peers, mpsc::Receiver<Asking>) {
             asking,
             showing: Showing::default(),
             processors: None,
+            msrs: None,
         },
         asked,
     )
@@ -224,6 +234,11 @@ fn cannot_run_here(machine: &str, why: String) -> Status {
             why,
         },
     )
+}
+
+#[cfg(test)]
+pub(crate) fn cannot_run_here_for_tests(machine: &str, why: String) -> Status {
+    cannot_run_here(machine, why)
 }
 
 fn no_such_assets(seen: &str) -> Status {
@@ -306,12 +321,29 @@ impl Peers {
         }
     }
 
+    /// These peers, who refuse a coming machine whose state carries an MSR
+    /// this host's KVM does not take, one of `here`.
+    #[must_use]
+    pub fn msrs(self, here: impl IntoIterator<Item = u32>) -> Self {
+        Self {
+            msrs: Some(Arc::new(here.into_iter().collect())),
+            ..self
+        }
+    }
+
     /// Refuses `machine` when this host cannot show it what `built` says it
     /// is shown where it runs: no state of it could ever run here. What it
     /// is shown, when this build cannot read it, is not compared, and its
     /// restore decides.
     fn runs_here(&self, machine: &str, built: Option<&virtax_vmm::AsBuilt>) -> Result<(), Status> {
-        let (Some(here), Some(built)) = (&self.processors, built) else {
+        let Some(built) = built else {
+            return Ok(());
+        };
+        if let Some(why) = self.lacks_msrs(built) {
+            tracing::warn!(%machine, "a coming machine is refused: {why}");
+            return Err(cannot_run_here(machine, why));
+        }
+        let Some(here) = &self.processors else {
             return Ok(());
         };
         if built.shown.is_empty() {
@@ -333,6 +365,25 @@ impl Peers {
         };
         tracing::warn!(%machine, "a coming machine is refused: {why}");
         Err(cannot_run_here(machine, why))
+    }
+
+    /// Why a machine built as `built` cannot be restored here for the MSRs its
+    /// state carries: those this host's KVM does not take; none when it takes
+    /// them all, or when either side does not say.
+    fn lacks_msrs(&self, built: &virtax_vmm::AsBuilt) -> Option<String> {
+        let here = self.msrs.as_ref()?;
+        let lacking: Vec<String> = built
+            .msrs
+            .iter()
+            .filter(|msr| !here.contains(msr))
+            .map(|msr| format!("{msr:#x}"))
+            .collect();
+        (!lacking.is_empty()).then(|| {
+            format!(
+                "its KVM does not take every MSR the machine's state carries; it lacks {}",
+                lacking.join(", ")
+            )
+        })
     }
 
     async fn ask(&self, asked: Asked) -> Result<(), Status> {
@@ -384,6 +435,7 @@ impl Workers for Peers {
             attempt,
             assets,
             position,
+            regions,
         } = request.into_inner();
         self.runs_here(&machine, built.as_ref())?;
         self.ask(Asked::Expect {
@@ -393,6 +445,18 @@ impl Workers for Peers {
             attempt,
             shows: assets,
             position,
+            regions: regions
+                .into_iter()
+                .map(|region| crate::state::Region {
+                    at: region.at,
+                    size: region.size,
+                    layers: region
+                        .layers
+                        .into_iter()
+                        .map(MemoryLayerName::from)
+                        .collect(),
+                })
+                .collect(),
         })
         .await?;
         Ok(Response::new(wire::ExpectAnswer {
@@ -501,6 +565,7 @@ impl Workers for Peers {
             .map_err(|not| match not {
                 NotRun::Refused(why) => Status::failed_precondition(why),
                 NotRun::Lost(why) => Status::not_found(why),
+                NotRun::Cannot(why) => cannot_run_here(&machine, why),
             })?;
         Ok(Response::new(wire::RunAnswer {
             machine,

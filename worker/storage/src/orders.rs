@@ -493,7 +493,7 @@ impl Orders {
                     true => DropFor::Removal,
                     false => DropFor::Stop,
                 };
-                self.blocks.let_go(volume);
+                self.blocks.let_go(volume, crate::blocks::LetGo::Dropped);
                 self.engine.drop_volume_for(volume, dropping)?;
             }
             Job::Grow { volume, size } => {
@@ -530,7 +530,7 @@ impl Orders {
                 if let Some(disk) = self.engine.disk(volume) {
                     disk.end_waiting();
                 }
-                self.blocks.let_go(volume);
+                self.blocks.let_go(volume, crate::blocks::LetGo::GivenUp);
                 self.engine.give_up_volume(volume)?;
             }
             Job::Follow {

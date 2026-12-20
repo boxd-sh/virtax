@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+# rollout ships its own functions to a host as a list, `declare -f NAME...` (or `shipped NAME...`, which adds the
+# guard that stops a host script at a missing command), and a host runs them with nothing else of the tool: a
+# function the list ships that calls another function of the tool the same list does not ship meets "command not
+# found" there. This reads the tool, and fails naming each list, the shipped function and the one it calls but the
+# list leaves out (a call through another shipped function is found as that function's own call).
+#
+# usage: rollout-shipped-test [ROLLOUT]     prints one line per list that lacks a function, the guard's case, then
+#                                           PASS or FAIL
+import re
+import sys
+from pathlib import Path
+
+tool = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).with_name("rollout")
+lines = tool.read_text().splitlines()
+
+functions = {}
+name = None
+for line in lines:
+    started = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\(\) \{$", line)
+    if name is None and started:
+        name, body = started.group(1), []
+    elif name is not None and line == "}":
+        functions[name] = "\n".join(body)
+        name = None
+    elif name is not None:
+        body.append(line)
+
+# A body as the shell runs it: comments and quoted text dropped, the command substitutions inside double quotes
+# (where calls are) kept.
+def code(body):
+    out, i, n = [], 0, len(body)
+    def substitution(i):
+        depth, start = 0, i
+        while i < n:
+            if body.startswith("$(", i):
+                depth += 1
+                i += 2
+                continue
+            if body[i] == ")":
+                depth -= 1
+                i += 1
+                if depth == 0:
+                    return body[start:i], i
+                continue
+            i += 1
+        return body[start:], n
+    while i < n:
+        c = body[i]
+        if c == "'":
+            end = body.find("'", i + 1)
+            i = n if end < 0 else end + 1
+            out.append("''")
+        elif c == '"':
+            i += 1
+            kept = []
+            while i < n and body[i] != '"':
+                if body[i] == "\\":
+                    i += 2
+                elif body.startswith("$(", i):
+                    text, i = substitution(i)
+                    kept.append(" " + text + " ")
+                else:
+                    i += 1
+            i += 1
+            out.append('"' + "".join(kept) + '"')
+        elif c == "#" and (i == 0 or body[i - 1] in " \t\n;"):
+            end = body.find("\n", i)
+            i = n if end < 0 else end
+        elif c == "\\":
+            out.append(body[i : i + 2])
+            i += 2
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+# A function of the tool in command position: at the start of a command (after a newline, ;, &&, ||, |, a
+# parenthesis, a brace, `$(`, a backquote, or a reserved word that runs what follows it). A function the body
+# defines for itself is its own.
+def calls(body):
+    found = set()
+    body = code(body)
+    own = set(re.findall(r"(?:^|[;{]|\s)([A-Za-z_][A-Za-z0-9_]*)\(\) *\{", body, re.M))
+    for candidate in functions:
+        if candidate in own:
+            continue
+        pattern = (
+            r"(?:^|[;&|(`{]|\$\(|\b(?:then|do|else|if|elif|while|until|!)\s)\s*"
+            + re.escape(candidate)
+            + r"(?![A-Za-z0-9_-])"
+        )
+        if re.search(pattern, body, re.M):
+            found.add(candidate)
+    return found
+
+failed = 0
+for number, line in enumerate(lines, 1):
+    for listed in re.finditer(r"(?:declare -f|\bshipped)\s+([A-Za-z_][A-Za-z0-9_ ]*)", line):
+        names = [word for word in listed.group(1).split() if word in functions]
+        if not names:
+            continue
+        missing = []
+        for shipped in names:
+            for called in sorted(calls(functions[shipped]) - set(names) - {shipped}):
+                missing.append(f"{shipped} calls {called}")
+        if missing:
+            failed += 1
+            print(f"line {number}: the list from {names[0]} ships without what it calls: {'; '.join(missing)}")
+
+# The guard `shipped` puts first: a host script that calls what it was not sent stops there, loudly, even where the
+# call is in a command substitution whose stderr it redirects, so a caller never compares what it printed.
+import subprocess
+
+if "shipped" not in functions:
+    print("FAIL: the tool has no `shipped`, the guard that stops a host script at a command it was not sent")
+    print("FAIL")
+    sys.exit(1)
+script = r"""
+shipped() {
+%s
+}
+f() { local x; x=$(missing_fn 2>&1); echo "compared:$x"; }
+{ shipped f; echo 'f; echo after'; } | bash -s
+""" % functions["shipped"]
+ran = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+guarded = (
+    ran.returncode != 0
+    and "compared" not in ran.stdout
+    and "after" not in ran.stdout
+    and "rollout: missing_fn is not a command on" in ran.stderr
+)
+print(("ok" if guarded else "FAIL") + ": a host script that calls what it was not sent stops at it, said on stderr")
+if not guarded:
+    print(f"  exit {ran.returncode}, stdout {ran.stdout!r}, stderr {ran.stderr!r}")
+    failed += 1
+
+# A host script runs over ssh with its stdout and stderr the session's pipes, and ssh returns once every holder of
+# them has closed it. A program the script leaves running (started_as's) must hold none of them, nor anything the
+# guard opens: the session's reader sees its end within a moment of the script's end, the program still running.
+# started_as's setpriv, which needs root to change groups, is left out; what the program inherits is the same.
+import os
+import select
+import time
+
+made = subprocess.run(
+    ["bash", "-c", 'eval "$(sed -n \'/^shipped() {/,/^}/p;/^started_as() {/,/^}/p\' "$1")"; shipped started_as', "_", str(tool)],
+    capture_output=True,
+    text=True,
+)
+host_script = made.stdout.replace(
+    '/usr/bin/setpriv --reuid="$user" --regid="$group" --init-groups /usr/bin/setsid', "/usr/bin/setsid"
+)
+log = Path(os.environ.get("TMPDIR", "/tmp")) / f"rollout-shipped-test.{os.getpid()}.log"
+host_script += f"""
+envs=()
+args=(sleep 300)
+started_as "$(id -un)" / {log}
+echo "started $!"
+"""
+session = subprocess.Popen(["bash", "-s"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+session.stdin.write(host_script.encode())
+session.stdin.close()
+open_pipes = {session.stdout.fileno(): session.stdout, session.stderr.fileno(): session.stderr}
+said = b""
+deadline = time.monotonic() + 3
+while open_pipes and time.monotonic() < deadline:
+    ready, _, _ = select.select(list(open_pipes), [], [], 0.1)
+    for fd in ready:
+        chunk = os.read(fd, 4096)
+        if chunk:
+            said += chunk
+        else:
+            del open_pipes[fd]
+session.wait(timeout=5)
+standin = next((line.split()[1] for line in said.decode().splitlines() if line.startswith("started ")), None)
+running = standin is not None and Path(f"/proc/{standin}").exists()
+closed = not open_pipes
+if standin:
+    subprocess.run(["pkill", "-P", standin], capture_output=True)
+    subprocess.run(["kill", standin], capture_output=True)
+log.unlink(missing_ok=True)
+print(
+    ("ok" if closed and running else "FAIL")
+    + ": a program a host script starts through started_as leaves the session's pipes to close at the script's end"
+)
+if not (closed and running):
+    print(f"  pipes closed: {closed}; the stand-in still running: {running}; the script said {said.decode()!r}")
+    failed += 1
+
+print("FAIL" if failed else "PASS: every shipped list ships each function of the tool its functions call")
+sys.exit(1 if failed else 0)
