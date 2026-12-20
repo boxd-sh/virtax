@@ -104,6 +104,7 @@ impl Rig {
                 Bytes::from_static(data),
                 condition,
                 virtax_bucket::Tried::First,
+                virtax_bucket::Shape::Grows,
                 by,
                 done,
             )
@@ -212,6 +213,7 @@ fn a_create_that_went_through_before_its_answer_was_cut_is_ours() {
         Bytes::from_static(b"ours"),
         Condition::IfAbsent,
         virtax_bucket::Tried::First,
+        virtax_bucket::Shape::Grows,
         by,
         Box::new(move |written| {
             let _ = send.send(written);
@@ -232,6 +234,7 @@ fn a_create_that_went_through_before_its_answer_was_cut_is_ours() {
         Bytes::from_static(b"ours"),
         Condition::IfAbsent,
         virtax_bucket::Tried::First,
+        virtax_bucket::Shape::Grows,
         by,
         Box::new(move |written| {
             let _ = send.send(written);
@@ -332,6 +335,7 @@ fn a_store_out_of_reach_is_gone_by_the_deadline() {
             Bytes::from_static(b"x"),
             Condition::Always,
             virtax_bucket::Tried::First,
+            virtax_bucket::Shape::Grows,
             by,
             done,
         )
@@ -353,6 +357,7 @@ fn a_write_asked_again_is_settled_by_reading_back() {
                 Bytes::from_static(data),
                 Condition::IfAbsent,
                 virtax_bucket::Tried::Again,
+                virtax_bucket::Shape::Grows,
                 soon(),
                 done,
             )
@@ -376,6 +381,28 @@ fn a_write_asked_again_is_settled_by_reading_back() {
         Err(Failure::Refused),
         "another writer's bytes: refused"
     );
+}
+
+/// A put asked again for the holder after the record said so is asked as
+/// for the first time: a refused condition refuses it, even over its own
+/// bytes, and is never settled by reading back.
+#[test]
+fn a_write_asked_as_held_is_refused_as_a_first_one_is() {
+    let rig = rig(Faults::default());
+    rig.write("p/h", b"ours", Condition::IfAbsent)
+        .expect("written");
+    let held = wait(|done| {
+        rig.objects.write(
+            "p/h",
+            Bytes::from_static(b"ours"),
+            Condition::IfAbsent,
+            virtax_bucket::Tried::Held,
+            virtax_bucket::Shape::Grows,
+            soon(),
+            done,
+        )
+    });
+    assert_eq!(held, Err(Failure::Refused));
 }
 
 #[test]

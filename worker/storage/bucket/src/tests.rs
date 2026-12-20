@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::*;
@@ -215,10 +215,11 @@ impl Objects for Refusing {
         data: bytes::Bytes,
         condition: Condition,
         tried: crate::objects::Tried,
+        shape: crate::objects::Shape,
         by: Instant,
         done: crate::objects::WriteAnswer,
     ) {
-        self.0.write(key, data, condition, tried, by, done);
+        self.0.write(key, data, condition, tried, shape, by, done);
     }
 
     fn delete(
@@ -717,6 +718,7 @@ fn write_on(
         bytes::Bytes::from_static(data),
         condition,
         tried,
+        crate::objects::Shape::Grows,
         Instant::now() + Duration::from_secs(5),
         Box::new(move |written| {
             let _ = sent.send(written);
@@ -1120,10 +1122,11 @@ impl Objects for Unsettled {
         data: bytes::Bytes,
         condition: Condition,
         tried: crate::objects::Tried,
+        shape: crate::objects::Shape,
         by: Instant,
         done: crate::objects::WriteAnswer,
     ) {
-        self.0.write(key, data, condition, tried, by, done);
+        self.0.write(key, data, condition, tried, shape, by, done);
     }
 
     fn delete(
@@ -1584,6 +1587,7 @@ fn a_late_put_and_delete_of_a_life_before_never_take_the_next_holders_same_bytes
             object_of(&pattern(6, piece)),
             Condition::IfMatch(old.clone()),
             Tried::First,
+            crate::objects::Shape::Grows,
             by(),
             done,
         )
@@ -1673,5 +1677,173 @@ fn a_piece_without_a_header_is_refused_not_misread() {
             .as_ref()
             .is_err_and(|why| why.to_string().contains("no piece header")),
         "{filled:?}"
+    );
+}
+
+/// A store that keeps, for each write, its key, how it was tried and its
+/// shape, in order.
+struct Asking {
+    objects: Arc<MemoryObjects>,
+    appends: bool,
+    asked: Mutex<Vec<(String, crate::objects::Tried, crate::objects::Shape)>>,
+}
+
+impl Asking {
+    fn new(objects: &Arc<MemoryObjects>, appends: bool) -> Arc<Self> {
+        Arc::new(Self {
+            objects: Arc::clone(objects),
+            appends,
+            asked: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn asked(&self) -> Vec<(String, crate::objects::Tried, crate::objects::Shape)> {
+        self.asked.lock().expect("the asked").clone()
+    }
+}
+
+impl Objects for Asking {
+    fn read(
+        &self,
+        key: &str,
+        from: u64,
+        into: Vec<u8>,
+        by: Instant,
+        done: crate::objects::ReadAnswer,
+    ) {
+        self.objects.read(key, from, into, by, done);
+    }
+
+    fn read_if(
+        &self,
+        key: &str,
+        from: u64,
+        into: Vec<u8>,
+        tag: ETag,
+        by: Instant,
+        done: crate::objects::ReadAnswer,
+    ) {
+        self.objects.read_if(key, from, into, tag, by, done);
+    }
+
+    fn write(
+        &self,
+        key: &str,
+        data: bytes::Bytes,
+        condition: Condition,
+        tried: crate::objects::Tried,
+        shape: crate::objects::Shape,
+        by: Instant,
+        done: crate::objects::WriteAnswer,
+    ) {
+        self.asked
+            .lock()
+            .expect("the asked")
+            .push((key.to_owned(), tried, shape));
+        self.objects
+            .write(key, data, condition, tried, shape, by, done);
+    }
+
+    fn delete(
+        &self,
+        key: &str,
+        tag: Option<ETag>,
+        by: Instant,
+        done: crate::objects::DeleteAnswer,
+    ) {
+        self.objects.delete(key, tag, by, done);
+    }
+
+    fn appends(&self) -> bool {
+        self.appends
+    }
+
+    fn append(
+        &self,
+        key: &str,
+        offset: u64,
+        data: bytes::Bytes,
+        condition: Condition,
+        tried: crate::objects::Tried,
+        by: Instant,
+        done: crate::objects::WriteAnswer,
+    ) {
+        self.objects
+            .append(key, offset, data, condition, tried, by, done);
+    }
+
+    fn head(&self, key: &str, by: Instant, done: crate::objects::HeadAnswer) {
+        self.objects.head(key, by, done);
+    }
+}
+
+/// A put the store refused, written again on the tag there because the
+/// record says this worker holds the place, is asked as held: the first try
+/// as first.
+#[test]
+fn a_put_written_over_on_the_tag_there_for_the_holder_is_asked_as_held() {
+    let objects = Arc::new(MemoryObjects::default());
+    let piece = usize::try_from(PIECE).expect("fits");
+    objects.put_piece(
+        "cluster/pool-a/00000001/00",
+        bytes::Bytes::from(pattern(9, piece)),
+    );
+    let asking = Asking::new(&objects, false);
+    let pool = BucketPool::new(
+        Arc::clone(&asking) as Arc<dyn Objects>,
+        Settings::new("cluster/pool-a", 4 * SEGMENT, SEGMENT),
+    );
+    pool.held_by(holding());
+    pool.fresh(SEGMENT, SEGMENT);
+    pool.write(SEGMENT, &pattern(1, piece)).expect("written");
+    pool.flush().expect("flushed, not fenced");
+    let tries: Vec<crate::objects::Tried> = asking
+        .asked()
+        .into_iter()
+        .filter(|(key, ..)| key == "cluster/pool-a/00000001/00")
+        .map(|(_, tried, _)| tried)
+        .collect();
+    assert_eq!(
+        tries,
+        [crate::objects::Tried::First, crate::objects::Tried::Held]
+    );
+}
+
+/// The pieces of a segment the engine said it writes whole are put in that
+/// shape, the others as pieces that grow; a segment given back, forgotten
+/// or granted afresh is one that grows again until it is said once more.
+#[test]
+fn a_segment_said_to_be_of_a_shape_is_put_in_it_until_its_life_here_ends() {
+    use crate::objects::Shape;
+    let objects = Arc::new(MemoryObjects::appending());
+    let asking = Asking::new(&objects, true);
+    let pool = BucketPool::new(
+        Arc::clone(&asking) as Arc<dyn Objects>,
+        Settings::new("cluster/pool-a", 4 * SEGMENT, SEGMENT),
+    );
+    let shapes = |asking: &Asking| -> Vec<(String, Shape)> {
+        asking
+            .asked()
+            .into_iter()
+            .map(|(key, _, shape)| (key, shape))
+            .collect()
+    };
+    pool.held_by(holding());
+    pool.fresh(0, 2 * SEGMENT);
+    pool.shaped(SEGMENT, SEGMENT, crate::objects::Shape::Whole);
+    pool.write(0, &pattern(1, 4096)).expect("written");
+    pool.write(SEGMENT, &pattern(2, 4096)).expect("written");
+    pool.flush().expect("flushed");
+    let asked: std::collections::BTreeMap<String, Shape> = shapes(&asking).into_iter().collect();
+    assert_eq!(asked.get("cluster/pool-a/00000000/00"), Some(&Shape::Grows));
+    assert_eq!(asked.get("cluster/pool-a/00000001/00"), Some(&Shape::Whole));
+    assert!(pool.give_back(SEGMENT, SEGMENT).expect("given back"));
+    pool.fresh(SEGMENT, SEGMENT);
+    pool.write(SEGMENT, &pattern(3, 4096)).expect("written");
+    pool.flush().expect("flushed");
+    assert_eq!(
+        shapes(&asking).last(),
+        Some(&(String::from("cluster/pool-a/00000001/00"), Shape::Grows)),
+        "given back and granted afresh, it grows until said again"
     );
 }

@@ -317,6 +317,7 @@ impl Pools {
         ordinal: u32,
         layer: &AnyLayer,
     ) -> Result<PoolPlace, EngineError> {
+        place.pool.shaped(place.at, self.segment, shape_of(kind));
         let header = self.header(kind, ordinal, layer, &place)?;
         let mut tries = 0;
         loop {
@@ -511,6 +512,18 @@ pub fn readability(
     }
 }
 
+/// What becomes of the objects of a segment of `kind` in a pool whose store
+/// appends: a log's grow; a checkpoint slot's is written whole again in place,
+/// its readers taking the newer slot that reads whole; the others' are
+/// written whole once.
+pub fn shape_of(kind: SegmentKind) -> virtax_bucket::Shape {
+    match kind {
+        SegmentKind::Log => virtax_bucket::Shape::Grows,
+        SegmentKind::Checkpoint => virtax_bucket::Shape::Slot,
+        SegmentKind::Map | SegmentKind::Memory | SegmentKind::State => virtax_bucket::Shape::Whole,
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Stream {
     pub segment: u64,
@@ -581,11 +594,13 @@ impl Stream {
         Ok(())
     }
 
+    /// Writes `data` at `from` of the stream of `kind` held in `places`.
     pub fn write(
         &self,
         places: &BTreeMap<u32, PoolPlace>,
         from: u64,
         data: &[u8],
+        kind: SegmentKind,
     ) -> Result<(), EngineError> {
         let (sender, receiver) = mpsc::channel();
         let spans = self.spans(from, data.len() as u64);
@@ -594,6 +609,7 @@ impl Stream {
             let place = places.get(&ordinal).ok_or_else(|| {
                 EngineError::Invalid(format!("no segment {ordinal} to write {len} bytes into"))
             })?;
+            place.pool.shaped(place.at, self.segment, shape_of(kind));
             let piece: Arc<[u8]> = Arc::from(&data[offset..offset + len as usize]);
             offset += len as usize;
             let sender = sender.clone();

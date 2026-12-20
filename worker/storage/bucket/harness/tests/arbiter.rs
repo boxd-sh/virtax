@@ -194,6 +194,7 @@ fn a_delete_on_a_tag_no_longer_the_objects_is_refused() {
                     Bytes::from_static(data),
                     condition,
                     virtax_bucket::Tried::First,
+                    virtax_bucket::Shape::Grows,
                     by(),
                     done,
                 )
@@ -209,6 +210,48 @@ fn a_delete_on_a_tag_no_longer_the_objects_is_refused() {
         assert_eq!(right, Ok(()), "directory {directory}");
         assert!(rig.store.object("p/d").is_none(), "deleted");
     }
+}
+
+/// An append asked again for the holder after the record said so is asked
+/// as for the first time: refused at an offset no longer the object's end,
+/// even where its own bytes are there, where one asked again after a lost
+/// answer is settled by reading back.
+#[test]
+fn an_append_asked_as_held_is_refused_as_a_first_one_is() {
+    let rig = rig(true);
+    let by = || Instant::now() + Duration::from_secs(5);
+    let first = wait(|done| {
+        rig.objects.write(
+            "p/x",
+            Bytes::from_static(b"head"),
+            Condition::IfAbsent,
+            virtax_bucket::Tried::First,
+            virtax_bucket::Shape::Grows,
+            by(),
+            done,
+        )
+    })
+    .expect("written");
+    let append = |tried| {
+        wait(|done| {
+            rig.objects.append(
+                "p/x",
+                4,
+                Bytes::from_static(b"more"),
+                Condition::IfMatch(first.clone()),
+                tried,
+                by(),
+                done,
+            )
+        })
+    };
+    let grown = append(virtax_bucket::Tried::First).expect("appended");
+    assert_eq!(append(virtax_bucket::Tried::Held), Err(Failure::Refused));
+    assert_eq!(
+        append(virtax_bucket::Tried::Again),
+        Ok(grown),
+        "asked again after a lost answer, its bytes there: taken"
+    );
 }
 
 /// The probe serves both kinds of store, and says the kind of tags each

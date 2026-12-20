@@ -33,6 +33,21 @@
 //!   asked again within the patience, then failing a flush, never the pool.
 //!   After one such refusal in a segment, the segment's other fresh pieces
 //!   take their tag by a HEAD first.
+//! - A put written again on the tag there because the record says this
+//!   worker holds the place is asked as held ([`Tried::Held`]): a store whose
+//!   writer may be displaced (a zonal bucket's open) may take the object back
+//!   for it; to the others it is a first try.
+//!
+//! # What becomes of an object
+//!
+//! The engine says the shape of each of its places' objects
+//! ([`BucketPool::shaped`]), for the place's life here: a log's grow
+//! ([`Shape::Grows`]); a map's, memory's or state's are written whole, growing
+//! while they are written ([`Shape::Whole`]); a checkpoint slot's are written
+//! whole again in place and never appended to ([`Shape::Slot`]). Each put
+//! says its shape, so that a store that appends writes one again over bytes
+//! it holds as the shape allows: in place for a slot, whose readers pass over
+//! a half-written one; in one step no reader sees half done for the others.
 //!
 //! Each object is a piece header and then the piece's bytes ([`HEADER`]):
 //! "VXP", the layout's byte, and twelve random bytes drawn by the writing
@@ -54,7 +69,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(test)]
 use crate::memory::MemoryObjects;
-use crate::objects::{Condition, ETag, Failure, Objects, Read, ReadAnswer, Tried};
+use crate::objects::{Condition, ETag, Failure, Objects, Read, ReadAnswer, Shape, Tried};
 #[cfg(test)]
 use crate::probe::{Probed, probe};
 
@@ -280,6 +295,10 @@ struct State {
     /// already: an earlier life not deleted, or a put of it landed late. A
     /// first write of another of their pieces takes its tag first.
     occupied: std::collections::HashSet<u64>,
+    /// The shape of the objects of the segments the engine said are not
+    /// ones that grow (a checkpoint slot, a map, memory, state), for the
+    /// place's life here.
+    shapes: HashMap<u64, Shape>,
 }
 
 /// Whether this worker still holds the place a put of it was refused at, by
@@ -342,6 +361,11 @@ struct Put {
     rounds: u32,
     /// The record said another worker holds its place: refused, it fences.
     lost: bool,
+    /// Asked again on the tag there after the record said this worker holds
+    /// the place.
+    held: bool,
+    /// Whether its object is appended to after, or written whole for good.
+    shape: Shape,
 }
 
 #[derive(Clone)]
@@ -414,6 +438,21 @@ impl BucketPool {
             .holder
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(holds);
+    }
+
+    /// Takes `[at, at + len)`, a segment this worker holds, as one whose
+    /// objects are of `shape`, for the place's life here: until it is given
+    /// back, forgotten or granted afresh, a segment is one that grows unless
+    /// said.
+    pub fn shaped(&self, at: u64, len: u64, shape: Shape) {
+        let segment = self.inner.settings.segment;
+        let mut state = self.inner.lock();
+        for index in at / segment..(at + len).div_ceil(segment) {
+            match shape {
+                Shape::Grows => state.shapes.remove(&index),
+                _ => state.shapes.insert(index, shape),
+            };
+        }
     }
 
     /// The object that holds piece `id`: its segment, and its place in it.
@@ -841,6 +880,7 @@ impl Inner {
             state.tags.remove(id);
             let segment = self.segment_of(*id);
             state.occupied.remove(&segment);
+            state.shapes.remove(&segment);
         }
     }
 
@@ -1032,7 +1072,15 @@ impl Inner {
         // Appended where the store appends and keeps the tail's condition, the
         // bucket's copy is known by its tag, and nothing below its end was
         // written since: a tail grown is written by its new bytes alone.
+        // A checkpoint slot's piece is never appended to: each of its
+        // writings is put whole.
+        let shape = state
+            .shapes
+            .get(&self.segment_of(id))
+            .copied()
+            .unwrap_or(Shape::Grows);
         let appended = self.objects.appends()
+            && shape != Shape::Slot
             && matches!(condition, Condition::IfMatch(_))
             && !piece.whole_next
             && piece.put_len > 0
@@ -1079,6 +1127,8 @@ impl Inner {
             maybe_taken: false,
             rounds: 0,
             lost: false,
+            held: false,
+            shape,
         })
     }
 
@@ -1091,9 +1141,10 @@ impl Inner {
             Box::new(move |written| again.put(answered, first, written));
         // Asked again after an answer was lost: a refused condition may be its
         // own earlier try, which the store settles by reading back.
-        let tried = match put.maybe_taken {
-            true => Tried::Again,
-            false => Tried::First,
+        let tried = match (put.maybe_taken, put.held) {
+            (true, _) => Tried::Again,
+            (false, true) => Tried::Held,
+            (false, false) => Tried::First,
         };
         match put.append {
             Some(offset) => {
@@ -1103,7 +1154,7 @@ impl Inner {
             }
             None => inner
                 .objects
-                .write(&key, put.data, put.condition, tried, by, done),
+                .write(&key, put.data, put.condition, tried, put.shape, by, done),
         }
     }
 
@@ -1189,6 +1240,8 @@ impl Inner {
                 maybe_taken: false,
                 rounds: put.rounds + 1,
                 lost: false,
+                held: true,
+                shape: put.shape,
             }
         };
         tracing::info!(

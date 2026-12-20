@@ -119,7 +119,7 @@ impl Engine {
         loop {
             let mark = self.shared.pools.mark();
             let written = layout
-                .write(&places, 0, &stream)
+                .write(&places, 0, &stream, SegmentKind::State)
                 .and_then(|()| flush_all(&all, mark).map_err(EngineError::from));
             match written {
                 Ok(()) => break,

@@ -2830,7 +2830,7 @@ fn write_checkpoint(
         layer.checkpoints().places[usize::from(other)].insert(0, place);
     }
     let places = layer.checkpoints().places[usize::from(slot)].clone();
-    layout.write(&places, 0, &stream)?;
+    layout.write(&places, 0, &stream, SegmentKind::Checkpoint)?;
     let all: Vec<&PoolPlace> = places.values().collect();
     flush_all(&all, mark)?;
     let path = local_slot(layer.store.dir(), slot);
@@ -4178,7 +4178,7 @@ fn finish(shared: &Arc<Shared>, layer: &Arc<Layer>) -> Result<(), EngineError> {
             layer.set_map_places(places.clone());
         }
     }
-    layout.write(&places, 0, &stream)?;
+    layout.write(&places, 0, &stream, SegmentKind::Map)?;
     let all: Vec<&PoolPlace> = places.values().collect();
     flush_all(&all, mark)?;
     give_back_unreached(shared, layer);

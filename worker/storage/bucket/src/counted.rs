@@ -118,6 +118,7 @@ impl Objects for Counted {
         data: bytes::Bytes,
         condition: Condition,
         tried: Tried,
+        shape: crate::objects::Shape,
         by: Instant,
         done: WriteAnswer,
     ) {
@@ -127,6 +128,7 @@ impl Objects for Counted {
             data,
             condition,
             tried,
+            shape,
             by,
             Box::new(move |written: Result<ETag, Failure>| {
                 failed.count(&written);
