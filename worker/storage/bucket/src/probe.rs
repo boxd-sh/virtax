@@ -77,6 +77,7 @@ fn write(
         bytes::Bytes::copy_from_slice(data),
         condition,
         Tried::First,
+        crate::objects::Shape::Grows,
         Instant::now() + PROBE,
         Box::new(move |written| {
             let _ = sent.send(written);

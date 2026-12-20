@@ -441,6 +441,7 @@ impl Objects for MemoryObjects {
         data: bytes::Bytes,
         condition: Condition,
         tried: Tried,
+        _shape: crate::objects::Shape,
         by: Instant,
         done: WriteAnswer,
     ) {
@@ -658,10 +659,11 @@ impl Objects for Arc<MemoryObjects> {
         data: bytes::Bytes,
         condition: Condition,
         tried: Tried,
+        shape: crate::objects::Shape,
         by: Instant,
         done: WriteAnswer,
     ) {
-        (**self).write(key, data, condition, tried, by, done);
+        (**self).write(key, data, condition, tried, shape, by, done);
     }
 
     fn appends(&self) -> bool {

@@ -867,6 +867,10 @@ impl PoolIo for Gated {
         self.pool.fresh(at, len);
     }
 
+    fn shaped(&self, at: u64, len: u64, shape: virtax_storage::bucket::Shape) {
+        self.pool.shaped(at, len, shape);
+    }
+
     fn give_back(
         &self,
         at: u64,
@@ -997,6 +1001,10 @@ impl PoolIo for WritesHeld {
 
     fn fresh(&self, at: u64, len: u64) {
         self.pool.fresh(at, len);
+    }
+
+    fn shaped(&self, at: u64, len: u64, shape: virtax_storage::bucket::Shape) {
+        self.pool.shaped(at, len, shape);
     }
 
     fn give_back(
@@ -3789,6 +3797,10 @@ impl PoolIo for Counted {
         self.pool.fresh(at, len);
     }
 
+    fn shaped(&self, at: u64, len: u64, shape: virtax_storage::bucket::Shape) {
+        self.pool.shaped(at, len, shape);
+    }
+
     fn give_back(
         &self,
         at: u64,
@@ -4253,6 +4265,10 @@ mod sent {
             told(&self.node, "fresh", at, len);
             self.inner.fresh(at, len)
         }
+
+        fn shaped(&self, at: u64, len: u64, shape: virtax_storage::bucket::Shape) {
+            self.inner.shaped(at, len, shape);
+        }
         fn give_back(&self, at: u64, len: u64) -> Result<LetGo, PoolFailure> {
             told(&self.node, "give back", at, len);
             self.inner.give_back(at, len)
@@ -4318,18 +4334,20 @@ mod sent {
             data: bytes::Bytes,
             condition: Condition,
             tried: Tried,
+            shape: virtax_storage::bucket::Shape,
             by: std::time::Instant,
             done: WriteAnswer,
         ) {
             let at = self.sent(
                 key,
-                format!("put {condition:?} {tried:?} {} bytes", data.len()),
+                format!("put {condition:?} {tried:?} {shape:?} {} bytes", data.len()),
             );
             self.inner.write(
                 key,
                 data,
                 condition,
                 tried,
+                shape,
                 by,
                 Box::new(move |written| {
                     Self::answered(at, tag(&written));
@@ -4935,6 +4953,10 @@ impl PoolIo for HeaderCrash {
 
     fn fresh(&self, at: u64, len: u64) {
         self.pool.fresh(at, len);
+    }
+
+    fn shaped(&self, at: u64, len: u64, shape: virtax_storage::bucket::Shape) {
+        self.pool.shaped(at, len, shape);
     }
 
     fn give_back(
@@ -7908,6 +7930,61 @@ fn what_a_busy_disk_asks_of_each_object() {
     tally.print();
 }
 
+/// On a bucket that appends, each place's objects go in the shape the engine
+/// said: a log's grow, a freeze's map is written whole, a checkpoint's slot
+/// is written whole in place and never appended to; no place that grows (a
+/// log's) is put whole over a writing there on the tag the pool kept. A disk
+/// is written, checkpointed and frozen, and read back.
+#[test]
+fn each_place_s_objects_go_in_the_shape_the_engine_said() {
+    let place = Place::small();
+    let objects = Arc::new(virtax_storage::bucket::MemoryObjects::appending());
+    let tally = Arc::new(tally::Tally::new(Arc::new(objects)));
+    let mut settings =
+        virtax_storage::bucket::Settings::new("test/pool-a", 512 * MIB, place.segment);
+    settings.piece = place.segment / 4;
+    let pool: Arc<dyn PoolIo> = Arc::new(virtax_storage::bucket::BucketPool::new(
+        Arc::clone(&tally) as Arc<dyn virtax_storage::bucket::Objects>,
+        settings,
+    ));
+    let size = 32 * MIB;
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-0"));
+    let engine = place.worker_on("worker-0", pool);
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    let mut model = Model::new(size);
+    for round in 0..6 {
+        scribble(&mut model, &disk, 40 + round, 300);
+        disk.flush().expect("a flush");
+    }
+    engine
+        .freeze(&VolumeName::from("v"), LayerName::from("v-1"))
+        .expect("freeze");
+    for round in 0..3 {
+        scribble(&mut model, &disk, 60 + round, 300);
+        disk.flush().expect("a flush");
+    }
+    settle(&engine);
+    model.check(&disk);
+    let (appended, rewritten) = tally.shapes_broken();
+    assert!(
+        appended.is_empty(),
+        "a checkpoint slot appended to: {appended:?}"
+    );
+    assert!(
+        rewritten.is_empty(),
+        "a piece that grows put whole over a writing there: {rewritten:?}"
+    );
+    let shaped = tally.shaped();
+    assert!(
+        ["Grows", "Slot", "Whole"]
+            .iter()
+            .all(|shape| shaped.get(*shape).is_some_and(|count| *count > 0)),
+        "a log's, a checkpoint's and a freeze's map's shapes are all put: {shaped:?}"
+    );
+}
+
 /// Every write, append and delete a pool asks of its store, by key, as the
 /// store answered it.
 mod tally {
@@ -7916,7 +7993,8 @@ mod tally {
     use std::time::{Duration, Instant};
 
     use virtax_storage::bucket::{
-        Condition, DeleteAnswer, ETag, Failure, HEADER, Objects, ReadAnswer, Tried, WriteAnswer,
+        Condition, DeleteAnswer, ETag, Failure, HEADER, Objects, ReadAnswer, Shape, Tried,
+        WriteAnswer,
     };
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -7949,6 +8027,13 @@ mod tally {
         held: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
         /// The tag a HEAD last gave each key.
         headed: Arc<Mutex<BTreeMap<String, ETag>>>,
+        /// The shape each key's last whole writing was put in.
+        shapes: Arc<Mutex<BTreeMap<String, Shape>>>,
+        /// Keys appended to after a checkpoint slot's writing.
+        appended_whole: Mutex<Vec<String>>,
+        /// Keys of pieces that grow, written whole over a writing there on
+        /// the tag the pool kept.
+        grown_rewritten: Mutex<Vec<String>>,
     }
 
     impl Tally {
@@ -7959,6 +8044,9 @@ mod tally {
                 refused: Arc::default(),
                 held: Arc::default(),
                 headed: Arc::default(),
+                shapes: Arc::default(),
+                appended_whole: Mutex::new(Vec::new()),
+                grown_rewritten: Mutex::new(Vec::new()),
             }
         }
 
@@ -8003,6 +8091,24 @@ mod tally {
                 most = most.max(to + 1 - from);
             }
             most
+        }
+
+        /// The keys appended to though a slot's, and the keys of pieces that
+        /// grow written whole over a writing there on a kept tag.
+        pub fn shapes_broken(&self) -> (Vec<String>, Vec<String>) {
+            (
+                self.appended_whole.lock().expect("the tally").clone(),
+                self.grown_rewritten.lock().expect("the tally").clone(),
+            )
+        }
+
+        /// How many whole writings were taken in each shape.
+        pub fn shaped(&self) -> BTreeMap<String, usize> {
+            let mut shaped = BTreeMap::new();
+            for shape in self.shapes.lock().expect("the tally").values() {
+                *shaped.entry(format!("{shape:?}")).or_default() += 1;
+            }
+            shaped
         }
 
         pub fn print(&self) {
@@ -8096,6 +8202,7 @@ mod tally {
             data: bytes::Bytes,
             condition: Condition,
             tried: Tried,
+            shape: Shape,
             by: Instant,
             done: WriteAnswer,
         ) {
@@ -8125,8 +8232,25 @@ mod tally {
                 }
                 done(answer);
             });
+            if matches!(asked, Asked::OverChanged) && shape == Shape::Grows {
+                // A piece that grows, written whole over a writing there on
+                // the tag kept: what a zonal store cannot do in place.
+                self.grown_rewritten
+                    .lock()
+                    .expect("the tally")
+                    .push(key.to_owned());
+            }
+            let shapes = Arc::clone(&self.shapes);
+            let shaped = key.to_owned();
+            let done: WriteAnswer = Box::new(move |answer| {
+                if answer.is_ok() {
+                    shapes.lock().expect("the tally").insert(shaped, shape);
+                }
+                done(answer);
+            });
             let done = self.note(key, asked, done);
-            self.inner.write(key, data, condition, tried, by, done);
+            self.inner
+                .write(key, data, condition, tried, shape, by, done);
         }
 
         fn delete(&self, key: &str, tag: Option<ETag>, by: Instant, done: DeleteAnswer) {
@@ -8164,6 +8288,18 @@ mod tally {
                 }
                 done(answer);
             });
+            if self
+                .shapes
+                .lock()
+                .expect("the tally")
+                .get(key)
+                .is_some_and(|shape| *shape == Shape::Slot)
+            {
+                self.appended_whole
+                    .lock()
+                    .expect("the tally")
+                    .push(key.to_owned());
+            }
             let done = self.note(key, Asked::Append, done);
             self.inner
                 .append(key, offset, data, condition, tried, by, done);

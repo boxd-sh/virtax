@@ -32,7 +32,7 @@ pub use host::{HostCredentials, METADATA, NoHostKey};
 pub use layout::{Found, LINE as LAYOUT_LINE, LayoutRefusal, MARKER as LAYOUT_MARKER, layout};
 pub use memory::MemoryObjects;
 pub use objects::{
-    Condition, DeleteAnswer, ETag, Failure, Objects, Read, ReadAnswer, Tried, WriteAnswer,
+    Condition, DeleteAnswer, ETag, Failure, Objects, Read, ReadAnswer, Shape, Tried, WriteAnswer,
 };
 pub use open::{Source, open, service};
 pub use pool::{
