@@ -404,3 +404,30 @@ fn a_read_on_a_tag_gives_that_writing_or_is_refused() {
     });
     assert!(matches!(gone, Ok((_, Read::Absent))), "{gone:?}");
 }
+
+/// Tries asked again are counted by why the one before failed: a connection
+/// cut under the request apart from a SlowDown, neither failing anything
+/// once the store answers.
+#[test]
+fn the_tries_asked_again_are_counted_by_why() {
+    let rig = rig(Faults {
+        reset: Share::ALL,
+        ..Faults::default()
+    });
+    let by = Instant::now() + Duration::from_millis(400);
+    let read = wait(|done| rig.objects.read("p/a", 0, vec![0; 4], by, done));
+    assert!(read.is_err(), "{read:?}");
+    let cut = rig.objects.retried().expect("a client of its own");
+    assert!(cut.connection > 0, "{cut:?}");
+    assert_eq!(cut.slowed, 0, "{cut:?}");
+    rig.proxy.set(Faults {
+        slow_down: Share::ALL,
+        ..Faults::default()
+    });
+    let by = Instant::now() + Duration::from_millis(400);
+    let read = wait(|done| rig.objects.read("p/a", 0, vec![0; 4], by, done));
+    assert!(matches!(read, Err(Failure::Throttled)), "{read:?}");
+    let slowed = rig.objects.retried().expect("a client of its own");
+    assert!(slowed.slowed > 0, "{slowed:?}");
+    assert_eq!(slowed.connection, cut.connection, "{slowed:?}");
+}

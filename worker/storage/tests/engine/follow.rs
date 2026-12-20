@@ -4295,3 +4295,111 @@ fn a_take_over_whose_frozen_layer_lacks_a_place_opens_it_warned_when_one_try_out
         .give_up_volume(&VolumeName::from("v"))
         .expect("given up");
 }
+
+/// What a refused put asks the engine: whether this worker holds the place,
+/// by the record. A place of a volume it writes is its own; once the volume
+/// is taken over by another worker it is lost; granted again to another
+/// volume this worker writes, it is its own again.
+#[test]
+fn a_place_is_held_while_its_volume_is_here_lost_once_moved_and_held_again_when_granted_to_another_volume_here()
+ {
+    use virtax_storage::bucket::Holding;
+    let place = Place::small();
+    place
+        .record
+        .put("v", 8 * MIB, &[], Some("v-0"), Some("worker-0"));
+    place
+        .record
+        .put("w", 8 * MIB, &[], Some("w-0"), Some("worker-0"));
+    let source = place.worker("worker-0");
+    let v = source.warm(&VolumeName::from("v")).expect("warm v");
+    let w = source.warm(&VolumeName::from("w")).expect("warm w");
+    v.write(0, &pattern(1, MIB as usize)).expect("a write");
+    v.flush().expect("a flush");
+    w.write(0, &pattern(2, MIB as usize)).expect("a write");
+    w.flush().expect("a flush");
+    assert!(source.settle(Duration::from_secs(60)));
+    let (on, at) = held_by(&place, "worker-0", "v-0")
+        .into_iter()
+        .next()
+        .expect("a place of v-0");
+    assert_eq!(source.holds_place(&on, at), Holding::Holds, "v's own place");
+    switched(&place, "v-0", "worker-0", "worker-1");
+    assert_eq!(
+        source.holds_place(&on, at),
+        Holding::Lost,
+        "v is taken over by worker-1"
+    );
+    {
+        let mut state = place.record.state.lock().expect("record");
+        let segment = state
+            .segments
+            .iter_mut()
+            .find(|segment| segment.on == on && segment.at == at)
+            .expect("the place");
+        segment.usage = Use::Held {
+            by: NodeName::from("worker-0"),
+            layer: AnyLayer::Disk(LayerName::from("w-0")),
+        };
+    }
+    assert_eq!(
+        source.holds_place(&on, at),
+        Holding::Holds,
+        "granted again to w, which this worker writes"
+    );
+    source.stop();
+}
+
+/// A place of a layer of memory this worker is saving is its own while the
+/// save goes on.
+#[test]
+fn a_place_of_a_layer_of_memory_being_saved_here_is_held() {
+    use virtax_storage::bucket::Holding;
+    let place = Place::small();
+    let held = Arc::new(WritesHeld::new(place.base()));
+    held.hold();
+    let saver = place.worker_on("worker-0", Arc::clone(&held) as Arc<dyn PoolIo>);
+    let size = 8 * MIB;
+    let source = Source {
+        pages: vec![Pages {
+            from: Bytes(0),
+            size: Bytes(size),
+        }],
+        memory: pattern(41, size as usize),
+        fail_after: None,
+        reads: AtomicU64::new(0),
+    };
+    let layer = MemoryLayerName::try_from("point-held").expect("a name");
+    std::thread::scope(|scope| {
+        let saving = scope.spawn(|| saver.save_memory(&layer, &source));
+        let since = Instant::now();
+        let (on, at) = loop {
+            let found = {
+                let state = place.record.state.lock().expect("record");
+                state
+                    .segments
+                    .iter()
+                    .find(|segment| {
+                        matches!(&segment.usage, Use::Held { by, layer: AnyLayer::Memory(_) } if by.as_str() == "worker-0")
+                    })
+                    .map(|segment| (segment.on.clone(), segment.at))
+            };
+            if let Some(found) = found {
+                break found;
+            }
+            assert!(
+                since.elapsed() < Duration::from_secs(30),
+                "the save takes a place"
+            );
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(
+            saver.holds_place(&on, at),
+            Holding::Holds,
+            "the save's own place"
+        );
+        held.let_go();
+        saving.join().expect("joined").expect("saved");
+    });
+    saver.stop();
+}

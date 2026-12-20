@@ -127,9 +127,27 @@ pub enum Failed {
     Unsure,
 }
 
+/// The tries asked again, by why the one before failed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Retried {
+    /// The connection closed or reset under the request, or could not be
+    /// made, or a body came short.
+    pub connection: u64,
+    pub timeout: u64,
+    /// SlowDown (503).
+    pub slowed: u64,
+    /// ConditionalRequestConflict (409): another conditional write raced it.
+    pub conflict: u64,
+    /// Any other 5xx.
+    pub server: u64,
+    /// A session or a key not had yet.
+    pub other: u64,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counts {
     pub requests: u64,
+    pub retried: Retried,
     pub retries: u64,
     pub slowed: u64,
     pub hedges: u64,
@@ -166,6 +184,12 @@ struct Counters {
     requests: AtomicU64,
     retries: AtomicU64,
     slowed: AtomicU64,
+    retried_connection: AtomicU64,
+    retried_timeout: AtomicU64,
+    retried_slowed: AtomicU64,
+    retried_conflict: AtomicU64,
+    retried_server: AtomicU64,
+    retried_other: AtomicU64,
     hedges: AtomicU64,
     hedges_won: AtomicU64,
     bytes_now: AtomicU64,
@@ -512,6 +536,14 @@ impl Fetcher {
         Counts {
             requests: counts.requests.load(Ordering::Relaxed),
             retries: counts.retries.load(Ordering::Relaxed),
+            retried: Retried {
+                connection: counts.retried_connection.load(Ordering::Relaxed),
+                timeout: counts.retried_timeout.load(Ordering::Relaxed),
+                slowed: counts.retried_slowed.load(Ordering::Relaxed),
+                conflict: counts.retried_conflict.load(Ordering::Relaxed),
+                server: counts.retried_server.load(Ordering::Relaxed),
+                other: counts.retried_other.load(Ordering::Relaxed),
+            },
             slowed: counts.slowed.load(Ordering::Relaxed),
             hedges: counts.hedges.load(Ordering::Relaxed),
             hedges_won: counts.hedges_won.load(Ordering::Relaxed),
@@ -639,6 +671,16 @@ impl Inner {
 
     async fn wait(&self, error: &Error, tries: u32, by: Instant) -> Waited {
         bump(&self.counts.retries);
+        bump(match error {
+            Error::Connect(_) | Error::Transport(_) | Error::ShortBody { .. } => {
+                &self.counts.retried_connection
+            }
+            Error::Timeout(_) => &self.counts.retried_timeout,
+            Error::SlowDown { .. } => &self.counts.retried_slowed,
+            Error::Conflict => &self.counts.retried_conflict,
+            Error::Status { .. } => &self.counts.retried_server,
+            _ => &self.counts.retried_other,
+        });
         let asked = match error {
             Error::SlowDown { retry_after } => {
                 bump(&self.counts.slowed);
