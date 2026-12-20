@@ -311,19 +311,22 @@ fn length(path: &Path) -> Result<u64, MakeError> {
     Ok(std::fs::metadata(path).map_err(MakeError::Scratch)?.len())
 }
 
-/// The layers being made on this node now, by every make at once.
-static MADE_HERE: std::sync::Mutex<std::collections::BTreeSet<LayerName>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
+/// The layers being made on this node now, by every make at once, each
+/// with how many makes of it go on: a second make of a layer goes on once
+/// the first has ended.
+static MADE_HERE: std::sync::Mutex<std::collections::BTreeMap<LayerName, usize>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// A layer marked as being made here while its make goes on.
 struct MadeHere(LayerName);
 
 impl MadeHere {
     fn begin(layer: &LayerName) -> Self {
-        MADE_HERE
+        *MADE_HERE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(layer.clone());
+            .entry(layer.clone())
+            .or_default() += 1;
         Self(layer.clone())
     }
 
@@ -331,16 +334,21 @@ impl MadeHere {
         MADE_HERE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(layer)
+            .contains_key(layer)
     }
 }
 
 impl Drop for MadeHere {
     fn drop(&mut self) {
-        MADE_HERE
+        let mut made = MADE_HERE
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.0);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(makes) = made.get_mut(&self.0) {
+            *makes -= 1;
+            if *makes == 0 {
+                made.remove(&self.0);
+            }
+        }
     }
 }
 
@@ -481,5 +489,21 @@ fn namespace(target: &Target, nguid: [u8; 16]) -> virtax_pool::Config {
         nguid,
         connections: target.connections,
         timeout: target.timeout,
+    }
+}
+
+#[cfg(test)]
+mod made_here_tests {
+    use super::*;
+
+    #[test]
+    fn a_layer_two_makes_make_here_is_made_here_until_both_have_ended() {
+        let layer = LayerName::from("made-twice");
+        let first = MadeHere::begin(&layer);
+        let second = MadeHere::begin(&layer);
+        drop(first);
+        assert!(MadeHere::is(&layer), "the second make goes on");
+        drop(second);
+        assert!(!MadeHere::is(&layer));
     }
 }

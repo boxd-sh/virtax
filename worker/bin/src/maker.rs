@@ -86,6 +86,9 @@ pub struct ClusterHooks<C> {
     pub disk: VolumeName,
     pub meanwhile: Option<String>,
     pub short: std::sync::atomic::AtomicBool,
+    /// Every place this make was granted: what it gives back, and nothing
+    /// another make of the layer was granted.
+    pub granted: std::sync::Mutex<Vec<(crate::names::PoolVolumeName, u64)>>,
 }
 
 impl<C: Cluster> ClusterHooks<C> {
@@ -148,6 +151,12 @@ impl<C: Cluster> Hooks for ClusterHooks<C> {
                 self.waiting(self.meanwhile.clone());
             }
             _ => {}
+        }
+        if let Ok(placed) = &granted {
+            self.granted
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((placed.on.clone(), placed.at));
         }
         granted
     }

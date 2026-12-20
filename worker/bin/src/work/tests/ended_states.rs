@@ -268,3 +268,184 @@ async fn below_the_ninth_rules_a_removed_disk_is_dropped_as_before() {
     assert!(!given_back(&bench));
     bench.end().await;
 }
+
+/// A worker and its storage server both started again after a let-go of a
+/// removed disk was ordered and not answered: neither knows the disk's live
+/// layer from anything but held.json, which kept it when the let-go was
+/// ordered. The let-go is ordered again by that layer, and its places are
+/// given back once the storage server answers.
+#[tokio::test]
+async fn a_let_go_ordered_before_both_started_again_is_ordered_again_by_the_layer_held_json_kept() {
+    let volume = VolumeName::from("lg.root");
+    let live = LayerName::from("lg.root-live");
+    let bench = Bench::prepared(Silences::default(), |directory, local, here| {
+        local.at_the_ninth_rules();
+        local
+            .change(|state| {
+                state.layers.insert(
+                    live.clone(),
+                    crate::state::Layer {
+                        is: crate::state::LayerIs::Live { pushed: 0 },
+                        segments: vec![crate::state::Placed {
+                            on: "pool".into(),
+                            at: 0,
+                            by: "worker-0".into(),
+                        }],
+                    },
+                );
+            })
+            .unwrap();
+        here.lock().unwrap().lets_go = true;
+        let held = BTreeMap::from([(
+            MachineId::from("lg"),
+            HeldMachine {
+                volumes: vec![volume.clone()],
+                let_go: vec![(volume.clone(), live.clone())],
+                ..HeldMachine::default()
+            },
+        )]);
+        std::fs::write(
+            directory.join("held.json"),
+            serde_json::to_vec_pretty(&held).unwrap(),
+        )
+        .unwrap();
+    })
+    .await;
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !given_back(&bench) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the live layer's places are given back");
+    assert_eq!(
+        bench.here.lock().unwrap().let_go,
+        [(volume.0.clone(), vec![live.0.clone()])]
+    );
+    assert!(bench.local.state().layers[&live].segments.is_empty());
+    assert!(
+        !bench.here.lock().unwrap().dropped.contains(&volume.0),
+        "it is not dropped instead"
+    );
+    bench.end().await;
+}
+
+/// The layer a let-go names is kept in held.json before the order is sent.
+#[tokio::test]
+async fn the_layer_a_let_go_names_is_kept_in_held_json_before_it_is_ordered() {
+    let bench = Bench::new().await;
+    bench.local.at_the_ninth_rules();
+    {
+        let mut here = bench.here.lock().unwrap();
+        here.lets_go = true;
+        here.writes_on_their_way = true;
+    }
+    bench.create("lg", "10.64.0.23").await;
+    want(&bench.local, phase_of("lg", Phase::Running)).await;
+    let (volume, live) = removed_with_its_disk(&bench, "lg").await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while bench.here.lock().unwrap().let_go.is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the removed disk is ordered let go");
+    let held = std::fs::read(bench._directory.path().join("held.json")).unwrap();
+    let held: BTreeMap<MachineId, HeldMachine> = serde_json::from_slice(&held).unwrap();
+    assert_eq!(held[&MachineId::from("lg")].let_go, [(volume, live)]);
+    bench.end().await;
+}
+
+/// A volume handed to worker-1 whose live layer still has a place held by
+/// this worker, as a grant agreed after the switch leaves it.
+fn handed_over(state: &mut State) {
+    let live = LayerName::from("ho.root-live");
+    state.volumes.insert(
+        VolumeName::from("ho.root"),
+        crate::state::Volume {
+            size: 64 * MIB,
+            frozen: Vec::new(),
+            live: Some(live.clone()),
+            open: Some("worker-1".into()),
+            held: None,
+            left: None,
+        },
+    );
+    state.layers.insert(
+        live,
+        crate::state::Layer {
+            is: crate::state::LayerIs::Live { pushed: 0 },
+            segments: vec![
+                crate::state::Placed {
+                    on: "pool".into(),
+                    at: 0,
+                    by: "worker-1".into(),
+                },
+                crate::state::Placed {
+                    on: "pool".into(),
+                    at: 64 * MIB,
+                    by: "worker-0".into(),
+                },
+            ],
+        },
+    );
+}
+
+/// From the ninth rules, the places this worker still holds for the live
+/// layer of a volume another worker has now are given back, once its storage
+/// server says it no longer keeps the layer; the other worker's stay.
+#[tokio::test]
+async fn places_still_held_for_a_live_layer_handed_over_are_given_back_once_nothing_here_writes_it()
+{
+    let bench = Bench::new().await;
+    bench.local.at_the_ninth_rules();
+    let live = LayerName::from("ho.root-live");
+    bench.here.lock().unwrap().local = vec![wire::AnyLayer {
+        kind: Some(wire::any_layer::Kind::Disk(live.0.clone())),
+    }];
+    bench.local.change(handed_over).unwrap();
+    told_local(&bench).await;
+    for _ in 0..20 {
+        look(&bench);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        !given_back(&bench),
+        "a place is given back while the storage server here keeps the layer"
+    );
+
+    bench.here.lock().unwrap().local = Vec::new();
+    told_local(&bench).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !given_back(&bench) {
+            look(&bench);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the place still held here is given back");
+    assert_eq!(
+        bench.local.state().layers[&live].segments,
+        [crate::state::Placed {
+            on: "pool".into(),
+            at: 0,
+            by: "worker-1".into(),
+        }],
+        "only this worker's own place is given back"
+    );
+    bench.end().await;
+}
+
+#[tokio::test]
+async fn below_the_ninth_rules_places_held_for_a_live_layer_handed_over_stay_held() {
+    let bench = Bench::new().await;
+    bench.local.change(handed_over).unwrap();
+    told_local(&bench).await;
+    for _ in 0..20 {
+        look(&bench);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!given_back(&bench));
+    bench.end().await;
+}

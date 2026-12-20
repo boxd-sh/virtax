@@ -577,7 +577,7 @@ pub struct Hearing {
     /// told as kept with what the storage server keeps, so that no place of
     /// one is taken as written by no one. One whose writes may still reach
     /// the pool stays until the program starts again.
-    written_here: Mutex<BTreeSet<AnyLayer>>,
+    written_here: Mutex<BTreeMap<AnyLayer, usize>>,
     /// What the storage server last told it keeps, the layers this program
     /// writes with it, and on which conversation.
     last_local: Mutex<Option<(u64, BTreeSet<AnyLayer>)>>,
@@ -711,20 +711,30 @@ impl Order {
 }
 
 impl Hearing {
-    /// `layer` is written to the pool by this worker's program from now on.
+    /// `layer` is written to the pool by one more make of this worker's
+    /// program from now on.
     pub fn writes(&self, layer: AnyLayer) {
-        self.written_here
+        *self
+            .written_here
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(layer);
+            .entry(layer)
+            .or_default() += 1;
     }
 
-    /// Nothing of `layer` is on its way to the pool from this program.
+    /// Nothing of one make's writes of `layer` is on its way to the pool:
+    /// it is written here no more once no other make writes it.
     pub fn wrote(&self, layer: &AnyLayer) {
-        self.written_here
+        let mut written = self
+            .written_here
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(layer);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(makes) = written.get_mut(layer) {
+            *makes -= 1;
+            if *makes == 0 {
+                written.remove(layer);
+            }
+        }
     }
 
     /// Whether the storage server has said on its present conversation what
@@ -745,7 +755,9 @@ impl Hearing {
         self.written_here
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+            .keys()
+            .cloned()
+            .collect()
     }
 
     /// Keeps `layer` for the storage server to forget what it told of it.
@@ -1680,12 +1692,16 @@ async fn hear<C: Cluster>(
                         .cloned()
                         .filter_map(|kept| layer(Some(kept)))
                         .collect();
-                    let written: Vec<AnyLayer> = heard
-                        .written_here()
-                        .into_iter()
-                        .filter(|written| !kept.contains(written))
-                        .collect();
-                    kept.extend(written);
+                    // Below the ninth rules what is reported is what the
+                    // storage server keeps alone, as before.
+                    if cluster.rules() >= 9 {
+                        let written: Vec<AnyLayer> = heard
+                            .written_here()
+                            .into_iter()
+                            .filter(|written| !kept.contains(written))
+                            .collect();
+                        kept.extend(written);
+                    }
                     *heard
                         .last_local
                         .lock()
