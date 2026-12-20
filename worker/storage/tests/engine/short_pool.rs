@@ -2069,7 +2069,19 @@ fn a_quiet_layer_that_cannot_make_its_own_room_holds_still_and_reads_nothing() {
         ..
     } = quiet_layer("a quiet layer that cannot make its own room", false);
     source.hold_cleaning(false);
-    // What fits the tail's room is copied; then the end holds.
+    // What fits the tail's room is copied, the copy that would begin a
+    // segment is refused; then the end holds. On a loaded host the copies
+    // may come seconds after the cleaner chose what to empty: the end held
+    // for a while does not say they were tried.
+    let refused = || {
+        source
+            .traced(&LayerName::from("v-0"))
+            .iter()
+            .filter_map(|line| line.split(" copy ").nth(1))
+            .filter_map(|copy| copy.split(" begins ").nth(1))
+            .filter_map(|begun| begun.split(' ').next())
+            .any(|begun| begun.parse::<u64>().is_ok_and(|begun| begun > 0))
+    };
     let mut moving = Moving::traced(&source, "v-0");
     let mut still: Option<(u64, Instant)> = None;
     loop {
@@ -2077,7 +2089,7 @@ fn a_quiet_layer_that_cannot_make_its_own_room_holds_still_and_reads_nothing() {
         assert!(now.pushed < now.end, "it cannot push all: {now:?}");
         match still {
             Some((end, since)) if end == now.end => {
-                if since.elapsed() > Duration::from_secs(1) {
+                if since.elapsed() > Duration::from_secs(1) && refused() {
                     break;
                 }
             }
