@@ -2114,7 +2114,11 @@ struct ReadsCounted {
     reads: AtomicU64,
 }
 
-impl PoolIo for ReadsCounted {
+impl Through for ReadsCounted {
+    fn inner(&self) -> &dyn PoolIo {
+        &*self.pool
+    }
+
     fn held_by(&self, holds: virtax_storage::bucket::Holds) {
         self.pool.held_by(holds);
     }
@@ -2193,6 +2197,8 @@ impl PoolIo for ReadsCounted {
         self.pool.forget(at, len);
     }
 }
+
+through!(ReadsCounted);
 
 /// A quiet layer at the reserve, its cleaning held: segment 0 dead, but
 /// pinned by the one checkpoint written (its other slot has no place);
