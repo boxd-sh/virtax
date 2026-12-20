@@ -3563,11 +3563,21 @@ fn give_back(shared: &Arc<Shared>, layer: &Arc<Layer>) {
     // room asks for it at once (`room_for_waiting`, next in the push's
     // step), not after the backoff that the pool's refusals ran up.
     if layer.room_wanted.load(std::sync::atomic::Ordering::Acquire) != 0 {
-        *layer
-            .room_asked
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            (Instant::now(), ROOM_ASKED_FIRST);
+        let was = std::mem::replace(
+            &mut *layer
+                .room_asked
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            (Instant::now(), ROOM_ASKED_FIRST),
+        );
+        layer.trace(|| {
+            format!(
+                "room for the waiting write asked at once: the backoff was {:?} ({:?} left) ({:?})",
+                was.1,
+                was.0.saturating_duration_since(Instant::now()),
+                std::thread::current().id()
+            )
+        });
     }
 }
 
@@ -4003,10 +4013,18 @@ fn room_for_waiting(shared: &Shared, layer: &Layer) {
                 .room_asked
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let next = asked.1;
             *asked = (
-                Instant::now() + asked.1,
-                (asked.1 * 2).min(Duration::from_secs(1)),
+                Instant::now() + next,
+                (next * 2).min(Duration::from_secs(1)),
             );
+            drop(asked);
+            layer.trace(|| {
+                format!(
+                    "room for the waiting write refused for {ordinal}: asked again in {next:?} ({:?})",
+                    std::thread::current().id()
+                )
+            });
             return;
         };
         let Ok(place) = taken(shared, &layer.name, segment, SegmentKind::Log, ordinal) else {
@@ -4014,7 +4032,12 @@ fn room_for_waiting(shared: &Shared, layer: &Layer) {
         };
         layer.store.set_place(ordinal, place);
     }
-    layer.trace(|| format!("room for the waiting write granted, {first}..={last}"));
+    layer.trace(|| {
+        format!(
+            "room for the waiting write granted, {first}..={last} ({:?})",
+            std::thread::current().id()
+        )
+    });
     layer
         .short
         .store(false, std::sync::atomic::Ordering::Release);

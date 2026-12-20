@@ -285,7 +285,8 @@ fn at_the_reserve_slowed(cleaned: bool, paced: bool, slowed: Duration, outside: 
         let still = settled_or_said(&now);
         let waits = !source.waiting_volumes(Duration::from_secs(1)).is_empty();
         if writing.is_finished() || (still && waits) {
-            break now;
+            // The decisions up to the moment it was seen said and settled.
+            break (now, source.traced(&LayerName::from("v-0")));
         }
         assert!(
             since.elapsed() < Duration::from_secs(120),
@@ -294,6 +295,7 @@ fn at_the_reserve_slowed(cleaned: bool, paced: bool, slowed: Duration, outside: 
         );
         thread::sleep(Duration::from_millis(50));
     };
+    let (drained, said) = drained;
     if !writing.is_finished() {
         assert!(
             drained.short || drained.pool_short,
@@ -306,7 +308,8 @@ fn at_the_reserve_slowed(cleaned: bool, paced: bool, slowed: Duration, outside: 
             assert_eq!(
                 (later.end, later.pushed),
                 (drained.end, drained.pushed),
-                "the layer that says it waits holds still: {later:?}\nits last decisions about room:\n{}",
+                "the layer that says it waits holds still: {later:?}\nits decisions up to when it was seen said and settled:\n{}\nits last decisions about room:\n{}",
+                said.join("\n"),
                 source.traced(&LayerName::from("v-0")).join("\n")
             );
         }
