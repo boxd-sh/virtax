@@ -763,6 +763,10 @@ const COMPILING_NO_CLUSTER_PROTOS: &[(&str, &str)] = &[
         "worker/bin/build.rs",
         "the worker's, init's and the vmm's protocols",
     ),
+    (
+        "worker/storage/bucket/build.rs",
+        "Google Cloud Storage's own protocol",
+    ),
     ("worker/storage/build.rs", "the storage protocol"),
     ("worker/vmm/build.rs", "the vmm's protocol"),
 ];
