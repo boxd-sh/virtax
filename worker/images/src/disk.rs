@@ -107,6 +107,10 @@ pub enum MakeError {
     /// of it ended (`settled`), or one may still reach the pool.
     #[error("the layer is no longer wanted: its make ended")]
     NotWanted { settled: bool },
+    /// The make failed with a write of its layer that may still reach the
+    /// pool.
+    #[error("{0} (a write of the layer may still reach the pool)")]
+    Unsettled(Box<MakeError>),
 }
 
 const SECTOR: u64 = 512;
@@ -156,7 +160,11 @@ pub fn make(
     if !hooks.wanted() {
         return Err(MakeError::NotWanted { settled });
     }
-    let imported = imported?;
+    let imported = match imported {
+        Ok(imported) => imported,
+        Err(error) if !settled => return Err(MakeError::Unsettled(Box::new(error.into()))),
+        Err(error) => return Err(error.into()),
+    };
     hooks.whole(layer);
     tracing::info!(%layer, size, data = imported.data, took = ?started.elapsed(), "a disk's layer was made");
     Ok(Made {

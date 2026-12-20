@@ -266,6 +266,9 @@ message TellSizes {
   // of a build before leaves it unset, and a worker sends it no pin order: it
   // would refuse it as an order of no kind.
   bool keeps_pins = 6;
+  // This server takes OrderLetGo. A server of a build before leaves it unset,
+  // and a worker sends it none.
+  bool lets_go = 7;
 }
 
 message Told {
@@ -291,7 +294,14 @@ message Told {
     TellBehind behind = 19;
     TellPinned pinned = 20;
     TellDeleted deleted = 21;
+    TellLetGo let_go = 22;
   }
+}
+
+// A volume ordered let go is: nothing of the layers named with it is on its
+// way to the pool.
+message TellLetGo {
+  string volume = 1;
 }
 
 // How far a layer, or a point's state, that was ordered pinned is on this
@@ -529,6 +539,7 @@ message Ordered {
     OrderDelete delete = 21;
     OrderPin pin = 22;
     OrderUnpin unpin = 23;
+    OrderLetGo let_go = 24;
   }
   optional TraceContext trace = 11;
 }
@@ -603,6 +614,15 @@ message OrderResume {
 // TellDropped.
 message OrderGiveUp {
   string volume = 1;
+}
+
+// Let go of a volume served here whose record is gone: its blocks end, and
+// of `layers` (those of its layers no other user in the record has) nothing
+// is frozen, pushed or kept. Answered with TellLetGo once nothing of them is
+// on its way to the pool, or with TellFailed, the places still held.
+message OrderLetGo {
+  string volume = 1;
+  repeated string layers = 2;
 }
 
 // Get a volume open on another worker ready to be opened here: its frozen

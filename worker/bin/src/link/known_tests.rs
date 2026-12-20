@@ -147,6 +147,7 @@ fn sizes(fresh: bool) -> wire::talk_answer::Said {
         fresh,
         answers_known_store: true,
         keeps_pins: false,
+        lets_go: false,
     }))
 }
 

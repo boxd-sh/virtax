@@ -39,6 +39,15 @@ pub struct NotWanted {
     pub settled: bool,
 }
 
+/// A make that failed with a write of its layer that may still reach the
+/// pool: its places are not given back, nor taken as written by no one,
+/// until this worker's program starts again.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{why}")]
+pub struct Unsettled {
+    pub why: String,
+}
+
 pub use engine::Readability;
 
 pub trait Maker: Send + Sync + 'static {
@@ -296,6 +305,12 @@ impl Maker for Images {
                 Err(virtax_images::MakeError::NotWanted { settled }) => {
                     return Err(NotWanted { settled }.into());
                 }
+                Err(virtax_images::MakeError::Unsettled(error)) => {
+                    return Err(Unsettled {
+                        why: error.to_string(),
+                    }
+                    .into());
+                }
                 Err(virtax_images::MakeError::Finish(virtax_images::FinishError::TooSmall {
                     size: 0,
                     needs,
@@ -319,6 +334,12 @@ impl Maker for Images {
                     match virtax_images::make(&source, &layer, &making, Arc::new(Bridge(hooks))) {
                         Err(virtax_images::MakeError::NotWanted { settled }) => {
                             return Err(NotWanted { settled }.into());
+                        }
+                        Err(virtax_images::MakeError::Unsettled(error)) => {
+                            return Err(Unsettled {
+                                why: error.to_string(),
+                            }
+                            .into());
                         }
                         made => made?,
                     }

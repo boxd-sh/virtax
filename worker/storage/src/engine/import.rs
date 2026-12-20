@@ -100,6 +100,7 @@ impl Engine {
         }
         fresh.seal();
         fresh.sealed();
+        fresh.push_began();
         push(&self.shared, &fresh);
         if fresh.phase() != Phase::Whole {
             return Err(fresh

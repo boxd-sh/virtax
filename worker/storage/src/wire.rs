@@ -309,6 +309,9 @@ pub fn told(told: &Told) -> crate::Told {
             Told::Dropped(volume) => crate::told::Told::Dropped(crate::TellDropped {
                 volume: volume.as_str().to_owned(),
             }),
+            Told::LetGo(volume) => crate::told::Told::LetGo(crate::TellLetGo {
+                volume: volume.as_str().to_owned(),
+            }),
             Told::Behind { volume, live } => crate::told::Told::Behind(crate::TellBehind {
                 volume: volume.as_str().to_owned(),
                 live: live.as_str().to_owned(),
@@ -465,6 +468,12 @@ pub enum Order {
     Release(VolumeName),
     Resume(VolumeName),
     GiveUp(VolumeName),
+    /// A volume served here whose record is gone, and those of its layers
+    /// no other user in the record has.
+    LetGo {
+        volume: VolumeName,
+        layers: Vec<LayerName>,
+    },
     Follow(VolumeName),
     FollowTo {
         volume: VolumeName,
@@ -542,6 +551,14 @@ pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
         Some(crate::ordered::Order::GiveUp(give_up)) => {
             volume_name(give_up.volume).map(Order::GiveUp)
         }
+        Some(crate::ordered::Order::LetGo(let_go)) => Ok(Order::LetGo {
+            volume: volume_name(let_go.volume)?,
+            layers: let_go
+                .layers
+                .into_iter()
+                .map(layer_name)
+                .collect::<Result<_, _>>()?,
+        }),
         Some(crate::ordered::Order::Follow(follow)) => {
             volume_name(follow.volume).map(Order::Follow)
         }

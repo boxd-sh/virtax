@@ -87,6 +87,7 @@ impl Said {
     fn remember(&mut self, told: &Told, heard: bool) {
         if let Told::Warm { volume, .. }
         | Told::Dropped(volume)
+        | Told::LetGo(volume)
         | Told::Resumed(volume)
         | Told::Followed { volume, .. } = told
         {
@@ -109,7 +110,7 @@ impl Said {
                     false => self.held.remove(volume),
                 };
             }
-            Told::Dropped(volume) => {
+            Told::Dropped(volume) | Told::LetGo(volume) => {
                 self.followed.remove(volume);
                 self.warm.remove(volume);
                 self.frozen.remove(volume);
@@ -595,6 +596,7 @@ impl Link {
             fresh: self.identity.get().is_some_and(|identity| identity.fresh()),
             answers_known_store: true,
             keeps_pins: true,
+            lets_go: true,
         };
         let mut state = self.state();
         state.said.sizes = Some(told.clone());

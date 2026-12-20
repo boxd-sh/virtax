@@ -198,6 +198,9 @@ pub enum Told {
         seen: Option<SeenFile>,
     },
     Dropped(VolumeName),
+    /// A volume whose record is gone is let go: nothing of the layers named
+    /// with it is on its way to the pool.
+    LetGo(VolumeName),
     /// The volume is not served here: its live layer, open on this worker,
     /// is not in the local store, which is new to the server.
     Behind {
