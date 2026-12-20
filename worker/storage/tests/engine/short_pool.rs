@@ -3646,45 +3646,49 @@ fn a_write_waiting_behind_the_longest_backoff_goes_on_once_its_layer_gives_back(
     source.hold_give_back(false);
     let deadline = Instant::now() + Duration::from_secs(3);
     let name = LayerName::from("v-0");
-    // The trace's own times: the writer's flush, which follows the push,
-    // is no part of what is measured.
-    let (given_back, went_on) = loop {
+    // The trace's own times. What the rule says is the ask: made right
+    // after the give-back, not at the backoff's next step. The write goes on
+    // once the room granted is taken (its header written and made safe),
+    // which under load is I/O of its own.
+    let (given_back, asked) = loop {
         let traced = source.traced(&name);
-        let given_back = traced
+        let given = traced
             .iter()
-            .find(|line| line.contains("given back 1 segments: [0]"))
-            .map(|line| traced_at(line));
-        let went_on = traced
-            .iter()
-            .rfind(|line| line.contains("guest goes on"))
-            .map(|line| traced_at(line));
-        if let (Some(given_back), Some(went_on)) = (given_back, went_on)
-            && went_on >= given_back
-        {
-            break (given_back, went_on);
+            .position(|line| line.contains("given back 1 segments: [0]"));
+        let asked = given.and_then(|given| {
+            traced[given..]
+                .iter()
+                .find(|line| line.contains("room for the waiting write asked for"))
+                .map(|line| traced_at(line))
+        });
+        if let (Some(given), Some(asked)) = (given, asked) {
+            break (traced_at(&traced[given]), asked);
         }
         assert!(
             Instant::now() < deadline,
-            "{what}: segment 0 given back and the write gone on: {:?}\n{}",
+            "{what}: segment 0 given back and room asked for after it: {:?}\n{}",
             stats(&source, "v-0"),
             traced.join("\n")
         );
         thread::sleep(Duration::from_millis(5));
     };
-    let after = went_on.duration_since(given_back).unwrap_or_default();
-    let early = due.duration_since(went_on).unwrap_or_default();
+    let after = asked.duration_since(given_back).unwrap_or_default();
+    let early = due.duration_since(asked).unwrap_or_default();
     let traced = source.traced(&name);
     assert!(
-        went_on < due && after < Duration::from_millis(500),
-        "{what}: the write went on {after:?} after the give-back and {early:?} before the backoff's next ask, which it must come before: {:?}\n{}",
+        asked < due && after < Duration::from_millis(250),
+        "{what}: room asked for {after:?} after the give-back and {early:?} before the backoff's next ask, which it must come before: {:?}\n{}",
         stats(&source, "v-0"),
         traced.join("\n")
     );
     eprintln!(
-        "virtax-backoff: the write went on {after:?} after the give-back, {early:?} before the backoff's next ask"
+        "virtax-backoff: room asked for {after:?} after the give-back, {early:?} before the backoff's next ask"
     );
-    let model = writing.join().expect("the write");
-    model.check(&disk);
+    within_a_minute("the write, its room taken", {
+        let writing = writing;
+        move || writing.join().expect("the write")
+    })
+    .check(&disk);
 }
 
 /// Two writers at a short pool, one with a hot spot. Writer A waits, and a

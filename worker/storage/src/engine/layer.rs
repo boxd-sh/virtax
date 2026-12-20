@@ -137,6 +137,10 @@ pub struct Layer {
     /// The log's end when the first of the writes that wait began to wait,
     /// else `u64::MAX`.
     wait_began_at: std::sync::atomic::AtomicU64,
+    /// Whether room granted for the writes that wait is being taken (its
+    /// header written and made safe): while it is, they do not count as
+    /// waiting (see `waiting_for`).
+    room_taking: std::sync::atomic::AtomicBool,
     /// The log's end when the layer began to make room at a short pool, for
     /// a write that waits or for a tail lent nothing, else `u64::MAX`: while
     /// it makes room, only the segments below it are victims (see `victim`).
@@ -562,6 +566,7 @@ impl Layer {
             room_needed: std::sync::atomic::AtomicU64::new(0),
             waiters: std::sync::atomic::AtomicU64::new(0),
             wait_began_at: std::sync::atomic::AtomicU64::new(u64::MAX),
+            room_taking: std::sync::atomic::AtomicBool::new(false),
             room_began_at: std::sync::atomic::AtomicU64::new(u64::MAX),
             room_asked: Mutex::new((Instant::now(), ROOM_ASKED_FIRST)),
             owed: std::sync::atomic::AtomicU64::new(0),
@@ -1292,8 +1297,12 @@ impl Layer {
     }
 
     /// Whether a write has waited at least `long` for the log to come within
-    /// its bound in the pool, and waits still.
+    /// its bound in the pool, and waits still: not while room granted for it
+    /// is being taken, which ends its wait.
     pub fn waiting_for(&self, long: Duration) -> bool {
+        if self.room_taking.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
         let since = self
             .waiting_since
             .load(std::sync::atomic::Ordering::Relaxed);
@@ -4031,10 +4040,20 @@ fn room_for_waiting(shared: &Shared, layer: &Layer) {
         layer.trace(|| {
             format!("room for the waiting write: {ordinal} granted by the pool, taking it")
         });
-        let Ok(place) = taken(shared, &layer.name, segment, SegmentKind::Log, ordinal) else {
+        // Granted: the writes that wait have their room, being taken.
+        layer
+            .room_taking
+            .store(true, std::sync::atomic::Ordering::Release);
+        let made = taken(shared, &layer.name, segment, SegmentKind::Log, ordinal);
+        if let Ok(place) = &made {
+            layer.store.set_place(ordinal, place.clone());
+        }
+        layer
+            .room_taking
+            .store(false, std::sync::atomic::Ordering::Release);
+        let Ok(_) = made else {
             return;
         };
-        layer.store.set_place(ordinal, place);
     }
     layer.trace(|| {
         format!(
