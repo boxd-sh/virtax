@@ -7,6 +7,7 @@ const RTM_NEWADDR: u16 = 20;
 const RTM_DELADDR: u16 = 21;
 const RTM_GETADDR: u16 = 22;
 const RTM_NEWROUTE: u16 = 24;
+const RTM_GETROUTE: u16 = 26;
 const RTM_NEWRULE: u16 = 32;
 const RTM_DELRULE: u16 = 33;
 const RTM_GETRULE: u16 = 34;
@@ -31,11 +32,16 @@ const RTA_TABLE: u16 = 15;
 const FRA_SRC: u16 = 2;
 const FRA_PRIORITY: u16 = 6;
 const FRA_TABLE: u16 = 15;
+const FRA_PROTOCOL: u16 = 21;
 
 const RT_TABLE_UNSPEC: u8 = 0;
 const RT_TABLE_MAIN: u8 = 254;
 const FR_ACT_TO_TBL: u8 = 1;
 const RTPROT_STATIC: u8 = 4;
+/// What init marks the rules and routes it makes for later nets with, so that
+/// it lists, changes and drops only those, and never a rule or a route the
+/// machine made itself. No program registers it (iproute2's rt_protos).
+const RTPROT_INIT: u8 = 0x76;
 const RT_SCOPE_UNIVERSE: u8 = 0;
 const RT_SCOPE_LINK: u8 = 253;
 const RTN_UNICAST: u8 = 1;
@@ -105,7 +111,32 @@ pub enum Table {
     Own(u32),
 }
 
-fn route_body(destination: u8, scope: u8, flags: u32, table: Table) -> Vec<u8> {
+impl Table {
+    fn number(self) -> u32 {
+        match self {
+            Self::Main => u32::from(RT_TABLE_MAIN),
+            Self::Own(number) => number,
+        }
+    }
+
+    /// What a route init puts here is marked with: the main table's routes
+    /// of the first net as they always were, init's own mark elsewhere.
+    fn protocol(self) -> u8 {
+        match self {
+            Self::Main => RTPROT_STATIC,
+            Self::Own(_) => RTPROT_INIT,
+        }
+    }
+}
+
+/// A route a table has, by where it goes, and whether init made it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Present {
+    pub to: (Ipv4Addr, u8),
+    pub by_init: bool,
+}
+
+fn route_body(destination: u8, scope: u8, flags: u32, table: Table, protocol: u8) -> Vec<u8> {
     let mut body = vec![0; 12];
     body[0] = u8::try_from(libc::AF_INET).unwrap_or(2);
     body[1] = destination;
@@ -113,7 +144,7 @@ fn route_body(destination: u8, scope: u8, flags: u32, table: Table) -> Vec<u8> {
         Table::Main => RT_TABLE_MAIN,
         Table::Own(_) => RT_TABLE_UNSPEC,
     };
-    body[5] = RTPROT_STATIC;
+    body[5] = protocol;
     body[6] = scope;
     body[7] = RTN_UNICAST;
     body[8..12].copy_from_slice(&flags.to_ne_bytes());
@@ -357,7 +388,7 @@ impl Netlink {
             Message::new(
                 RTM_NEWROUTE,
                 NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
-                &route_body(32, RT_SCOPE_LINK, 0, table),
+                &route_body(32, RT_SCOPE_LINK, 0, table, table.protocol()),
             )
             .attribute(RTA_DST, &gateway.octets())
             .attribute(RTA_OIF, &index.to_ne_bytes()),
@@ -370,7 +401,7 @@ impl Netlink {
             Message::new(
                 RTM_NEWROUTE,
                 NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
-                &route_body(0, RT_SCOPE_UNIVERSE, RTNH_F_ONLINK, table),
+                &route_body(0, RT_SCOPE_UNIVERSE, RTNH_F_ONLINK, table, table.protocol()),
             )
             .attribute(RTA_GATEWAY, &gateway.octets())
             .attribute(RTA_OIF, &index.to_ne_bytes()),
@@ -391,7 +422,13 @@ impl Netlink {
             Message::new(
                 RTM_NEWROUTE,
                 NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
-                &route_body(prefix, RT_SCOPE_UNIVERSE, RTNH_F_ONLINK, Table::Main),
+                &route_body(
+                    prefix,
+                    RT_SCOPE_UNIVERSE,
+                    RTNH_F_ONLINK,
+                    Table::Main,
+                    RTPROT_INIT,
+                ),
             )
             .attribute(RTA_DST, &address.octets())
             .attribute(RTA_GATEWAY, &gateway.octets())
@@ -399,7 +436,59 @@ impl Netlink {
         )
     }
 
-    /// Every IPv4 rule that sends what comes from one address to a table.
+    /// Every IPv4 route of `table`.
+    pub fn routes(&mut self, table: Table) -> io::Result<Vec<Present>> {
+        let sequence = self.send(Message::new(
+            RTM_GETROUTE,
+            NLM_F_REQUEST | NLM_F_DUMP,
+            &route_body(0, 0, 0, Table::Main, 0),
+        ))?;
+        let mut found = Vec::new();
+        loop {
+            let bytes = self.receive()?;
+            for (kind, body) in messages(&bytes) {
+                match kind {
+                    NLMSG_DONE => return Ok(found),
+                    NLMSG_ERROR => {
+                        let code = read_i32(body, 0).unwrap_or(0);
+                        if code != 0 && read_u32(body, 12) == Some(sequence) {
+                            return Err(io::Error::from_raw_os_error(-code));
+                        }
+                    }
+                    RTM_NEWROUTE => {
+                        if body.first().copied() != u8::try_from(libc::AF_INET).ok() {
+                            continue;
+                        }
+                        let prefix = body.get(1).copied().unwrap_or(0);
+                        let protocol = body.get(5).copied().unwrap_or(0);
+                        let mut number = body.get(4).copied().map(u32::from);
+                        let mut to = Ipv4Addr::UNSPECIFIED;
+                        for (kind, value) in attributes(body.get(12..).unwrap_or_default()) {
+                            match kind {
+                                RTA_DST => {
+                                    if let Ok(octets) = <[u8; 4]>::try_from(value) {
+                                        to = Ipv4Addr::from(octets);
+                                    }
+                                }
+                                RTA_TABLE => number = read_u32(value, 0),
+                                _ => {}
+                            }
+                        }
+                        if number == Some(table.number()) {
+                            found.push(Present {
+                                to: (to, prefix),
+                                by_init: protocol == RTPROT_INIT,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Every IPv4 rule init made, by its mark: what comes from one address
+    /// goes to one of init's tables. A rule without the mark is never listed.
     pub fn rules(&mut self) -> io::Result<Vec<Rule>> {
         let sequence = self.send(Message::new(
             RTM_GETRULE,
@@ -427,6 +516,7 @@ impl Netlink {
                         let mut table = body.get(4).copied().map(u32::from);
                         let mut from = None;
                         let mut priority = 0;
+                        let mut protocol = 0;
                         for (kind, value) in attributes(body.get(12..).unwrap_or_default()) {
                             match kind {
                                 FRA_SRC => {
@@ -434,8 +524,12 @@ impl Netlink {
                                 }
                                 FRA_TABLE => table = read_u32(value, 0),
                                 FRA_PRIORITY => priority = read_u32(value, 0).unwrap_or(0),
+                                FRA_PROTOCOL => protocol = value.first().copied().unwrap_or(0),
                                 _ => {}
                             }
+                        }
+                        if protocol != RTPROT_INIT {
+                            continue;
                         }
                         if let (Some(from), Some(table)) = (from, table) {
                             found.push(Rule {
@@ -472,6 +566,7 @@ impl Netlink {
             .attribute(FRA_SRC, &rule.from.octets())
             .attribute(FRA_TABLE, &rule.table.to_ne_bytes())
             .attribute(FRA_PRIORITY, &rule.priority.to_ne_bytes())
+            .attribute(FRA_PROTOCOL, &[RTPROT_INIT])
     }
 }
 

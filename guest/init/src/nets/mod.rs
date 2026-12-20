@@ -10,14 +10,14 @@ use virtax_init_proto::init::NetSettings;
 
 use interfaces::Net;
 pub use interfaces::loopback;
-use netlink::{Netlink, Rule, Table};
+use netlink::{Netlink, Present, Rule, Table};
 
 pub type Mac = [u8; 6];
 
 /// The first of the tables init gives the machine's later nets: a later net's
-/// table is this plus its interface's index, and its rule is at this priority,
-/// before the main table's.
-const TABLES: u32 = 1000;
+/// table is this plus its interface's index, a range no program takes by
+/// habit. Its rule is at this priority, before the main table's.
+const TABLES: u32 = 0x7600_0000;
 const RULES: u32 = 1000;
 
 fn table_of(index: u32) -> u32 {
@@ -223,22 +223,43 @@ fn apply(
             netlink.through(index, net.gateway, Table::Main)?;
         }
         Way::Later(table) => {
-            netlink.on_link(index, net.gateway, Table::Own(table))?;
-            netlink.through(index, net.gateway, Table::Own(table))?;
+            let own = netlink.routes(Table::Own(table))?;
+            if free(&own, (net.gateway, 32), &net.net) {
+                netlink.on_link(index, net.gateway, Table::Own(table))?;
+            }
+            if free(&own, (Ipv4Addr::UNSPECIFIED, 0), &net.net) {
+                netlink.through(index, net.gateway, Table::Own(table))?;
+            }
+            let main = netlink.routes(Table::Main)?;
             for route in &net.routes {
-                netlink.toward(index, *route, net.gateway)?;
+                if free(&main, *route, &net.net) {
+                    netlink.toward(index, *route, net.gateway)?;
+                }
             }
         }
     }
     Ok(())
 }
 
-/// Leaves init's rules as `wanted`: every rule to a table of init's own that
-/// is not wanted is dropped, and every wanted one not there is made.
+/// Whether init may put its route to `to` where `present` are: when there is
+/// none there, or the one there is init's. A route the machine made is left
+/// as it is.
+fn free(present: &[Present], to: (Ipv4Addr, u8), net: &str) -> bool {
+    let theirs = present.iter().any(|route| route.to == to && !route.by_init);
+    if theirs {
+        let (address, prefix) = to;
+        tracing::warn!(%net, to = %format!("{address}/{prefix}"), "the machine has a route of its own there; init leaves it");
+    }
+    !theirs
+}
+
+/// Leaves init's rules as `wanted`: every rule init made, known by its mark,
+/// that is not wanted is dropped, and every wanted one not there is made.
+/// The machine's own rules are never listed, so never touched.
 fn settle_rules(netlink: &mut Netlink, wanted: &[Rule]) -> io::Result<()> {
     let found = netlink.rules()?;
     for rule in &found {
-        if rule.table >= TABLES && !wanted.contains(rule) {
+        if !wanted.contains(rule) {
             netlink.drop_rule(*rule)?;
         }
     }
@@ -666,6 +687,28 @@ mod tests {
         )
     }
 
+    /// The routes of a later net's own table, on `name`.
+    fn later(name: &str) -> String {
+        through(name).replace("proto static", "proto 118")
+    }
+
+    /// The routes of every table but the main one and the local one.
+    fn other_tables() -> String {
+        shown(&["-4", "route", "show", "table", "all"])
+            .lines()
+            .filter(|line| line.contains(" table ") && !line.contains(" table local"))
+            .map(|line| format!("{line}\n"))
+            .collect()
+    }
+
+    fn ip(arguments: &str) {
+        let done = std::process::Command::new("ip")
+            .args(arguments.split(' '))
+            .status()
+            .expect("ip runs");
+        assert!(done.success(), "ip {arguments}");
+    }
+
     fn rules_from(address: &str) -> Vec<String> {
         shown(&["rule"])
             .lines()
@@ -685,14 +728,14 @@ mod tests {
         let (main, side) = (interface_of("10.64.0.2"), interface_of("10.64.1.2"));
         let table = table_of_interface(&side);
         let expected = format!(
-            "{}10.200.0.0/16 via 10.64.0.1 dev {side} proto static onlink \n",
+            "{}10.200.0.0/16 via 10.64.0.1 dev {side} proto 118 onlink \n",
             through(&main)
         );
         assert_eq!(ip_routes(&[]), expected);
-        assert_eq!(ip_routes(&["show", "table", &table]), through(&side));
+        assert_eq!(ip_routes(&["show", "table", &table]), later(&side));
         assert_eq!(
             rules_from("10.64.1.2"),
-            vec![format!("1000:\tfrom 10.64.1.2 lookup {table}")]
+            vec![format!("1000:\tfrom 10.64.1.2 lookup {table} proto 118")]
         );
         assert!(rules_from("10.64.0.2").is_empty());
 
@@ -727,15 +770,15 @@ mod tests {
         assert_eq!(
             ip_routes(&[]),
             format!(
-                "{}10.200.0.0/16 via 10.64.0.1 dev {side} proto static onlink \n",
+                "{}10.200.0.0/16 via 10.64.0.1 dev {side} proto 118 onlink \n",
                 through(&main)
             )
         );
         let table = table_of_interface(&side);
-        assert_eq!(ip_routes(&["show", "table", &table]), through(&side));
+        assert_eq!(ip_routes(&["show", "table", &table]), later(&side));
         assert_eq!(
             rules_from("10.64.1.2"),
-            vec![format!("1000:\tfrom 10.64.1.2 lookup {table}")]
+            vec![format!("1000:\tfrom 10.64.1.2 lookup {table} proto 118")]
         );
     }
 
@@ -775,7 +818,7 @@ mod tests {
         let table = table_of_interface(&main);
         assert_eq!(
             rules_from("10.64.0.2"),
-            vec![format!("1000:\tfrom 10.64.0.2 lookup {table}")]
+            vec![format!("1000:\tfrom 10.64.0.2 lookup {table} proto 118")]
         );
     }
 
@@ -842,11 +885,92 @@ mod tests {
     fn inside_one_net_alone_is_as_it_was() {
         two_interfaces();
         let rules = shown(&["rule"]);
+        let tables = other_tables();
         let mut known = Known::default();
         known.set(&[main_net()]).expect("the net is set");
         let main = interface_of("10.64.0.2");
         assert_eq!(ip_routes(&[]), through(&main));
         assert_eq!(shown(&["rule"]), rules);
+        assert_eq!(other_tables(), tables);
+    }
+
+    #[test]
+    #[ignore = "run inside a net namespace of its own by the_machine_s_own_rules_and_routes_are_left_as_they_are_in_a_namespace_of_its_own"]
+    fn inside_the_machine_s_own_rules_and_routes_are_left_as_they_are() {
+        two_interfaces();
+        let tables = ["virtax0", "virtax1"].map(table_of_interface);
+        // What a machine makes itself, as source-routing and multi-NIC setups
+        // do: rules at any priority, its own table, and routes in the tables
+        // init would take and in the main table where a later net would go.
+        ip("rule add from 10.9.9.9 lookup 1500 priority 500");
+        ip("rule add from 10.9.9.8 lookup 1000 priority 1000");
+        ip("route add blackhole 192.0.2.0/24 table 1500");
+        for table in &tables {
+            ip(&format!("route add blackhole default table {table}"));
+        }
+        ip("route add blackhole 10.200.0.0/16");
+        let theirs = shown(&["rule"]);
+        let their_tables = other_tables();
+
+        let mut known = Known::default();
+        known.set(&[main_net()]).expect("one net is set");
+        assert_eq!(shown(&["rule"]), theirs, "one net makes and drops no rule");
+        assert_eq!(
+            other_tables(),
+            their_tables,
+            "one net touches no other table"
+        );
+
+        known
+            .set(&[main_net(), side_net()])
+            .expect("two nets are set");
+        let side = interface_of("10.64.1.2");
+        let table = table_of_interface(&side);
+        let rules = shown(&["rule"]);
+        for rule in theirs.lines() {
+            assert!(rules.contains(rule), "{rule} is gone: {rules}");
+        }
+        assert_eq!(
+            rules_from("10.64.1.2"),
+            vec![format!("1000:\tfrom 10.64.1.2 lookup {table} proto 118")]
+        );
+        let now = other_tables();
+        for route in their_tables.lines() {
+            assert!(now.contains(route), "{route} is gone: {now}");
+        }
+        assert_eq!(
+            ip_routes(&["show", "table", &table]),
+            format!("blackhole default \n10.64.0.1 dev {side} proto 118 scope link \n"),
+            "the machine's default in the table stays"
+        );
+        assert!(
+            ip_routes(&[]).contains("blackhole 10.200.0.0/16 \n"),
+            "{}",
+            ip_routes(&[])
+        );
+
+        known
+            .set(&[main_net()])
+            .expect("the later net is taken away");
+        assert_eq!(shown(&["rule"]), theirs, "init's rule alone went");
+        known
+            .set(&[main_net(), side_net()])
+            .expect("and given back");
+        known
+            .set(&[main_net(), side_net()])
+            .expect("and told again");
+        assert_eq!(rules_from("10.9.9.9").len(), 1);
+        assert_eq!(rules_from("10.9.9.8").len(), 1);
+    }
+
+    #[test]
+    fn the_machine_s_own_rules_and_routes_are_left_as_they_are_in_a_namespace_of_its_own() {
+        assert!(
+            passes_inside_a_namespace_of_its_own(
+                "nets::tests::inside_the_machine_s_own_rules_and_routes_are_left_as_they_are"
+            ),
+            "the test failed inside a namespace of its own"
+        );
     }
 
     #[test]

@@ -355,6 +355,36 @@ async fn blocks_and_nets_come_and_go_while_the_machine_runs_and_init_lets_go_of_
     trial.end().await;
 }
 
+/// A net plugged into a running machine is told to init after the nets the
+/// machine has, even when the cluster lists it first: a new init takes the
+/// first net it is told of as the one it sends through.
+#[tokio::test]
+async fn a_net_plugged_into_a_running_machine_is_told_after_its_first_net() {
+    let trial = running_named("plugged", None).await;
+    change_named(&trial.local, "plugged", &|m| {
+        m.shape.nets.insert(
+            0,
+            Net {
+                name: "eth1".into(),
+                address: "10.64.1.3".into(),
+                scope: Some(10042),
+                routes: vec!["10.200.0.0/16".into()],
+            },
+        );
+    });
+    let plugged = Did::Plugged("eth1".into());
+    let told = began(&["eth0", "eth1"], &[]);
+    let did = until_did(&trial.processes, "plugged", |did| {
+        after(did, &plugged, &told)
+    })
+    .await;
+    assert!(
+        !did.contains(&began(&["eth1", "eth0"], &[])),
+        "the plugged net was told first: {did:?}"
+    );
+    trial.end().await;
+}
+
 #[tokio::test]
 async fn a_running_machine_is_resized_up_and_down_within_its_most_once_for_each_size() {
     let most = crate::state::Most {
