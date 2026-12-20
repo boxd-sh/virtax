@@ -3581,6 +3581,17 @@ fn a_write_waiting_behind_the_longest_backoff_goes_on_once_its_layer_gives_back(
     disk.flush().expect("a flush");
     model.zero(&disk, 0, 15 * PIECE);
     disk.flush().expect("a flush");
+    // Both checkpoint slots placed and everything pushed while the pool has
+    // room, as `walled` waits: at its reserve the push could place nothing.
+    let mut moving = Moving::traced(&source, "v-0");
+    loop {
+        let now = stats(&source, "v-0");
+        if now.checkpoint_segments == 2 && now.pushed == now.end {
+            break;
+        }
+        moving.goes_on("both checkpoint slots placed, everything pushed", &now);
+        thread::sleep(Duration::from_millis(5));
+    }
     fill_to(&place, KEPT);
     let deadline = Instant::now() + Duration::from_secs(60);
     let ready = loop {
@@ -3706,6 +3717,17 @@ fn a_write_waiting_after_another_wrote_over_its_fresh_data_is_paid_with_that_seg
         model.write(&disk, at, &pattern(at / PIECE, PIECE as usize));
         disk.flush().expect("a flush");
         at += PIECE;
+    }
+    // Both checkpoint slots placed and everything pushed while the pool has
+    // room, as `walled` waits: at its reserve the push could place nothing.
+    let mut moving = Moving::traced(&source, "v-0");
+    loop {
+        let now = stats(&source, "v-0");
+        if now.checkpoint_segments == 2 && now.pushed == now.end {
+            break;
+        }
+        moving.goes_on("both checkpoint slots placed, everything pushed", &now);
+        thread::sleep(Duration::from_millis(5));
     }
     fill_to(&place, KEPT);
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -3965,6 +3987,17 @@ fn a_write_landing_while_another_waits_re_bases_the_making_of_room() {
         disk.flush().expect("a flush");
         landed.push((at, (stats(&source, "v-0").end - 1) / SEGMENT));
         at += PIECE;
+    }
+    // Both checkpoint slots placed and everything pushed while the pool has
+    // room, as `walled` waits: at its reserve the push could place nothing.
+    let mut moving = Moving::traced(&source, "v-0");
+    loop {
+        let now = stats(&source, "v-0");
+        if now.checkpoint_segments == 2 && now.pushed == now.end {
+            break;
+        }
+        moving.goes_on("both checkpoint slots placed, everything pushed", &now);
+        thread::sleep(Duration::from_millis(5));
     }
     fill_to(&place, KEPT);
     let deadline = Instant::now() + Duration::from_secs(60);
