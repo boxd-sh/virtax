@@ -10,12 +10,18 @@
 //!   sent and did not flush is dropped;
 //! - the first write of a stream opened on a generation is at exactly the
 //!   object's size, and each write after at the end of the one before;
-//! - bytes are the object's only at a flush; a finish ends the object, which
-//!   then takes no stream;
+//! - bytes a writer sent and did not flush are its alone while under a MiB:
+//!   each full MiB is in the object, shown to readers, though the writer's
+//!   own lookup counts only what it flushed;
+//! - a finish ends the object at whatever size it has, checking only the
+//!   whole object's crc32c, and a finished object takes no stream;
 //! - a create or a delete on a generation is taken whatever was appended to
 //!   it, and the stream on it is answered INTERNAL at its next message;
-//! - creates, opens and deletes of one name are held to a count a window of
-//!   the store's clock.
+//! - creates and deletes of one name, opens of one object (its generation)
+//!   and moves onto one key are each held to a count in the window that
+//!   begins with the first of them; what is refused is not counted;
+//! - an object moved onto a key replaces it at once, under a new generation;
+//! - a unary read of an object's metadata gives an open object's size as 0.
 //!
 //! Switches make it redirect a first open, cut streams, drop idle ones,
 //! refuse a share of requests, and ask for a token.
@@ -63,9 +69,12 @@ const REDIRECTED: &str = "type.googleapis.com/google.storage.v2.BidiWriteObjectR
 /// What the stand-in does beyond what it was seen to do.
 #[derive(Clone, Debug)]
 pub struct Switches {
-    /// Creates, opens and deletes of one name a window, and the window: ten
-    /// in ten seconds, as measured. None: no limit.
+    /// Creates of a name, deletes of a name and opens of an object, each, a
+    /// window, and the window: ten in ten seconds, as measured. None: no
+    /// limit.
     pub mutations: Option<(u32, Duration)>,
+    /// Moves onto one key a window (seven or eight measured).
+    pub moves: u32,
     /// A write stream's first message is redirected unless it carries
     /// [`ROUTE`], as one from outside the bucket's zone is.
     pub redirect: bool,
@@ -82,9 +91,6 @@ pub struct Switches {
     /// What the bucket says its location's type is: "zone" for a zonal
     /// bucket, "region" for a regional one.
     pub location_type: String,
-    /// Whether a finishing message with no data is held to its offset (not
-    /// known of the real store yet).
-    pub finish_offset_checked: bool,
 }
 
 impl Default for Switches {
@@ -98,7 +104,7 @@ impl Default for Switches {
             unavailable: 0,
             token: None,
             location_type: String::from("zone"),
-            finish_offset_checked: true,
+            moves: 8,
         }
     }
 }
@@ -131,18 +137,38 @@ pub struct Landing {
 
 #[derive(Clone, Debug)]
 struct Object {
+    /// Its bytes as readers see them: what was flushed, and each full MiB
+    /// sent after.
     kept: Kept,
+    /// What its writer's lookup counts: the bytes flushed.
+    flushed: usize,
     /// The stream that may write to it.
     owner: Option<u64>,
+    /// Its size as a unary read of its metadata gives it while it is not
+    /// finalized: as of its writer's last close, or none.
+    closed: Option<usize>,
 }
+
+/// What the store counts against a window.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Counted {
+    Create(String),
+    Delete(String),
+    Open(String, i64),
+    Move(String),
+}
+
+const MIB: usize = 1 << 20;
 
 #[derive(Default)]
 struct State {
     objects: BTreeMap<String, Object>,
     generation: i64,
     streams: u64,
-    /// For each name, its window and the mutations in it.
-    mutations: HashMap<String, (u128, u32)>,
+    /// For each thing counted, when its window began and how many in it.
+    mutations: HashMap<Counted, (Duration, u32)>,
+    /// Streams answered INTERNAL at their next message.
+    orphaned: std::collections::HashSet<u64>,
     asked: u64,
     landings: Vec<Landing>,
     /// What a client did that it must never do.
@@ -291,15 +317,27 @@ impl State {
         epoch.elapsed() + self.skew
     }
 
-    /// One more create, open or delete of `key`, unless its window is spent.
-    fn mutate(&mut self, key: &str) -> Result<(), Status> {
+    /// Whether one more of `what` is within its window, counting it if it
+    /// is; asked only once everything else about it holds, so that what is
+    /// refused is not counted.
+    fn mutate(&mut self, what: Counted) -> Result<(), Status> {
         let Some((most, window)) = self.switches.mutations else {
             return Ok(());
         };
-        let at = self.now().as_nanos() / window.as_nanos().max(1);
-        let entry = self.mutations.entry(key.to_owned()).or_insert((at, 0));
-        if entry.0 != at {
-            *entry = (at, 0);
+        let most = match &what {
+            Counted::Move(_) => self.switches.moves,
+            _ => most,
+        };
+        let now = self.now();
+        let key = match &what {
+            Counted::Create(key)
+            | Counted::Delete(key)
+            | Counted::Open(key, _)
+            | Counted::Move(key) => key.clone(),
+        };
+        let entry = self.mutations.entry(what).or_insert((now, 0));
+        if now.saturating_sub(entry.0) >= window {
+            *entry = (now, 0);
         }
         if entry.1 >= most {
             return Err(refused(
@@ -364,6 +402,10 @@ fn resource(key: &str, kept: &Kept) -> storage::Object {
         size: kept.data.len() as i64,
         storage_class: String::from("RAPID"),
         finalize_time: kept.finalized.then(prost_types::Timestamp::default),
+        checksums: Some(storage::ObjectChecksums {
+            crc32c: Some(crc32c::crc32c(&kept.data)),
+            md5_hash: Vec::new(),
+        }),
         ..storage::Object::default()
     }
 }
@@ -483,7 +525,6 @@ impl Zonal {
                 if state.switches.redirect && !routed(metadata) {
                     return Err(redirected(None));
                 }
-                state.mutate(&key)?;
                 let there = state.objects.get(&key).map(|object| object.kept.generation);
                 let holds = match (spec.if_generation_match, there) {
                     (None, _) | (Some(0), None) => true,
@@ -493,6 +534,7 @@ impl Zonal {
                 if !holds {
                     return Err(preconditions());
                 }
+                state.mutate(Counted::Create(key.clone()))?;
                 state.generation += 1;
                 let generation = 1_797_776_800_000_000 + state.generation;
                 let kept = Kept {
@@ -505,7 +547,9 @@ impl Zonal {
                     key.clone(),
                     Object {
                         kept,
+                        flushed: 0,
                         owner: Some(id),
+                        closed: None,
                     },
                 );
                 state.landed(&key, "create", generation, 0);
@@ -542,10 +586,9 @@ impl Zonal {
                 if state.switches.redirect && !routed {
                     return Err(redirected(Some(spec.generation)));
                 }
-                state.mutate(&key)?;
                 let object = state
                     .objects
-                    .get_mut(&key)
+                    .get(&key)
                     .filter(|object| object.kept.generation == spec.generation)
                     .ok_or_else(|| no_such(&key))?;
                 if object.kept.finalized {
@@ -558,6 +601,8 @@ impl Zonal {
                 {
                     return Err(preconditions());
                 }
+                state.mutate(Counted::Open(key.clone(), spec.generation))?;
+                let object = state.objects.get_mut(&key).ok_or_else(|| no_such(&key))?;
                 object.owner = Some(id);
                 let answer = resource(&key, &object.kept);
                 let size = object.kept.data.len();
@@ -605,11 +650,13 @@ impl Zonal {
         }
         writing.last = Instant::now();
         writing.messages += 1;
+        if state.orphaned.remove(&writing.id) {
+            return Step::Fail(internal());
+        }
         let cut = state
             .switches
             .cut
             .filter(|cut| writing.messages >= cut.after);
-        let finish_checked = state.switches.finish_offset_checked;
         let Some(object) = state
             .objects
             .get_mut(&writing.key)
@@ -639,16 +686,20 @@ impl Zonal {
                 }
                 writing.buffer.extend_from_slice(&data.content);
                 writing.next = Some(expected + data.content.len() as u64);
+                // Each full MiB not flushed is in the object all the same.
+                while writing.buffer.len() >= MIB {
+                    object.kept.data.extend(writing.buffer.drain(..MIB));
+                }
             }
-            None if message.finish_write && finish_checked && offset != expected => {
-                return Step::Fail(wrong_offset(offset, expected));
-            }
+            // A finish with no data is held to no offset: it ends the object
+            // at whatever size it has.
             None => {}
         }
         let lands = message.flush || message.finish_write;
         match cut {
             Some(cut) if cut.flush_lands && lands => {
                 object.kept.data.append(&mut writing.buffer);
+                object.flushed = object.kept.data.len();
                 let (generation, size) = (object.kept.generation, object.kept.data.len());
                 state.landed(&writing.key, "flush", generation, size);
                 return Step::Cut;
@@ -656,19 +707,27 @@ impl Zonal {
             Some(_) => return Step::Cut,
             None => {}
         }
-        if lands && !writing.buffer.is_empty() {
+        if lands {
             object.kept.data.append(&mut writing.buffer);
+            object.flushed = object.kept.data.len();
         }
-        let (generation, size) = (object.kept.generation, object.kept.data.len());
+        let (generation, size) = (object.kept.generation, object.flushed);
         if message.finish_write {
             if let Some(given) = message
                 .object_checksums
                 .as_ref()
                 .and_then(|sums| sums.crc32c)
             {
+                // What a refused finish carried stays in the object.
                 let computed = crc32c::crc32c(&object.kept.data);
                 if given != computed {
-                    return Step::Fail(crc_mismatch(computed, given));
+                    return Step::Fail(refused(
+                        Code::InvalidArgument,
+                        format!(
+                            "Object crc32c mismatch: server computed: '{computed:08x}', client provided: '{given:08x}'."
+                        ),
+                        None,
+                    ));
                 }
             }
             object.kept.finalized = true;
@@ -701,6 +760,19 @@ impl Zonal {
         )
     }
 
+    /// `writing` was closed by its writer.
+    fn closed(&self, writing: &Writing) {
+        let mut state = locked(&self.state);
+        if let Some(object) = state
+            .objects
+            .get_mut(&writing.key)
+            .filter(|object| object.kept.generation == writing.generation)
+            .filter(|object| object.owner == Some(writing.id))
+        {
+            object.closed = Some(object.kept.data.len());
+        }
+    }
+
     /// A read stream's ranges, read now: each as the object has it.
     fn ranges(
         &self,
@@ -718,8 +790,12 @@ impl Zonal {
         ranges
             .iter()
             .map(|range| {
-                let offset = u64::try_from(range.read_offset).unwrap_or(u64::MAX);
                 let size = data.len() as u64;
+                // A negative offset counts back from the end.
+                let offset = match u64::try_from(range.read_offset) {
+                    Ok(offset) => offset,
+                    Err(_) => size.saturating_sub(range.read_offset.unsigned_abs()),
+                };
                 if offset > size {
                     return Err(refused(
                         Code::OutOfRange,
@@ -766,7 +842,19 @@ impl Storage for Zonal {
         let zonal = self.clone();
         tokio::spawn(async move {
             let mut writing: Option<Writing> = None;
-            while let Ok(Some(message)) = inbound.message().await {
+            loop {
+                let message = match inbound.message().await {
+                    Ok(Some(message)) => message,
+                    // Closed by its writer: a unary read of the object's
+                    // metadata gives its size from now on.
+                    Ok(None) => {
+                        if let Some(open) = &writing {
+                            zonal.closed(open);
+                        }
+                        return;
+                    }
+                    Err(_) => return,
+                };
                 let step = match writing.as_mut() {
                     None => match zonal.open(&message, &metadata) {
                         Err(status) => Step::Fail(status),
@@ -888,7 +976,6 @@ impl Storage for Zonal {
         state.admit(request.metadata(), true)?;
         let asked = request.get_ref();
         let key = key_in(&asked.bucket, &asked.object)?;
-        state.mutate(&key)?;
         let generation = state
             .objects
             .get(&key)
@@ -903,6 +990,7 @@ impl Storage for Zonal {
         {
             return Err(preconditions());
         }
+        state.mutate(Counted::Delete(key.clone()))?;
         state.objects.remove(&key);
         state.landed(&key, "delete", generation, 0);
         Ok(Response::new(()))
@@ -951,6 +1039,79 @@ impl Storage for Zonal {
             prefixes: Vec::new(),
             next_page_token,
         }))
+    }
+
+    async fn get_object(
+        &self,
+        request: Request<storage::GetObjectRequest>,
+    ) -> Result<Response<storage::Object>, Status> {
+        let mut state = locked(&self.state);
+        state.admit(request.metadata(), true)?;
+        let asked = request.get_ref();
+        let key = key_in(&asked.bucket, &asked.object)?;
+        let object = state
+            .objects
+            .get(&key)
+            .filter(|object| asked.generation == 0 || object.kept.generation == asked.generation)
+            .ok_or_else(|| no_such(&key))?;
+        let mut answer = resource(&key, &object.kept);
+        // As measured: stale while the object is not finalized, its size as
+        // of its writer's last close, or 0.
+        if !object.kept.finalized {
+            answer.size = object.closed.unwrap_or(0) as i64;
+            answer.checksums = Some(storage::ObjectChecksums {
+                crc32c: Some(0),
+                md5_hash: Vec::new(),
+            });
+        }
+        Ok(Response::new(answer))
+    }
+
+    async fn move_object(
+        &self,
+        request: Request<storage::MoveObjectRequest>,
+    ) -> Result<Response<storage::Object>, Status> {
+        let mut state = locked(&self.state);
+        state.admit(request.metadata(), true)?;
+        let asked = request.get_ref();
+        let from = key_in(&asked.bucket, &asked.source_object)?;
+        let to = key_in(&asked.bucket, &asked.destination_object)?;
+        let (source_generation, source_owner) = state
+            .objects
+            .get(&from)
+            .map(|object| (object.kept.generation, object.owner))
+            .ok_or_else(|| no_such(&from))?;
+        if asked
+            .if_source_generation_match
+            .is_some_and(|wanted| wanted != source_generation)
+        {
+            return Err(preconditions());
+        }
+        let there = state.objects.get(&to).map(|object| object.kept.generation);
+        let holds = match (asked.if_generation_match, there) {
+            (None, _) | (Some(0), None) => true,
+            (Some(wanted), Some(generation)) => wanted == generation,
+            (Some(_), None) => false,
+        };
+        if !holds {
+            // As measured: a move refused on the key's condition breaks the
+            // source's own open stream all the same.
+            if let Some(owner) = source_owner {
+                state.orphaned.insert(owner);
+            }
+            return Err(preconditions());
+        }
+        state.mutate(Counted::Move(to.clone()))?;
+        let mut moved = state.objects.remove(&from).ok_or_else(|| no_such(&from))?;
+        state.generation += 1;
+        moved.kept.generation = 1_797_776_800_000_000 + state.generation;
+        moved.owner = None;
+        moved.closed = Some(moved.kept.data.len());
+        let answer = resource(&to, &moved.kept);
+        let (generation, size) = (moved.kept.generation, moved.kept.data.len());
+        state.objects.insert(to.clone(), moved);
+        state.landed(&to, "move", generation, size);
+        Ok(Response::new(answer))
     }
 
     async fn get_bucket(

@@ -438,7 +438,7 @@ async fn a_create_or_a_delete_on_the_generation_is_taken_while_another_appends_t
 }
 
 #[tokio::test]
-async fn a_finished_object_takes_no_stream_and_its_checksum_is_checked() {
+async fn a_finish_ends_the_object_at_its_size_checked_by_its_crc_alone() {
     let zonal = Zonal::new();
     let mut client = served(&zonal).await;
     let (mut a, made) = Writer::create(&mut client, "f", Some(0))
@@ -451,23 +451,26 @@ async fn a_finished_object_takes_no_stream_and_its_checksum_is_checked() {
         .map(drop)
         .expect_err("refused");
     assert_eq!(wrong.code(), Code::InvalidArgument);
-    let (mut b, _) = Writer::open(&mut client, "f", made.generation)
+    assert!(wrong.message().contains("Object crc32c mismatch"));
+    let (b, opened) = Writer::open(&mut client, "f", made.generation)
         .await
-        .expect("open");
-    let early = b
-        .finish(0, None)
-        .await
-        .map(drop)
-        .expect_err("not at the end");
-    assert_eq!(early.code(), Code::OutOfRange);
+        .expect("still open to a stream");
+    assert_eq!(
+        opened.checksums.and_then(|sums| sums.crc32c),
+        Some(crc32c::crc32c(&block(1))),
+        "an open answers the whole object's crc32c"
+    );
+    drop(b);
+    // The offset is not looked at: a finish at 0 ends it at 4096.
     let (mut c, _) = Writer::open(&mut client, "f", made.generation)
         .await
         .expect("open");
     let done = c
-        .finish(4096, Some(crc32c::crc32c(&block(1))))
+        .finish(0, Some(crc32c::crc32c(&block(1))))
         .await
         .expect("finalized");
     assert!(done.finalize_time.is_some());
+    assert_eq!(done.size, 4096);
     let refused = Writer::open(&mut client, "f", made.generation)
         .await
         .map(drop)
@@ -477,7 +480,7 @@ async fn a_finished_object_takes_no_stream_and_its_checksum_is_checked() {
 }
 
 #[tokio::test]
-async fn ten_mutations_of_one_name_a_window_and_other_names_go_on() {
+async fn ten_opens_of_an_object_a_window_beside_its_create_and_other_names_go_on() {
     let zonal = Zonal::new();
     // A window no test straddles by chance.
     zonal.switch(|switches| switches.mutations = Some((10, Duration::from_secs(3600))));
@@ -485,7 +488,7 @@ async fn ten_mutations_of_one_name_a_window_and_other_names_go_on() {
     let (_, made) = Writer::create(&mut client, "n", Some(0))
         .await
         .expect("made");
-    for _ in 1..10 {
+    for _ in 0..10 {
         Writer::open(&mut client, "n", made.generation)
             .await
             .expect("open");
@@ -715,4 +718,187 @@ async fn a_token_asked_for_is_needed() {
         .metadata_mut()
         .insert("authorization", "Bearer t0k".parse().expect("a value"));
     client.get_bucket(request).await.expect("with the token");
+}
+
+#[tokio::test]
+async fn each_full_mib_not_flushed_is_in_the_object_though_the_writer_s_lookup_counts_it_not() {
+    let zonal = Zonal::new();
+    let mut client = served(&zonal).await;
+    let (mut a, made) = Writer::create(&mut client, "u", Some(0))
+        .await
+        .expect("made");
+    for at in 0..255u64 {
+        a.send(at * 4096, &block(1)).await;
+    }
+    assert_eq!(a.lookup().await.expect("a lookup"), 0);
+    assert_eq!(
+        read(&mut client, "u", 0, 0, 1).await.expect("read").0,
+        0,
+        "under a MiB: hidden"
+    );
+    a.send(255 * 4096, &block(2)).await;
+    assert_eq!(
+        a.lookup().await.expect("a lookup"),
+        0,
+        "the writer is told nothing flushed"
+    );
+    let (size, _) = read(&mut client, "u", made.generation, 0, 1)
+        .await
+        .expect("read");
+    assert_eq!(size, 1 << 20, "a full MiB is shown");
+    drop(a);
+    let (_, opened) = Writer::open(&mut client, "u", made.generation)
+        .await
+        .expect("open");
+    assert_eq!(opened.size, 1 << 20, "and left by a writer that went");
+}
+
+#[tokio::test]
+async fn opens_are_counted_per_generation_and_what_is_refused_is_not_counted() {
+    let zonal = Zonal::new();
+    zonal.switch(|switches| switches.mutations = Some((10, Duration::from_secs(3600))));
+    let mut client = served(&zonal).await;
+    let (_, first) = Writer::create(&mut client, "g", Some(0))
+        .await
+        .expect("made");
+    for _ in 0..20 {
+        let stale = Writer::open(&mut client, "g", first.generation + 1).await;
+        assert_eq!(
+            stale.map(drop).expect_err("none such").code(),
+            Code::NotFound
+        );
+    }
+    for _ in 0..10 {
+        Writer::open(&mut client, "g", first.generation)
+            .await
+            .expect("open");
+    }
+    let spent = Writer::open(&mut client, "g", first.generation)
+        .await
+        .map(drop)
+        .expect_err("spent");
+    assert_eq!(spent.code(), Code::ResourceExhausted);
+    // A new generation of the name has opens of its own.
+    let (_, second) = Writer::create(&mut client, "g", Some(first.generation))
+        .await
+        .expect("made again");
+    Writer::open(&mut client, "g", second.generation)
+        .await
+        .expect("an open of the new object");
+}
+
+#[tokio::test]
+async fn a_move_replaces_the_key_on_its_generation_and_breaks_the_streams_on_both() {
+    let zonal = Zonal::new();
+    let mut client = served(&zonal).await;
+    let (mut a, key) = Writer::create(&mut client, "k", Some(0))
+        .await
+        .expect("made");
+    a.append(0, &block(1)).await.expect("appended");
+    let (mut scratch, made) = Writer::create(&mut client, "scratch/k", Some(0))
+        .await
+        .expect("made");
+    scratch
+        .append(0, &[block(2), block(3)].concat())
+        .await
+        .expect("appended");
+    let asked = |generation| storage::MoveObjectRequest {
+        bucket: BUCKET.to_owned(),
+        source_object: String::from("scratch/k"),
+        destination_object: String::from("k"),
+        if_generation_match: Some(generation),
+        ..storage::MoveObjectRequest::default()
+    };
+    let stale = client.move_object(asked(key.generation + 1)).await;
+    assert_eq!(
+        stale.map(drop).expect_err("refused").code(),
+        Code::FailedPrecondition
+    );
+    assert_eq!(
+        scratch
+            .append(8192, &block(4))
+            .await
+            .map(drop)
+            .expect_err("broken")
+            .code(),
+        Code::Internal,
+        "a move refused on the key's condition breaks the source's stream"
+    );
+    let moved = client
+        .move_object(asked(key.generation))
+        .await
+        .expect("moved")
+        .into_inner();
+    assert_ne!(moved.generation, key.generation);
+    assert_ne!(moved.generation, made.generation);
+    assert!(
+        moved.finalize_time.is_none(),
+        "an unfinalized source stays unfinalized"
+    );
+    assert_eq!(
+        a.append(4096, &block(5))
+            .await
+            .map(drop)
+            .expect_err("gone")
+            .code(),
+        Code::Internal
+    );
+    let (mut b, opened) = Writer::open(&mut client, "k", moved.generation)
+        .await
+        .expect("open the moved object");
+    assert_eq!(opened.size, 8192);
+    assert_eq!(b.append(8192, &block(6)).await.expect("appended"), 12288);
+    assert!(zonal.object("scratch/k").is_none());
+}
+
+#[tokio::test]
+async fn a_unary_read_of_an_open_object_s_metadata_gives_size_0() {
+    let zonal = Zonal::new();
+    let mut client = served(&zonal).await;
+    let (mut a, made) = Writer::create(&mut client, "s", Some(0))
+        .await
+        .expect("made");
+    a.append(0, &block(1)).await.expect("appended");
+    let asked = || storage::GetObjectRequest {
+        bucket: BUCKET.to_owned(),
+        object: String::from("s"),
+        ..storage::GetObjectRequest::default()
+    };
+    let stale = client
+        .get_object(asked())
+        .await
+        .expect("an answer")
+        .into_inner();
+    assert_eq!(stale.size, 0);
+    assert_eq!(
+        read(&mut client, "s", made.generation, 0, 1)
+            .await
+            .expect("read")
+            .0,
+        4096
+    );
+    drop(a);
+    // The writer's close is seen when the store takes its end of stream.
+    let mut size = 0;
+    for _ in 0..50 {
+        size = client
+            .get_object(asked())
+            .await
+            .expect("an answer")
+            .into_inner()
+            .size;
+        if size == 4096 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(size, 4096, "right once its writer closed");
+    let (_, tail) = read(&mut client, "s", 0, -8, 0)
+        .await
+        .expect("from the end");
+    assert_eq!(tail, vec![1; 8]);
+    let (_, none) = read(&mut client, "s", 0, 4096, 16)
+        .await
+        .expect("at the size");
+    assert!(none.is_empty());
 }
