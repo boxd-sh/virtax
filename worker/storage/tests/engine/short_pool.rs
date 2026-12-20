@@ -3505,3 +3505,106 @@ fn at_a_short_pool_ordinary_cleaning_begins_no_segment_and_opens_no_making_of_ro
     );
     model.check(&disk);
 }
+
+/// A write that waits at a short pool, its asks for room refused until the
+/// backoff between them is at its longest, and the layer's own give-back:
+/// what it gave back is in the pool, and the write is granted it at the
+/// push's next step, not after the rest of the backoff.
+#[test]
+fn a_write_waiting_behind_the_longest_backoff_goes_on_once_its_layer_gives_back() {
+    let what = "a write behind the longest backoff, then a give-back";
+    let place = short_place(16);
+    let volume = VolumeName::from("v");
+    const SIZE: u64 = 32 * MIB;
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let source = place.worker("worker-0");
+    let disk = source.warm(&volume).expect("warm");
+    let _watch = watch(what, WATCHED, &place, &[(&source, "v-0")]);
+    let mut model = Model::new(SIZE);
+    // No copy for room: only a grant ends the write's wait.
+    source.hold_cleaning(true);
+    source.hold_give_back(true);
+    // Segment 0 written, and then over with zeros: nothing reads it.
+    for index in 0..15 {
+        model.write(&disk, index * PIECE, &pattern(index, PIECE as usize));
+    }
+    for index in 15..30 {
+        model.write(&disk, index * PIECE, &pattern(index, PIECE as usize));
+    }
+    disk.flush().expect("a flush");
+    model.zero(&disk, 0, 15 * PIECE);
+    disk.flush().expect("a flush");
+    fill_to(&place, KEPT);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let ready = loop {
+        let now = stats(&source, "v-0");
+        if now.pool_short && now.pushed == now.end && now.unreached >= 1 {
+            break now;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what}: the pool short, all pushed, segment 0 unreached and not given back: {now:?}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    };
+    // A write past the end segment, into one with no place.
+    let write = (ready.end / SEGMENT + 1) * SEGMENT - ready.end + MIB;
+    let writing = {
+        let disk = Arc::clone(&disk);
+        thread::spawn(move || {
+            model.write(&disk, 16 * MIB, &pattern(900, write as usize));
+            disk.flush().expect("a flush");
+            model
+        })
+    };
+    // The asks refused until the backoff is at its longest, one just made.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let now = stats(&source, "v-0");
+        assert!(
+            !writing.is_finished(),
+            "{what}: the write waits while nothing is given back: {now:?}"
+        );
+        let (next, every) = now.room_asked;
+        if now.room_wanted != 0
+            && every == Duration::from_secs(1)
+            && next >= Duration::from_millis(600)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what}: the backoff at its longest: {now:?}"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+    let before = stats(&source, "v-0");
+    let given = Instant::now();
+    source.hold_give_back(false);
+    while !writing.is_finished() && given.elapsed() < Duration::from_secs(3) {
+        thread::sleep(Duration::from_millis(2));
+    }
+    let took = given.elapsed();
+    let traced = source.traced(&LayerName::from("v-0"));
+    assert!(
+        took < Duration::from_millis(400),
+        "{what}: the write went on {took:?} after the give-back, not within the push's step: {:?}\n{}",
+        stats(&source, "v-0"),
+        traced.join("\n")
+    );
+    assert!(
+        traced
+            .iter()
+            .any(|line| line.contains("given back 1 segments: [0]")),
+        "{what}: segment 0 given back: {}",
+        traced.join("\n")
+    );
+    eprintln!(
+        "virtax-backoff: the write went on {took:?} after the give-back; before it {before:?}\n{}",
+        traced.join("\n")
+    );
+    let model = writing.join().expect("the write");
+    model.check(&disk);
+}

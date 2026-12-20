@@ -1393,6 +1393,16 @@ impl Engine {
         }
     }
 
+    /// Holds every live layer's giving back of the segments of its log, or
+    /// lets it go on, for a test that has a give-back come at a moment of
+    /// its choosing.
+    #[cfg(feature = "testing")]
+    pub fn hold_give_back(&self, held: bool) {
+        self.shared
+            .give_back_held
+            .store(held, std::sync::atomic::Ordering::Release);
+    }
+
     /// Holds every live layer's cleaning, or lets it go on, for a test that
     /// builds a log over its bound while the pool has room.
     #[cfg(feature = "testing")]

@@ -451,6 +451,9 @@ pub struct LogStats {
     pub unplaced: u64,
     /// When a guest's write began to wait (ms since the epoch), or 0.
     pub waiting_since: u64,
+    /// How long until a write that waits for room may ask the pool again,
+    /// and the backoff after that ask if it is refused.
+    pub room_asked: (Duration, Duration),
     /// What the push last needed and the layer would have given back, when
     /// it was lent nothing and waits: refused as needing more than it gives
     /// back, or, needing no more, for want of places in the pool.
@@ -1328,6 +1331,13 @@ impl Layer {
             copied: self.copied.load(std::sync::atomic::Ordering::Acquire),
             starved: self.starved.load(std::sync::atomic::Ordering::Acquire),
             unplaced,
+            room_asked: {
+                let asked = self
+                    .room_asked
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (asked.0.saturating_duration_since(Instant::now()), asked.1)
+            },
             waiting_since: self
                 .waiting_since
                 .load(std::sync::atomic::Ordering::Relaxed),
@@ -3385,6 +3395,12 @@ fn clean_segment(
 /// pool still holds for the layer is offered again after a restart though
 /// its local file is gone: the tell that gave it back may not have arrived.
 fn give_back(shared: &Arc<Shared>, layer: &Arc<Layer>) {
+    if shared
+        .give_back_held
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return;
+    }
     let candidates: Vec<u32> = {
         let held = layer.checkpoints();
         let Some(newest) = held.refs.iter().flatten().max_by_key(|refs| refs.at) else {
@@ -3426,6 +3442,7 @@ fn give_back(shared: &Arc<Shared>, layer: &Arc<Layer>) {
         }
     }
     let mut segments = Vec::new();
+    let mut given = Vec::new();
     for ordinal in candidates {
         let live = layer
             .map
@@ -3439,6 +3456,7 @@ fn give_back(shared: &Arc<Shared>, layer: &Arc<Layer>) {
         match layer.store.give_back(ordinal) {
             Ok(place) => {
                 layer.given_back().insert(ordinal);
+                given.push(ordinal);
                 segments.extend(place.map(|place| (place.name, place.at)));
             }
             Err(error) => {
@@ -3450,11 +3468,22 @@ fn give_back(shared: &Arc<Shared>, layer: &Arc<Layer>) {
         return;
     }
     tracing::info!(layer = %layer.name, segments = segments.len(), "segments of the log nothing reads any more are given back");
+    layer.trace(|| format!("given back {} segments: {given:?}", segments.len()));
     repaid(layer, segments.len());
     shared.tell(Told::GivenBack {
         layer: AnyLayer::Disk(layer.name.clone()),
         segments,
     });
+    // What the layer gave back is in the pool once told: a write that waits for
+    // room asks for it at once (`room_for_waiting`, next in the push's
+    // step), not after the backoff that the pool's refusals ran up.
+    if layer.room_wanted.load(std::sync::atomic::Ordering::Acquire) != 0 {
+        *layer
+            .room_asked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            (Instant::now(), ROOM_ASKED_FIRST);
+    }
 }
 
 /// Counts `given` segments given back against what the layer was lent.
