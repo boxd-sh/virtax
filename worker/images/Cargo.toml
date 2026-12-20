@@ -13,6 +13,7 @@ tar.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+virtax-bucket.workspace = true
 virtax-pool.workspace = true
 virtax-storage.workspace = true
 

@@ -35,3 +35,73 @@ fn a_give_back_names_any_layer_and_an_older_storage_server_s_a_disk_layer() {
     let older = layer_of(change(given_back("v-0", None), &node));
     assert_eq!(older, AnyLayer::Disk("v-0".into()));
 }
+
+/// A segment given back is kept for deleting only in a pool volume the
+/// storage server said lets go of its bytes when ordered: an NVMe pool's
+/// give-backs never lead to an order, and a server of a build before says
+/// none.
+#[tokio::test]
+async fn a_give_back_is_kept_for_deleting_only_in_a_pool_volume_that_said_it_deletes() {
+    let directory = tempfile::tempdir().unwrap();
+    let heard = std::sync::Arc::new(Hearing::default());
+    let cluster = crate::cluster::Local::open(
+        "worker-0".into(),
+        directory.path().join("record.json"),
+        || crate::state::State::new(64 << 20, Vec::new()),
+    )
+    .unwrap();
+    let told =
+        |told: wire::told::Told| wire::talk_answer::Said::Told(wire::Told { told: Some(told) });
+    let both = || {
+        told(wire::told::Told::GivenBack(wire::TellGivenBack {
+            disk: String::from("v-0"),
+            segments: ["bucket-a", "nvme-a"]
+                .into_iter()
+                .map(|on| wire::Segment {
+                    on: String::from(on),
+                    at: 64 << 20,
+                    ..Default::default()
+                })
+                .collect(),
+            layer: None,
+        }))
+    };
+    hear(&cluster, &heard, both()).await;
+    assert_eq!(heard.take_given_back(), Vec::new(), "nothing said yet");
+    hear(
+        &cluster,
+        &heard,
+        told(wire::told::Told::Sizes(wire::TellSizes {
+            pools: vec![
+                wire::PoolSize {
+                    pool: String::from("bucket-a"),
+                    size: 1 << 40,
+                    deletes_given_back: true,
+                },
+                wire::PoolSize {
+                    pool: String::from("nvme-a"),
+                    size: 1 << 40,
+                    deletes_given_back: false,
+                },
+            ],
+            ..Default::default()
+        })),
+    )
+    .await;
+    hear(&cluster, &heard, both()).await;
+    assert_eq!(
+        heard.take_given_back(),
+        vec![(PoolVolumeName::from("bucket-a"), 64 << 20)]
+    );
+    assert_eq!(heard.take_given_back(), Vec::new(), "taken once");
+}
+
+#[test]
+fn an_order_to_delete_names_each_segment_by_its_pool_volume_and_place() {
+    let order = Order::Delete(vec![
+        (PoolVolumeName::from("bucket-a"), 64 << 20),
+        (PoolVolumeName::from("bucket-b"), 0),
+    ]);
+    let wire = wire::Ordered::from(order.clone());
+    assert_eq!(Order::try_from(wire).ok(), Some(order));
+}

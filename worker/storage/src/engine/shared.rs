@@ -5,6 +5,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use super::EngineError;
+use super::cluster::PoolName;
 use super::cluster::{AnyLayer, Asking, Cluster, PoolFull, Segment, Told};
 use super::pieces::Pieces;
 use super::place::Pools;
@@ -14,6 +15,9 @@ pub struct Shared {
     pub layers_root: PathBuf,
     pub memory_root: PathBuf,
     pub pools: Pools,
+    /// Segments given back while a write of them was on its way: given back
+    /// once their pool has let go of them.
+    given_back_later: Mutex<Vec<(AnyLayer, (PoolName, u64))>>,
     pub cluster: Arc<dyn Cluster>,
     pub segment: u64,
     pub chunk: u64,
@@ -81,6 +85,7 @@ impl Shared {
             looks_held: AtomicBool::new(false),
             droppable: writer.droppable,
             identity: std::sync::OnceLock::new(),
+            given_back_later: Mutex::new(Vec::new()),
             #[cfg(feature = "testing")]
             between_store_reads: Mutex::new(None),
         }
@@ -195,8 +200,66 @@ impl Shared {
         {
             tracing::error!(%volume, %error, "the store's identity cannot be written: the volume stays refused here until it is dropped again");
         }
-        if !self.is_stopped() {
-            self.cluster.tell(told);
+        // A stopped engine tells the cluster nothing: nor does it let go of
+        // a segment in its pool, which the cluster still lists.
+        if self.is_stopped() {
+            return;
+        }
+        self.give_back_later();
+        let told = match told {
+            Told::GivenBack { layer, segments } => {
+                let kept = self.pools.give_back(&segments);
+                let segments: Vec<(PoolName, u64)> = segments
+                    .into_iter()
+                    .filter(|segment| !kept.contains(segment))
+                    .collect();
+                self.keep_for_later(&layer, kept);
+                if segments.is_empty() {
+                    return;
+                }
+                Told::GivenBack { layer, segments }
+            }
+            told => told,
+        };
+        self.cluster.tell(told);
+    }
+
+    fn keep_for_later(&self, layer: &AnyLayer, kept: Vec<(PoolName, u64)>) {
+        if kept.is_empty() {
+            return;
+        }
+        tracing::info!(%layer, segments = ?kept, "segments given back with a write still on its way are kept, and given back once it has landed");
+        self.given_back_later
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(kept.into_iter().map(|segment| (layer.clone(), segment)));
+    }
+
+    /// Gives back what was kept for a write still on its way, now let go of.
+    fn give_back_later(&self) {
+        let waiting = std::mem::take(
+            &mut *self
+                .given_back_later
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        let mut done: Vec<(AnyLayer, Vec<(PoolName, u64)>)> = Vec::new();
+        for (layer, segment) in waiting {
+            if !self
+                .pools
+                .give_back(std::slice::from_ref(&segment))
+                .is_empty()
+            {
+                self.keep_for_later(&layer, vec![segment]);
+                continue;
+            }
+            match done.iter_mut().find(|(held, _)| *held == layer) {
+                Some((_, segments)) => segments.push(segment),
+                None => done.push((layer, vec![segment])),
+            }
+        }
+        for (layer, segments) in done {
+            self.cluster.tell(Told::GivenBack { layer, segments });
         }
     }
 
@@ -235,6 +298,13 @@ impl Shared {
     /// the pool.
     pub fn told_whole(&self, layer: &super::cluster::LayerName) -> bool {
         self.whole.lock().is_ok_and(|whole| whole.contains(layer))
+    }
+
+    /// A segment granted to a layer of memory or a point's state, written
+    /// by this worker alone, once, and sealed. Its pool is told it is fresh
+    /// when it is taken ([`super::place::Pools::take`]), as any grant's is.
+    pub fn segment_written_once(&self, layer: AnyLayer) -> Result<Segment, Asking<PoolFull>> {
+        self.cluster.segment(layer)
     }
 
     pub fn segment_waiting(&self, layer: &AnyLayer) -> Result<Segment, EngineError> {

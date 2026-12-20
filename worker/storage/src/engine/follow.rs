@@ -89,6 +89,12 @@ struct Following {
     /// row read short of it: the worker asks again for the same bound when
     /// a disk let go for a switch is not read up to where it was let go.
     short: Option<(u64, u32)>,
+    /// Places the cluster names for the live layer whose headers read as
+    /// nothing: given back and granted to it again for a later segment, and
+    /// not written for it yet, as a pool that lets go of a place given back
+    /// (a bucket) reads. A follower that lacks a segment while it knows one
+    /// waits for it to be written, as for a place not granted yet.
+    unwritten: BTreeSet<(PoolName, u64)>,
 }
 
 /// How a follow's read of a live layer's log went: what stopped it before
@@ -345,6 +351,7 @@ impl Engine {
                         carried: BTreeSet::new(),
                         set_aside: BTreeSet::new(),
                         short: None,
+                        unwritten: BTreeSet::new(),
                     }),
                 });
                 tracing::info!(%volume, %live, frozen = record.chain.frozen.len(), "a volume open on another worker is followed here");
@@ -488,6 +495,7 @@ impl Engine {
         if self.shared.is_stopped() {
             return Err(EngineError::Stopped);
         }
+        self.wrote(volume);
         let started = Instant::now();
         let ((record, segments), _opening) = self.volume_then_opening(volume)?;
         let slot = self.slot(volume)?;
@@ -552,6 +560,7 @@ impl Engine {
         // back for that ordinal once judged dead, freeing whatever segment
         // holds the place then.
         following.known.clear();
+        following.unwritten.clear();
         following.checkpoint.clear();
         following.log.clear();
         let (settled, given_up) = self.learned(&tail.live, following, &segments, true)?;
@@ -640,6 +649,12 @@ impl Engine {
             ))
         })?;
         tracing::info!(%volume, live = %live.name, end, seq, unpushed, ?newest, took = ?started.elapsed(), "a volume's live layer is let go for a switch, still live and all of it in the pool");
+        // Another worker writes it from here: what this worker keeps of its
+        // places is let go of, so that if the layer comes back it reads them
+        // as they are then.
+        for place in &held {
+            place.pool.forget(place.at, self.shared.segment);
+        }
         Ok(Released {
             volume: volume.clone(),
             tail: Tail {
@@ -800,10 +815,14 @@ impl Engine {
             following.checkpoint.retain(|_, place| kept(place));
             for place in &gone {
                 following.known.remove(place);
+                following.unwritten.remove(place);
             }
         }
         let new: Vec<Segment> = of_layer(&any, segments)
-            .filter(|segment| !following.known.contains(&(segment.on.clone(), segment.at)))
+            .filter(|segment| {
+                let place = (segment.on.clone(), segment.at);
+                !following.known.contains(&place) || following.unwritten.contains(&place)
+            })
             .cloned()
             .collect();
         if new.is_empty() {
@@ -819,6 +838,9 @@ impl Engine {
                 by: by.clone(),
             });
         }
+        // Pools::find and find_writing refuse a sealed place that holds
+        // another layer first: none reaches `unwritten` below.
+        debug_assert!(found.overwritten.is_empty());
         let given_up: Vec<(PoolName, u64)> = settled
             .iter()
             .flat_map(|slot| {
@@ -828,6 +850,26 @@ impl Engine {
             })
             .cloned()
             .collect();
+        // Only where the pool reads a place given back as nothing: on the
+        // others a place that reads as no segment of the layer is one never
+        // written, and the follower reads again from the checkpoint. What was
+        // read as the layer's is every place in `found.read`, a checkpoint
+        // slot's place set aside included: a place set aside is never
+        // unwritten, so it is never read again.
+        following.unwritten.extend(
+            new.iter()
+                .filter(|segment| {
+                    self.shared
+                        .pools
+                        .place(segment)
+                        .is_ok_and(|place| place.pool.reads_given_back_empty())
+                })
+                .map(|segment| (segment.on.clone(), segment.at))
+                .filter(|place| !found.read.contains(place) && !given_up.contains(place)),
+        );
+        for place in found.read.iter().chain(&given_up) {
+            following.unwritten.remove(place);
+        }
         following.known.extend(found.overwritten_places());
         following.log.extend(found.log);
         following.checkpoint.extend(found.checkpoint);
@@ -896,7 +938,7 @@ impl Engine {
                     caught.again = read_again(reading_again, following.replay.at);
                     return Ok(caught);
                 }
-                Stopped::Lacks(ordinal) if !again => {
+                Stopped::Lacks(ordinal) if !again || !following.unwritten.is_empty() => {
                     tracing::info!(layer = %live, ordinal, at = following.replay.at, ?through, "a followed live layer waits for its next segment's place");
                     caught.stopped = Some(stopped);
                     caught.again = read_again(reading_again, following.replay.at);
@@ -919,6 +961,7 @@ impl Engine {
                     following.log = log;
                     following.checkpoint = checkpoint;
                     following.known = known;
+                    following.unwritten.clear();
                     again = false;
                 }
             }

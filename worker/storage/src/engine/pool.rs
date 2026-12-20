@@ -13,6 +13,16 @@ use virtax_pool::Queues;
 #[error("the pool failed: {0}")]
 pub struct PoolFailure(pub String);
 
+/// What a pool did with a segment given back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LetGo {
+    /// Let go of: the cluster may be told.
+    Done,
+    /// Not yet: a write of it is still on its way, and could land after
+    /// another worker writes there. It is kept, and given back later.
+    NotYet,
+}
+
 pub type ReadDone = Box<dyn FnOnce(Result<Vec<u8>, PoolFailure>) + Send>;
 pub type WriteDone = Box<dyn FnOnce(Result<(), PoolFailure>) + Send>;
 
@@ -28,6 +38,69 @@ pub trait PoolIo: Send + Sync {
     fn write(&self, at: u64, data: &[u8]) -> Result<(), PoolFailure>;
     fn write_zeroes(&self, at: u64, len: u64) -> Result<(), PoolFailure>;
     fn flush(&self) -> Result<(), PoolFailure>;
+
+    /// How many bytes of writes a save keeps on their way to the pool: 16
+    /// MiB, a disk's, unless the pool is one a write takes longer to reach.
+    /// A save flushes every this many bytes, or every 64 MiB if that is more.
+    fn writes_in_flight(&self) -> u64 {
+        16 << 20
+    }
+
+    /// Whether a place given back reads as nothing at once (a bucket deletes
+    /// it), where the others keep its bytes until it is written again: a
+    /// follower that finds such a place granted again and empty waits for it
+    /// to be written, where on the others it reads again from the checkpoint.
+    fn reads_given_back_empty(&self) -> bool {
+        false
+    }
+
+    /// What a bucket pool volume asked of its store, for the storage
+    /// server's metrics; none for any other pool.
+    fn bucket_counts(&self) -> Option<virtax_bucket::BucketCounts> {
+        None
+    }
+
+    /// Lets go of what the pool keeps of `[at, at + len)` apart from its
+    /// bytes in place (a copy of a tail), as the layer it holds is written
+    /// by another worker from now on. Nothing, for a pool that keeps nothing.
+    fn forget(&self, _at: u64, _len: u64) {}
+
+    /// Takes `[at, at + len)`, a segment just granted to this worker for a
+    /// layer of any kind, as holding nothing anyone reads: a pool that would
+    /// read a place before it writes part of it (a bucket) need not, and
+    /// lets go of what it still holds of the place's life before. Never for
+    /// a place this worker continues, taken over or opened again. Nothing for
+    /// the others.
+    fn fresh(&self, _at: u64, _len: u64) {}
+
+    /// Lets go of the segment `[at, at + len)`, given back to the cluster:
+    /// done before the cluster is told, so that nothing of it is let go of
+    /// once another worker may write there. Nothing, for a pool that keeps
+    /// nothing apart from the bytes in place.
+    fn give_back(&self, _at: u64, _len: u64) -> Result<LetGo, PoolFailure> {
+        Ok(LetGo::Done)
+    }
+
+    /// Whether the pool lets go of a given-back segment's bytes when told
+    /// ([`PoolIo::delete`]): a bucket, whose objects are paid for until
+    /// deleted. The others keep their bytes in place, and are never told.
+    fn deletes_given_back(&self) -> bool {
+        false
+    }
+
+    /// Takes `holds` as who says whether this worker still holds a place
+    /// the pool's store refused a write of (a bucket's conditional put).
+    /// Nothing, for a pool that refuses no write.
+    fn held_by(&self, _holds: virtax_bucket::Holds) {}
+
+    /// Lets go of the bytes of `[at, at + len)`, a segment this worker gave
+    /// back that no worker reads any more: not at all (false) when it has
+    /// been written to here since. Nothing, for a pool that keeps its bytes
+    /// in place. It may wait on the pool for long: never on the engine's
+    /// thread.
+    fn delete(&self, _at: u64, _len: u64) -> Result<bool, PoolFailure> {
+        Ok(false)
+    }
     fn read_then(&self, at: u64, len: usize, done: ReadDone);
     fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone);
 
@@ -374,5 +447,112 @@ impl PoolIo for virtax_pool::PoolVolume {
         virtax_pool::PoolVolume::write_bytes_then(self, at, data, move |written| {
             done(written.map_err(failure))
         });
+    }
+}
+
+fn bucket_failure(error: virtax_bucket::BucketError) -> PoolFailure {
+    PoolFailure(error.0)
+}
+
+/// A pool volume in a bucket: its own writes are merged into whole pieces
+/// and put as the engine flushes; see [`virtax_bucket`].
+impl PoolIo for virtax_bucket::BucketPool {
+    fn size(&self) -> u64 {
+        virtax_bucket::BucketPool::size(self)
+    }
+
+    fn block(&self) -> u32 {
+        virtax_bucket::BucketPool::block(self)
+    }
+
+    fn read(&self, at: u64, into: &mut [u8]) -> Result<(), PoolFailure> {
+        virtax_bucket::BucketPool::read(self, at, into).map_err(bucket_failure)
+    }
+
+    fn write(&self, at: u64, data: &[u8]) -> Result<(), PoolFailure> {
+        virtax_bucket::BucketPool::write(self, at, data).map_err(bucket_failure)
+    }
+
+    fn write_zeroes(&self, at: u64, len: u64) -> Result<(), PoolFailure> {
+        virtax_bucket::BucketPool::write_zeroes(self, at, len).map_err(bucket_failure)
+    }
+
+    fn flush(&self) -> Result<(), PoolFailure> {
+        virtax_bucket::BucketPool::flush(self).map_err(bucket_failure)
+    }
+
+    fn give_back(&self, at: u64, len: u64) -> Result<LetGo, PoolFailure> {
+        match virtax_bucket::BucketPool::give_back(self, at, len).map_err(bucket_failure)? {
+            true => Ok(LetGo::Done),
+            false => Ok(LetGo::NotYet),
+        }
+    }
+
+    fn held_by(&self, holds: virtax_bucket::Holds) {
+        virtax_bucket::BucketPool::held_by(self, holds);
+    }
+
+    fn forget(&self, at: u64, len: u64) {
+        virtax_bucket::BucketPool::forget(self, at, len);
+    }
+
+    fn deletes_given_back(&self) -> bool {
+        true
+    }
+
+    fn bucket_counts(&self) -> Option<virtax_bucket::BucketCounts> {
+        Some(virtax_bucket::BucketPool::counts(self))
+    }
+
+    fn delete(&self, at: u64, len: u64) -> Result<bool, PoolFailure> {
+        virtax_bucket::BucketPool::delete(self, at, len).map_err(bucket_failure)
+    }
+
+    fn reads_given_back_empty(&self) -> bool {
+        false
+    }
+
+    fn writes_in_flight(&self) -> u64 {
+        virtax_bucket::BucketPool::writes_in_flight(self)
+    }
+
+    fn fresh(&self, at: u64, len: u64) {
+        virtax_bucket::BucketPool::fresh(self, at, len);
+    }
+
+    fn read_then(&self, at: u64, len: usize, done: ReadDone) {
+        virtax_bucket::BucketPool::read_then(
+            self,
+            at,
+            len,
+            Box::new(move |read| done(read.map_err(bucket_failure))),
+        );
+    }
+
+    fn read_into_then(&self, at: u64, into: Vec<u8>, done: ReadDone) {
+        virtax_bucket::BucketPool::read_into_then(
+            self,
+            at,
+            into,
+            Box::new(move |read| done(read.map_err(bucket_failure))),
+        );
+    }
+
+    fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone) {
+        virtax_bucket::BucketPool::write_then(
+            self,
+            at,
+            &data,
+            Box::new(move |written| done(written.map_err(bucket_failure))),
+        );
+    }
+
+    fn write_bytes_then(&self, at: u64, data: Bytes, done: WriteDone) {
+        virtax_bucket::BucketPool::write_then(
+            self,
+            at,
+            &data,
+            Box::new(move |written| done(written.map_err(bucket_failure))),
+        );
     }
 }

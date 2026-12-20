@@ -25,6 +25,7 @@ tracing.workspace = true
 vhost = { workspace = true, features = ["vhost-user-backend"] }
 virtax-host-module.workspace = true
 virtax-machine.workspace = true
+virtax-bucket.workspace = true
 virtax-pool.workspace = true
 opentelemetry.workspace = true
 tower.workspace = true
@@ -39,6 +40,8 @@ tonic-prost-build.workspace = true
 
 [dev-dependencies]
 virtax-storage = { workspace = true, features = ["testing"] }
+virtax-bucket-harness = { path = "bucket/harness" }
+virtax-bucket-store = { path = "bucket/store" }
 tempfile.workspace = true
 vhost = { workspace = true, features = ["vhost-user-frontend"] }
 tokio = { workspace = true, features = ["sync"] }
