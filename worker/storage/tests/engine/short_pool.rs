@@ -2622,6 +2622,224 @@ fn of_two_writes_that_wait_the_room_guarded_is_the_larger_ones() {
     );
 }
 
+/// Two writes wait behind a tail lent nothing; one segment from outside is
+/// granted for them, and one lands in it, filling it: the other waits again,
+/// for the next segment. The room guarded is then its need, not nothing. Then it runs to its end: it lands, or the
+/// layer waits and says so, the log's end within its start plus the write
+/// and two segments, nothing copied twice.
+#[test]
+fn a_write_that_waits_again_after_a_grant_has_its_room_guarded_again() {
+    let Quiet {
+        place,
+        source,
+        disk,
+        ..
+    } = quiet_layer("a write that waits again after a grant", true);
+    const FIRST: u64 = 2 * MIB;
+    const SECOND: u64 = 3 * MIB / 2;
+    let write = |at: u64, len: u64, seed: u64| {
+        let disk = Arc::clone(&disk);
+        let mut model = Model::new(8 * MIB);
+        thread::spawn(move || {
+            model.write(&disk, at, &pattern(seed, len as usize));
+            disk.flush().expect("a flush");
+        })
+    };
+    let first = write(0, FIRST, 93);
+    let second = write(5 * MIB, SECOND, 94);
+    let mut moving = Moving::traced(&source, "v-0");
+    loop {
+        let traced = source.traced(&LayerName::from("v-0"));
+        if traced
+            .iter()
+            .filter(|line| line.contains("guest waits through"))
+            .count()
+            >= 2
+        {
+            break;
+        }
+        moving.goes_on("both writes coming to wait", &stats(&source, "v-0"));
+        thread::sleep(Duration::from_millis(5));
+    }
+    hand_back(&place, 1);
+    let mut moving = Moving::traced(&source, "v-0");
+    let (landed, waits) = loop {
+        let now = stats(&source, "v-0");
+        if now.room_wanted != 0 && (first.is_finished() || second.is_finished()) {
+            break match first.is_finished() {
+                true => (FIRST, SECOND),
+                false => (SECOND, FIRST),
+            };
+        }
+        moving.goes_on("one write landing, the other waiting again", &now);
+        thread::sleep(Duration::from_millis(5));
+    };
+    let now = stats(&source, "v-0");
+    assert_eq!(
+        now.room_needed,
+        waits + 2 * 4096,
+        "the write that waits again ({waits} bytes, after one of {landed} landed) has its room guarded: {now:?}"
+    );
+    source.hold_cleaning(false);
+    let began = Instant::now();
+    while !(first.is_finished() && second.is_finished()) {
+        let now = stats(&source, "v-0");
+        let said = source
+            .waiting_volumes(Duration::from_secs(1))
+            .contains(&VolumeName::from("v"));
+        if said && began.elapsed() > Duration::from_secs(5) {
+            hand_back(&place, 1);
+        }
+        assert!(
+            began.elapsed() < Duration::from_secs(60),
+            "the write that waited again lands, or the layer says it waits: {now:?}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The cleaner's usual victim: what it reads lies in many small runs. Two
+/// victims of 256 runs of 4 KiB each (1 MiB read), the end segment with no
+/// place and about 0.9 MiB left, a write of 512 KiB waiting: both victims
+/// fit in the end segment's room and a segment beside the write, as their
+/// steps carry them, and pay for its place and the segment they begin: the
+/// write is written without room from outside.
+#[test]
+fn a_waiting_write_behind_victims_of_many_small_runs_is_written() {
+    const SMALL: u64 = 4096;
+    const WRITE: u64 = 512 * 1024;
+    let place = short_place(16);
+    let volume = VolumeName::from("v");
+    const SIZE: u64 = 32 * MIB;
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let source = place.worker("worker-0");
+    let disk = source.warm(&volume).expect("warm");
+    let _watch = watch(
+        "victims of many small runs",
+        WATCHED,
+        &place,
+        &[(&source, "v-0")],
+    );
+    let mut model = Model::new(SIZE);
+    source.hold_cleaning(true);
+    source.hold_looks(true);
+    fill_to(&place, KEPT + 4);
+    // Each victim's segment: 256 runs of 4 KiB that stay read; then pieces
+    // of 256 KiB, written over later, until one begins the next segment:
+    // victim 1's segment begins with victim 0's last such piece, and the end
+    // segment with victim 1's, written with the cluster's answers held so
+    // that it has no place.
+    let mut dead = Vec::new();
+    let mut fillers = 12 * MIB;
+    let runs = |model: &mut Model, victim: u64| {
+        for run in 0..256u64 {
+            model.write(
+                &disk,
+                victim * 2 * MIB + run * SMALL,
+                &pattern(1000 * victim + run, SMALL as usize),
+            );
+            disk.flush().expect("a flush");
+        }
+    };
+    let cross = |model: &mut Model, fillers: &mut u64| {
+        let segment = stats(&source, "v-0").end / SEGMENT;
+        let from = *fillers;
+        while stats(&source, "v-0").end / SEGMENT == segment {
+            model.write(
+                &disk,
+                *fillers,
+                &pattern(500 + *fillers / PIECE, PIECE as usize),
+            );
+            disk.flush().expect("a flush");
+            *fillers += PIECE;
+        }
+        (from, *fillers - from)
+    };
+    runs(&mut model, 0);
+    dead.push(cross(&mut model, &mut fillers));
+    runs(&mut model, 1);
+    settle(&source);
+    let mut moving = Moving::traced(&source, "v-0");
+    loop {
+        let now = stats(&source, "v-0");
+        if now.checkpoint_segments == 2 && now.pushed == now.end {
+            break;
+        }
+        moving.goes_on("the checkpoint slots placed, everything pushed", &now);
+        thread::sleep(Duration::from_millis(5));
+    }
+    place.record.state.lock().expect("record").grants_held = true;
+    dead.push(cross(&mut model, &mut fillers));
+    // The end segment, eleven pieces more, and the fillers written over: it
+    // has no place, and nothing to lend it on.
+    model = mib_pieces_within_a_minute(&source, &disk, model, 20 * MIB, 11);
+    for (at, len) in dead {
+        model.zero(&disk, at, len);
+    }
+    disk.flush().expect("a flush");
+    let held = stats(&source, "v-0");
+    assert_eq!(
+        held.live.keys().copied().collect::<Vec<_>>(),
+        vec![0, 1, 2],
+        "each victim fills a segment of its own, the end segment the next: {held:?}"
+    );
+    assert_eq!(free(&place), KEPT, "the pool is at its reserve");
+    place.record.state.lock().expect("record").grants_held = false;
+    source.hold_looks(false);
+    let mut moving = Moving::traced(&source, "v-0");
+    loop {
+        let now = stats(&source, "v-0");
+        if now.pool_short && now.unlent.is_some() {
+            break;
+        }
+        moving.goes_on("the tail lent nothing, the pool short", &now);
+        thread::sleep(Duration::from_millis(5));
+    }
+    let now = stats(&source, "v-0");
+    assert_eq!(
+        now.live.get(&0),
+        Some(&MIB),
+        "victim 0 reads 1 MiB: {now:?}"
+    );
+    assert_eq!(
+        now.live.get(&1),
+        Some(&MIB),
+        "victim 1 reads 1 MiB: {now:?}"
+    );
+    let writing = {
+        let disk = Arc::clone(&disk);
+        thread::spawn(move || {
+            model.write(&disk, 24 * MIB, &pattern(900, WRITE as usize));
+            disk.flush().expect("a flush");
+            model
+        })
+    };
+    let mut moving = Moving::traced(&source, "v-0");
+    loop {
+        let now = stats(&source, "v-0");
+        if now.room_wanted != 0 || writing.is_finished() {
+            break;
+        }
+        moving.goes_on("the write coming to wait", &now);
+        thread::sleep(Duration::from_millis(5));
+    }
+    let state = Walled {
+        place,
+        source,
+        disk,
+        writing,
+        _watch,
+    };
+    let what = "victims of 256 runs of 4 KiB, end 11, no place, 512 KiB";
+    let got = run_to_its_end(state, WRITE, what);
+    assert!(
+        matches!(got, Ended::Written { .. }),
+        "{what}: written without room from outside: {got:?}"
+    );
+}
+
 /// A walled state: its victims, its end segment's pieces, whether that has a
 /// place, its write, and whether it ends written, where that can be told.
 type Row = ([u64; 2], u64, bool, u64, Option<bool>);
@@ -2680,8 +2898,8 @@ fn expected(victims: [u64; 2], end: u64, placed: bool, write: u64) -> Option<boo
 /// end never passes its start plus the write and two segments; nothing is
 /// copied twice; room from outside lets a write that waited land. Where the
 /// end can be told from the state, it is that end: written without room
-/// from outside where the loan can be made whole, and then with no copy
-/// refused on the way; waiting only where it cannot.
+/// from outside where the loan can be made whole; waiting only where it
+/// cannot.
 #[test]
 fn every_small_state_at_the_reserve_ends_as_its_count_says_and_nothing_cycles() {
     const SMALL: u64 = 512 * 1024;
@@ -2736,10 +2954,9 @@ fn every_small_state_at_the_reserve_ends_as_its_count_says_and_nothing_cycles() 
         let state = walled(&what, victims, end, placed, write);
         let got = run_to_its_end(state, write, &what);
         match expect {
-            Some(true) => assert_eq!(
-                got,
-                Ended::Written { refused: false },
-                "{what}: written without room from outside, and no copy refused"
+            Some(true) => assert!(
+                matches!(got, Ended::Written { .. }),
+                "{what}: written without room from outside: {got:?}"
             ),
             Some(false) => assert!(
                 matches!(got, Ended::Waits { .. }),
@@ -2767,4 +2984,165 @@ fn every_small_state_at_the_reserve_ends_as_its_count_says_and_nothing_cycles() 
         "virtax-small-states: {} states, {told} told from the state, {refused} refused a copy: {ended:?}",
         ended.len()
     );
+}
+
+/// Two writes wait behind a tail lent nothing; one segment from outside
+/// lets one land. While the other has not gone on, every look at the layer
+/// says a write waits, and for how much: one landing never hides the other.
+#[test]
+fn while_any_write_waits_the_layer_says_so_at_every_look() {
+    // Five times: the moment one lands is short.
+    for _ in 0..5 {
+        one_landing_never_hides_the_other();
+    }
+}
+
+fn one_landing_never_hides_the_other() {
+    let Quiet {
+        place,
+        source,
+        disk,
+        ..
+    } = quiet_layer("two writes, one landing", true);
+    let write = |at: u64, len: u64, seed: u64| {
+        let disk = Arc::clone(&disk);
+        let mut model = Model::new(8 * MIB);
+        thread::spawn(move || {
+            model.write(&disk, at, &pattern(seed, len as usize));
+            disk.flush().expect("a flush");
+        })
+    };
+    let first = write(0, 2 * MIB, 95);
+    let second = write(5 * MIB, 3 * MIB / 2, 96);
+    let gone_on = |source: &Engine| {
+        source
+            .traced(&LayerName::from("v-0"))
+            .iter()
+            .filter(|line| line.contains("guest goes on"))
+            .count()
+    };
+    let mut moving = Moving::traced(&source, "v-0");
+    while source
+        .traced(&LayerName::from("v-0"))
+        .iter()
+        .filter(|line| line.contains("guest waits through"))
+        .count()
+        < 2
+    {
+        moving.goes_on("both writes coming to wait", &stats(&source, "v-0"));
+        thread::sleep(Duration::from_millis(5));
+    }
+    hand_back(&place, 1);
+    let began = Instant::now();
+    let mut looked = 0u64;
+    while !(first.is_finished() && second.is_finished()) {
+        let before = gone_on(&source);
+        let now = stats(&source, "v-0");
+        let after = gone_on(&source);
+        if before == after && after < 2 {
+            assert!(
+                now.room_wanted != 0 && now.room_needed != 0,
+                "a write waits, and the layer says so: {now:?}"
+            );
+            looked += 1;
+        }
+        if began.elapsed() > Duration::from_secs(5) {
+            hand_back(&place, 1);
+        }
+        assert!(
+            began.elapsed() < Duration::from_secs(60),
+            "the writes land: {now:?}"
+        );
+    }
+    assert!(looked > 0, "looked at while a write waited");
+}
+
+/// The state of the load's failure: victims of 4 and 15 pieces, the end
+/// segment of 8 with no place, a write of 512 KiB. The write lands after the
+/// first victim's copy; no copy goes on for it after it has gone on (a
+/// step already under way at most), and no victim is chosen for room once
+/// no write waits: nothing is copied for nobody.
+#[test]
+fn once_the_write_it_was_for_lands_no_copy_goes_on() {
+    const SMALL: u64 = 512 * 1024;
+    let what = "victims [4, 15], end 8, no place, a write landing";
+    let Walled {
+        source, writing, ..
+    } = walled(what, [4, 15], 8, false, SMALL);
+    source.hold_cleaning(false);
+    let began = Instant::now();
+    while !writing.is_finished() {
+        assert!(
+            began.elapsed() < Duration::from_secs(60),
+            "{what}: the write lands: {:?}",
+            stats(&source, "v-0")
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    thread::sleep(Duration::from_secs(2));
+    let traced = source.traced(&LayerName::from("v-0"));
+    let landed = traced
+        .iter()
+        .position(|line| line.contains("guest goes on"))
+        .unwrap_or_else(|| {
+            panic!(
+                "{what}: the write is traced going on:\n{}",
+                traced.join("\n")
+            )
+        });
+    let after = &traced[landed + 1..];
+    assert!(
+        after.iter().filter(|line| line.contains(" copy ")).count() <= 1,
+        "{what}: a step under way at most once the write went on:\n{}",
+        traced.join("\n")
+    );
+    assert!(
+        !after
+            .iter()
+            .any(|line| line.contains(" victim ") && line.contains("for_room true")),
+        "{what}: no victim chosen for room once no write waits:\n{}",
+        traced.join("\n")
+    );
+}
+
+/// A quiet layer whose tail's segment has no place and is lent nothing,
+/// with only whole-segment victims and no write landing (a write of 4 KiB
+/// waits): built as the load's failure was after its fourth step, four
+/// ways. It copies into the end segment's room, and the step that would
+/// begin a segment is refused (one whole victim does not repay it): it does
+/// not cycle, nothing is copied twice, and its log's end stops.
+#[test]
+fn a_quiet_layer_whose_victims_are_whole_segments_does_not_cycle() {
+    for (victims, end) in [([15, 15], 8), ([15, 15], 4), ([14, 15], 12), ([12, 13], 4)] {
+        let what = format!("quiet, victims {victims:?}, end {end}");
+        let Walled {
+            source, writing, ..
+        } = walled(&what, victims, end, false, 4096);
+        let start = stats(&source, "v-0").end;
+        let first_new = u32::try_from(start / SEGMENT).expect("an ordinal");
+        source.hold_cleaning(false);
+        thread::sleep(Duration::from_secs(4));
+        let held = stats(&source, "v-0");
+        thread::sleep(Duration::from_secs(2));
+        let now = stats(&source, "v-0");
+        let traced = source.traced(&LayerName::from("v-0"));
+        let again = traced.iter().any(|line| {
+            line.split(" victim ")
+                .nth(1)
+                .and_then(|victim| victim.split(' ').next())
+                .and_then(|victim| victim.parse::<u32>().ok())
+                .is_some_and(|victim| victim >= first_new)
+        });
+        assert!(
+            !again,
+            "{what}: nothing is copied twice:\n{}",
+            traced.join("\n")
+        );
+        assert_eq!(now.end, held.end, "{what}: the log's end stops: {now:?}");
+        assert!(
+            now.end < start + 2 * SEGMENT,
+            "{what}: within a segment more: {now:?}"
+        );
+        assert!(!writing.is_finished(), "{what}: the write waits: {now:?}");
+    }
 }
