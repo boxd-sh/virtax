@@ -497,3 +497,52 @@ async fn a_machine_s_regions_are_taken_from_the_worker_it_moved_to_and_not_from_
         .expect("the worker it moved to tells them");
     assert!(destination.refused.lock().unwrap().is_empty());
 }
+
+/// The worker a machine moved to says it cannot run it (it could not open its
+/// disks, and let go of all it had of them): the machine is asked back at
+/// once, never sent again, has its disks again, and runs on here, the cluster
+/// having it on this worker.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_whose_disks_the_other_worker_cannot_open_is_asked_back_at_once_and_runs_on_here()
+{
+    let name = "prepared-never-runs-cannot-open-back";
+    let handed = hand_over_ending(name, Some(built()), "worker-0").await;
+    assert_eq!(asked_back(name), 1, "asked back once");
+    let refused = super::CANNOT_RUN_SINCE.lock().unwrap()[name];
+    let back = super::handover::BROUGHT_BACK_AT.lock().unwrap()[name];
+    assert!(
+        back.duration_since(refused) < crate::work::BACK_AFTER / 2,
+        "asked back at once, not after the few seconds a worker that does not run it is given: {:?}",
+        back.duration_since(refused)
+    );
+    let sent = LASTS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(machine, part, _)| machine == name && *part == 0)
+        .count();
+    assert_eq!(sent, 1, "never sent again: {sent} lasts");
+    assert_eq!(
+        handed.phases,
+        vec![i32::from(machine::Phase::Running)],
+        "it runs on here"
+    );
+    let machine = &handed.state.machines[&MachineId::from(name)];
+    assert_eq!(
+        machine.on,
+        Some("worker-0".into()),
+        "the cluster has it here"
+    );
+    assert_eq!(machine.arriving, None);
+    let volume = format!("{name}.root");
+    assert!(
+        handed
+            .here
+            .lock()
+            .unwrap()
+            .disks
+            .iter()
+            .any(|(what, of)| *what == "resume" && *of == volume),
+        "its disk is taken back as it was let go"
+    );
+}
