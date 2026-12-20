@@ -700,8 +700,11 @@ impl Place {
         }
     }
 
-    /// Writes `bytes` into the pool at `at`, past any worker.
+    /// Writes `bytes` into the pool at `at`, past any worker: a test making
+    /// a state, which the tally does not hold to the shapes' rules.
     fn pool_write(&self, at: u64, bytes: &[u8]) {
+        tally::FORGING.with(|forging| forging.set(true));
+        let _done = Forged;
         match &self.bucket {
             None => {
                 use std::os::unix::fs::FileExt;
@@ -884,6 +887,10 @@ impl PoolIo for Gated {
         self.pool.fresh(at, len);
     }
 
+    fn unwritten(&self, at: u64, len: u64) {
+        self.pool.unwritten(at, len);
+    }
+
     fn shaped(&self, at: u64, len: u64, shape: virtax_storage::bucket::Shape) {
         self.pool.shaped(at, len, shape);
     }
@@ -1022,6 +1029,10 @@ impl PoolIo for WritesHeld {
 
     fn fresh(&self, at: u64, len: u64) {
         self.pool.fresh(at, len);
+    }
+
+    fn unwritten(&self, at: u64, len: u64) {
+        self.pool.unwritten(at, len);
     }
 
     fn shaped(&self, at: u64, len: u64, shape: virtax_storage::bucket::Shape) {
@@ -3822,6 +3833,10 @@ impl PoolIo for Counted {
         self.pool.fresh(at, len);
     }
 
+    fn unwritten(&self, at: u64, len: u64) {
+        self.pool.unwritten(at, len);
+    }
+
     fn shaped(&self, at: u64, len: u64, shape: virtax_storage::bucket::Shape) {
         self.pool.shaped(at, len, shape);
     }
@@ -4293,6 +4308,11 @@ mod sent {
         fn fresh(&self, at: u64, len: u64) {
             told(&self.node, "fresh", at, len);
             self.inner.fresh(at, len)
+        }
+
+        fn unwritten(&self, at: u64, len: u64) {
+            told(&self.node, "unwritten", at, len);
+            self.inner.unwritten(at, len);
         }
 
         fn shaped(&self, at: u64, len: u64, shape: virtax_storage::bucket::Shape) {
@@ -4990,6 +5010,10 @@ impl PoolIo for HeaderCrash {
 
     fn fresh(&self, at: u64, len: u64) {
         self.pool.fresh(at, len);
+    }
+
+    fn unwritten(&self, at: u64, len: u64) {
+        self.pool.unwritten(at, len);
     }
 
     fn shaped(&self, at: u64, len: u64, shape: virtax_storage::bucket::Shape) {
@@ -8240,6 +8264,82 @@ fn checkpoints_are_held_apart_as_the_store_asks_and_none_is_dropped() {
     model.check(&disk);
 }
 
+/// A released volume taken back by the worker it came from: what lies past
+/// its log's end in its places is no one's, so a bucket that let go of its
+/// copies at the release does not take an earlier life left there as this
+/// one's. Every piece of the bucket holds such a life (never deleted); the
+/// disk is written to the middle of a segment, released, taken back, and
+/// written on. No piece that grows is put whole over a writing there on the
+/// tag the pool kept, and the disk reads back as written.
+#[test]
+fn a_volume_taken_back_writes_past_its_end_as_on_a_fresh_place() {
+    let place = Place::small();
+    let objects = Arc::new(virtax_storage::bucket::MemoryObjects::appending());
+    let piece = place.segment / 4;
+    for segment in 0..512 * MIB / place.segment {
+        for at in 0..4 {
+            objects.put_piece(
+                &format!("test/pool-a/{segment:08x}/{at:02x}"),
+                pattern(9, usize::try_from(piece).expect("fits")),
+            );
+        }
+    }
+    let tally = Arc::new(tally::Tally::new(Arc::new(objects)));
+    let mut settings =
+        virtax_storage::bucket::Settings::new("test/pool-a", 512 * MIB, place.segment);
+    settings.piece = piece;
+    let pool: Arc<dyn PoolIo> = Arc::new(virtax_storage::bucket::BucketPool::new(
+        Arc::clone(&tally) as Arc<dyn virtax_storage::bucket::Objects>,
+        settings,
+    ));
+    let size = 32 * MIB;
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-0"));
+    let engine = place.worker_on("worker-0", pool);
+    let disk = engine.warm(&volume).expect("warm");
+    let mut model = Model::new(size);
+    model.write(&disk, 0, &pattern(1, (512 << 10) as usize));
+    disk.flush().expect("a flush");
+    engine
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release");
+    engine.resume(&volume).expect("taken back");
+    for round in 0..4 {
+        model.write(
+            &disk,
+            round * 3 * MIB,
+            &pattern(round + 2, (3 * MIB) as usize),
+        );
+        disk.flush().expect("a flush");
+    }
+    settle(&engine);
+    model.check(&disk);
+    let (_, rewritten) = tally.shapes_broken();
+    assert!(
+        rewritten.is_empty(),
+        "a piece that grows put whole over a writing there: {rewritten:?}"
+    );
+    // Every place keeps its header: the layer opens again, on another
+    // worker, as it was written.
+    engine.stop();
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-1"));
+    let mut settings =
+        virtax_storage::bucket::Settings::new("test/pool-a", 512 * MIB, place.segment);
+    settings.piece = piece;
+    let other = place.worker_on(
+        "worker-1",
+        Arc::new(virtax_storage::bucket::BucketPool::new(
+            Arc::clone(&tally) as Arc<dyn virtax_storage::bucket::Objects>,
+            settings,
+        )),
+    );
+    model.check(&other.warm(&volume).expect("opened again as the layer's"));
+}
+
 /// On a bucket that appends, each place's objects go in the shape the engine
 /// said: a log's grow, a freeze's map is written whole, a checkpoint's slot
 /// is written whole in place and never appended to; no place that grows (a
@@ -8295,6 +8395,15 @@ fn each_place_s_objects_go_in_the_shape_the_engine_said() {
     );
 }
 
+/// Ends a test's forging of the pool's state when it goes.
+struct Forged;
+
+impl Drop for Forged {
+    fn drop(&mut self) {
+        tally::FORGING.with(|forging| forging.set(false));
+    }
+}
+
 /// Every write, append and delete a pool asks of its store, by key, as the
 /// store answered it.
 mod tally {
@@ -8326,6 +8435,11 @@ mod tally {
         Delete,
     }
 
+    thread_local! {
+        /// Set while a test writes into the pool past any worker.
+        pub static FORGING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
     /// What each key took, and when.
     type Taken = BTreeMap<String, Vec<(Instant, Asked)>>;
 
@@ -8344,8 +8458,8 @@ mod tally {
         slots: Arc<Mutex<BTreeMap<String, Vec<Instant>>>>,
         /// Keys appended to after a checkpoint slot's writing.
         appended_whole: Mutex<Vec<String>>,
-        /// Keys of pieces that grow, written whole over a writing there on
-        /// the tag the pool kept.
+        /// Keys of pieces that grow, written whole over a writing there
+        /// without Held, and taken.
         grown_rewritten: Arc<Mutex<Vec<String>>>,
         /// The most whole writes and deletes of one name a window, as a
         /// zonal bucket holds a name's mutations; none, no limit.
@@ -8606,48 +8720,52 @@ mod tally {
                 }
                 done(answer);
             });
-            // A piece that grows, written whole over a writing there on the
-            // tag kept, and taken: what a zonal store cannot do in place.
-            let grown_rewritten = (matches!(asked, Asked::OverChanged) && shape == Shape::Grows)
-                .then(|| {
-                    let there = self
-                        .held
-                        .lock()
-                        .expect("the tally")
-                        .get(key)
-                        .map_or(0, |(len, _)| *len);
-                    // What the store holds now, read back, to say where it
-                    // and the put differ.
-                    let (sent, came) = std::sync::mpsc::channel();
-                    self.inner.read(
-                        key,
-                        HEADER as u64,
-                        vec![0; piece.len()],
-                        Instant::now() + Duration::from_secs(5),
-                        Box::new(move |read| {
-                            let _ = sent.send(read);
-                        }),
-                    );
-                    let first = match came.recv() {
-                        Ok(Ok((bytes, _))) => bytes
-                            .iter()
-                            .zip(piece)
-                            .position(|(was, now)| was != now)
-                            .map_or(String::from("none"), |at| at.to_string()),
-                        _ => String::from("unread"),
-                    };
-                    let from = std::backtrace::Backtrace::force_capture().to_string();
-                    let from: Vec<&str> = from
-                        .lines()
-                        .filter(|line| line.contains("virtax_storage::engine::"))
-                        .map(str::trim)
-                        .take(6)
-                        .collect();
-                    format!(
-                        "{key}: {there} bytes there, {} put, first differing at {first}, from {from:?}",
-                        piece.len()
-                    )
-                });
+            // A piece that grows, written whole over a writing there (on any
+            // tag, kept or a HEAD's) without the record's Holds behind it, and
+            // taken: what a zonal store's client refuses to do.
+            let grown_rewritten = (matches!(condition, Condition::IfMatch(_))
+                && shape == Shape::Grows
+                && tried != Tried::Held
+                && !FORGING.with(std::cell::Cell::get))
+            .then(|| {
+                let there = self
+                    .held
+                    .lock()
+                    .expect("the tally")
+                    .get(key)
+                    .map_or(0, |(len, _)| *len);
+                // What the store holds now, read back, to say where it
+                // and the put differ.
+                let (sent, came) = std::sync::mpsc::channel();
+                self.inner.read(
+                    key,
+                    HEADER as u64,
+                    vec![0; piece.len()],
+                    Instant::now() + Duration::from_secs(5),
+                    Box::new(move |read| {
+                        let _ = sent.send(read);
+                    }),
+                );
+                let first = match came.recv() {
+                    Ok(Ok((bytes, _))) => bytes
+                        .iter()
+                        .zip(piece)
+                        .position(|(was, now)| was != now)
+                        .map_or(String::from("none"), |at| at.to_string()),
+                    _ => String::from("unread"),
+                };
+                let from = std::backtrace::Backtrace::force_capture().to_string();
+                let from: Vec<&str> = from
+                    .lines()
+                    .filter(|line| line.contains("virtax_storage::engine::"))
+                    .map(str::trim)
+                    .take(6)
+                    .collect();
+                format!(
+                    "{key}: {there} bytes there, {} put, first differing at {first}, from {from:?}",
+                    piece.len()
+                )
+            });
             let rewritten = Arc::clone(&self.grown_rewritten);
             let done: WriteAnswer = Box::new(move |answer| {
                 if answer.is_ok()

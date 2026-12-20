@@ -3016,6 +3016,10 @@ impl PoolIo for ReadsCounted {
         self.pool.fresh(at, len);
     }
 
+    fn unwritten(&self, at: u64, len: u64) {
+        self.pool.unwritten(at, len);
+    }
+
     fn shaped(&self, at: u64, len: u64, shape: virtax_storage::bucket::Shape) {
         self.pool.shaped(at, len, shape);
     }
@@ -3159,6 +3163,10 @@ impl PoolIo for Counted {
 
     fn fresh(&self, at: u64, len: u64) {
         self.pool.fresh(at, len);
+    }
+
+    fn unwritten(&self, at: u64, len: u64) {
+        self.pool.unwritten(at, len);
     }
 
     fn shaped(&self, at: u64, len: u64, shape: virtax_storage::bucket::Shape) {
@@ -3876,6 +3884,10 @@ impl PoolIo for LastRead {
 
     fn fresh(&self, at: u64, len: u64) {
         self.pool.fresh(at, len);
+    }
+
+    fn unwritten(&self, at: u64, len: u64) {
+        self.pool.unwritten(at, len);
     }
 
     fn shaped(&self, at: u64, len: u64, shape: virtax_storage::bucket::Shape) {
