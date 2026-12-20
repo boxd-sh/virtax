@@ -389,6 +389,7 @@ fn net(text: &str) -> Result<Net, String> {
         name: name.into(),
         address: address.to_owned(),
         scope: None,
+        routes: Vec::new(),
     })
 }
 

@@ -52,6 +52,7 @@ impl From<&machine::Machine> for Has {
                     name: net.name.as_str().into(),
                     address: net.address.clone(),
                     scope: None,
+                    routes: Vec::new(),
                 })
                 .collect(),
         }

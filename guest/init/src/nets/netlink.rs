@@ -7,6 +7,9 @@ const RTM_NEWADDR: u16 = 20;
 const RTM_DELADDR: u16 = 21;
 const RTM_GETADDR: u16 = 22;
 const RTM_NEWROUTE: u16 = 24;
+const RTM_NEWRULE: u16 = 32;
+const RTM_DELRULE: u16 = 33;
+const RTM_GETRULE: u16 = 34;
 
 const NLM_F_REQUEST: u16 = 0x1;
 const NLM_F_ACK: u16 = 0x4;
@@ -24,8 +27,14 @@ const IFA_LOCAL: u16 = 2;
 const RTA_DST: u16 = 1;
 const RTA_OIF: u16 = 4;
 const RTA_GATEWAY: u16 = 5;
+const RTA_TABLE: u16 = 15;
+const FRA_SRC: u16 = 2;
+const FRA_PRIORITY: u16 = 6;
+const FRA_TABLE: u16 = 15;
 
+const RT_TABLE_UNSPEC: u8 = 0;
 const RT_TABLE_MAIN: u8 = 254;
+const FR_ACT_TO_TBL: u8 = 1;
 const RTPROT_STATIC: u8 = 4;
 const RT_SCOPE_UNIVERSE: u8 = 0;
 const RT_SCOPE_LINK: u8 = 253;
@@ -88,16 +97,50 @@ fn address_body(index: u32, prefix: u8) -> Vec<u8> {
     body
 }
 
-fn route_body(destination: u8, scope: u8, flags: u32) -> Vec<u8> {
+/// The routing table a route goes in: the main one, or one of init's own,
+/// which is named by its number in an attribute of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Table {
+    Main,
+    Own(u32),
+}
+
+fn route_body(destination: u8, scope: u8, flags: u32, table: Table) -> Vec<u8> {
     let mut body = vec![0; 12];
     body[0] = u8::try_from(libc::AF_INET).unwrap_or(2);
     body[1] = destination;
-    body[4] = RT_TABLE_MAIN;
+    body[4] = match table {
+        Table::Main => RT_TABLE_MAIN,
+        Table::Own(_) => RT_TABLE_UNSPEC,
+    };
     body[5] = RTPROT_STATIC;
     body[6] = scope;
     body[7] = RTN_UNICAST;
     body[8..12].copy_from_slice(&flags.to_ne_bytes());
     body
+}
+
+fn route(message: Message, table: Table) -> Message {
+    match table {
+        Table::Main => message,
+        Table::Own(number) => message.attribute(RTA_TABLE, &number.to_ne_bytes()),
+    }
+}
+
+fn rule_body(source: u8) -> Vec<u8> {
+    let mut body = vec![0; 12];
+    body[0] = u8::try_from(libc::AF_INET).unwrap_or(2);
+    body[2] = source;
+    body[7] = FR_ACT_TO_TBL;
+    body
+}
+
+/// A rule "from this address, look in this table", as the kernel lists it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rule {
+    pub from: Ipv4Addr,
+    pub table: u32,
+    pub priority: u32,
 }
 
 fn read_u16(bytes: &[u8], at: usize) -> Option<u16> {
@@ -309,28 +352,126 @@ impl Netlink {
         )
     }
 
-    pub fn on_link(&mut self, index: u32, gateway: Ipv4Addr) -> io::Result<()> {
+    pub fn on_link(&mut self, index: u32, gateway: Ipv4Addr, table: Table) -> io::Result<()> {
+        self.ask(route(
+            Message::new(
+                RTM_NEWROUTE,
+                NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
+                &route_body(32, RT_SCOPE_LINK, 0, table),
+            )
+            .attribute(RTA_DST, &gateway.octets())
+            .attribute(RTA_OIF, &index.to_ne_bytes()),
+            table,
+        ))
+    }
+
+    pub fn through(&mut self, index: u32, gateway: Ipv4Addr, table: Table) -> io::Result<()> {
+        self.ask(route(
+            Message::new(
+                RTM_NEWROUTE,
+                NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
+                &route_body(0, RT_SCOPE_UNIVERSE, RTNH_F_ONLINK, table),
+            )
+            .attribute(RTA_GATEWAY, &gateway.octets())
+            .attribute(RTA_OIF, &index.to_ne_bytes()),
+            table,
+        ))
+    }
+
+    /// A route in the main table to `block` through `gateway` on the
+    /// interface `index`.
+    pub fn toward(
+        &mut self,
+        index: u32,
+        block: (Ipv4Addr, u8),
+        gateway: Ipv4Addr,
+    ) -> io::Result<()> {
+        let (address, prefix) = block;
         self.ask(
             Message::new(
                 RTM_NEWROUTE,
                 NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
-                &route_body(32, RT_SCOPE_LINK, 0),
+                &route_body(prefix, RT_SCOPE_UNIVERSE, RTNH_F_ONLINK, Table::Main),
             )
-            .attribute(RTA_DST, &gateway.octets())
+            .attribute(RTA_DST, &address.octets())
+            .attribute(RTA_GATEWAY, &gateway.octets())
             .attribute(RTA_OIF, &index.to_ne_bytes()),
         )
     }
 
-    pub fn through(&mut self, index: u32, gateway: Ipv4Addr) -> io::Result<()> {
-        self.ask(
-            Message::new(
-                RTM_NEWROUTE,
-                NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
-                &route_body(0, RT_SCOPE_UNIVERSE, RTNH_F_ONLINK),
-            )
-            .attribute(RTA_GATEWAY, &gateway.octets())
-            .attribute(RTA_OIF, &index.to_ne_bytes()),
-        )
+    /// Every IPv4 rule that sends what comes from one address to a table.
+    pub fn rules(&mut self) -> io::Result<Vec<Rule>> {
+        let sequence = self.send(Message::new(
+            RTM_GETRULE,
+            NLM_F_REQUEST | NLM_F_DUMP,
+            &rule_body(0),
+        ))?;
+        let mut found = Vec::new();
+        loop {
+            let bytes = self.receive()?;
+            for (kind, body) in messages(&bytes) {
+                match kind {
+                    NLMSG_DONE => return Ok(found),
+                    NLMSG_ERROR => {
+                        let code = read_i32(body, 0).unwrap_or(0);
+                        if code != 0 && read_u32(body, 12) == Some(sequence) {
+                            return Err(io::Error::from_raw_os_error(-code));
+                        }
+                    }
+                    RTM_NEWRULE => {
+                        if body.first().copied() != u8::try_from(libc::AF_INET).ok()
+                            || body.get(2).copied() != Some(32)
+                        {
+                            continue;
+                        }
+                        let mut table = body.get(4).copied().map(u32::from);
+                        let mut from = None;
+                        let mut priority = 0;
+                        for (kind, value) in attributes(body.get(12..).unwrap_or_default()) {
+                            match kind {
+                                FRA_SRC => {
+                                    from = <[u8; 4]>::try_from(value).ok().map(Ipv4Addr::from);
+                                }
+                                FRA_TABLE => table = read_u32(value, 0),
+                                FRA_PRIORITY => priority = read_u32(value, 0).unwrap_or(0),
+                                _ => {}
+                            }
+                        }
+                        if let (Some(from), Some(table)) = (from, table) {
+                            found.push(Rule {
+                                from,
+                                table,
+                                priority,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    pub fn make_rule(&mut self, rule: Rule) -> io::Result<()> {
+        self.ask(Self::rule_message(
+            RTM_NEWRULE,
+            NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE,
+            rule,
+        ))
+    }
+
+    pub fn drop_rule(&mut self, rule: Rule) -> io::Result<()> {
+        self.ask(Self::rule_message(
+            RTM_DELRULE,
+            NLM_F_REQUEST | NLM_F_ACK,
+            rule,
+        ))
+    }
+
+    fn rule_message(kind: u16, flags: u16, rule: Rule) -> Message {
+        Message::new(kind, flags, &rule_body(32))
+            .attribute(FRA_SRC, &rule.from.octets())
+            .attribute(FRA_TABLE, &rule.table.to_ne_bytes())
+            .attribute(FRA_PRIORITY, &rule.priority.to_ne_bytes())
     }
 }
 

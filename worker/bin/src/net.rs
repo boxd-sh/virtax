@@ -640,6 +640,7 @@ mod tests {
             name: "eth1".into(),
             address: "10.9.0.7".into(),
             scope: Some(10042),
+            routes: Vec::new(),
         };
         let held = crate::state::Net {
             scope: None,

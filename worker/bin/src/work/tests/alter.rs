@@ -256,6 +256,7 @@ async fn blocks_and_nets_come_and_go_while_the_machine_runs_and_init_lets_go_of_
             name: "eth1".into(),
             address: "10.64.1.3".into(),
             scope: None,
+            routes: Vec::new(),
         });
     });
     let plugged = Did::Plugged("eth1".into());
@@ -333,6 +334,7 @@ async fn blocks_and_nets_come_and_go_while_the_machine_runs_and_init_lets_go_of_
             name: "eth2".into(),
             address: "10.64.2.3".into(),
             scope: None,
+            routes: Vec::new(),
         });
     });
     tokio::time::sleep(Duration::from_millis(500)).await;

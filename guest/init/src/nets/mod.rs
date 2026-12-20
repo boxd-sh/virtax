@@ -10,9 +10,19 @@ use virtax_init_proto::init::NetSettings;
 
 use interfaces::Net;
 pub use interfaces::loopback;
-use netlink::Netlink;
+use netlink::{Netlink, Rule, Table};
 
 pub type Mac = [u8; 6];
+
+/// The first of the tables init gives the machine's later nets: a later net's
+/// table is this plus its interface's index, and its rule is at this priority,
+/// before the main table's.
+const TABLES: u32 = 1000;
+const RULES: u32 = 1000;
+
+fn table_of(index: u32) -> u32 {
+    TABLES.saturating_add(index)
+}
 
 pub fn mac(address: Ipv4Addr) -> Mac {
     let [a, b, c, d] = address.octets();
@@ -26,6 +36,33 @@ pub struct Wanted {
     pub gateway: Ipv4Addr,
     pub largest: u32,
     pub servers: Vec<String>,
+    pub routes: Vec<(Ipv4Addr, u8)>,
+}
+
+impl Wanted {
+    /// Whether `other` needs the interface set anew: all but the routes,
+    /// which are set without taking the interface down.
+    fn same_link(&self, other: &Self) -> bool {
+        (
+            &self.net,
+            self.address,
+            self.gateway,
+            self.largest,
+            &self.servers,
+        ) == (
+            &other.net,
+            other.address,
+            other.gateway,
+            other.largest,
+            &other.servers,
+        )
+    }
+}
+
+fn block(text: &str) -> Option<(Ipv4Addr, u8)> {
+    let (address, prefix) = text.split_once('/').unwrap_or((text, "32"));
+    let prefix: u8 = prefix.parse().ok().filter(|prefix| *prefix <= 32)?;
+    Some((address.parse().ok()?, prefix))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -34,10 +71,14 @@ pub enum Unset {
     Address { net: String, address: String },
     #[error("the net {net} has the gateway {gateway}, which is not an IPv4 address")]
     Gateway { net: String, gateway: String },
+    #[error("the net {net} is the way to {route}, which is not an IPv4 block")]
+    Route { net: String, route: String },
     #[error("the machine has no interface for the net {0}")]
     NoInterface(String),
     #[error("cannot set the net {net}: {error}")]
     Io { net: String, error: io::Error },
+    #[error("cannot set the rules of the machine's later nets: {0}")]
+    Rules(io::Error),
     #[error(transparent)]
     Listing(io::Error),
 }
@@ -58,6 +99,16 @@ impl TryFrom<&NetSettings> for Wanted {
             })?,
             largest: settings.largest,
             servers: settings.name_servers.clone(),
+            routes: settings
+                .routes
+                .iter()
+                .map(|route| {
+                    block(route).ok_or_else(|| Unset::Route {
+                        net: settings.net.clone(),
+                        route: route.clone(),
+                    })
+                })
+                .collect::<Result<_, _>>()?,
         })
     }
 }
@@ -66,6 +117,18 @@ impl TryFrom<&NetSettings> for Wanted {
 pub struct Known {
     interfaces: BTreeMap<String, u32>,
     set: BTreeMap<String, Wanted>,
+    /// The machine's first net: everything goes through it that no later net
+    /// is the way to. It stays the first while the machine has it.
+    first: Option<String>,
+}
+
+/// Where a net's routes go: the first net's in the main table; a later net's
+/// in a table of its own, which what is sent from its address is looked up
+/// in, and the blocks it is the way to in the main table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Way {
+    First,
+    Later(u32),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,12 +198,13 @@ fn apply(
     net: &Wanted,
     interface: &Interface,
     was: Option<&Wanted>,
+    way: Way,
 ) -> io::Result<()> {
     let index = interface.index;
     let addresses = netlink.addresses(index)?;
     let changed = interface.mac != mac(net.address)
         || addresses != [(net.address, 32)]
-        || was.is_some_and(|was| was != net);
+        || was.is_some_and(|was| !was.same_link(net));
     if changed {
         netlink.link(index, false)?;
         netlink.hardware(index, mac(net.address))?;
@@ -153,8 +217,36 @@ fn apply(
         netlink.alone(index, net.address)?;
     }
     netlink.link(index, true)?;
-    netlink.on_link(index, net.gateway)?;
-    netlink.through(index, net.gateway)?;
+    match way {
+        Way::First => {
+            netlink.on_link(index, net.gateway, Table::Main)?;
+            netlink.through(index, net.gateway, Table::Main)?;
+        }
+        Way::Later(table) => {
+            netlink.on_link(index, net.gateway, Table::Own(table))?;
+            netlink.through(index, net.gateway, Table::Own(table))?;
+            for route in &net.routes {
+                netlink.toward(index, *route, net.gateway)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Leaves init's rules as `wanted`: every rule to a table of init's own that
+/// is not wanted is dropped, and every wanted one not there is made.
+fn settle_rules(netlink: &mut Netlink, wanted: &[Rule]) -> io::Result<()> {
+    let found = netlink.rules()?;
+    for rule in &found {
+        if rule.table >= TABLES && !wanted.contains(rule) {
+            netlink.drop_rule(*rule)?;
+        }
+    }
+    for rule in wanted {
+        if !found.contains(rule) {
+            netlink.make_rule(*rule)?;
+        }
+    }
     Ok(())
 }
 
@@ -170,7 +262,24 @@ impl Known {
             return Ok(());
         }
         let mut netlink = Netlink::open().map_err(Unset::Listing)?;
+        let staying: Vec<Rule> = self
+            .set
+            .values()
+            .filter(|net| !gone.contains(&net.net))
+            .filter(|net| self.first.as_ref() != Some(&net.net))
+            .filter_map(|net| {
+                let index = *self.interfaces.get(&net.net)?;
+                Some(Rule {
+                    from: net.address,
+                    table: table_of(index),
+                    priority: RULES,
+                })
+            })
+            .collect();
         for net in gone {
+            if self.first.as_ref() == Some(&net) {
+                self.first = None;
+            }
             self.set.remove(&net);
             let Some(index) = self.interfaces.remove(&net) else {
                 continue;
@@ -189,7 +298,7 @@ impl Known {
                 Err(error) => return Err(Unset::Io { net, error }),
             }
         }
-        Ok(())
+        settle_rules(&mut netlink, &staying).map_err(Unset::Rules)
     }
 
     pub fn set(&mut self, settings: &[NetSettings]) -> Result<(), Unset> {
@@ -203,19 +312,41 @@ impl Known {
             .collect::<Result<Vec<_>, _>>()?;
         let found = interfaces().map_err(Unset::Listing)?;
         let chosen = choose(&self.interfaces, &wanted, &found)?;
+        let Some(first) = self
+            .first
+            .clone()
+            .filter(|first| wanted.iter().any(|net| &net.net == first))
+            .or_else(|| wanted.first().map(|net| net.net.clone()))
+        else {
+            return Ok(());
+        };
         let mut netlink = Netlink::open().map_err(Unset::Listing)?;
+        let mut rules = Vec::new();
         for (net, interface) in chosen {
-            apply(&mut netlink, &net, &interface, self.set.get(&net.net)).map_err(|error| {
-                Unset::Io {
+            let way = if net.net == first {
+                Way::First
+            } else {
+                Way::Later(table_of(interface.index))
+            };
+            apply(&mut netlink, &net, &interface, self.set.get(&net.net), way).map_err(
+                |error| Unset::Io {
                     net: net.net.clone(),
                     error,
-                }
-            })?;
-            tracing::info!(net = %net.net, interface = %interface.name, address = %net.address, gateway = %net.gateway, "the net is set");
+                },
+            )?;
+            if let Way::Later(table) = way {
+                rules.push(Rule {
+                    from: net.address,
+                    table,
+                    priority: RULES,
+                });
+            }
+            tracing::info!(net = %net.net, interface = %interface.name, address = %net.address, gateway = %net.gateway, first = (way == Way::First), "the net is set");
             self.interfaces.insert(net.net.clone(), interface.index);
             self.set.insert(net.net.clone(), net);
         }
-        Ok(())
+        self.first = Some(first);
+        settle_rules(&mut netlink, &rules).map_err(Unset::Rules)
     }
 
     pub fn name_servers(&self, root: &Path) -> io::Result<()> {
@@ -251,6 +382,7 @@ mod tests {
             gateway: "10.64.0.1".parse().unwrap(),
             largest: 1500,
             servers: vec!["1.1.1.1".into()],
+            routes: Vec::new(),
         }
     }
 
@@ -362,6 +494,7 @@ mod tests {
             gateway: "10.64.0.1".into(),
             largest: 1400,
             name_servers: vec!["1.1.1.1".into()],
+            routes: Vec::new(),
         }
     }
 
@@ -408,7 +541,7 @@ mod tests {
             .to_owned();
         let addresses = shown(&["-o", "-4", "addr", "show", &name]);
         assert!(addresses.contains("10.64.0.3/32"), "{addresses}");
-        let routes = shown(&["route"]);
+        let routes = ip_routes(&[]);
         assert!(
             routes.contains(&format!(
                 "default via 10.64.0.1 dev {name} proto static onlink"
@@ -433,7 +566,7 @@ mod tests {
             addresses.contains("10.64.0.2/32") && !addresses.contains("10.64.0.3"),
             "{addresses}"
         );
-        let routes = shown(&["route"]);
+        let routes = ip_routes(&[]);
         assert!(
             routes.contains(&format!(
                 "default via 10.64.0.1 dev {name} proto static onlink"
@@ -460,5 +593,305 @@ mod tests {
             ),
             "the test failed inside a namespace of its own"
         );
+    }
+
+    fn net(name: &str, address: &str, routes: &[&str]) -> NetSettings {
+        NetSettings {
+            net: name.into(),
+            address: address.into(),
+            gateway: "10.64.0.1".into(),
+            largest: 1400,
+            name_servers: vec!["10.64.0.1".into()],
+            routes: routes.iter().map(|route| (*route).to_owned()).collect(),
+        }
+    }
+
+    fn main_net() -> NetSettings {
+        net("main", "10.64.0.2", &[])
+    }
+
+    fn side_net() -> NetSettings {
+        net("side", "10.64.1.2", &["10.200.0.0/16"])
+    }
+
+    /// Two interfaces, a veth pair, for the nets to be set on.
+    fn two_interfaces() {
+        let made = std::process::Command::new("ip")
+            .args([
+                "link", "add", "virtax0", "type", "veth", "peer", "name", "virtax1",
+            ])
+            .status()
+            .expect("ip runs");
+        assert!(made.success());
+    }
+
+    /// The interface the net with `address` was set on.
+    fn interface_of(address: &str) -> String {
+        let mac = mac(address.parse().unwrap())
+            .map(|byte| format!("{byte:02x}"))
+            .join(":");
+        let line = shown(&["-o", "link"])
+            .lines()
+            .find(|line| line.contains(&mac))
+            .map(str::to_owned)
+            .unwrap_or_else(|| panic!("no interface has {mac}"));
+        line.split(':')
+            .nth(1)
+            .unwrap()
+            .trim()
+            .split('@')
+            .next()
+            .unwrap()
+            .to_owned()
+    }
+
+    fn table_of_interface(name: &str) -> String {
+        let line = shown(&["-o", "link", "show", name]);
+        let index = line.split(':').next().unwrap().trim();
+        table_of(index.parse().unwrap()).to_string()
+    }
+
+    /// The main table, or `table` with arguments: what `ip route` shows,
+    /// without the mark of a veth whose other end is down.
+    fn ip_routes(table: &[&str]) -> String {
+        shown(&[&["route"], table].concat()).replace(" linkdown", "")
+    }
+
+    /// The routes through the net on `name`: the main table's when it is the
+    /// machine's only or first net, its own table's when it is a later one.
+    fn through(name: &str) -> String {
+        format!(
+            "default via 10.64.0.1 dev {name} proto static onlink \n\
+             10.64.0.1 dev {name} proto static scope link \n"
+        )
+    }
+
+    fn rules_from(address: &str) -> Vec<String> {
+        shown(&["rule"])
+            .lines()
+            .filter(|line| line.contains(&format!("from {address} ")))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "run inside a net namespace of its own by two_nets_from_the_start_send_through_the_first_in_a_namespace_of_its_own"]
+    fn inside_two_nets_from_the_start_send_through_the_first() {
+        two_interfaces();
+        let mut known = Known::default();
+        known
+            .set(&[main_net(), side_net()])
+            .expect("the nets are set");
+        let (main, side) = (interface_of("10.64.0.2"), interface_of("10.64.1.2"));
+        let table = table_of_interface(&side);
+        let expected = format!(
+            "{}10.200.0.0/16 via 10.64.0.1 dev {side} proto static onlink \n",
+            through(&main)
+        );
+        assert_eq!(ip_routes(&[]), expected);
+        assert_eq!(ip_routes(&["show", "table", &table]), through(&side));
+        assert_eq!(
+            rules_from("10.64.1.2"),
+            vec![format!("1000:\tfrom 10.64.1.2 lookup {table}")]
+        );
+        assert!(rules_from("10.64.0.2").is_empty());
+
+        known
+            .set(&[main_net(), side_net()])
+            .expect("the same nets again are fine");
+        assert_eq!(ip_routes(&[]), expected);
+        assert_eq!(rules_from("10.64.1.2").len(), 1);
+    }
+
+    #[test]
+    fn two_nets_from_the_start_send_through_the_first_in_a_namespace_of_its_own() {
+        assert!(
+            passes_inside_a_namespace_of_its_own(
+                "nets::tests::inside_two_nets_from_the_start_send_through_the_first"
+            ),
+            "the test failed inside a namespace of its own"
+        );
+    }
+
+    #[test]
+    #[ignore = "run inside a net namespace of its own by a_net_given_to_a_running_machine_never_takes_the_first_place_in_a_namespace_of_its_own"]
+    fn inside_a_net_given_to_a_running_machine_never_takes_the_first_place() {
+        two_interfaces();
+        let mut known = Known::default();
+        known.set(&[main_net()]).expect("the first net is set");
+        let main = interface_of("10.64.0.2");
+        known
+            .set(&[side_net(), main_net()])
+            .expect("the second net is given, even told first");
+        let side = interface_of("10.64.1.2");
+        assert_eq!(
+            ip_routes(&[]),
+            format!(
+                "{}10.200.0.0/16 via 10.64.0.1 dev {side} proto static onlink \n",
+                through(&main)
+            )
+        );
+        let table = table_of_interface(&side);
+        assert_eq!(ip_routes(&["show", "table", &table]), through(&side));
+        assert_eq!(
+            rules_from("10.64.1.2"),
+            vec![format!("1000:\tfrom 10.64.1.2 lookup {table}")]
+        );
+    }
+
+    #[test]
+    fn a_net_given_to_a_running_machine_never_takes_the_first_place_in_a_namespace_of_its_own() {
+        assert!(
+            passes_inside_a_namespace_of_its_own(
+                "nets::tests::inside_a_net_given_to_a_running_machine_never_takes_the_first_place"
+            ),
+            "the test failed inside a namespace of its own"
+        );
+    }
+
+    #[test]
+    #[ignore = "run inside a net namespace of its own by when_the_first_net_is_taken_away_the_next_is_the_first_in_a_namespace_of_its_own"]
+    fn inside_when_the_first_net_is_taken_away_the_next_is_the_first() {
+        two_interfaces();
+        let mut known = Known::default();
+        known
+            .set(&[main_net(), side_net()])
+            .expect("the nets are set");
+        let side = interface_of("10.64.1.2");
+        known
+            .set(&[side_net()])
+            .expect("the first net is taken away");
+        let routes = ip_routes(&[]);
+        assert!(routes.starts_with(&through(&side)), "{routes}");
+        assert!(!routes.contains("10.64.0.2"), "{routes}");
+        assert!(rules_from("10.64.1.2").is_empty(), "{}", shown(&["rule"]));
+
+        known
+            .set(&[side_net(), main_net()])
+            .expect("the old first net is given back");
+        let main = interface_of("10.64.0.2");
+        let routes = ip_routes(&[]);
+        assert!(routes.starts_with(&through(&side)), "{routes}");
+        let table = table_of_interface(&main);
+        assert_eq!(
+            rules_from("10.64.0.2"),
+            vec![format!("1000:\tfrom 10.64.0.2 lookup {table}")]
+        );
+    }
+
+    #[test]
+    fn when_the_first_net_is_taken_away_the_next_is_the_first_in_a_namespace_of_its_own() {
+        assert!(
+            passes_inside_a_namespace_of_its_own(
+                "nets::tests::inside_when_the_first_net_is_taken_away_the_next_is_the_first"
+            ),
+            "the test failed inside a namespace of its own"
+        );
+    }
+
+    #[test]
+    #[ignore = "run inside a net namespace of its own by an_answer_leaves_by_the_net_it_came_in_on_in_a_namespace_of_its_own"]
+    fn inside_an_answer_leaves_by_the_net_it_came_in_on() {
+        two_interfaces();
+        let mut known = Known::default();
+        known
+            .set(&[main_net(), side_net()])
+            .expect("the nets are set");
+        let (main, side) = (interface_of("10.64.0.2"), interface_of("10.64.1.2"));
+        for setting in ["all", "default", &main, &side] {
+            std::fs::write(format!("/proc/sys/net/ipv4/conf/{setting}/rp_filter"), "1")
+                .expect("strict reverse path checks are set");
+        }
+        // A client of a public port on each net, 198.51.100.7: what comes in
+        // on a net is taken, even with strict reverse path checks...
+        for (net, address) in [(&main, "10.64.0.2"), (&side, "10.64.1.2")] {
+            let taken = shown(&["route", "get", address, "from", "198.51.100.7", "iif", net]);
+            assert!(taken.starts_with(&format!("local {address} ")), "{taken}");
+        }
+        // ...and its answer, from the address it came to, leaves by that net.
+        let answer = shown(&["route", "get", "198.51.100.7", "from", "10.64.1.2"]);
+        assert!(answer.contains(&format!(" dev {side} ")), "{answer}");
+        let answer = shown(&["route", "get", "198.51.100.7", "from", "10.64.0.2"]);
+        assert!(answer.contains(&format!(" dev {main} ")), "{answer}");
+        // What the machine sends on its own goes through the first net, but
+        // to the blocks a later net is the way to through that net.
+        let own = shown(&["route", "get", "198.51.100.7"]);
+        assert!(
+            own.contains(&format!(" dev {main} src 10.64.0.2 ")),
+            "{own}"
+        );
+        let own = shown(&["route", "get", "10.200.3.4"]);
+        assert!(
+            own.contains(&format!(" dev {side} src 10.64.1.2 ")),
+            "{own}"
+        );
+    }
+
+    #[test]
+    fn an_answer_leaves_by_the_net_it_came_in_on_in_a_namespace_of_its_own() {
+        assert!(
+            passes_inside_a_namespace_of_its_own(
+                "nets::tests::inside_an_answer_leaves_by_the_net_it_came_in_on"
+            ),
+            "the test failed inside a namespace of its own"
+        );
+    }
+
+    #[test]
+    #[ignore = "run inside a net namespace of its own by one_net_alone_is_as_it_was_in_a_namespace_of_its_own"]
+    fn inside_one_net_alone_is_as_it_was() {
+        two_interfaces();
+        let rules = shown(&["rule"]);
+        let mut known = Known::default();
+        known.set(&[main_net()]).expect("the net is set");
+        let main = interface_of("10.64.0.2");
+        assert_eq!(ip_routes(&[]), through(&main));
+        assert_eq!(shown(&["rule"]), rules);
+    }
+
+    #[test]
+    fn one_net_alone_is_as_it_was_in_a_namespace_of_its_own() {
+        assert!(
+            passes_inside_a_namespace_of_its_own("nets::tests::inside_one_net_alone_is_as_it_was"),
+            "the test failed inside a namespace of its own"
+        );
+    }
+
+    #[test]
+    #[ignore = "run inside a net namespace of its own by a_connected_net_alone_is_the_way_to_everything_in_a_namespace_of_its_own"]
+    fn inside_a_connected_net_alone_is_the_way_to_everything() {
+        two_interfaces();
+        let rules = shown(&["rule"]);
+        let mut known = Known::default();
+        known
+            .set(&[net("connected", "10.200.0.5", &["10.200.0.0/16"])])
+            .expect("the net is set");
+        let connected = interface_of("10.200.0.5");
+        assert_eq!(ip_routes(&[]), through(&connected));
+        assert_eq!(shown(&["rule"]), rules);
+    }
+
+    #[test]
+    fn a_connected_net_alone_is_the_way_to_everything_in_a_namespace_of_its_own() {
+        assert!(
+            passes_inside_a_namespace_of_its_own(
+                "nets::tests::inside_a_connected_net_alone_is_the_way_to_everything"
+            ),
+            "the test failed inside a namespace of its own"
+        );
+    }
+
+    #[test]
+    fn a_route_is_an_address_or_a_block() {
+        assert_eq!(
+            block("10.200.0.0/16"),
+            Some(("10.200.0.0".parse().unwrap(), 16))
+        );
+        assert_eq!(
+            block("10.200.0.9"),
+            Some(("10.200.0.9".parse().unwrap(), 32))
+        );
+        assert_eq!(block("10.200.0.0/33"), None);
+        assert_eq!(block("fd00::/8"), None);
     }
 }
