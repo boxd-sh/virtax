@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { connect, VirtaxError, type Client } from "virtax";
+import { connect, VirtaxError, type Client, type Failure } from "virtax";
 import { control, type Control } from "../src/testing/control.js";
 import { Failed } from "../src/testing/fake.js";
 
@@ -107,7 +107,7 @@ test("a pin or an unpin before the cluster agrees to its rules is refused as rul
       () => undefined,
       (error: unknown) => (error as VirtaxError).failure,
     );
-  const expected = { class: "unavailable", code: "rules-not-agreed", needs: 9, agreed: 8, waitsFor: ["worker-2"], message: "the cluster's nodes do not all run a build that can do this yet" };
+  const expected: Failure = { class: "unavailable", code: "rules-not-agreed", needs: 9, agreed: 8, waitsFor: ["worker-2"], message: "the cluster's nodes do not all run a build that can do this yet" };
   expect(await failureOf(client.disk.pin("dsk_1"))).toEqual(expected);
   expect(await failureOf(client.disk.unpin("dsk_1"))).toEqual(expected);
   expect(await failureOf(client.point.pin("pnt_1", { on: ["worker-2"] }))).toEqual(expected);
