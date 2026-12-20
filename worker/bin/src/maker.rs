@@ -14,11 +14,29 @@ pub trait Hooks: Send + Sync {
     fn grant(&self, layer: &LayerName) -> Result<Placed, Refused>;
 
     fn whole(&self, layer: &LayerName);
+
+    /// Whether the disk being made is still wanted: once it is not, the make
+    /// ends at its next step and writes nothing more.
+    fn wanted(&self) -> bool {
+        true
+    }
 }
 
 pub struct Made {
     pub size: u64,
     pub says: Option<virtax_machine::proto::ImageSays>,
+    /// Whether every write of the make ended: nothing of it is still on its
+    /// way to the pool.
+    pub settled: bool,
+}
+
+/// A make that ended because its disk is no longer wanted: whether every
+/// write of it ended (`settled`), so that its layer's places may be given
+/// back, or one may still reach the pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the disk is no longer wanted: its make ended")]
+pub struct NotWanted {
+    pub settled: bool,
 }
 
 pub use engine::Readability;
@@ -38,6 +56,8 @@ pub trait Maker: Send + Sync + 'static {
 
 pub struct ClusterHooks<C> {
     pub cluster: Arc<C>,
+    /// Cleared once the disk is no longer wanted here.
+    pub wanted: Arc<std::sync::atomic::AtomicBool>,
     pub runtime: Handle,
     /// The disk being made, and why it waits while nothing else holds it up:
     /// its image being fetched, or nothing.
@@ -116,6 +136,10 @@ impl<C: Cluster> Hooks for ClusterHooks<C> {
             of: None,
         });
     }
+
+    fn wanted(&self) -> bool {
+        self.wanted.load(std::sync::atomic::Ordering::Acquire)
+    }
 }
 
 const ROOM: u64 = 1 << 30;
@@ -185,6 +209,10 @@ impl virtax_images::ClusterHooks for Bridge {
 
     fn whole(&self, layer: &engine::LayerName) {
         self.0.whole(&LayerName::from(layer.as_str()));
+    }
+
+    fn wanted(&self) -> bool {
+        self.0.wanted()
     }
 }
 
@@ -265,6 +293,9 @@ impl Maker for Images {
         };
         let made =
             match virtax_images::make(&source, &layer, &making, Arc::new(Bridge(hooks.clone()))) {
+                Err(virtax_images::MakeError::NotWanted { settled }) => {
+                    return Err(NotWanted { settled }.into());
+                }
                 Err(virtax_images::MakeError::Finish(virtax_images::FinishError::TooSmall {
                     size: 0,
                     needs,
@@ -285,13 +316,19 @@ impl Maker for Images {
                         },
                         other => other,
                     };
-                    virtax_images::make(&source, &layer, &making, Arc::new(Bridge(hooks)))?
+                    match virtax_images::make(&source, &layer, &making, Arc::new(Bridge(hooks))) {
+                        Err(virtax_images::MakeError::NotWanted { settled }) => {
+                            return Err(NotWanted { settled }.into());
+                        }
+                        made => made?,
+                    }
                 }
                 made => made?,
             };
         Ok(Made {
             size: made.size,
             says: made.says.map(checked).transpose()?,
+            settled: made.settled,
         })
     }
 

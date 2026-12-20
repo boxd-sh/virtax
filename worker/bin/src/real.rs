@@ -2257,6 +2257,22 @@ impl Cluster for Real {
             })
     }
 
+    fn held_here(&self, layer: &AnyLayer) -> Vec<(PoolVolumeName, u64)> {
+        let Some(stored) = reported::layer(layer) else {
+            return Vec::new();
+        };
+        let (_, agreed) = self.cluster.repository().agreed();
+        agreed
+            .segments()
+            .held_by(&self.node.0, &stored)
+            .map(|segment| (PoolVolumeName::from(segment.on.as_str()), segment.at))
+            .collect()
+    }
+
+    fn rules(&self) -> u32 {
+        virtax_cluster::rules_of(&self.cluster.repository().agreed().1)
+    }
+
     fn granted_to(&self, layer: &AnyLayer) -> Vec<Placed> {
         let granted = self.granted.lock().expect("the grants are not poisoned");
         granted.to.get(layer).map_or_else(Vec::new, |places| {

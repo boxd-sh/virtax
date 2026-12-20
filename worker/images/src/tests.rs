@@ -443,6 +443,104 @@ mod made {
         fn tell(&self, _told: engine::Told) {}
     }
 
+    /// A cluster whose disk is removed as soon as its first segment is
+    /// granted: the layer is wanted no more.
+    #[derive(Default)]
+    struct RemovedAtFirst {
+        next: AtomicU64,
+        granted: Mutex<Vec<Granted>>,
+        whole: Mutex<Vec<LayerName>>,
+        removed: std::sync::atomic::AtomicBool,
+    }
+
+    impl ClusterHooks for RemovedAtFirst {
+        fn grant(&self, _layer: &LayerName) -> Result<Granted, NotGranted> {
+            let granted = Granted {
+                on: PoolName::from(POOL),
+                at: self.next.fetch_add(1, Ordering::Relaxed) * engine::SEGMENT,
+            };
+            self.granted
+                .lock()
+                .expect("not poisoned")
+                .push(granted.clone());
+            self.removed.store(true, Ordering::Release);
+            Ok(granted)
+        }
+
+        fn whole(&self, layer: &LayerName) {
+            self.whole.lock().expect("not poisoned").push(layer.clone());
+        }
+
+        fn wanted(&self) -> bool {
+            !self.removed.load(Ordering::Acquire)
+        }
+    }
+
+    /// A disk removed while its layer is made: the make ends, settled (no
+    /// write of it still on its way to the pool), never tells the layer
+    /// whole, and the bytes another layer then writes in the places it was
+    /// granted stand: nothing of the make lands over them afterwards.
+    #[test]
+    fn a_make_whose_disk_is_removed_ends_settled_and_writes_nothing_after() {
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let scratch = directory.path().join("scratch");
+        std::fs::create_dir(&scratch).expect("a scratch directory");
+        let pool = directory.path().join(POOL);
+        let pools = open_pools(
+            &[(
+                POOL.to_owned(),
+                virtax_storage::config::PoolSource::File {
+                    path: pool.clone(),
+                    size: GIB,
+                },
+            )]
+            .into(),
+        )
+        .expect("the pool volume opens");
+        let cluster = Arc::new(RemovedAtFirst::default());
+        let ended = make(
+            &Source::Empty { size: 256 * MIB },
+            &LayerName::from("base"),
+            &Making {
+                node: NodeName::from(NODE),
+                pools: &pools,
+                scratch: &scratch,
+                public: &here(),
+            },
+            cluster.clone(),
+        );
+        assert!(
+            matches!(ended, Err(MakeError::NotWanted { settled: true })),
+            "{ended:?}"
+        );
+        assert!(
+            cluster.whole.lock().expect("not poisoned").is_empty(),
+            "the layer is never told whole"
+        );
+        let granted = cluster.granted.lock().expect("not poisoned").clone();
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .read(true)
+            .open(&pool)
+            .expect("the pool file opens");
+        let other = vec![0x5a_u8; 64 * 1024];
+        for place in &granted {
+            std::os::unix::fs::FileExt::write_all_at(&file, &other, place.at)
+                .expect("another layer writes there");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        for place in &granted {
+            let mut read = vec![0; other.len()];
+            std::os::unix::fs::FileExt::read_exact_at(&file, &mut read, place.at)
+                .expect("the place reads");
+            assert!(
+                read == other,
+                "the other layer's bytes stand at {}",
+                place.at
+            );
+        }
+    }
+
     struct Back {
         _directory: tempfile::TempDir,
         made: crate::Made,

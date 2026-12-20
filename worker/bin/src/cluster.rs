@@ -85,6 +85,18 @@ pub trait Cluster: Send + Sync + 'static {
         Vec::new()
     }
 
+    /// Every place the agreed state has as held by this worker for `layer`:
+    /// what this worker gives back once it writes there no more.
+    fn held_here(&self, _layer: &AnyLayer) -> Vec<(crate::names::PoolVolumeName, u64)> {
+        Vec::new()
+    }
+
+    /// The rules the agreed state is at. From the ninth, the cluster frees no
+    /// place a member holds: the member gives it back.
+    fn rules(&self) -> u32 {
+        0
+    }
+
     /// The places this worker's view holds by this worker for disk layer
     /// `layer` that are not in `named` (the places its storage server holds
     /// for the layer, let go as it is) and whose grant this worker is not

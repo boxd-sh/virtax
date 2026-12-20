@@ -1186,7 +1186,9 @@ pub struct Worker<C, P> {
     shared: Arc<Shared<C, P>>,
     slots: BTreeMap<MachineId, Slot>,
     asks: BTreeMap<MachineId, VecDeque<crate::peers::Asking>>,
-    making: Arc<Mutex<BTreeSet<VolumeName>>>,
+    /// The disks being made here, each with whether it is still wanted: the
+    /// pass clears it once the disk is gone, and its make then ends.
+    making: Arc<Mutex<BTreeMap<VolumeName, Arc<AtomicBool>>>>,
     unmade: Started,
     captured: BTreeSet<PointId>,
     asked: Option<tokio::sync::mpsc::Receiver<crate::peers::Asking>>,
@@ -1991,6 +1993,47 @@ impl Drop for Opening {
         runs::opening(&self.runs, &self.id, false);
     }
 }
+
+/// Gives back every place this worker holds for the layer of a disk that is
+/// gone, once its make has ended: from the ninth rules the cluster frees no
+/// place its holder has not given back. Only once every grant of the layer
+/// is agreed (one agreed after the give-back would stay held), and only when
+/// every write of the make ended: one that may still reach the pool keeps
+/// its places held, for this worker's next start to give back.
+async fn give_back_unmade<C: Cluster>(
+    cluster: &C,
+    disk: &VolumeName,
+    layer: &LayerName,
+    settled: bool,
+) {
+    if !settled {
+        tracing::warn!(%disk, %layer, "a make of a disk that is gone ended with a write that may still reach the pool: its places stay held until this worker starts again");
+        return;
+    }
+    let any = crate::state::AnyLayer::Disk(layer.clone());
+    let since = Instant::now();
+    while !cluster.granted_to(&any).is_empty() {
+        if since.elapsed() >= GRANTS_AGREED {
+            tracing::warn!(%disk, %layer, "a grant of the layer of a disk that is gone is not agreed yet: its places are given back without it, and it is given back once agreed");
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let segments = cluster.held_here(&any);
+    if segments.is_empty() {
+        return;
+    }
+    tracing::info!(%disk, %layer, places = segments.len(), "the make of a disk that is gone has ended: its places are given back");
+    cluster.register(Change::GivenBack {
+        layer: any,
+        segments,
+        by: cluster.node().clone(),
+    });
+}
+
+/// The longest a give-back waits for this worker's grants of the layer to be
+/// agreed.
+const GRANTS_AGREED: Duration = Duration::from_secs(30);
 
 /// The machine moved here cannot run here: its disks could not be opened, and
 /// everything this worker had of them is let go. The worker it moved from has
@@ -4410,6 +4453,15 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
 
     fn make_disks(&mut self, state: &State) {
         self.unmade.keep_only(state.making.keys());
+        let ninth = self.shared.parts.cluster.rules() >= 9;
+        for (disk, wanted) in lock(&self.making).iter().filter(|_| ninth) {
+            if !state.making.contains_key(disk)
+                && !state.volumes.contains_key(disk)
+                && wanted.swap(false, Ordering::AcqRel)
+            {
+                tracing::info!(%disk, "a disk being made here is gone: its make ends, and its places are given back once it has");
+            }
+        }
         let node = self.shared.node();
         for (disk, making) in state.making.iter().filter(|(_, making)| making.on == node) {
             match &making.step {
@@ -4517,14 +4569,18 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         let Some(maker) = self.maker(disk, Stage::Make) else {
             return;
         };
-        if !self
-            .making
-            .lock()
-            .expect("the disks being made are not poisoned")
-            .insert(disk.clone())
-        {
-            return;
-        }
+        let wanted = {
+            let mut making = self
+                .making
+                .lock()
+                .expect("the disks being made are not poisoned");
+            if making.contains_key(disk) {
+                return;
+            }
+            let wanted = Arc::new(AtomicBool::new(true));
+            making.insert(disk.clone(), Arc::clone(&wanted));
+            wanted
+        };
         let (cluster, making_now) = (self.shared.parts.cluster.clone(), self.making.clone());
         let (disk, source, layer) = (disk.clone(), source.clone(), layer.clone());
         let position = cluster.position();
@@ -4555,6 +4611,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 let started = Instant::now();
                 let hooks = Arc::new(ClusterHooks {
                     cluster: cluster.clone(),
+                    wanted: Arc::clone(&wanted),
                     runtime: tokio::runtime::Handle::current(),
                     disk: disk.clone(),
                     meanwhile: crate::maker::meanwhile(&source),
@@ -4565,8 +4622,9 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 }
                 let making = Arc::clone(&hooks);
                 let within = tracing::Span::current();
+                let making_layer = layer.clone();
                 let made = tokio::task::spawn_blocking(move || {
-                    within.in_scope(|| maker.make(&source, &layer, making))
+                    within.in_scope(|| maker.make(&source, &making_layer, making))
                 })
                 .await
                 .map_err(anyhow::Error::from)
@@ -4577,17 +4635,31 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 if is_image {
                     crate::metered::image_converted(started, outcome);
                 }
-                cluster.register(match made {
-                    Ok(made) => Change::DiskReady {
-                        disk: disk.clone(),
-                        size: made.size,
-                        says: made.says,
-                    },
-                    Err(error) => Change::DiskFailed {
-                        disk: disk.clone(),
-                        why: format!("{error:#}"),
-                    },
-                });
+                let gone = {
+                    let now = cluster.state();
+                    !now.making.contains_key(&disk) && !now.volumes.contains_key(&disk)
+                };
+                if cluster.rules() >= 9 && (gone || !wanted.load(Ordering::Acquire)) {
+                    let settled = match &made {
+                        Ok(made) => made.settled,
+                        Err(error) => error
+                            .downcast_ref::<crate::maker::NotWanted>()
+                            .is_none_or(|ended| ended.settled),
+                    };
+                    give_back_unmade(cluster.as_ref(), &disk, &layer, settled).await;
+                } else {
+                    cluster.register(match made {
+                        Ok(made) => Change::DiskReady {
+                            disk: disk.clone(),
+                            size: made.size,
+                            says: made.says,
+                        },
+                        Err(error) => Change::DiskFailed {
+                            disk: disk.clone(),
+                            why: format!("{error:#}"),
+                        },
+                    });
+                }
                 making_now
                     .lock()
                     .expect("the disks being made are not poisoned")
