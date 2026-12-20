@@ -2251,7 +2251,12 @@ impl Cluster for Real {
     }
 
     fn granted_at(&self, on: &PoolVolumeName, at: u64) -> Option<AnyLayer> {
-        let granted = self.granted.lock().expect("the grants are not poisoned");
+        let mut granted = self.granted.lock().expect("the grants are not poisoned");
+        // Brought up to the agreed state first, as a grant is: a grant the
+        // agreed state holds by now, or has let go of, is no longer one on
+        // its way.
+        let free = self.free();
+        checked_against(&mut granted, &free);
         if !granted.places.holds(on, at) {
             return None;
         }
