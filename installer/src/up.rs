@@ -2952,8 +2952,12 @@ pub(crate) fn dry_run_buckets(spec: &ClusterSpec) -> Vec<String> {
     for node in &spec.worker {
         for (name, pool) in &node.storage.pools {
             if let crate::spec::StoragePoolSpec::Bucket { bucket, prefix, .. } = pool {
-                said.entry(name.clone())
-                    .or_insert_with(|| format!("  pool {name}: bucket {bucket}, prefix {prefix}"));
+                said.entry(name.clone()).or_insert_with(|| {
+                    format!(
+                        "  pool {name}: store = \"{}\", bucket {bucket}, prefix {prefix}",
+                        crate::spec::BUCKET_STORE
+                    )
+                });
             }
         }
     }

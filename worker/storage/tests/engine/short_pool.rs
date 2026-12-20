@@ -32,6 +32,22 @@ fn free(place: &Place) -> usize {
     place.record.state.lock().expect("record").free()
 }
 
+/// Waits until layer v-0 has placed both checkpoint slots and pushed all it
+/// wrote: what a test that counts places exactly assumes before it fills the
+/// pool. A slot still lacking a place when the pool goes short is lent one
+/// on the layer's returns, out of the reserve, and the count is one off.
+fn both_slots_placed_and_all_pushed(source: &Arc<Engine>) {
+    let mut moving = Moving::traced(source, "v-0");
+    loop {
+        let now = stats(source, "v-0");
+        if now.checkpoint_segments == 2 && now.pushed == now.end {
+            break;
+        }
+        moving.goes_on("both checkpoint slots placed, everything pushed", &now);
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// Another layer takes every free segment but `leave`: room that never
 /// comes back from outside.
 fn fill_to(place: &Place, leave: usize) {
@@ -299,6 +315,9 @@ fn at_the_reserve_slowed(cleaned: bool, paced: bool, slowed: Duration, outside: 
     }
     let since = Instant::now();
     let mut copied_since: Option<(u64, Instant)> = None;
+    // A look that found the layer still and said waiting: its end and what
+    // was pushed, and when.
+    let mut first_still: Option<(u64, u64, Instant)> = None;
     let drained = loop {
         let now = stats(&source, "v-0");
         // A live layer never keeps room it could give back: it owes
@@ -323,7 +342,24 @@ fn at_the_reserve_slowed(cleaned: bool, paced: bool, slowed: Duration, outside: 
         });
         let still = (settled || said) && quiet && free(&place) <= KEPT;
         let waits = !source.waiting_volumes(Duration::from_secs(1)).is_empty();
-        if writing.is_finished() || (still && waits) {
+        // The looks above are not made at one instant: a hand-over of room
+        // (a give-back, the ask, the take) can be straddled by them. So an
+        // honest wait is one seen so on two looks at least 500 ms apart, the
+        // log's end and what is pushed unchanged between them.
+        let held = match (still && waits, first_still) {
+            (false, _) => {
+                first_still = None;
+                false
+            }
+            (true, Some((end, pushed, since))) if (end, pushed) == (now.end, now.pushed) => {
+                since.elapsed() >= Duration::from_millis(500)
+            }
+            (true, _) => {
+                first_still = Some((now.end, now.pushed, Instant::now()));
+                false
+            }
+        };
+        if writing.is_finished() || held {
             // The decisions up to the moment it was seen said and settled.
             break (now, source.traced(&LayerName::from("v-0")));
         }
@@ -487,6 +523,7 @@ fn a_write_waiting_where_every_segment_is_partly_read_ends_at_the_reserve_of_a_s
         );
     }
     settle(&source);
+    both_slots_placed_and_all_pushed(&source);
     fill_to(&place, KEPT);
     filled
         .send(())
@@ -700,6 +737,7 @@ fn a_tail_longer_than_every_return_at_the_reserve_begins_nothing_and_nothing_spi
     }
     disk.flush().expect("a flush");
     settle(&source);
+    both_slots_placed_and_all_pushed(&source);
     held.hold();
     for at in 0..3u64 {
         model.write(
@@ -823,6 +861,7 @@ fn a_return_held_behind_a_tail_with_no_place_is_not_room_on_its_way() {
         write(&mut model, at, at + 1);
     }
     settle(&source);
+    both_slots_placed_and_all_pushed(&source);
     // While what the push writes is held: the first segment written over
     // whole (a return), two of three of the next three (read lightly), and
     // these nine writes the tail, three whole segments with no place.
@@ -943,6 +982,7 @@ fn a_place_kept_back_for_a_put_in_flight_goes_back_once_it_lands_and_the_waiting
         write(&mut model, at, at + 1);
     }
     settle(&source);
+    both_slots_placed_and_all_pushed(&source);
     // While the layer looks at no room and the cluster holds its answer to
     // any question for a place: a return, three segments read lightly, the
     // tail of three segments, the pool filled, and two of the guest's writes
@@ -1115,6 +1155,7 @@ fn a_layer_a_segment_short_of_its_room_when_its_push_lagged_waits_for_one_from_o
         write(&mut model, at, at + 1);
     }
     settle(&source);
+    both_slots_placed_and_all_pushed(&source);
     // While the layer looks at no room and the cluster holds its answer to
     // any question for a place: a return, three segments read lightly, the
     // tail of three segments, the pool filled, and two of the guest's writes
@@ -1823,6 +1864,7 @@ fn a_loan_met(ending: Ending) -> bool {
     }
     disk.flush().expect("a flush");
     settle(&source);
+    both_slots_placed_and_all_pushed(&source);
     if matches!(ending, Ending::KeptForAFollower) {
         assert!(source.keep_log_for(&volume, &live, 0, Duration::from_secs(600)));
     }
@@ -3908,9 +3950,12 @@ fn a_write_waiting_behind_the_longest_backoff_goes_on_once_its_layer_gives_back(
     let after = asked.duration_since(given_back).unwrap_or_default();
     let early = due.duration_since(asked).unwrap_or_default();
     let traced = source.traced(&name);
+    // Before the backoff's next ask only when the give-back itself came
+    // before it: a give-back after it leaves the due telling nothing of the
+    // reset (the ask within 250 ms of the give-back says it all then).
     assert!(
-        asked < due && after < Duration::from_millis(250),
-        "{what}: room asked for {after:?} after the give-back and {early:?} before the backoff's next ask, which it must come before: {:?}\n{}",
+        after < Duration::from_millis(250) && (given_back >= due || asked < due),
+        "{what}: room asked for {after:?} after the give-back and {early:?} before the backoff's next ask, which it must come before when the give-back came before it: {:?}\n{}",
         stats(&source, "v-0"),
         traced.join("\n")
     );

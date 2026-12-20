@@ -448,12 +448,16 @@ pub struct NvmeTargetSpec {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum StoragePoolSpec {
+    /// `store` is a bucket's alone: taken here only to be refused in words.
     Namespace {
         nguid: String,
+        store: Option<String>,
     },
+    /// `store` is a bucket's alone: taken here only to be refused in words.
     File {
         file: String,
         size: Size,
+        store: Option<String>,
     },
     /// A bucket of an S3-compatible object store, or the part of it under `prefix`; with its key where the hosts
     /// have no credentials of their own from the store.
@@ -464,8 +468,14 @@ pub enum StoragePoolSpec {
         region: String,
         size: Size,
         key: Option<BucketKeySpec>,
+        /// The store the bucket is in: `"s3"`, an S3-compatible one, the recommended way to write it; left out, the
+        /// same. It is the file's alone: each node's configuration is given the same with it or without it.
+        store: Option<String>,
     },
 }
+
+/// The one store a bucket pool volume may name in this release.
+pub const BUCKET_STORE: &str = "s3";
 
 /// A bucket's key, written into the storage configuration only, which is root's alone to read; never said.
 #[derive(Clone, Deserialize, Serialize)]
@@ -675,8 +685,9 @@ impl ClusterSpec {
 
             let mut pool_nguids = BTreeMap::new();
             for (pool_name, pool) in &node.storage.pools {
+                check_store(&node.name, pool_name, pool)?;
                 match pool {
-                    StoragePoolSpec::Namespace { nguid } => {
+                    StoragePoolSpec::Namespace { nguid, .. } => {
                         if node.storage.target.is_none() {
                             bail!(
                                 "worker '{}' storage pool '{pool_name}' uses an NVMe namespace, so [worker.storage.target] is required",
@@ -690,7 +701,7 @@ impl ClusterSpec {
                         )?;
                         pool_nguids.insert(pool_name.as_str(), normalized);
                     }
-                    StoragePoolSpec::File { file, size } => {
+                    StoragePoolSpec::File { file, size, .. } => {
                         check_non_empty(
                             file,
                             &format!("storage.pools.{pool_name}.file"),
@@ -710,6 +721,7 @@ impl ClusterSpec {
                         region,
                         size,
                         key,
+                        ..
                     } => {
                         if !endpoint.starts_with("https://") {
                             bail!(
@@ -1000,6 +1012,27 @@ fn check_one_volume(workers: &[WorkerNode]) -> Result<()> {
         "{}: the cluster holds one pool volume by each name, so every worker names it alike (each may read it with a key of its own); give the pool the same bucket, prefix, endpoint and region on every worker, or give the other a name of its own",
         differs.join("; ")
     )
+}
+
+/// A pool volume's `store`: a bucket's is "s3" or left out, and any other is refused with what it may be; a volume
+/// that is not a bucket names none.
+fn check_store(node: &str, pool_name: &str, pool: &StoragePoolSpec) -> Result<()> {
+    match pool {
+        StoragePoolSpec::Bucket {
+            store: Some(store), ..
+        } if store != BUCKET_STORE => bail!(
+            "worker '{node}' storage.pools.{pool_name}.store is {store:?}, which is no store this release knows: a bucket pool volume's store is \"{BUCKET_STORE}\", an S3-compatible one, or is left out, which is the same"
+        ),
+        StoragePoolSpec::Namespace {
+            store: Some(store), ..
+        }
+        | StoragePoolSpec::File {
+            store: Some(store), ..
+        } => bail!(
+            "worker '{node}' storage.pools.{pool_name} says store = {store:?}, which only a bucket pool volume says (store = \"{BUCKET_STORE}\"): leave it out of a volume of an NVMe over TCP target or of a file"
+        ),
+        _ => Ok(()),
+    }
 }
 
 fn check_buckets(workers: &[WorkerNode]) -> Result<()> {

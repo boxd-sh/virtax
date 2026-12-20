@@ -586,8 +586,10 @@ fn render_storage_toml(node: &WorkerNode, telemetry: Option<&TelemetrySpec>) -> 
         .iter()
         .map(|(name, pool)| {
             let rendered = match pool {
-                StoragePoolSpec::Namespace { nguid } => RenderedStoragePool::Namespace { nguid },
-                StoragePoolSpec::File { file, size } => {
+                StoragePoolSpec::Namespace { nguid, .. } => {
+                    RenderedStoragePool::Namespace { nguid }
+                }
+                StoragePoolSpec::File { file, size, .. } => {
                     RenderedStoragePool::File { file, size: size.0 }
                 }
                 StoragePoolSpec::Bucket {
@@ -597,6 +599,7 @@ fn render_storage_toml(node: &WorkerNode, telemetry: Option<&TelemetrySpec>) -> 
                     region,
                     size,
                     key,
+                    ..
                 } => RenderedStoragePool::Bucket {
                     endpoint,
                     bucket,
