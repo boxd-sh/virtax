@@ -2579,6 +2579,7 @@ async fn holding(orders: &mut Orders) -> anyhow::Result<Holding> {
 impl<C: Cluster, P: Processes> Worker<C, P> {
     pub fn new(parts: Parts<C, P>) -> anyhow::Result<Self> {
         let held_path = parts.paths.held.clone();
+        let kept_deleting = deleting::kept(&deleting::path(&parts.paths.held));
         let mut held = Held::load(&parts.paths.held)?;
         let took_up = held.take_up(parts.memory.as_ref());
         parts.link.heard.keep_left(held.left());
@@ -2643,7 +2644,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 move_connections: virtax_cluster::configuration::MoveConnections::default(),
                 cannot_release: AtomicBool::new(false),
                 coming_disks: Mutex::new(BTreeMap::new()),
-                deleting: Arc::default(),
+                deleting: Arc::new(Mutex::new(deleting::Deleting::resuming(&kept_deleting))),
                 held_by_deletes: Arc::default(),
                 takes: Mutex::new(BTreeMap::new()),
                 move_peers: Mutex::new(BTreeMap::new()),
@@ -2751,6 +2752,9 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     /// Shares with the room keeper the segments this worker holds as in use
     /// while their deletes may still land.
     pub fn with_held_by_deletes(mut self, held: Arc<Mutex<crate::state::Places>>) -> Self {
+        // What an earlier run of this program ordered deleted, and kept, is
+        // held from here, before this worker grants anything.
+        lock(&held).extend(&lock(&self.shared.deleting).held());
         self.shared_mut().held_by_deletes = held;
         self
     }
@@ -4526,7 +4530,6 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             return;
         }
         let (cluster, making_now) = (self.shared.parts.cluster.clone(), self.making.clone());
-        let spoke = self.shared.parts.link.heard.spoke();
         let (disk, source, layer) = (disk.clone(), source.clone(), layer.clone());
         let position = cluster.position();
         let source_kind = match &source {
@@ -4560,7 +4563,6 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                     disk: disk.clone(),
                     meanwhile: crate::maker::meanwhile(&source),
                     short: std::sync::atomic::AtomicBool::new(false),
-                    spoke: Some(spoke),
                 });
                 if hooks.meanwhile.is_some() {
                     hooks.waiting(hooks.meanwhile.clone());

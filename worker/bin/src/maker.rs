@@ -57,10 +57,6 @@ pub struct ClusterHooks<C> {
     pub disk: VolumeName,
     pub meanwhile: Option<String>,
     pub short: std::sync::atomic::AtomicBool,
-    /// Whether this worker's storage server has said anything since this
-    /// program started: a grant waits for it, as its first word is the
-    /// places it is still deleting, which a grant must not take.
-    pub spoke: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 impl<C: Cluster> ClusterHooks<C> {
@@ -108,16 +104,6 @@ pub fn registry(image: &str) -> &str {
 impl<C: Cluster> Hooks for ClusterHooks<C> {
     fn grant(&self, layer: &LayerName) -> Result<Placed, Refused> {
         use std::sync::atomic::Ordering;
-        if let Some(spoke) = &self.spoke
-            && !*spoke.borrow()
-        {
-            let mut spoke = spoke.clone();
-            self.waiting(Some(String::from(
-                "waiting for this worker's storage server to say what it is still deleting",
-            )));
-            let _ = self.runtime.block_on(spoke.wait_for(|spoke| *spoke));
-            self.waiting(self.meanwhile.clone());
-        }
         let granted = self
             .runtime
             .block_on(self.cluster.grant(&AnyLayer::Disk(layer.clone())));

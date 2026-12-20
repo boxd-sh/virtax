@@ -424,3 +424,31 @@ fn a_look_publishes_what_it_holds_before_asking_whether_a_place_is_free() {
         "held while ready, until ordered"
     );
 }
+
+/// What this program ordered deleted is kept in a file, and a run of it that
+/// starts again reads it and holds those places, granting none, until each
+/// is told deleted.
+#[test]
+fn what_is_ordered_deleted_is_kept_and_held_by_a_run_that_starts_again() {
+    let directory = tempfile::tempdir().unwrap();
+    let held = directory.path().join("held.json");
+    let file = path(&held);
+    assert_eq!(kept(&file), Vec::new(), "no file: nothing");
+    let mut deleting = Deleting::default();
+    deleting.ordered_at(&[(pool(), 64), (pool(), 128)], Instant::now());
+    std::fs::write(
+        &file,
+        serde_json::to_vec(&deleting.ordered_places()).unwrap(),
+    )
+    .unwrap();
+    let again = Deleting::resuming(&kept(&file));
+    assert!(
+        holds(&again, 64) && holds(&again, 128),
+        "held by the next run"
+    );
+    let mut again = again;
+    again.deleted(&[(pool(), 64)], Instant::now());
+    assert!(!holds(&again, 64) && holds(&again, 128));
+    std::fs::write(&file, b"not json").unwrap();
+    assert_eq!(kept(&file), Vec::new(), "unreadable: nothing, said");
+}

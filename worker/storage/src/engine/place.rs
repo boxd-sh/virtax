@@ -179,7 +179,7 @@ impl Pools {
     pub fn delete(
         &self,
         segments: &[(PoolName, u64, Option<AnyLayer>)],
-        unclaimed: &dyn Fn(&PoolName, u64, &AnyLayer) -> bool,
+        unclaimed: &dyn Fn(&PoolName, u64, Option<&AnyLayer>) -> bool,
     ) {
         let (mut deleted, mut kept) = (0usize, 0usize);
         let mut undeleted: Vec<(PoolName, u64)> = Vec::new();
@@ -192,12 +192,10 @@ impl Pools {
             else {
                 continue;
             };
-            // Asked of a place freed of a layer just before its own delete,
-            // not of every segment first: the window to a grant elsewhere is
-            // this segment's alone.
-            if let Some(layer) = freed
-                && !unclaimed(name, *at, layer)
-            {
+            // Asked of each place just before its own delete, not of every
+            // segment first: the window to a grant elsewhere is this
+            // segment's alone.
+            if !unclaimed(name, *at, freed.as_ref()) {
                 kept += 1;
                 continue;
             }

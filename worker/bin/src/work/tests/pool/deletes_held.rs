@@ -55,7 +55,6 @@ async fn a_place_held_for_a_delete_is_not_granted_through_the_makers_hook() {
         disk: VolumeName::from("dsk-d"),
         meanwhile: None,
         short: std::sync::atomic::AtomicBool::new(false),
-        spoke: None,
     });
     let layer = LayerName::from(LIVE);
     let placed = tokio::task::spawn_blocking(move || hooks.grant(&layer))
@@ -77,9 +76,8 @@ async fn a_place_held_for_a_delete_is_not_granted_through_the_makers_hook() {
 }
 
 /// A worker whose program started again while its storage server was still
-/// deleting: an image's grant waits for the storage server's first word,
-/// which says what it is still deleting; those places are then held, and the
-/// grant takes none of them.
+/// deleting: the storage server's first word says what it is still deleting,
+/// those places are held at once, and an image's grant takes none of them.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_program_started_again_grants_none_of_what_its_storage_server_still_deletes() {
     let pool = Pool::up(24).await;
@@ -120,15 +118,7 @@ async fn a_program_started_again_grants_none_of_what_its_storage_server_still_de
         disk: VolumeName::from("dsk-d"),
         meanwhile: None,
         short: std::sync::atomic::AtomicBool::new(false),
-        spoke: Some(hearing.spoke()),
     });
-    let layer = LayerName::from(LIVE);
-    let granting = tokio::task::spawn_blocking(move || hooks.grant(&layer));
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(
-        !granting.is_finished(),
-        "no grant before the storage server's first word"
-    );
     crate::link::heard_for_test(
         writer.as_ref(),
         &hearing,
@@ -144,11 +134,9 @@ async fn a_program_started_again_grants_none_of_what_its_storage_server_still_de
         }),
     )
     .await;
-    hearing.has_spoken();
-    let placed = granting
-        .await
-        .expect("joined")
-        .expect("a place, once the storage server spoke");
+    let layer = LayerName::from(LIVE);
+    let granting = tokio::task::spawn_blocking(move || hooks.grant(&layer));
+    let placed = granting.await.expect("joined").expect("a place");
     assert!(
         !deleting.contains(&(placed.on.clone(), placed.at)),
         "{placed:?} is still being deleted: {deleting:?}"

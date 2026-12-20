@@ -42,6 +42,32 @@ use crate::link::Order;
 use crate::names::*;
 use crate::state::{AnyLayer, Places, ShareInUse};
 
+/// The file this program keeps what it ordered deleted in, beside what the
+/// worker holds: a run of this program that starts again holds those
+/// places, granting none, until each is told deleted, as the storage
+/// server may still be deleting them.
+pub(super) fn path(held: &std::path::Path) -> std::path::PathBuf {
+    held.with_file_name("deleting.json")
+}
+
+/// The places the file at `path` keeps as ordered deleted; none when there
+/// is no file, or one that cannot be read, which is said.
+pub(super) fn kept(path: &std::path::Path) -> Vec<(PoolVolumeName, u64)> {
+    match std::fs::read(path) {
+        Ok(bytes) => match serde_json::from_slice::<Vec<(String, u64)>>(&bytes) {
+            Ok(kept) => kept
+                .into_iter()
+                .map(|(on, at)| (PoolVolumeName::from(on.as_str()), at))
+                .collect(),
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "the places ordered deleted were kept unreadable: none are held for a delete still running");
+                Vec::new()
+            }
+        },
+        Err(_) => Vec::new(),
+    }
+}
+
 /// How long a segment told given back waits for the cluster to agree the
 /// give-back before it is no longer looked for: kept as it is.
 const AGREEING: Duration = Duration::from_secs(600);
@@ -292,6 +318,22 @@ impl Deleting {
         let_go
     }
 
+    /// What an earlier run of this program ordered deleted and kept:
+    /// held as ordered from now.
+    pub(super) fn resuming(kept: &[(PoolVolumeName, u64)]) -> Self {
+        let mut deleting = Self::default();
+        deleting.resumed(kept, Instant::now());
+        deleting
+    }
+
+    /// What is ordered deleted and not told deleted: what the file keeps.
+    fn ordered_places(&self) -> Vec<(String, u64)> {
+        self.ordered
+            .iter()
+            .map(|(on, at, _)| (on.0.clone(), *at))
+            .collect()
+    }
+
     /// `segments` the storage server says it is still deleting: held as
     /// ordered from `now`, each that is not held already, until told
     /// deleted (or let go of after [`ORDERED_MOST`]).
@@ -399,6 +441,25 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         freed
     }
 
+    /// Keeps what is ordered deleted and not told deleted, synced, for a run
+    /// of this program that starts again to hold.
+    fn keep_deleting(&self, deleting: &Deleting) {
+        let path = path(&self.parts.paths.held);
+        match serde_json::to_vec(&deleting.ordered_places()) {
+            Ok(bytes) => {
+                if let Err(error) = super::durable::replace(
+                    &*self.steps,
+                    &path,
+                    &bytes,
+                    super::durable::Keeping::Synced,
+                ) {
+                    tracing::warn!(path = %path.display(), %error, "what is ordered deleted is not kept: a run of this program that starts again may grant a place still being deleted");
+                }
+            }
+            Err(error) => tracing::error!("cannot keep what is ordered deleted: {error:#}"),
+        }
+    }
+
     /// Orders deleted the segments given back that no worker reads any more,
     /// in the pool volumes that let go of their bytes; see [`Deleting`].
     pub(super) fn delete_given_back(&self) {
@@ -409,12 +470,20 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             let mut deleting = lock(&self.deleting);
             deleting.resumed(&resumed, Instant::now());
             *lock(&self.held_by_deletes) = deleting.held();
+            self.keep_deleting(&deleting);
         }
         let mut told = self.parts.link.heard.take_given_back();
         told.extend(self.freed_by_the_cluster());
         let ended = self.parts.link.heard.take_deleted();
         let now = Instant::now();
-        let untold = lock(&self.deleting).deleted(&ended, now);
+        let untold = {
+            let mut deleting = lock(&self.deleting);
+            let untold = deleting.deleted(&ended, now);
+            if !ended.is_empty() || !untold.is_empty() {
+                self.keep_deleting(&deleting);
+            }
+            untold
+        };
         if !untold.is_empty() {
             tracing::warn!(segments = ?untold, "segments ordered deleted that the storage server never told deleted are no longer held as in use");
         }
@@ -501,6 +570,11 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             let mut deleting = lock(&self.deleting);
             deleting.ordered_at(&ready, now);
             *lock(&self.held_by_deletes) = deleting.held();
+            // Kept before the order is sent: a run that starts again while
+            // its deletes go on holds them.
+            if !ready.is_empty() {
+                self.keep_deleting(&deleting);
+            }
             deleting.naming(ready)
         };
         if !ready.is_empty() {

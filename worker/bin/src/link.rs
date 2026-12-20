@@ -530,9 +530,6 @@ pub struct Hearing {
     /// The segments the storage server told it is still deleting, for this
     /// worker's deletes to hold until each is told deleted.
     deleting: Mutex<Vec<(PoolVolumeName, u64)>>,
-    /// Whether the storage server has said anything since this program
-    /// started: its first word of a conversation is what it is deleting.
-    spoke: watch::Sender<bool>,
 }
 
 /// The worker's own disk for local data, as the storage server last told it.
@@ -561,7 +558,6 @@ impl Default for Hearing {
             deleted: Mutex::default(),
             held_for_deletes: Arc::default(),
             deleting: Mutex::default(),
-            spoke: watch::channel(false).0,
         }
     }
 }
@@ -697,19 +693,6 @@ impl Hearing {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         )
-    }
-
-    /// Whether the storage server has said anything since this program
-    /// started, as it changes: a grant of this program's own (an image
-    /// being made) waits for it, as the storage server's first word is what
-    /// it is still deleting.
-    pub fn spoke(&self) -> watch::Receiver<bool> {
-        self.spoke.subscribe()
-    }
-
-    pub(crate) fn has_spoken(&self) {
-        self.spoke
-            .send_if_modified(|spoke| !std::mem::replace(spoke, true));
     }
 
     /// The segments told deleted since this was last asked.
@@ -1141,8 +1124,7 @@ async fn talk<C: Cluster>(
                         }
                     }
                     message = said.message() => {
-                        let spoken = matches!(&message, Ok(Some(_)));
-                        if spoken {
+                        if let Ok(Some(_)) = &message {
                             heard.heard_from();
                         }
                         match message {
@@ -1175,11 +1157,6 @@ async fn talk<C: Cluster>(
                                 tracing::warn!(%status, "the conversation with the storage server broke");
                                 break;
                             }
-                        }
-                        // Its first word, handled: what it is still deleting is
-                        // held, or it is of a build that does not say.
-                        if spoken {
-                            heard.has_spoken();
                         }
                     }
                 }
@@ -1734,7 +1711,33 @@ async fn hear<C: Cluster>(
                                     _ => false,
                                 })
                             }
-                            Change::GivenBack { segments, .. } => heard.given_back_told(segments),
+                            Change::GivenBack {
+                                segments,
+                                layer,
+                                by,
+                            } => {
+                                // Deleted only where this give-back frees the
+                                // place: held, as this worker's view has it
+                                // (with its grants on their way), by this
+                                // worker for that layer. The record frees
+                                // nothing else (its give-back is checked by
+                                // layer), and a place given back late, after
+                                // it was freed around it and granted again,
+                                // is someone's.
+                                let wanted = wire_layer(layer);
+                                let (freeing, not): (Vec<_>, Vec<_>) =
+                                    segments.iter().cloned().partition(|(on, at)| {
+                                        at_place(cluster, on, *at).iter().any(|segment| {
+                                            matches!(&segment.r#use,
+                                                Some(wire::segment::Use::Held(held))
+                                                    if held.by == by.0 && held.layer.as_ref() == Some(&wanted))
+                                        })
+                                    });
+                                if !not.is_empty() {
+                                    tracing::info!(%layer, segments = ?not, "a give-back of places this worker's view does not hold for the layer: they are not deleted");
+                                }
+                                heard.given_back_told(&freeing);
+                            }
                             _ => {}
                         }
                         register_unless_known(cluster, heard, change);
