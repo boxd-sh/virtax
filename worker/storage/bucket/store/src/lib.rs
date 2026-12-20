@@ -112,6 +112,9 @@ struct State {
     wrong: AtomicU8,
     requests: AtomicU64,
     landings: Mutex<Vec<Landing>>,
+    /// How many puts (or appends) to come are refused on their condition
+    /// though it holds, as a store that refuses a condition wrongly.
+    refusing: AtomicU64,
 }
 
 /// A write or a delete as the store applied or refused it: when, to which
@@ -271,6 +274,12 @@ impl Store {
         self.state
             .tags_by_content
             .store(by_content, Ordering::Relaxed);
+    }
+
+    /// Refuses the next `count` puts and appends on their condition (412)
+    /// though it holds, applying nothing.
+    pub fn refuse_next(&self, count: u64) {
+        self.state.refusing.store(count, Ordering::SeqCst);
     }
 
     /// Answers one of the probe's questions wrongly, as some stores do, or
@@ -522,6 +531,16 @@ impl S3 for Store {
             ));
         }
         let data = read(body).await?;
+        if self
+            .state
+            .refusing
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+        {
+            return Err(s3_error!(PreconditionFailed, "refused on purpose"));
+        }
         if write_offset_bytes.is_some() && data.is_empty() {
             return Err(s3_error!(
                 InvalidRequest,
