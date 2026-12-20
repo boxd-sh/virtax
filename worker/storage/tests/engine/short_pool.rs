@@ -279,7 +279,8 @@ fn at_the_reserve_slowed(cleaned: bool, paced: bool, slowed: Duration, outside: 
         }
         assert!(
             since.elapsed() < Duration::from_secs(120),
-            "the layer drains and gives back by itself, or the guest ends: {now:?}"
+            "the layer drains and gives back by itself, or the guest ends: {now:?}\nits last decisions about room:\n{}",
+            source.traced(&LayerName::from("v-0")).join("\n")
         );
         thread::sleep(Duration::from_millis(50));
     };
@@ -512,7 +513,7 @@ fn a_write_waiting_where_the_layer_holds_more_than_its_room_waits_and_nothing_sp
     fill_to(&place, KEPT);
     // Waits until the layer holds still with a write waiting: as long as a
     // loaded host takes, failing only on a layer that moves on end.
-    let mut moving = Moving::new();
+    let mut moving = Moving::traced(&source, "v-0");
     let mut still: Option<(virtax_storage::engine::LogStats, Instant)> = None;
     let held = loop {
         let now = stats(&source, "v-0");
@@ -533,7 +534,7 @@ fn a_write_waiting_where_the_layer_holds_more_than_its_room_waits_and_nothing_sp
             break now;
         }
         if same {
-            moving = Moving::new();
+            moving = Moving::traced(&source, "v-0");
         } else {
             moving.goes_on("the layer coming to hold still", &now);
         }
@@ -565,7 +566,7 @@ fn a_write_waiting_where_the_layer_holds_more_than_its_room_waits_and_nothing_sp
     // segment, and nothing kept for what is new.
     hand_back(&place, usize::MAX);
     place.record.state.lock().expect("record").kept = 0;
-    let mut moving = Moving::new();
+    let mut moving = Moving::traced(&source, "v-0");
     while !writing.is_finished() {
         let now = stats(&source, "v-0");
         moving.goes_on("the guest's writes once room came", &now);
