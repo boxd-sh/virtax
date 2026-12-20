@@ -15,6 +15,8 @@ pub struct Said<'a> {
     /// nothing is unpinned from a view that may lack what was agreed.
     pub current: bool,
     pub conversation: u64,
+    /// The storage server's store, as it said on this conversation.
+    pub store: Option<&'a str>,
     pub keeps_pins: bool,
     pub pinned: &'a BTreeMap<AnyLayer, PinnedHere>,
 }
@@ -29,6 +31,8 @@ pub struct Pinning {
     /// conversation names every pin the record has here, and the storage
     /// server's claim of what it kept is whole from it on.
     opened: bool,
+    /// Whether this conversation's pin orders were said to wait.
+    waited: bool,
     sent: BTreeSet<AnyLayer>,
     unpinned: BTreeSet<AnyLayer>,
 }
@@ -50,14 +54,31 @@ impl Pinning {
         if self.conversation != Some(said.conversation) {
             self.conversation = Some(said.conversation);
             self.opened = false;
+            self.waited = false;
             self.sent.clear();
             self.unpinned.clear();
         }
         if !self.opened {
             if !said.current {
+                if !self.waited {
+                    self.waited = true;
+                    tracing::info!(
+                        conversation = said.conversation,
+                        store = said.store.unwrap_or("not said"),
+                        "pin orders wait for a current view"
+                    );
+                }
                 return Vec::new();
             }
             self.opened = true;
+            if self.waited {
+                tracing::info!(
+                    conversation = said.conversation,
+                    store = said.store.unwrap_or("not said"),
+                    pinned = wanted.len(),
+                    "pin orders go: the view is current"
+                );
+            }
         }
         let pin: BTreeSet<AnyLayer> = wanted.difference(&self.sent).cloned().collect();
         self.unpinned.retain(|kept| !wanted.contains(kept));
@@ -106,6 +127,7 @@ pub async fn keep<C: Cluster>(cluster: &C, link: &Link, stop: tokio_util::sync::
                 &Said {
                     current,
                     conversation,
+                    store: heard.store.as_ref().map(|store| store.id.as_str()),
                     keeps_pins: heard.keeps_pins,
                     pinned: &heard.pinned,
                 },
@@ -148,6 +170,7 @@ mod tests {
         Said {
             current: true,
             conversation,
+            store: None,
             keeps_pins: true,
             pinned,
         }
