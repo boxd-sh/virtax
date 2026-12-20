@@ -2151,21 +2151,40 @@ impl Layer {
     }
 
     /// Tells the pools that the parts of this layer's log places wholly past
-    /// its log's end, their headers apart, hold nothing of this life: a released layer taken back by the
-    /// worker it came from, which no one wrote since. A bucket that kept
-    /// nothing of them (its copies let go at the release) would otherwise
-    /// read what an earlier life left there as this one's and write over it
-    /// in place; told so, it writes there as on a fresh place.
+    /// its log's end, their headers apart, hold nothing of this life: a
+    /// released layer taken back by the worker it came from, which no one
+    /// wrote since.
     pub fn unwritten_past_end(&self) {
         let end = self.log().end;
+        self.unwritten_past(end);
+    }
+
+    /// Tells the pools that the parts of this layer's log places wholly past
+    /// what its push has pushed, their headers apart, hold nothing of this
+    /// life: the layer opened for writing, before its push begins. What
+    /// lies there is an earlier life's, a deposed writer's, or this life's
+    /// pushed again from the local copy from its first byte; none is read as
+    /// the layer's.
+    pub fn unwritten_past_pushed(&self) {
+        let pushed = self.log().pushed;
+        self.unwritten_past(pushed);
+    }
+
+    /// Tells the pools that what lies past `boundary` in this layer's log
+    /// places, a segment's header block apart, holds nothing of this life. A
+    /// bucket that keeps nothing of those places would otherwise read what an
+    /// earlier life left there as this one's and write over it in place; told
+    /// so, it writes there as on a fresh place, over an earlier life only on
+    /// the record's word. The piece holding the boundary keeps what it has.
+    fn unwritten_past(&self, boundary: u64) {
         let segment = self.store.segment_size();
-        let tail = self.store.ordinal(end);
+        let tail = self.store.ordinal(boundary);
         let mut ordinal = tail;
         while let Some(place) = self.store.place(ordinal) {
             // A segment's first block is its header, written once at the
             // grant and never by the push: it is this life's, and kept.
             let from = match ordinal == tail {
-                true => (end % segment).max(BLOCK_U64),
+                true => (boundary % segment).max(BLOCK_U64),
                 false => BLOCK_U64,
             };
             if from < segment {

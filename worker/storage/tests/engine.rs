@@ -8306,6 +8306,106 @@ fn checkpoints_are_held_apart_as_the_store_asks_and_none_is_dropped() {
     model.check(&disk);
 }
 
+/// A pool whose push writes fail once told, as a worker's that crashes
+/// with its push behind: a grant's header, written by itself, still lands.
+struct PushesFail {
+    pool: Arc<dyn PoolIo>,
+    failing: Arc<AtomicBool>,
+}
+
+impl Through for PushesFail {
+    fn inner(&self) -> &dyn PoolIo {
+        &*self.pool
+    }
+
+    fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone) {
+        match self.failing.load(Ordering::Acquire) {
+            true => done(Err(PoolFailure(String::from("the worker crashed")))),
+            false => self.pool.write_then(at, data, done),
+        }
+    }
+}
+
+through!(PushesFail);
+
+/// A live layer whose worker went with its push behind, its log already in
+/// a place granted past what was pushed (that place's header in the pool,
+/// nothing of the log after it), opened for writing again: what lies past
+/// what its push had pushed is no one's, so a bucket whose pieces all hold
+/// an earlier life never takes one as this life's. The push writes there
+/// as on a fresh place, no piece that grows put whole without Held, and the
+/// place's header stands: the layer opens again, on another worker, as it
+/// was written.
+#[test]
+fn a_layer_opened_again_writes_past_what_it_pushed_as_on_a_fresh_place() {
+    let place = Place::small();
+    let objects = Arc::new(virtax_storage::bucket::MemoryObjects::appending());
+    let piece = place.segment / 4;
+    for segment in 0..512 * MIB / place.segment {
+        for at in 0..4 {
+            objects.put_piece(
+                &format!("test/pool-a/{segment:08x}/{at:02x}"),
+                pattern(9, usize::try_from(piece).expect("fits")),
+            );
+        }
+    }
+    let tally = Arc::new(tally::Tally::new(Arc::new(objects)));
+    let bucket = || -> Arc<dyn PoolIo> {
+        let mut settings =
+            virtax_storage::bucket::Settings::new("test/pool-a", 512 * MIB, place.segment);
+        settings.piece = piece;
+        settings.patience = Duration::from_secs(1);
+        Arc::new(virtax_storage::bucket::BucketPool::new(
+            Arc::clone(&tally) as Arc<dyn virtax_storage::bucket::Objects>,
+            settings,
+        ))
+    };
+    let size = 32 * MIB;
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(size);
+    let failing = Arc::new(AtomicBool::new(false));
+    {
+        let engine = place.worker_on(
+            "worker-0",
+            Arc::new(PushesFail {
+                pool: bucket(),
+                failing: Arc::clone(&failing),
+            }),
+        );
+        let disk = engine.warm(&volume).expect("warm");
+        model.write(&disk, 0, &pattern(1, (3 * MIB) as usize));
+        disk.flush().expect("a flush");
+        settle(&engine);
+        failing.store(true, Ordering::Release);
+        // Past the first segment: the next is granted, its header written.
+        model.write(&disk, 3 * MIB, &pattern(2, (3 * MIB) as usize));
+        engine.stop_within(Duration::from_secs(2));
+    }
+    {
+        let engine = place.worker_on("worker-0", bucket());
+        let disk = engine.warm(&volume).expect("warm again");
+        model.check(&disk);
+        model.write(&disk, 6 * MIB, &pattern(3, (3 * MIB) as usize));
+        disk.flush().expect("a flush");
+        settle(&engine);
+        model.check(&disk);
+        engine.stop();
+    }
+    let (_, rewritten) = tally.shapes_broken();
+    assert!(
+        rewritten.is_empty(),
+        "a piece that grows put whole over a writing there: {rewritten:?}"
+    );
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-1"));
+    let other = place.worker_on("worker-1", bucket());
+    model.check(&other.warm(&volume).expect("opened again as the layer's"));
+}
+
 /// A released volume taken back by the worker it came from: what lies past
 /// its log's end in its places is no one's, so a bucket that let go of its
 /// copies at the release does not take an earlier life left there as this
