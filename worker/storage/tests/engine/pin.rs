@@ -193,8 +193,10 @@ fn an_unpinned_layer_is_let_go_of_for_room_again() {
     );
 
     engine.unpin(&[v0()]);
+    // Unpinned, what its pin kept of its open goes with the pin: the rest is
+    // a cache's.
     assert!(
-        engine.disk_usage().cached >= kept,
+        engine.disk_usage().cached >= on_disk(&dir),
         "unpinned, they are a cache's again"
     );
     assert!(engine.make_room(u64::MAX) > 0, "unpinned, it is let go of");
@@ -893,4 +895,164 @@ fn a_pinned_layer_whose_chunks_were_kept_across_a_restart_is_whole_again_without
 #[test]
 fn a_pinned_layer_whose_chunks_were_made_room_of_after_a_restart_is_fetched_whole_again() {
     pinned_again_after_a_restart(true);
+}
+
+fn pin_record(place: &Place, node: &str) -> std::path::PathBuf {
+    layer_dir(place, node).join("pinned")
+}
+
+/// v-0 pinned whole on worker-1, opened there from the pool: its open as
+/// it is, and the record its pin kept of it.
+fn pinned_and_kept(place: &Place) -> (Model, String) {
+    let model = written_and_whole(place);
+    let engine = place.worker("worker-1");
+    engine.pin(&[v0()]);
+    until("the pinned layer is told whole and its open kept", || {
+        pinned(place, &v0()).last() == Some(&(true, 0))
+            && engine.keeps_pinned_open(&LayerName::from("v-0"))
+    });
+    let opened = engine
+        .opened_as(&LayerName::from("v-0"))
+        .expect("v-0 open here");
+    engine.stop();
+    (model, opened)
+}
+
+/// A pinned layer whole here opens after a restart from what its pin kept,
+/// with the pool gone: told whole again, opened as the pool's headers opened
+/// it (its log's places, its whole places and its map the same), and read
+/// as written, all with nothing read from the pool.
+#[test]
+fn a_pinned_layer_opens_after_a_restart_from_what_its_pin_kept_and_reads_nothing_from_the_pool() {
+    let place = Place::small();
+    let (model, opened) = pinned_and_kept(&place);
+    let pool = Going::new(Arc::clone(&place.pool));
+    pool.gone.store(true, Ordering::SeqCst);
+    let engine = place.worker_on("worker-1", Arc::clone(&pool) as Arc<dyn PoolIo>);
+    engine.conversation_began();
+    let before = pinned(&place, &v0()).len();
+    engine.pin(&[v0()]);
+    told_whole_after(&place, &v0(), before);
+    assert_eq!(
+        engine.opened_as(&LayerName::from("v-0")),
+        Some(opened),
+        "opened from what the pin kept as from the pool"
+    );
+    place
+        .record
+        .put("v", SIZE, &["v-0"], None, Some("worker-1"));
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    model.check(&disk);
+    assert_eq!(
+        pool.reads.load(Ordering::SeqCst),
+        0,
+        "nothing is read from the pool"
+    );
+}
+
+/// The same, when a place the record keeps is no longer sealed for the
+/// layer in the cluster's answer: the record is not used, nor kept; the
+/// layer is opened from the pool as it is today, here with a segment it
+/// reaches that has no place, so not whole: coming. The place named again,
+/// it is whole, its open kept again.
+#[test]
+fn a_pinned_layer_whose_kept_place_is_no_longer_its_own_opens_from_the_pool_as_today() {
+    let place = Place::small();
+    // Every segment of v-0's log reached: segment 0's place is one its map
+    // needs.
+    let (_, lost, usage) = frozen_then_left(&place);
+    let engine = place.worker("worker-1");
+    engine.pin(&[v0()]);
+    until("the pinned layer is told whole and its open kept", || {
+        pinned(&place, &v0()).last() == Some(&(true, 0))
+            && engine.keeps_pinned_open(&LayerName::from("v-0"))
+    });
+    engine.stop();
+    record_at(&place, &lost, Use::Free);
+    let pool = Going::new(Arc::clone(&place.pool));
+    let engine = place.worker_on("worker-1", Arc::clone(&pool) as Arc<dyn PoolIo>);
+    engine.conversation_began();
+    let before = pinned(&place, &v0()).len();
+    engine.pin(&[v0()]);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while engine.keeps_pinned_open(&LayerName::from("v-0"))
+        || pool.reads.load(Ordering::SeqCst) == 0
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the record is not used, and read from the pool: kept {}, reads {}, told {:?}, lost {lost:?}",
+            engine.keeps_pinned_open(&LayerName::from("v-0")),
+            pool.reads.load(Ordering::SeqCst),
+            pinned(&place, &v0())
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    thread::sleep(Duration::from_secs(2));
+    assert!(
+        pinned(&place, &v0())[before..]
+            .iter()
+            .all(|(whole, _)| !whole),
+        "not whole while a place it reaches is not named: {:?}",
+        pinned(&place, &v0())
+    );
+    record_at(&place, &lost, usage);
+    told_whole_after(&place, &v0(), before);
+    until("its open kept again", || {
+        engine.keeps_pinned_open(&LayerName::from("v-0"))
+    });
+}
+
+/// A record that does not decode is not used: the layer is opened from the
+/// pool as today, told whole, opened as before, and its open kept anew.
+#[test]
+fn a_pinned_layer_whose_kept_open_does_not_decode_opens_from_the_pool_as_today() {
+    let place = Place::small();
+    let (model, opened) = pinned_and_kept(&place);
+    std::fs::write(pin_record(&place, "worker-1"), b"not a record").expect("a bad record");
+    let pool = Going::new(Arc::clone(&place.pool));
+    let engine = place.worker_on("worker-1", Arc::clone(&pool) as Arc<dyn PoolIo>);
+    engine.conversation_began();
+    let before = pinned(&place, &v0()).len();
+    engine.pin(&[v0()]);
+    told_whole_after(&place, &v0(), before);
+    assert!(pool.reads.load(Ordering::SeqCst) > 0, "read from the pool");
+    assert_eq!(engine.opened_as(&LayerName::from("v-0")), Some(opened));
+    until("its open kept anew", || {
+        std::fs::read(pin_record(&place, "worker-1")).is_ok_and(|kept| kept != b"not a record")
+    });
+    place
+        .record
+        .put("v", SIZE, &["v-0"], None, Some("worker-1"));
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    model.check(&disk);
+}
+
+/// Unpinned, a layer kept here no longer keeps what its pin read of its
+/// open: after a restart it is opened from the pool, as any layer is.
+#[test]
+fn an_unpinned_layer_no_longer_keeps_its_open_and_is_opened_from_the_pool() {
+    let place = Place::small();
+    let model = written_and_whole(&place);
+    let engine = place.worker("worker-1");
+    engine.pin(&[v0()]);
+    until("its open kept", || {
+        engine.keeps_pinned_open(&LayerName::from("v-0"))
+    });
+    engine.unpin(&[v0()]);
+    assert!(
+        !pin_record(&place, "worker-1").exists(),
+        "unpinned, what its pin kept goes"
+    );
+    engine.stop();
+    let pool = Going::new(Arc::clone(&place.pool));
+    let engine = place.worker_on("worker-1", Arc::clone(&pool) as Arc<dyn PoolIo>);
+    place
+        .record
+        .put("v", SIZE, &["v-0"], None, Some("worker-1"));
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    assert!(
+        pool.reads.load(Ordering::SeqCst) > 0,
+        "opened from the pool"
+    );
+    model.check(&disk);
 }
