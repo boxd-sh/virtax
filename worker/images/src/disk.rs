@@ -71,6 +71,14 @@ pub trait ClusterHooks: Send + Sync {
     /// Every segment `layer` was granted is written and sealed: the layer is a
     /// frozen layer, whole in the pool.
     fn whole(&self, layer: &LayerName);
+    /// Every segment the record has at `on:at`, held or sealed, with the
+    /// making node's grants still on their way: what a put refused there asks,
+    /// before what an earlier life left there is written over.
+    ///
+    /// # Errors
+    ///
+    /// Why it could not be known.
+    fn place(&self, on: &PoolName, at: u64) -> Result<Vec<Segment>, String>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -256,6 +264,10 @@ impl engine::Cluster for Hooked {
 
     fn state(&self, _point: &PointId) -> Result<Vec<Segment>, Asking<NoSuchPoint>> {
         Err(unasked("point's state"))
+    }
+
+    fn place(&self, on: &PoolName, at: u64) -> Result<Vec<Segment>, String> {
+        self.hooks.place(on, at)
     }
 
     fn tell(&self, told: Told) {

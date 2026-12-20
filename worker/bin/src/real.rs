@@ -2230,6 +2230,22 @@ impl Cluster for Real {
             })
     }
 
+    fn granted_at(&self, on: &PoolVolumeName, at: u64) -> Option<AnyLayer> {
+        let granted = self.granted.lock().expect("the grants are not poisoned");
+        if !granted.places.holds(on, at) {
+            return None;
+        }
+        granted
+            .to
+            .iter()
+            .find(|(_, places)| {
+                places
+                    .iter()
+                    .any(|(held, held_at)| held == on && *held_at == at)
+            })
+            .map(|(layer, _)| layer.clone())
+    }
+
     fn granted_to(&self, layer: &AnyLayer) -> Vec<Placed> {
         let granted = self.granted.lock().expect("the grants are not poisoned");
         granted.to.get(layer).map_or_else(Vec::new, |places| {

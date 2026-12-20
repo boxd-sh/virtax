@@ -318,6 +318,17 @@ impl Cluster for View {
         Ok(self.of(&AnyLayer::State(point.clone())))
     }
 
+    fn place(&self, on: &PoolName, at: u64) -> Result<Vec<Segment>, String> {
+        let kept = self.record.kept.lock().expect("record");
+        Ok(kept
+            .segments
+            .iter()
+            .filter(|segment| segment.on == *on && segment.at == at)
+            .filter(|segment| segment.usage != Use::Free)
+            .cloned()
+            .collect())
+    }
+
     fn tell(&self, told: Told) {
         let sealing = match &told {
             Told::Whole { layer, .. } => Some(layer.clone()),

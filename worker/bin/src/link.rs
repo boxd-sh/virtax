@@ -13,7 +13,7 @@ use crate::names::*;
 use crate::state::{AnyLayer, Change, Saved, segment, wire_layer};
 
 const AGAIN: Duration = Duration::from_millis(500);
-const KNOWING: Duration = Duration::from_secs(30);
+pub(crate) const KNOWING: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LocalLayer {
@@ -1881,7 +1881,7 @@ pub(crate) async fn answer_when_known<C: Cluster>(
         })) | Some(wire::asked::Ask::State(wire::AskState {
             writing: true,
             ..
-        }))
+        })) | Some(wire::asked::Ask::Place(_))
     );
     // A volume is asked for as it is opened, followed or let go: answered
     // from a view that lacks the segments an earlier run of this worker had
@@ -1981,6 +1981,25 @@ fn with_own_grants<C: Cluster>(cluster: &C, segments: &mut Vec<wire::Segment>, l
     }
 }
 
+/// Who holds `on:at`: every segment the state has there, and this worker's
+/// own grant of it still on its way, as the storage server reads them.
+pub(crate) fn at_place<C: Cluster>(
+    cluster: &C,
+    on: &PoolVolumeName,
+    at: u64,
+) -> Vec<wire::Segment> {
+    let mut segments = cluster.state().at_place(on, at);
+    if let Some(layer) = cluster.granted_at(on, at) {
+        let placed = crate::state::Placed {
+            on: on.clone(),
+            at,
+            by: cluster.node().clone(),
+        };
+        segments.push(segment(&placed, wire_layer(&layer), false));
+    }
+    segments
+}
+
 pub async fn answer<C: Cluster>(cluster: &C, asked: wire::Asked) -> wire::Answered {
     use wire::answered::To;
     let question = asked.question;
@@ -2045,6 +2064,12 @@ pub async fn answer<C: Cluster>(cluster: &C, asked: wire::Asked) -> wire::Answer
                     To::MissingPoint(wire::NoSuchPoint { point: point.0 })
                 }
             }
+        }
+        Some(wire::asked::Ask::Place(ask)) => {
+            let on = PoolVolumeName::from(ask.on.as_str());
+            let segments = at_place(cluster, &on, ask.at);
+            tracing::info!(question, %on, at = ask.at, segments = segments.len(), "answered who holds a place");
+            To::Place(wire::PlaceAnswer { segments })
         }
         Some(wire::asked::Ask::Room(_)) => match cluster.pool_room().await {
             Some((free, kept)) => To::Room(wire::RoomAnswer { free, kept }),

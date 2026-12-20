@@ -1177,6 +1177,10 @@ impl Cluster for Asks {
     fn state(&self, point: &PointId) -> Result<Vec<Segment>, Asking<NoSuchPoint>> {
         self.inner.state(point)
     }
+    fn place(&self, on: &PoolName, at: u64) -> Result<Vec<Segment>, String> {
+        self.inner.place(on, at)
+    }
+
     fn tell(&self, told: Told) {
         self.inner.tell(told);
     }

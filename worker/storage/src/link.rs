@@ -710,6 +710,22 @@ impl Cluster for Link {
         )
     }
 
+    fn place(&self, on: &PoolName, at: u64) -> Result<Vec<Segment>, String> {
+        let to = self
+            .ask(crate::asked::Ask::Place(crate::AskPlace {
+                on: on.as_str().to_owned(),
+                at,
+            }))
+            .map_err(|Stopped| Stopped.to_string())?;
+        match wire::place_answer(to) {
+            Ok(Some(segments)) => Ok(segments),
+            Ok(None) => Err(String::from(
+                "the worker program does not say who holds a place: a build before it was asked",
+            )),
+            Err(unreadable) => Err(unreadable.to_string()),
+        }
+    }
+
     fn tell(&self, told: Told) {
         Link::tell(self, told);
     }

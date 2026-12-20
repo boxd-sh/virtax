@@ -134,6 +134,10 @@ impl Cluster for Control {
         self.inner.state(point)
     }
 
+    fn place(&self, on: &PoolName, at: u64) -> Result<Vec<Segment>, String> {
+        self.inner.place(on, at)
+    }
+
     fn tell(&self, told: Told) {
         if let Some(halting) = self.faults.halting.lock().expect("halting").as_mut() {
             let now = halting.seen;

@@ -20,7 +20,7 @@ mod wire;
 
 /// Reads what the cluster says of a volume as the engine knows it, for a program
 /// that reads a volume from the pool itself.
-pub use wire::{Unreadable, volume_answer};
+pub use wire::{Unreadable, place_answer, volume_answer};
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
