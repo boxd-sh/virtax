@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -11,6 +11,10 @@ use super::pieces::Pieces;
 use super::place::Pools;
 use super::store::ChunkWriter;
 
+/// How long a drop waits for its layers' give-backs kept for a put still on
+/// its way to be handed back before it tells the volume dropped.
+pub const KEPT_WAITS_MOST: Duration = Duration::from_secs(30);
+
 pub struct Shared {
     pub layers_root: PathBuf,
     pub memory_root: PathBuf,
@@ -18,6 +22,9 @@ pub struct Shared {
     /// Segments given back while a write of them was on its way: given back
     /// once their pool has let go of them.
     given_back_later: Mutex<Vec<(AnyLayer, (PoolName, u64))>>,
+    /// How long a drop waits for its layers' kept give-backs (see
+    /// `Engine::kept_handed_back`), in milliseconds.
+    pub kept_waits_most_ms: AtomicU64,
     pub cluster: Arc<dyn Cluster>,
     pub segment: u64,
     pub chunk: u64,
@@ -89,6 +96,7 @@ impl Shared {
             droppable: writer.droppable,
             identity: std::sync::OnceLock::new(),
             given_back_later: Mutex::new(Vec::new()),
+            kept_waits_most_ms: AtomicU64::new(KEPT_WAITS_MOST.as_millis() as u64),
             #[cfg(feature = "testing")]
             between_store_reads: Mutex::new(None),
         }
@@ -240,6 +248,16 @@ impl Shared {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .len()
+    }
+
+    /// Whether a segment of any of `layers`, given back, is kept for a put
+    /// still on its way (see [`Self::keep_for_later`]).
+    pub(super) fn keeps_any_of(&self, layers: &[AnyLayer]) -> bool {
+        self.given_back_later
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|(layer, _)| layers.contains(layer))
     }
 
     fn keep_for_later(&self, layer: &AnyLayer, kept: Vec<(PoolName, u64)>) {

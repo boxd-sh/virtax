@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::super::EngineError;
-use super::super::cluster::{LayerName, Told, VolumeName};
+use super::super::cluster::{AnyLayer, LayerName, Told, VolumeName};
 use super::super::layer::Layer;
 use super::super::pool::LetGo;
 use super::Engine;
@@ -74,6 +74,11 @@ impl Engine {
                 }
             }
         }
+        // Nor is a segment of theirs given back while a put of it was on its
+        // way still kept from the cluster: told let go, the cluster lets go
+        // of every place they hold there (see `Engine::kept_handed_back`).
+        let theirs: Vec<AnyLayer> = layers.iter().cloned().map(AnyLayer::Disk).collect();
+        self.kept_handed_back(volume, &theirs, until)?;
         let opening = self.forgetting.read().map_err(|_| EngineError::Stopped)?;
         self.forget_held_strays_of(volume);
         let slot = self

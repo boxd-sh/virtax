@@ -2490,14 +2490,14 @@ impl Engine {
     ) -> Result<(), EngineError> {
         if self.disk(volume).is_none() && self.is_followed(volume) {
             tracing::info!(%volume, "a volume this worker only follows is let go as it is: it is not opened here and nothing of it is frozen here; its follow is left to the worker");
-            self.shared.tell(Told::Dropped(volume.clone()));
+            self.tell_dropped(volume)?;
             return Ok(());
         }
         if self.disk(volume).is_none() {
             let (record, segments) = match self.shared.cluster.volume(volume) {
                 Ok(found) => found,
                 Err(Asking::No(_)) => {
-                    self.shared.tell(Told::Dropped(volume.clone()));
+                    self.tell_dropped(volume)?;
                     return Ok(());
                 }
                 Err(Asking::Unanswered(why)) => return Err(EngineError::Unanswered(why)),
@@ -2511,7 +2511,7 @@ impl Engine {
                     volume: volume.clone(),
                     live: fresh,
                 });
-                self.shared.tell(Told::Dropped(volume.clone()));
+                self.tell_dropped(volume)?;
                 return Ok(());
             }
             if let Some(identity) = self.shared.identity.get() {
@@ -2542,7 +2542,7 @@ impl Engine {
                 match (dropping, not_served) {
                     (DropFor::Removal, Some(live)) => {
                         tracing::info!(%volume, layer = %live, "a volume not served here, its live layer not in this store, is dropped without opening it: its machine is removed");
-                        self.shared.tell(Told::Dropped(volume.clone()));
+                        self.tell_dropped(volume)?;
                         return Ok(());
                     }
                     (DropFor::Stop, Some(live)) => {
@@ -2570,7 +2570,7 @@ impl Engine {
                 if left_here {
                     tracing::info!(%volume, open = ?record.open, "a volume that is not open here is let go without opening it again");
                 }
-                self.shared.tell(Told::Dropped(volume.clone()));
+                self.tell_dropped(volume)?;
                 return Ok(());
             }
             self.warm(volume)?;
@@ -2610,10 +2610,75 @@ impl Engine {
             self.whole_again_before_letting_go(volume, &layers);
         }
         tracing::info!(%volume, "a volume is dropped from this worker");
-        self.shared.tell(Told::Dropped(volume.clone()));
+        self.tell_dropped(volume)?;
         // Its layers are no longer used here: their directories may go.
         self.shared.may_drop();
         Ok(())
+    }
+
+    /// Waits until no segment of `layers` given back is kept for a put
+    /// still on its way (see `Shared::keep_for_later`), handing each back to
+    /// the cluster as its put lands, every 20 ms until `until`; past it,
+    /// fails, and the caller tells nothing. A volume told dropped or let go
+    /// has its places let go of by the cluster: a place whose put, or whose
+    /// give-back's delete, could still land would be let go of under it,
+    /// and granted to another holder that put or delete could then write
+    /// over. So they are told only after this.
+    pub(super) fn kept_handed_back(
+        &self,
+        volume: &VolumeName,
+        layers: &[AnyLayer],
+        until: Instant,
+    ) -> Result<(), EngineError> {
+        loop {
+            let _ = self.shared.give_back_later();
+            if !self.shared.keeps_any_of(layers) {
+                return Ok(());
+            }
+            if Instant::now() >= until {
+                return Err(EngineError::Invalid(format!(
+                    "volume {volume}: a segment of its layers given back is still kept for a put on its way; it is not told let go of"
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Tells `volume` dropped once none of its layers' give-backs is kept
+    /// for a put still on its way (see [`Self::kept_handed_back`]), within
+    /// the shared bound: its layers are those of its record, the places the
+    /// cluster lets go of.
+    fn tell_dropped(&self, volume: &VolumeName) -> Result<(), EngineError> {
+        let layers: Vec<AnyLayer> = match self.shared.cluster.volume(volume) {
+            Ok((record, _)) => record
+                .chain
+                .frozen
+                .iter()
+                .chain(&record.chain.live)
+                .cloned()
+                .map(AnyLayer::Disk)
+                .collect(),
+            Err(Asking::No(_)) => Vec::new(),
+            Err(Asking::Unanswered(why)) => return Err(EngineError::Unanswered(why)),
+        };
+        let within = Duration::from_millis(
+            self.shared
+                .kept_waits_most_ms
+                .load(std::sync::atomic::Ordering::Acquire),
+        );
+        self.kept_handed_back(volume, &layers, Instant::now() + within)?;
+        self.shared.tell(Told::Dropped(volume.clone()));
+        Ok(())
+    }
+
+    /// Shortens, for a test, how long a drop waits for its layers' kept
+    /// give-backs (see [`Self::tell_dropped`]).
+    #[cfg(feature = "testing")]
+    pub fn kept_waits_most(&self, within: Duration) {
+        self.shared.kept_waits_most_ms.store(
+            within.as_millis() as u64,
+            std::sync::atomic::Ordering::Release,
+        );
     }
 
     pub(super) fn forgetting(&self) -> std::sync::RwLockWriteGuard<'_, ()> {
