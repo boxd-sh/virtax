@@ -504,3 +504,50 @@ async fn a_worker_started_again_says_nothing_of_a_coming_machine_until_its_stora
     restarted.stop.cancel();
     let _ = restarted.working.await;
 }
+
+/// A machine this worker started again with, unsettled, whose last then comes
+/// here and runs (its disks warmed, as after a send-again): once it runs, this
+/// worker says it runs it, never that it cannot tell.
+#[tokio::test]
+async fn a_machine_unsettled_whose_last_comes_and_runs_is_said_to_run() {
+    let mut coming = coming_built(Some(built())).await;
+    coming
+        .local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.wanted = Phase::Running;
+                m.phase = Phase::Running;
+            }
+        })
+        .unwrap();
+    lock(&coming.shared.unsettled).insert(MachineId::from("m"));
+    crate::work::runs::opening(&coming.shared.runs, &MachineId::from("m"), true);
+    coming.sent().await;
+    prepared(&coming.processes).await;
+    switched_from_worker_0(&coming);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while told_to_run(&mut coming).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the machine runs here");
+    let said = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match answer(&coming) {
+                crate::work::runs::Answer::Starting => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                said => return said,
+            }
+        }
+    })
+    .await
+    .expect("its start is over");
+    assert_eq!(
+        said,
+        crate::work::runs::Answer::Runs,
+        "a machine that runs here is said to run here"
+    );
+    coming.end().await;
+}
