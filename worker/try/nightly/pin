@@ -380,13 +380,15 @@ def pinned_on(stage, kind, ident):
     return set((got(stage, kind, ident).get("pinned") or {}).get("on") or [])
 
 
-def wait_whole(stage, kind, ident, workers, patience=WHOLE_WAIT):
-    """Seconds until every one of WORKERS says KIND IDENT whole (its pinned.on); None when not within PATIENCE."""
+def wait_whole(stage, kind, ident, workers, patience=WHOLE_WAIT, only=False):
+    """Seconds until every one of WORKERS says KIND IDENT whole (its pinned.on), and with ONLY no other worker does;
+    None when not within PATIENCE."""
     began = time.monotonic()
     last = {}
     while time.monotonic() - began < min(patience, max(30, stage.left() - 60)):
         last = got(stage, kind, ident).get("pinned") or {}
-        if set(workers) <= set(last.get("on") or []):
+        on = set(last.get("on") or [])
+        if set(workers) <= on and (not only or on == set(workers)):
             return time.monotonic() - began
         time.sleep(POLL)
     stage.say(f"the {kind} {ident} is not whole on {', '.join(workers)}: pinned is {json.dumps(last)}")
@@ -470,7 +472,8 @@ def stop(stage, machine):
 # go of, and a line per layer of memory brought, saying from where.
 def chunks_fetched(hosts, worker, mark, volume):
     """The bytes VOLUME's layers fetched from the pool, by the storage server's lines since MARK: (bytes, layers
-    seen), or (None, why) when they cannot be read. The last line of each layer is its count."""
+    with a line), (0, 0) when the log was read and says no line of it, or (None, why) when the log is not read.
+    The last line of each layer is its count."""
     lines = hosts.said_since(worker, mark, f"chunks volume={volume} ")
     if lines is None:
         return None, f"the storage server's log on {worker} is not read"
@@ -479,18 +482,17 @@ def chunks_fetched(hosts, worker, mark, volume):
         found = re.search(r"layer=(\S+) fetched=(\d+) found=(\d+) pool_bytes=(\d+)", line)
         if found:
             last[found.group(1)] = (int(found.group(2)), int(found.group(3)), int(found.group(4)))
-    if not last:
-        return None, f"the storage server on {worker} said no chunk line of {volume}"
     return sum(b for _, _, b in last.values()), len(last)
 
 
 def counted(hosts, worker, mark, volume):
-    """chunks_fetched once its machine has stopped and the storage server had time to say it."""
+    """chunks_fetched once its machine has stopped and the storage server had time to say it. A volume the log
+    names no line of, after that time, read nothing of its disk: 0 bytes, not an unread log."""
     began = time.monotonic()
     while True:
         fetched, said = chunks_fetched(hosts, worker, mark, volume)
-        if fetched is not None or time.monotonic() - began > SAID_EVERY * 2 or not hosts.reached(worker):
-            return fetched, said
+        if fetched is None or said or time.monotonic() - began > SAID_EVERY * 2:
+            return fetched, (said if fetched is None or said else "no chunk line: nothing of its disk was read")
         time.sleep(min(2, SAID_EVERY))
 
 
@@ -507,16 +509,23 @@ def memory_brought(hosts, worker, mark):
 
 
 # Inside a machine.
-FILES = ("find /bin /etc /lib /sbin /usr -xdev -type f 2>/dev/null | sort | xargs cat 2>/dev/null | sha256sum | "
+# What the image gives and the guest's init does not write: not /etc, where init writes the machine's own name.
+FILES = ("find /bin /lib /sbin /usr -xdev -type f 2>/dev/null | sort | xargs cat 2>/dev/null | sha256sum | "
          "cut -c1-64")
 LANDED = ("dd if=/dev/urandom of=/root/landed bs=1048576 count=16 2>/dev/null && sync && "
           "a=$(sha256sum /root/landed | cut -c1-64) && echo 3 > /proc/sys/vm/drop_caches && "
           "b=$(sha256sum /root/landed | cut -c1-64) && [ \"$a\" = \"$b\" ] && echo landed")
-# The pattern in a machine's memory: a tmpfs of PATTERN_MIB MiB, each MiB a line of its own number repeated.
-FILL = (f"mkdir -p /pin && (grep -q ' /pin ' /proc/mounts || mount -t tmpfs -o size={PATTERN_MIB + 32}m tmpfs /pin) "
-        f"&& i=0; while [ $i -lt {PATTERN_MIB} ]; do yes \"virtax pin pattern $i\" | head -c {MIB}; i=$((i + 1)); "
-        f"done > /pin/pattern && sync && echo filled")
-SUMS = (f"i=0; while [ $i -lt {PATTERN_MIB} ]; do dd if=/pin/pattern bs={MIB} skip=$i count=1 2>/dev/null | "
+# The pattern in a machine's memory: a tmpfs of PATTERN_MIB MiB, each MiB a line of its own number repeated. The
+# machine's own command mounts and fills it, in the machine's mount namespace, and then holds: each `vx machine
+# exec` runs in a mount namespace of its own made from the machine's, so a tmpfs one exec mounted ends with it,
+# while one the command mounted is seen by every later exec and is carried in a point. /pin/done says it is filled.
+FILL = [f"mkdir -p /pin && mount -t tmpfs -o size={PATTERN_MIB + 32}m tmpfs /pin && i=0 && "
+        f"while [ $i -lt {PATTERN_MIB} ]; do yes \"virtax pin pattern $i\" | head -c {MIB}; i=$((i + 1)); "
+        f"done > /pin/pattern && sync && echo filled > /pin/done; while true; do sleep 3600; done"]
+FILLED = "cat /pin/done 2>/dev/null"
+SUMS = (f"n=$(wc -c < /pin/pattern 2>/dev/null); [ \"${{n:-0}}\" -eq {PATTERN_MIB * MIB} ] || "
+        f"{{ echo \"no pattern of {PATTERN_MIB} MiB at /pin/pattern (${{n:-no file}})\" >&2; exit 3; }}; "
+        f"i=0; while [ $i -lt {PATTERN_MIB} ]; do dd if=/pin/pattern bs={MIB} skip=$i count=1 2>/dev/null | "
         f"sha256sum | cut -c1-64; i=$((i + 1)); done")
 
 
@@ -535,13 +544,18 @@ def files_sum(stage, machine, timeout=120):
 
 
 def wrong(stage, machine, timeout=300):
-    """How many MiB of the pattern read back wrong in MACHINE; PATTERN_MIB when it cannot be read."""
+    """How many MiB of the pattern read back wrong in MACHINE: (count, None), or (None, why) when it is not read."""
     ok, out, err = stage.inside(machine, SUMS, timeout=max(5, int(timeout)))
     said = out.split()
     if not ok or len(said) != PATTERN_MIB:
-        stage.say(f"the pattern in {machine} is not read: {err or out[:200]}")
-        return PATTERN_MIB
-    return sum(1 for a, b in zip(said, expected_sums(), strict=True) if a != b)
+        why = f"the pattern is not read: {(err or out)[:200]}"
+        stage.say(f"in {machine}, {why}")
+        return None, why
+    return sum(1 for a, b in zip(said, expected_sums(), strict=True) if a != b), None
+
+
+def pattern_said(bad, why):
+    return why or f"{bad} of {PATTERN_MIB} MiB wrong"
 
 
 def boot_of(stage, point):
@@ -649,7 +663,8 @@ class Run:
         s.figure("start_pinned_fetched_mib", mib(fetched), "MiB", "lower")
         s.figure("start_unpinned_fetched_mib", mib(plain_fetched), "MiB", "lower")
         s.check("the pinned start read nothing of the disk's layers from the pool", fetched == 0,
-                f"{mib(fetched)} MiB fetched over {said} layer(s)" if fetched is not None else said)
+                (f"{mib(fetched)} MiB fetched over {said} layer(s)" if isinstance(said, int) else
+                 f"{mib(fetched)} MiB: {said}") if fetched is not None else said)
         for machine in (plain, pinned):
             s.remove("machine", machine)
 
@@ -730,10 +745,14 @@ class Run:
         points = []
         for which in ("pinned", "plain"):
             machine, _, _ = self.machine(self.plain_image, source, f"nightly-pin-{which}-filled", "--memory", "1G",
-                                         *IDLE)
-            ok, out, err = s.inside(machine, FILL, timeout=600)
-            if not ok or "filled" not in out:
-                raise nightly.Failed(f"the pattern is not written in {machine}: {err or out[-200:]}")
+                                         "--", "sh", "-c", *FILL)
+            began, out = time.monotonic(), ""
+            while "filled" not in out and time.monotonic() - began < 600:
+                _, out, _ = s.inside(machine, FILLED, timeout=30)
+                if "filled" not in out:
+                    time.sleep(POLL)
+            if "filled" not in out:
+                raise nightly.Failed(f"the pattern is not written in {machine} within 600 s by its own command")
             ok, answer, _ = s.vx("machine", "capture", machine, "--name", f"nightly-pin-{which}-point",
                                  "--label", s.label, timeout=300)
             point = answer.get("id") if ok and isinstance(answer, dict) else None
@@ -769,30 +788,32 @@ class Run:
             machine, seconds = started(s, copy, "--point", point, "--name", f"nightly-pin-{which}-woken",
                                        "--on", other)
             brought = memory_brought(self.hosts, other, mark)
-            bad_here = wrong(s, machine)
+            read = wrong(s, machine)
             stop(s, machine)
-            disk_fetched, _ = counted(self.hosts, other, mark, copy)
-            woken[which] = (seconds, bad_here, brought, disk_fetched)
+            disk_fetched, disk_said = counted(self.hosts, other, mark, copy)
+            woken[which] = (seconds, read, brought, disk_fetched, disk_said)
             s.remove("machine", machine)
-        (pinned_s, bad, brought, disk_fetched), (plain_s, plain_bad, plain_brought, plain_disk) = (
+        (pinned_s, bad, brought, disk_fetched, disk_said), (plain_s, plain_bad, plain_brought, plain_disk, _) = (
             woken["pinned"], woken["plain"])
         if brought is None or disk_fetched is None:
             s.check("the pinned point's wake fetched nothing from the pool", False,
-                    f"the storage server's log on {other} is not read")
+                    "the storage server's log on " + other + " is not read" if brought is None
+                    else f"its disk's count: {disk_said}")
         else:
             here, pool, pool_bytes = brought
             s.figure("wake_pinned_fetched_mib", mib(pool_bytes + disk_fetched), "MiB", "lower")
             s.check("the pinned point's wake fetched nothing from the pool", here >= 1 and pool == 0
                     and disk_fetched == 0, f"memory brought {here} time(s) from this worker's disk, {pool} from the "
-                                           f"pool; {mib(disk_fetched)} MiB of disk chunks fetched")
+                                           f"pool; {mib(disk_fetched)} MiB of disk chunks fetched"
+                                           + (f" ({disk_said})" if isinstance(disk_said, str) else ""))
         if plain_brought is not None and plain_disk is not None:
             s.figure("wake_unpinned_fetched_mib", mib(plain_brought[2] + plain_disk), "MiB", "lower")
         s.figure("wake_pinned_seconds", pinned_s, "s", "lower")
         s.figure("wake_unpinned_seconds", plain_s, "s", "lower")
-        s.figure("pattern_mib_wrong", bad + plain_bad, "MiB", "lower")
-        s.check("the pattern reads back whole from the pinned point", bad == 0, f"{bad} of {PATTERN_MIB} MiB wrong")
-        s.check("the pattern reads back whole from the point not pinned", plain_bad == 0,
-                f"{plain_bad} of {PATTERN_MIB} MiB wrong")
+        if bad[0] is not None and plain_bad[0] is not None:
+            s.figure("pattern_mib_wrong", bad[0] + plain_bad[0], "MiB", "lower")
+        s.check("the pattern reads back whole from the pinned point", bad[0] == 0, pattern_said(*bad))
+        s.check("the pattern reads back whole from the point not pinned", plain_bad[0] == 0, pattern_said(*plain_bad))
         s.check("the pinned point woke no slower than one not pinned",
                 pinned_s <= plain_s * STARTS_SLACK + STARTS_GRACE,
                 f"{pinned_s:.2f} s pinned, {plain_s:.2f} s not pinned, on {other}")
@@ -804,7 +825,7 @@ class Run:
         s = self.stage
         copy = made_disk(s, "copy", boot_of(s, self.pinned_point), "--name", "nightly-pin-unreached-woken-boot")
         mark, worker_mark = self.hosts.mark(worker), self.hosts.mark(worker, "worker")
-        bad = PATTERN_MIB
+        bad = (None, "not woken")
         with Block(self, worker) as block:
             machine, seconds = timed_machine(s, copy, "--point", self.pinned_point, "--name",
                                              "nightly-pin-unreached-woken", "--on", worker,
@@ -813,8 +834,8 @@ class Run:
                 bad = wrong(s, machine, timeout=block.left())
         s.figure("wake_pool_out_of_reach_seconds", seconds, "s", "lower")
         s.check("a machine from the pinned point wakes with the pool out of reach, its pattern right",
-                seconds is not None and bad == 0,
-                f"on {worker}: answered in {seconds and round(seconds, 2)} s, {bad} of {PATTERN_MIB} MiB wrong")
+                seconds is not None and bad[0] == 0,
+                f"on {worker}: answered in {seconds and round(seconds, 2)} s, {pattern_said(*bad)}")
         if seconds is None:
             s.notes.append(f"With the pool out of reach the pinned wake did not stand on {worker}; its storage "
                            f"server said: {self.waits(worker, mark)}")
@@ -831,8 +852,9 @@ class Run:
         ok, answer, _ = s.vx("disk", "pin", self.pinned_image, "--on", chosen, timeout=120)
         to = (answer.get("pinned") or {}).get("to") if ok and isinstance(answer, dict) else None
         s.check("the disk is pinned again, to one named worker", to == [chosen], str(answer)[:300])
-        if wait_whole(s, "disk", self.pinned_image, [chosen]) is None:
-            s.check("a machine with no worker named lands where the pin is whole", False, f"not whole on {chosen}")
+        if wait_whole(s, "disk", self.pinned_image, [chosen], only=True) is None:
+            s.check("a machine with no worker named lands where the pin is whole", False,
+                    f"the record never had it whole on {chosen} alone")
             return
         copy = made_disk(s, "copy", self.pinned_image, "--name", "nightly-pin-placed-boot")
         machine, seconds = started(s, copy, "--name", "nightly-pin-placed", *IDLE)
@@ -983,7 +1005,7 @@ class Run:
         woken, _ = started(s, copy, "--point", self.pinned_point, "--name", "nightly-pin-after-woken",
                            "--on", self.workers[-1])
         bad = wrong(s, woken)
-        s.check("the point still wakes once unpinned, the pattern right", bad == 0, f"{bad} MiB wrong")
+        s.check("the point still wakes once unpinned, the pattern right", bad[0] == 0, pattern_said(*bad))
         s.remove("machine", woken)
 
     def refusals(self):
