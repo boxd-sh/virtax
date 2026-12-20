@@ -365,9 +365,24 @@ struct Place {
     /// has a pool volume of, each worker its own: a bucket held in memory,
     /// with `VIRTAX_TEST_BUCKET_MS` of latency a request.
     bucket: Option<(TestBucket, virtax_storage::bucket::Settings)>,
+    /// With `VIRTAX_TEST_TALLY` set and a bucket: what the place's workers
+    /// asked of it, by object, printed when the place ends.
+    tally: Option<Arc<tally::Tally>>,
     record: Record,
     segment: u64,
     chunk: u64,
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        if let Some(tally) = &self.tally {
+            println!(
+                "what {} asked of its bucket:",
+                thread::current().name().unwrap_or("a test")
+            );
+            tally.print();
+        }
+    }
 }
 
 /// The bucket a place's workers share when the suite runs on a bucket pool:
@@ -590,11 +605,17 @@ impl Place {
         let pool = Arc::new(
             FilePool::create(&dir.path().join("pool"), pool_size, 512).expect("a file pool"),
         );
+        let bucket = bucket_for(pool_size, segment);
+        let tally = bucket
+            .as_ref()
+            .filter(|_| std::env::var_os("VIRTAX_TEST_TALLY").is_some())
+            .map(|(objects, _)| Arc::new(tally::Tally::new(objects.objects())));
         Self {
             record: Record::new("pool-a", pool_size, segment),
             dir,
             pool,
-            bucket: bucket_for(pool_size, segment),
+            bucket,
+            tally,
             segment,
             chunk,
         }
@@ -632,7 +653,10 @@ impl Place {
     fn base(&self) -> Arc<dyn PoolIo> {
         match &self.bucket {
             Some((objects, settings)) => Arc::new(virtax_storage::bucket::BucketPool::new(
-                objects.objects(),
+                match &self.tally {
+                    Some(tally) => Arc::clone(tally) as Arc<dyn virtax_storage::bucket::Objects>,
+                    None => objects.objects(),
+                },
                 settings.clone(),
             )),
             None => Arc::clone(&self.pool) as Arc<dyn PoolIo>,
@@ -7791,4 +7815,386 @@ fn a_frozen_layer_opened_warned_learns_its_place_when_a_second_chain_names_it() 
         .expect("the second chain opens");
     model.check(&second);
     model.check(&first);
+}
+
+/// What a busy disk asks of a bucket that appends, object by object: its
+/// puts whole on there being none, its puts whole over a writing there, its
+/// appends and deletes, and the most of them one name takes in ten seconds.
+/// A disk written as a guest writes, in rounds each flushed, is frozen once
+/// and moved once to another worker. It prints; it holds the counts to
+/// nothing.
+#[test]
+#[ignore = "a measure: run by hand, VIRTAX_TEST_BUSY_SECONDS long (20 by default)"]
+fn what_a_busy_disk_asks_of_each_object() {
+    let seconds: u64 = std::env::var("VIRTAX_TEST_BUSY_SECONDS")
+        .ok()
+        .and_then(|seconds| seconds.parse().ok())
+        .unwrap_or(20);
+    let (size, segment, chunk) = (1024 * MIB, 64 * MIB, 16 * MIB);
+    let place = Place::new(4096 * MIB, segment, chunk);
+    let objects = Arc::new(virtax_storage::bucket::MemoryObjects::appending());
+    let tally = Arc::new(tally::Tally::new(Arc::new(objects)));
+    let pool = || -> Arc<dyn PoolIo> {
+        let mut settings =
+            virtax_storage::bucket::Settings::new("test/pool-a", 4096 * MIB, segment);
+        settings.piece = virtax_storage::bucket::PIECE;
+        Arc::new(virtax_storage::bucket::BucketPool::new(
+            Arc::clone(&tally) as Arc<dyn virtax_storage::bucket::Objects>,
+            settings,
+        ))
+    };
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-0"));
+    let mut written: HashMap<u64, u64> = HashMap::new();
+    let mut seed = 7u64;
+    let mut busy = |disk: &Disk, until: Instant, written: &mut HashMap<u64, u64>| {
+        let mut along = 0u64;
+        while Instant::now() < until {
+            for _ in 0..8 {
+                seed = next(seed);
+                let at = (seed >> 16) % (size / 4096) * 4096;
+                disk.write(at, &counted(seed, 4096)).expect("a write");
+                written.insert(at, seed);
+            }
+            let at = along % size;
+            seed = next(seed);
+            for block in 0..16 {
+                written.remove(&(at + block * 4096));
+            }
+            disk.write(at, &counted(seed, 64 << 10)).expect("a write");
+            along += 64 << 10;
+            disk.flush().expect("a flush");
+            thread::sleep(Duration::from_millis(10));
+        }
+        seed
+    };
+    let started = Instant::now();
+    let half = Duration::from_secs(seconds) / 2;
+    {
+        let first = place.worker_on("worker-0", pool());
+        let disk = first.warm(&VolumeName::from("v")).expect("warm");
+        busy(&disk, started + half / 2, &mut written);
+        first
+            .freeze(&VolumeName::from("v"), LayerName::from("v-1"))
+            .expect("freeze");
+        busy(&disk, started + half, &mut written);
+        disk.flush().expect("a flush");
+        settle(&first);
+        first.stop();
+    }
+    let moved = started.elapsed();
+    place
+        .record
+        .put("v", size, &["v-0"], Some("v-1"), Some("worker-1"));
+    let second = place.worker_on("worker-1", pool());
+    let disk = second
+        .warm(&VolumeName::from("v"))
+        .expect("warm on another worker");
+    busy(&disk, started + 2 * half, &mut written);
+    disk.flush().expect("a flush");
+    settle(&second);
+    let mut checked = 0;
+    for (at, seed) in written.iter().take(500) {
+        let mut read = vec![0; 4096];
+        disk.read(*at, &mut read).expect("a read");
+        assert!(read == counted(*seed, 4096), "the block at {at} reads back");
+        checked += 1;
+    }
+    println!(
+        "a busy disk for {seconds} s, frozen once at {:?}, moved to another worker at {moved:?}; {checked} blocks read back",
+        half / 2
+    );
+    tally.print();
+}
+
+/// Every write, append and delete a pool asks of its store, by key, as the
+/// store answered it.
+mod tally {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use virtax_storage::bucket::{
+        Condition, DeleteAnswer, ETag, Failure, HEADER, Objects, ReadAnswer, Tried, WriteAnswer,
+    };
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    pub enum Asked {
+        /// Whole, on there being none.
+        First,
+        /// Whole, over a writing there, its piece's bytes those there and
+        /// more (or the same): a put an append could have made.
+        OverGrown,
+        /// Whole, over a writing there, some of the bytes there changed, on
+        /// the tag the pool kept: a piece written again below its end.
+        OverChanged,
+        /// Whole, over a writing there, on the tag a HEAD just gave: a life
+        /// before written over, or a piece taken over.
+        OverHeaded,
+        /// Whole, on no condition.
+        Always,
+        Append,
+        Delete,
+    }
+
+    /// What each key took, and when.
+    type Taken = BTreeMap<String, Vec<(Instant, Asked)>>;
+
+    pub struct Tally {
+        inner: Arc<dyn Objects>,
+        taken: Arc<Mutex<Taken>>,
+        refused: Arc<Mutex<u64>>,
+        /// The piece's bytes of each object's last writing taken.
+        held: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+        /// The tag a HEAD last gave each key.
+        headed: Arc<Mutex<BTreeMap<String, ETag>>>,
+    }
+
+    impl Tally {
+        pub fn new(inner: Arc<dyn Objects>) -> Self {
+            Self {
+                inner,
+                taken: Arc::default(),
+                refused: Arc::default(),
+                held: Arc::default(),
+                headed: Arc::default(),
+            }
+        }
+
+        fn note<T: Send + 'static>(
+            &self,
+            key: &str,
+            asked: Asked,
+            done: Box<dyn FnOnce(Result<T, Failure>) + Send>,
+        ) -> Box<dyn FnOnce(Result<T, Failure>) + Send> {
+            let (taken, refused, key) = (
+                Arc::clone(&self.taken),
+                Arc::clone(&self.refused),
+                key.to_owned(),
+            );
+            Box::new(move |answer| {
+                match &answer {
+                    Ok(_) => taken
+                        .lock()
+                        .expect("the tally")
+                        .entry(key)
+                        .or_default()
+                        .push((Instant::now(), asked)),
+                    Err(_) => *refused.lock().expect("the tally") += 1,
+                }
+                done(answer);
+            })
+        }
+
+        /// The most of `counted` one name took within any ten seconds.
+        fn most_in_ten(times: &[(Instant, Asked)], counted: &dyn Fn(Asked) -> bool) -> usize {
+            let times: Vec<Instant> = times
+                .iter()
+                .filter(|(_, asked)| counted(*asked))
+                .map(|(at, _)| *at)
+                .collect();
+            let mut most = 0;
+            let mut from = 0;
+            for to in 0..times.len() {
+                while times[to] - times[from] >= Duration::from_secs(10) {
+                    from += 1;
+                }
+                most = most.max(to + 1 - from);
+            }
+            most
+        }
+
+        pub fn print(&self) {
+            let taken = self.taken.lock().expect("the tally");
+            let mut totals: BTreeMap<Asked, u64> = BTreeMap::new();
+            for asked in taken.values().flatten().map(|(_, asked)| *asked) {
+                *totals.entry(asked).or_default() += 1;
+            }
+            println!(
+                "objects {}; taken by kind {totals:?}; refused or failed {}",
+                taken.len(),
+                *self.refused.lock().expect("the tally")
+            );
+            let whole = |asked: Asked| !matches!(asked, Asked::Append);
+            let over = |asked: Asked| {
+                matches!(
+                    asked,
+                    Asked::OverGrown | Asked::OverChanged | Asked::OverHeaded
+                )
+            };
+            let any = |_: Asked| true;
+            let mut by_name: Vec<(&String, usize, usize, usize, usize)> = taken
+                .iter()
+                .map(|(key, times)| {
+                    (
+                        key,
+                        times.iter().filter(|(_, asked)| over(*asked)).count(),
+                        Self::most_in_ten(times, &over),
+                        Self::most_in_ten(times, &whole),
+                        Self::most_in_ten(times, &any),
+                    )
+                })
+                .collect();
+            let worst = |pick: fn(&(&String, usize, usize, usize, usize)) -> usize| {
+                by_name.iter().map(pick).max().unwrap_or(0)
+            };
+            let most_of = |kind: Asked| {
+                taken
+                    .values()
+                    .map(|times| Self::most_in_ten(times, &|asked| asked == kind))
+                    .max()
+                    .unwrap_or(0)
+            };
+            println!(
+                "one name's most in ten seconds: whole over a writing {} (grown {}, changed on a kept tag {}, on a HEAD's tag {}), whole or delete (a zonal store's opens) {}, any put {}",
+                worst(|row| row.2),
+                most_of(Asked::OverGrown),
+                most_of(Asked::OverChanged),
+                most_of(Asked::OverHeaded),
+                worst(|row| row.3),
+                worst(|row| row.4)
+            );
+            let names_over = by_name.iter().filter(|row| row.1 > 0).count();
+            println!("names written whole over a writing at least once: {names_over}");
+            by_name.sort_by_key(|row| std::cmp::Reverse((row.1, row.4)));
+            for (key, over, over_ten, whole_ten, any_ten) in by_name.iter().take(12) {
+                let kinds: BTreeMap<Asked, usize> =
+                    taken[*key]
+                        .iter()
+                        .fold(BTreeMap::new(), |mut kinds, (_, asked)| {
+                            *kinds.entry(*asked).or_default() += 1;
+                            kinds
+                        });
+                println!(
+                    "  {key}: over a writing {over} (most in 10 s {over_ten}), whole or delete most in 10 s {whole_ten}, any put most in 10 s {any_ten}; {kinds:?}"
+                );
+            }
+        }
+    }
+
+    impl Objects for Tally {
+        fn read(&self, key: &str, from: u64, into: Vec<u8>, by: Instant, done: ReadAnswer) {
+            self.inner.read(key, from, into, by, done);
+        }
+
+        fn read_if(
+            &self,
+            key: &str,
+            from: u64,
+            into: Vec<u8>,
+            tag: ETag,
+            by: Instant,
+            done: ReadAnswer,
+        ) {
+            self.inner.read_if(key, from, into, tag, by, done);
+        }
+
+        fn write(
+            &self,
+            key: &str,
+            data: bytes::Bytes,
+            condition: Condition,
+            tried: Tried,
+            by: Instant,
+            done: WriteAnswer,
+        ) {
+            let piece = data.get(HEADER..).unwrap_or_default();
+            let asked = match &condition {
+                Condition::IfAbsent => Asked::First,
+                Condition::Always => Asked::Always,
+                Condition::IfMatch(tag)
+                    if self.headed.lock().expect("the tally").remove(key).as_ref() == Some(tag) =>
+                {
+                    Asked::OverHeaded
+                }
+                Condition::IfMatch(_) => match self.held.lock().expect("the tally").get(key) {
+                    Some(there)
+                        if piece.len() >= there.len() && piece[..there.len()] == there[..] =>
+                    {
+                        Asked::OverGrown
+                    }
+                    _ => Asked::OverChanged,
+                },
+            };
+            let held = Arc::clone(&self.held);
+            let (kept, owned) = (piece.to_vec(), key.to_owned());
+            let done: WriteAnswer = Box::new(move |answer| {
+                if answer.is_ok() {
+                    held.lock().expect("the tally").insert(owned, kept);
+                }
+                done(answer);
+            });
+            let done = self.note(key, asked, done);
+            self.inner.write(key, data, condition, tried, by, done);
+        }
+
+        fn delete(&self, key: &str, tag: Option<ETag>, by: Instant, done: DeleteAnswer) {
+            self.held.lock().expect("the tally").remove(key);
+            let done = self.note(key, Asked::Delete, done);
+            self.inner.delete(key, tag, by, done);
+        }
+
+        fn settled_by(&self, key: &str) -> Option<Instant> {
+            self.inner.settled_by(key)
+        }
+
+        fn appends(&self) -> bool {
+            self.inner.appends()
+        }
+
+        fn append(
+            &self,
+            key: &str,
+            offset: u64,
+            data: bytes::Bytes,
+            condition: Condition,
+            tried: Tried,
+            by: Instant,
+            done: WriteAnswer,
+        ) {
+            let held = Arc::clone(&self.held);
+            let (added, owned, at) = (data.to_vec(), key.to_owned(), offset as usize - HEADER);
+            let done: WriteAnswer = Box::new(move |answer| {
+                if answer.is_ok() {
+                    let mut held = held.lock().expect("the tally");
+                    let there = held.entry(owned).or_default();
+                    there.truncate(at);
+                    there.extend_from_slice(&added);
+                }
+                done(answer);
+            });
+            let done = self.note(key, Asked::Append, done);
+            self.inner
+                .append(key, offset, data, condition, tried, by, done);
+        }
+
+        fn head(
+            &self,
+            key: &str,
+            by: Instant,
+            done: Box<dyn FnOnce(Result<Option<(u64, Option<ETag>)>, Failure>) + Send>,
+        ) {
+            let (headed, owned) = (Arc::clone(&self.headed), key.to_owned());
+            self.inner.head(
+                key,
+                by,
+                Box::new(move |answer| {
+                    if let Ok(Some((_, Some(tag)))) = &answer {
+                        headed.lock().expect("the tally").insert(owned, tag.clone());
+                    }
+                    done(answer);
+                }),
+            );
+        }
+
+        fn list(
+            &self,
+            prefix: &str,
+            by: Instant,
+            done: Box<dyn FnOnce(Result<Vec<String>, Failure>) + Send>,
+        ) {
+            self.inner.list(prefix, by, done);
+        }
+    }
 }
