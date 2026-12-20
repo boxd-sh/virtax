@@ -2928,7 +2928,10 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     pub fn with_held_by_deletes(mut self, held: Arc<Mutex<crate::state::Places>>) -> Self {
         // What an earlier run of this program ordered deleted, and kept, is
         // held from here, before this worker grants anything.
-        lock(&held).extend(&lock(&self.shared.deleting).held());
+        // The deletes' own lock first, never inside the held set's: every
+        // publish takes them in that order.
+        let kept = lock(&self.shared.deleting).held();
+        lock(&held).extend(&kept);
         self.shared_mut().held_by_deletes = held;
         self
     }

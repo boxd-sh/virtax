@@ -449,11 +449,16 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// storage server said it is still deleting and this worker's deletes
     /// have not taken yet: a tell heard between their take and this publish
     /// is not wiped.
+    ///
+    /// Locks: the held set, then the link's list of what is still being
+    /// deleted, as the link takes them when it hears one: a tell either lands
+    /// before this (and is peeked) or waits and lands after.
     fn publish_held(&self, mut held: Places) {
+        let mut published = lock(&self.held_by_deletes);
         for (on, at) in self.parts.link.heard.deleting_untaken() {
             held.insert(on, at);
         }
-        *lock(&self.held_by_deletes) = held;
+        *published = held;
     }
 
     /// Keeps what is ordered deleted and not told deleted, synced, for a run
