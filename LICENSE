@@ -51,7 +51,7 @@ own LICENSE file. The full text of the core license follows this summary.
    The code that runs in the Linux kernel: the host kernel module
    (worker/kernel/c/, worker/kernel/zig/), the guest kernel module
    (guest/kernel/c/, guest/kernel/zig/), the eBPF programs (worker/ebpf/,
-   ingress/ebpf/) and the kernel configurations (guest/linux/config,
+   ingress/ebpf/) and the kernel configurations (guest/linux/configs/,
    release/config-*).
 
    The interface they share with the core (worker/kernel/c/abi.h,

@@ -52,6 +52,7 @@ impl From<&machine::Machine> for Has {
                     name: net.name.as_str().into(),
                     address: net.address.clone(),
                     scope: None,
+                    routes: Vec::new(),
                 })
                 .collect(),
         }
@@ -359,11 +360,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     pub(super) fn told(&self, wanted: &Machine) -> Option<anyhow::Result<init::BeginRequest>> {
         let begin = wanted.begin.as_ref()?;
         let has = &self.running.as_ref()?.has;
-        let nets: Vec<Net> = wanted
-            .shape
+        // In the order the machine has them, the nets it started with and then
+        // those plugged since, whatever order the cluster lists them in: init
+        // sends through the first net it is told of, and a net plugged into
+        // a running machine never takes the first one's place.
+        let nets: Vec<Net> = has
             .nets
             .iter()
-            .filter(|net| has.nets.iter().any(|held| held.is(net)))
+            .filter_map(|held| wanted.shape.nets.iter().find(|net| held.is(net)))
             .cloned()
             .collect();
         Some(

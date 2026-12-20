@@ -1731,6 +1731,14 @@ impl Layer {
     pub fn dropped(&self) {
         self.log().dropped = true;
         self.changed.notify_all();
+        // Another worker may write its places from here: what the pool keeps
+        // of them here (copies, a grant's fresh pieces not written yet) is
+        // let go of, so that if the layer comes back it reads them as they
+        // are then.
+        let segment = self.store.segment_size();
+        for place in self.store.places() {
+            place.pool.forget(place.at, segment);
+        }
     }
 
     /// Lets the live layer go for a switch, still live, and waits until the

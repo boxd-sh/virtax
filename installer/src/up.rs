@@ -2946,6 +2946,20 @@ async fn wait_for_tcp(target: &str, host: &str, port: u16, node_name: &str) -> R
     Ok(())
 }
 
+/// What the dry run says of each pool volume that is a bucket: its name and prefix, never its key.
+pub(crate) fn dry_run_buckets(spec: &ClusterSpec) -> Vec<String> {
+    let mut said = BTreeMap::new();
+    for node in &spec.worker {
+        for (name, pool) in &node.storage.pools {
+            if let crate::spec::StoragePoolSpec::Bucket { bucket, prefix, .. } = pool {
+                said.entry(name.clone())
+                    .or_insert_with(|| format!("  pool {name}: bucket {bucket}, prefix {prefix}"));
+            }
+        }
+    }
+    said.into_values().collect()
+}
+
 fn print_dry_run(spec: &ClusterSpec, state: &ClusterState, rendered: &RenderedCluster) {
     println!("virtax-install dry run succeeded!");
     println!("  release: {} ({})", spec.release.url, spec.release.version);
@@ -2953,6 +2967,9 @@ fn print_dry_run(spec: &ClusterSpec, state: &ClusterState, rendered: &RenderedCl
     println!("  control: {} node(s)", rendered.controls.len());
     println!("  worker:  {} node(s)", rendered.workers.len());
     println!("  ingress: {} node(s)", rendered.ingress.len());
+    for line in dry_run_buckets(spec) {
+        println!("{line}");
+    }
     for line in crate::firewall::dry_run(spec) {
         println!("{line}");
     }

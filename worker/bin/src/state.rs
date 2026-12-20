@@ -97,6 +97,11 @@ pub struct Net {
     /// the cluster's own. Given with the net and never changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<u32>,
+    /// The blocks the net is the way to when it is not the machine's first:
+    /// for a net of a connected network, that network's own range; none for
+    /// the cluster's own. Given with the net and never changed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<String>,
 }
 
 impl Net {
@@ -276,6 +281,15 @@ impl Places {
 
     pub fn insert(&mut self, on: PoolVolumeName, at: u64) {
         self.0.entry(on).or_default().insert(at);
+    }
+
+    pub fn extend(&mut self, other: &Places) {
+        for (on, ats) in &other.0 {
+            self.0
+                .entry(on.clone())
+                .or_default()
+                .extend(ats.iter().copied());
+        }
     }
 
     /// Keeps only the places `keep` says to keep.

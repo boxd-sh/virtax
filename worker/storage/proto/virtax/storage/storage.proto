@@ -240,6 +240,10 @@ message TellFailed {
 message PoolSize {
   string pool = 1;
   uint64 size = 2;
+  // The pool volume lets go of a given-back segment's bytes when ordered
+  // (OrderDelete): a bucket deletes its pieces. A server of a build before,
+  // and every other pool volume, leaves it unset, and a worker orders none.
+  bool deletes_given_back = 3;
 }
 
 message TellSizes {
@@ -286,6 +290,7 @@ message Told {
     TellReleased released = 16;
     TellBehind behind = 19;
     TellPinned pinned = 20;
+    TellDeleted deleted = 21;
   }
 }
 
@@ -296,6 +301,17 @@ message TellPinned {
   AnyLayer of = 1;
   bool whole = 2;
   uint64 lacks = 3;
+}
+
+// The segments of an OrderDelete whose deletes have ended: every request of
+// them has been answered or given up, and what may still land is refused by
+// its condition (each piece is deleted only on the tag it had when the order
+// began, so the store refuses it once another worker wrote there; the probe
+// at start demands that the store keeps that condition). Told once each
+// order's thread is done, whatever it deleted; a worker holds the segments as
+// in use until it hears this.
+message TellDeleted {
+  repeated Segment segments = 1;
 }
 
 // A volume this storage server does not serve: the record has its live
@@ -510,8 +526,9 @@ message Ordered {
     OrderGrow grow = 10;
     OrderRelease release = 12;
     OrderKnownStore known_store = 20;
-    OrderPin pin = 21;
-    OrderUnpin unpin = 22;
+    OrderDelete delete = 21;
+    OrderPin pin = 22;
+    OrderUnpin unpin = 23;
   }
   optional TraceContext trace = 11;
 }
@@ -640,4 +657,11 @@ message OrderKeepLog {
   string volume = 1;
   string live = 2;
   uint64 from = 3;
+}
+
+// Lets go of the bytes of segments this worker gave back, which no worker
+// reads any more, in the pool volumes that say they do (PoolSize): only
+// while nothing here has written to a segment since it was given back.
+message OrderDelete {
+  repeated Segment segments = 1;
 }

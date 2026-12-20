@@ -435,7 +435,7 @@ impl Engine {
                         }
                     }
                     None => {
-                        let segment = self.shared.cluster.segment(any.clone())?;
+                        let segment = self.shared.segment_written_once(any.clone())?;
                         let granted = self.shared.pools.place(&segment)?;
                         match self
                             .shared
@@ -475,6 +475,17 @@ impl Engine {
             pieces_held.give(buffer);
             summed?;
         }
+        // As much in flight, and between flushes, as the pools the layer is
+        // written to want: a pool far away (a bucket) wants more than a disk.
+        let wanted = places
+            .values()
+            .map(|place| place.pool.writes_in_flight())
+            .min()
+            .unwrap_or(IN_FLIGHT as u64 * PIECE);
+        let in_flight_most = usize::try_from(wanted / PIECE)
+            .unwrap_or(usize::MAX)
+            .max(IN_FLIGHT);
+        let flush_every = wanted.max(FLUSH_EVERY);
         let (sender, receiver) = mpsc::channel();
         let mut in_flight = 0usize;
         let mut since_flush = 0u64;
@@ -539,7 +550,7 @@ impl Engine {
             pieces_held.lend(data);
             issued?;
             let waited = Instant::now();
-            while in_flight >= IN_FLIGHT {
+            while in_flight >= in_flight_most {
                 receiver.recv().map_err(|_| EngineError::Stopped)??;
                 in_flight -= 1;
             }
@@ -550,7 +561,7 @@ impl Engine {
                     .tell(saving((piece + 1).saturating_sub(in_flight as u64) * PIECE));
             }
             since_flush += len;
-            if since_flush >= FLUSH_EVERY {
+            if since_flush >= flush_every {
                 let waited = Instant::now();
                 while in_flight > 0 {
                     receiver.recv().map_err(|_| EngineError::Stopped)??;

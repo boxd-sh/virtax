@@ -385,6 +385,7 @@ impl crate::proto::workers_server::Workers for TakesPages {
             volume: request.volume,
             followed,
             ready: true,
+            learned: Some(request.at),
         }))
     }
 }
@@ -2010,6 +2011,8 @@ struct Here {
     /// The logs kept for a worker following them, as ordered: volume, live
     /// layer, from where.
     kept_logs: Vec<(String, String, u64)>,
+    /// The segments ordered deleted, as ordered: pool volume, place.
+    deleted: Vec<(String, u64)>,
     /// Is of a build before KeepLog: it does not say it keeps logs.
     old_build: bool,
     /// Volumes warmed or taken over held, not resumed nor let go since: told
@@ -2028,6 +2031,12 @@ struct Here {
     /// then succeeds: a GiveUp of it waits behind it, as one volume's jobs
     /// do in a storage server.
     take_over_late: Option<(String, Instant)>,
+    /// The conversation open now: what an order held back comes to is told
+    /// on it, as a storage server tells the worker that listens now.
+    talking: Option<mpsc::Sender<Told>>,
+    /// Never says its sizes, which it tells last of what it holds, as a
+    /// storage server that is not up yet.
+    never_sized: bool,
     /// The places each read on up to a point was given, as the worker that
     /// writes the disk named them.
     followed_with: Vec<Vec<(String, u64)>>,
@@ -2375,6 +2384,16 @@ impl FakeStorage {
                     false => Vec::new(),
                 }
             }
+            O::Delete(delete) => {
+                let mut here = self.here.lock().unwrap();
+                here.deleted.extend(
+                    delete
+                        .segments
+                        .into_iter()
+                        .map(|segment| (segment.on, segment.at)),
+                );
+                Vec::new()
+            }
             O::Drop(drop) => {
                 self.here.lock().unwrap().held.remove(&drop.volume);
                 self.here.lock().unwrap().dropped.push(drop.volume.clone());
@@ -2563,6 +2582,7 @@ impl StorageLink for FakeStorage {
     ) -> Result<Response<tonic::codegen::BoxStream<wire::TalkAnswer>>, Status> {
         let mut from_worker = request.into_inner();
         let (saying, said) = mpsc::channel(64);
+        self.here.lock().unwrap().talking = Some(saying.clone());
         let storage = self.clone();
         saying
             .send(storage.local())
@@ -2582,17 +2602,19 @@ impl StorageLink for FakeStorage {
                 .await
                 .map_err(|_| Status::internal("the fake storage server cannot talk"))?;
         }
-        saying
-            .send(told(wire::told::Told::Sizes(wire::TellSizes {
-                pools: Vec::new(),
-                keeps_logs: !old_build,
-                store: store.as_ref().map(|(id, _)| id.clone()).unwrap_or_default(),
-                fresh: store.is_some_and(|(_, fresh)| fresh),
-                answers_known_store: false,
-                keeps_pins: false,
-            })))
-            .await
-            .map_err(|_| Status::internal("the fake storage server cannot talk"))?;
+        if !storage.here.lock().unwrap().never_sized {
+            saying
+                .send(told(wire::told::Told::Sizes(wire::TellSizes {
+                    pools: Vec::new(),
+                    keeps_logs: !old_build,
+                    store: store.as_ref().map(|(id, _)| id.clone()).unwrap_or_default(),
+                    fresh: store.is_some_and(|(_, fresh)| fresh),
+                    answers_known_store: false,
+                    keeps_pins: false,
+                })))
+                .await
+                .map_err(|_| Status::internal("the fake storage server cannot talk"))?;
+        }
         let released = storage.here.lock().unwrap().released_on_connect.clone();
         for volume in released {
             let live = storage
@@ -2716,6 +2738,8 @@ impl StorageLink for FakeStorage {
                             while storage.slow(&order) {
                                 tokio::time::sleep(Duration::from_millis(20)).await;
                             }
+                            let now = storage.here.lock().unwrap().talking.clone();
+                            let saying = now.unwrap_or(saying);
                             for answer in storage.answer(order) {
                                 let _ = saying.send(answer).await;
                             }
@@ -3622,6 +3646,7 @@ fn eth0(address: &str) -> Vec<Net> {
         name: "eth0".into(),
         address: address.into(),
         scope: None,
+        routes: Vec::new(),
     }]
 }
 
@@ -3632,6 +3657,7 @@ fn settings(address: &str) -> Vec<init::NetSettings> {
         gateway: "10.64.0.1".into(),
         largest: 1450,
         name_servers: vec!["10.64.0.1".into()],
+        routes: Vec::new(),
     }]
 }
 
@@ -7320,6 +7346,7 @@ fn a_move_carries_each_net_with_its_own_scope_and_never_guesses_one() {
         name: name.into(),
         address: address.into(),
         scope,
+        routes: Vec::new(),
     };
     let machine = Machine {
         interrupt_controller: crate::state::InterruptController::GicV3,
@@ -7400,6 +7427,7 @@ fn a_machine_with_a_net_on_a_connected_network_is_named_for_a_host_without_an_en
         name: NetName::from(name),
         address: String::from("10.0.0.2"),
         scope,
+        routes: Vec::new(),
     };
     assert_eq!(super::connected_net(&[net("own", None)]), None);
     assert_eq!(

@@ -59,6 +59,9 @@ message NetSettings {
   string gateway = 3;
   uint32 largest = 4;
   repeated string name_servers = 5;
+  // The blocks this net is the way to when it is not the machine's first
+  // net: for a net on a connected network, that network's own range.
+  repeated string routes = 6;
 }
 
 message BeginRequest {

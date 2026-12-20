@@ -304,6 +304,12 @@ pub trait Cluster: Send + Sync + 'static {
         async { Err(String::from("no room of the pool is handed out here")) }
     }
 
+    /// Whether this worker is being drained, or is drained, to leave the
+    /// cluster: it orders no delete of segments it gave back from then on.
+    fn draining(&self) -> bool {
+        false
+    }
+
     /// The places of the pool this worker granted that the agreed state does
     /// not hold yet: in use all the same, for asking room and giving it back.
     fn granted(&self) -> crate::state::Places {

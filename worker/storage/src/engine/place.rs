@@ -162,8 +162,75 @@ impl Pools {
         })
     }
 
+    /// Lets each pool of `segments` go of it, before it is told given back:
+    /// a pool that cannot is said, and the segment is given back all the
+    /// same, as what is left of it is written over when it is used again.
+    /// Answers the segments of `segments` a pool could not let go of yet,
+    /// a write of them still on its way: kept, to be given back later.
+    pub fn give_back(&self, segments: &[(PoolName, u64)]) -> Vec<(PoolName, u64)> {
+        let mut kept = Vec::new();
+        for (name, at) in segments {
+            let Some(pool) = self.pools.get(name) else {
+                continue;
+            };
+            match pool.give_back(*at, self.segment) {
+                Ok(super::pool::LetGo::Done) => {}
+                Ok(super::pool::LetGo::NotYet) => kept.push((name.clone(), *at)),
+                Err(failure) => {
+                    tracing::warn!(pool = %name, at, %failure, "a segment given back is not let go of in its pool: what is left of it is written over when it is used again");
+                }
+            }
+        }
+        kept
+    }
+
+    /// Lets go of the bytes of `segments`, given back by this worker and
+    /// read by no worker any more, in each pool that does
+    /// ([`PoolIo::deletes_given_back`]); a segment written to here since is
+    /// left as it is. Says what it did, and what a pool could not do.
+    pub fn delete(&self, segments: &[(PoolName, u64)]) {
+        let (mut deleted, mut kept) = (0usize, 0usize);
+        let mut undeleted: Vec<(PoolName, u64)> = Vec::new();
+        let mut first = None;
+        for (name, at) in segments {
+            let Some(pool) = self
+                .pools
+                .get(name)
+                .filter(|pool| pool.deletes_given_back())
+            else {
+                continue;
+            };
+            match pool.delete(*at, self.segment) {
+                Ok(true) => deleted += 1,
+                Ok(false) => kept += 1,
+                Err(failure) => {
+                    first.get_or_insert(failure);
+                    undeleted.push((name.clone(), *at));
+                }
+            }
+        }
+        if let Some(failure) = first {
+            tracing::warn!(
+                segments = ?undeleted,
+                bytes = undeleted.len() as u64 * self.segment,
+                %failure,
+                "segments given back are not deleted from their pools, nor asked again: their bytes stay until written over"
+            );
+        }
+        tracing::info!(
+            deleted,
+            written_since = kept,
+            "segments given back that no worker reads are deleted from their pools"
+        );
+    }
+
     pub fn mark(&self) -> Mark {
         Mark(self.losses.load(Ordering::Acquire))
+    }
+
+    /// Each pool volume, by name.
+    pub fn each(&self) -> impl Iterator<Item = (&PoolName, &Arc<dyn PoolIo>)> {
+        self.pools.iter()
     }
 
     pub fn place(&self, segment: &Segment) -> Result<PoolPlace, EngineError> {
@@ -247,6 +314,9 @@ impl Pools {
             }
         }
         let place = self.place(&segment)?;
+        // Granted, it begins a new life for the layer: nothing the pool still
+        // holds of the place's life before is read or kept.
+        place.pool.fresh(place.at, self.segment);
         self.retake(place, kind, ordinal, layer)
     }
 

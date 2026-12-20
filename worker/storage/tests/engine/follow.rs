@@ -388,8 +388,7 @@ fn a_disk_refused_for_less_than_was_left_leaves_nothing_behind_and_stays_refused
     switched(&place, "v-0", "worker-0", "worker-1");
     left_at(&place, "v-0", released.tail.end, released.tail.seq + 1);
     let stray = held_stray(&place, "worker-1", "v-0");
-    let pool_file = place.dir.path().join("pool");
-    let before = std::fs::read(&pool_file).expect("the pool");
+    let before = place.pool_snapshot();
     let segments_before = place.record.state.lock().expect("record").segments.clone();
     let since = place.record.state.lock().expect("record").told.len();
     let refused = place.worker("worker-1");
@@ -421,7 +420,7 @@ fn a_disk_refused_for_less_than_was_left_leaves_nothing_behind_and_stays_refused
         "a worker refused a disk takes no segment of the pool"
     );
     assert!(
-        std::fs::read(&pool_file).expect("the pool") == before,
+        place.pool_snapshot() == before,
         "a worker refused a disk writes nothing into the pool"
     );
     left_at(&place, "v-0", released.tail.end, released.tail.seq);
@@ -480,8 +479,6 @@ fn files_under(dir: &Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
 
 /// The pool's place of the last segment of `live`'s log, and its header.
 fn last_log_header(place: &Place, live: &str) -> (u64, Vec<u8>) {
-    use std::os::unix::fs::FileExt;
-    let pool = std::fs::File::open(place.dir.path().join("pool")).expect("the pool's file");
     let ats: Vec<u64> = place
         .record
         .state
@@ -495,7 +492,7 @@ fn last_log_header(place: &Place, live: &str) -> (u64, Vec<u8>) {
     ats.into_iter()
         .filter_map(|at| {
             let mut block = vec![0u8; 4096];
-            pool.read_exact_at(&mut block, at).ok()?;
+            place.pool_read(at, &mut block);
             let len = usize::from(u16::from_le_bytes([block[40], block[41]]));
             let log =
                 &block[..4] == b"VXSG" && block[6] == 1 && &block[48..48 + len] == live.as_bytes();
@@ -508,13 +505,7 @@ fn last_log_header(place: &Place, live: &str) -> (u64, Vec<u8>) {
 }
 
 fn write_pool(place: &Place, at: u64, bytes: &[u8]) {
-    use std::os::unix::fs::FileExt;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(place.dir.path().join("pool"))
-        .expect("the pool's file")
-        .write_all_at(bytes, at)
-        .expect("a write to the pool's file");
+    place.pool_write(at, bytes);
 }
 
 #[test]
@@ -602,11 +593,11 @@ fn a_copy_a_crashed_open_held_aside_never_replaces_what_was_written_after_it() {
         .take_over(&volume, &released.tail, false)
         .expect("a take over");
     source.give_up_volume(&volume).expect("given up");
-    place.pool.set_delay(Duration::from_millis(200));
+    place.set_delay(Duration::from_millis(200));
     scribble(&mut model, &taken, 15, 300);
     taken.flush().expect("a flush");
     destination.stop();
-    place.pool.set_delay(Duration::ZERO);
+    place.set_delay(Duration::ZERO);
     let again = place.worker("worker-1");
     model.check(&again.warm(&volume).expect("warm again after a restart"));
     assert!(
@@ -640,11 +631,11 @@ fn written_and_stopped(place: &Place, model: &mut Model, engine: &Arc<Engine>, d
     disk.flush().expect("a flush");
     settle(engine);
     // The pool answers late: what is written next is not in it at the stop.
-    place.pool.set_delay(Duration::from_millis(200));
+    place.set_delay(Duration::from_millis(200));
     scribble(model, disk, 18, 300);
     disk.flush().expect("a flush");
     engine.stop();
-    place.pool.set_delay(Duration::ZERO);
+    place.set_delay(Duration::ZERO);
 }
 
 #[test]
@@ -1033,10 +1024,7 @@ fn a_follower_behind_the_grants_reads_on_from_the_places_the_writer_named() {
     let destination = Engine::new(EngineConfig {
         node: NodeName::from("worker-1"),
         local: place.dir.path().join("worker-1"),
-        pools: HashMap::from([(
-            PoolName::from("pool-a"),
-            Arc::clone(&place.pool) as Arc<dyn PoolIo>,
-        )]),
+        pools: HashMap::from([(PoolName::from("pool-a"), place.base() as Arc<dyn PoolIo>)]),
         chunk: place.chunk,
         segment: place.segment,
         cluster: Arc::clone(&behind) as Arc<dyn Cluster>,
@@ -1071,11 +1059,9 @@ fn a_follower_behind_the_grants_reads_on_from_the_places_the_writer_named() {
         "the log goes on past its newest checkpoint, which a follower reads from: {:?}",
         released.tail
     );
-    let pool = std::fs::File::open(place.dir.path().join("pool")).expect("the pool's file");
     let log_ordinal = |at: u64| -> Option<u64> {
-        use std::os::unix::fs::FileExt;
         let mut block = vec![0u8; 4096];
-        pool.read_exact_at(&mut block, at).ok()?;
+        place.pool_read(at, &mut block);
         let layer_len = usize::from(u16::from_le_bytes([block[40], block[41]]));
         let log = &block[..4] == b"VXSG" && block[6] == 1 && &block[48..48 + layer_len] == b"v-0";
         log.then(|| {
@@ -1140,7 +1126,7 @@ fn contents(place: &Place, places: &[(PoolName, u64)]) -> Vec<(PoolName, u64, u6
     places
         .iter()
         .map(|(on, at)| {
-            place.pool.read(*at, &mut held).expect("a place's bytes");
+            place.pool_read(*at, &mut held);
             let mut digest = DefaultHasher::new();
             held.hash(&mut digest);
             (on.clone(), *at, digest.finish())
@@ -1634,7 +1620,7 @@ fn a_held_takeover_given_up_after_a_storage_restart_is_never_frozen() {
         .expect("a take over");
     assert!(taken.held());
     destination.stop();
-    let pool = std::fs::read(place.dir.path().join("pool")).expect("the pool");
+    let pool = place.pool_snapshot();
     let told = place.record.told().len();
     let restarted = place.worker("worker-1");
     restarted.give_up_volume(&volume).expect("given up");
@@ -1649,7 +1635,7 @@ fn a_held_takeover_given_up_after_a_storage_restart_is_never_frozen() {
         "nothing frozen, sealed, pushed or given back: {after:?}"
     );
     assert!(
-        std::fs::read(place.dir.path().join("pool")).expect("the pool") == pool,
+        place.pool_snapshot() == pool,
         "the pool is byte for byte as it was"
     );
     switched(&place, "v-0", "worker-1", "worker-0");
@@ -1724,7 +1710,7 @@ fn a_volume_only_followed_here_is_dropped_unopened() {
         "the follow left a frozen layer of the volume here"
     );
     let segments = place.record.state.lock().expect("record").segments.clone();
-    let pool = std::fs::read(place.dir.path().join("pool")).expect("the pool");
+    let pool = place.pool_snapshot();
     let since = place.record.state.lock().expect("record").told.len();
     destination.drop_volume(&volume).expect("dropped");
     let told: Vec<Told> = place.record.state.lock().expect("record").told[since..]
@@ -1742,7 +1728,7 @@ fn a_volume_only_followed_here_is_dropped_unopened() {
         "no segment is taken or given back"
     );
     assert!(
-        std::fs::read(place.dir.path().join("pool")).expect("the pool") == pool,
+        place.pool_snapshot() == pool,
         "nothing is written into the pool"
     );
     destination.stop();
@@ -2006,10 +1992,7 @@ fn a_layer_whose_whole_was_lost_is_told_whole_again_before_the_volume_is_dropped
     let worker = Engine::new(EngineConfig {
         node: NodeName::from("worker-0"),
         local: place.dir.path().join("worker-0"),
-        pools: HashMap::from([(
-            PoolName::from("pool-a"),
-            Arc::clone(&place.pool) as Arc<dyn PoolIo>,
-        )]),
+        pools: HashMap::from([(PoolName::from("pool-a"), place.base() as Arc<dyn PoolIo>)]),
         chunk: place.chunk,
         segment: place.segment,
         cluster: Arc::clone(&cluster) as Arc<dyn Cluster>,
@@ -2437,7 +2420,7 @@ fn follow_under_writes(keeping: bool, small: bool) -> UnderWrites {
     scribble(&mut model, &disk, 1, 100);
     disk.flush().expect("a flush");
     let counted = Arc::new(ReadsCounted {
-        pool: Arc::clone(&place.pool),
+        pool: place.base(),
         reads: AtomicU64::new(0),
     });
     let destination = place.worker_on("worker-1", Arc::clone(&counted) as Arc<dyn PoolIo>);
@@ -2967,11 +2950,14 @@ fn a_short_pool_gives_the_log_kept_for_a_follower_back_before_writes_wait() {
 
 /// A pool that counts the reads made of it.
 struct ReadsCounted {
-    pool: Arc<FilePool>,
+    pool: Arc<dyn PoolIo>,
     reads: AtomicU64,
 }
 
 impl PoolIo for ReadsCounted {
+    fn held_by(&self, holds: virtax_storage::bucket::Holds) {
+        self.pool.held_by(holds);
+    }
     fn size(&self) -> u64 {
         self.pool.size()
     }
@@ -3009,6 +2995,30 @@ impl PoolIo for ReadsCounted {
     fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone) {
         self.pool.write_then(at, data, done);
     }
+
+    fn writes_in_flight(&self) -> u64 {
+        self.pool.writes_in_flight()
+    }
+
+    fn reads_given_back_empty(&self) -> bool {
+        self.pool.reads_given_back_empty()
+    }
+
+    fn fresh(&self, at: u64, len: u64) {
+        self.pool.fresh(at, len);
+    }
+
+    fn give_back(
+        &self,
+        at: u64,
+        len: u64,
+    ) -> Result<virtax_storage::engine::LetGo, virtax_storage::engine::PoolFailure> {
+        self.pool.give_back(at, len)
+    }
+
+    fn forget(&self, at: u64, len: u64) {
+        self.pool.forget(at, len);
+    }
 }
 
 /// A follower reads a log of many small batches, as a database that flushes
@@ -3028,7 +3038,7 @@ fn a_follower_reads_a_log_of_small_batches_in_a_few_large_reads() {
     let source = place.worker("worker-0");
     let disk = source.warm(&volume).expect("warm");
     let counted = Arc::new(ReadsCounted {
-        pool: Arc::clone(&place.pool),
+        pool: place.base(),
         reads: AtomicU64::new(0),
     });
     let destination = place.worker_on("worker-1", Arc::clone(&counted) as Arc<dyn PoolIo>);
@@ -3075,7 +3085,7 @@ fn a_follower_reads_a_log_of_small_batches_in_a_few_large_reads() {
 
 /// A pool that keeps the length of each read.
 struct Counted {
-    pool: Arc<FilePool>,
+    pool: Arc<dyn PoolIo>,
     reads: Mutex<Vec<usize>>,
 }
 
@@ -3090,6 +3100,9 @@ impl Counted {
 }
 
 impl PoolIo for Counted {
+    fn held_by(&self, holds: virtax_storage::bucket::Holds) {
+        self.pool.held_by(holds);
+    }
     fn size(&self) -> u64 {
         self.pool.size()
     }
@@ -3119,6 +3132,30 @@ impl PoolIo for Counted {
     fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone) {
         self.pool.write_then(at, data, done);
     }
+
+    fn writes_in_flight(&self) -> u64 {
+        self.pool.writes_in_flight()
+    }
+
+    fn reads_given_back_empty(&self) -> bool {
+        self.pool.reads_given_back_empty()
+    }
+
+    fn fresh(&self, at: u64, len: u64) {
+        self.pool.fresh(at, len);
+    }
+
+    fn give_back(
+        &self,
+        at: u64,
+        len: u64,
+    ) -> Result<virtax_storage::engine::LetGo, virtax_storage::engine::PoolFailure> {
+        self.pool.give_back(at, len)
+    }
+
+    fn forget(&self, at: u64, len: u64) {
+        self.pool.forget(at, len);
+    }
 }
 
 /// A disk written on worker-0, whose reads there are counted, moved to
@@ -3140,7 +3177,7 @@ fn moved_once() -> MovedOnce {
         .record
         .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
     let counted = Arc::new(Counted {
-        pool: Arc::clone(&place.pool),
+        pool: place.base(),
         reads: Mutex::new(Vec::new()),
     });
     let first = place.worker_on("worker-0", Arc::clone(&counted) as Arc<dyn PoolIo>);
@@ -3253,17 +3290,174 @@ fn a_follow_into_the_next_segment_reads_one_block_where_the_batches_end() {
     );
 }
 
+/// A place granted to a live layer whose writer never wrote its header (it
+/// stopped between the grant and the header), on a pool that keeps a place's
+/// bytes until it is written again (the file, NVMe), while the follower's
+/// view lacks the segments the log went on into: the follower takes the
+/// place for one not written, as before, reads again from the newest
+/// checkpoint with the places the writer left, and the volume is taken over
+/// whole. It never waits on such a place for its header.
+#[test]
+fn a_place_granted_and_never_written_holds_no_take_over_on_a_pool_that_keeps_bytes() {
+    let place = Place::small();
+    if !place.on_the_file() {
+        return;
+    }
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(SIZE);
+    let source = place.worker("worker-0");
+    let disk = source.warm(&volume).expect("warm");
+    let destination = place.worker("worker-1");
+    destination.follow(&volume, None).expect("a follow");
+    scribble(&mut model, &disk, 9, 150);
+    disk.flush().expect("a flush");
+    destination
+        .follow(&volume, Some(pushed(&place, "v-0")))
+        .expect("a follow on");
+    let before = contents(&place, &held_by(&place, "worker-0", "v-0"));
+    for round in 0..12u64 {
+        model.write(
+            &disk,
+            round * 2 * MIB,
+            &pattern(20 + round, (2 * MIB) as usize),
+        );
+    }
+    disk.flush().expect("a flush");
+    let released = source
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release");
+    let written: Vec<(PoolName, u64)> = contents(&place, &released.held)
+        .into_iter()
+        .filter(|now| !before.contains(now))
+        .map(|(on, at, _)| (on, at))
+        .collect();
+    assert!(!written.is_empty(), "the writer wrote places since");
+    let withheld: Vec<_> = {
+        let mut state = place.record.state.lock().expect("record");
+        let (withheld, kept): (Vec<_>, Vec<_>) = state
+            .segments
+            .drain(..)
+            .partition(|segment| written.contains(&(segment.on.clone(), segment.at)));
+        state.segments = kept;
+        withheld
+    };
+    // Granted to the layer, its header never written.
+    let _ = held_stray(&place, "worker-0", "v-0");
+    let followed = destination
+        .follow(&volume, Some(released.tail.end))
+        .expect("a follow that knows only its view");
+    place
+        .record
+        .state
+        .lock()
+        .expect("record")
+        .segments
+        .extend(withheld);
+    switched(&place, "v-0", "worker-0", "worker-1");
+    let taken = destination
+        .take_over(&volume, &released.tail, false)
+        .unwrap_or_else(|error| panic!("a take over after {followed:?}: {error}"));
+    model.check(&taken);
+}
+
+/// A volume moved away, written by the worker it went to, and moved back to
+/// the same worker, whose engine (and pool) went on meanwhile: that worker
+/// writes its tail again from what the pool holds now, not from a copy it
+/// kept, so it is not fenced and the disk holds the other worker's writes
+/// with its own.
+#[test]
+fn a_volume_moved_away_and_back_is_written_on_what_the_other_worker_wrote() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let first = place.worker("worker-0");
+    let mut model = Model::new(SIZE);
+    let disk = first.warm(&volume).expect("warm");
+    for at in 0..4u64 {
+        model.write(&disk, at * MIB, &pattern(at + 1, 64 << 10));
+        disk.flush().expect("a flush");
+    }
+    settle(&first);
+    drop(disk);
+    let second = place.worker("worker-1");
+    second
+        .follow(&volume, Some(pushed(&place, "v-0")))
+        .expect("a follow");
+    let away = first
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release");
+    super::sent::moved("worker-0", "released");
+    second
+        .follow(&volume, Some(away.tail.end))
+        .expect("the release's follow");
+    switched(&place, "v-0", "worker-0", "worker-1");
+    let there = second
+        .take_over(&volume, &away.tail, false)
+        .expect("a take over there");
+    first.give_up_volume(&volume).expect("given up");
+    super::sent::moved("worker-0", "gave up");
+    for at in 4..8u64 {
+        model.write(&there, at * MIB, &pattern(at + 11, 64 << 10));
+        there.flush().expect("a flush there");
+    }
+    settle(&second);
+    drop(there);
+    first
+        .follow(&volume, Some(pushed(&place, "v-0")))
+        .expect("a follow back");
+    let back = second
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release back");
+    super::sent::moved("worker-1", "released");
+    first
+        .follow(&volume, Some(back.tail.end))
+        .expect("the release's follow back");
+    switched(&place, "v-0", "worker-1", "worker-0");
+    let here = first
+        .take_over(&volume, &back.tail, false)
+        .expect("a take over back here");
+    second.give_up_volume(&volume).expect("given up there");
+    super::sent::moved("worker-1", "gave up");
+    for at in 8..12u64 {
+        model.write(&here, at * MIB, &pattern(at + 21, 64 << 10));
+        here.flush().expect("a flush here, not fenced");
+    }
+    settle(&first);
+    model.check(&here);
+    let third = place.worker("worker-2");
+    first
+        .release(&volume, Duration::from_secs(30))
+        .map(|released| {
+            if let Err(error) = third.follow(&volume, Some(released.tail.end)) {
+                super::proof_print(&place);
+                panic!("a third follow: {error:?}");
+            }
+            switched(&place, "v-0", "worker-0", "worker-2");
+            model.check(
+                &third
+                    .take_over(&volume, &released.tail, false)
+                    .expect("a third take over"),
+            );
+        })
+        .expect("a third release");
+}
+
 /// A file pool whose next checkpoint header, once armed, is held until let
 /// go: the place is granted to the layer, and reads as nothing meanwhile.
 struct CheckpointHeaderHeld {
-    pool: Arc<FilePool>,
+    pool: Arc<dyn PoolIo>,
     armed: AtomicBool,
     holding: Mutex<bool>,
     let_go: std::sync::Condvar,
 }
 
 impl CheckpointHeaderHeld {
-    fn new(pool: Arc<FilePool>) -> Self {
+    fn new(pool: Arc<dyn PoolIo>) -> Self {
         Self {
             pool,
             armed: AtomicBool::new(false),
@@ -3283,6 +3477,9 @@ impl CheckpointHeaderHeld {
 }
 
 impl PoolIo for CheckpointHeaderHeld {
+    fn held_by(&self, holds: virtax_storage::bucket::Holds) {
+        self.pool.held_by(holds);
+    }
     fn size(&self) -> u64 {
         self.pool.size()
     }
@@ -3333,7 +3530,7 @@ fn a_place_read_before_its_header_was_written_is_read_again_and_its_slot_carried
         .record
         .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
     let mut model = Model::new(SIZE);
-    let pool = Arc::new(CheckpointHeaderHeld::new(Arc::clone(&place.pool)));
+    let pool = Arc::new(CheckpointHeaderHeld::new(place.base()));
     let source = place.worker_on("worker-0", Arc::clone(&pool) as Arc<dyn PoolIo>);
     let disk = source.warm(&volume).expect("warm");
     let destination = place.worker("worker-1");
@@ -3420,16 +3617,19 @@ fn a_place_read_before_its_header_was_written_is_read_again_and_its_slot_carried
     );
 }
 
-/// A file pool that counts reads of a segment's first block, a header, once
+/// A pool volume that counts reads of a segment's first block, a header, once
 /// asked to.
 struct HeadersCounted {
-    pool: Arc<FilePool>,
+    pool: Arc<dyn PoolIo>,
     segment: u64,
     counting: AtomicBool,
     read: Mutex<BTreeSet<u64>>,
 }
 
 impl PoolIo for HeadersCounted {
+    fn held_by(&self, holds: virtax_storage::bucket::Holds) {
+        self.pool.held_by(holds);
+    }
     fn size(&self) -> u64 {
         self.pool.size()
     }
@@ -3478,7 +3678,7 @@ fn a_take_over_reads_every_place_of_the_live_layer_again() {
     let source = place.worker("worker-0");
     let disk = source.warm(&volume).expect("warm");
     let counted = Arc::new(HeadersCounted {
-        pool: Arc::clone(&place.pool),
+        pool: place.base(),
         segment: place.segment,
         counting: AtomicBool::new(false),
         read: Mutex::new(BTreeSet::new()),
@@ -3588,7 +3788,7 @@ fn one_segment_a_place(engine: &Engine, when: &str) {
 
 /// A pool that remembers the segments it was asked to read, in order.
 struct LastRead {
-    pool: Arc<FilePool>,
+    pool: Arc<dyn PoolIo>,
     segment: u64,
     read: Mutex<Vec<u64>>,
 }
@@ -3600,6 +3800,10 @@ impl LastRead {
 }
 
 impl PoolIo for LastRead {
+    fn held_by(&self, holds: virtax_storage::bucket::Holds) {
+        self.pool.held_by(holds);
+    }
+
     fn size(&self) -> u64 {
         self.pool.size()
     }
@@ -3637,6 +3841,30 @@ impl PoolIo for LastRead {
     fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone) {
         self.pool.write_then(at, data, done);
     }
+
+    fn writes_in_flight(&self) -> u64 {
+        self.pool.writes_in_flight()
+    }
+
+    fn reads_given_back_empty(&self) -> bool {
+        self.pool.reads_given_back_empty()
+    }
+
+    fn fresh(&self, at: u64, len: u64) {
+        self.pool.fresh(at, len);
+    }
+
+    fn give_back(
+        &self,
+        at: u64,
+        len: u64,
+    ) -> Result<virtax_storage::engine::LetGo, virtax_storage::engine::PoolFailure> {
+        self.pool.give_back(at, len)
+    }
+
+    fn forget(&self, at: u64, len: u64) {
+        self.pool.forget(at, len);
+    }
 }
 
 /// A segment the writer gives back after its follower's last look, the one
@@ -3658,7 +3886,7 @@ fn a_segment_given_back_after_the_followers_last_look_is_never_given_back_again_
     let source = place.worker("worker-0");
     let disk = source.warm(&volume).expect("warm");
     let read = Arc::new(LastRead {
-        pool: Arc::clone(&place.pool),
+        pool: place.base(),
         segment: place.segment,
         read: Mutex::new(Vec::new()),
     });
@@ -4050,9 +4278,9 @@ fn a_take_over_whose_frozen_layer_lacks_a_place_opens_it_warned_when_one_try_out
     let place = Place::small();
     let (model, source, destination, released, _, _) = followed_with_a_frozen_layer_lacking(&place);
     destination.asking_again_at_most(Duration::from_millis(20));
-    place.pool.set_delay(Duration::from_millis(100));
+    place.set_delay(Duration::from_millis(100));
     let taken = destination.take_over(&VolumeName::from("v"), &released.tail, false);
-    place.pool.set_delay(Duration::ZERO);
+    place.set_delay(Duration::ZERO);
     let taken = taken.expect("taken over on the last try, the frozen layer warned");
     let mut read = vec![0; MIB as usize];
     assert!(
@@ -4066,4 +4294,112 @@ fn a_take_over_whose_frozen_layer_lacks_a_place_opens_it_warned_when_one_try_out
     source
         .give_up_volume(&VolumeName::from("v"))
         .expect("given up");
+}
+
+/// What a refused put asks the engine: whether this worker holds the place,
+/// by the record. A place of a volume it writes is its own; once the volume
+/// is taken over by another worker it is lost; granted again to another
+/// volume this worker writes, it is its own again.
+#[test]
+fn a_place_is_held_while_its_volume_is_here_lost_once_moved_and_held_again_when_granted_to_another_volume_here()
+ {
+    use virtax_storage::bucket::Holding;
+    let place = Place::small();
+    place
+        .record
+        .put("v", 8 * MIB, &[], Some("v-0"), Some("worker-0"));
+    place
+        .record
+        .put("w", 8 * MIB, &[], Some("w-0"), Some("worker-0"));
+    let source = place.worker("worker-0");
+    let v = source.warm(&VolumeName::from("v")).expect("warm v");
+    let w = source.warm(&VolumeName::from("w")).expect("warm w");
+    v.write(0, &pattern(1, MIB as usize)).expect("a write");
+    v.flush().expect("a flush");
+    w.write(0, &pattern(2, MIB as usize)).expect("a write");
+    w.flush().expect("a flush");
+    assert!(source.settle(Duration::from_secs(60)));
+    let (on, at) = held_by(&place, "worker-0", "v-0")
+        .into_iter()
+        .next()
+        .expect("a place of v-0");
+    assert_eq!(source.holds_place(&on, at), Holding::Holds, "v's own place");
+    switched(&place, "v-0", "worker-0", "worker-1");
+    assert_eq!(
+        source.holds_place(&on, at),
+        Holding::Lost,
+        "v is taken over by worker-1"
+    );
+    {
+        let mut state = place.record.state.lock().expect("record");
+        let segment = state
+            .segments
+            .iter_mut()
+            .find(|segment| segment.on == on && segment.at == at)
+            .expect("the place");
+        segment.usage = Use::Held {
+            by: NodeName::from("worker-0"),
+            layer: AnyLayer::Disk(LayerName::from("w-0")),
+        };
+    }
+    assert_eq!(
+        source.holds_place(&on, at),
+        Holding::Holds,
+        "granted again to w, which this worker writes"
+    );
+    source.stop();
+}
+
+/// A place of a layer of memory this worker is saving is its own while the
+/// save goes on.
+#[test]
+fn a_place_of_a_layer_of_memory_being_saved_here_is_held() {
+    use virtax_storage::bucket::Holding;
+    let place = Place::small();
+    let held = Arc::new(WritesHeld::new(place.base()));
+    held.hold();
+    let saver = place.worker_on("worker-0", Arc::clone(&held) as Arc<dyn PoolIo>);
+    let size = 8 * MIB;
+    let source = Source {
+        pages: vec![Pages {
+            from: Bytes(0),
+            size: Bytes(size),
+        }],
+        memory: pattern(41, size as usize),
+        fail_after: None,
+        reads: AtomicU64::new(0),
+    };
+    let layer = MemoryLayerName::try_from("point-held").expect("a name");
+    std::thread::scope(|scope| {
+        let saving = scope.spawn(|| saver.save_memory(&layer, &source));
+        let since = Instant::now();
+        let (on, at) = loop {
+            let found = {
+                let state = place.record.state.lock().expect("record");
+                state
+                    .segments
+                    .iter()
+                    .find(|segment| {
+                        matches!(&segment.usage, Use::Held { by, layer: AnyLayer::Memory(_) } if by.as_str() == "worker-0")
+                    })
+                    .map(|segment| (segment.on.clone(), segment.at))
+            };
+            if let Some(found) = found {
+                break found;
+            }
+            assert!(
+                since.elapsed() < Duration::from_secs(30),
+                "the save takes a place"
+            );
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(
+            saver.holds_place(&on, at),
+            Holding::Holds,
+            "the save's own place"
+        );
+        held.let_go();
+        saving.join().expect("joined").expect("saved");
+    });
+    saver.stop();
 }
