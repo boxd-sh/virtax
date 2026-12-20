@@ -2971,13 +2971,16 @@ impl Engine {
     }
 
     /// Stops the engine: see [`Self::stop_within`], with [`STOP_WAITS_MOST`].
-    pub fn stop(&self) {
-        self.stop_within(STOP_WAITS_MOST);
+    /// Stops the engine; whether every thread of it ended (see
+    /// [`Engine::stop_within`]).
+    pub fn stop(&self) -> bool {
+        self.stop_within(STOP_WAITS_MOST)
     }
 
     /// Stops the engine, waiting at most `within` for its threads: one held
     /// in a pool write that never answers is left to end with the program.
-    pub fn stop_within(&self, within: Duration) {
+    /// Whether every thread ended: nothing of the engine still writes.
+    pub fn stop_within(&self, within: Duration) -> bool {
         self.shared.halt();
         self.pins.wake();
         let pushing = self
@@ -2988,7 +2991,7 @@ impl Engine {
         for layer in &pushing {
             layer.wake();
         }
-        self.shared.join(within);
+        self.shared.join(within)
     }
 }
 

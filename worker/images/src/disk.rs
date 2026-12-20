@@ -71,6 +71,11 @@ pub trait ClusterHooks: Send + Sync {
     /// Every segment `layer` was granted is written and sealed: the layer is a
     /// frozen layer, whole in the pool.
     fn whole(&self, layer: &LayerName);
+    /// Whether the layer is still wanted: once it is not, the make ends at
+    /// its next step, writing nothing more.
+    fn wanted(&self) -> bool {
+        true
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,6 +84,9 @@ pub struct Made {
     pub says: Option<ImageSays>,
     pub size: u64,
     pub data: u64,
+    /// Whether every write of the make ended: nothing of it is still on its
+    /// way to the pool.
+    pub settled: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -95,6 +103,10 @@ pub enum MakeError {
     Scratch(#[source] io::Error),
     #[error("the layer was not written into the pool")]
     Engine(#[from] EngineError),
+    /// The layer is no longer wanted: the make ended. Whether every write
+    /// of it ended (`settled`), or one may still reach the pool.
+    #[error("the layer is no longer wanted: its make ended")]
+    NotWanted { settled: bool },
 }
 
 const SECTOR: u64 = 512;
@@ -116,8 +128,14 @@ pub fn make(
         .tempdir_in(making.scratch)
         .map_err(MakeError::Scratch)?;
     let path = scratch.path().join("disk");
+    if !hooks.wanted() {
+        return Err(MakeError::NotWanted { settled: true });
+    }
     let (says, size) = write(source, making.public, &path)?;
-    let engine = Engine::new(EngineConfig {
+    if !hooks.wanted() {
+        return Err(MakeError::NotWanted { settled: true });
+    }
+    let engine = Arc::new(Engine::new(EngineConfig {
         node: making.node.clone(),
         local: scratch.path().join("engine"),
         pools: making.pools.clone(),
@@ -129,10 +147,15 @@ pub fn make(
             hooks: Arc::clone(&hooks),
         }),
         pieces: engine::PIECES,
-    })?;
+    })?);
+    let watching = ended_when_not_wanted(&engine, &hooks);
     let imported = engine.import(layer, &path);
-    engine.stop();
+    let watched = watching.done();
+    let settled = engine.stop() && watched;
     drop(engine);
+    if !hooks.wanted() {
+        return Err(MakeError::NotWanted { settled });
+    }
     let imported = imported?;
     hooks.whole(layer);
     tracing::info!(%layer, size, data = imported.data, took = ?started.elapsed(), "a disk's layer was made");
@@ -141,7 +164,45 @@ pub fn make(
         says,
         size,
         data: imported.data,
+        settled,
     })
+}
+
+/// Stops `engine` as soon as the layer is no longer wanted, until it is told
+/// the make is done: its asks for segments and its writes then end.
+fn ended_when_not_wanted(engine: &Arc<Engine>, hooks: &Arc<dyn ClusterHooks>) -> Watching {
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (engine, hooks, ending) = (Arc::clone(engine), Arc::clone(hooks), Arc::clone(&done));
+    let thread = std::thread::Builder::new()
+        .name(String::from("make-watch"))
+        .spawn(move || {
+            while !ending.load(std::sync::atomic::Ordering::Acquire) {
+                if !hooks.wanted() {
+                    tracing::info!("the layer being made is no longer wanted: its make ends");
+                    return engine.stop();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            true
+        })
+        .ok();
+    Watching { done, thread }
+}
+
+struct Watching {
+    done: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<bool>>,
+}
+
+impl Watching {
+    /// Ends the watch; whether, if it stopped the engine, every thread of it
+    /// ended then (a stop takes the threads it waits for, so the stop after
+    /// it would find none left to say so of).
+    fn done(self) -> bool {
+        self.done.store(true, std::sync::atomic::Ordering::Release);
+        self.thread
+            .is_none_or(|thread| thread.join().unwrap_or(false))
+    }
 }
 
 fn write(
