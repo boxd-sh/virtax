@@ -512,3 +512,34 @@ fn a_delete_begun_while_a_worker_listens_is_told_to_it_at_once() {
         ])
     );
 }
+
+/// While an order to delete runs, what is still being deleted is said again
+/// to the worker listening; nothing is said when nothing is.
+#[test]
+fn what_is_still_being_deleted_is_said_again_while_it_runs() {
+    let link = Link::new();
+    let (out, mut heard) = unbounded_channel();
+    link.open(out);
+    while heard.try_recv().is_ok() {}
+    link.still_deleting();
+    assert!(
+        heard.try_recv().is_err(),
+        "nothing being deleted: nothing said"
+    );
+    let pool = crate::engine::PoolName::from("bucket-a");
+    link.deleting(&[(pool.clone(), 0)]);
+    while heard.try_recv().is_ok() {}
+    link.still_deleting();
+    assert!(matches!(
+        heard.try_recv(),
+        Ok(Ok(crate::TalkAnswer {
+            said: Some(crate::talk_answer::Said::Told(crate::Told {
+                told: Some(crate::told::Told::Deleting(_)),
+            })),
+        }))
+    ));
+    link.tell(Told::Deleted(vec![(pool, 0)]));
+    while heard.try_recv().is_ok() {}
+    link.still_deleting();
+    assert!(heard.try_recv().is_err(), "told deleted: nothing more said");
+}

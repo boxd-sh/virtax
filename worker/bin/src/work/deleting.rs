@@ -337,14 +337,18 @@ impl Deleting {
     /// `segments` the storage server says it is still deleting: held as
     /// ordered from `now`, each that is not held already, until told
     /// deleted (or let go of after [`ORDERED_MOST`]).
+    /// One held already is held anew from `now`: a delete the storage
+    /// server says it still carries out is not let go of after
+    /// [`ORDERED_MOST`] counted from its order, however long it runs.
     fn resumed(&mut self, segments: &[(PoolVolumeName, u64)], now: Instant) {
         for (on, at) in segments {
-            let held = self
+            match self
                 .ordered
-                .iter()
-                .any(|(was, place, _)| was == on && place == at);
-            if !held {
-                self.ordered.push((on.clone(), *at, now));
+                .iter_mut()
+                .find(|(was, place, _)| was == on && place == at)
+            {
+                Some((_, _, since)) => *since = now,
+                None => self.ordered.push((on.clone(), *at, now)),
             }
         }
     }

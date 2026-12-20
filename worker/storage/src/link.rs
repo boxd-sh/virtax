@@ -532,6 +532,19 @@ impl Link {
         }
     }
 
+    /// Says again to the worker listening what is still being deleted here,
+    /// if anything: while an order runs, so the worker holds it on.
+    pub fn still_deleting(&self) {
+        let state = self.state();
+        if state.said.deleting.is_empty() {
+            return;
+        }
+        let deleting = Told::Deleting(state.said.deleting.iter().cloned().collect());
+        if let Some(talk) = state.talk.as_ref() {
+            let _ = talk.out.send(Ok(telling(wire::told(&deleting))));
+        }
+    }
+
     /// The worker ordered `volume` warm, or taken over: the order's own tell
     /// says it is warm, and held as the order asked, so a vmm that attaches
     /// it meanwhile says nothing of it.

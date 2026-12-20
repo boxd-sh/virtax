@@ -452,3 +452,22 @@ fn what_is_ordered_deleted_is_kept_and_held_by_a_run_that_starts_again() {
     std::fs::write(&file, b"not json").unwrap();
     assert_eq!(kept(&file), Vec::new(), "unreadable: nothing, said");
 }
+
+/// A delete the storage server says again it still carries out is held
+/// anew from then: not let go of at ORDERED_MOST counted from its order.
+#[test]
+fn a_delete_said_again_to_be_running_is_held_anew_from_then() {
+    let start = Instant::now();
+    let mut deleting = Deleting::default();
+    deleting.ordered_at(&[(pool(), 64)], start);
+    let later = start + ORDERED_MOST - Duration::from_secs(1);
+    deleting.resumed(&[(pool(), 64)], later);
+    let past = start + ORDERED_MOST + Duration::from_secs(1);
+    assert_eq!(deleting.deleted(&[], past), Vec::new(), "held anew");
+    assert!(holds(&deleting, 64));
+    assert_eq!(
+        deleting.deleted(&[], later + ORDERED_MOST + Duration::from_secs(1)),
+        vec![(pool(), 64)],
+        "let go once nothing is said for the bound"
+    );
+}
