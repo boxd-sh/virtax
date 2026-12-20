@@ -2005,10 +2005,12 @@ impl Drop for Opening {
     }
 }
 
-/// Gives back every place this worker holds for the layer of a disk that is
-/// gone, once its make has ended: from the ninth rules the cluster frees no
-/// place its holder has not given back. Only once every grant of the layer
-/// is agreed (one agreed after the give-back would stay held), and only when
+/// Gives back the places the make of a disk that is gone was granted, once
+/// it has ended: from the ninth rules the cluster frees no place its holder
+/// has not given back. Only `own`, the places this make was granted, never
+/// another make's of the same layer; nothing at all while another make here
+/// still writes the layer (`another`); only once every grant of them is
+/// agreed (one agreed after the give-back would stay held); and only when
 /// every write of the make ended: one that may still reach the pool keeps
 /// its places held, for this worker's next start to give back.
 async fn give_back_unmade<C: Cluster>(
@@ -2016,18 +2018,44 @@ async fn give_back_unmade<C: Cluster>(
     disk: &VolumeName,
     layer: &LayerName,
     settled: bool,
+    own: &[(PoolVolumeName, u64)],
+    another: bool,
 ) {
     if !settled {
         tracing::warn!(%disk, %layer, "a make of a disk that is gone ended with a write that may still reach the pool: its places stay held until this worker starts again");
         return;
     }
-    tracing::info!(%disk, %layer, "the make of a disk that is gone has ended: its places are given back");
-    give_back_held(
-        cluster,
-        &crate::state::AnyLayer::Disk(layer.clone()),
-        "the layer of a disk that is gone",
-    )
-    .await;
+    if another {
+        tracing::info!(%disk, %layer, "the make of a disk that is gone has ended while another make here writes its layer: nothing is given back");
+        return;
+    }
+    let any = crate::state::AnyLayer::Disk(layer.clone());
+    let since = Instant::now();
+    while cluster
+        .granted_to(&any)
+        .iter()
+        .any(|placed| own.contains(&(placed.on.clone(), placed.at)))
+    {
+        if since.elapsed() >= GRANTS_AGREED {
+            tracing::warn!(%disk, %layer, "a grant of the make of a disk that is gone is not agreed yet: its places are given back without it");
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let segments: Vec<(PoolVolumeName, u64)> = cluster
+        .held_here(&any)
+        .into_iter()
+        .filter(|place| own.contains(place))
+        .collect();
+    if segments.is_empty() {
+        return;
+    }
+    tracing::info!(%disk, %layer, places = segments.len(), "the make of a disk that is gone has ended: the places it was granted are given back");
+    cluster.register(Change::GivenBack {
+        layer: any,
+        segments,
+        by: cluster.node().clone(),
+    });
 }
 
 /// Gives back every place this worker holds for `layer`, which nothing
@@ -4718,6 +4746,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                     disk: disk.clone(),
                     meanwhile: crate::maker::meanwhile(&source),
                     short: std::sync::atomic::AtomicBool::new(false),
+                    granted: std::sync::Mutex::default(),
                 });
                 if hooks.meanwhile.is_some() {
                     hooks.waiting(hooks.meanwhile.clone());
@@ -4750,11 +4779,19 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                             && error.downcast_ref::<crate::maker::Unsettled>().is_none()
                     }
                 };
+                let any = crate::state::AnyLayer::Disk(layer.clone());
                 if settled {
-                    heard.wrote(&crate::state::AnyLayer::Disk(layer.clone()));
+                    heard.wrote(&any);
                 }
                 if cluster.rules() >= 9 && (gone || !wanted.load(Ordering::Acquire)) {
-                    give_back_unmade(cluster.as_ref(), &disk, &layer, settled).await;
+                    let own = std::mem::take(
+                        &mut *hooks
+                            .granted
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner),
+                    );
+                    let another = settled && heard.written_here().contains(&any);
+                    give_back_unmade(cluster.as_ref(), &disk, &layer, settled, &own, another).await;
                 } else {
                     cluster.register(match made {
                         Ok(made) => Change::DiskReady {
