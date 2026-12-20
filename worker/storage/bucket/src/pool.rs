@@ -34,37 +34,19 @@
 //!   After one such refusal in a segment, the segment's other fresh pieces
 //!   take their tag by a HEAD first.
 //!
-//! What remains: on a general purpose bucket a single-part object's tag is
-//! the MD5 of its bytes, so a request on tag T is taken by any writing of
-//! the same bytes. A log piece holds a batch descriptor, which carries the
-//! layer's tag and a sequence number, unless a full batch's descriptor sits
-//! in the block right before it (a batch is at most 4 MiB and one block); a
-//! segment's first piece holds its header (layer, ordinal, node). So a late
-//! request is taken by the new holder's writing of a log only where a whole
-//! 4 MiB of payload is the same in both lives, at the same place. The pieces
-//! of a layer of memory or of a point's state hold the pages and nothing
-//! else, and two machines of one image often have the same 4 MiB at the
-//! same offset: there it is common, not narrow. Then:
-//!
-//! - a late put on T writes its bytes over the new holder's;
-//! - a late delete on T removes them, and the piece reads as zeroes: in a
-//!   layer of memory, a woken machine with a range of its pages zeroed.
-//!
-//! Two sequences are left to that: a segment granted again without being
-//! deleted (a draining worker's, or a give-back never agreed), and the tries
-//! of an owner declared dead. A live worker's own deletes wait until none of
-//! its tries of a put or a delete of the segment's pieces can land
-//! ([`Objects::settled_by`]), and the segment is granted again only once its
-//! delete is told done, which covers its deleted segments. Each such request
-//! is bounded in time: it lands within a request's deadline after its last
-//! try, or not at all.
-//!
-//! It stands only where tags are by content, as the probe says at a pool's
-//! start, at warn: general purpose S3 with SSE-S3 or no encryption, and any
-//! other store the probe finds so. A bucket whose default encryption is
-//! SSE-KMS (with an S3 Bucket Key, to spare most of the KMS requests), and
-//! S3 Express One Zone, give each writing a tag of its own, and have none
-//! of it.
+//! Each object is a piece header and then the piece's bytes ([`HEADER`]):
+//! "VXP", the layout's byte, and twelve random bytes drawn by the writing
+//! that puts it whole; an append adds bytes at the end and leaves it. So no
+//! two writings of an object are the same bytes, and none has another's
+//! tag, on any store, whether it makes tags of the bytes (a general purpose
+//! bucket with SSE-S3 or none) or of each writing: a late put or delete on
+//! a tag is taken by that writing alone, never by a later writing of the
+//! same piece, even of the same bytes (common in layers of memory and
+//! state). A request is retried with the same body, so reading back to
+//! settle it finds the same writing as its own and any other as not. The
+//! layout is named by a marker under the prefix, read at open
+//! ([`crate::layout()`]): a pool of another layout, or one made by an earlier
+//! build whose objects had no header, is refused in words, not misread.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
@@ -72,7 +54,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(test)]
 use crate::memory::MemoryObjects;
-use crate::objects::{Condition, ETag, Failure, Objects, Read, Tried};
+use crate::objects::{Condition, ETag, Failure, Objects, Read, ReadAnswer, Tried};
 #[cfg(test)]
 use crate::probe::{Probed, probe};
 
@@ -109,6 +91,47 @@ pub struct Settings {
 
 /// One object's bytes, unless a pool volume says otherwise.
 pub const PIECE: u64 = 4 << 20;
+
+/// The bytes each object holds before its piece's own: "VXP", the layout's
+/// byte, and twelve random bytes drawn for the writing that put it whole.
+/// No two writings of an object are the same bytes, so none has another's
+/// tag, on any store: a request on a tag is taken by that writing alone.
+pub const HEADER: usize = 16;
+/// The layout of the objects of a pool volume: [`HEADER`] bytes, then the
+/// piece's.
+pub const LAYOUT: u8 = 1;
+const MAGIC: &[u8; 3] = b"VXP";
+
+/// Stamps `header` for a new whole writing.
+fn stamp(header: &mut [u8]) {
+    header[..3].copy_from_slice(MAGIC);
+    header[3] = LAYOUT;
+    if getrandom::fill(&mut header[4..HEADER]).is_err() {
+        // No randomness from the system: a count and the clock, which no
+        // two writings of this process share.
+        static WRITINGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let count = WRITINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos() as u64);
+        header[4..12].copy_from_slice(&(now ^ count.rotate_left(40)).to_le_bytes());
+        header[12..HEADER].copy_from_slice(&(std::process::id() ^ count as u32).to_le_bytes());
+    }
+}
+
+/// `piece`'s bytes as an object of this layout: a header of a new writing,
+/// then the bytes.
+pub fn object_of(piece: &[u8]) -> bytes::Bytes {
+    let mut object = vec![0; HEADER + piece.len()];
+    stamp(&mut object[..HEADER]);
+    object[HEADER..].copy_from_slice(piece);
+    bytes::Bytes::from(object)
+}
+
+/// Whether `object`'s first bytes are a header of this layout.
+pub fn of_layout(object: &[u8]) -> bool {
+    object.len() >= HEADER && object[..3] == MAGIC[..] && object[3] == LAYOUT
+}
 const REQUEST: Duration = Duration::from_secs(30);
 const PATIENCE: Duration = Duration::from_secs(150);
 const TAILS_KEPT: usize = 64;
@@ -135,6 +158,7 @@ impl Settings {
 /// A piece this worker writes: its bytes as far as written, and what the
 /// bucket last took of it.
 struct Piece {
+    /// [`HEADER`] bytes, then the piece's: an object's body as it is put.
     data: Vec<u8>,
     len: usize,
     etag: Option<ETag>,
@@ -163,8 +187,8 @@ impl Piece {
     /// The piece's bytes, wherever they are.
     fn bytes(&self) -> &[u8] {
         match &self.sent {
-            Some(sent) if self.data.is_empty() => sent,
-            _ => &self.data,
+            Some(sent) if self.data.is_empty() => &sent[HEADER..],
+            _ => &self.data[HEADER..],
         }
     }
 
@@ -622,7 +646,8 @@ impl BucketPool {
             let whole = self.inner.piece();
             let piece = state.pieces.get_mut(&id).expect("ensured");
             piece.own();
-            piece.data[within..within + len].copy_from_slice(&data[from..from + len]);
+            piece.data[HEADER + within..HEADER + within + len]
+                .copy_from_slice(&data[from..from + len]);
             piece.len = piece.len.max(within + len);
             piece.changed_from = piece.changed_from.min(within);
             piece.dirty = true;
@@ -879,7 +904,9 @@ impl Inner {
                 }),
             );
             match came.recv().unwrap_or(Err(Failure::Late)) {
-                Ok(head) => return Ok(head),
+                Ok(head) => {
+                    return Ok(head.map(|(len, etag)| (len.saturating_sub(HEADER as u64), etag)));
+                }
                 Err(Failure::Late | Failure::Throttled | Failure::Gone(_))
                     if first.elapsed() < self.settings.patience =>
                 {
@@ -901,7 +928,7 @@ impl Inner {
     fn filled(self: &Arc<Self>, id: u64) -> Result<(Vec<u8>, usize, Option<ETag>), BucketError> {
         for _ in 0..FILL_ROUNDS {
             let etag = match self.head(id)? {
-                None => return Ok((vec![0; self.piece()], 0, None)),
+                None => return Ok((vec![0; HEADER + self.piece()], 0, None)),
                 Some((_, etag)) => etag,
             };
             let (sent, came) = mpsc::channel();
@@ -946,7 +973,7 @@ impl Inner {
             // Its first write goes on there being none, but where another
             // fresh piece of its segment was found there, on the tag there.
             (true, _) => (
-                vec![0; self.piece()],
+                vec![0; HEADER + self.piece()],
                 0,
                 match occupied {
                     true => self.head(id)?.and_then(|(_, etag)| etag),
@@ -955,7 +982,7 @@ impl Inner {
             ),
             // Written whole: on the tag it had when let go, or one HEAD's.
             (false, true) => (
-                vec![0; self.piece()],
+                vec![0; HEADER + self.piece()],
                 0,
                 match kept {
                     Some(etag) => Some(etag),
@@ -1011,8 +1038,10 @@ impl Inner {
             && piece.put_len > 0
             && piece.changed_from >= piece.put_len
             && piece.len - piece.put_len >= BLOCK as usize;
+        // An append goes on at the object's end, after its header; a whole
+        // put is a new writing, with a header of its own.
         let (from, append) = match appended {
-            true => (piece.put_len, Some(piece.put_len as u64)),
+            true => (piece.put_len, Some((HEADER + piece.put_len) as u64)),
             false => (0, None),
         };
         piece.changed_from = usize::MAX;
@@ -1020,7 +1049,14 @@ impl Inner {
         let waiting = std::mem::take(&mut piece.waiting);
         piece.answering.extend(waiting);
         let whole = self.piece();
-        let data = match (from, piece.len == whole && piece.data.len() == whole) {
+        if append.is_none() {
+            piece.own();
+            stamp(&mut piece.data[..HEADER]);
+        }
+        let data = match (
+            from,
+            piece.len == whole && piece.data.len() == HEADER + whole,
+        ) {
             // A full piece put whole: its buffer is the put's body as it is,
             // and kept for reads until the piece is let go.
             (0, true) => {
@@ -1028,9 +1064,10 @@ impl Inner {
                 piece.sent = Some(body.clone());
                 body
             }
+            (0, false) => bytes::Bytes::copy_from_slice(&piece.data[..HEADER + piece.len]),
             _ => {
                 piece.own();
-                bytes::Bytes::copy_from_slice(&piece.data[from..piece.len])
+                bytes::Bytes::copy_from_slice(&piece.data[HEADER + from..HEADER + piece.len])
             }
         };
         state.putting += 1;
@@ -1140,9 +1177,10 @@ impl Inner {
                 return unanswered(self, put, why);
             };
             piece.own();
+            stamp(&mut piece.data[..HEADER]);
             Put {
                 id: put.id,
-                data: bytes::Bytes::copy_from_slice(&piece.data[..piece.len]),
+                data: bytes::Bytes::copy_from_slice(&piece.data[..HEADER + piece.len]),
                 condition: match etag {
                     Some(etag) => Condition::IfMatch(etag),
                     None => Condition::IfAbsent,
@@ -1222,7 +1260,10 @@ impl Inner {
         let (clean, refusal) = match written {
             Ok(etag) => {
                 piece.etag = Some(etag);
-                piece.put_len = put.append.map_or(0, |offset| offset as usize) + put.data.len();
+                piece.put_len = match put.append {
+                    Some(offset) => offset as usize - HEADER + put.data.len(),
+                    None => put.data.len() - HEADER,
+                };
                 (!piece.dirty, None)
             }
             // An append the store would not take (too many parts, or no
@@ -1355,9 +1396,10 @@ impl Inner {
         let again = Arc::clone(inner);
         let len = into.len();
         let asked = key.clone();
+        // The piece's bytes are after the object's header.
         inner.objects.read(
             &asked,
-            from,
+            HEADER as u64 + from,
             into,
             by,
             Box::new(move |read| match read {
@@ -1399,53 +1441,60 @@ impl Inner {
         }
     }
 
-    /// Bytes of piece `id` from its start, of the writing `tag` names: none
-    /// when the object is another writing now. Without a tag, or where the
-    /// store reads on none, whatever writing is there.
+    /// Piece `id`'s object whole, its header first, of the writing `tag`
+    /// names, and how many of the piece's bytes it holds: none when the
+    /// object is another writing now. Without a tag, or where the store
+    /// reads on none, whatever writing is there. An object without a header
+    /// of this layout is refused: no pool made by an earlier build is read.
     fn fetch_on(inner: &Arc<Self>, id: u64, tag: Option<ETag>, first: Instant, done: OnTagDone) {
-        let Some(tag) = tag else {
-            return Inner::fetch_counted(
-                inner,
-                id,
-                0,
-                vec![0; inner.piece()],
-                first,
-                Box::new(move |read| done(read.map(Some))),
-            );
-        };
         let key = inner.key(id);
         let by = Instant::now() + inner.settings.request;
         let again = Arc::clone(inner);
-        let len = inner.piece();
+        let len = HEADER + inner.piece();
         let asked = key.clone();
-        inner.objects.read_if(
-            &asked,
-            0,
-            vec![0; len],
-            tag.clone(),
-            by,
-            Box::new(move |read| match read {
-                Ok((mut into, Read::Bytes(got))) => {
-                    let got = got.min(len);
-                    into[got..].fill(0);
-                    done(Ok(Some((into, got))));
+        let tagged = tag.is_some();
+        let asking = tag.clone();
+        let answer: ReadAnswer = Box::new(move |read| match read {
+            Ok((mut into, Read::Bytes(got))) => {
+                let got = got.min(len);
+                if !of_layout(&into[..got]) {
+                    return done(Err(BucketError(format!(
+                        "{key} has no piece header of layout {LAYOUT}: it was not written by a pool of this layout (a pool made by an earlier build, whose objects had none, is not read)"
+                    ))));
                 }
-                // Gone since its HEAD: another writing than the tag's.
-                Ok((_, Read::Absent)) | Err(Failure::Refused) => done(Ok(None)),
-                Err(Failure::Denied(_)) => Inner::fetch_on(&again, id, None, first, done),
-                Err(Failure::Late | Failure::Throttled | Failure::Gone(_))
-                    if first.elapsed() < again.settings.patience =>
-                {
-                    std::thread::spawn(move || {
-                        std::thread::sleep(AGAIN_AFTER);
-                        Inner::fetch_on(&again, id, Some(tag), first, done);
-                    });
+                into[got..].fill(0);
+                done(Ok(Some((into, got - HEADER))));
+            }
+            // None there: a piece never written, unless its HEAD named a
+            // writing, which is gone since.
+            Ok((mut into, Read::Absent)) => match tagged {
+                true => done(Ok(None)),
+                false => {
+                    into.fill(0);
+                    done(Ok(Some((into, 0))))
                 }
-                Err(failure) => done(Err(BucketError(format!(
-                    "the bucket did not give {key}: {failure}"
-                )))),
-            }),
-        );
+            },
+            // Another writing than the tag's.
+            Err(Failure::Refused) => done(Ok(None)),
+            Err(Failure::Denied(_)) if tagged => Inner::fetch_on(&again, id, None, first, done),
+            Err(Failure::Late | Failure::Throttled | Failure::Gone(_))
+                if first.elapsed() < again.settings.patience =>
+            {
+                std::thread::spawn(move || {
+                    std::thread::sleep(AGAIN_AFTER);
+                    Inner::fetch_on(&again, id, tag, first, done);
+                });
+            }
+            Err(failure) => done(Err(BucketError(format!(
+                "the bucket did not give {key}: {failure}"
+            )))),
+        });
+        match asking {
+            Some(tag) => inner
+                .objects
+                .read_if(&asked, 0, vec![0; len], tag, by, answer),
+            None => inner.objects.read(&asked, 0, vec![0; len], by, answer),
+        }
     }
 }
 

@@ -9,6 +9,7 @@ publish.workspace = true
 base64.workspace = true
 bytes.workspace = true
 crc32c.workspace = true
+getrandom.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 http.workspace = true
 http-body-util.workspace = true

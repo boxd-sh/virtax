@@ -31,6 +31,8 @@ pub struct MemoryObjects {
     deletes_on_any_tag: bool,
     /// Whether it appends, as a directory bucket does.
     appending: bool,
+    /// Whether a writing's tag is drawn from its bytes alone.
+    tags_by_content: bool,
     /// While set, every request fails as a store that cannot be reached.
     broken: AtomicBool,
     requests: AtomicU64,
@@ -56,11 +58,26 @@ pub struct MemoryObjects {
     heads_failing: AtomicU64,
 }
 
+/// The tag of a new writing of `data`: its own, or one drawn from its bytes
+/// alone, as a general purpose bucket's is with SSE-S3 or none.
+fn tag_of(writings: &AtomicU64, by_content: bool, data: &[u8]) -> ETag {
+    match by_content {
+        true => {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            data.hash(&mut hasher);
+            ETag(format!("\"c{:016x}\"", hasher.finish()))
+        }
+        false => ETag(format!("\"{}\"", writings.fetch_add(1, Ordering::Relaxed))),
+    }
+}
+
 /// A write as the store applies it, when it does: on its condition then.
 #[allow(clippy::too_many_arguments)]
 fn applied(
     kept: &Mutex<HashMap<String, (bytes::Bytes, ETag)>>,
     writings: &AtomicU64,
+    by_content: bool,
     ignores_conditions: bool,
     refuses_if_match: bool,
     key: &str,
@@ -80,7 +97,7 @@ fn applied(
             });
     match allowed {
         true => {
-            let etag = ETag(format!("\"{}\"", writings.fetch_add(1, Ordering::Relaxed)));
+            let etag = tag_of(writings, by_content, &data);
             kept.insert(key.to_owned(), (data, etag.clone()));
             Some(etag)
         }
@@ -135,6 +152,20 @@ impl MemoryObjects {
             ignores_conditions: true,
             ..Self::default()
         }
+    }
+
+    /// A store whose tags are drawn from an object's bytes, as a general
+    /// purpose bucket's are with SSE-S3 or no encryption.
+    pub fn tagging_by_content() -> Self {
+        Self {
+            tags_by_content: true,
+            ..Self::default()
+        }
+    }
+
+    /// The tag of the object `key`'s writing.
+    pub fn tag(&self, key: &str) -> Option<ETag> {
+        self.lock().get(key).map(|(_, etag)| etag.clone())
     }
 
     /// A store that appends at an object's size, as a directory bucket does.
@@ -192,13 +223,14 @@ impl MemoryObjects {
         self.read_bytes.load(Ordering::Relaxed)
     }
 
-    /// Writes `data` as the object `key` right after the next HEAD of it,
+    /// Writes `piece` as the object `key`, with a header of its own, right
+    /// after the next HEAD of it,
     /// as another writer would between that HEAD and the GET after.
-    pub fn write_after_next_head(&self, key: &str, data: bytes::Bytes) {
+    pub fn write_after_next_head(&self, key: &str, piece: bytes::Bytes) {
         self.after_head
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push((key.to_owned(), data));
+            .push((key.to_owned(), crate::pool::object_of(&piece)));
     }
 
     /// Fails the next `count` HEADs, as a store out of reach for them.
@@ -222,10 +254,7 @@ impl MemoryObjects {
 
     /// Keeps `data` as the object `key`, as another writer would.
     pub fn put(&self, key: &str, data: bytes::Bytes) {
-        let etag = ETag(format!(
-            "\"{}\"",
-            self.writings.fetch_add(1, Ordering::Relaxed)
-        ));
+        let etag = tag_of(&self.writings, self.tags_by_content, &data);
         self.lock().insert(key.to_owned(), (data, etag));
     }
 
@@ -244,6 +273,23 @@ impl MemoryObjects {
     /// The object `key` as kept, if any.
     pub fn get(&self, key: &str) -> Option<bytes::Bytes> {
         self.lock().get(key).map(|(data, _)| data.clone())
+    }
+
+    /// The piece the object `key` holds: its header checked, and left out.
+    ///
+    /// # Panics
+    ///
+    /// When the object has no header of the pool's layout.
+    pub fn piece(&self, key: &str) -> Option<bytes::Bytes> {
+        let object = self.get(key)?;
+        assert!(crate::pool::of_layout(&object), "{key} has no piece header");
+        Some(object.slice(crate::pool::HEADER..))
+    }
+
+    /// Keeps `piece` as the object `key`, with a header of its own, as
+    /// another writer of a pool would.
+    pub fn put_piece(&self, key: &str, piece: impl AsRef<[u8]>) {
+        self.put(key, crate::pool::object_of(piece.as_ref()));
     }
 
     /// Every key kept, in order.
@@ -325,6 +371,24 @@ impl MemoryObjects {
 }
 
 impl Objects for MemoryObjects {
+    fn list(&self, prefix: &str, by: Instant, done: crate::objects::ListAnswer) {
+        if self.broken.load(Ordering::Relaxed) {
+            return done(Err(Failure::Gone(String::from("broken on purpose"))));
+        }
+        let keys: Vec<String> = self
+            .keys()
+            .into_iter()
+            .filter(|key| key.starts_with(prefix))
+            .take(1000)
+            .collect();
+        self.later(by, move |in_time| {
+            done(match in_time {
+                true => Ok(keys),
+                false => Err(Failure::Late),
+            });
+        });
+    }
+
     fn read_if(
         &self,
         key: &str,
@@ -390,10 +454,11 @@ impl Objects for MemoryObjects {
                 key.to_owned(),
             );
             let (ignores, refuses) = (self.ignores_conditions, self.refuses_if_match);
+            let by_content = self.tags_by_content;
             std::thread::spawn(move || {
                 std::thread::sleep(at.saturating_duration_since(Instant::now()));
                 let _ = applied(
-                    &kept, &writings, ignores, refuses, &key, data, &condition, tried,
+                    &kept, &writings, by_content, ignores, refuses, &key, data, &condition, tried,
                 );
             });
             return done(Err(Failure::Late));
@@ -401,6 +466,7 @@ impl Objects for MemoryObjects {
         let written = applied(
             &self.kept,
             &self.writings,
+            self.tags_by_content,
             self.ignores_conditions,
             self.refuses_if_match,
             key,
@@ -566,6 +632,10 @@ impl Objects for MemoryObjects {
 /// So that one store can serve several pool volumes and be looked at from a
 /// test that holds it.
 impl Objects for Arc<MemoryObjects> {
+    fn list(&self, prefix: &str, by: Instant, done: crate::objects::ListAnswer) {
+        (**self).list(prefix, by, done);
+    }
+
     fn read(&self, key: &str, from: u64, into: Vec<u8>, by: Instant, done: ReadAnswer) {
         (**self).read(key, from, into, by, done);
     }

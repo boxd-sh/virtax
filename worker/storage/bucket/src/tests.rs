@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::*;
 
@@ -80,7 +80,7 @@ fn a_full_piece_is_put_at_once_and_a_tail_only_at_a_flush() {
     pool.write(0, &pattern(1, 4 * MIB as usize)).unwrap();
     pool.write(4 * MIB, &pattern(2, 4096)).unwrap();
     let waited = Instant::now();
-    while objects.get("cluster/pool-a/00000000/00").is_none() {
+    while objects.piece("cluster/pool-a/00000000/00").is_none() {
         assert!(
             waited.elapsed() < Duration::from_secs(5),
             "a full piece is put"
@@ -88,13 +88,13 @@ fn a_full_piece_is_put_at_once_and_a_tail_only_at_a_flush() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(
-        objects.get("cluster/pool-a/00000000/01").is_none(),
+        objects.piece("cluster/pool-a/00000000/01").is_none(),
         "a tail waits for a flush"
     );
     pool.flush().unwrap();
     assert_eq!(
         objects
-            .get("cluster/pool-a/00000000/01")
+            .piece("cluster/pool-a/00000000/01")
             .map(|tail| tail.len()),
         Some(4096),
         "a tail is put as far as written"
@@ -109,7 +109,7 @@ fn a_tail_written_again_grows_and_is_fenced_once_another_worker_writes_it() {
     pool.flush().unwrap();
     pool.write(4096, &pattern(2, 4096)).unwrap();
     pool.flush().unwrap();
-    let tail = objects.get("cluster/pool-a/00000000/00").unwrap();
+    let tail = objects.piece("cluster/pool-a/00000000/00").unwrap();
     assert_eq!(tail.len(), 8192);
     assert_eq!(&tail[4096..], &pattern(2, 4096)[..]);
 
@@ -122,7 +122,7 @@ fn a_tail_written_again_grows_and_is_fenced_once_another_worker_writes_it() {
         .expect_err("the tail is not this worker's writing any more");
     assert!(fenced.0.contains("another worker wrote it"), "{fenced}");
     assert_eq!(
-        &objects.get("cluster/pool-a/00000000/00").unwrap()[8192..],
+        &objects.piece("cluster/pool-a/00000000/00").unwrap()[8192..],
         &pattern(9, 4096)[..],
         "the other worker's writing stands"
     );
@@ -153,7 +153,7 @@ fn a_tail_grown_is_appended_to_where_the_store_appends() {
         2,
         "the first writing whole, the two after appended"
     );
-    assert_eq!(differs(&objects.get(TAIL).unwrap(), &expected), None);
+    assert_eq!(differs(&objects.piece(TAIL).unwrap(), &expected), None);
 }
 
 #[test]
@@ -172,7 +172,7 @@ fn a_tail_appended_to_is_fenced_once_another_worker_writes_it() {
         .flush()
         .expect_err("the tail is not this worker's writing any more");
     assert!(fenced.0.contains("another worker wrote it"), "{fenced}");
-    assert_eq!(&objects.get(TAIL).unwrap()[8192..], &pattern(9, 4096)[..]);
+    assert_eq!(&objects.piece(TAIL).unwrap()[8192..], &pattern(9, 4096)[..]);
 }
 
 #[test]
@@ -190,7 +190,7 @@ fn a_tail_written_below_what_the_bucket_has_is_put_whole() {
     );
     let mut expected = pattern(1, 4096);
     expected.extend_from_slice(&pattern(2, 8192));
-    assert_eq!(differs(&objects.get(TAIL).unwrap(), &expected), None);
+    assert_eq!(differs(&objects.piece(TAIL).unwrap(), &expected), None);
 }
 
 /// A store that says it appends and then will not, as one whose object has
@@ -246,7 +246,7 @@ fn an_append_the_store_will_not_take_is_put_whole_and_fails_nothing() {
     pool.flush().expect("the whole piece is put in its place");
     let mut expected = pattern(1, 4096);
     expected.extend_from_slice(&pattern(2, 4096));
-    assert_eq!(differs(&objects.get(TAIL).unwrap(), &expected), None);
+    assert_eq!(differs(&objects.piece(TAIL).unwrap(), &expected), None);
 }
 
 #[test]
@@ -259,7 +259,7 @@ fn a_worker_started_again_goes_on_from_the_tail_the_bucket_has() {
     let again = pool(&objects);
     again.write(12288, &pattern(2, 4096)).unwrap();
     again.flush().unwrap();
-    let tail = objects.get("cluster/pool-a/00000000/00").unwrap();
+    let tail = objects.piece("cluster/pool-a/00000000/00").unwrap();
     assert_eq!(
         &tail[..12288],
         &pattern(1, 12288)[..],
@@ -404,7 +404,7 @@ fn a_segment_written_since_it_was_given_back_is_never_deleted() {
     assert_eq!(objects.requests(), requests, "nothing asked");
     assert_eq!(
         differs(
-            &objects.get("cluster/pool-a/00000001/00").unwrap(),
+            &objects.piece("cluster/pool-a/00000001/00").unwrap(),
             &written
         ),
         None,
@@ -452,7 +452,7 @@ fn a_write_into_a_segment_being_deleted_reads_nothing_of_it_and_is_put_after_the
         "a full piece is not put while the delete is on its way"
     );
     assert_ne!(
-        objects.get("cluster/pool-a/00000001/00").as_deref(),
+        objects.piece("cluster/pool-a/00000001/00").as_deref(),
         Some(&full[..]),
         "nothing put yet"
     );
@@ -465,12 +465,12 @@ fn a_write_into_a_segment_being_deleted_reads_nothing_of_it_and_is_put_after_the
     );
     pool.flush().unwrap();
     assert_eq!(
-        differs(&objects.get("cluster/pool-a/00000001/00").unwrap(), &full),
+        differs(&objects.piece("cluster/pool-a/00000001/00").unwrap(), &full),
         None
     );
     assert_eq!(
         objects
-            .get("cluster/pool-a/00000001/01")
+            .piece("cluster/pool-a/00000001/01")
             .map(|piece| piece.to_vec()),
         Some(tail),
         "the tail holds only what was written after"
@@ -501,7 +501,7 @@ fn a_give_back_forgets_the_tail_it_held_and_answers_its_waiting_writes() {
     pool.flush().unwrap();
     assert_eq!(
         objects
-            .get("cluster/pool-a/00000000/00")
+            .piece("cluster/pool-a/00000000/00")
             .map(|tail| tail.len()),
         Some(4096),
         "what it held of the segment given back is not put after"
@@ -517,7 +517,7 @@ fn a_tail_grown_by_less_than_a_block_is_written_whole_not_appended() {
     pool.write(4096, &pattern(2, 512)).unwrap();
     pool.flush().unwrap();
     assert_eq!(objects.appended(), 0, "less than a block is not appended");
-    assert_eq!(objects.get(TAIL).unwrap().len(), 4096 + 512);
+    assert_eq!(objects.piece(TAIL).unwrap().len(), 4096 + 512);
 }
 
 #[test]
@@ -536,7 +536,7 @@ fn a_piece_grown_a_block_at_a_time_stays_well_within_the_stores_parts() {
         "the first writing whole, every block after appended"
     );
     assert!(objects.appended() < 10_000);
-    assert_eq!(objects.get(TAIL).unwrap().len() as u64, PIECE);
+    assert_eq!(objects.piece(TAIL).unwrap().len() as u64, PIECE);
 }
 
 #[test]
@@ -579,7 +579,7 @@ fn a_write_that_fills_a_piece_is_answered_when_its_put_is_and_one_that_does_not_
     );
     assert_eq!(
         objects
-            .get("cluster/pool-a/00000000/00")
+            .piece("cluster/pool-a/00000000/00")
             .map(|piece| piece.len() as u64),
         Some(4 * MIB)
     );
@@ -608,7 +608,7 @@ fn a_full_piece_handed_to_its_put_reads_as_written_and_takes_a_write_after() {
     came.recv().unwrap().unwrap();
     pool.write(0, &pattern(9, 4096)).unwrap();
     pool.flush().unwrap();
-    let kept = objects.get("cluster/pool-a/00000000/00").unwrap();
+    let kept = objects.piece("cluster/pool-a/00000000/00").unwrap();
     assert_eq!(differs(&kept[..4096], &pattern(9, 4096)), None);
     assert_eq!(differs(&kept[4096..], &written[4096..]), None);
 }
@@ -625,7 +625,7 @@ fn a_first_write_into_a_fresh_segment_reads_nothing_from_the_bucket() {
     let pool = pool(&objects);
     pool.held_by(holding());
     // What a delete did not reach, left in a segment granted again.
-    objects.put(
+    objects.put_piece(
         "cluster/pool-a/00000001/00",
         bytes::Bytes::from(vec![7u8; 8192]),
     );
@@ -634,7 +634,7 @@ fn a_first_write_into_a_fresh_segment_reads_nothing_from_the_bucket() {
     pool.write(SEGMENT + 4096, &pattern(1, 4096)).unwrap();
     assert_eq!(objects.requests(), asked, "nothing read before the write");
     pool.flush().unwrap();
-    let kept = objects.get("cluster/pool-a/00000001/00").unwrap();
+    let kept = objects.piece("cluster/pool-a/00000001/00").unwrap();
     assert_eq!(kept.len(), 8192);
     assert!(
         kept[..4096].iter().all(|byte| *byte == 0),
@@ -642,7 +642,7 @@ fn a_first_write_into_a_fresh_segment_reads_nothing_from_the_bucket() {
     );
     // A piece this worker does not hold, that the bucket does, not fresh:
     // read first, and what it holds kept around the write.
-    objects.put(
+    objects.put_piece(
         "cluster/pool-a/00000002/00",
         bytes::Bytes::from(vec![5u8; 12288]),
     );
@@ -650,7 +650,7 @@ fn a_first_write_into_a_fresh_segment_reads_nothing_from_the_bucket() {
     pool.write(2 * SEGMENT + 4096, &pattern(2, 4096)).unwrap();
     assert_eq!(objects.gets(), asked + 1, "a piece not fresh is read first");
     pool.flush().unwrap();
-    let kept = objects.get("cluster/pool-a/00000002/00").unwrap();
+    let kept = objects.piece("cluster/pool-a/00000002/00").unwrap();
     assert!(kept[..4096].iter().all(|byte| *byte == 5));
     assert_eq!(differs(&kept[4096..8192], &pattern(2, 4096)), None);
     assert!(kept[8192..].iter().all(|byte| *byte == 5));
@@ -671,7 +671,7 @@ fn a_put_the_store_took_but_answered_late_does_not_fence_the_pool() {
     pool.flush().expect("its own writing does not fence it");
     pool.write(8192, &pattern(3, 4096)).unwrap();
     pool.flush().expect("it goes on from the tag it settled");
-    let tail = objects.get("cluster/pool-a/00000000/00").unwrap();
+    let tail = objects.piece("cluster/pool-a/00000000/00").unwrap();
     assert_eq!(tail.len(), 12288);
     assert_eq!(differs(&tail[4096..8192], &pattern(2, 4096)), None);
     assert_eq!(differs(&tail[8192..], &pattern(3, 4096)), None);
@@ -695,7 +695,7 @@ fn a_worker_started_again_is_refused_at_its_first_put_over_a_tail_changed_meanwh
     assert!(fenced.0.contains("another worker wrote it"), "{fenced}");
     assert_eq!(
         differs(
-            &objects.get("cluster/pool-a/00000000/00").unwrap()[4096..],
+            &objects.piece("cluster/pool-a/00000000/00").unwrap()[4096..],
             &pattern(9, 4096)
         ),
         None,
@@ -819,7 +819,7 @@ fn a_piece_filled_again_while_its_put_is_on_its_way_is_put_again_without_a_flush
     assert_eq!(answered, [1, 2]);
     assert_eq!(
         differs(
-            &objects.get("cluster/pool-a/00000000/00").unwrap(),
+            &objects.piece("cluster/pool-a/00000000/00").unwrap(),
             &pattern(2, (4 * MIB) as usize)
         ),
         None,
@@ -895,7 +895,7 @@ fn a_worker_that_let_go_writes_a_tail_again_on_what_another_worker_wrote() {
     first
         .flush()
         .expect("not fenced: it let go, and wrote on what is there");
-    let tail = objects.get("cluster/pool-a/00000000/00").unwrap();
+    let tail = objects.piece("cluster/pool-a/00000000/00").unwrap();
     assert_eq!(differs(&tail[..4096], &pattern(1, 4096)), None);
     assert_eq!(
         differs(&tail[4096..8192], &pattern(2, 4096)),
@@ -915,7 +915,7 @@ fn a_piece_let_go_between_its_holding_and_its_write_is_held_again() {
     pool.between_ensure_and_write(move || letting_go.forget(0, SEGMENT));
     pool.write(8192, &pattern(2, 4096)).unwrap();
     pool.flush().unwrap();
-    let tail = objects.get("cluster/pool-a/00000000/00").unwrap();
+    let tail = objects.piece("cluster/pool-a/00000000/00").unwrap();
     assert_eq!(
         differs(&tail[..8192], &pattern(1, 8192)),
         None,
@@ -931,7 +931,7 @@ fn a_piece_let_go_between_its_holding_and_its_write_is_held_again() {
 #[test]
 fn a_fresh_piece_let_go_before_its_write_is_held_empty_again() {
     let objects = Arc::new(MemoryObjects::default());
-    objects.put(
+    objects.put_piece(
         "cluster/pool-a/00000001/00",
         bytes::Bytes::from(pattern(7, 4 * MIB as usize)),
     );
@@ -946,7 +946,7 @@ fn a_fresh_piece_let_go_before_its_write_is_held_empty_again() {
     assert_eq!(objects.gets(), gets, "nothing of the bucket is read");
     assert_eq!(
         objects
-            .get("cluster/pool-a/00000001/00")
+            .piece("cluster/pool-a/00000001/00")
             .map(|piece| piece.len()),
         Some(4096),
         "only what was written"
@@ -968,7 +968,7 @@ fn a_segment_granted_again_before_its_delete_landed_reads_nothing_of_its_life_be
     assert!(pool.give_back(0, SEGMENT).unwrap());
     assert_eq!(
         objects
-            .get("cluster/pool-a/00000000/00")
+            .piece("cluster/pool-a/00000000/00")
             .map(|piece| piece.len()),
         Some(282_624),
         "the life before is still in the bucket: no delete landed"
@@ -1004,7 +1004,7 @@ fn a_copy_held_of_a_segments_life_before_is_let_go_when_it_is_granted_again() {
     pool.flush().unwrap();
     assert_eq!(
         objects
-            .get("cluster/pool-a/00000000/00")
+            .piece("cluster/pool-a/00000000/00")
             .map(|piece| piece.len()),
         Some(4096),
         "only the new life's bytes"
@@ -1028,7 +1028,7 @@ fn a_grant_let_go_of_is_continued_from_what_another_worker_wrote_when_it_comes_b
     other.flush().unwrap();
     first.write(4 * MIB + 8192, &pattern(3, 4096)).unwrap();
     first.flush().unwrap();
-    let piece = objects.get("cluster/pool-a/00000000/01").unwrap();
+    let piece = objects.piece("cluster/pool-a/00000000/01").unwrap();
     assert_eq!(
         differs(&piece[..8192], &theirs),
         None,
@@ -1060,7 +1060,7 @@ fn a_pools_failed_answers_are_counted_by_kind() {
         (failed.late, failed.throttled, failed.refused, failed.denied),
         (0, 0, 0, 0)
     );
-    objects.put("p/00000000/00", bytes::Bytes::from(pattern(9, 4096)));
+    objects.put_piece("p/00000000/00", bytes::Bytes::from(pattern(9, 4096)));
     pool.write(4096, &pattern(2, 4096)).unwrap();
     pool.flush().expect_err("another writing is there");
     assert_eq!(pool.counts().failed.refused, 1, "the fence's refusal");
@@ -1074,7 +1074,7 @@ fn a_delete_that_lands_late_does_not_undo_the_writing_after_it() {
     let objects = Arc::new(MemoryObjects::default());
     let pool = self::pool(&objects);
     let piece = usize::try_from(PIECE).expect("fits");
-    objects.put(
+    objects.put_piece(
         "cluster/pool-a/00000001/00",
         bytes::Bytes::from(pattern(9, piece)),
     );
@@ -1092,7 +1092,7 @@ fn a_delete_that_lands_late_does_not_undo_the_writing_after_it() {
     assert_eq!(deleting.join().expect("deleted"), Ok(true));
     std::thread::sleep(Duration::from_millis(1700));
     let kept = objects
-        .get("cluster/pool-a/00000001/00")
+        .piece("cluster/pool-a/00000001/00")
         .expect("the writing after the delete stands");
     assert_eq!(differs(&kept, &pattern(3, piece)), None);
 }
@@ -1150,7 +1150,7 @@ fn a_delete_that_lands_late_is_refused_by_its_tag() {
     let settings = Settings::new("cluster/pool-a", 4 * SEGMENT, SEGMENT);
     let pool = BucketPool::new(Arc::new(Unsettled(Arc::clone(&objects))), settings);
     let piece = usize::try_from(PIECE).expect("fits");
-    objects.put(
+    objects.put_piece(
         "cluster/pool-a/00000001/00",
         bytes::Bytes::from(pattern(9, piece)),
     );
@@ -1158,7 +1158,7 @@ fn a_delete_that_lands_late_is_refused_by_its_tag() {
     objects.land_late(1, Duration::from_millis(1500));
     assert_eq!(pool.delete(SEGMENT, SEGMENT), Ok(true));
     assert_eq!(
-        objects.get("cluster/pool-a/00000001/00"),
+        objects.piece("cluster/pool-a/00000001/00"),
         None,
         "deleted on asking again"
     );
@@ -1168,7 +1168,7 @@ fn a_delete_that_lands_late_is_refused_by_its_tag() {
     pool.flush().expect("flushed");
     std::thread::sleep(Duration::from_millis(1700));
     let kept = objects
-        .get("cluster/pool-a/00000001/00")
+        .piece("cluster/pool-a/00000001/00")
         .expect("the writing after the delete stands");
     assert_eq!(differs(&kept, &pattern(3, piece)), None);
 }
@@ -1222,14 +1222,14 @@ fn a_piece_written_again_between_its_head_and_its_get_is_read_again() {
     let pool = pool(&objects);
     let piece = usize::try_from(MIB * 4).expect("fits");
     let key = "cluster/pool-a/00000000/00";
-    objects.put(key, bytes::Bytes::from(pattern(1, piece)));
+    objects.put_piece(key, bytes::Bytes::from(pattern(1, piece)));
     objects.write_after_next_head(key, bytes::Bytes::from(pattern(2, piece)));
     let small = pattern(3, 4096);
     pool.write(8192, &small).expect("written");
     pool.flush().expect("flushed, not fenced");
     let mut wanted = pattern(2, piece);
     wanted[8192..8192 + small.len()].copy_from_slice(&small);
-    let kept = objects.get(key).expect("the piece");
+    let kept = objects.piece(key).expect("the piece");
     assert_eq!(
         differs(&kept, &wanted),
         None,
@@ -1246,7 +1246,7 @@ fn a_life_before_not_deleted_is_written_over_on_its_tag_by_the_holder() {
     let objects = Arc::new(MemoryObjects::default());
     let piece = usize::try_from(PIECE).expect("fits");
     for at in ["00", "01"] {
-        objects.put(
+        objects.put_piece(
             &format!("cluster/pool-a/00000001/{at}"),
             bytes::Bytes::from(pattern(9, piece)),
         );
@@ -1260,7 +1260,7 @@ fn a_life_before_not_deleted_is_written_over_on_its_tag_by_the_holder() {
     pool.flush().expect("flushed, not fenced");
     assert_eq!(
         differs(
-            &objects.get("cluster/pool-a/00000001/00").expect("there"),
+            &objects.piece("cluster/pool-a/00000001/00").expect("there"),
             &pattern(1, piece)
         ),
         None
@@ -1269,7 +1269,7 @@ fn a_life_before_not_deleted_is_written_over_on_its_tag_by_the_holder() {
     second.resize(piece, 0);
     assert_eq!(
         differs(
-            &objects.get("cluster/pool-a/00000001/01").expect("there"),
+            &objects.piece("cluster/pool-a/00000001/01").expect("there"),
             &second[..4096]
         ),
         None
@@ -1294,7 +1294,7 @@ fn a_put_refused_where_this_worker_is_not_known_to_hold_the_place_writes_nothing
         let objects = Arc::new(MemoryObjects::default());
         let piece = usize::try_from(PIECE).expect("fits");
         let key = "cluster/pool-a/00000001/00";
-        objects.put(key, bytes::Bytes::from(pattern(9, piece)));
+        objects.put_piece(key, bytes::Bytes::from(pattern(9, piece)));
         let mut settings = Settings::new("cluster/pool-a", 4 * SEGMENT, SEGMENT);
         settings.patience = Duration::from_millis(300);
         let pool = BucketPool::new(Arc::new(Arc::clone(&objects)), settings);
@@ -1305,7 +1305,7 @@ fn a_put_refused_where_this_worker_is_not_known_to_hold_the_place_writes_nothing
         let written = pool.write(SEGMENT, &pattern(1, piece));
         assert!(written.is_err(), "{holder:?}: {written:?}");
         assert_eq!(
-            differs(&objects.get(key).expect("there"), &pattern(9, piece)),
+            differs(&objects.piece(key).expect("there"), &pattern(9, piece)),
             None,
             "{holder:?}: the other writing stands"
         );
@@ -1340,7 +1340,7 @@ fn a_first_put_landing_late_after_the_next_holder_wrote_is_refused() {
     assert_eq!(
         differs(
             &objects
-                .get("cluster/pool-a/00000000/00")
+                .piece("cluster/pool-a/00000000/00")
                 .expect("the piece"),
             &pattern(2, piece)
         ),
@@ -1365,7 +1365,7 @@ fn a_piece_let_go_is_written_again_on_the_tag_it_kept() {
     assert_eq!(objects.requests() - asked, 1, "the put alone");
     assert_eq!(
         differs(
-            &objects.get("cluster/pool-a/00000000/00").expect("there"),
+            &objects.piece("cluster/pool-a/00000000/00").expect("there"),
             &pattern(2, piece)
         ),
         None
@@ -1416,7 +1416,7 @@ fn a_put_refused_round_after_round_fails_the_flush_and_fences_only_who_lost() {
         .and_then(|()| holder.flush())
         .expect("not fenced: a later flush writes over");
     assert_eq!(
-        differs(&objects.get(key).expect("there"), &pattern(2, piece)),
+        differs(&objects.piece(key).expect("there"), &pattern(2, piece)),
         None
     );
     let fenced = deposed
@@ -1429,7 +1429,7 @@ fn a_put_refused_round_after_round_fails_the_flush_and_fences_only_who_lost() {
         "the deposed writer is fenced: {fenced:?}"
     );
     assert_eq!(
-        differs(&objects.get(key).expect("there"), &pattern(2, piece)),
+        differs(&objects.piece(key).expect("there"), &pattern(2, piece)),
         None,
         "the holder's bytes stay"
     );
@@ -1445,7 +1445,7 @@ fn a_put_refused_while_its_head_fails_is_not_fenced() {
     let key = "cluster/pool-a/00000000/00";
     for heads in [1, 1000] {
         let objects = Arc::new(MemoryObjects::default());
-        objects.put(key, bytes::Bytes::from(pattern(9, piece)));
+        objects.put_piece(key, bytes::Bytes::from(pattern(9, piece)));
         let mut settings = Settings::new("cluster/pool-a", 4 * SEGMENT, SEGMENT);
         settings.patience = Duration::from_millis(1500);
         let pool = BucketPool::new(Arc::new(Arc::clone(&objects)), settings);
@@ -1472,7 +1472,7 @@ fn a_put_refused_while_its_head_fails_is_not_fenced() {
             }
         }
         assert_eq!(
-            differs(&objects.get(key).expect("there"), &pattern(1, piece)),
+            differs(&objects.piece(key).expect("there"), &pattern(1, piece)),
             None,
             "{heads} HEADs failed"
         );
@@ -1519,7 +1519,7 @@ fn a_late_first_put_of_a_life_before_never_outlives_the_next_holders_write() {
             if lands_first {
                 std::thread::sleep(landed);
                 assert_eq!(
-                    differs(&objects.get(key).expect("landed"), &pattern(1, piece)),
+                    differs(&objects.piece(key).expect("landed"), &pattern(1, piece)),
                     None,
                     "the late try landed on no object"
                 );
@@ -1531,10 +1531,147 @@ fn a_late_first_put_of_a_life_before_never_outlives_the_next_holders_write() {
                 std::thread::sleep(landed);
             }
             assert_eq!(
-                differs(&objects.get(key).expect("the piece"), &pattern(2, piece)),
+                differs(&objects.piece(key).expect("the piece"), &pattern(2, piece)),
                 None,
                 "another worker {another_worker}, landing first {lands_first}"
             );
         }
     }
+}
+
+/// What a request to the store answers, waited for.
+fn answered<T: Send + 'static>(ask: impl FnOnce(Box<dyn FnOnce(T) + Send>)) -> T {
+    let (sent, came) = std::sync::mpsc::channel();
+    ask(Box::new(move |answer| {
+        let _ = sent.send(answer);
+    }));
+    came.recv().expect("answered")
+}
+
+/// The give-back case that was left to the store: a place granted again
+/// whose next holder writes the very bytes of its life before, on a store
+/// that tags by content. Each writing's header is its own, so the two
+/// writings have two tags; a late put and a late delete of the life before,
+/// on its tag, are both refused, and the next holder's piece stands.
+#[test]
+fn a_late_put_and_delete_of_a_life_before_never_take_the_next_holders_same_bytes() {
+    use crate::objects::Tried;
+    let piece = usize::try_from(PIECE).expect("fits");
+    let key = "cluster/pool-a/00000000/00";
+    let objects = Arc::new(MemoryObjects::tagging_by_content());
+    let same = pattern(5, piece);
+    let before = pool(&objects);
+    before.held_by(holding());
+    before.fresh(0, SEGMENT);
+    before.write(0, &same).expect("the life before");
+    before.flush().expect("flushed");
+    let old = objects.tag(key).expect("its tag");
+    assert_eq!(before.give_back(0, SEGMENT), Ok(true));
+    objects.delete_now(key);
+    let next = pool(&objects);
+    next.held_by(holding());
+    next.fresh(0, SEGMENT);
+    next.write(0, &same).expect("the same bytes again");
+    next.flush().expect("flushed");
+    let new = objects.tag(key).expect("its tag");
+    assert_ne!(old, new, "the same piece, two writings, two tags");
+    let by = || Instant::now() + Duration::from_secs(5);
+    let late_delete = answered(|done| objects.delete(key, Some(old.clone()), by(), done));
+    assert_eq!(late_delete, Err(Failure::Refused), "the late delete");
+    let late_put = answered(|done| {
+        objects.write(
+            key,
+            object_of(&pattern(6, piece)),
+            Condition::IfMatch(old.clone()),
+            Tried::First,
+            by(),
+            done,
+        )
+    });
+    assert_eq!(late_put, Err(Failure::Refused), "the late put");
+    assert_eq!(
+        differs(&objects.piece(key).expect("there"), &same),
+        None,
+        "the next holder's piece stands"
+    );
+}
+
+/// A new pool's marker is written at its first open and found at the next;
+/// a pool with pieces and no marker (an earlier build's) and one marked with
+/// another layout are refused in words.
+#[test]
+fn a_pool_is_opened_only_on_its_own_layout() {
+    let objects = Arc::new(MemoryObjects::default());
+    assert_eq!(
+        crate::layout(&objects, "cluster/pool-a"),
+        Ok(crate::Found::Written)
+    );
+    assert_eq!(
+        objects.get("cluster/pool-a/layout").as_deref(),
+        Some(crate::LAYOUT_LINE.as_bytes())
+    );
+    assert_eq!(
+        crate::layout(&objects, "cluster/pool-a"),
+        Ok(crate::Found::Marked)
+    );
+    let earlier = Arc::new(MemoryObjects::default());
+    earlier.put(
+        "cluster/pool-b/0000002a/01",
+        bytes::Bytes::from(pattern(1, 4096)),
+    );
+    let refused = crate::layout(&earlier, "cluster/pool-b").expect_err("an earlier build's");
+    assert!(
+        refused.to_string().contains("made by an earlier build")
+            && refused.to_string().contains("cluster/pool-b/0000002a/01"),
+        "{refused}"
+    );
+    assert!(earlier.get("cluster/pool-b/layout").is_none(), "not marked");
+    let other = Arc::new(MemoryObjects::default());
+    other.put(
+        "cluster/pool-c/layout",
+        bytes::Bytes::from_static(b"virtax bucket pool, layout 9\n"),
+    );
+    let refused = crate::layout(&other, "cluster/pool-c").expect_err("another layout");
+    assert!(refused.to_string().contains("another layout"), "{refused}");
+}
+
+/// Two workers open a new pool at once: both find no marker and no piece,
+/// both write the marker on there being none, one is refused, reads the
+/// marker the other wrote, and goes on.
+#[test]
+fn two_workers_opening_a_new_pool_at_once_both_go_on() {
+    let objects = Arc::new(MemoryObjects::default());
+    // Each answer late enough that both have listed before either writes.
+    objects.set_latency(Duration::from_millis(100));
+    let found = std::thread::scope(|scope| {
+        let opened: Vec<_> = (0..2)
+            .map(|_| scope.spawn(|| crate::layout(&objects, "cluster/pool-a")))
+            .collect();
+        let mut found: Vec<_> = opened
+            .into_iter()
+            .map(|opened| opened.join().expect("joined").expect("opened"))
+            .collect();
+        found.sort_by_key(|found| *found == crate::Found::Marked);
+        found
+    });
+    assert_eq!(found, vec![crate::Found::Written, crate::Found::Marked]);
+}
+
+/// A piece without a header of this layout (written by an earlier build) is
+/// not read as a piece: the write that would fill from it fails, in words.
+#[test]
+fn a_piece_without_a_header_is_refused_not_misread() {
+    let objects = Arc::new(MemoryObjects::default());
+    objects.put(
+        "cluster/pool-a/00000000/00",
+        bytes::Bytes::from(pattern(1, 8192)),
+    );
+    let pool = pool(&objects);
+    let filled = pool.write(4096, &pattern(2, 4096));
+    assert!(
+        filled
+            .as_ref()
+            .is_err_and(|why| why.to_string().contains("no piece header")),
+        "{filled:?}"
+    );
 }
