@@ -10,11 +10,27 @@ use std::time::{Duration, Instant};
 use super::super::EngineError;
 use super::super::cluster::{AnyLayer, LayerName, NodeName, PoolName, Segment, Use, VolumeName};
 use super::super::disk::{Chain, Disk};
+use super::super::extents::ExtentMap;
 use super::super::format::{BLOCK_U64, tag};
+use super::super::layer::referenced;
 use super::super::layer::{
     Layer, Log, LogBytes, NewestCheckpoint, Phase, ReleasedLog, Replay, Stopped, newest_checkpoint,
 };
 use super::super::place::PoolPlace;
+
+/// The segments of the log a replayed map reaches.
+fn reached(map: &ExtentMap, segment: u64) -> BTreeSet<u32> {
+    let mut extents = Vec::new();
+    let mut cursor = (0, 0);
+    loop {
+        let (piece, next) = map.extents_placed_from(cursor, u64::MAX, 4096);
+        extents.extend(piece);
+        match next {
+            Some(next) => cursor = next,
+            None => return referenced(&extents, segment),
+        }
+    }
+}
 use super::super::store::{LayerStore, Opening, StoreError};
 use super::Engine;
 
@@ -464,6 +480,18 @@ impl Engine {
         tail: &Tail,
         until_resumed: bool,
     ) -> Result<Arc<Disk>, EngineError> {
+        self.asking_again(volume, super::TAKEN_OVER_ASKED_AGAIN_MOST, |last| {
+            self.take_over_once(volume, tail, until_resumed, last)
+        })
+    }
+
+    fn take_over_once(
+        &self,
+        volume: &VolumeName,
+        tail: &Tail,
+        until_resumed: bool,
+        last: bool,
+    ) -> Result<Arc<Disk>, EngineError> {
         if self.shared.is_stopped() {
             return Err(EngineError::Stopped);
         }
@@ -506,9 +534,19 @@ impl Engine {
             _ => segments,
         };
         for (at, name) in follower.frozen.iter().enumerate() {
-            if following.frozen[at].is_none() {
-                following.frozen[at] = Some(self.frozen_layer(name, &segments, None)?);
+            match &following.frozen[at] {
+                None => following.frozen[at] = Some(self.frozen_layer(name, &segments, None)?),
+                // Opened while followed, maybe on a view behind: what it
+                // lacked may be named now.
+                Some(layer) if layer.phase() == Phase::Whole => {
+                    self.learn_places(layer, &segments)?;
+                }
+                Some(_) => {}
             }
+        }
+        if !last {
+            let frozen: Vec<Arc<Layer>> = following.frozen.iter().flatten().cloned().collect();
+            super::refuse_frozen_unplaced(&frozen)?;
         }
         // Every place of the layer is read again, one header each: what the
         // follower read while another worker wrote the layer (a place
@@ -532,6 +570,19 @@ impl Engine {
                 "the pool has live layer {} of volume {volume} up to batch {} at {}, and the worker it left wrote up to batch {} at {}",
                 tail.live, following.replay.seq, following.replay.at, tail.seq, tail.end
             )));
+        }
+        // Refused before anything of the follower is spent on it, so that it
+        // can be tried again: a segment the map reaches with no place read
+        // for it.
+        let lost: Vec<u32> = reached(&following.replay.map, self.shared.segment)
+            .into_iter()
+            .filter(|ordinal| !following.log.contains_key(ordinal))
+            .collect();
+        if !lost.is_empty() {
+            return Err(EngineError::Unplaced {
+                layer: tail.live.clone(),
+                segments: lost,
+            });
         }
         let frozen: Vec<Arc<Layer>> = following.frozen.iter().flatten().cloned().collect();
         let live = self.carried_on(&tail.live, following, tail.newest, until_resumed)?;

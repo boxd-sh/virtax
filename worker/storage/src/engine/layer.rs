@@ -652,12 +652,7 @@ impl Layer {
                     self.room_needed.load(std::sync::atomic::Ordering::Acquire),
                 )
             });
-            if begun > 0
-                && self.wants_room()
-                && (self.room_for_the_write(&log)
-                    || self.room_on_its_way(&log)
-                    || (self.loan_short() && !self.a_begun_segment_repays(&log)))
-            {
+            if begun > 0 && self.refuses_to_begin(&log) {
                 self.cleaning_refused_at
                     .store(log.end, std::sync::atomic::Ordering::Release);
                 return Ok(None);
@@ -803,18 +798,37 @@ impl Layer {
 
     /// Whether a pass of cleaning would only be refused again, and need not
     /// read what it would copy: one was refused at the log's end as it is,
-    /// and the write that waits has room there still, or room is on its way.
+    /// and the write that waits has room there still, or room is on its way;
+    /// or, with no write waiting, the tail's loan is short still and a
+    /// segment begun would not make it whole.
     fn cleaning_waits_for_room(&self) -> bool {
         let log = self.log();
         self.is_short()
-            && self.wants_room()
             && self
                 .cleaning_refused_at
                 .load(std::sync::atomic::Ordering::Acquire)
                 == log.end
-            && (self.room_for_the_write(&log)
-                || self.room_on_its_way(&log)
-                || (self.loan_short() && !self.a_begun_segment_repays(&log)))
+            && self.refuses_to_begin(&log)
+    }
+
+    /// Whether the tail is lent nothing while the log is not all pushed: a
+    /// layer whose loan lacks returns, with or without a write waiting.
+    fn tail_lent_nothing(&self, log: &Log) -> bool {
+        self.loan_short() && log.pushed < log.end
+    }
+
+    /// Whether, at a short pool, the cleaner begins no segment: while a
+    /// guest's write waits, as `relocate_step` says; with none waiting, while
+    /// the tail's loan is short and the segment begun would not make it whole.
+    fn refuses_to_begin(&self, log: &Log) -> bool {
+        match self.wants_room() {
+            true => {
+                self.room_for_the_write(log)
+                    || self.room_on_its_way(log)
+                    || (self.loan_short() && !self.a_begun_segment_repays(log))
+            }
+            false => self.loan_short() && !self.a_begun_segment_repays(log),
+        }
     }
 
     /// Keeps the log from `from` on, not given back, until `until`, for a
@@ -1340,6 +1354,25 @@ impl Layer {
     fn is_short(&self) -> bool {
         self.short.load(std::sync::atomic::Ordering::Acquire)
             || self.pool_short.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The segments of the log the map reaches, below where the local copy
+    /// begins, that no place in the pool holds: a log that has lost them.
+    pub(super) fn reached_unplaced(&self) -> Vec<u32> {
+        let (segment, local_from) = (self.store.segment_size(), self.store.local_from());
+        let reached: Vec<u32> = self
+            .map
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .live()
+            .keys()
+            .copied()
+            .collect();
+        reached
+            .into_iter()
+            .filter(|ordinal| u64::from(*ordinal) * segment < local_from)
+            .filter(|ordinal| self.store.place(*ordinal).is_none())
+            .collect()
     }
 
     /// How many segments of the log below what is pushed the layer holds
@@ -2773,6 +2806,7 @@ fn victim(shared: &Shared, layer: &Layer) -> Option<Victim> {
         Some(_) => (u64::from(tail) + 1) * shared.segment - log.end,
         None => 0,
     };
+    let quiet = layer.tail_lent_nothing(&log);
     drop(log);
     let map = layer
         .map
@@ -2798,8 +2832,12 @@ fn victim(shared: &Shared, layer: &Layer) -> Option<Victim> {
     // lent it (see `borrow`), and it waits for another layer's give-back or
     // an operator. A volume `waiting_volumes` names is one of these, not a
     // hang.
-    let for_room =
-        layer.is_short() && layer.room_wanted.load(std::sync::atomic::Ordering::Acquire) != 0;
+    // So is a layer whose tail is lent nothing while no write waits: a quiet
+    // guest at the reserve, whose last writes would else stay off the pool
+    // until it writes again, though a segment of its own copied into the
+    // tail may be the return the loan lacks.
+    let for_room = layer.is_short()
+        && (layer.room_wanted.load(std::sync::atomic::Ordering::Acquire) != 0 || quiet);
     let most = match (for_room, over) {
         (true, _) => {
             let needed = layer
