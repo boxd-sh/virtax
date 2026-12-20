@@ -63,6 +63,7 @@ fn collected_at_f18a98c6(held: &mut State, members: &HashSet<String>) -> Vec<Lay
     }
     crate::apply::images::settle(held);
     crate::apply::images::forget_unmade(held);
+    let ninth = crate::rules::ninth(held);
     let layers = held.table::<Layers>().clone();
     let referenced = Walked::of(held, &carried);
     let mut last: Option<(proto::StoredLayerName, bool)> = None;
@@ -78,7 +79,8 @@ fn collected_at_f18a98c6(held: &mut State, members: &HashSet<String>) -> Vec<Lay
         let free = match &segment.r#use {
             Some(Use::Sealed(sealed)) => sealed.layer.as_ref().is_some_and(|layer| !holds(layer)),
             Some(Use::Held(held)) => held.layer.as_ref().is_some_and(|layer| {
-                !holds(layer) && (!members.contains(held.by.as_str()) || named_first(layer))
+                !holds(layer)
+                    && (!members.contains(held.by.as_str()) || (!ninth && named_first(layer)))
             }),
             Some(Use::Free(_)) | None => false,
         };

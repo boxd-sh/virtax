@@ -464,6 +464,12 @@ pub struct HeldMachine {
     /// only those can have writes that only a store gone with it had.
     #[serde(default = "Served::by_a_build_before")]
     pub served: Served,
+    /// The disks of the machine ordered let go as their record was gone,
+    /// each with the layer named for it: a let-go ordered again after this
+    /// worker and its storage server both started again names it, which
+    /// neither knows from anything else by then.
+    #[serde(default)]
+    pub let_go: Vec<(VolumeName, LayerName)>,
 }
 
 /// The volumes of a held machine its storage server served. A held file of a
@@ -1016,6 +1022,10 @@ struct Shared<C, P> {
     stocking: AtomicBool,
     saving: Mutex<BTreeSet<MemoryLayerName>>,
     lives: Mutex<BTreeMap<VolumeName, LayerName>>,
+    /// The places of each volume's live layer a switch this program proposed
+    /// named as held here: the switch hands them to the worker it moves the
+    /// volume to, and none of them is ever given back from here.
+    switched_held: Mutex<BTreeMap<VolumeName, BTreeSet<(PoolVolumeName, u64)>>>,
     /// When each freeze the state named was last ordered here, by volume
     /// and the live layer it makes.
     freezes_ordered: Mutex<BTreeMap<(VolumeName, LayerName), Instant>>,
@@ -1186,11 +1196,18 @@ pub struct Worker<C, P> {
     shared: Arc<Shared<C, P>>,
     slots: BTreeMap<MachineId, Slot>,
     asks: BTreeMap<MachineId, VecDeque<crate::peers::Asking>>,
-    making: Arc<Mutex<BTreeSet<VolumeName>>>,
+    /// The disks being made here, each with whether it is still wanted: the
+    /// pass clears it once the disk is gone, and its make then ends.
+    making: Arc<Mutex<BTreeMap<VolumeName, Arc<AtomicBool>>>>,
     unmade: Started,
     captured: BTreeSet<PointId>,
     asked: Option<tokio::sync::mpsc::Receiver<crate::peers::Asking>>,
     asked_local: Instant,
+    /// The points whose state's places were last given back, and when: not
+    /// given back again before the cluster has had time to agree it.
+    states_given_back: BTreeMap<PointId, Instant>,
+    /// The same, for the live layers of volumes handed to another worker.
+    handed_given_back: BTreeMap<LayerName, Instant>,
     absent: Option<Absent>,
     woken: tokio::sync::mpsc::UnboundedReceiver<()>,
     /// The vmms found here that did not say what they hold: looked at again
@@ -1992,6 +2009,87 @@ impl Drop for Opening {
     }
 }
 
+/// Gives back the places the make of a disk that is gone was granted, once
+/// it has ended: from the ninth rules the cluster frees no place its holder
+/// has not given back. Only `own`, the places this make was granted, never
+/// another make's of the same layer; nothing at all while another make here
+/// still writes the layer (`another`); only once every grant of them is
+/// agreed (one agreed after the give-back would stay held); and only when
+/// every write of the make ended: one that may still reach the pool keeps
+/// its places held, for this worker's next start to give back.
+async fn give_back_unmade<C: Cluster>(
+    cluster: &C,
+    disk: &VolumeName,
+    layer: &LayerName,
+    settled: bool,
+    own: &[(PoolVolumeName, u64)],
+    another: bool,
+) {
+    if !settled {
+        tracing::warn!(%disk, %layer, "a make of a disk that is gone ended with a write that may still reach the pool: its places stay held until this worker starts again");
+        return;
+    }
+    if another {
+        tracing::info!(%disk, %layer, "the make of a disk that is gone has ended while another make here writes its layer: nothing is given back");
+        return;
+    }
+    let any = crate::state::AnyLayer::Disk(layer.clone());
+    let since = Instant::now();
+    while cluster
+        .granted_to(&any)
+        .iter()
+        .any(|placed| own.contains(&(placed.on.clone(), placed.at)))
+    {
+        if since.elapsed() >= GRANTS_AGREED {
+            tracing::warn!(%disk, %layer, "a grant of the make of a disk that is gone is not agreed yet: its places are given back without it");
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let segments: Vec<(PoolVolumeName, u64)> = cluster
+        .held_here(&any)
+        .into_iter()
+        .filter(|place| own.contains(place))
+        .collect();
+    if segments.is_empty() {
+        return;
+    }
+    tracing::info!(%disk, %layer, places = segments.len(), "the make of a disk that is gone has ended: the places it was granted are given back");
+    cluster.register(Change::GivenBack {
+        layer: any,
+        segments,
+        by: cluster.node().clone(),
+    });
+}
+
+/// Gives back every place this worker holds for `layer`, which nothing
+/// writes any more: once every grant of it is agreed, as one agreed after
+/// the give-back would stay held.
+async fn give_back_held<C: Cluster>(cluster: &C, layer: &crate::state::AnyLayer, what: &str) {
+    let since = Instant::now();
+    while !cluster.granted_to(layer).is_empty() {
+        if since.elapsed() >= GRANTS_AGREED {
+            tracing::warn!(%layer, what, "a grant of a layer nothing writes is not agreed yet: its places are given back without it");
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let segments = cluster.held_here(layer);
+    if segments.is_empty() {
+        return;
+    }
+    tracing::info!(%layer, what, places = segments.len(), "nothing writes a layer any more: its places are given back");
+    cluster.register(Change::GivenBack {
+        layer: layer.clone(),
+        segments,
+        by: cluster.node().clone(),
+    });
+}
+
+/// The longest a give-back waits for this worker's grants of the layer to be
+/// agreed.
+const GRANTS_AGREED: Duration = Duration::from_secs(30);
+
 /// The machine moved here cannot run here: its disks could not be opened, and
 /// everything this worker had of them is let go. The worker it moved from has
 /// it back at once, and sends nothing again.
@@ -2141,6 +2239,9 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         if server_holds.is_none() {
             return LettingGo::AwaitsWord;
         }
+        if removed && let Some(order) = self.let_go_removed(volume) {
+            return LettingGo::By(order);
+        }
         if behind && !removed {
             return LettingGo::Kept;
         }
@@ -2167,6 +2268,76 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 volume: volume.clone(),
                 removed,
             }),
+        }
+    }
+
+    /// From the ninth rules, the order that lets go of `volume`, whose record
+    /// is gone, as nothing of it is frozen or pushed: named with the layer
+    /// the storage server writes its writes to, which no row of the record
+    /// refers to. None while this worker does not follow the cluster (its
+    /// view may lack a volume agreed before it started) or while the record
+    /// refers to that layer: the volume is then dropped as before. The frozen
+    /// layers of its chain are left to end as they would: one may be another
+    /// volume's or a point's, which the storage server cannot tell.
+    fn let_go_removed(&self, volume: &VolumeName) -> Option<Order> {
+        let cluster = &self.parts.cluster;
+        if cluster.rules() < 9
+            || !cluster.follows_now()
+            || cluster.state().volumes.contains_key(volume)
+        {
+            return None;
+        }
+        let (lets_go, said) = self.parts.link.heard.read(|heard| {
+            (
+                heard.lets_go,
+                heard
+                    .frozen
+                    .get(volume)
+                    .or_else(|| heard.lives.get(volume))
+                    .cloned(),
+            )
+        });
+        if !lets_go {
+            return None;
+        }
+        let live = said.or_else(|| {
+            lock(&self.held).0.values().find_map(|machine| {
+                machine
+                    .let_go
+                    .iter()
+                    .find(|(of, _)| of == volume)
+                    .map(|(_, live)| live.clone())
+            })
+        })?;
+        if cluster.refers_to(&crate::state::AnyLayer::Disk(live.clone())) {
+            return None;
+        }
+        tracing::info!(%volume, %live, "a disk served here whose record is gone is let go: nothing of it is frozen or pushed");
+        Some(Order::LetGo {
+            volume: volume.clone(),
+            layers: vec![live],
+        })
+    }
+
+    /// Keeps in held.json, synced before the order is sent, the layer a
+    /// let-go of `volume`, a disk of `id`, names.
+    fn recorded_let_go(&self, id: &MachineId, volume: &VolumeName, layers: &[LayerName]) {
+        let Some(live) = layers.first() else {
+            return;
+        };
+        let recorded = {
+            let mut held = lock(&self.held);
+            let Some(machine) = held.0.get_mut(id) else {
+                return;
+            };
+            if machine.let_go.iter().any(|(of, _)| of == volume) {
+                return;
+            }
+            machine.let_go.push((volume.clone(), live.clone()));
+            true
+        };
+        if recorded {
+            self.keep_held(durable::Keeping::Synced);
         }
     }
 
@@ -2610,6 +2781,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 stocking: AtomicBool::new(false),
                 saving: Mutex::default(),
                 lives: Mutex::default(),
+                switched_held: Mutex::default(),
                 freezes_ordered: Mutex::default(),
                 expecting: Mutex::default(),
                 redirected: Mutex::default(),
@@ -2683,6 +2855,8 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             captured: BTreeSet::new(),
             asked: None,
             asked_local: Instant::now(),
+            states_given_back: BTreeMap::new(),
+            handed_given_back: BTreeMap::new(),
             absent: None,
             woken,
             unanswered: BTreeSet::new(),
@@ -4148,6 +4322,8 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 }
             });
         self.forget_layers(&state);
+        self.give_back_ended_states();
+        self.give_back_handed_over(&state);
         if let Err(error) = self.stock() {
             tracing::error!("{error:#}");
         }
@@ -4414,6 +4590,15 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
 
     fn make_disks(&mut self, state: &State) {
         self.unmade.keep_only(state.making.keys());
+        let ninth = self.shared.parts.cluster.rules() >= 9;
+        for (disk, wanted) in lock(&self.making).iter().filter(|_| ninth) {
+            if !state.making.contains_key(disk)
+                && !state.volumes.contains_key(disk)
+                && wanted.swap(false, Ordering::AcqRel)
+            {
+                tracing::info!(%disk, "a disk being made here is gone: its make ends, and its places are given back once it has");
+            }
+        }
         let node = self.shared.node();
         for (disk, making) in state.making.iter().filter(|(_, making)| making.on == node) {
             match &making.step {
@@ -4521,15 +4706,21 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         let Some(maker) = self.maker(disk, Stage::Make) else {
             return;
         };
-        if !self
-            .making
-            .lock()
-            .expect("the disks being made are not poisoned")
-            .insert(disk.clone())
-        {
-            return;
-        }
+        let wanted = {
+            let mut making = self
+                .making
+                .lock()
+                .expect("the disks being made are not poisoned");
+            if making.contains_key(disk) {
+                return;
+            }
+            let wanted = Arc::new(AtomicBool::new(true));
+            making.insert(disk.clone(), Arc::clone(&wanted));
+            wanted
+        };
         let (cluster, making_now) = (self.shared.parts.cluster.clone(), self.making.clone());
+        let heard = Arc::clone(&self.shared.parts.link.heard);
+        heard.writes(crate::state::AnyLayer::Disk(layer.clone()));
         let (disk, source, layer) = (disk.clone(), source.clone(), layer.clone());
         let position = cluster.position();
         let source_kind = match &source {
@@ -4559,18 +4750,21 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 let started = Instant::now();
                 let hooks = Arc::new(ClusterHooks {
                     cluster: cluster.clone(),
+                    wanted: Arc::clone(&wanted),
                     runtime: tokio::runtime::Handle::current(),
                     disk: disk.clone(),
                     meanwhile: crate::maker::meanwhile(&source),
                     short: std::sync::atomic::AtomicBool::new(false),
+                    granted: std::sync::Mutex::default(),
                 });
                 if hooks.meanwhile.is_some() {
                     hooks.waiting(hooks.meanwhile.clone());
                 }
                 let making = Arc::clone(&hooks);
                 let within = tracing::Span::current();
+                let making_layer = layer.clone();
                 let made = tokio::task::spawn_blocking(move || {
-                    within.in_scope(|| maker.make(&source, &layer, making))
+                    within.in_scope(|| maker.make(&source, &making_layer, making))
                 })
                 .await
                 .map_err(anyhow::Error::from)
@@ -4581,17 +4775,45 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 if is_image {
                     crate::metered::image_converted(started, outcome);
                 }
-                cluster.register(match made {
-                    Ok(made) => Change::DiskReady {
-                        disk: disk.clone(),
-                        size: made.size,
-                        says: made.says,
-                    },
-                    Err(error) => Change::DiskFailed {
-                        disk: disk.clone(),
-                        why: format!("{error:#}"),
-                    },
-                });
+                let gone = {
+                    let now = cluster.state();
+                    !now.making.contains_key(&disk) && !now.volumes.contains_key(&disk)
+                };
+                let settled = match &made {
+                    Ok(made) => made.settled,
+                    Err(error) => {
+                        error
+                            .downcast_ref::<crate::maker::NotWanted>()
+                            .is_none_or(|ended| ended.settled)
+                            && error.downcast_ref::<crate::maker::Unsettled>().is_none()
+                    }
+                };
+                let any = crate::state::AnyLayer::Disk(layer.clone());
+                if settled {
+                    heard.wrote(&any);
+                }
+                if cluster.rules() >= 9 && (gone || !wanted.load(Ordering::Acquire)) {
+                    let own = std::mem::take(
+                        &mut *hooks
+                            .granted
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner),
+                    );
+                    let another = settled && heard.written_here().contains(&any);
+                    give_back_unmade(cluster.as_ref(), &disk, &layer, settled, &own, another).await;
+                } else {
+                    cluster.register(match made {
+                        Ok(made) => Change::DiskReady {
+                            disk: disk.clone(),
+                            size: made.size,
+                            says: made.says,
+                        },
+                        Err(error) => Change::DiskFailed {
+                            disk: disk.clone(),
+                            why: format!("{error:#}"),
+                        },
+                    });
+                }
                 making_now
                     .lock()
                     .expect("the disks being made are not poisoned")
@@ -4600,6 +4822,125 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .instrument(span)
             .await;
         });
+    }
+
+    /// Gives back, from the ninth rules, the places this worker holds for a
+    /// point's state no one finishes any more, once no write of it is on its
+    /// way: no keep of it waits for its answer here, no grant of it waits to
+    /// be agreed, and the storage server has said, on its present
+    /// conversation, that it does not keep or write it.
+    fn give_back_ended_states(&mut self) {
+        let cluster = Arc::clone(&self.shared.parts.cluster);
+        if cluster.rules() < 9 {
+            return;
+        }
+        let heard = &self.shared.parts.link.heard;
+        let ended = cluster.states_ended_here();
+        self.states_given_back
+            .retain(|point, at| ended.contains(point) && at.elapsed() < GRANTS_AGREED);
+        for point in ended {
+            if self.states_given_back.contains_key(&point) {
+                continue;
+            }
+            let layer = crate::state::AnyLayer::State(point.clone());
+            let keeping = !heard
+                .unanswered(
+                    &|order| matches!(order, Order::Keep { point: kept, .. } if *kept == point),
+                )
+                .is_empty();
+            if keeping || !cluster.granted_to(&layer).is_empty() || !heard.told_not_written(&layer)
+            {
+                continue;
+            }
+            let segments = cluster.held_here(&layer);
+            if segments.is_empty() {
+                continue;
+            }
+            tracing::info!(%point, places = segments.len(), "a point no one finishes any more has its state's places given back: nothing of it is on its way to the pool");
+            self.states_given_back.insert(point, Instant::now());
+            cluster.register(Change::GivenBack {
+                layer,
+                segments,
+                by: cluster.node().clone(),
+            });
+        }
+    }
+
+    /// Gives back, from the ninth rules, the places this worker still holds
+    /// for the live layer of a volume another worker has now (a grant of the
+    /// layer agreed after the switch or bring-back that handed it over):
+    /// once nothing of this worker writes it, that is, the storage server has
+    /// said on its present conversation that it does not keep it, no order
+    /// of the volume waits for its answer here, no make of this program
+    /// writes it and no grant of it waits to be agreed. Only places not
+    /// among those the switch that handed the volume over named as held
+    /// here, and only for a volume whose switch this program proposed: for
+    /// any other nothing is given back.
+    fn give_back_handed_over(&mut self, state: &State) {
+        let cluster = Arc::clone(&self.shared.parts.cluster);
+        if cluster.rules() < 9 {
+            return;
+        }
+        let me = cluster.node().clone();
+        let heard = &self.shared.parts.link.heard;
+        let written = heard.written_here();
+        let held = cluster.disk_layers_held_here();
+        lock(&self.shared.switched_held).retain(|volume, _| state.volumes.contains_key(volume));
+        self.handed_given_back
+            .retain(|layer, at| held.contains(layer) && at.elapsed() < GRANTS_AGREED);
+        for layer in held {
+            if self.handed_given_back.contains_key(&layer) {
+                continue;
+            }
+            let Some((volume, _)) = state.volumes.iter().find(|(_, volume)| {
+                volume.live.as_ref() == Some(&layer)
+                    && volume.open.as_ref() != Some(&me)
+                    && volume.held.as_ref() != Some(&me)
+                    && (volume.open.is_some() || volume.held.is_some())
+            }) else {
+                continue;
+            };
+            let any = crate::state::AnyLayer::Disk(layer.clone());
+            let ordered = !heard
+                .unanswered(&|order| match order {
+                    Order::Warm(of)
+                    | Order::WarmHeld(of)
+                    | Order::Drop { volume: of, .. }
+                    | Order::Release(of)
+                    | Order::Resume(of)
+                    | Order::GiveUp(of)
+                    | Order::LetGo { volume: of, .. }
+                    | Order::Follow { volume: of, .. }
+                    | Order::TakeOver { volume: of, .. } => of == volume,
+                    _ => false,
+                })
+                .is_empty();
+            if ordered
+                || written.contains(&any)
+                || !heard.told_not_written(&any)
+                || !cluster.granted_to(&any).is_empty()
+            {
+                continue;
+            }
+            let Some(switched) = lock(&self.shared.switched_held).get(volume).cloned() else {
+                continue;
+            };
+            let segments: Vec<(PoolVolumeName, u64)> = cluster
+                .held_here(&any)
+                .into_iter()
+                .filter(|place| !switched.contains(place))
+                .collect();
+            if segments.is_empty() {
+                continue;
+            }
+            tracing::info!(%volume, %layer, places = segments.len(), "this worker still holds places of the live layer of a volume another worker has now: they are given back");
+            self.handed_given_back.insert(layer, Instant::now());
+            cluster.register(Change::GivenBack {
+                layer: any,
+                segments,
+                by: me.clone(),
+            });
+        }
     }
 
     fn forget_layers(&mut self, state: &State) {
@@ -5440,9 +5781,17 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     ) -> anyhow::Result<Vec<VolumeName>> {
         let mut awaiting = Vec::new();
         let mut kept = Vec::new();
+        let mut let_go: Vec<LayerName> = Vec::new();
+        let mut order = |order: Order| {
+            if let Order::LetGo { volume, layers } = &order {
+                let_go.extend(layers.iter().cloned());
+                self.recorded_let_go(id, volume, layers);
+            }
+            self.parts.link.order(order);
+        };
         for volume in volumes {
             match self.letting_go(volume, removed) {
-                LettingGo::By(order) => self.parts.link.order(order),
+                LettingGo::By(given) => order(given),
                 LettingGo::AwaitsWord => awaiting.push(volume.clone()),
                 LettingGo::Kept => kept.push(volume.clone()),
                 LettingGo::Already => {}
@@ -5474,7 +5823,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             waiting::over(id, waiting::Source::LinkWord);
             for volume in &awaiting {
                 match self.letting_go(volume, removed) {
-                    LettingGo::By(order) => self.parts.link.order(order),
+                    LettingGo::By(given) => order(given),
                     LettingGo::Kept => kept.push(volume.clone()),
                     LettingGo::AwaitsWord | LettingGo::Already => {}
                 }
@@ -5487,7 +5836,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             DROPPING,
             "its disks to be let go",
             |order| {
-                matches!(order, Order::Drop { volume, .. } | Order::GiveUp(volume) if volumes.contains(volume))
+                matches!(order, Order::Drop { volume, .. } | Order::GiveUp(volume) | Order::LetGo { volume, .. } if volumes.contains(volume))
             },
             |heard| {
                 volumes
@@ -5497,6 +5846,14 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             },
         )
         .await?;
+        for layer in let_go {
+            give_back_held(
+                self.parts.cluster.as_ref(),
+                &crate::state::AnyLayer::Disk(layer),
+                "the live layer of a disk whose record is gone",
+            )
+            .await;
+        }
         Ok(kept)
     }
 

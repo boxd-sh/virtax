@@ -47,7 +47,7 @@ pub use cluster::{
 };
 pub use disk::{
     CopyDisk, CreateDisk, Disk, DiskHandle, DiskState, Disks, FromImage, FromUrl, ImageSays,
-    ListDisks, Password, ReadyDisk, UpdateDisk,
+    ListDisks, Password, PinDisk, Pinned, ReadyDisk, UpdateDisk,
 };
 pub use error::{
     AskedPort, Class, Conflict, Error, Exhausted, Forbidden, Given, Invalid, Limited, Missing,
@@ -89,7 +89,8 @@ pub use nodes::{
     NodeHandle, Nodes, Overcommit, Placement, Worker,
 };
 pub use point::{
-    ListPoints, Point, PointDisk, PointHandle, PointState, Points, ReadyPoint, UpdatePoint,
+    ListPoints, PinPoint, Point, PointDisk, PointHandle, PointState, Points, ReadyPoint,
+    UpdatePoint,
 };
 pub use ports::{
     Allocate, Held, ListPorts, PortHandle, PortProtocol, PublicPort, PublicPorts, Range, RangeUse,

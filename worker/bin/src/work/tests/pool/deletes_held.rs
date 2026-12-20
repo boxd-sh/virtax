@@ -51,10 +51,12 @@ async fn a_place_held_for_a_delete_is_not_granted_through_the_makers_hook() {
     }
     let hooks = Arc::new(crate::maker::ClusterHooks {
         cluster: Arc::clone(&writer),
+        wanted: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         runtime: tokio::runtime::Handle::current(),
         disk: VolumeName::from("dsk-d"),
         meanwhile: None,
         short: std::sync::atomic::AtomicBool::new(false),
+        granted: std::sync::Mutex::default(),
     });
     let layer = LayerName::from(LIVE);
     let placed = tokio::task::spawn_blocking(move || hooks.grant(&layer))
@@ -114,10 +116,12 @@ async fn a_program_started_again_grants_none_of_what_its_storage_server_still_de
         .collect();
     let hooks = Arc::new(crate::maker::ClusterHooks {
         cluster: Arc::clone(&writer),
+        wanted: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         runtime: tokio::runtime::Handle::current(),
         disk: VolumeName::from("dsk-d"),
         meanwhile: None,
         short: std::sync::atomic::AtomicBool::new(false),
+        granted: std::sync::Mutex::default(),
     });
     crate::link::heard_for_test(
         writer.as_ref(),

@@ -95,6 +95,38 @@ pub trait Cluster: Send + Sync + 'static {
         Vec::new()
     }
 
+    /// Every place the agreed state has as held by this worker for `layer`:
+    /// what this worker gives back once it writes there no more.
+    fn held_here(&self, _layer: &AnyLayer) -> Vec<(crate::names::PoolVolumeName, u64)> {
+        Vec::new()
+    }
+
+    /// Every disk layer the agreed state has places of held by this worker.
+    fn disk_layers_held_here(&self) -> Vec<crate::names::LayerName> {
+        Vec::new()
+    }
+
+    /// The points whose state this worker holds places for that no one
+    /// finishes any more: the cluster failed the point, or nothing refers
+    /// to its state. Their places are given back once this worker's write of
+    /// the state has ended.
+    fn states_ended_here(&self) -> Vec<crate::names::PointId> {
+        Vec::new()
+    }
+
+    /// Whether some row of the agreed record refers to `layer`: a layer none
+    /// refers to is no one's to finish. Taken as referred to where it is not
+    /// known.
+    fn refers_to(&self, _layer: &AnyLayer) -> bool {
+        true
+    }
+
+    /// The rules the agreed state is at. From the ninth, the cluster frees no
+    /// place a member holds: the member gives it back.
+    fn rules(&self) -> u32 {
+        0
+    }
+
     /// The places this worker's view holds by this worker for disk layer
     /// `layer` that are not in `named` (the places its storage server holds
     /// for the layer, let go as it is) and whose grant this worker is not
@@ -216,6 +248,13 @@ pub trait Cluster: Send + Sync + 'static {
     fn register(&self, change: Change);
 
     fn decide(&self, change: Change) -> impl Future<Output = Result<(), String>> + Send;
+
+    /// Every layer and point's state the cluster's record pins to this
+    /// worker: kept whole on its own disk for as long as it is pinned. None
+    /// where the record says nothing of pins.
+    fn pinned_here(&self) -> std::collections::BTreeSet<AnyLayer> {
+        std::collections::BTreeSet::new()
+    }
 
     /// Why this worker is held up: its build cannot apply what the cluster
     /// agreed, so its view stays where it was and nothing may be decided
@@ -423,6 +462,10 @@ pub struct Local {
     /// `arriving` does.
     #[cfg(test)]
     dropping_transitions: std::sync::atomic::AtomicBool,
+    /// Whether a test's cluster is at the ninth rules, where a place is free
+    /// again only once its holder gives it back.
+    #[cfg(test)]
+    ninth: std::sync::atomic::AtomicBool,
 }
 
 impl Local {
@@ -451,7 +494,15 @@ impl Local {
             held: Mutex::default(),
             #[cfg(test)]
             dropping_transitions: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            ninth: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// Has the cluster at the ninth rules from now on.
+    #[cfg(test)]
+    pub fn at_the_ninth_rules(&self) {
+        self.ninth.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Has the cluster drop every machine's transition registered from now
@@ -489,7 +540,10 @@ impl Local {
 
     #[cfg(test)]
     pub fn told_usage(&self) -> Option<Usage> {
-        *self.usage.lock().expect("the usage is not poisoned")
+        self.usage
+            .lock()
+            .expect("the usage is not poisoned")
+            .clone()
     }
 
     /// Another worker on the same stand-in: it shares the state, and the pool
@@ -510,6 +564,8 @@ impl Local {
             held: Mutex::default(),
             #[cfg(test)]
             dropping_transitions: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            ninth: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -534,7 +590,10 @@ impl Local {
     }
 
     pub fn latest_usage(&self) -> Option<Usage> {
-        *self.usage.lock().expect("the usage is not poisoned")
+        self.usage
+            .lock()
+            .expect("the usage is not poisoned")
+            .clone()
     }
 }
 
@@ -593,6 +652,68 @@ impl Local {
 impl Cluster for Local {
     fn node(&self) -> &NodeName {
         &self.node
+    }
+
+    #[cfg(test)]
+    fn rules(&self) -> u32 {
+        if self.ninth.load(std::sync::atomic::Ordering::SeqCst) {
+            9
+        } else {
+            0
+        }
+    }
+
+    #[cfg(test)]
+    fn held_here(&self, layer: &AnyLayer) -> Vec<(crate::names::PoolVolumeName, u64)> {
+        let state = self.state();
+        let segments = match layer {
+            AnyLayer::Disk(name) => state.layers.get(name).map(|found| &found.segments),
+            AnyLayer::Memory(name) => state.memory.get(name).map(|found| &found.segments),
+            AnyLayer::State(point) => state.points.get(point).map(|found| &found.segments),
+        };
+        segments
+            .into_iter()
+            .flatten()
+            .filter(|placed| placed.by == self.node)
+            .map(|placed| (placed.on.clone(), placed.at))
+            .collect()
+    }
+
+    #[cfg(test)]
+    fn refers_to(&self, layer: &AnyLayer) -> bool {
+        let state = self.state();
+        match layer {
+            AnyLayer::Disk(name) => {
+                state.volumes.values().any(|volume| {
+                    volume.frozen.contains(name) || volume.live.as_ref() == Some(name)
+                }) || state.making.values().any(|making| {
+                    matches!(&making.step, crate::state::Step::Make { layer, .. } if layer == name)
+                })
+            }
+            AnyLayer::Memory(_) | AnyLayer::State(_) => true,
+        }
+    }
+
+    #[cfg(test)]
+    fn disk_layers_held_here(&self) -> Vec<crate::names::LayerName> {
+        self.state()
+            .layers
+            .iter()
+            .filter(|(_, layer)| layer.segments.iter().any(|placed| placed.by == self.node))
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    #[cfg(test)]
+    fn states_ended_here(&self) -> Vec<crate::names::PointId> {
+        self.state()
+            .points
+            .iter()
+            .filter(|(_, point)| {
+                point.failed && point.segments.iter().any(|placed| placed.by == self.node)
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
     }
 
     fn state(&self) -> Arc<State> {

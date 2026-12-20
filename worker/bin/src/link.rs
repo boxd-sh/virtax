@@ -77,6 +77,14 @@ pub enum Order {
     Resume(VolumeName),
     /// Gives up a released volume another worker has now.
     GiveUp(VolumeName),
+    /// Lets go of a volume served here whose record is gone: of `layers`,
+    /// those of its layers no other user in the record has, nothing is
+    /// frozen, pushed or kept, and it is told let go once nothing of them is
+    /// on its way to the pool.
+    LetGo {
+        volume: VolumeName,
+        layers: Vec<LayerName>,
+    },
     /// Gets a volume open on another worker ready to be opened here, read as
     /// far as the pool has it, or up to `through`; with `held`, the places
     /// the worker that writes it said its log holds, read before this
@@ -109,6 +117,17 @@ pub enum Order {
         size: u64,
     },
     Forget(Vec<LocalLayer>),
+    /// Keep these layers and points' states whole on this worker's own disk,
+    /// whatever its room; only to a server that said it keeps pins.
+    Pin {
+        layers: Vec<LocalLayer>,
+        states: Vec<PointId>,
+    },
+    /// Keep these as anything in the pool again: while there is room.
+    Unpin {
+        layers: Vec<LocalLayer>,
+        states: Vec<PointId>,
+    },
     Local,
     /// The storage server's store, new to it, is known, once each of
     /// `volumes` (those open here) is looked at against it.
@@ -175,6 +194,10 @@ fn ordered_wire(order: Order, trace: Option<virtax_program::TraceContext>) -> wi
             Order::Release(volume) => O::Release(wire::OrderRelease { volume: volume.0 }),
             Order::Resume(volume) => O::Resume(wire::OrderResume { volume: volume.0 }),
             Order::GiveUp(volume) => O::GiveUp(wire::OrderGiveUp { volume: volume.0 }),
+            Order::LetGo { volume, layers } => O::LetGo(wire::OrderLetGo {
+                volume: volume.0,
+                layers: layers.into_iter().map(|layer| layer.0).collect(),
+            }),
             Order::Follow {
                 volume,
                 through: None,
@@ -243,9 +266,21 @@ fn ordered_wire(order: Order, trace: Option<virtax_program::TraceContext>) -> wi
                 layers: layers.into_iter().map(Into::into).collect(),
             }),
             Order::Local => O::Local(wire::OrderLocal {}),
+            Order::Pin { layers, states } => O::Pin(wire::OrderPin {
+                layers: layers.into_iter().map(Into::into).collect(),
+                states: states.into_iter().map(|point| point.0).collect(),
+            }),
+            Order::Unpin { layers, states } => O::Unpin(wire::OrderUnpin {
+                layers: layers.into_iter().map(Into::into).collect(),
+                states: states.into_iter().map(|point| point.0).collect(),
+            }),
         }),
         trace,
     }
+}
+
+fn local_layers(layers: Vec<wire::AnyLayer>) -> Result<Vec<LocalLayer>, ()> {
+    layers.into_iter().map(LocalLayer::try_from).collect()
 }
 
 impl TryFrom<wire::Ordered> for Order {
@@ -278,6 +313,10 @@ impl TryFrom<wire::Ordered> for Order {
             O::Release(release) => Order::Release(release.volume.into()),
             O::Resume(resume) => Order::Resume(resume.volume.into()),
             O::GiveUp(give_up) => Order::GiveUp(give_up.volume.into()),
+            O::LetGo(let_go) => Order::LetGo {
+                volume: let_go.volume.into(),
+                layers: let_go.layers.into_iter().map(LayerName::from).collect(),
+            },
             O::Follow(follow) => Order::Follow {
                 volume: follow.volume.into(),
                 through: None,
@@ -320,6 +359,14 @@ impl TryFrom<wire::Ordered> for Order {
             O::KnownStore(known) => Order::KnownStore {
                 store: known.store,
                 volumes: known.volumes.into_iter().map(VolumeName::from).collect(),
+            },
+            O::Pin(pin) => Order::Pin {
+                layers: local_layers(pin.layers)?,
+                states: pin.states.into_iter().map(PointId::from).collect(),
+            },
+            O::Unpin(unpin) => Order::Unpin {
+                layers: local_layers(unpin.layers)?,
+                states: unpin.states.into_iter().map(PointId::from).collect(),
             },
             O::Delete(delete) => Order::Delete(
                 delete
@@ -376,6 +423,15 @@ pub struct Heard {
     /// build before would refuse one as an order of no kind, taken for a
     /// release it does not know.
     pub keeps_logs: bool,
+    /// Whether the storage server said it takes Pin and Unpin: one of a build
+    /// before would refuse either as an order of no kind.
+    pub keeps_pins: bool,
+    /// Whether the storage server said it takes LetGo: one of a build before
+    /// would refuse it as an order of no kind.
+    pub lets_go: bool,
+    /// How far each layer or point's state ordered pinned is on this worker's
+    /// own disk, as the storage server last told it on this link.
+    pub pinned: BTreeMap<crate::state::AnyLayer, PinnedHere>,
     /// The pool volumes the storage server said let go of a given-back
     /// segment's bytes when ordered: none from a server of a build before.
     pub deletes_given_back: BTreeSet<PoolVolumeName>,
@@ -493,8 +549,21 @@ impl Heard {
         self.store = None;
         self.server_holds = None;
         self.keeps_logs = false;
+        self.keeps_pins = false;
+        self.lets_go = false;
+        self.pinned.clear();
         self.deletes_given_back.clear();
     }
+}
+
+/// How far something ordered pinned is on this worker's own disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinnedHere {
+    Whole,
+    /// Not all of it yet: being fetched, or short of this much room.
+    Lacking {
+        room: u64,
+    },
 }
 
 pub struct Hearing {
@@ -516,6 +585,14 @@ pub struct Hearing {
     cannot_forget_said: std::sync::atomic::AtomicBool,
     /// How many conversations with the storage server have begun.
     conversations: std::sync::atomic::AtomicU64,
+    /// The layers this worker's program writes to the pool itself (a make):
+    /// told as kept with what the storage server keeps, so that no place of
+    /// one is taken as written by no one. One whose writes may still reach
+    /// the pool stays until the program starts again.
+    written_here: Mutex<BTreeMap<AnyLayer, usize>>,
+    /// What the storage server last told it keeps, the layers this program
+    /// writes with it, and on which conversation.
+    last_local: Mutex<Option<(u64, BTreeSet<AnyLayer>)>>,
     /// The segments the storage server told given back in pool volumes that
     /// let go of their bytes, for this worker to delete once no worker reads
     /// them.
@@ -558,6 +635,8 @@ impl Default for Hearing {
             deleted: Mutex::default(),
             held_for_deletes: Arc::default(),
             deleting: Mutex::default(),
+            written_here: Mutex::default(),
+            last_local: Mutex::default(),
         }
     }
 }
@@ -587,11 +666,14 @@ impl Order {
             | Order::Release(_)
             | Order::Resume(_)
             | Order::GiveUp(_)
+            | Order::LetGo { .. }
             | Order::Follow { .. }
             | Order::TakeOver { .. } => true,
             Order::Grow { .. }
             | Order::KnownStore { .. }
             | Order::Forget(_)
+            | Order::Pin { .. }
+            | Order::Unpin { .. }
             | Order::Local
             | Order::Unfollow(_)
             | Order::KeepLog { .. }
@@ -613,9 +695,12 @@ impl Order {
             | Order::Release(_)
             | Order::Resume(_)
             | Order::GiveUp(_)
+            | Order::LetGo { .. }
             | Order::Follow { .. }
             | Order::TakeOver { .. }
             | Order::Unfollow(_)
+            | Order::Pin { .. }
+            | Order::Unpin { .. }
             | Order::KeepLog { .. }
             | Order::Delete(_) => true,
             Order::Freeze { .. }
@@ -647,6 +732,55 @@ impl Order {
 }
 
 impl Hearing {
+    /// `layer` is written to the pool by one more make of this worker's
+    /// program from now on.
+    pub fn writes(&self, layer: AnyLayer) {
+        *self
+            .written_here
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(layer)
+            .or_default() += 1;
+    }
+
+    /// Nothing of one make's writes of `layer` is on its way to the pool:
+    /// it is written here no more once no other make writes it.
+    pub fn wrote(&self, layer: &AnyLayer) {
+        let mut written = self
+            .written_here
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(makes) = written.get_mut(layer) {
+            *makes -= 1;
+            if *makes == 0 {
+                written.remove(layer);
+            }
+        }
+    }
+
+    /// Whether the storage server has said on its present conversation what
+    /// it keeps and writes, and `layer` was not of it: nothing of `layer`
+    /// was on its way to the pool then.
+    pub fn told_not_written(&self, layer: &AnyLayer) -> bool {
+        self.last_local
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|(conversation, kept)| {
+                *conversation == self.conversations() && !kept.contains(layer)
+            })
+    }
+
+    /// The layers this program writes to the pool itself.
+    pub fn written_here(&self) -> BTreeSet<AnyLayer> {
+        self.written_here
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect()
+    }
+
     /// Keeps `layer` for the storage server to forget what it told of it.
     fn forget_told(&self, layer: AnyLayer) {
         self.forgets
@@ -798,6 +932,13 @@ impl Hearing {
     fn change(&self, change: impl FnOnce(&mut Heard)) {
         change(&mut self.heard.lock().expect("what was heard is not poisoned"));
         self.changed.send_modify(|generation| *generation += 1);
+    }
+
+    /// Which conversation with the storage server this is: it grows each time
+    /// the two start to talk again.
+    pub fn conversation(&self) -> u64 {
+        self.conversations
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub fn read<T>(&self, look: impl FnOnce(&Heard) -> T) -> T {
@@ -1007,6 +1148,7 @@ impl Link {
             | Order::Drop { volume, .. }
             | Order::Release(volume)
             | Order::GiveUp(volume)
+            | Order::LetGo { volume, .. }
             | Order::TakeOver { volume, .. } => {
                 let giving_up = matches!(order, Order::GiveUp(_));
                 let taking_over = matches!(order, Order::TakeOver { .. });
@@ -1044,6 +1186,8 @@ impl Link {
             | Order::Grow { .. }
             | Order::KnownStore { .. }
             | Order::Forget(_)
+            | Order::Pin { .. }
+            | Order::Unpin { .. }
             | Order::Local
             | Order::KeepLog { .. }
             | Order::Delete(_) => {}
@@ -1378,6 +1522,19 @@ async fn hear<C: Cluster>(
                         heard.warm.insert(volume);
                     });
                 }
+                T::Pinned(pinned) => match layer(pinned.of) {
+                    Some(of) => {
+                        let here = match pinned.whole {
+                            true => PinnedHere::Whole,
+                            false => PinnedHere::Lacking { room: pinned.lacks },
+                        };
+                        tracing::info!(%of, ?here, "told how far something pinned is here");
+                        heard.change(|heard| {
+                            heard.pinned.insert(of, here);
+                        });
+                    }
+                    None => tracing::warn!("told how far something pinned is, without saying what"),
+                },
                 T::Behind(behind) => {
                     tracing::error!(
                         volume = behind.volume,
@@ -1404,6 +1561,27 @@ async fn hear<C: Cluster>(
                         for order in cut {
                             heard.failed.push((order, DROPPED_NOT_SERVED.to_owned()));
                         }
+                    });
+                }
+                T::LetGo(let_go) => {
+                    tracing::info!(
+                        volume = let_go.volume,
+                        "told let go: nothing of it is on its way to the pool"
+                    );
+                    let volume = VolumeName::from(let_go.volume);
+                    heard.answered(
+                        |order| matches!(order, Order::LetGo { volume: of, .. } if *of == volume),
+                    );
+                    heard.change(|heard| {
+                        heard.frozen.remove(&volume);
+                        heard.lives.remove(&volume);
+                        heard.held.remove(&volume);
+                        heard.behind.remove(&volume);
+                        heard.dropped.insert(volume.clone());
+                    });
+                    cluster.register(Change::Dropped {
+                        volumes: vec![volume],
+                        by: cluster.node().clone(),
                     });
                 }
                 T::Dropped(dropped) => {
@@ -1479,6 +1657,8 @@ async fn hear<C: Cluster>(
                     tracing::info!(?sizes, "told the pool volumes' sizes");
                     heard.change(|heard| {
                         heard.keeps_logs = sizes.keeps_logs;
+                        heard.keeps_pins = sizes.keeps_pins;
+                        heard.lets_go = sizes.lets_go;
                         heard.deletes_given_back = sizes
                             .pools
                             .iter()
@@ -1588,13 +1768,29 @@ async fn hear<C: Cluster>(
                 }),
                 T::Local(local) => {
                     heard.change(|heard| heard.server_holds = Some(local.holds_until_resumed));
+                    let mut kept: Vec<AnyLayer> = local
+                        .layers
+                        .iter()
+                        .cloned()
+                        .filter_map(|kept| layer(Some(kept)))
+                        .collect();
+                    // Below the ninth rules what is reported is what the
+                    // storage server keeps alone, as before.
+                    if cluster.rules() >= 9 {
+                        let written: Vec<AnyLayer> = heard
+                            .written_here()
+                            .into_iter()
+                            .filter(|written| !kept.contains(written))
+                            .collect();
+                        kept.extend(written);
+                    }
+                    *heard
+                        .last_local
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some((heard.conversations(), kept.iter().cloned().collect()));
                     cluster.register(Change::Local {
-                        kept: local
-                            .layers
-                            .iter()
-                            .cloned()
-                            .filter_map(|kept| layer(Some(kept)))
-                            .collect(),
+                        kept,
                         agreed: cluster.agreed_reports(),
                     });
                     let layers: Vec<LocalLayer> = local
@@ -1912,6 +2108,7 @@ fn change(told: wire::told::Told, node: &NodeName) -> Option<Change> {
         T::Failed(_)
         | T::Warm(_)
         | T::Dropped(_)
+        | T::LetGo(_)
         | T::Fetched(_)
         | T::Local(_)
         | T::Sizes(_)
@@ -1923,7 +2120,8 @@ fn change(told: wire::told::Told, node: &NodeName) -> Option<Change> {
         | T::Released(_)
         | T::Resumed(_)
         | T::Followed(_)
-        | T::Behind(_) => {
+        | T::Behind(_)
+        | T::Pinned(_) => {
             return None;
         }
     })
@@ -2137,6 +2335,41 @@ pub async fn answer<C: Cluster>(cluster: &C, asked: wire::Asked) -> wire::Answer
                 }
             }
         }
+        Some(wire::asked::Ask::Layer(wire::AskLayer { any: Some(any), .. })) => {
+            match layer(Some(any)) {
+                Some(asked) => {
+                    let named = match &asked {
+                        AnyLayer::Disk(name) => name.0.clone(),
+                        AnyLayer::Memory(name) => name.0.clone(),
+                        AnyLayer::State(point) => point.0.clone(),
+                    };
+                    let found = cluster.state().places(&asked).or_else(|refused| {
+                        match cluster.granted_to(&asked).is_empty() {
+                            true => Err(refused),
+                            false => Ok(Vec::new()),
+                        }
+                    });
+                    match found {
+                        Ok(mut segments) => {
+                            with_own_grants(cluster, &mut segments, &asked);
+                            tracing::info!(question, layer = %asked, segments = segments.len(), "answered a layer's places");
+                            To::Layer(wire::LayerAnswer {
+                                layer: named,
+                                segments,
+                            })
+                        }
+                        Err(refused) => {
+                            tracing::info!(question, %refused, "asked for the places of a layer this worker's view has not");
+                            To::MissingLayer(wire::NoSuchLayer { layer: named })
+                        }
+                    }
+                }
+                None => {
+                    tracing::warn!(question, "asked for the places of a layer of no kind");
+                    To::MissingLayer(wire::NoSuchLayer::default())
+                }
+            }
+        }
         Some(wire::asked::Ask::Layer(ask)) => {
             let name = MemoryLayerName::from(ask.layer);
             let own = AnyLayer::Memory(name.clone());
@@ -2255,6 +2488,8 @@ mod keeps_logs_tests;
 mod known_tests;
 #[cfg(test)]
 mod own_left_tests;
+#[cfg(test)]
+mod pins_tests;
 
 #[cfg(test)]
 mod tests {

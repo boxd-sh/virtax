@@ -65,6 +65,10 @@ enum Job {
     Release(VolumeName),
     Resume(VolumeName),
     GiveUp(VolumeName),
+    LetGo {
+        volume: VolumeName,
+        layers: Vec<LayerName>,
+    },
     Follow {
         volume: VolumeName,
         through: Option<u64>,
@@ -87,6 +91,11 @@ enum Job {
 /// before it takes the volume back and fails.
 const RELEASING: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// The longest a let-go of a volume whose record is gone waits for its
+/// layers' writes on their way to the pool: past it, it fails and its places
+/// stay held.
+const LETTING_GO: std::time::Duration = std::time::Duration::from_secs(60);
+
 impl Job {
     fn subject(&self) -> Subject {
         match self {
@@ -97,6 +106,7 @@ impl Job {
             | Self::Release(volume)
             | Self::Resume(volume)
             | Self::GiveUp(volume)
+            | Self::LetGo { volume, .. }
             | Self::Follow { volume, .. }
             | Self::TakeOver { volume, .. }
             | Self::Unfollow(volume)
@@ -167,6 +177,13 @@ impl Job {
                 Self::Resume(volume) => crate::ordered::Order::Resume(crate::OrderResume {
                     volume: volume.as_str().to_owned(),
                 }),
+                Self::LetGo { volume, layers } => crate::ordered::Order::LetGo(crate::OrderLetGo {
+                    volume: volume.as_str().to_owned(),
+                    layers: layers
+                        .iter()
+                        .map(|layer| layer.as_str().to_owned())
+                        .collect(),
+                }),
                 Self::GiveUp(volume) => crate::ordered::Order::GiveUp(crate::OrderGiveUp {
                     volume: volume.as_str().to_owned(),
                 }),
@@ -236,6 +253,7 @@ impl Job {
             Self::Release(_) => Some("release"),
             Self::Resume(_) => Some("resume"),
             Self::GiveUp(_) => Some("give up"),
+            Self::LetGo { .. } => Some("let go"),
             Self::Follow { through: None, .. } => Some("follow"),
             Self::Follow {
                 through: Some(_), ..
@@ -314,6 +332,15 @@ impl Orders {
     ) {
         tracing::info!(?order, "ordered");
         let jobs = match order {
+            Order::Pin(layers) => {
+                self.engine.pin(&layers);
+                Vec::new()
+            }
+            Order::Unpin(layers) => {
+                self.engine.unpin(&layers);
+                self.link.unpinned(&layers);
+                Vec::new()
+            }
             Order::Warm {
                 volume,
                 until_resumed,
@@ -324,16 +351,23 @@ impl Orders {
             Order::Freeze { volume, live } => vec![Job::Freeze { volume, live }],
             Order::Save(layer) => vec![Job::Save(layer)],
             Order::Bring(layers) => layers.into_iter().map(Job::Bring).collect(),
-            Order::Keep { point, state, seen } => vec![Job::Keep { point, state, seen }],
+            Order::Keep { point, state, seen } => {
+                self.engine.keep_ordered(&point);
+                vec![Job::Keep { point, state, seen }]
+            }
             Order::Fetch { point, seen } => vec![Job::Fetch { point, seen }],
             Order::Drop { volume, removed } => vec![Job::Drop { volume, removed }],
             Order::Grow { volume, size } => vec![Job::Grow { volume, size }],
             Order::Forget(layers) => vec![Job::Forget(layers)],
-            Order::Local => vec![Job::Local],
+            Order::Local => {
+                self.engine.conversation_began();
+                vec![Job::Local]
+            }
             Order::KnownStore { store, volumes } => vec![Job::KnownStore { store, volumes }],
             Order::Release(volume) => vec![Job::Release(volume)],
             Order::Resume(volume) => vec![Job::Resume(volume)],
             Order::GiveUp(volume) => vec![Job::GiveUp(volume)],
+            Order::LetGo { volume, layers } => vec![Job::LetGo { volume, layers }],
             Order::Follow(volume) => vec![Job::Follow {
                 volume,
                 through: None,
@@ -520,7 +554,9 @@ impl Orders {
                 });
             }
             Job::Keep { point, state, seen } => {
-                self.engine.keep_state_seeing(point, state, seen.as_ref())?;
+                let kept = self.engine.keep_state_seeing(point, state, seen.as_ref());
+                self.engine.keep_ended(point);
+                kept?;
             }
             Job::Fetch { point, seen } => {
                 self.engine.fetch_state_seeing(point, *seen)?;
@@ -562,6 +598,14 @@ impl Orders {
             Job::Resume(volume) => {
                 self.engine.resume(volume)?;
                 self.link.tell(Told::Resumed(volume.clone()));
+            }
+            Job::LetGo { volume, layers } => {
+                if let Some(disk) = self.engine.disk(volume) {
+                    disk.end_waiting();
+                }
+                self.engine.mark_removed(layers);
+                self.blocks.let_go(volume, crate::blocks::LetGo::Dropped);
+                self.engine.let_go_removed(volume, layers, LETTING_GO)?;
             }
             Job::GiveUp(volume) => {
                 if let Some(disk) = self.engine.disk(volume) {

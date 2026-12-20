@@ -7,7 +7,8 @@ use virtax_cluster::state::Disks;
 use virtax_control_api::disk::disk_server::Disk as Service;
 use virtax_control_api::disk::{
     CopyRequest, CreateRequest, FromImageRequest, FromUrlRequest, GetRequest, GrowRequest,
-    ListAnswer, ListRequest, ReadyRequest, RemoveAnswer, RemoveRequest, UpdateRequest, credentials,
+    ListAnswer, ListRequest, PinRequest, ReadyRequest, RemoveAnswer, RemoveRequest, UnpinRequest,
+    UpdateRequest, credentials,
 };
 use virtax_machine::proto::{Disk, NoSuchDisk};
 
@@ -118,12 +119,39 @@ impl Service for Api {
     async fn grow(&self, request: Request<GrowRequest>) -> Result<Response<Disk>, Status> {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
-        self.propose(Change::GrowDisk(GrowDisk {
-            disk: request.disk,
-            size: request.size,
-        }))
-        .await
-        .map(Response::new)
+        let disk: Disk = self
+            .propose(Change::GrowDisk(GrowDisk {
+                disk: request.disk,
+                size: request.size,
+            }))
+            .await?;
+        Ok(Response::new(crate::pinned::disk(&self.state(), disk)))
+    }
+
+    async fn pin(&self, request: Request<PinRequest>) -> Result<Response<Disk>, Status> {
+        let request = request.into_inner();
+        crate::given::Given::given(&request)?;
+        let disk: Disk = crate::pinned::proposed(
+            self,
+            &self.control_names(),
+            virtax_cluster::proto::pin::Thing::Disk(request.disk),
+            Some(request.on),
+        )
+        .await?;
+        Ok(Response::new(crate::pinned::disk(&self.state(), disk)))
+    }
+
+    async fn unpin(&self, request: Request<UnpinRequest>) -> Result<Response<Disk>, Status> {
+        let request = request.into_inner();
+        crate::given::Given::given(&request)?;
+        let disk: Disk = crate::pinned::proposed(
+            self,
+            &self.control_names(),
+            virtax_cluster::proto::pin::Thing::Disk(request.disk),
+            None,
+        )
+        .await?;
+        Ok(Response::new(crate::pinned::disk(&self.state(), disk)))
     }
 
     async fn get(&self, request: Request<GetRequest>) -> Result<Response<Disk>, Status> {
@@ -141,12 +169,13 @@ impl Service for Api {
     async fn update(&self, request: Request<UpdateRequest>) -> Result<Response<Disk>, Status> {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
-        self.propose(Change::UpdateDisk(UpdateDisk {
-            disk: request.disk,
-            described: request.described,
-        }))
-        .await
-        .map(Response::new)
+        let disk: Disk = self
+            .propose(Change::UpdateDisk(UpdateDisk {
+                disk: request.disk,
+                described: request.described,
+            }))
+            .await?;
+        Ok(Response::new(crate::pinned::disk(&self.state(), disk)))
     }
 
     async fn ready(&self, request: Request<ReadyRequest>) -> Result<Response<Disk>, Status> {
@@ -183,6 +212,7 @@ fn got(state: &virtax_cluster::state::State, id: &str) -> Result<Disk, Status> {
         .table::<Disks>()
         .get(&id.to_owned())
         .cloned()
+        .map(|disk| crate::pinned::disk(state, disk))
         .ok_or_else(|| no_such_disk(id))
 }
 
@@ -191,7 +221,9 @@ fn got(state: &virtax_cluster::state::State, id: &str) -> Result<Disk, Status> {
 fn settled(state: &virtax_cluster::state::State, id: &str) -> Option<Result<Disk, Status>> {
     match state.table::<Disks>().get(&id.to_owned()) {
         None => Some(Err(no_such_disk(id))),
-        Some(disk) if disk.ready || disk.failed.is_some() => Some(Ok(disk.clone())),
+        Some(disk) if disk.ready || disk.failed.is_some() => {
+            Some(Ok(crate::pinned::disk(state, disk.clone())))
+        }
         Some(_) => None,
     }
 }
@@ -204,7 +236,7 @@ fn listed(state: &virtax_cluster::state::State, request: &ListRequest) -> Vec<Di
         .filter(|disk| request.frozen.is_none_or(|frozen| disk.frozen == frozen))
         .filter(|disk| request.unused.is_none_or(|unused| !unused || !used(disk)))
         .filter(|disk| matches(*disk, request.matching.as_ref()))
-        .cloned()
+        .map(|disk| crate::pinned::disk(state, disk.clone()))
         .collect()
 }
 

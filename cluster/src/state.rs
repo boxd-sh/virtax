@@ -129,6 +129,7 @@ pub mod machines;
 pub mod maps;
 pub mod members;
 pub mod networks;
+pub mod pins;
 pub mod places;
 pub mod points;
 #[cfg(feature = "keeper-rig")]
@@ -184,6 +185,7 @@ pub use networks::{
     PortByMachine, PortByRange, PortIndexes, Ports, RangeByAddress, RangeByHolder, RangeByUse,
     RangeIndexes, Ranges, answered,
 };
+pub use pins::PinsHeld;
 pub use places::{Places, PoolPlaces, first_places_missed};
 pub use points::{ByDisk, ByMachine, ByOf, Points, Taken, Unready};
 #[cfg(test)]

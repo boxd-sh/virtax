@@ -280,6 +280,11 @@ impl State {
         &self.derived
     }
 
+    /// Whether some row refers to `layer`: the pool's collection's count.
+    pub fn refers_to_layer(&self, layer: &proto::StoredLayerName) -> bool {
+        layer.name.is_none() || self.derived.referenced(layer)
+    }
+
     /// The fields of the kinds held as tables whose rows, or their order,
     /// differ from `other`'s: for tools that say where two states part.
     pub fn differing_tables(&self, other: &Self) -> Vec<&'static str> {

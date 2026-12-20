@@ -242,6 +242,14 @@ impl FilePool {
         Ok(Self::with(file, size, block, 8))
     }
 
+    /// The file at `path` as it is, opened for reading only: nothing is
+    /// made, sized or written.
+    pub fn open_to_read(path: &Path, block: u32) -> std::io::Result<Self> {
+        let file = File::open(path)?;
+        let size = file.metadata()?.len();
+        Ok(Self::with(file, size, block, 8))
+    }
+
     pub fn set_delay(&self, delay: Duration) {
         let nanos = u64::try_from(delay.as_nanos()).unwrap_or(u64::MAX);
         self.shared.delay.store(nanos, Ordering::Relaxed);

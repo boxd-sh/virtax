@@ -231,6 +231,7 @@ impl engine::Cluster for RecordCluster {
             engine::Told::Warm { .. }
             | engine::Told::Fetched { .. }
             | engine::Told::Dropped(_)
+            | engine::Told::LetGo(_)
             | engine::Told::Local(_)
             | engine::Told::Disk(_)
             | engine::Told::Waiting(_)
@@ -241,7 +242,8 @@ impl engine::Cluster for RecordCluster {
             | engine::Told::Released(_)
             | engine::Told::Resumed(_)
             | engine::Told::Followed { .. }
-            | engine::Told::Behind { .. } => {
+            | engine::Told::Behind { .. }
+            | engine::Told::Pinned { .. } => {
                 return;
             }
         };

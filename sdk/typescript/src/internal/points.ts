@@ -1,8 +1,8 @@
-import type { Cancel, Described, DiskId, Matching, Ref } from "../common.js";
+import type { Cancel, Described, DiskId, Matching, NodeName, Ref } from "../common.js";
 import type { Machine } from "../machine.js";
 import type { Point, Points } from "../point.js";
 import { VirtaxError } from "../errors.js";
-import { describing, described, matching, needsOut, present, ref } from "./convert.js";
+import { describing, described, matching, needsOut, pinnedOut, present, ref } from "./convert.js";
 import { inward, outward } from "./ids.js";
 import { shapeOut } from "./machines.js";
 import type { Wire } from "./wire.js";
@@ -23,6 +23,7 @@ export function pointOut(wire: W): Point {
     ...(present(wire, "failed") && wire["failed"] !== "" ? { failed: wire["failed"] } : {}),
     ...(present(wire, "doubtful") && wire["doubtful"] !== "" ? { doubtful: wire["doubtful"] } : {}),
     needs: needsOut(wire["needs"]),
+    ...pinnedOut(wire),
     kind: shape.kind,
   } as Point;
 }
@@ -49,6 +50,14 @@ export class Points$ implements Points {
       throw new VirtaxError({ class: "conflict", code: "point-failed", point: answered.id, why: answered.failed, message: "the point could not be kept, and never becomes ready" });
     }
     return answered;
+  }
+
+  async pin(point: Ref<Point>, options: { on?: readonly NodeName[] } = {}): Promise<Point> {
+    return pointOut(await this.wire.unary("Point", "Pin", { point: inward("point", ref(point)), on: [...(options.on ?? [])] }));
+  }
+
+  async unpin(point: Ref<Point>): Promise<Point> {
+    return pointOut(await this.wire.unary("Point", "Unpin", { point: inward("point", ref(point)) }));
   }
 
   async remove(point: Ref<Point>): Promise<void> {

@@ -1071,6 +1071,15 @@ pub enum Conflict {
         /// The machine's.
         machine: Architecture,
     },
+    /// A worker named in a pin is of another architecture than what is pinned: nothing is pinned.
+    WorkerOtherArchitecture {
+        /// The worker.
+        worker: NodeName,
+        /// The worker's architecture.
+        architecture: Architecture,
+        /// The architecture of what was to be pinned.
+        pinned: Architecture,
+    },
     /// The worker the machine is on has no endpoint in the fabric with a session up.
     NoEndpointThere {
         /// The worker.
@@ -1279,6 +1288,9 @@ impl Conflict {
             Self::OtherArchitecture { .. } => {
                 "the boot disk is of another architecture than the machine"
             }
+            Self::WorkerOtherArchitecture { .. } => {
+                "the worker is of another architecture than what is pinned"
+            }
             Self::NetConnected { .. } => {
                 "the net is on a connected network, which the outside reaches through the fabric it is connected to"
             }
@@ -1376,6 +1388,14 @@ impl fmt::Display for Conflict {
             Self::NetConnected { machine, net } => Said::new(self.reason())
                 .field("machine", machine)
                 .field("net", net),
+            Self::WorkerOtherArchitecture {
+                worker,
+                architecture,
+                pinned,
+            } => Said::new(self.reason())
+                .field("worker", worker)
+                .field("architecture", architecture)
+                .field("pinned", pinned),
             Self::NoEndpointThere { node } => Said::new(self.reason()).field("node", node),
             Self::NoInit { machine } => Said::new(self.reason()).field("machine", machine),
             Self::BootBlockStays { block } => Said::new(self.reason()).field("block", block),
@@ -1463,6 +1483,13 @@ pub enum Exhausted {
         /// and something else keeps it out.
         lacks: Vec<Lacking>,
     },
+    /// A worker's own disk has no room to keep all of a disk or a point that was to be pinned: nothing is pinned.
+    NoRoomToPin {
+        /// The worker.
+        worker: crate::NodeName,
+        /// How much more room it would need.
+        lacks: crate::Bytes,
+    },
     /// No address of the machines' block is free.
     NoAddressFree {
         /// The block that is full: the network's range, or the range every net's address is picked from when the network has none.
@@ -1495,6 +1522,7 @@ impl Exhausted {
     pub fn reason(&self) -> &str {
         match self {
             Self::NoRoom { .. } => "no worker has room for the machine",
+            Self::NoRoomToPin { .. } => "a worker's own disk has no room to keep all of it",
             Self::NoAddressFree { .. } => "no address of the machines' block is free",
             Self::PoolFull { .. } => "the pool has no room left to hand out",
             Self::NoFreePort { .. } => "no port is free",
@@ -1515,6 +1543,9 @@ impl fmt::Display for Exhausted {
                         .as_ref(),
                 )
             }
+            Self::NoRoomToPin { worker, lacks } => Said::new(self.reason())
+                .field("worker", worker)
+                .field("lacks", lacks),
             Self::NoAddressFree { block } => Said::new(self.reason()).field("block", block),
             Self::PoolFull => Said::new(self.reason()),
             Self::NoFreePort { address } => {
@@ -2232,6 +2263,13 @@ fn known(name: &str, bytes: &[u8], sentence: &str) -> Option<Error> {
                 lacks: it.lacks.into_iter().filter_map(lacking_of).collect(),
             })
         }
+        "virtax.machine.NoRoomToPin" => {
+            let it: model::NoRoomToPin = decoded(bytes)?;
+            Error::Exhausted(Exhausted::NoRoomToPin {
+                worker: it.worker.into(),
+                lacks: crate::Bytes::new(it.lacks),
+            })
+        }
         "virtax.cluster.NoAddressFree" => {
             let it: cluster::NoAddressFree = decoded(bytes)?;
             Error::Exhausted(Exhausted::NoAddressFree { block: it.block })
@@ -2580,6 +2618,14 @@ fn known(name: &str, bytes: &[u8], sentence: &str) -> Option<Error> {
                 disk: DiskId::from(it.disk.clone()),
                 disk_architecture: Architecture::of_wire(it.disk_architecture)?,
                 machine: Architecture::of_wire(it.machine)?,
+            })
+        }
+        "virtax.machine.WorkerOtherArchitecture" => {
+            let it: model::WorkerOtherArchitecture = decoded(bytes)?;
+            Error::Conflict(Conflict::WorkerOtherArchitecture {
+                worker: it.worker.into(),
+                architecture: Architecture::of_wire(it.architecture)?,
+                pinned: Architecture::of_wire(it.pinned)?,
             })
         }
         "virtax.machine.NoFirmwareThere" => {

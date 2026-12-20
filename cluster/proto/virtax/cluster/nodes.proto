@@ -7,6 +7,7 @@ import "virtax/cluster/changes.proto";
 import "virtax/cluster/cluster.proto";
 import "virtax/cluster/ingress.proto";
 import "virtax/cluster/access.proto";
+import "virtax/cluster/storage.proto";
 
 service Nodes {
   rpc Propose(ProposeRequest) returns (ProposeAnswer);
@@ -133,6 +134,17 @@ message Usage {
   // What the worker's host has, as its program knows it: its architecture
   // first. A leader of rules 8 keeps it.
   optional virtax.machine.Has has = 20;
+  // How far each layer that was ordered pinned is on the worker's own disk,
+  // as its storage server told it. A leader of rules 9 keeps it.
+  repeated PinnedHere pinned = 21;
+}
+
+message PinnedHere {
+  // A disk's or a memory layer, or a point's state as its state layer.
+  StoredLayerName of = 1;
+  bool whole = 2;
+  // The room the worker's own disk is short of for it.
+  optional uint64 lacks = 3;
 }
 
 message NetworkSeen {

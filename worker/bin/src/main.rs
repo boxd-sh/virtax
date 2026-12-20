@@ -17,6 +17,7 @@ mod metered;
 mod names;
 mod net;
 mod peers;
+mod pinned;
 mod progress;
 mod reach;
 mod real;
@@ -1151,6 +1152,7 @@ async fn serve<C: cluster::Cluster>(
     };
     let link = link::Link::open_holding(flags.link, cluster.clone(), Arc::clone(&held_by_deletes));
     let heard = link.heard.clone();
+    let pinning = link.clone();
     let paths = config::Paths {
         vmm: vmm_program(flags.vmm)?,
         vmms: flags.vmms,
@@ -1261,6 +1263,10 @@ async fn serve<C: cluster::Cluster>(
         async { workers.await?.map_err(anyhow::Error::from) },
         worker.work(stop.clone()),
         async { measure::on_own_thread(cluster.clone(), stop.clone(), putting_away, heard).await },
+        async {
+            pinned::keep(&*cluster, &pinning, stop.clone()).await;
+            anyhow::Ok(())
+        },
         async {
             if let Some(names) = names {
                 names.await;

@@ -334,7 +334,29 @@ fn no_worker_of(state: &State, needs: model::Needs, need: Need, not: Option<&str
     .into()
 }
 
-pub fn pick(state: &State, need: Need, not: Option<&str>) -> Result<String, Refusal> {
+/// What a machine is made from, for placement's preference for a worker
+/// that has all of what of it is pinned: the point it starts from, and its
+/// disks.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MadeFrom<'a> {
+    pub point: Option<&'a str>,
+    pub disks: &'a [String],
+}
+
+impl MadeFrom<'_> {
+    /// Nothing: a pick that prefers no worker for what it holds.
+    pub const NOTHING: MadeFrom<'static> = MadeFrom {
+        point: None,
+        disks: &[],
+    };
+}
+
+pub fn pick(
+    state: &State,
+    need: Need,
+    not: Option<&str>,
+    from: MadeFrom<'_>,
+) -> Result<String, Refusal> {
     let taking = state
         .table::<Members>()
         .by_in_order::<MemberTakingMachines>(true..=true);
@@ -344,11 +366,26 @@ pub fn pick(state: &State, need: Need, not: Option<&str>) -> Result<String, Refu
         .enumerate()
         .filter(|(_, member)| member_name(member) != not)
         .collect();
-    let picked = candidates
+    let roomy: Vec<(usize, &proto::Member, Room)> = candidates
         .iter()
         .filter_map(|(at, member)| Some((*at, *member, room(state, member, need)?)))
-        .min_by(|(a, _, one), (b, _, other)| before(*one, *other).then(a.cmp(b)))
-        .and_then(|(_, member, _)| member_name(member).map(String::from));
+        .collect();
+    let wanted = super::pin::pinned_read_by(state, from.point, from.disks);
+    let holding: Vec<(usize, &proto::Member, Room)> = match wanted.is_empty() {
+        true => Vec::new(),
+        false => roomy
+            .iter()
+            .filter(|(_, member, _)| super::pin::holds(state, member, &wanted))
+            .copied()
+            .collect(),
+    };
+    let picked = match holding.is_empty() {
+        true => roomy,
+        false => holding,
+    }
+    .into_iter()
+    .min_by(|(a, _, one), (b, _, other)| before(*one, *other).then(a.cmp(b)))
+    .and_then(|(_, member, _)| member_name(member).map(String::from));
     picked.ok_or_else(|| {
         if let Some(needs) = by_architecture(state, need) {
             return no_worker_of(state, needs, need, not);
@@ -468,7 +505,9 @@ pub fn to_start(
     given: &str,
     need: Need,
     disks: &[String],
+    point: Option<&str>,
 ) -> Result<Placing, Refusal> {
+    let from = MadeFrom { point, disks };
     let disks = || disks.iter().map(String::as_str);
     if !given.is_empty() {
         worker_at(state, given)?;
@@ -485,7 +524,7 @@ pub fn to_start(
             "it waits for its disk {volume} to be let go by {holder}"
         )));
     }
-    near(state, given, need, where_open(state, disks())).map(Placing::On)
+    near(state, given, need, where_open(state, disks()), from).map(Placing::On)
 }
 
 pub fn near(
@@ -493,16 +532,23 @@ pub fn near(
     given: &str,
     need: Need,
     open: Option<String>,
+    from: MadeFrom<'_>,
 ) -> Result<String, Refusal> {
     match open {
         Some(open) if given.is_empty() && check(state, &open, need).is_ok() => Ok(open),
-        _ => on(state, given, need, None),
+        _ => on(state, given, need, None, from),
     }
 }
 
-pub fn on(state: &State, given: &str, need: Need, not: Option<&str>) -> Result<String, Refusal> {
+pub fn on(
+    state: &State,
+    given: &str,
+    need: Need,
+    not: Option<&str>,
+    from: MadeFrom<'_>,
+) -> Result<String, Refusal> {
     if given.is_empty() {
-        return pick(state, need, not);
+        return pick(state, need, not, from);
     }
     check(state, given, need)?;
     Ok(String::from(given))

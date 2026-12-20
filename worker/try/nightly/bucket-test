@@ -45,6 +45,16 @@ figure: write_1gib_ms 2100
 figure: read_1gib_ms 900
 figure: stop_start_ms 2400
 figure: wake_ms_a_running_machine 120
+figure: start_unpinned_seconds 0.512
+figure: pin_disk_seconds 4
+figure: wake_unpinned_seconds 0.774
+figure: pin_point_seconds 6
+figure: wake_pinned_pool_out_of_reach_seconds 0.402
+figure: start_unpinned_fetched_mib 3.5
+figure: start_pinned_fetched_mib 0.0
+figure: wake_unpinned_fetched_mib 260.1
+09:00:01 pin: (pool--euc1-az1--x-s3) the control (a start from a disk not pinned, under the block, that must not run) is left out: this cluster has one worker
+09:00:01 pin: (pool--euc1-az1--x-s3) a start from a disk pinned to the worker did not run within 45 s with the bucket out of reach
 figure: storage_kills_survived 3
 figure: writes_synced 5120
 09:00:02 ok: no write lost across the kills: all 5120 lines said synced are in the log, in order
@@ -56,7 +66,7 @@ bucket-bench)
     ;;
 bucket-short)
     if [ -n "${REFUSED:-}" ]; then printf '09:00:04 refused: the store does not take a conditional write\nFAIL (1)\n'; exit 1; fi
-    printf 'figure: cold_boot_ms 410\nfigure: write_1gib_ms 3900\nfigure: read_1gib_ms 1500\nfigure: stop_start_ms 2600\nfigure: wake_ms_a_running_machine 140\nPASS\n'
+    printf 'figure: cold_boot_ms 410\nfigure: write_1gib_ms 3900\nfigure: read_1gib_ms 1500\nfigure: stop_start_ms 2600\nfigure: wake_ms_a_running_machine 140\nfigure: start_unpinned_seconds 0.9\nfigure: pin_disk_seconds 8\nfigure: start_pinned_pool_out_of_reach_seconds 0.35\nfigure: wake_unpinned_seconds 1.2\nfigure: pin_point_seconds 11\nfigure: wake_pinned_pool_out_of_reach_seconds 0.48\nfigure: start_unpinned_fetched_mib 3.6\nfigure: start_pinned_fetched_mib 0.0\nfigure: wake_unpinned_fetched_mib 258.0\nfigure: wake_pinned_fetched_mib 0.0\nPASS\n'
     ;;
 esac
 TOOL
@@ -70,6 +80,9 @@ check "the proof is on the Express bucket under the run's prefix" "grep -q '^PRO
 check "the short run is on the general purpose bucket under its own prefix" "grep -q '^PROOF_BUCKET=.virtax-nightly-test-bucket-std ' '$here/given-bucket-short.env' && grep -q '^PROOF_BUCKET_PREFIX=nightly-one-standard/$' '$here/given-bucket-short.env'"
 check "the bench is given both buckets and the program" "grep -q '^PROOF_BUCKET_STANDARD=.virtax-nightly-test-bucket-std ' '$here/given-bucket-bench.env' && grep -q '^PROOF_BENCH_PROGRAM=' '$here/given-bucket-bench.env'"
 check "the machine's figures in pairs" "[ \"\$(value one express_write_1gib_ms) \$(value one standard_write_1gib_ms) \$(value one express_wake_ms) \$(value one standard_wake_ms)\" = '2100 3900 120 140' ]"
+check "what a pin saves, in pairs: starts and machines from a point, unpinned beside pinned, and the pins' own time" "[ \"\$(value one express_start_unpinned_seconds) \$(value one standard_start_pinned_pool_out_of_reach_seconds) \$(value one standard_wake_unpinned_seconds) \$(value one standard_wake_pinned_pool_out_of_reach_seconds) \$(value one express_pin_disk_seconds) \$(value one standard_pin_point_seconds)\" = '0.512 0.35 1.2 0.48 4 11' ] && [ \"\$(jq -r .figures.standard_start_pinned_pool_out_of_reach_seconds.better '$result')\" = lower ]"
+check "what each start and wake read from the pool, pinned beside unpinned" "[ \"\$(value one express_start_unpinned_fetched_mib) \$(value one express_start_pinned_fetched_mib) \$(value one standard_wake_unpinned_fetched_mib) \$(value one standard_wake_pinned_fetched_mib)\" = '3.5 0 258 0' ]"
+check "the pin gates nothing: a pinned figure missing is no check, and what it said is in the notes and pin.txt" "[ \"\$(value one express_start_pinned_pool_out_of_reach_seconds)\" = none ] && ! jq -e '.checks[] | select(.name | test(\"pin|pool_out_of_reach\"))' '$result' >/dev/null && jq -e '.notes | test(\"Pin \\\\(no check\\\\): \\\\(pool--euc1-az1--x-s3\\\\) the control\")' '$result' >/dev/null && grep -q 'did not run within 45 s' '$here/one/pin.txt'"
 check "the bench's figures under its own names" "[ \"\$(value one express_put_mib_s) \$(value one standard_get_first_byte_ms_p50)\" = '950 18' ]"
 check "a throughput is better higher, a latency lower" "[ \"\$(jq -r '.figures.express_put_mib_s.better + \" \" + .figures.standard_get_first_byte_ms_p50.better' '$result')\" = 'higher lower' ]"
 check "a phase the bench said failed is in the notes" "jq -e '.notes | test(\"failed_wake=throttled\")' '$result' >/dev/null"

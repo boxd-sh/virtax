@@ -18,6 +18,9 @@ export function diskActions(disk: Disk, open: (form: DiskForm) => void): (Action
     { label: "Copy", does: async () => go({ at: "disks", open: { new: { copy: disk.id } } }), off: making },
     { label: "Grow", does: async () => open("grow"), off: disk.frozen ? "A frozen disk never changes" : undefined },
     { label: "Edit name, labels and tags", does: async () => open("describe") },
+    disk.pinned
+      ? { label: "Unpin", does: () => api.disk.unpin({ disk: disk.id }), done: `Unpinned ${name}` }
+      : { label: "Pin to every worker", does: () => api.disk.pin({ disk: disk.id }), off: making, done: `Pinned ${name}` },
     "line",
     {
       label: "Remove",

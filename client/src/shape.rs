@@ -368,14 +368,17 @@ fn needs_of_old(field: &FieldDescriptor) -> bool {
         )
 }
 
-/// A list a control node of a build from before it never sends, which a
-/// later one always sends with something in it: an empty one is a build that
-/// says none of it, and is left out, never written as an empty list.
+/// A list whose emptiness says that nothing is given, never that the list is
+/// empty, so an empty one is left out, never written as an empty list: one a
+/// control node of a build from before it never sends and a later one always
+/// sends with something in it, or the workers a pin is to, which a pin to
+/// every worker leaves out.
 fn said_when_any(field: &FieldDescriptor) -> bool {
     matches!(
         (field.parent_message().full_name(), field.name()),
         ("virtax.control.cluster.Totals", "by_architecture")
             | ("virtax.machine.Has", "interrupt_controllers")
+            | ("virtax.machine.Pinned", "to")
     )
 }
 
