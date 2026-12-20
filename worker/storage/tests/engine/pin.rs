@@ -1056,3 +1056,52 @@ fn an_unpinned_layer_no_longer_keeps_its_open_and_is_opened_from_the_pool() {
     );
     model.check(&disk);
 }
+
+/// What its pin kept is not used for a layer this worker no longer holds
+/// whole: one chunk file lost since, the layer is opened from the pool as
+/// today (its headers read), told whole, and reads as written.
+#[test]
+fn a_pinned_layer_missing_a_chunk_here_is_opened_from_the_pool_as_today() {
+    let place = Place::small();
+    let (model, opened) = pinned_and_kept(&place);
+    let dir = layer_dir(&place, "worker-1");
+    let chunk = std::fs::read_dir(&dir)
+        .expect("the layer's dir")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.parse::<u64>().is_ok())
+        })
+        .expect("a chunk file");
+    std::fs::remove_file(&chunk).expect("a chunk lost");
+    let pool = Going::new(Arc::clone(&place.pool));
+    let engine = place.worker_on("worker-1", Arc::clone(&pool) as Arc<dyn PoolIo>);
+    engine.conversation_began();
+    let before = pinned(&place, &v0()).len();
+    engine.pin(&[v0()]);
+    told_whole_after(&place, &v0(), before);
+    // Today's open reads every place's header; the record's would read only
+    // the lost chunk.
+    let places = place
+        .record
+        .state
+        .lock()
+        .expect("record")
+        .segments
+        .iter()
+        .filter(|segment| segment.layer() == Some(&v0()))
+        .count() as u64;
+    assert!(
+        pool.reads.load(Ordering::SeqCst) >= places,
+        "opened from the pool, its {places} places' headers read: {} reads",
+        pool.reads.load(Ordering::SeqCst)
+    );
+    assert_eq!(engine.opened_as(&LayerName::from("v-0")), Some(opened));
+    place
+        .record
+        .put("v", SIZE, &["v-0"], None, Some("worker-1"));
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    model.check(&disk);
+}

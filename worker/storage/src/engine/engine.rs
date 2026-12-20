@@ -42,7 +42,9 @@ struct Read {
 /// A frozen layer's map as read from the pool: its head, and its body when
 /// the head is the layer's.
 /// The file in a pinned disk layer's dir that keeps what its open reads
-/// from the pool (see [`Engine::keep_pinned_open`]).
+/// from the pool (see [`Engine::keep_pinned_open`]). It carries the store's
+/// format version: a change of that format drops every pin record, which
+/// is then read again from the pool and kept anew.
 pub(super) const PIN_RECORD: &str = "pinned";
 
 struct MapRead {
@@ -1420,10 +1422,12 @@ impl Engine {
     /// pool. Only while it is pinned, and only if the cluster's answer,
     /// `segments`, names every place the record keeps sealed for this layer:
     /// a whole layer's sealed places are no one else's until they are given
-    /// back, which the answer would show. Otherwise, or if the record does
-    /// not decode, names another layer or sizes, or does not open whole, it
-    /// is removed and the layer is opened from the pool as if it never was:
-    /// none, and nothing of it is used.
+    /// back, which the answer would show; a view behind would not, so it is
+    /// also used only for a layer whole here, every chunk kept and every
+    /// segment its map reaches placed: one that reads nothing from the pool.
+    /// Otherwise, or if the record does not decode, names another layer or
+    /// sizes, or does not open whole, it is removed and the layer is opened
+    /// from the pool as if it never was: none, and nothing of it is used.
     fn open_as_pinned(&self, name: &LayerName, segments: &[Segment]) -> Option<Arc<Layer>> {
         if !self.is_pinned(name) {
             return None;
@@ -1437,15 +1441,31 @@ impl Engine {
                     .keys()
                     .next_back()
                     .map_or(0, |last| (u64::from(*last) + 1) * self.shared.segment);
-                match self.whole_layer(name, &found, end, map) {
-                    Ok(Some(layer)) => {
+                // Only a layer whole here, its chunks all kept: a chunk read
+                // from a recorded place whose header was not read could be
+                // another layer's, were this worker's view behind. Nothing is
+                // set aside on the record's account.
+                let fits = match LayerStore::exists(&self.shared.layers_root, name.as_str()) {
+                    true => self.local_store_fits(name, &found, false),
+                    false => Err("this worker keeps no copy of it".to_owned()),
+                };
+                match fits.map(|()| self.whole_layer(name, &found, end, map)) {
+                    Err(why) => why,
+                    Ok(Ok(Some(layer)))
+                        if layer.store.chunks_lacking().is_empty()
+                            && layer.reached_unplaced().is_empty() =>
+                    {
                         tracing::info!(layer = %name, "a pinned layer is opened from what its pin kept: nothing is read from the pool");
                         self.remember(&layer);
                         self.tell_whole_unless_agreed(&layer, segments);
                         return Some(layer);
                     }
-                    Ok(None) => "it does not open whole".to_owned(),
-                    Err(error) => error.to_string(),
+                    Ok(Ok(Some(_))) => {
+                        "this worker's copy lacks chunks of it, which would be read from the pool"
+                            .to_owned()
+                    }
+                    Ok(Ok(None)) => "it does not open whole".to_owned(),
+                    Ok(Err(error)) => error.to_string(),
                 }
             }
             Err(why) => why,
