@@ -1,9 +1,9 @@
 use super::*;
 use virtax_storage::engine::SeenFile;
 
-/// A pool whose reads fail once it is gone.
+/// The pool under test, whose reads fail once it is gone.
 struct Going {
-    pool: Arc<FilePool>,
+    pool: Arc<dyn PoolIo>,
     gone: AtomicBool,
     reads: AtomicU64,
     /// The bytes asked of the pool.
@@ -11,7 +11,7 @@ struct Going {
 }
 
 impl Going {
-    fn new(pool: Arc<FilePool>) -> Arc<Self> {
+    fn new(pool: Arc<dyn PoolIo>) -> Arc<Self> {
         Arc::new(Self {
             pool,
             gone: AtomicBool::new(false),
@@ -29,8 +29,16 @@ impl Going {
 }
 
 impl PoolIo for Going {
+    fn held_by(&self, holds: virtax_storage::bucket::Holds) {
+        self.pool.held_by(holds);
+    }
+
     fn size(&self) -> u64 {
         self.pool.size()
+    }
+
+    fn refresh(&self) -> Result<u64, PoolFailure> {
+        self.pool.refresh()
     }
 
     fn block(&self) -> u32 {
@@ -67,6 +75,30 @@ impl PoolIo for Going {
 
     fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone) {
         self.pool.write_then(at, data, done);
+    }
+
+    fn writes_in_flight(&self) -> u64 {
+        self.pool.writes_in_flight()
+    }
+
+    fn reads_given_back_empty(&self) -> bool {
+        self.pool.reads_given_back_empty()
+    }
+
+    fn fresh(&self, at: u64, len: u64) {
+        self.pool.fresh(at, len);
+    }
+
+    fn give_back(
+        &self,
+        at: u64,
+        len: u64,
+    ) -> Result<virtax_storage::engine::LetGo, virtax_storage::engine::PoolFailure> {
+        self.pool.give_back(at, len)
+    }
+
+    fn forget(&self, at: u64, len: u64) {
+        self.pool.forget(at, len);
     }
 }
 
@@ -135,7 +167,7 @@ fn a_pinned_layer_comes_whole_to_a_worker_that_never_read_it_and_reads_from_ther
  {
     let place = Place::small();
     let model = written_and_whole(&place);
-    let pool = Going::new(Arc::clone(&place.pool));
+    let pool = Going::new(place.base());
     let engine = place.worker_on("worker-1", Arc::clone(&pool) as Arc<dyn PoolIo>);
 
     engine.pin(&[v0()]);
@@ -280,7 +312,7 @@ fn pinned_state() -> AnyLayer {
 fn a_pinned_state_comes_with_its_assets_and_is_fetched_from_here_with_the_pool_gone() {
     let place = Place::small();
     let (state, assets) = state_kept(&place);
-    let pool = Going::new(Arc::clone(&place.pool));
+    let pool = Going::new(place.base());
     let engine = place.worker_on("worker-1", Arc::clone(&pool) as Arc<dyn PoolIo>);
 
     engine.pin(&[pinned_state()]);
@@ -381,7 +413,7 @@ fn a_pinned_layer_of_memory_is_brought_from_this_worker_with_the_pool_gone_and_u
  {
     let place = Place::small();
     let memory = memory_saved(&place, MEMORY);
-    let pool = Going::new(Arc::clone(&place.pool));
+    let pool = Going::new(place.base());
     let engine = place.worker_on("worker-1", Arc::clone(&pool) as Arc<dyn PoolIo>);
 
     engine.pin(std::slice::from_ref(&pinned_memory()));
@@ -468,7 +500,13 @@ fn how_long_a_pinned_layer_of_memory_takes_to_bring_from_here_and_from_the_pool(
     let place = Place::new(4 << 30, 64 * MIB, 16 * MIB);
     memory_saved(&place, size);
     let engine = place.worker("worker-1");
+    // The pool's own file is dropped from the page cache only when the pool
+    // under test is the file: a bucket's bytes are behind its latency.
     let pool_file = place.dir.path().join("pool");
+    let pool_files: Vec<&std::path::Path> = match place.on_the_file() {
+        true => vec![&pool_file],
+        false => Vec::new(),
+    };
     let copy = pinned_memory_dir(&place, "worker-1").join("point-pinned");
     let bring = |cold: bool, files: &[&std::path::Path]| {
         (0..RUNS)
@@ -484,17 +522,17 @@ fn how_long_a_pinned_layer_of_memory_takes_to_bring_from_here_and_from_the_pool(
     };
     for delay in [0, 10] {
         for cold in [false, true] {
-            place.pool.set_delay(Duration::from_millis(delay));
-            let pool = bring(cold, &[&pool_file]);
-            place.pool.set_delay(Duration::ZERO);
+            place.set_delay(Duration::from_millis(delay));
+            let pool = bring(cold, &pool_files);
+            place.set_delay(Duration::ZERO);
             let told = pinned(&place, &pinned_memory()).len();
             engine.pin(std::slice::from_ref(&pinned_memory()));
             until("whole here", || {
                 let now = pinned(&place, &pinned_memory());
                 now.len() > told && now.last() == Some(&(true, 0)) && copy.exists()
             });
-            place.pool.set_delay(Duration::from_millis(delay));
-            let here = bring(cold, &[&pool_file, &copy]);
+            place.set_delay(Duration::from_millis(delay));
+            let here = bring(cold, &[pool_files.as_slice(), &[copy.as_path()]].concat());
             engine.unpin(std::slice::from_ref(&pinned_memory()));
             eprintln!(
                 "FIGURE bring {} MiB, pool commands delayed {delay} ms, {}: median from the pool {:?}, from here {:?}; all from the pool {pool:?}, from here {here:?}",
@@ -559,7 +597,7 @@ fn copies_left(place: &Place) -> Vec<u8> {
 fn a_copy_kept_across_a_restart_is_claimed_by_its_pin_without_a_fetch_and_one_no_pin_claims_goes() {
     let place = Place::small();
     let memory = copies_left(&place);
-    let pool = Going::new(Arc::clone(&place.pool));
+    let pool = Going::new(place.base());
     let engine = place.worker_on("worker-1", Arc::clone(&pool) as Arc<dyn PoolIo>);
     assert!(
         engine.disk_usage().cached >= MEMORY,
@@ -685,7 +723,7 @@ impl PageSink for Unpinning {
 fn an_unpin_while_a_bring_reads_the_copy_lets_the_bring_end_whole() {
     let place = Place::small();
     let memory = memory_saved(&place, MEMORY);
-    let pool = Going::new(Arc::clone(&place.pool));
+    let pool = Going::new(place.base());
     let engine = place.worker_on("worker-1", Arc::clone(&pool) as Arc<dyn PoolIo>);
     engine.pin(std::slice::from_ref(&pinned_memory()));
     told_whole_after(&place, &pinned_memory(), 0);
@@ -820,7 +858,7 @@ fn a_state_copy_kept_across_a_restart_is_claimed_by_its_pin_without_a_fetch() {
     let place = Place::small();
     copies_left(&place);
     let state = pattern(71, 3 * MIB as usize + 5);
-    let pool = Going::new(Arc::clone(&place.pool));
+    let pool = Going::new(place.base());
     let engine = place.worker_on("worker-1", Arc::clone(&pool) as Arc<dyn PoolIo>);
     engine.conversation_began();
     pool.gone.store(true, Ordering::SeqCst);
@@ -858,7 +896,7 @@ fn pinned_again_after_a_restart(room_made: bool) {
     });
     engine.stop();
     drop(engine);
-    let pool = Going::new(Arc::clone(&place.pool));
+    let pool = Going::new(place.base());
     let engine = place.worker_on("worker-1", Arc::clone(&pool) as Arc<dyn PoolIo>);
     engine.conversation_began();
     if room_made {
@@ -926,7 +964,7 @@ fn pinned_and_kept(place: &Place) -> (Model, String) {
 fn a_pinned_layer_opens_after_a_restart_from_what_its_pin_kept_and_reads_nothing_from_the_pool() {
     let place = Place::small();
     let (model, opened) = pinned_and_kept(&place);
-    let pool = Going::new(Arc::clone(&place.pool));
+    let pool = Going::new(place.base());
     pool.gone.store(true, Ordering::SeqCst);
     let engine = place.worker_on("worker-1", Arc::clone(&pool) as Arc<dyn PoolIo>);
     engine.conversation_began();
@@ -969,7 +1007,7 @@ fn a_pinned_layer_whose_kept_place_is_no_longer_its_own_opens_from_the_pool_as_t
     });
     engine.stop();
     record_at(&place, &lost, Use::Free);
-    let pool = Going::new(Arc::clone(&place.pool));
+    let pool = Going::new(place.base());
     let engine = place.worker_on("worker-1", Arc::clone(&pool) as Arc<dyn PoolIo>);
     engine.conversation_began();
     let before = pinned(&place, &v0()).len();
@@ -1009,7 +1047,7 @@ fn a_pinned_layer_whose_kept_open_does_not_decode_opens_from_the_pool_as_today()
     let place = Place::small();
     let (model, opened) = pinned_and_kept(&place);
     std::fs::write(pin_record(&place, "worker-1"), b"not a record").expect("a bad record");
-    let pool = Going::new(Arc::clone(&place.pool));
+    let pool = Going::new(place.base());
     let engine = place.worker_on("worker-1", Arc::clone(&pool) as Arc<dyn PoolIo>);
     engine.conversation_began();
     let before = pinned(&place, &v0()).len();
@@ -1044,7 +1082,7 @@ fn an_unpinned_layer_no_longer_keeps_its_open_and_is_opened_from_the_pool() {
         "unpinned, what its pin kept goes"
     );
     engine.stop();
-    let pool = Going::new(Arc::clone(&place.pool));
+    let pool = Going::new(place.base());
     let engine = place.worker_on("worker-1", Arc::clone(&pool) as Arc<dyn PoolIo>);
     place
         .record
@@ -1076,7 +1114,7 @@ fn a_pinned_layer_missing_a_chunk_here_is_opened_from_the_pool_as_today() {
         })
         .expect("a chunk file");
     std::fs::remove_file(&chunk).expect("a chunk lost");
-    let pool = Going::new(Arc::clone(&place.pool));
+    let pool = Going::new(place.base());
     let engine = place.worker_on("worker-1", Arc::clone(&pool) as Arc<dyn PoolIo>);
     engine.conversation_began();
     let before = pinned(&place, &v0()).len();
