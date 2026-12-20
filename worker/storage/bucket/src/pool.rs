@@ -187,6 +187,15 @@ struct Piece {
     /// all the same: its next append is asked again from `put_len`, the
     /// store settling what it holds of it, and nothing is put whole for it.
     landed_maybe: bool,
+    /// Its tag is that of what an earlier life left, taken by a HEAD after
+    /// the record said this worker holds its segment (one of its fresh pieces
+    /// was refused as there already): its put over it is asked as held.
+    over_held: bool,
+    /// The shape its segment had when it was last written into: kept with
+    /// the piece, so that a put after the segment was let go (a release's
+    /// forget between a write and its flush) goes in the shape it was
+    /// written in.
+    shape: Option<Shape>,
     /// Written since its last put began.
     dirty: bool,
     putting: bool,
@@ -627,6 +636,32 @@ impl BucketPool {
         self.inner.unknown(&mut state, &ids);
     }
 
+    /// Takes the pieces lying wholly within `[at, at + len)` as holding
+    /// nothing of this life, as [`BucketPool::fresh`] does a whole segment:
+    /// their first write reads nothing of the bucket and is put on there
+    /// being none, so that what an earlier life left there is written over
+    /// only on its tag, after the record is asked. A piece holding the
+    /// range's first byte but beginning before it is left as it is, and so
+    /// is any piece with writes the bucket lacks.
+    pub fn unwritten(&self, at: u64, len: u64) {
+        let piece = self.inner.settings.piece;
+        let ids: Vec<u64> = (at.div_ceil(piece)..(at + len) / piece).collect();
+        let mut state = self.inner.lock();
+        for id in &ids {
+            let unsettled = state
+                .pieces
+                .get(id)
+                .is_some_and(|piece| piece.dirty || piece.putting || !piece.waiting.is_empty());
+            if unsettled {
+                continue;
+            }
+            state.pieces.remove(id);
+            state.fresh.insert(*id);
+            state.tags.remove(id);
+        }
+        state.kept.retain(|kept| !ids.contains(kept));
+    }
+
     pub fn write(&self, at: u64, data: &[u8]) -> Result<(), BucketError> {
         let (sent, came) = std::sync::mpsc::channel();
         self.write_then(
@@ -720,6 +755,11 @@ impl BucketPool {
             let full = piece.len == whole;
             if full {
                 piece.waiting.push(joined.part());
+            }
+            let segment = id * self.inner.settings.piece / self.inner.settings.segment;
+            let shaped = state.shapes.get(&segment).copied();
+            if let Some(piece) = state.pieces.get_mut(&id) {
+                piece.shape = Some(shaped.unwrap_or(Shape::Grows));
             }
             state.kept.retain(|kept| *kept != id);
             if full && let Some(put) = self.inner.begin(&mut state, id) {
@@ -1065,6 +1105,7 @@ impl Inner {
         // What the bucket has of it, and as which writing: its first put is
         // on that writing, and goes on from its end where the store appends.
         let put_len = if etag.is_some() { len } else { 0 };
+        let over_held = fresh && occupied && etag.is_some();
         self.lock().pieces.entry(id).or_insert(Piece {
             data,
             len,
@@ -1073,6 +1114,8 @@ impl Inner {
             changed_from: usize::MAX,
             whole_next: false,
             landed_maybe: false,
+            over_held,
+            shape: None,
             dirty: false,
             putting: false,
             sent: None,
@@ -1106,10 +1149,9 @@ impl Inner {
         // written since: a tail grown is written by its new bytes alone.
         // A checkpoint slot's piece is never appended to: each of its
         // writings is put whole.
-        let shape = state
-            .shapes
-            .get(&self.segment_of(id))
-            .copied()
+        let shape = piece
+            .shape
+            .or_else(|| state.shapes.get(&self.segment_of(id)).copied())
             .unwrap_or(Shape::Grows);
         let appended = self.objects.appends()
             && shape != Shape::Slot
@@ -1154,6 +1196,7 @@ impl Inner {
         // An append that failed may have landed: this one, from the same
         // place, is asked as one that may have been taken.
         let maybe_taken = append.is_some() && piece.landed_maybe;
+        let held = piece.over_held && matches!(condition, Condition::IfMatch(_));
         Some(Put {
             id,
             data,
@@ -1162,7 +1205,7 @@ impl Inner {
             maybe_taken,
             rounds: 0,
             lost: false,
-            held: false,
+            held,
             shape,
         })
     }
@@ -1367,6 +1410,7 @@ impl Inner {
             Ok(etag) => {
                 piece.etag = Some(etag);
                 piece.landed_maybe = false;
+                piece.over_held = false;
                 piece.put_len = match put.append {
                     Some(offset) => offset as usize - HEADER + put.data.len(),
                     None => put.data.len() - HEADER,

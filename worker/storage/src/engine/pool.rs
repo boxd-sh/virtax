@@ -73,6 +73,13 @@ pub trait PoolIo: Send + Sync {
     /// the others.
     fn fresh(&self, _at: u64, _len: u64) {}
 
+    /// Takes the parts of `[at, at + len)` a pool keeps as whole units (a
+    /// bucket's pieces) lying wholly within it as holding nothing of this
+    /// layer's life: past a released layer's end, taken back by the worker
+    /// it came from. A unit with writes the pool has not put yet is kept.
+    /// Nothing, for a pool that keeps nothing apart from the bytes in place.
+    fn unwritten(&self, _at: u64, _len: u64) {}
+
     /// Takes `[at, at + len)`, a segment this worker holds, as one whose
     /// objects are of `shape` for the place's life here: a log's grow, a
     /// checkpoint slot's is written whole again in place, a map's, memory's
@@ -534,6 +541,10 @@ impl PoolIo for virtax_bucket::BucketPool {
 
     fn fresh(&self, at: u64, len: u64) {
         virtax_bucket::BucketPool::fresh(self, at, len);
+    }
+
+    fn unwritten(&self, at: u64, len: u64) {
+        virtax_bucket::BucketPool::unwritten(self, at, len);
     }
 
     fn checkpoints_apart(&self) -> Option<std::time::Duration> {

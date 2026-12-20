@@ -2150,6 +2150,31 @@ impl Layer {
         self.changed.notify_all();
     }
 
+    /// Tells the pools that the parts of this layer's log places wholly past
+    /// its log's end, their headers apart, hold nothing of this life: a released layer taken back by the
+    /// worker it came from, which no one wrote since. A bucket that kept
+    /// nothing of them (its copies let go at the release) would otherwise
+    /// read what an earlier life left there as this one's and write over it
+    /// in place; told so, it writes there as on a fresh place.
+    pub fn unwritten_past_end(&self) {
+        let end = self.log().end;
+        let segment = self.store.segment_size();
+        let tail = self.store.ordinal(end);
+        let mut ordinal = tail;
+        while let Some(place) = self.store.place(ordinal) {
+            // A segment's first block is its header, written once at the
+            // grant and never by the push: it is this life's, and kept.
+            let from = match ordinal == tail {
+                true => (end % segment).max(BLOCK_U64),
+                false => BLOCK_U64,
+            };
+            if from < segment {
+                place.pool.unwritten(place.at + from, segment - from);
+            }
+            ordinal += 1;
+        }
+    }
+
     /// Lets a released layer take writes again, clean and checkpoint.
     pub fn resume(&self) {
         {
