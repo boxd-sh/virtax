@@ -818,6 +818,16 @@ impl Hearing {
         }
     }
 
+    /// The segments the storage server told it is still deleting and this
+    /// worker's deletes have not taken yet, left where they are: what a
+    /// publish of the places held for deletes adds, so as not to wipe them.
+    pub fn deleting_untaken(&self) -> Vec<(PoolVolumeName, u64)> {
+        self.deleting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// The segments the storage server told it is still deleting since this
     /// was last asked.
     pub fn take_deleting(&self) -> Vec<(PoolVolumeName, u64)> {

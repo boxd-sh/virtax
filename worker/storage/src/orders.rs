@@ -19,6 +19,27 @@ use crate::wire::{self, Order};
 /// again to the worker: well within the bound it holds them by (600 s).
 const DELETING_SAID_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// An order to delete's end: its helper stopped and joined, and its
+/// segments told deleted, when the order's thread leaves, whichever way.
+struct Ended {
+    done: Arc<std::sync::atomic::AtomicBool>,
+    link: Arc<Link>,
+    told: Option<Vec<(PoolName, u64)>>,
+    saying: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        self.done.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(saying) = self.saying.take() {
+            let _ = saying.join();
+        }
+        if let Some(told) = self.told.take() {
+            self.link.tell(Told::Deleted(told));
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Subject {
     Volume(VolumeName),
@@ -410,6 +431,15 @@ impl Orders {
                         // the places past its own bound on a store that
                         // stalls.
                         let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        // Ended and told deleted however the delete returns,
+                        // a panic included: else the places would be said
+                        // as being deleted for ever, and never told deleted.
+                        let mut end = Ended {
+                            done: Arc::clone(&done),
+                            link: Arc::clone(&link),
+                            told: Some(told),
+                            saying: None,
+                        };
                         let saying = {
                             let (link, done) = (Arc::clone(&link), Arc::clone(&done));
                             std::thread::Builder::new()
@@ -425,12 +455,8 @@ impl Orders {
                                     }
                                 })
                         };
+                        end.saying = saying.ok();
                         engine.delete_given_back(&segments);
-                        done.store(true, std::sync::atomic::Ordering::Release);
-                        if let Ok(saying) = saying {
-                            let _ = saying.join();
-                        }
-                        link.tell(Told::Deleted(told));
                     })
                 {
                     tracing::warn!(%error, "segments given back are not deleted: no thread for it");
@@ -788,6 +814,35 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+
+    /// An order to delete whose thread leaves by a panic is ended all the
+    /// same: its places told deleted, and no longer said as being deleted.
+    #[test]
+    fn an_order_to_delete_left_by_a_panic_is_told_deleted_all_the_same() {
+        let link = Link::new();
+        let pool = PoolName::from("bucket-a");
+        link.deleting(&[(pool.clone(), 0)]);
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ended = {
+            let (link, done) = (Arc::clone(&link), Arc::clone(&done));
+            std::thread::spawn(move || {
+                let _end = Ended {
+                    done,
+                    link,
+                    told: Some(vec![(pool, 0)]),
+                    saying: None,
+                };
+                panic!("a delete that panics");
+            })
+            .join()
+        };
+        assert!(ended.is_err(), "the thread panicked");
+        assert!(
+            done.load(std::sync::atomic::Ordering::Acquire),
+            "the helper is told to stop"
+        );
+        assert!(!link.is_deleting(), "no longer said as being deleted");
+    }
     use crate::engine::{EngineConfig, NodeName, PageSink, PageSource};
     use crate::vhost;
 

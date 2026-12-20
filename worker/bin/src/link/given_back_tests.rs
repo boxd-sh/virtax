@@ -163,3 +163,46 @@ fn an_order_to_delete_names_each_segment_by_its_pool_volume_and_place() {
     let wire = wire::Ordered::from(order.clone());
     assert_eq!(Order::try_from(wire).ok(), Some(order));
 }
+
+/// What the storage server says it is still deleting is seen without being
+/// taken (so a publish of the places held keeps it), and taken once by the
+/// worker's deletes.
+#[tokio::test]
+async fn what_is_still_being_deleted_is_seen_untaken_and_taken_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let held = std::sync::Arc::new(std::sync::Mutex::new(crate::state::Places::default()));
+    let heard = std::sync::Arc::new(Hearing::holding(std::sync::Arc::clone(&held)));
+    let cluster = crate::cluster::Local::open(
+        "worker-0".into(),
+        directory.path().join("record.json"),
+        || crate::state::State::new(64 << 20, Vec::new()),
+    )
+    .unwrap();
+    let place = (PoolVolumeName::from("bucket-a"), 64 << 20);
+    hear(
+        &cluster,
+        &heard,
+        wire::talk_answer::Said::Told(wire::Told {
+            told: Some(wire::told::Told::Deleting(wire::TellDeleting {
+                segments: vec![wire::Segment {
+                    on: place.0.0.clone(),
+                    at: place.1,
+                    ..Default::default()
+                }],
+            })),
+        }),
+    )
+    .await;
+    assert!(
+        held.lock().unwrap().holds(&place.0, place.1),
+        "held at once"
+    );
+    assert_eq!(heard.deleting_untaken(), vec![place.clone()]);
+    assert_eq!(
+        heard.deleting_untaken(),
+        vec![place.clone()],
+        "seen, not taken"
+    );
+    assert_eq!(heard.take_deleting(), vec![place]);
+    assert_eq!(heard.deleting_untaken(), Vec::new());
+}

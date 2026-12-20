@@ -445,6 +445,17 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         freed
     }
 
+    /// Publishes `held` as the places held for deletes, with what the
+    /// storage server said it is still deleting and this worker's deletes
+    /// have not taken yet: a tell heard between their take and this publish
+    /// is not wiped.
+    fn publish_held(&self, mut held: Places) {
+        for (on, at) in self.parts.link.heard.deleting_untaken() {
+            held.insert(on, at);
+        }
+        *lock(&self.held_by_deletes) = held;
+    }
+
     /// Keeps what is ordered deleted and not told deleted, synced, for a run
     /// of this program that starts again to hold.
     fn keep_deleting(&self, deleting: &Deleting) {
@@ -473,7 +484,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         if !resumed.is_empty() {
             let mut deleting = lock(&self.deleting);
             deleting.resumed(&resumed, Instant::now());
-            *lock(&self.held_by_deletes) = deleting.held();
+            self.publish_held(deleting.held());
             self.keep_deleting(&deleting);
         }
         let mut told = self.parts.link.heard.take_given_back();
@@ -503,7 +514,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             let let_go = {
                 let mut deleting = lock(&self.deleting);
                 let let_go = deleting.drained(told);
-                *lock(&self.held_by_deletes) = deleting.held();
+                self.publish_held(deleting.held());
                 let_go
             };
             if !let_go.is_empty() {
@@ -537,7 +548,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             !agreed_used.holds(on, at) && !used.holds(on, at) && !granted.holds(on, at)
         };
         let mut deleting = lock(&self.deleting);
-        let publish = |held: Places| *lock(&self.held_by_deletes) = held;
+        let publish = |held: Places| self.publish_held(held);
         let ready = deleting.look(
             told,
             now,
@@ -573,7 +584,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let ready = {
             let mut deleting = lock(&self.deleting);
             deleting.ordered_at(&ready, now);
-            *lock(&self.held_by_deletes) = deleting.held();
+            self.publish_held(deleting.held());
             // Kept before the order is sent: a run that starts again while
             // its deletes go on holds them.
             if !ready.is_empty() {
