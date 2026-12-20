@@ -160,7 +160,10 @@ pub struct Layer {
     /// Of those, lent to a checkpoint for its place.
     borrowed_for_checkpoints: std::sync::atomic::AtomicU64,
     escapes: std::sync::atomic::AtomicU64,
-    waiting_since: std::sync::atomic::AtomicU64,
+    /// When each write that waits now began to (ms since the epoch), and how
+    /// many began then: the oldest is the age a caller is told (see
+    /// `waiting_for`). Each is kept by the write's `Stamp`, and gone with it.
+    waits_began: Mutex<BTreeMap<u64, u32>>,
     queued: Mutex<Vec<Arc<Queued>>>,
     /// Whether this storage server has known every place of the layer from
     /// its first: it began the layer, was not started again since, and never
@@ -335,6 +338,8 @@ const RELOCATE_STEP: u64 = 256 << 10;
 /// held, as `wait_for_room` holds it.
 struct Waiting<'a> {
     layer: &'a Layer,
+    /// When this write began to wait, among the layer's waits.
+    _stamp: Stamp<'a>,
 }
 
 impl<'a> Waiting<'a> {
@@ -352,7 +357,69 @@ impl<'a> Waiting<'a> {
                 .wait_began_at
                 .store(end, std::sync::atomic::Ordering::Release);
         }
-        Self { layer }
+        Self {
+            layer,
+            _stamp: Stamp::new(layer),
+        }
+    }
+}
+
+/// When a guest's write began to wait (for room, or for the log to come
+/// within its bound), kept among the layer's `waits_began` from its first
+/// look on and taken out on every way out, as it drops: no start outlives
+/// its write.
+struct Stamp<'a> {
+    layer: &'a Layer,
+    at: u64,
+}
+
+impl<'a> Stamp<'a> {
+    fn new(layer: &'a Layer) -> Self {
+        let at = now_ms().max(1);
+        *layer
+            .waits_began
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(at)
+            .or_insert(0) += 1;
+        Self { layer, at }
+    }
+}
+
+impl Drop for Stamp<'_> {
+    fn drop(&mut self) {
+        let mut began = self
+            .layer
+            .waits_began
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(count) = began.get_mut(&self.at) {
+            *count -= 1;
+            if *count == 0 {
+                began.remove(&self.at);
+            }
+        }
+    }
+}
+
+/// Room granted for the writes that wait, being taken: set while it lives,
+/// cleared as it drops, however the take ends (see `Layer::waiting_for`).
+struct Taking<'a>(&'a Layer);
+
+impl<'a> Taking<'a> {
+    fn new(layer: &'a Layer) -> Self {
+        layer
+            .room_taking
+            .store(true, std::sync::atomic::Ordering::Release);
+        Self(layer)
+    }
+}
+
+impl Drop for Taking<'_> {
+    fn drop(&mut self) {
+        self.0
+            .room_taking
+            .store(false, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -464,7 +531,8 @@ pub struct LogStats {
     /// Segments the log has written into, past what is pushed, that hold
     /// no place in the pool yet: what a loan would be for.
     pub unplaced: u64,
-    /// When a guest's write began to wait (ms since the epoch), or 0.
+    /// When the oldest of the guest's writes that wait now began to (ms
+    /// since the epoch), or 0 when none waits.
     pub waiting_since: u64,
     /// How long until a write that waits for room may ask the pool again,
     /// and the backoff after that ask if it is refused.
@@ -580,7 +648,7 @@ impl Layer {
             borrowed: std::sync::atomic::AtomicU64::new(0),
             borrowed_for_checkpoints: std::sync::atomic::AtomicU64::new(0),
             escapes: std::sync::atomic::AtomicU64::new(0),
-            waiting_since: std::sync::atomic::AtomicU64::new(0),
+            waits_began: Mutex::new(BTreeMap::new()),
             queued: Mutex::new(Vec::new()),
             knows_all: std::sync::atomic::AtomicBool::new(false),
             whole_places: Mutex::new(None),
@@ -1319,10 +1387,20 @@ impl Layer {
         if self.room_taking.load(std::sync::atomic::Ordering::Acquire) {
             return false;
         }
-        let since = self
-            .waiting_since
-            .load(std::sync::atomic::Ordering::Relaxed);
-        since != 0 && now_ms().saturating_sub(since) >= long.as_millis() as u64
+        let oldest = self.oldest_wait();
+        oldest != 0 && now_ms().saturating_sub(oldest) >= long.as_millis() as u64
+    }
+
+    /// When the oldest write that waits now began to (ms since the epoch),
+    /// or 0 when none waits.
+    fn oldest_wait(&self) -> u64 {
+        self.waits_began
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .next()
+            .copied()
+            .unwrap_or(0)
     }
 
     fn judge(&self) {
@@ -1438,9 +1516,7 @@ impl Layer {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 (asked.0.saturating_duration_since(Instant::now()), asked.1)
             },
-            waiting_since: self
-                .waiting_since
-                .load(std::sync::atomic::Ordering::Relaxed),
+            waiting_since: self.oldest_wait(),
             unlent: *self
                 .unlent
                 .lock()
@@ -1560,14 +1636,12 @@ impl Layer {
     ) -> Result<(), AppendError> {
         let started = Instant::now();
         let mut waited = false;
+        let mut stamp: Option<Stamp<'_>> = None;
         while self.throttled.load(std::sync::atomic::Ordering::Acquire)
             && log.phase == Phase::Live
             && !log.dropped
         {
-            if !waited {
-                self.waiting_since
-                    .store(now_ms().max(1), std::sync::atomic::Ordering::Relaxed);
-            }
+            stamp.get_or_insert_with(|| Stamp::new(self));
             waited = true;
             if started.elapsed() > THROTTLE_MOST {
                 self.escapes
@@ -1606,13 +1680,10 @@ impl Layer {
             all.extend(queued.writes.iter().map(Owned::write));
         }
         let (mut log, saw_short) = self.wait_for_room(log, &all);
+        // A write that waited for the bound and then for room waited since
+        // the first.
+        drop(stamp);
         let others_wait = self.waiters.load(std::sync::atomic::Ordering::Acquire) > 0;
-        // Said waiting as long as any write waits for room: another's wait
-        // that ended does not hide this one's.
-        if self.waiters.load(std::sync::atomic::Ordering::Acquire) == 0 {
-            self.waiting_since
-                .store(0, std::sync::atomic::Ordering::Relaxed);
-        }
         self.spend_begun(&log, &all, saw_short);
         let appended = if log.phase == Phase::Live && !log.released {
             let before = log.end;
@@ -1914,13 +1985,6 @@ impl Layer {
                         self.unlent_now()
                     )
                 });
-                // Since the first of the writes that wait began to.
-                let _ = self.waiting_since.compare_exchange(
-                    0,
-                    now_ms().max(1),
-                    std::sync::atomic::Ordering::Relaxed,
-                    std::sync::atomic::Ordering::Relaxed,
-                );
                 let now = Instant::now();
                 (now, now)
             });
@@ -4132,19 +4196,12 @@ fn room_for_waiting(shared: &Shared, layer: &Layer) {
             format!("room for the waiting write: {ordinal} granted by the pool, taking it")
         });
         // Granted: the writes that wait have their room, being taken.
-        layer
-            .room_taking
-            .store(true, std::sync::atomic::Ordering::Release);
-        let made = taken(shared, &layer.name, segment, SegmentKind::Log, ordinal);
-        if let Ok(place) = &made {
-            layer.store.set_place(ordinal, place.clone());
-        }
-        layer
-            .room_taking
-            .store(false, std::sync::atomic::Ordering::Release);
-        let Ok(_) = made else {
+        let taking = Taking::new(layer);
+        let Ok(place) = taken(shared, &layer.name, segment, SegmentKind::Log, ordinal) else {
             return;
         };
+        layer.store.set_place(ordinal, place);
+        drop(taking);
     }
     layer.trace(|| {
         format!(

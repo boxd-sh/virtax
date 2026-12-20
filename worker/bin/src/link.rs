@@ -2305,7 +2305,15 @@ pub async fn answer<C: Cluster>(cluster: &C, asked: wire::Asked) -> wire::Answer
         Some(wire::asked::Ask::Place(ask)) => {
             let on = PoolVolumeName::from(ask.on.as_str());
             let segments = at_place(cluster, &on, ask.at);
-            tracing::info!(question, %on, at = ask.at, segments = segments.len(), "answered who holds a place");
+            tracing::info!(
+                question,
+                %on,
+                at = ask.at,
+                ?segments,
+                position = cluster.position(),
+                follows = cluster.follows_now(),
+                "answered who holds a place, from this worker's view at its position"
+            );
             To::Place(wire::PlaceAnswer { segments })
         }
         Some(wire::asked::Ask::Room(_)) => match cluster.pool_room().await {

@@ -1122,6 +1122,11 @@ impl Inner {
         match holder(segment * self.settings.segment) {
             Holding::Holds => {}
             Holding::Lost => {
+                tracing::warn!(
+                    key = %self.key(put.id),
+                    holding = "lost",
+                    "a put was refused, and the record says this worker no longer holds its place: this pool writes no more"
+                );
                 let put = Put { lost: true, ..put };
                 return self.put(put, first, Err(Failure::Refused));
             }
@@ -1143,6 +1148,7 @@ impl Inner {
                 if say {
                     tracing::warn!(
                         key = %self.key(put.id),
+                        holding = "unknown",
                         %why,
                         "the store refused a put of a piece, and the cluster's record could not be asked whether this worker still holds its place: nothing is written over, and the put is asked again"
                     );
@@ -1193,6 +1199,7 @@ impl Inner {
         };
         tracing::info!(
             key = %self.key(put.id),
+            holding = "holds",
             round = again.rounds,
             "a put was refused where this worker still holds the place: written again on the tag there"
         );

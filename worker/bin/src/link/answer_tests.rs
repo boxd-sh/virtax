@@ -64,6 +64,13 @@ impl Cluster for SlowToAnswer {
             .collect()
     }
 
+    fn granted_at(&self, on: &PoolVolumeName, at: u64) -> Option<AnyLayer> {
+        self.granted
+            .iter()
+            .find(|(_, placed)| placed.on == *on && placed.at == at)
+            .map(|(layer, _)| layer.clone())
+    }
+
     fn changes(&self) -> watch::Receiver<u64> {
         self.local.changes()
     }
@@ -601,4 +608,79 @@ async fn a_held_worker_answers_no_volumes_question_until_it_follows_again() {
         .await
         .expect("answered once the worker follows the cluster again");
     assert!(matches!(answered.to, Some(wire::answered::To::Volume(_))));
+}
+
+/// Who holds a place is answered from the view, with this worker's grant of
+/// it on its way added only where the view has no holder there: a place
+/// granted here and not in the view yet is this worker's, and a view that
+/// has a holder is not overruled by a grant on its way.
+#[tokio::test]
+async fn a_place_is_answered_with_a_grant_on_its_way_only_where_the_view_has_no_holder() {
+    let directory = tempfile::tempdir().unwrap();
+    let (behind, _catch_up, _hold) = behind(directory.path()).await;
+    let live = behind.local.state().volumes[&VolumeName::from("dsk_a")]
+        .live
+        .clone()
+        .expect("a new volume has a live layer");
+    let placed = behind
+        .local
+        .grant(&AnyLayer::Disk(live.clone()))
+        .await
+        .expect("a segment for the live layer");
+    let on = placed.on.clone();
+    let elsewhere = (placed.at + (64 << 20)) % (1 << 30);
+    let memory = |name: &str| AnyLayer::Memory(name.into());
+    let on_its_way = |at: u64| crate::state::Placed {
+        on: on.clone(),
+        at,
+        by: NodeName::from("worker-0"),
+    };
+    let cluster = SlowToAnswer {
+        local: behind.local,
+        slow: Slow::For(Duration::ZERO),
+        granted: vec![
+            (memory("m-1"), on_its_way(elsewhere)),
+            (memory("m-2"), on_its_way(placed.at)),
+        ],
+    };
+    let held_for = |segments: &[wire::Segment]| -> Vec<(String, Option<wire::AnyLayer>)> {
+        segments
+            .iter()
+            .map(|segment| match &segment.r#use {
+                Some(wire::segment::Use::Held(held)) => (held.by.clone(), held.layer.clone()),
+                other => panic!("held: {other:?}"),
+            })
+            .collect()
+    };
+    assert_eq!(
+        held_for(&at_place(&cluster, &on, elsewhere)),
+        vec![(
+            String::from("worker-0"),
+            Some(crate::state::wire_layer(&memory("m-1")))
+        )],
+        "the grant on its way, where the view has nothing"
+    );
+    assert_eq!(
+        held_for(&at_place(&cluster, &on, placed.at)),
+        vec![(
+            String::from("worker-0"),
+            Some(crate::state::wire_layer(&AnyLayer::Disk(live)))
+        )],
+        "the view's holder alone, the grant on its way not added"
+    );
+    let answered = answer(
+        &cluster,
+        wire::Asked {
+            question: 3,
+            ask: Some(wire::asked::Ask::Place(wire::AskPlace {
+                on: on.0.clone(),
+                at: elsewhere,
+            })),
+        },
+    )
+    .await;
+    assert!(
+        matches!(&answered.to, Some(wire::answered::To::Place(place)) if place.segments.len() == 1),
+        "{answered:?}"
+    );
 }
