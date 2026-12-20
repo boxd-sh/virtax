@@ -3727,7 +3727,7 @@ fn moved(state: &mut State, moved: proto::reported::Moved) -> Applied {
     Ok(answer)
 }
 
-fn stayed(state: &mut State, stayed: proto::reported::Stayed) -> Applied {
+fn stayed(state: &mut State, stayed: proto::reported::Stayed, by: &str) -> Applied {
     let id = stayed.machine.clone();
     let doing = stayed.doing();
     let machine = machine_at(state, &id)?;
@@ -3751,12 +3751,12 @@ fn stayed(state: &mut State, stayed: proto::reported::Stayed) -> Applied {
             || state.table::<Machines>().count::<MachineFrom>(&point) > 0;
         if !named {
             state.delete::<Taken>(&point);
-            pool::free(
+            pool::free_said(
                 state,
                 &proto::StoredLayerName {
                     name: Some(proto::stored_layer_name::Name::State(point)),
                 },
-                pool::Release::HeldToo,
+                by,
             );
         }
     }
@@ -4558,7 +4558,7 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
                     }
                     .into());
                 }
-                pool::free(state, &layer, pool::Release::HeldToo);
+                pool::free_said(state, &layer, &by);
                 return noted();
             }
             if !segments {
@@ -4569,7 +4569,7 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
             if point_state(&layer).is_none() {
                 stored_whole(state, layer.clone());
             }
-            whole::seal(state, &layer, sealing);
+            whole::seal(state, &layer, &by, sealing);
             if doubted {
                 doubt(state, &layer);
             }
@@ -4631,7 +4631,7 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
         Some(Reported::Resolved(resolved)) => images::resolved(state, resolved),
         Some(Reported::Unreadable(unreadable)) => images::unreadable(state, unreadable),
         Some(Reported::Moved(report)) => moved(state, report),
-        Some(Reported::Stayed(report)) => stayed(state, report),
+        Some(Reported::Stayed(report)) => stayed(state, report, &by),
         Some(Reported::Empty(layer)) => empty(state, &layer),
         Some(Reported::Waiting(report)) => waiting(state, report),
         Some(Reported::Taken(taken)) => {
@@ -4812,7 +4812,7 @@ fn kept(state: &mut State, point: String, by: &str, of: Option<&proto::Places>) 
         if !pool::has_segments(state, &layer) {
             return Err(model::NoSuchPoint { point }.into());
         }
-        pool::free(state, &layer, pool::Release::HeldToo);
+        pool::free_said(state, &layer, by);
         return noted();
     }
     if !pool::has_segments(state, &layer) {
@@ -4820,7 +4820,7 @@ fn kept(state: &mut State, point: String, by: &str, of: Option<&proto::Places>) 
     }
     let sealing = whole::sealing(state, &layer, by, of);
     let doubted = whole::names_another_layer(state, &layer, of);
-    whole::seal(state, &layer, sealing);
+    whole::seal(state, &layer, by, sealing);
     if doubted {
         doubt(state, &layer);
     }
