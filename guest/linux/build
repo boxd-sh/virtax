@@ -7,9 +7,24 @@ url=https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-$version.tar.xz
 
 here=$(cd "$(dirname "$0")" && pwd)
 repository=$(cd "$here/../.." && pwd)
-# The guest's architecture: x86-64 (bzImage, from guest/linux/config) unless
-# arm64 is asked for (Image, from guest/linux/config-arm64), built from the
-# same source with the same choices.
+# The guest's architecture: x86-64 (bzImage) unless arm64 is asked for (Image),
+# built from the same source with the same choices.
+#
+# Each kernel version has a directory of its configurations,
+# guest/linux/configs/<version>/, two files for each architecture:
+# - <architecture>.delta, what a person edits: the options the guest's kernel
+#   asks for over the kernel's own default for that architecture (x86-64's
+#   x86_64_defconfig; arm64's defconfig narrowed to a virtual machine's by
+#   virt.config). Every line of it must hold in what the kernel resolves, or
+#   the build stops and says which.
+# - <architecture>.config, the whole configuration the kernel is built with, as
+#   this build resolves it in its builder (the default, the delta, olddefconfig,
+#   then no modules: the guest is given none but its own). Written by this
+#   build and checked by it: the build stops when the kept file is not what it
+#   resolved, and VIRTAX_LINUX_CONFIG=write guest/linux/build [DIRECTORY]
+#   [ARCHITECTURE] writes it there to be committed with the change that moved
+#   it. A new kernel version is a new directory, its deltas copied from the
+#   version before and its configurations written so.
 architecture=${2:-x86-64}
 case "$architecture" in
 # Each is configured and built in the container guest/linux/builder describes,
@@ -17,7 +32,7 @@ case "$architecture" in
 # string, its kept configuration and its build IDs carry the compiler's version,
 # so the same compiler gives the same image on any builder.
 x86-64)
-    fragment=$here/config defconfig=(x86_64_defconfig) image=bzImage made=arch/x86/boot/bzImage words=() targets=(all) default=linux
+    defconfig=(x86_64_defconfig) image=bzImage made=arch/x86/boot/bzImage words=() targets=(all) default=linux
     compiler=gcc
     ;;
 arm64)
@@ -25,8 +40,8 @@ arm64)
     # compiler asked about (the guest kernel has no Rust).
     # From arm64's defconfig narrowed to a virtual machine's (virt.config: no
     # SoC platform, none of the subsystems a virt machine cannot use), then
-    # config-arm64, then no modules: the guest is given none but its own.
-    fragment=$here/config-arm64 defconfig=(defconfig virt.config) default=linux-arm64 image=Image made=arch/arm64/boot/Image
+    # the delta.
+    defconfig=(defconfig virt.config) default=linux-arm64 image=Image made=arch/arm64/boot/Image
     words=(ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- RUSTC=no-rustc) targets=(Image modules)
     compiler=aarch64-linux-gnu-gcc
     ;;
@@ -38,6 +53,13 @@ if [ "$architecture" = x86-64 ] && [ "$(uname -m)" != x86_64 ]; then
     echo "linux: x86-64's bzImage is built on an x86-64 builder, and this one is $(uname -m)" >&2
     exit 1
 fi
+configs=$here/configs/$version
+fragment=$configs/$architecture.delta
+kept=$configs/$architecture.config
+[ -f "$fragment" ] || {
+    echo "linux: guest/linux/configs/$version/ has no $architecture.delta: copy the deltas of the version before into it, then write its configurations (VIRTAX_LINUX_CONFIG=write)" >&2
+    exit 1
+}
 # Each architecture's tree is its own: the default directory differs.
 work=${1:-$repository/target/$default}
 mkdir -p "$work"
@@ -64,8 +86,24 @@ pinned() {
     say "$image is the pinned $made_sum"
 }
 
+# The configuration this build resolved ($work/$architecture.config) against the
+# one kept in the repository: written there when asked, else the same or the
+# build stops.
+kept_check() {
+    local resolved=$work/$architecture.config
+    if [ "${VIRTAX_LINUX_CONFIG:-}" = write ]; then
+        cp "$resolved" "$kept"
+        say "wrote guest/linux/configs/$version/$architecture.config: commit it with the change that moved it"
+    elif ! cmp -s "$resolved" "$kept"; then
+        say "the configuration resolved for $architecture is not guest/linux/configs/$version/$architecture.config$( [ -f "$kept" ] || echo ' (there is none)'):" >&2
+        diff "$kept" "$resolved" 2>/dev/null | grep '^[<>]' | head -n 20 >&2 || true
+        say "if the change is meant, write it with VIRTAX_LINUX_CONFIG=write guest/linux/build $work $architecture and commit it" >&2
+        exit 1
+    fi
+}
+
 # What an image is built from, kept beside it: the kernel's version, this
-# script, the configuration's fragment and the builder's recipe. An image is
+# script, the configuration's delta and the builder's recipe. An image is
 # current only when its record says the same and its tree, which modules build
 # against, is there; one with no record (every cache made before it) is built
 # again.
@@ -74,8 +112,10 @@ builder=$here/builder/Dockerfile
 from=$(printf 'version %s\nbuild %s\nconfig %s\nbuilder %s\n' "$version" \
     "$(sha256sum <"$here/build" | cut -d' ' -f1)" "$(sha256sum <"$fragment" | cut -d' ' -f1)" \
     "$(sha256sum <"$builder" | cut -d' ' -f1)")
-if [ -f "$work/$image" ] && [ -f "$source/Makefile" ] && [ "$(cat "$record" 2>/dev/null)" = "$from" ]; then
+if [ -f "$work/$image" ] && [ -f "$source/Makefile" ] && [ -f "$work/$architecture.config" ] &&
+    [ "$(cat "$record" 2>/dev/null)" = "$from" ]; then
     say "$image is current for this configuration"
+    kept_check
     pinned
     exit 0
 fi
@@ -123,7 +163,7 @@ say "configuring"
 inside make -s "${words[@]}" "${defconfig[@]}"
 inside scripts/kconfig/merge_config.sh -m -Q .config "$fragment" >/dev/null
 inside make -s "${words[@]}" olddefconfig
-[ "$architecture" != arm64 ] || inside make -s "${words[@]}" mod2noconfig
+inside make -s "${words[@]}" mod2noconfig
 
 wrong=0
 while IFS= read -r line; do
@@ -139,9 +179,11 @@ while IFS= read -r line; do
     fi
 done <"$fragment"
 if [ "$wrong" -ne 0 ]; then
-    say "the configuration is not what $fragment asks for" >&2
+    say "the configuration is not what guest/linux/configs/$version/$architecture.delta asks for" >&2
     exit 1
 fi
+cp .config "$work/$architecture.config"
+kept_check
 
 say "building $image and Module.symvers with $(nproc) jobs"
 inside make -s -j"$(nproc)" "${words[@]}" "${targets[@]}"

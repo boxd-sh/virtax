@@ -21,12 +21,18 @@ const SEGMENT: u64 = 4 * PIECE;
 struct Rig {
     store: Store,
     objects: Arc<Remote>,
+    _proxy: Option<virtax_bucket_harness::Proxy>,
     _runtime: tokio::runtime::Runtime,
 }
 
 /// A client of the stand-in store: a general purpose bucket by path, or a
 /// directory bucket by its zonal name, in its sessions.
 fn rig(directory: bool) -> Rig {
+    rig_slowed(directory, None)
+}
+
+/// As [`rig`], each answer's first byte held `slowed` by a proxy between.
+fn rig_slowed(directory: bool, slowed: Option<Duration>) -> Rig {
     let runtime = tokio::runtime::Runtime::new().expect("a runtime");
     let store = match directory {
         true => Store::directory(Duration::from_secs(300)),
@@ -42,6 +48,20 @@ fn rig(directory: bool) -> Rig {
         std::mem::forget(task);
         at
     });
+    let proxy = slowed.map(|slowed| {
+        runtime
+            .block_on(virtax_bucket_harness::Proxy::start(
+                at,
+                virtax_bucket_harness::Front::Plain,
+                virtax_bucket_harness::Faults {
+                    first_byte: virtax_bucket_harness::Latency::Fixed(slowed),
+                    ..virtax_bucket_harness::Faults::default()
+                },
+                7,
+            ))
+            .expect("proxied")
+    });
+    let at = proxy.as_ref().map_or(at, virtax_bucket_harness::Proxy::at);
     let (endpoint, addressing, bucket, service) = match directory {
         true => (
             Endpoint {
@@ -91,6 +111,7 @@ fn rig(directory: bool) -> Rig {
     Rig {
         store,
         objects: Arc::new(objects),
+        _proxy: proxy,
         _runtime: runtime,
     }
 }
@@ -237,6 +258,116 @@ fn the_layout_is_marked_found_and_an_earlier_builds_pool_refused_through_the_sto
         assert!(
             refused.to_string().contains("made by an earlier build"),
             "directory {directory}: {refused}"
+        );
+    }
+}
+
+/// A directory bucket's tail, through the client: put whole with its header,
+/// grown by an append at 16 + its length (the header kept), a HEAD that says
+/// 16 + the piece's length, a fill of it by another worker, and a write
+/// below its end put whole again with a header of its own, read back.
+#[test]
+fn an_express_tail_is_appended_after_its_header_filled_and_put_whole_again() {
+    let rig = rig(true);
+    let key = "p/00000000/00";
+    let first = pool(&rig, Holding::Holds);
+    first.fresh(0, SEGMENT);
+    first.write(0, &pattern(1, 8192)).expect("written");
+    first.flush().expect("put whole");
+    let put = rig.store.object(key).expect("the tail");
+    assert!(virtax_bucket::of_layout(&put), "a piece header");
+    assert_eq!(put.len(), virtax_bucket::HEADER + 8192);
+    first.write(8192, &pattern(2, 8192)).expect("written");
+    first.flush().expect("appended");
+    let grown = rig.store.object(key).expect("the tail");
+    assert_eq!(grown.len(), virtax_bucket::HEADER + 16384);
+    assert_eq!(
+        grown[..virtax_bucket::HEADER],
+        put[..virtax_bucket::HEADER],
+        "an append leaves the header"
+    );
+    assert!(grown[virtax_bucket::HEADER..][..8192] == pattern(1, 8192)[..]);
+    assert!(grown[virtax_bucket::HEADER..][8192..] == pattern(2, 8192)[..]);
+    let at = format!("append@{}", virtax_bucket::HEADER + 8192);
+    assert!(
+        rig.store
+            .landings()
+            .iter()
+            .any(|landing| landing.key == key && landing.condition.ends_with(&at)),
+        "appended at the header and the piece's 8 KiB: {:?}",
+        rig.store.landings()
+    );
+    let by = || Instant::now() + Duration::from_secs(5);
+    let head = wait(|done| rig.objects.head(key, by(), done)).expect("a HEAD");
+    assert_eq!(
+        head.map(|(len, _)| len),
+        Some((virtax_bucket::HEADER + 16384) as u64),
+        "the store's length: the header and the piece's 16 KiB"
+    );
+    // Another worker: a write below the tail's end fills it from the bucket
+    // (the header read and checked), and puts it whole again.
+    let second = pool(&rig, Holding::Holds);
+    second
+        .write(4096, &pattern(3, 4096))
+        .expect("filled and written");
+    second.flush().expect("put whole again");
+    let again = rig.store.object(key).expect("the tail");
+    assert!(virtax_bucket::of_layout(&again), "a piece header");
+    assert_ne!(
+        again[..virtax_bucket::HEADER],
+        grown[..virtax_bucket::HEADER],
+        "a whole writing's header of its own"
+    );
+    let mut expected = pattern(1, 8192);
+    expected.extend_from_slice(&pattern(2, 8192));
+    expected[4096..8192].copy_from_slice(&pattern(3, 4096));
+    assert!(
+        again[virtax_bucket::HEADER..] == expected[..],
+        "read back whole"
+    );
+    let mut read = vec![0; 8192];
+    second.read(6144, &mut read).expect("a ranged read");
+    assert!(
+        read[..] == expected[6144..14336],
+        "a ranged read after the header"
+    );
+}
+
+/// Two workers open a new pool at once through the client, each answer held
+/// long enough that both have read no marker and listed no piece before
+/// either writes the marker: one writes it, the other is refused by the
+/// store, reads it, and goes on.
+#[test]
+fn two_opens_of_a_new_pool_at_once_through_the_store_both_go_on() {
+    for directory in [false, true] {
+        let rig = rig_slowed(directory, Some(Duration::from_millis(150)));
+        let found = std::thread::scope(|scope| {
+            let opened: Vec<_> = (0..2)
+                .map(|_| scope.spawn(|| virtax_bucket::layout(rig.objects.as_ref(), "p")))
+                .collect();
+            let mut found: Vec<_> = opened
+                .into_iter()
+                .map(|opened| opened.join().expect("joined").expect("opened"))
+                .collect();
+            found.sort_by_key(|found| *found == virtax_bucket::Found::Marked);
+            found
+        });
+        assert_eq!(
+            found,
+            vec![virtax_bucket::Found::Written, virtax_bucket::Found::Marked],
+            "directory {directory}"
+        );
+        let marker: Vec<&'static str> = rig
+            .store
+            .landings()
+            .iter()
+            .filter(|landing| landing.key == "p/layout")
+            .map(|landing| landing.what)
+            .collect();
+        assert_eq!(
+            marker,
+            vec!["put", "refused: there"],
+            "written once, the other refused by the store: directory {directory}"
         );
     }
 }

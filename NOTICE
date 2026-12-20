@@ -15,12 +15,12 @@ are kept in release/licenses/.
 Linux kernel (the guest kernel, bzImage)
   Version 6.18.66, built unmodified from
   https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.18.66.tar.xz
-  with the configuration in guest/linux/config (see guest/linux/build).
+  with the configuration in guest/linux/configs/ (see guest/linux/build).
   License: GPL-2.0-only, with the Linux-syscall-note (LICENSES/GPL-2.0-only.txt,
   LICENSES/Linux-syscall-note.txt).
   Its source is published beside every release, for as long as the release
   is: the file virtax-guest-linux-source.tar (the very linux tarball the
-  release's kernel was built from, with guest/linux/config and
+  release's kernel was built from, with guest/linux/configs/ and
   guest/linux/build) is on the release's page,
   https://github.com/boxd-sh/virtax/releases/tag/v<version>, and among its
   files, https://storage.googleapis.com/virtax-releases/releases/<version>/.
