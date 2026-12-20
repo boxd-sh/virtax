@@ -14,6 +14,11 @@ use virtax_storage::engine::{
     Volume, VolumeName, WriteDone, readability,
 };
 
+#[macro_use]
+#[path = "engine/through.rs"]
+mod through;
+use through::Through;
+
 const MIB: u64 = 1 << 20;
 
 struct State {
@@ -824,7 +829,11 @@ impl Gated {
     }
 }
 
-impl PoolIo for Gated {
+impl Through for Gated {
+    fn inner(&self) -> &dyn PoolIo {
+        &*self.pool
+    }
+
     fn held_by(&self, holds: virtax_storage::bucket::Holds) {
         self.pool.held_by(holds);
     }
@@ -912,6 +921,8 @@ impl PoolIo for Gated {
     }
 }
 
+through!(Gated);
+
 /// A write the pool holds: where, what, and whom to answer.
 type HeldWrite = (u64, Arc<[u8]>, WriteDone);
 
@@ -968,7 +979,11 @@ impl WritesHeld {
     }
 }
 
-impl PoolIo for WritesHeld {
+impl Through for WritesHeld {
+    fn inner(&self) -> &dyn PoolIo {
+        &*self.pool
+    }
+
     fn held_by(&self, holds: virtax_storage::bucket::Holds) {
         self.pool.held_by(holds);
     }
@@ -1055,6 +1070,8 @@ impl PoolIo for WritesHeld {
         self.pool.forget(at, len);
     }
 }
+
+through!(WritesHeld);
 
 /// Fails the run, with every watched layer's state and the pool's, when a
 /// test has not ended by its limit: a stall shows what waits on what.
@@ -3041,7 +3058,11 @@ impl Limited {
     }
 }
 
-impl PoolIo for Limited {
+impl Through for Limited {
+    fn inner(&self) -> &dyn PoolIo {
+        &self.pool
+    }
+
     fn held_by(&self, holds: virtax_storage::bucket::Holds) {
         PoolIo::held_by(&self.pool, holds);
     }
@@ -3088,6 +3109,8 @@ impl PoolIo for Limited {
         }
     }
 }
+
+through!(Limited);
 
 #[test]
 #[ignore = "needs the pool: run by worker/storage/try/engine-on-worker"]
@@ -3779,7 +3802,11 @@ struct Counted {
     refreshed: std::sync::atomic::AtomicUsize,
 }
 
-impl PoolIo for Counted {
+impl Through for Counted {
+    fn inner(&self) -> &dyn PoolIo {
+        &*self.pool
+    }
+
     fn held_by(&self, holds: virtax_storage::bucket::Holds) {
         self.pool.held_by(holds);
     }
@@ -3857,6 +3884,8 @@ impl PoolIo for Counted {
         self.pool.forget(at, len);
     }
 }
+
+through!(Counted);
 
 #[test]
 fn a_place_past_a_pool_volume_that_did_not_grow_asks_its_size_once_however_often_it_is_tried() {
@@ -4179,6 +4208,7 @@ fn a_live_layer_whose_local_copies_are_dropped_while_reads_go_on_reads_back_whol
 /// when each worker let a volume go; a failing test prints it beside what
 /// the store applied, in order.
 mod sent {
+    use crate::through::Through;
     use std::sync::{Arc, Mutex, OnceLock};
     use std::time::Instant;
     use virtax_storage::bucket::{
@@ -4273,7 +4303,11 @@ mod sent {
 
     use virtax_storage::engine::{LetGo, PoolFailure, PoolIo, ReadDone, WriteDone};
 
-    impl PoolIo for PoolRecorded {
+    impl Through for PoolRecorded {
+        fn inner(&self) -> &dyn PoolIo {
+            &*self.inner
+        }
+
         fn size(&self) -> u64 {
             self.inner.size()
         }
@@ -4349,6 +4383,8 @@ mod sent {
             self.inner.write_bytes_then(at, data, done)
         }
     }
+
+    through!(PoolRecorded);
 
     fn tag(written: &Result<ETag, virtax_storage::bucket::Failure>) -> String {
         match written {
@@ -4952,7 +4988,11 @@ struct HeaderCrash {
     crashed: Arc<AtomicBool>,
 }
 
-impl PoolIo for HeaderCrash {
+impl Through for HeaderCrash {
+    fn inner(&self) -> &dyn PoolIo {
+        &*self.pool
+    }
+
     fn held_by(&self, holds: virtax_storage::bucket::Holds) {
         self.pool.held_by(holds);
     }
@@ -5036,6 +5076,8 @@ impl PoolIo for HeaderCrash {
         self.pool.forget(at, len);
     }
 }
+
+through!(HeaderCrash);
 
 struct SilentAfterCrash {
     inner: Arc<View>,
