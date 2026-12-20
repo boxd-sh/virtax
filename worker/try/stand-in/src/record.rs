@@ -421,6 +421,34 @@ impl Record {
             .collect())
     }
 
+    /// Every layer, layer of memory and point's state the record has at
+    /// `on:at`, held or sealed.
+    pub fn at_place(&self, on: &PoolVolumeName, at: u64) -> Vec<wire::Segment> {
+        let here = |placed: &&Placed| placed.on == *on && placed.at == at;
+        let disks = self.layers.iter().flat_map(|(name, layer)| {
+            layer
+                .segments
+                .iter()
+                .filter(here)
+                .map(|placed| segment(placed, wire_disk(name), layer.is_whole()))
+        });
+        let memory = self.memory.iter().flat_map(|(name, layer)| {
+            layer
+                .segments
+                .iter()
+                .filter(here)
+                .map(|placed| segment(placed, wire_memory(name), layer.whole))
+        });
+        let points = self.points.iter().flat_map(|(point, found)| {
+            found
+                .segments
+                .iter()
+                .filter(here)
+                .map(|placed| segment(placed, wire_state(point), found.kept))
+        });
+        disks.chain(memory).chain(points).collect()
+    }
+
     pub fn state_segments(&self, point: &PointId) -> Result<Vec<wire::Segment>, Refused> {
         let found = self
             .points

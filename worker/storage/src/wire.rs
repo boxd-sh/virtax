@@ -136,9 +136,11 @@ pub enum Kind {
 pub fn asked_kind(ask: &crate::asked::Ask) -> Kind {
     match ask {
         crate::asked::Ask::Volume(_) => Kind::Volume,
-        // Answered as a segment is: with room, or with none by a worker of a
-        // build before.
-        crate::asked::Ask::Segment(_) | crate::asked::Ask::Room(_) => Kind::Segment,
+        // Answered as a segment is: with room, or who holds a place, or with
+        // none by a worker of a build before.
+        crate::asked::Ask::Segment(_)
+        | crate::asked::Ask::Room(_)
+        | crate::asked::Ask::Place(_) => Kind::Segment,
         crate::asked::Ask::Layer(_) => Kind::Layer,
         crate::asked::Ask::State(_) => Kind::State,
     }
@@ -150,7 +152,8 @@ pub fn answered_kind(to: &crate::answered::To) -> Kind {
         crate::answered::To::Segment(_)
         | crate::answered::To::None(_)
         | crate::answered::To::Lent(_)
-        | crate::answered::To::Room(_) => Kind::Segment,
+        | crate::answered::To::Room(_)
+        | crate::answered::To::Place(_) => Kind::Segment,
         crate::answered::To::Layer(_) | crate::answered::To::MissingLayer(_) => Kind::Layer,
         crate::answered::To::State(_) | crate::answered::To::MissingPoint(_) => Kind::State,
     }
@@ -196,6 +199,16 @@ pub fn room_answer(
         crate::answered::To::Room(room) => Ok(Ok(Some((room.free, room.kept)))),
         crate::answered::To::None(_) => Ok(Ok(None)),
         _ => Err(Unreadable("not an answer about the pool's room")),
+    }
+}
+
+/// Who holds a place: the segments the record has at it; none from a worker
+/// of a build before, which does not answer the question.
+pub fn place_answer(to: crate::answered::To) -> Result<Option<Vec<Segment>>, Unreadable> {
+    match to {
+        crate::answered::To::Place(answer) => Ok(Some(segments(answer.segments)?)),
+        crate::answered::To::None(_) => Ok(None),
+        _ => Err(Unreadable("not an answer about a place")),
     }
 }
 

@@ -61,6 +61,10 @@ impl Cluster for Watching {
         self.inner.state(point)
     }
 
+    fn place(&self, on: &PoolName, at: u64) -> Result<Vec<Segment>, String> {
+        self.inner.place(on, at)
+    }
+
     fn tell(&self, told: Told) {
         let given_back = matches!(told, Told::GivenBack { .. });
         self.inner.tell(told);
