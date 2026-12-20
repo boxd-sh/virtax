@@ -342,7 +342,14 @@ impl Engine {
             .lock()
             .map(|pushing| pushing.clone())
             .unwrap_or_default();
+        // With no live layer here the room is not looked at, and the last
+        // look is no longer the room's: a layer opened later is not seeded
+        // from a look of any age (a short spell long over), but starts as on
+        // a first look.
         if layers.is_empty() {
+            if let Ok(mut look) = self.last_look.lock() {
+                *look = None;
+            }
             return;
         }
         let Some((free, kept)) = self.shared.cluster.room() else {
