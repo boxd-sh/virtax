@@ -8153,3 +8153,37 @@ fn a_volume_given_up_is_told_dropped_only_once_its_give_backs_kept_for_a_put_hav
     assert!(told_dropped(&place, &volume));
     assert_eq!(engine.kept_back(), 0, "the give-back went back first");
 }
+
+/// A drop waiting for its layers' give-backs kept for a put on its way does
+/// not hold a stop: stopped, it answers so at once and tells nothing.
+#[test]
+fn a_drop_waiting_for_its_kept_give_backs_ends_at_a_stop() {
+    let (place, engine, _gated, volume) = with_a_give_back_kept();
+    engine.kept_waits_most(Duration::from_secs(30));
+    let dropping = {
+        let (engine, volume) = (Arc::clone(&engine), volume.clone());
+        std::thread::spawn(move || engine.drop_volume(&volume))
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        !dropping.is_finished(),
+        "the drop waits for the kept give-back"
+    );
+    let stopped = Instant::now();
+    let _ = engine.stop_within(Duration::from_millis(100));
+    let until = Instant::now() + Duration::from_secs(5);
+    while !dropping.is_finished() {
+        assert!(
+            Instant::now() < until,
+            "the drop ends at the stop, not at its bound"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let answer = dropping.join().expect("the drop ran");
+    assert!(
+        matches!(answer, Err(virtax_storage::engine::EngineError::Stopped)),
+        "stopped, it says so: {answer:?} after {:?}",
+        stopped.elapsed()
+    );
+    assert!(!told_dropped(&place, &volume), "nothing told dropped");
+}

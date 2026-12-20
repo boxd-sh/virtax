@@ -2642,6 +2642,10 @@ impl Engine {
             if !self.shared.keeps_any_of(layers) {
                 return Ok(());
             }
+            // Stopped: nothing is told, and the wait does not hold the stop.
+            if self.shared.is_stopped() {
+                return Err(EngineError::Stopped);
+            }
             if Instant::now() >= until {
                 return Err(EngineError::Invalid(format!(
                     "volume {volume}: a segment of its layers given back is still kept for a put on its way; it is not told let go of"
