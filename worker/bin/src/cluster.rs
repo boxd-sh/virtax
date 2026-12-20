@@ -97,11 +97,6 @@ pub trait Cluster: Send + Sync + 'static {
         Vec::new()
     }
 
-    /// Every disk layer the agreed state has places of held by this worker.
-    fn disk_layers_held_here(&self) -> Vec<crate::names::LayerName> {
-        Vec::new()
-    }
-
     /// The points whose state this worker holds places for that no one
     /// finishes any more: the cluster failed the point, or nothing refers
     /// to its state. Their places are given back once this worker's write of
@@ -688,16 +683,6 @@ impl Cluster for Local {
             }
             AnyLayer::Memory(_) | AnyLayer::State(_) => true,
         }
-    }
-
-    #[cfg(test)]
-    fn disk_layers_held_here(&self) -> Vec<crate::names::LayerName> {
-        self.state()
-            .layers
-            .iter()
-            .filter(|(_, layer)| layer.segments.iter().any(|placed| placed.by == self.node))
-            .map(|(name, _)| name.clone())
-            .collect()
     }
 
     #[cfg(test)]
