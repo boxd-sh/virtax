@@ -116,8 +116,28 @@ impl Engine {
                 match layer {
                     AnyLayer::State(point) => self.unpin_state(point),
                     AnyLayer::Memory(memory) => self.unpin_memory(memory),
-                    AnyLayer::Disk(_) => {}
+                    AnyLayer::Disk(name) => self.unpin_layer(name),
                 }
+            }
+        }
+    }
+
+    /// Disk layer `name` is unpinned: what its pin kept of its open goes,
+    /// so that, kept here as anything in the pool is, it is opened as any
+    /// layer is; and it is warned of again if pinned again with a hole.
+    fn unpin_layer(&self, name: &LayerName) {
+        self.pins
+            .holed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(name);
+        match std::fs::remove_file(self.pin_record_path(name)) {
+            Ok(()) => {
+                tracing::info!(layer = %name, "an unpinned layer no longer keeps what its open reads")
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::warn!(layer = %name, %error, "what an unpinned layer's open reads was not removed")
             }
         }
     }
@@ -221,6 +241,8 @@ impl Engine {
             .unwrap_or_else(PoisonError::into_inner);
         if holes.is_empty() {
             holed.remove(name);
+            drop(holed);
+            self.keep_pinned_open(name, layer);
             return Said::WHOLE;
         }
         if holed.insert(name.clone()) {

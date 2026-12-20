@@ -685,6 +685,15 @@ impl Layer {
     #[cfg(not(feature = "testing"))]
     pub(super) fn trace(&self, _what: impl FnOnce() -> String) {}
 
+    /// The layer's map's extents: for a test.
+    #[cfg(feature = "testing")]
+    pub(super) fn map_extents(&self) -> Vec<Extent> {
+        self.map
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extents()
+    }
+
     /// The layer's last decisions about room, oldest first.
     #[cfg(feature = "testing")]
     pub(super) fn traced(&self) -> Vec<String> {

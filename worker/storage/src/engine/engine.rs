@@ -11,7 +11,9 @@ use super::cluster::{
 };
 use super::disk::{Chain, Disk};
 use super::extents::ExtentMap;
-use super::format::{BLOCK, BLOCK_U64, LayerState, MapHeader, Pushed, decode_extents, tag};
+use super::format::{
+    BLOCK, BLOCK_U64, LayerState, MapHeader, PinnedOpen, Pushed, decode_extents, tag,
+};
 use super::layer::{
     KEPT_FOR_FOLLOWER, Layer, Log, LogStats, Phase, keep_clean, newest_checkpoint, push,
     referenced, replay,
@@ -39,6 +41,10 @@ struct Read {
 
 /// A frozen layer's map as read from the pool: its head, and its body when
 /// the head is the layer's.
+/// The file in a pinned disk layer's dir that keeps what its open reads
+/// from the pool (see [`Engine::keep_pinned_open`]).
+pub(super) const PIN_RECORD: &str = "pinned";
+
 struct MapRead {
     head: Result<Vec<u8>, EngineError>,
     body: Option<Result<Vec<u8>, EngineError>>,
@@ -794,6 +800,27 @@ impl Engine {
             .unwrap_or_default()
     }
 
+    /// Layer `name`, open here, as it was opened: its log's places by
+    /// ordinal, its whole places and its map, said: for a test that opens a
+    /// layer two ways and compares them.
+    #[cfg(feature = "testing")]
+    pub fn opened_as(&self, name: &LayerName) -> Option<String> {
+        let layer = self.known(name)?;
+        Some(format!(
+            "log {:?} whole {:?} map {:?}",
+            self.log_places(name),
+            layer.whole_places(),
+            layer.map_extents()
+        ))
+    }
+
+    /// Whether disk layer `name` keeps what its pin read of its open: for a
+    /// test.
+    #[cfg(feature = "testing")]
+    pub fn keeps_pinned_open(&self, name: &LayerName) -> bool {
+        self.pin_record_path(name).exists()
+    }
+
     /// What the log of `name` holds, while this engine has the layer.
     pub fn log_stats(&self, name: &LayerName) -> Option<LogStats> {
         self.known(name).map(|layer| layer.stats())
@@ -1340,6 +1367,11 @@ impl Engine {
             return Ok(layer);
         }
         let any = AnyLayer::Disk(name.clone());
+        if read.is_none()
+            && let Some(layer) = self.open_as_pinned(name, segments)
+        {
+            return Ok(layer);
+        }
         // The leave a layer read ahead holds goes back once it is opened.
         let (found, map, _ahead) = match read {
             Some(read) => {
@@ -1381,6 +1413,172 @@ impl Engine {
             return Ok(layer);
         }
         Err(EngineError::NotWhole(any))
+    }
+
+    /// Opens disk layer `name`, pinned here and not known here yet, from what
+    /// its pin kept of its open ([`PIN_RECORD`]): nothing is read from the
+    /// pool. Only while it is pinned, and only if the cluster's answer,
+    /// `segments`, names every place the record keeps sealed for this layer:
+    /// a whole layer's sealed places are no one else's until they are given
+    /// back, which the answer would show. Otherwise, or if the record does
+    /// not decode, names another layer or sizes, or does not open whole, it
+    /// is removed and the layer is opened from the pool as if it never was:
+    /// none, and nothing of it is used.
+    fn open_as_pinned(&self, name: &LayerName, segments: &[Segment]) -> Option<Arc<Layer>> {
+        if !self.is_pinned(name) {
+            return None;
+        }
+        let path = self.pin_record_path(name);
+        let record = fs::read(&path).ok()?;
+        let why = match self.pinned_found(name, &record, segments) {
+            Ok((found, map)) => {
+                let end = found
+                    .log
+                    .keys()
+                    .next_back()
+                    .map_or(0, |last| (u64::from(*last) + 1) * self.shared.segment);
+                match self.whole_layer(name, &found, end, map) {
+                    Ok(Some(layer)) => {
+                        tracing::info!(layer = %name, "a pinned layer is opened from what its pin kept: nothing is read from the pool");
+                        self.remember(&layer);
+                        self.tell_whole_unless_agreed(&layer, segments);
+                        return Some(layer);
+                    }
+                    Ok(None) => "it does not open whole".to_owned(),
+                    Err(error) => error.to_string(),
+                }
+            }
+            Err(why) => why,
+        };
+        tracing::info!(layer = %name, why, "what a pin kept of its layer's open is not used: the layer is opened from the pool");
+        let _ = fs::remove_file(&path);
+        None
+    }
+
+    /// What `record` keeps of pinned layer `name`'s open, as a find in the
+    /// pool would have found it, checked against the cluster's `segments`.
+    fn pinned_found(
+        &self,
+        name: &LayerName,
+        record: &[u8],
+        segments: &[Segment],
+    ) -> Result<(Found, MapRead), String> {
+        let kept = PinnedOpen::decode(record).map_err(|error| error.to_string())?;
+        if kept.layer != name.as_str()
+            || kept.segment != self.shared.segment
+            || kept.chunk != self.shared.chunk
+        {
+            return Err("it names another layer, or other sizes".to_owned());
+        }
+        let any = AnyLayer::Disk(name.clone());
+        let place = |(ordinal, pool, at): &(u32, String, u64)| {
+            let sealed = segments.iter().find(|segment| {
+                segment.on.as_str() == pool
+                    && segment.at == *at
+                    && matches!(&segment.usage, Use::Sealed { layer } if *layer == any)
+            });
+            match sealed {
+                Some(segment) => self
+                    .shared
+                    .pools
+                    .place(segment)
+                    .map(|place| (*ordinal, place))
+                    .map_err(|error| error.to_string()),
+                None => Err(format!(
+                    "its place {pool}:{at} is not sealed for it in the cluster's answer"
+                )),
+            }
+        };
+        let mut found = Found::default();
+        for (kept, into) in [
+            (&kept.log, &mut found.log),
+            (&kept.map, &mut found.map),
+            (&kept.checkpoint, &mut found.checkpoint),
+        ] {
+            for entry in kept {
+                let (ordinal, place) = place(entry)?;
+                found.read.insert((place.name.clone(), place.at));
+                into.insert(ordinal, place);
+            }
+        }
+        found.log_writers = kept.log_writers.into_iter().collect();
+        let map = MapRead {
+            head: Ok(kept.head),
+            body: Some(Ok(kept.body)),
+        };
+        Ok((found, map))
+    }
+
+    /// Keeps, for disk layer `name`, pinned and whole here as `layer`, what
+    /// its open reads from the pool ([`PIN_RECORD`]), once: read again from
+    /// the pool now, as an open would read it. Nothing is kept for a layer
+    /// with a place sealed for it that holds another, or one granted that
+    /// holds no header of it: such a layer is opened from the pool.
+    pub(super) fn keep_pinned_open(&self, name: &LayerName, layer: &Layer) {
+        let path = self.pin_record_path(name);
+        if path.exists() || layer.phase() != Phase::Whole {
+            return;
+        }
+        let Ok(segments) = self.shared.cluster.disk_layer(name) else {
+            return;
+        };
+        let any = AnyLayer::Disk(name.clone());
+        let found = match self.shared.pools.find_all(&any, &segments) {
+            Ok(found) if found.overwritten.is_empty() && found.strays.is_empty() => found,
+            Ok(_) | Err(_) => return,
+        };
+        let MapRead {
+            head: Ok(head),
+            body: Some(Ok(body)),
+        } = self.read_map(name, &found, u64::MAX)
+        else {
+            return;
+        };
+        let places = |places: &BTreeMap<u32, PoolPlace>| {
+            places
+                .iter()
+                .map(|(ordinal, place)| (*ordinal, place.name.to_string(), place.at))
+                .collect()
+        };
+        let kept = PinnedOpen {
+            layer: name.to_string(),
+            segment: self.shared.segment,
+            chunk: self.shared.chunk,
+            log: places(&found.log),
+            map: places(&found.map),
+            checkpoint: places(&found.checkpoint),
+            log_writers: found
+                .log_writers
+                .iter()
+                .map(|(ordinal, writer)| (*ordinal, writer.clone()))
+                .collect(),
+            head,
+            body,
+        };
+        let temporary = path.with_extension("new");
+        let written = fs::write(&temporary, kept.encode())
+            .and_then(|()| fs::File::open(&temporary).and_then(|file| file.sync_all()))
+            .and_then(|()| fs::rename(&temporary, &path));
+        match written {
+            // Unpinned meanwhile: what was kept goes, as an unpin removes it.
+            Ok(()) if !self.is_pinned(name) => {
+                let _ = fs::remove_file(&path);
+            }
+            Ok(()) => {
+                tracing::info!(layer = %name, "a pinned layer keeps what its open reads from the pool")
+            }
+            Err(error) => {
+                let _ = fs::remove_file(&temporary);
+                tracing::warn!(layer = %name, %error, "what a pinned layer's open reads was not kept");
+            }
+        }
+    }
+
+    pub(super) fn pin_record_path(&self, name: &LayerName) -> std::path::PathBuf {
+        self.shared
+            .layers_root
+            .join(escaped(name.as_str()))
+            .join(PIN_RECORD)
     }
 
     /// Tells that `layer`, whole in the pool, is whole when this storage
