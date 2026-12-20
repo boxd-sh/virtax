@@ -695,11 +695,27 @@ impl BucketPool {
             }
             let whole = self.inner.piece();
             let piece = state.pieces.get_mut(&id).expect("ensured");
+            // Bytes the bucket already has of the piece, written again the
+            // same (a push behind a lost mark), change nothing: nothing below
+            // what the bucket has is put whole for them.
+            let known = match piece.etag {
+                Some(_) => piece.put_len,
+                None => 0,
+            };
+            let below = known.min(within + len).saturating_sub(within);
+            let same =
+                below > 0 && piece.bytes()[within..within + below] == data[from..from + below];
+            if same && below == len {
+                continue;
+            }
             piece.own();
             piece.data[HEADER + within..HEADER + within + len]
                 .copy_from_slice(&data[from..from + len]);
             piece.len = piece.len.max(within + len);
-            piece.changed_from = piece.changed_from.min(within);
+            piece.changed_from = match same {
+                true => piece.changed_from.min(known),
+                false => piece.changed_from.min(within),
+            };
             piece.dirty = true;
             let full = piece.len == whole;
             if full {
@@ -1031,6 +1047,10 @@ impl Inner {
                     false => None,
                 },
             ),
+            // Written whole over an object the store appends to: read first,
+            // so that bytes the bucket already has are told from new ones and
+            // not put whole again.
+            (false, true) if self.objects.appends() => self.filled(id)?,
             // Written whole: on the tag it had when let go, or one HEAD's.
             (false, true) => (
                 vec![0; HEADER + self.piece()],

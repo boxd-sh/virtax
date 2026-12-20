@@ -1935,3 +1935,61 @@ fn an_append_that_never_landed_is_appended_by_the_next_flush_not_put_whole() {
     );
     assert_eq!(asking.asked().len(), 1, "put whole only at first");
 }
+
+/// A worker that took a tail over (or started again) writes again bytes the
+/// bucket already has, as a push behind a lost mark does: the same bytes
+/// change nothing, and only what is new is appended; one byte that differs
+/// is a change, and the piece is put whole.
+#[test]
+fn bytes_written_again_the_same_below_the_end_are_not_put_whole() {
+    let objects = Arc::new(MemoryObjects::appending());
+    let first = appending_pool(Arc::new(Arc::clone(&objects)));
+    first.write(0, &pattern(1, 8192)).expect("written");
+    first.flush().expect("put");
+    drop(first);
+    let asking = Asking::new(&objects, true);
+    let again = appending_pool(Arc::clone(&asking) as Arc<dyn Objects>);
+    let appended = objects.appended();
+    again.write(0, &pattern(1, 8192)).expect("the same bytes");
+    again.write(8192, &pattern(2, 4096)).expect("new ones");
+    again.flush().expect("appended");
+    assert!(
+        asking.asked().is_empty(),
+        "nothing put whole: {:?}",
+        asking.asked()
+    );
+    assert_eq!(objects.appended(), appended + 1, "the new bytes appended");
+    let mut expected = pattern(1, 8192);
+    expected.extend_from_slice(&pattern(2, 4096));
+    assert_eq!(
+        differs(&objects.piece(TAIL).expect("the tail"), &expected),
+        None
+    );
+    let mut changed = pattern(1, 4096);
+    changed[100] ^= 1;
+    again.write(0, &changed).expect("a byte that differs");
+    again.flush().expect("put whole");
+    assert_eq!(
+        asking.asked().len(),
+        1,
+        "put whole for a change below the end"
+    );
+}
+
+/// A whole piece written again with the bytes the bucket has puts nothing.
+#[test]
+fn a_whole_piece_written_again_the_same_puts_nothing() {
+    let objects = Arc::new(MemoryObjects::appending());
+    let piece = usize::try_from(PIECE).expect("fits");
+    let first = appending_pool(Arc::new(Arc::clone(&objects)));
+    first.write(0, &pattern(1, piece)).expect("written");
+    first.flush().expect("put");
+    drop(first);
+    let asking = Asking::new(&objects, true);
+    let again = appending_pool(Arc::clone(&asking) as Arc<dyn Objects>);
+    let appended = objects.appended();
+    again.write(0, &pattern(1, piece)).expect("the same bytes");
+    again.flush().expect("nothing to put");
+    assert!(asking.asked().is_empty(), "nothing put whole");
+    assert_eq!(objects.appended(), appended, "nothing appended");
+}

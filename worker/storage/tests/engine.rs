@@ -366,7 +366,8 @@ struct Place {
     /// with `VIRTAX_TEST_BUCKET_MS` of latency a request.
     bucket: Option<(TestBucket, virtax_storage::bucket::Settings)>,
     /// With `VIRTAX_TEST_TALLY` set and a bucket: what the place's workers
-    /// asked of it, by object, printed when the place ends.
+    /// asked of it, by object, printed when the place ends; with it `strict`,
+    /// the shapes' rules asserted then too.
     tally: Option<Arc<tally::Tally>>,
     record: Record,
     segment: u64,
@@ -381,6 +382,22 @@ impl Drop for Place {
                 thread::current().name().unwrap_or("a test")
             );
             tally.print();
+            // With VIRTAX_TEST_TALLY=strict, the shapes hold in every test: no
+            // checkpoint slot appended to, no piece that grows put whole over
+            // a writing there on the tag the pool kept.
+            if std::env::var("VIRTAX_TEST_TALLY").is_ok_and(|tally| tally == "strict")
+                && !thread::panicking()
+            {
+                let (appended, rewritten) = tally.shapes_broken();
+                assert!(
+                    appended.is_empty(),
+                    "a checkpoint slot appended to: {appended:?}"
+                );
+                assert!(
+                    rewritten.is_empty(),
+                    "a piece that grows put whole over a writing there: {rewritten:?}"
+                );
+            }
         }
     }
 }
@@ -8329,7 +8346,7 @@ mod tally {
         appended_whole: Mutex<Vec<String>>,
         /// Keys of pieces that grow, written whole over a writing there on
         /// the tag the pool kept.
-        grown_rewritten: Mutex<Vec<String>>,
+        grown_rewritten: Arc<Mutex<Vec<String>>>,
         /// The most whole writes and deletes of one name a window, as a
         /// zonal bucket holds a name's mutations; none, no limit.
         budget: Mutex<Option<(u32, Duration)>>,
@@ -8351,7 +8368,7 @@ mod tally {
                 shapes: Arc::default(),
                 slots: Arc::default(),
                 appended_whole: Mutex::new(Vec::new()),
-                grown_rewritten: Mutex::new(Vec::new()),
+                grown_rewritten: Arc::default(),
                 budget: Mutex::new(None),
                 windows: Mutex::new(BTreeMap::new()),
                 throttled: Mutex::new(BTreeMap::new()),
@@ -8589,14 +8606,57 @@ mod tally {
                 }
                 done(answer);
             });
-            if matches!(asked, Asked::OverChanged) && shape == Shape::Grows {
-                // A piece that grows, written whole over a writing there on
-                // the tag kept: what a zonal store cannot do in place.
-                self.grown_rewritten
-                    .lock()
-                    .expect("the tally")
-                    .push(key.to_owned());
-            }
+            // A piece that grows, written whole over a writing there on the
+            // tag kept, and taken: what a zonal store cannot do in place.
+            let grown_rewritten = (matches!(asked, Asked::OverChanged) && shape == Shape::Grows)
+                .then(|| {
+                    let there = self
+                        .held
+                        .lock()
+                        .expect("the tally")
+                        .get(key)
+                        .map_or(0, |(len, _)| *len);
+                    // What the store holds now, read back, to say where it
+                    // and the put differ.
+                    let (sent, came) = std::sync::mpsc::channel();
+                    self.inner.read(
+                        key,
+                        HEADER as u64,
+                        vec![0; piece.len()],
+                        Instant::now() + Duration::from_secs(5),
+                        Box::new(move |read| {
+                            let _ = sent.send(read);
+                        }),
+                    );
+                    let first = match came.recv() {
+                        Ok(Ok((bytes, _))) => bytes
+                            .iter()
+                            .zip(piece)
+                            .position(|(was, now)| was != now)
+                            .map_or(String::from("none"), |at| at.to_string()),
+                        _ => String::from("unread"),
+                    };
+                    let from = std::backtrace::Backtrace::force_capture().to_string();
+                    let from: Vec<&str> = from
+                        .lines()
+                        .filter(|line| line.contains("virtax_storage::engine::"))
+                        .map(str::trim)
+                        .take(6)
+                        .collect();
+                    format!(
+                        "{key}: {there} bytes there, {} put, first differing at {first}, from {from:?}",
+                        piece.len()
+                    )
+                });
+            let rewritten = Arc::clone(&self.grown_rewritten);
+            let done: WriteAnswer = Box::new(move |answer| {
+                if answer.is_ok()
+                    && let Some(grown) = grown_rewritten
+                {
+                    rewritten.lock().expect("the tally").push(grown);
+                }
+                done(answer);
+            });
             let (shapes, slots) = (Arc::clone(&self.shapes), Arc::clone(&self.slots));
             let shaped = key.to_owned();
             let done: WriteAnswer = Box::new(move |answer| {

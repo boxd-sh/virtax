@@ -1304,7 +1304,10 @@ impl Layer {
 
     /// Whether a write has waited at least `long` for the log to come within
     /// its bound in the pool, and waits still: not while room granted for it
-    /// is being taken, which ends its wait.
+    /// is being taken, which ends its wait. On a pool whose store asks
+    /// checkpoints apart (a zonal bucket), a short pool's room, which
+    /// checkpoints give back, comes up to that much later: a write there
+    /// waits longer, and is said waiting more often, without being stalled.
     pub fn waiting_for(&self, long: Duration) -> bool {
         if self.room_taking.load(std::sync::atomic::Ordering::Acquire) {
             return false;
@@ -2726,7 +2729,11 @@ fn checkpoint(shared: &Arc<Shared>, layer: &Arc<Layer>, pushed: u64) {
         // Where a pool's store holds a name to a count of writings in a
         // window, not sooner than it asks after the last: deferred to the
         // first look after, never dropped (a short or owing layer looks
-        // again at every idle round, with no push needed).
+        // again at every idle round, with no push needed). The spacing is
+        // the layer's, both slots together: the two slots are two names
+        // written in turn, so each is written at most every twice `apart`.
+        // That is the safe reading of a store's count: one per name has room
+        // to spare, and one per prefix or bucket is kept too.
         let apart = shared.pools.checkpoints_apart();
         let soon =
             apart.is_some_and(|apart| held.begun.is_some_and(|begun| begun.elapsed() < apart));
@@ -2916,8 +2923,17 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
                 let short =
                     layer.is_short() || layer.owed.load(std::sync::atomic::Ordering::Acquire) > 0;
                 // A checkpoint held back by the pools' least time apart is
-                // asked for again at each idle look until it is taken.
-                let held_back = layer.checkpoints().held_back;
+                // asked for again at each idle look until it is taken, the
+                // look no later than when the time apart has passed.
+                let (held_back, left) = {
+                    let held = layer.checkpoints();
+                    let left = shared
+                        .pools
+                        .checkpoints_apart()
+                        .zip(held.begun)
+                        .map(|(apart, begun)| apart.saturating_sub(begun.elapsed()));
+                    (held.held_back, left)
+                };
                 if (throttled || short || held_back) && !log.released {
                     let pushed = log.pushed;
                     drop(log);
@@ -2933,6 +2949,10 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
                     // than this: a pool with nothing to give does not spin.
                     (false, true) => Duration::from_millis(100),
                     (false, false) => Duration::from_secs(1),
+                };
+                let idle = match (held_back, left) {
+                    (true, Some(left)) => idle.min(left.max(Duration::from_millis(1))),
+                    _ => idle,
                 };
                 // A segment pushed through by a jump is said before the
                 // loop idles, with the log let go of, not once it breaks.
