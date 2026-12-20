@@ -311,9 +311,9 @@ fn length(path: &Path) -> Result<u64, MakeError> {
     Ok(std::fs::metadata(path).map_err(MakeError::Scratch)?.len())
 }
 
-/// The layers being made on this node now, by every make at once, each
-/// with how many makes of it go on: a second make of a layer goes on once
-/// the first has ended.
+/// The layers being made on this node now, by every make at once, each with
+/// how many makes of it go on: a layer made twice at once stays here until
+/// both end.
 static MADE_HERE: std::sync::Mutex<std::collections::BTreeMap<LayerName, usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
@@ -322,11 +322,12 @@ struct MadeHere(LayerName);
 
 impl MadeHere {
     fn begin(layer: &LayerName) -> Self {
-        *MADE_HERE
+        MADE_HERE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .entry(layer.clone())
-            .or_default() += 1;
+            .and_modify(|makes| *makes += 1)
+            .or_insert(1);
         Self(layer.clone())
     }
 
