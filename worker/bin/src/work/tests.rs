@@ -2028,6 +2028,12 @@ struct Here {
     /// then succeeds: a GiveUp of it waits behind it, as one volume's jobs
     /// do in a storage server.
     take_over_late: Option<(String, Instant)>,
+    /// The conversation open now: what an order held back comes to is told
+    /// on it, as a storage server tells the worker that listens now.
+    talking: Option<mpsc::Sender<Told>>,
+    /// Never says its sizes, which it tells last of what it holds, as a
+    /// storage server that is not up yet.
+    never_sized: bool,
     /// The places each read on up to a point was given, as the worker that
     /// writes the disk named them.
     followed_with: Vec<Vec<(String, u64)>>,
@@ -2562,6 +2568,7 @@ impl StorageLink for FakeStorage {
     ) -> Result<Response<tonic::codegen::BoxStream<wire::TalkAnswer>>, Status> {
         let mut from_worker = request.into_inner();
         let (saying, said) = mpsc::channel(64);
+        self.here.lock().unwrap().talking = Some(saying.clone());
         let storage = self.clone();
         saying
             .send(storage.local())
@@ -2581,16 +2588,18 @@ impl StorageLink for FakeStorage {
                 .await
                 .map_err(|_| Status::internal("the fake storage server cannot talk"))?;
         }
-        saying
-            .send(told(wire::told::Told::Sizes(wire::TellSizes {
-                pools: Vec::new(),
-                keeps_logs: !old_build,
-                store: store.as_ref().map(|(id, _)| id.clone()).unwrap_or_default(),
-                fresh: store.is_some_and(|(_, fresh)| fresh),
-                answers_known_store: false,
-            })))
-            .await
-            .map_err(|_| Status::internal("the fake storage server cannot talk"))?;
+        if !storage.here.lock().unwrap().never_sized {
+            saying
+                .send(told(wire::told::Told::Sizes(wire::TellSizes {
+                    pools: Vec::new(),
+                    keeps_logs: !old_build,
+                    store: store.as_ref().map(|(id, _)| id.clone()).unwrap_or_default(),
+                    fresh: store.is_some_and(|(_, fresh)| fresh),
+                    answers_known_store: false,
+                })))
+                .await
+                .map_err(|_| Status::internal("the fake storage server cannot talk"))?;
+        }
         let released = storage.here.lock().unwrap().released_on_connect.clone();
         for volume in released {
             let live = storage
@@ -2714,6 +2723,8 @@ impl StorageLink for FakeStorage {
                             while storage.slow(&order) {
                                 tokio::time::sleep(Duration::from_millis(20)).await;
                             }
+                            let now = storage.here.lock().unwrap().talking.clone();
+                            let saying = now.unwrap_or(saying);
                             for answer in storage.answer(order) {
                                 let _ = saying.send(answer).await;
                             }
