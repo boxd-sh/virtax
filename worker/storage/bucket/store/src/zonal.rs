@@ -1,0 +1,980 @@
+//! A zonal bucket of Google Cloud Storage held in memory, served over the
+//! store's own gRPC protocol: what a client of such a bucket is tested
+//! against. It answers as a real zonal bucket was seen to answer on 20
+//! December 2026, word for word where the client reads the words:
+//!
+//! - an object is made by a write stream's create, on a generation condition
+//!   or none, and is there with no bytes from the create on;
+//! - a stream opened again on an object's generation takes it from whoever
+//!   had it: the stream before is refused at its next message, and what it
+//!   sent and did not flush is dropped;
+//! - the first write of a stream opened on a generation is at exactly the
+//!   object's size, and each write after at the end of the one before;
+//! - bytes are the object's only at a flush; a finish ends the object, which
+//!   then takes no stream;
+//! - a create or a delete on a generation is taken whatever was appended to
+//!   it, and the stream on it is answered INTERNAL at its next message;
+//! - creates, opens and deletes of one name are held to a count a window of
+//!   the store's clock.
+//!
+//! Switches make it redirect a first open, cut streams, drop idle ones,
+//! refuse a share of requests, and ask for a token.
+
+use std::collections::{BTreeMap, HashMap};
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use prost::Message;
+use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio_stream::Stream;
+use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
+use tonic::metadata::MetadataMap;
+use tonic::{Code, Request, Response, Status, Streaming};
+use virtax_bucket::google::rpc::{ErrorInfo, Status as Detailed};
+use virtax_bucket::google::storage::v2 as storage;
+
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    missing_docs,
+    unreachable_pub,
+    rustdoc::all
+)]
+mod generated {
+    tonic::include_proto!("google.storage.v2");
+}
+
+use generated::storage_server::Storage;
+pub use generated::storage_server::StorageServer;
+
+/// The bucket's name, as its requests give it.
+pub const BUCKET: &str = "projects/_/buckets/bucket";
+/// The routing token a redirect hands out.
+pub const ROUTE: &str = "stand-in-route";
+const DOMAIN: &str = "storage.googleapis.com";
+const ERROR_INFO: &str = "type.googleapis.com/google.rpc.ErrorInfo";
+const REDIRECTED: &str = "type.googleapis.com/google.storage.v2.BidiWriteObjectRedirectedError";
+
+/// What the stand-in does beyond what it was seen to do.
+#[derive(Clone, Debug)]
+pub struct Switches {
+    /// Creates, opens and deletes of one name a window, and the window: ten
+    /// in ten seconds, as measured. None: no limit.
+    pub mutations: Option<(u32, Duration)>,
+    /// A write stream's first message is redirected unless it carries
+    /// [`ROUTE`], as one from outside the bucket's zone is.
+    pub redirect: bool,
+    /// Every write stream is cut after this many messages.
+    pub cut: Option<Cut>,
+    /// A write stream with no message for this long is gone.
+    pub idle: Option<Duration>,
+    /// Thousandths of first messages answered RESOURCE_EXHAUSTED.
+    pub exhausted: u16,
+    /// Thousandths of first messages answered UNAVAILABLE.
+    pub unavailable: u16,
+    /// The bearer token every request must carry.
+    pub token: Option<String>,
+    /// What the bucket says its location's type is: "zone" for a zonal
+    /// bucket, "region" for a regional one.
+    pub location_type: String,
+    /// Whether a finishing message with no data is held to its offset (not
+    /// known of the real store yet).
+    pub finish_offset_checked: bool,
+}
+
+impl Default for Switches {
+    fn default() -> Self {
+        Self {
+            mutations: Some((10, Duration::from_secs(10))),
+            redirect: false,
+            cut: None,
+            idle: None,
+            exhausted: 0,
+            unavailable: 0,
+            token: None,
+            location_type: String::from("zone"),
+            finish_offset_checked: true,
+        }
+    }
+}
+
+/// A write stream cut after `after` messages: the last one's flush lands
+/// first, or does not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cut {
+    pub after: u64,
+    pub flush_lands: bool,
+}
+
+/// An object as the store holds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Kept {
+    pub generation: i64,
+    pub data: Vec<u8>,
+    pub finalized: bool,
+}
+
+/// Something the store did to an object, in order.
+#[derive(Clone, Debug)]
+pub struct Landing {
+    pub at: Instant,
+    pub key: String,
+    pub what: &'static str,
+    pub generation: i64,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug)]
+struct Object {
+    kept: Kept,
+    /// The stream that may write to it.
+    owner: Option<u64>,
+}
+
+#[derive(Default)]
+struct State {
+    objects: BTreeMap<String, Object>,
+    generation: i64,
+    streams: u64,
+    /// For each name, its window and the mutations in it.
+    mutations: HashMap<String, (u128, u32)>,
+    asked: u64,
+    landings: Vec<Landing>,
+    /// What a client did that it must never do.
+    violations: Vec<String>,
+    switches: Switches,
+    skew: Duration,
+    epoch: Option<Instant>,
+}
+
+/// The store, shared by its server and the test that looks into it.
+#[derive(Clone, Default)]
+pub struct Zonal {
+    state: Arc<Mutex<State>>,
+}
+
+fn locked(state: &Mutex<State>) -> MutexGuard<'_, State> {
+    state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A refusal as the store words it, with its reason where it gives one.
+fn refused(code: Code, message: String, reason: Option<&str>) -> Status {
+    let details = Detailed {
+        code: code as i32,
+        message: message.clone(),
+        details: reason
+            .map(|reason| prost_types::Any {
+                type_url: ERROR_INFO.to_owned(),
+                value: ErrorInfo {
+                    reason: reason.to_owned(),
+                    domain: DOMAIN.to_owned(),
+                    metadata: HashMap::new(),
+                }
+                .encode_to_vec(),
+            })
+            .into_iter()
+            .collect(),
+    };
+    Status::with_details(code, message, details.encode_to_vec().into())
+}
+
+fn preconditions() -> Status {
+    refused(
+        Code::FailedPrecondition,
+        String::from("At least one of the pre-conditions you specified did not hold."),
+        None,
+    )
+}
+
+fn no_such(key: &str) -> Status {
+    refused(
+        Code::NotFound,
+        format!("No such object: bucket/{key}"),
+        None,
+    )
+}
+
+fn not_exclusive() -> Status {
+    refused(
+        Code::FailedPrecondition,
+        String::from("A different writer has become the exclusive writer of this object."),
+        Some("GRPC_APPENDABLE_OBJECT_NOT_EXCLUSIVE_WRITER"),
+    )
+}
+
+fn internal() -> Status {
+    refused(
+        Code::Internal,
+        String::from("We encountered an internal error. Please try again."),
+        None,
+    )
+}
+
+fn finalized() -> Status {
+    refused(
+        Code::FailedPrecondition,
+        String::from("The object has already been finalized."),
+        None,
+    )
+}
+
+fn wrong_offset(offset: u64, size: u64) -> Status {
+    refused(
+        Code::OutOfRange,
+        format!(
+            "Write request to appendable object at offset '{offset}', which does not match the object's current size '{size}'."
+        ),
+        Some("GRPC_APPENDABLE_OBJECT_INVALID_WRITE_OFFSET"),
+    )
+}
+
+fn crc_mismatch(computed: u32, given: u32) -> Status {
+    refused(
+        Code::InvalidArgument,
+        format!(
+            "Checksummed data message crc32c mismatch: server computed: '{computed:08x}', client provided '{given:08x}'."
+        ),
+        Some("GRPC_CHECKSUMMED_DATA_CRC_MISMATCH"),
+    )
+}
+
+fn redirected(generation: Option<i64>) -> Status {
+    let redirect = storage::BidiWriteObjectRedirectedError {
+        routing_token: Some(ROUTE.to_owned()),
+        write_handle: Some(storage::BidiWriteHandle {
+            handle: b"stand-in-handle".to_vec(),
+        }),
+        generation,
+    };
+    let details = Detailed {
+        code: Code::Aborted as i32,
+        message: String::from("Redirected."),
+        details: vec![prost_types::Any {
+            type_url: REDIRECTED.to_owned(),
+            value: redirect.encode_to_vec(),
+        }],
+    };
+    Status::with_details(Code::Aborted, "Redirected.", details.encode_to_vec().into())
+}
+
+/// Whether `metadata`'s routing parameters carry the redirect's token.
+fn routed(metadata: &MetadataMap) -> bool {
+    metadata
+        .get("x-goog-request-params")
+        .and_then(|params| params.to_str().ok())
+        .is_some_and(|params| {
+            params
+                .split('&')
+                .any(|param| param == format!("routing_token={ROUTE}"))
+        })
+}
+
+fn key_in(bucket: &str, object: &str) -> Result<String, Status> {
+    match bucket == BUCKET {
+        true => Ok(object.to_owned()),
+        false => Err(refused(
+            Code::NotFound,
+            format!("The specified bucket does not exist: {bucket}"),
+            None,
+        )),
+    }
+}
+
+impl State {
+    fn now(&mut self) -> Duration {
+        let epoch = *self.epoch.get_or_insert_with(Instant::now);
+        epoch.elapsed() + self.skew
+    }
+
+    /// One more create, open or delete of `key`, unless its window is spent.
+    fn mutate(&mut self, key: &str) -> Result<(), Status> {
+        let Some((most, window)) = self.switches.mutations else {
+            return Ok(());
+        };
+        let at = self.now().as_nanos() / window.as_nanos().max(1);
+        let entry = self.mutations.entry(key.to_owned()).or_insert((at, 0));
+        if entry.0 != at {
+            *entry = (at, 0);
+        }
+        if entry.1 >= most {
+            return Err(refused(
+                Code::ResourceExhausted,
+                format!(
+                    "The object bucket/{key} exceeded the rate limit for object mutation operations (create, update, and delete). Please reduce your request rate."
+                ),
+                None,
+            ));
+        }
+        entry.1 += 1;
+        Ok(())
+    }
+
+    /// The token, and the shares refused.
+    fn admit(&mut self, metadata: &MetadataMap, first: bool) -> Result<(), Status> {
+        if let Some(token) = &self.switches.token {
+            let given = metadata
+                .get("authorization")
+                .and_then(|value| value.to_str().ok());
+            if given != Some(format!("Bearer {token}").as_str()) {
+                return Err(Status::unauthenticated(
+                    "Request had invalid authentication credentials.",
+                ));
+            }
+        }
+        if !first {
+            return Ok(());
+        }
+        self.asked += 1;
+        let roll = (self.asked.wrapping_mul(6_364_136_223_846_793_005) >> 33) % 1000;
+        let (exhausted, unavailable) = (
+            u64::from(self.switches.exhausted),
+            u64::from(self.switches.unavailable),
+        );
+        if roll < exhausted {
+            return Err(Status::resource_exhausted("The stand-in refuses a share."));
+        }
+        if roll < exhausted + unavailable {
+            return Err(Status::unavailable("The stand-in refuses a share."));
+        }
+        Ok(())
+    }
+
+    fn landed(&mut self, key: &str, what: &'static str, generation: i64, size: usize) {
+        self.landings.push(Landing {
+            at: Instant::now(),
+            key: key.to_owned(),
+            what,
+            generation,
+            size: size as u64,
+        });
+    }
+}
+
+fn resource(key: &str, kept: &Kept) -> storage::Object {
+    storage::Object {
+        name: key.to_owned(),
+        bucket: BUCKET.to_owned(),
+        generation: kept.generation,
+        metageneration: 1,
+        size: kept.data.len() as i64,
+        storage_class: String::from("RAPID"),
+        finalize_time: kept.finalized.then(prost_types::Timestamp::default),
+        ..storage::Object::default()
+    }
+}
+
+/// One write stream as the store keeps it.
+struct Writing {
+    id: u64,
+    key: String,
+    generation: i64,
+    /// Where its next write must begin; none before the first write of a
+    /// stream opened on a generation, which must begin at the object's size.
+    next: Option<u64>,
+    buffer: Vec<u8>,
+    messages: u64,
+    last: Instant,
+}
+
+/// What one message of a write stream comes to.
+enum Step {
+    Answer(Option<storage::BidiWriteObjectResponse>),
+    End(storage::BidiWriteObjectResponse),
+    Fail(Status),
+    Cut,
+}
+
+impl Zonal {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Changes what the stand-in does from now on.
+    pub fn switch(&self, change: impl FnOnce(&mut Switches)) {
+        change(&mut locked(&self.state).switches);
+    }
+
+    /// Moves the store's clock on, as its windows count it.
+    pub fn advance(&self, by: Duration) {
+        locked(&self.state).skew += by;
+    }
+
+    /// The object `key` as the store holds it: its flushed bytes.
+    #[must_use]
+    pub fn object(&self, key: &str) -> Option<Kept> {
+        locked(&self.state)
+            .objects
+            .get(key)
+            .map(|object| object.kept.clone())
+    }
+
+    /// The keys there, in order.
+    #[must_use]
+    pub fn keys(&self) -> Vec<String> {
+        locked(&self.state).objects.keys().cloned().collect()
+    }
+
+    /// Everything the store did to objects, in order.
+    #[must_use]
+    pub fn landings(&self) -> Vec<Landing> {
+        locked(&self.state).landings.clone()
+    }
+
+    /// What a client did that a client of this store must never do (send a
+    /// write handle).
+    #[must_use]
+    pub fn violations(&self) -> Vec<String> {
+        locked(&self.state).violations.clone()
+    }
+
+    /// Serves the store on a port of its own on the loopback.
+    ///
+    /// # Errors
+    ///
+    /// When no port can be bound.
+    pub async fn serve(&self) -> std::io::Result<(SocketAddr, JoinHandle<()>)> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let at = listener.local_addr()?;
+        let service = StorageServer::new(self.clone())
+            .max_decoding_message_size(8 << 20)
+            .max_encoding_message_size(8 << 20);
+        let task = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(service)
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await;
+        });
+        Ok((at, task))
+    }
+
+    /// A write stream's first message: a create or an open.
+    fn open(
+        &self,
+        message: &storage::BidiWriteObjectRequest,
+        metadata: &MetadataMap,
+    ) -> Result<(Writing, storage::BidiWriteObjectResponse), Status> {
+        use storage::bidi_write_object_request::FirstMessage;
+        let mut state = locked(&self.state);
+        state.admit(metadata, true)?;
+        let id = state.streams;
+        state.streams += 1;
+        let handle = Some(storage::BidiWriteHandle {
+            handle: format!("stand-in-{id}").into_bytes(),
+        });
+        match &message.first_message {
+            Some(FirstMessage::WriteObjectSpec(spec)) => {
+                let object = spec.resource.as_ref().ok_or_else(|| {
+                    Status::invalid_argument("A write object spec needs its resource.")
+                })?;
+                let key = key_in(&object.bucket, &object.name)?;
+                if spec.appendable != Some(true) {
+                    return Err(refused(
+                        Code::FailedPrecondition,
+                        String::from("This bucket requires appendable objects."),
+                        None,
+                    ));
+                }
+                if state.switches.redirect && !routed(metadata) {
+                    return Err(redirected(None));
+                }
+                state.mutate(&key)?;
+                let there = state.objects.get(&key).map(|object| object.kept.generation);
+                let holds = match (spec.if_generation_match, there) {
+                    (None, _) | (Some(0), None) => true,
+                    (Some(wanted), Some(generation)) => wanted == generation,
+                    (Some(_), None) => false,
+                };
+                if !holds {
+                    return Err(preconditions());
+                }
+                state.generation += 1;
+                let generation = 1_797_776_800_000_000 + state.generation;
+                let kept = Kept {
+                    generation,
+                    data: Vec::new(),
+                    finalized: false,
+                };
+                let answer = resource(&key, &kept);
+                state.objects.insert(
+                    key.clone(),
+                    Object {
+                        kept,
+                        owner: Some(id),
+                    },
+                );
+                state.landed(&key, "create", generation, 0);
+                Ok((
+                    Writing {
+                        id,
+                        key,
+                        generation,
+                        next: Some(0),
+                        buffer: Vec::new(),
+                        messages: 0,
+                        last: Instant::now(),
+                    },
+                    storage::BidiWriteObjectResponse {
+                        write_status: Some(
+                            storage::bidi_write_object_response::WriteStatus::Resource(answer),
+                        ),
+                        persisted_data_checksums: None,
+                        write_handle: handle,
+                    },
+                ))
+            }
+            Some(FirstMessage::AppendObjectSpec(spec)) => {
+                let key = key_in(&spec.bucket, &spec.object)?;
+                if spec.write_handle.is_some() {
+                    state
+                        .violations
+                        .push(format!("a write handle was sent to open {key}"));
+                    return Err(Status::invalid_argument(
+                        "The stand-in takes no write handle: a reopen is by generation alone.",
+                    ));
+                }
+                let routed = routed(metadata) || spec.routing_token.as_deref() == Some(ROUTE);
+                if state.switches.redirect && !routed {
+                    return Err(redirected(Some(spec.generation)));
+                }
+                state.mutate(&key)?;
+                let object = state
+                    .objects
+                    .get_mut(&key)
+                    .filter(|object| object.kept.generation == spec.generation)
+                    .ok_or_else(|| no_such(&key))?;
+                if object.kept.finalized {
+                    return Err(finalized());
+                }
+                if spec
+                    .if_metageneration_match
+                    .is_some_and(|wanted| wanted != 1)
+                    || spec.if_metageneration_not_match == Some(1)
+                {
+                    return Err(preconditions());
+                }
+                object.owner = Some(id);
+                let answer = resource(&key, &object.kept);
+                let size = object.kept.data.len();
+                state.landed(&key, "open", spec.generation, size);
+                Ok((
+                    Writing {
+                        id,
+                        key,
+                        generation: spec.generation,
+                        next: None,
+                        buffer: Vec::new(),
+                        messages: 0,
+                        last: Instant::now(),
+                    },
+                    storage::BidiWriteObjectResponse {
+                        write_status: Some(
+                            storage::bidi_write_object_response::WriteStatus::Resource(answer),
+                        ),
+                        persisted_data_checksums: None,
+                        write_handle: handle,
+                    },
+                ))
+            }
+            Some(FirstMessage::UploadId(_)) => Err(refused(
+                Code::FailedPrecondition,
+                String::from("This bucket requires appendable objects."),
+                None,
+            )),
+            None => Err(Status::invalid_argument(
+                "A write stream's first message names what it writes.",
+            )),
+        }
+    }
+
+    /// A write stream's message after its first, or the rest of its first.
+    fn write(&self, writing: &mut Writing, message: storage::BidiWriteObjectRequest) -> Step {
+        use storage::bidi_write_object_request::Data;
+        let mut state = locked(&self.state);
+        if let Some(idle) = state.switches.idle
+            && writing.last.elapsed() > idle
+        {
+            return Step::Fail(Status::internal(
+                "Stream removed (RST_STREAM (Received RST_STREAM with error code 2))",
+            ));
+        }
+        writing.last = Instant::now();
+        writing.messages += 1;
+        let cut = state
+            .switches
+            .cut
+            .filter(|cut| writing.messages >= cut.after);
+        let finish_checked = state.switches.finish_offset_checked;
+        let Some(object) = state
+            .objects
+            .get_mut(&writing.key)
+            .filter(|object| object.kept.generation == writing.generation)
+        else {
+            return Step::Fail(internal());
+        };
+        if object.owner != Some(writing.id) {
+            return Step::Fail(match object.kept.finalized {
+                true => finalized(),
+                false => not_exclusive(),
+            });
+        }
+        let persisted = object.kept.data.len() as u64;
+        let expected = writing.next.unwrap_or(persisted);
+        let offset = u64::try_from(message.write_offset).unwrap_or(u64::MAX);
+        match &message.data {
+            Some(Data::ChecksummedData(data)) => {
+                if offset != expected {
+                    return Step::Fail(wrong_offset(offset, expected));
+                }
+                let computed = crc32c::crc32c(&data.content);
+                if let Some(given) = data.crc32c
+                    && given != computed
+                {
+                    return Step::Fail(crc_mismatch(computed, given));
+                }
+                writing.buffer.extend_from_slice(&data.content);
+                writing.next = Some(expected + data.content.len() as u64);
+            }
+            None if message.finish_write && finish_checked && offset != expected => {
+                return Step::Fail(wrong_offset(offset, expected));
+            }
+            None => {}
+        }
+        let lands = message.flush || message.finish_write;
+        match cut {
+            Some(cut) if cut.flush_lands && lands => {
+                object.kept.data.append(&mut writing.buffer);
+                let (generation, size) = (object.kept.generation, object.kept.data.len());
+                state.landed(&writing.key, "flush", generation, size);
+                return Step::Cut;
+            }
+            Some(_) => return Step::Cut,
+            None => {}
+        }
+        if lands && !writing.buffer.is_empty() {
+            object.kept.data.append(&mut writing.buffer);
+        }
+        let (generation, size) = (object.kept.generation, object.kept.data.len());
+        if message.finish_write {
+            if let Some(given) = message
+                .object_checksums
+                .as_ref()
+                .and_then(|sums| sums.crc32c)
+            {
+                let computed = crc32c::crc32c(&object.kept.data);
+                if given != computed {
+                    return Step::Fail(crc_mismatch(computed, given));
+                }
+            }
+            object.kept.finalized = true;
+            object.owner = None;
+            let answer = resource(&writing.key, &object.kept);
+            state.landed(&writing.key, "finalize", generation, size);
+            return Step::End(storage::BidiWriteObjectResponse {
+                write_status: Some(storage::bidi_write_object_response::WriteStatus::Resource(
+                    answer,
+                )),
+                persisted_data_checksums: None,
+                write_handle: None,
+            });
+        }
+        if message.flush {
+            state.landed(&writing.key, "flush", generation, size);
+        }
+        Step::Answer(
+            message
+                .state_lookup
+                .then_some(storage::BidiWriteObjectResponse {
+                    write_status: Some(
+                        storage::bidi_write_object_response::WriteStatus::PersistedSize(
+                            size as i64,
+                        ),
+                    ),
+                    persisted_data_checksums: None,
+                    write_handle: None,
+                }),
+        )
+    }
+
+    /// A read stream's ranges, read now: each as the object has it.
+    fn ranges(
+        &self,
+        key: &str,
+        generation: i64,
+        ranges: &[storage::ReadRange],
+    ) -> Result<Vec<storage::ObjectRangeData>, Status> {
+        let state = locked(&self.state);
+        let object = state
+            .objects
+            .get(key)
+            .filter(|object| object.kept.generation == generation)
+            .ok_or_else(|| no_such(key))?;
+        let data = &object.kept.data;
+        ranges
+            .iter()
+            .map(|range| {
+                let offset = u64::try_from(range.read_offset).unwrap_or(u64::MAX);
+                let size = data.len() as u64;
+                if offset > size {
+                    return Err(refused(
+                        Code::OutOfRange,
+                        format!(
+                            "Invalid read offset '{offset}' for object 'bucket/{key}#{generation}'. The read offset must not be greater than the object's size ({size} bytes)."
+                        ),
+                        None,
+                    ));
+                }
+                let end = match range.read_length {
+                    0 => size,
+                    length => size.min(offset + u64::try_from(length).unwrap_or(0)),
+                };
+                let content = data[offset as usize..end as usize].to_vec();
+                Ok(storage::ObjectRangeData {
+                    checksummed_data: Some(storage::ChecksummedData {
+                        crc32c: Some(crc32c::crc32c(&content)),
+                        content,
+                    }),
+                    read_range: Some(storage::ReadRange {
+                        read_offset: offset as i64,
+                        read_length: (end - offset) as i64,
+                        read_id: range.read_id,
+                    }),
+                    range_end: true,
+                })
+            })
+            .collect()
+    }
+}
+
+type Answers<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
+
+#[tonic::async_trait]
+impl Storage for Zonal {
+    async fn bidi_write_object(
+        &self,
+        request: Request<Streaming<storage::BidiWriteObjectRequest>>,
+    ) -> Result<Response<Answers<storage::BidiWriteObjectResponse>>, Status> {
+        let metadata = request.metadata().clone();
+        locked(&self.state).admit(&metadata, false)?;
+        let mut inbound = request.into_inner();
+        let (sent, answers) = mpsc::channel(64);
+        let zonal = self.clone();
+        tokio::spawn(async move {
+            let mut writing: Option<Writing> = None;
+            while let Ok(Some(message)) = inbound.message().await {
+                let step = match writing.as_mut() {
+                    None => match zonal.open(&message, &metadata) {
+                        Err(status) => Step::Fail(status),
+                        Ok((opened, answer)) => {
+                            let opened = writing.insert(opened);
+                            if sent.send(Ok(answer)).await.is_err() {
+                                return;
+                            }
+                            let rest = storage::BidiWriteObjectRequest {
+                                first_message: None,
+                                ..message
+                            };
+                            let bare = rest.data.is_none()
+                                && !rest.flush
+                                && !rest.finish_write
+                                && !rest.state_lookup;
+                            match bare {
+                                true => continue,
+                                false => zonal.write(opened, rest),
+                            }
+                        }
+                    },
+                    Some(_) if message.first_message.is_some() => Step::Fail(
+                        Status::invalid_argument("Only a stream's first message names its object."),
+                    ),
+                    Some(open) => zonal.write(open, message),
+                };
+                match step {
+                    Step::Answer(None) => {}
+                    Step::Answer(Some(answer)) => {
+                        if sent.send(Ok(answer)).await.is_err() {
+                            return;
+                        }
+                    }
+                    Step::End(answer) => {
+                        let _ = sent.send(Ok(answer)).await;
+                        return;
+                    }
+                    Step::Fail(status) => {
+                        let _ = sent.send(Err(status)).await;
+                        return;
+                    }
+                    Step::Cut => {
+                        let _ = sent
+                            .send(Err(Status::unavailable("The stand-in cut the stream.")))
+                            .await;
+                        return;
+                    }
+                }
+            }
+        });
+        Ok(Response::new(Box::pin(ReceiverStream::new(answers))))
+    }
+
+    async fn bidi_read_object(
+        &self,
+        request: Request<Streaming<storage::BidiReadObjectRequest>>,
+    ) -> Result<Response<Answers<storage::BidiReadObjectResponse>>, Status> {
+        let metadata = request.metadata().clone();
+        let mut inbound = request.into_inner();
+        let first = inbound
+            .message()
+            .await?
+            .ok_or_else(|| Status::invalid_argument("A read stream names its object first."))?;
+        let spec = first
+            .read_object_spec
+            .ok_or_else(|| Status::invalid_argument("A read stream names its object first."))?;
+        let key = key_in(&spec.bucket, &spec.object)?;
+        let kept = {
+            let mut state = locked(&self.state);
+            state.admit(&metadata, true)?;
+            let kept = state
+                .objects
+                .get(&key)
+                .map(|object| object.kept.clone())
+                .filter(|kept| spec.generation == 0 || kept.generation == spec.generation)
+                .ok_or_else(|| no_such(&key))?;
+            if spec
+                .if_generation_match
+                .is_some_and(|wanted| wanted != kept.generation)
+            {
+                return Err(preconditions());
+            }
+            kept
+        };
+        let ranges = self.ranges(&key, kept.generation, &first.read_ranges)?;
+        let (sent, answers) = mpsc::channel(64);
+        let _ = sent
+            .send(Ok(storage::BidiReadObjectResponse {
+                object_data_ranges: ranges,
+                metadata: Some(resource(&key, &kept)),
+                read_handle: None,
+            }))
+            .await;
+        let zonal = self.clone();
+        tokio::spawn(async move {
+            while let Ok(Some(message)) = inbound.message().await {
+                let answer = zonal
+                    .ranges(&key, kept.generation, &message.read_ranges)
+                    .map(|ranges| storage::BidiReadObjectResponse {
+                        object_data_ranges: ranges,
+                        metadata: None,
+                        read_handle: None,
+                    });
+                let failed = answer.is_err();
+                if sent.send(answer).await.is_err() || failed {
+                    return;
+                }
+            }
+        });
+        Ok(Response::new(Box::pin(ReceiverStream::new(answers))))
+    }
+
+    async fn delete_object(
+        &self,
+        request: Request<storage::DeleteObjectRequest>,
+    ) -> Result<Response<()>, Status> {
+        let mut state = locked(&self.state);
+        state.admit(request.metadata(), true)?;
+        let asked = request.get_ref();
+        let key = key_in(&asked.bucket, &asked.object)?;
+        state.mutate(&key)?;
+        let generation = state
+            .objects
+            .get(&key)
+            .map(|object| object.kept.generation)
+            .ok_or_else(|| no_such(&key))?;
+        if asked.generation != 0 && asked.generation != generation {
+            return Err(no_such(&key));
+        }
+        if asked
+            .if_generation_match
+            .is_some_and(|wanted| wanted != generation)
+        {
+            return Err(preconditions());
+        }
+        state.objects.remove(&key);
+        state.landed(&key, "delete", generation, 0);
+        Ok(Response::new(()))
+    }
+
+    async fn list_objects(
+        &self,
+        request: Request<storage::ListObjectsRequest>,
+    ) -> Result<Response<storage::ListObjectsResponse>, Status> {
+        let mut state = locked(&self.state);
+        state.admit(request.metadata(), true)?;
+        let asked = request.get_ref();
+        key_in(&asked.parent, "")?;
+        let most = match asked.page_size {
+            1.. => asked.page_size as usize,
+            _ => 1000,
+        };
+        let mut objects: Vec<storage::Object> = state
+            .objects
+            .iter()
+            .filter(|(key, _)| key.starts_with(&asked.prefix))
+            .filter(|(key, _)| asked.page_token.is_empty() || **key > asked.page_token)
+            .take(most + 1)
+            .map(|(key, object)| {
+                // As seen through its listings: an object not finalized lists
+                // as empty.
+                let mut listed = resource(key, &object.kept);
+                if !object.kept.finalized {
+                    listed.size = 0;
+                }
+                listed
+            })
+            .collect();
+        let next_page_token = match objects.len() > most {
+            true => {
+                objects.truncate(most);
+                objects
+                    .last()
+                    .map(|last| last.name.clone())
+                    .unwrap_or_default()
+            }
+            false => String::new(),
+        };
+        Ok(Response::new(storage::ListObjectsResponse {
+            objects,
+            prefixes: Vec::new(),
+            next_page_token,
+        }))
+    }
+
+    async fn get_bucket(
+        &self,
+        request: Request<storage::GetBucketRequest>,
+    ) -> Result<Response<storage::Bucket>, Status> {
+        let mut state = locked(&self.state);
+        state.admit(request.metadata(), true)?;
+        key_in(&request.get_ref().name, "")?;
+        Ok(Response::new(storage::Bucket {
+            name: BUCKET.to_owned(),
+            bucket_id: String::from("bucket"),
+            location: String::from("US-EAST4"),
+            location_type: state.switches.location_type.clone(),
+            storage_class: String::from("RAPID"),
+            hierarchical_namespace: Some(storage::bucket::HierarchicalNamespace { enabled: true }),
+            soft_delete_policy: Some(storage::bucket::SoftDeletePolicy {
+                retention_duration: Some(prost_types::Duration {
+                    seconds: 0,
+                    nanos: 0,
+                }),
+                effective_time: None,
+            }),
+            ..storage::Bucket::default()
+        }))
+    }
+}

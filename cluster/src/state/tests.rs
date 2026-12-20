@@ -767,6 +767,10 @@ const COMPILING_NO_CLUSTER_PROTOS: &[(&str, &str)] = &[
         "worker/storage/bucket/build.rs",
         "Google Cloud Storage's own protocol",
     ),
+    (
+        "worker/storage/bucket/store/build.rs",
+        "Google Cloud Storage's own protocol, served by the stand-in",
+    ),
     ("worker/storage/build.rs", "the storage protocol"),
     ("worker/vmm/build.rs", "the vmm's protocol"),
 ];
