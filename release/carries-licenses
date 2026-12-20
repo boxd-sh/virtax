@@ -361,8 +361,11 @@ if [ -n "$dir" ]; then
     elif [ "$(sha256sum <"$tarball" | cut -d' ' -f1)" != "$pinned" ]; then
         fault "$source_file's linux-$version.tar.xz is not the one guest/linux/build pins (sha256 $pinned)"
     fi
-    configs=(guest/linux/config guest/linux/build)
-    ! git -C "$repo" cat-file -e HEAD:guest/linux/config-arm64 2>/dev/null || configs+=(guest/linux/config-arm64)
+    configs=(guest/linux/build)
+    while read -r file; do
+        configs+=("guest/linux/configs/$version/$file")
+    done < <(git -C "$repo" ls-tree --name-only "HEAD:guest/linux/configs/$version")
+    [ "${#configs[@]}" -gt 1 ] || fault "the commit has no guest/linux/configs/$version/"
     for file in "${configs[@]}"; do
         if linked "$dir" "$file" || [ ! -f "$dir/$file" ]; then
             fault "$source_file has no $file"
