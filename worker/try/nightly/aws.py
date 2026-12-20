@@ -8,7 +8,8 @@ file, its path given as --aws FILE (JSON, the runner's shape):
                 "second": "C" (control alone: a secondary private address of its card, not yet on the host),
                 "arch": "arm64" | "amd64", "type": "T", "pool_disk": true (the one host with an empty disk for the pool)}],
      "ssh": {"user": "U", "key": "/path/of/the/run's/private/key"},
-     "bucket": null | {"name": "N", "endpoint": "https://...", "region": "R", "zone_id": "Z"},
+     "bucket": null | {"name": "N", "endpoint": "https://...", "region": "R", "zone_id": "Z"} (S3 Express One Zone),
+     "bucket_standard": null | {"name": "N", "endpoint": "https://...", "region": "R"} (general purpose S3),
      "release": {"version": "V", "url": "https://..."}}
 
 Nothing of it is kept in the repository. A stage writes hosts-proof's FILE from it, runs one of hosts-proof's
@@ -90,10 +91,11 @@ def number(text):
     return int(value) if value.is_integer() else value
 
 
-def run(stage, arguments, timeout):
-    """Runs hosts-proof with ARGUMENTS for at most TIMEOUT seconds: its checks become the stage's; returns its
-    figures and its verdict (None when it was stopped)."""
-    figures, verdict = {}, None
+def run(stage, arguments, timeout, checks=True):
+    """Runs hosts-proof with ARGUMENTS for at most TIMEOUT seconds. With CHECKS its "ok:" and "FAILED:" lines become
+    the stage's checks; without, they are logged alone (a step that measures and does not judge). Returns its
+    figures, its verdict (None when it was stopped) and what it said a store was refused with (or None)."""
+    figures, verdict, refused = {}, None, None
     process = subprocess.Popen([str(TOOL), *arguments], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                start_new_session=True)
     timer = threading.Timer(timeout, lambda: os.killpg(process.pid, signal.SIGTERM))
@@ -102,8 +104,10 @@ def run(stage, arguments, timeout):
         for line in process.stdout:
             line = line.rstrip("\n")
             stage.say(f"| {line}")
-            said = re.match(r"^\S+ (ok|FAILED): (.*)$", line)
-            if said:
+            said = re.match(r"^\S+ (ok|FAILED|refused): (.*)$", line)
+            if said and said.group(1) == "refused":
+                refused = said.group(2)
+            elif said and checks:
                 stage.check(check_name(said.group(2)), said.group(1) == "ok", said.group(2))
             elif line.startswith("figure: "):
                 parts = line.split()
@@ -115,10 +119,8 @@ def run(stage, arguments, timeout):
     finally:
         timer.cancel()
     if process.returncode < 0:
-        stage.check("hosts-proof ended within the stage's budget", False, f"stopped after {timeout:.0f} s")
-    return figures, verdict
-
-
+        stage.check(f"hosts-proof {arguments[0]} ended within the stage's budget", False, f"stopped after {timeout:.0f} s")
+    return figures, verdict, refused
 def keep(stage, figures, kept):
     """The figures of KEPT (hosts-proof's name -> (the stage's name, unit, which way is better)) that hosts-proof gave."""
     for name, (as_named, unit, better) in kept.items():

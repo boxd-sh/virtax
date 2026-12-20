@@ -65,7 +65,7 @@ check "no worker with pool_disk is refused" "jq -e '.checks[] | select(.name == 
 
 rm -f "$here/downs"
 HANG=1 run "$here/hosts.json" three 70
-check "a run past the budget is stopped" "jq -e '.checks[] | select(.name == \"hosts-proof ended within the stage'\"'\"'s budget\" and (.ok | not))' '$here/three/result.json' >/dev/null"
+check "a run past the budget is stopped" "jq -e '.checks[] | select(.name == \"hosts-proof mixed ended within the stage'\"'\"'s budget\" and (.ok | not))' '$here/three/result.json' >/dev/null"
 check "then the hosts are taken down" "grep -q 'down .*three/proof.env CONTROL ARM_A ARM_B' '$here/downs'"
 
 rm -f "$here/downs"

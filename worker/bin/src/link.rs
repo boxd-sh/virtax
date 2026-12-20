@@ -127,6 +127,9 @@ pub enum Order {
         store: String,
         volumes: Vec<VolumeName>,
     },
+    /// Lets go of the bytes of segments this worker gave back that no
+    /// worker reads any more, in pool volumes that said they do.
+    Delete(Vec<(PoolVolumeName, u64)>),
 }
 
 impl From<Order> for wire::Ordered {
@@ -222,6 +225,16 @@ fn ordered_wire(order: Order, trace: Option<virtax_program::TraceContext>) -> wi
                 volume: volume.0,
                 live: live.0,
                 from,
+            }),
+            Order::Delete(segments) => O::Delete(wire::OrderDelete {
+                segments: segments
+                    .into_iter()
+                    .map(|(on, at)| wire::Segment {
+                        on: on.0,
+                        at,
+                        r#use: None,
+                    })
+                    .collect(),
             }),
             Order::Grow { volume, size } => O::Grow(wire::OrderGrow {
                 volume: volume.0,
@@ -333,6 +346,13 @@ impl TryFrom<wire::Ordered> for Order {
                 layers: local_layers(unpin.layers)?,
                 states: unpin.states.into_iter().map(PointId::from).collect(),
             },
+            O::Delete(delete) => Order::Delete(
+                delete
+                    .segments
+                    .into_iter()
+                    .map(|segment| (PoolVolumeName::from(segment.on), segment.at))
+                    .collect(),
+            ),
         })
     }
 }
@@ -381,6 +401,9 @@ pub struct Heard {
     /// How far each layer or point's state ordered pinned is on this worker's
     /// own disk, as the storage server last told it on this link.
     pub pinned: BTreeMap<crate::state::AnyLayer, PinnedHere>,
+    /// The pool volumes the storage server said let go of a given-back
+    /// segment's bytes when ordered: none from a server of a build before.
+    pub deletes_given_back: BTreeSet<PoolVolumeName>,
     /// The released volumes taken back since they were last ordered.
     pub resumed: BTreeSet<VolumeName>,
     /// The volumes taken over here that the storage server holds released
@@ -391,6 +414,9 @@ pub struct Heard {
     pub given_up: BTreeSet<VolumeName>,
     /// The volumes ordered given up whose answer has not come.
     pub giving_up: BTreeSet<VolumeName>,
+    /// The volumes told warm while a GiveUp of them was waiting: a TakeOver
+    /// that landed ahead of it, which the GiveUp then gave up.
+    pub landed_while_giving_up: BTreeSet<VolumeName>,
     /// Whether the storage server holds a volume taken over until it is
     /// resumed, as it said on this link: one of a build before does not, and
     /// never sees a GiveUp for a volume it was not told held. None until this
@@ -494,6 +520,7 @@ impl Heard {
         self.keeps_logs = false;
         self.keeps_pins = false;
         self.pinned.clear();
+        self.deletes_given_back.clear();
     }
 }
 
@@ -526,6 +553,13 @@ pub struct Hearing {
     cannot_forget_said: std::sync::atomic::AtomicBool,
     /// How many conversations with the storage server have begun.
     conversations: std::sync::atomic::AtomicU64,
+    /// The segments the storage server told given back in pool volumes that
+    /// let go of their bytes, for this worker to delete once no worker reads
+    /// them.
+    given_back: Mutex<Vec<(PoolVolumeName, u64)>>,
+    /// The segments of orders to delete whose deletes the storage server
+    /// told ended: none of their requests can land after it.
+    deleted: Mutex<Vec<(PoolVolumeName, u64)>>,
 }
 
 /// The worker's own disk for local data, as the storage server last told it.
@@ -550,6 +584,8 @@ impl Default for Hearing {
             forgets: Mutex::default(),
             cannot_forget_said: std::sync::atomic::AtomicBool::new(false),
             conversations: std::sync::atomic::AtomicU64::new(0),
+            given_back: Mutex::default(),
+            deleted: Mutex::default(),
         }
     }
 }
@@ -588,7 +624,8 @@ impl Order {
             | Order::Unpin { .. }
             | Order::Local
             | Order::Unfollow(_)
-            | Order::KeepLog { .. } => false,
+            | Order::KeepLog { .. }
+            | Order::Delete(_) => false,
         }
     }
 
@@ -611,7 +648,8 @@ impl Order {
             | Order::Unfollow(_)
             | Order::Pin { .. }
             | Order::Unpin { .. }
-            | Order::KeepLog { .. } => true,
+            | Order::KeepLog { .. }
+            | Order::Delete(_) => true,
             Order::Freeze { .. }
             | Order::Save(_)
             | Order::Bring(_)
@@ -655,6 +693,46 @@ impl Hearing {
         !self
             .cannot_forget_said
             .swap(true, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The segments told given back in pool volumes that let go of their
+    /// bytes, since this was last asked.
+    pub fn take_given_back(&self) -> Vec<(PoolVolumeName, u64)> {
+        std::mem::take(
+            &mut *self
+                .given_back
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    /// The segments told deleted since this was last asked.
+    pub fn take_deleted(&self) -> Vec<(PoolVolumeName, u64)> {
+        std::mem::take(
+            &mut *self
+                .deleted
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    /// Keeps the segments of `segments` in pool volumes that let go of
+    /// their bytes, to be deleted once no worker reads them.
+    fn given_back_told(&self, segments: &[(PoolVolumeName, u64)]) {
+        let deleting = self.read(|heard| {
+            segments
+                .iter()
+                .filter(|(on, _)| heard.deletes_given_back.contains(on))
+                .cloned()
+                .collect::<Vec<_>>()
+        });
+        if deleting.is_empty() {
+            return;
+        }
+        self.given_back
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(deleting);
     }
 
     /// What the storage server is to forget, taken: each is ordered once.
@@ -945,6 +1023,7 @@ impl Link {
                     heard.resumed.remove(volume);
                     if giving_up {
                         heard.giving_up.insert(volume.clone());
+                        heard.landed_while_giving_up.remove(volume);
                     }
                 });
             }
@@ -971,7 +1050,8 @@ impl Link {
             | Order::Pin { .. }
             | Order::Unpin { .. }
             | Order::Local
-            | Order::KeepLog { .. } => {}
+            | Order::KeepLog { .. }
+            | Order::Delete(_) => {}
         }
         match &order {
             Order::Keep { point, state, seen } => {
@@ -1285,7 +1365,9 @@ async fn hear<C: Cluster>(
                             false => heard.held.remove(&volume),
                         };
                         heard.given_up.remove(&volume);
-                        heard.giving_up.remove(&volume);
+                        if heard.giving_up.remove(&volume) {
+                            heard.landed_while_giving_up.insert(volume.clone());
+                        }
                         heard.give_up_refused.remove(&volume);
                         match warm.live.is_empty() {
                             true => {
@@ -1416,6 +1498,12 @@ async fn hear<C: Cluster>(
                     heard.change(|heard| {
                         heard.keeps_logs = sizes.keeps_logs;
                         heard.keeps_pins = sizes.keeps_pins;
+                        heard.deletes_given_back = sizes
+                            .pools
+                            .iter()
+                            .filter(|pool| pool.deletes_given_back)
+                            .map(|pool| PoolVolumeName::from(pool.pool.as_str()))
+                            .collect();
                         let ordered = heard
                             .store
                             .as_ref()
@@ -1474,6 +1562,18 @@ async fn hear<C: Cluster>(
                         },
                     );
                 }),
+                T::Deleted(deleted) => {
+                    let segments: Vec<(PoolVolumeName, u64)> = deleted
+                        .segments
+                        .into_iter()
+                        .map(|segment| (PoolVolumeName::from(segment.on), segment.at))
+                        .collect();
+                    heard
+                        .deleted
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .extend(segments);
+                }
                 T::Disk(disk) => heard.told_disk(Disk {
                     size: disk.size,
                     used: disk.used,
@@ -1605,6 +1705,7 @@ async fn hear<C: Cluster>(
                                     _ => false,
                                 })
                             }
+                            Change::GivenBack { segments, .. } => heard.given_back_told(segments),
                             _ => {}
                         }
                         register_unless_known(cluster, heard, change);
@@ -1783,6 +1884,7 @@ fn change(told: wire::told::Told, node: &NodeName) -> Option<Change> {
         | T::Local(_)
         | T::Sizes(_)
         | T::Disk(_)
+        | T::Deleted(_)
         | T::Waiting(_)
         | T::Saving(_)
         | T::Released(_)

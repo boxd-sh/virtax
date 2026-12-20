@@ -561,8 +561,22 @@ struct StorageToml<'a> {
 #[derive(Serialize)]
 #[serde(untagged)]
 enum RenderedStoragePool<'a> {
-    Namespace { nguid: &'a str },
-    File { file: &'a str, size: u64 },
+    Namespace {
+        nguid: &'a str,
+    },
+    File {
+        file: &'a str,
+        size: u64,
+    },
+    Bucket {
+        endpoint: &'a str,
+        bucket: &'a str,
+        prefix: &'a str,
+        region: &'a str,
+        size: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        key: Option<&'a crate::spec::BucketKeySpec>,
+    },
 }
 
 fn render_storage_toml(node: &WorkerNode, telemetry: Option<&TelemetrySpec>) -> Result<String> {
@@ -576,6 +590,21 @@ fn render_storage_toml(node: &WorkerNode, telemetry: Option<&TelemetrySpec>) -> 
                 StoragePoolSpec::File { file, size } => {
                     RenderedStoragePool::File { file, size: size.0 }
                 }
+                StoragePoolSpec::Bucket {
+                    endpoint,
+                    bucket,
+                    prefix,
+                    region,
+                    size,
+                    key,
+                } => RenderedStoragePool::Bucket {
+                    endpoint,
+                    bucket,
+                    prefix,
+                    region,
+                    size: size.0,
+                    key: key.as_ref(),
+                },
             };
             (name.as_str(), rendered)
         })

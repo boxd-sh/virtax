@@ -1,4 +1,5 @@
 mod blocks;
+pub use virtax_bucket as bucket;
 pub mod config;
 pub mod engine;
 pub mod identity;
@@ -87,6 +88,118 @@ pub enum Error {
     Store(#[source] std::io::Error),
 }
 
+type Pools = std::collections::HashMap<engine::PoolName, Arc<dyn engine::PoolIo>>;
+
+/// Each bucket pool volume's requests to its store, bytes sent and received,
+/// connections opened, and failed answers by kind, by the volume's name:
+/// kept alive as long as what is returned is.
+fn bucket_counters(
+    meter: &opentelemetry::metrics::Meter,
+    pools: &Pools,
+) -> Vec<opentelemetry::metrics::ObservableCounter<u64>> {
+    use opentelemetry::KeyValue;
+    use virtax_program::telemetry::metrics::storage;
+    let buckets: Vec<(KeyValue, Arc<dyn engine::PoolIo>)> = pools
+        .iter()
+        .filter(|(_, pool)| pool.bucket_counts().is_some())
+        .map(|(name, pool)| {
+            (
+                KeyValue::new("virtax.pool.volume", name.as_str().to_owned()),
+                Arc::clone(pool),
+            )
+        })
+        .collect();
+    if buckets.is_empty() {
+        return Vec::new();
+    }
+    let buckets = Arc::new(buckets);
+    let traffic = |name: &'static str, unit: &'static str, of: fn(&bucket::Traffic) -> u64| {
+        let buckets = Arc::clone(&buckets);
+        meter
+            .u64_observable_counter(name)
+            .with_unit(unit)
+            .with_callback(move |observer| {
+                for (volume, pool) in buckets.iter() {
+                    if let Some(traffic) = pool.bucket_counts().and_then(|counts| counts.traffic) {
+                        observer.observe(of(&traffic), std::slice::from_ref(volume));
+                    }
+                }
+            })
+            .build()
+    };
+    let failed = {
+        let buckets = Arc::clone(&buckets);
+        meter
+            .u64_observable_counter(storage::BUCKET_FAILED)
+            .with_unit("{answer}")
+            .with_callback(move |observer| {
+                for (volume, pool) in buckets.iter() {
+                    let Some(counts) = pool.bucket_counts() else {
+                        continue;
+                    };
+                    let failed = counts.failed;
+                    for (class, count) in [
+                        ("late", failed.late),
+                        ("throttled", failed.throttled),
+                        ("gone", failed.gone),
+                        ("refused", failed.refused),
+                        ("denied", failed.denied),
+                    ] {
+                        observer.observe(
+                            count,
+                            &[volume.clone(), KeyValue::new("virtax.failure.class", class)],
+                        );
+                    }
+                }
+            })
+            .build()
+    };
+    let retried = {
+        let buckets = Arc::clone(&buckets);
+        meter
+            .u64_observable_counter(storage::BUCKET_RETRIED)
+            .with_unit("{request}")
+            .with_callback(move |observer| {
+                for (volume, pool) in buckets.iter() {
+                    let Some(retried) = pool.bucket_counts().and_then(|counts| counts.retried)
+                    else {
+                        continue;
+                    };
+                    for (cause, count) in [
+                        ("connection", retried.connection),
+                        ("timeout", retried.timeout),
+                        ("slowed", retried.slowed),
+                        ("conflict", retried.conflict),
+                        ("server", retried.server),
+                        ("other", retried.other),
+                    ] {
+                        observer.observe(
+                            count,
+                            &[volume.clone(), KeyValue::new("virtax.retry.cause", cause)],
+                        );
+                    }
+                }
+            })
+            .build()
+    };
+    vec![
+        traffic(storage::BUCKET_REQUESTS, "{request}", |traffic| {
+            traffic.requests
+        }),
+        traffic(storage::BUCKET_SENT_BYTES, "By", |traffic| traffic.sent),
+        traffic(storage::BUCKET_RECEIVED_BYTES, "By", |traffic| {
+            traffic.received
+        }),
+        traffic(
+            storage::BUCKET_CONNECTIONS_OPENED,
+            "{connection}",
+            |traffic| traffic.opened,
+        ),
+        failed,
+        retried,
+    ]
+}
+
 const SIZES: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Asks every pool volume for its size again every minute, so that a volume
@@ -98,9 +211,14 @@ async fn sizes(
 ) {
     let mut told = None;
     loop {
-        let now: std::collections::BTreeMap<String, u64> = pools
+        let now: std::collections::BTreeMap<String, (u64, bool)> = pools
             .iter()
-            .map(|(name, pool)| (name.as_str().to_owned(), pool.size()))
+            .map(|(name, pool)| {
+                (
+                    name.as_str().to_owned(),
+                    (pool.size(), pool.deletes_given_back()),
+                )
+            })
             .collect();
         if told.as_ref() != Some(&now) {
             link.sizes(now.clone());
@@ -193,6 +311,7 @@ pub async fn serve(
     link.keep_identity(identity.clone());
     let pools = pools::open(&config.pools)?;
     tokio::spawn(sizes(pools.clone(), link.clone(), stop.clone()));
+    let counted_pools = pools.clone();
     let engine = engine::Engine::new(engine::EngineConfig {
         node: engine::NodeName::from(config.node.as_str()),
         local: config.local.clone(),
@@ -224,6 +343,7 @@ pub async fn serve(
         config.queues.get(),
     ));
     let storage_meter = opentelemetry::global::meter("virtax-storage");
+    let _bucket_counters = bucket_counters(&storage_meter, &counted_pools);
     let _open_volumes = {
         let blocks = blocks.clone();
         storage_meter

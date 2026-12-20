@@ -3,6 +3,9 @@ use super::*;
 const SEGMENT: u64 = 4 * MIB;
 const KEPT: usize = 8;
 const DISK: u64 = 8 * MIB;
+/// What the worker keeps for what is new once room from outside came: a
+/// reserve a loan comes from.
+const RESERVE_ONCE_ROOM_CAME: usize = 2;
 /// How long a test here may take before its watch says the layer's state
 /// and last decisions about room, and the test binary exits: no wait of a
 /// test that stops can hang the suite.
@@ -210,7 +213,7 @@ enum Outside {
 fn at_the_reserve_slowed(cleaned: bool, paced: bool, slowed: Duration, outside: Outside) {
     let place = short_place(16);
     if !slowed.is_zero() {
-        place.pool.set_delay(slowed);
+        place.set_delay(slowed);
     }
     let volume = VolumeName::from("v");
     place
@@ -279,7 +282,8 @@ fn at_the_reserve_slowed(cleaned: bool, paced: bool, slowed: Duration, outside: 
         }
         assert!(
             since.elapsed() < Duration::from_secs(120),
-            "the layer drains and gives back by itself, or the guest ends: {now:?}"
+            "the layer drains and gives back by itself, or the guest ends: {now:?}\nits last decisions about room:\n{}",
+            source.traced(&LayerName::from("v-0")).join("\n")
         );
         thread::sleep(Duration::from_millis(50));
     };
@@ -361,7 +365,7 @@ fn the_guest_and_the_cleaner_at_the_reserve_of_a_slow_pool_end_with_no_room_from
 #[test]
 fn a_write_waiting_where_every_segment_is_partly_read_ends_at_the_reserve_of_a_slow_pool() {
     let place = short_place(16);
-    place.pool.set_delay(Duration::from_millis(5));
+    place.set_delay(Duration::from_millis(5));
     let volume = VolumeName::from("v");
     const SIZE: u64 = 32 * MIB;
     place
@@ -474,7 +478,7 @@ fn a_write_waiting_where_every_segment_is_partly_read_ends_at_the_reserve_of_a_s
 #[test]
 fn a_write_waiting_where_the_layer_holds_more_than_its_room_waits_and_nothing_spins() {
     let place = short_place(16);
-    place.pool.set_delay(Duration::from_millis(5));
+    place.set_delay(Duration::from_millis(5));
     let volume = VolumeName::from("v");
     const SIZE: u64 = 64 * MIB;
     place
@@ -512,15 +516,21 @@ fn a_write_waiting_where_the_layer_holds_more_than_its_room_waits_and_nothing_sp
     fill_to(&place, KEPT);
     // Waits until the layer holds still with a write waiting: as long as a
     // loaded host takes, failing only on a layer that moves on end.
-    let mut moving = Moving::new();
+    let mut moving = Moving::traced(&source, "v-0");
     let mut still: Option<(virtax_storage::engine::LogStats, Instant)> = None;
     let held = loop {
         let now = stats(&source, "v-0");
+        let traced = || source.traced(&LayerName::from("v-0")).join("\n");
         assert!(
             !writing.is_finished(),
-            "the writes outgrow the room: {now:?}"
+            "the writes outgrow the room: {now:?}\nits last decisions about room:\n{}",
+            traced()
         );
-        assert!(now.end < 1 << 30, "the log does not grow on end: {now:?}");
+        assert!(
+            now.end < 1 << 30,
+            "the log does not grow on end: {now:?}\nits last decisions about room:\n{}",
+            traced()
+        );
         let same = still.as_ref().is_some_and(|(was, _)| {
             (was.end, was.pushed, was.room_wanted) == (now.end, now.pushed, now.room_wanted)
         });
@@ -533,7 +543,7 @@ fn a_write_waiting_where_the_layer_holds_more_than_its_room_waits_and_nothing_sp
             break now;
         }
         if same {
-            moving = Moving::new();
+            moving = Moving::traced(&source, "v-0");
         } else {
             moving.goes_on("the layer coming to hold still", &now);
         }
@@ -561,11 +571,15 @@ fn a_write_waiting_where_the_layer_holds_more_than_its_room_waits_and_nothing_sp
             .contains(&volume),
         "the engine says the volume waits"
     );
-    // Room from outside, enough for all it will hold: every other layer's
-    // segment, and nothing kept for what is new.
+    // Room from outside: every other layer's segment, with a reserve still
+    // kept for what is new, as a worker always keeps one: what the layer is
+    // lent comes from it. With none kept, a layer whose log outruns its
+    // checkpoints can be granted the whole pool, and then nothing can be
+    // lent the tail whose push the checkpoint that gives room back waits
+    // for.
     hand_back(&place, usize::MAX);
-    place.record.state.lock().expect("record").kept = 0;
-    let mut moving = Moving::new();
+    place.record.state.lock().expect("record").kept = RESERVE_ONCE_ROOM_CAME;
+    let mut moving = Moving::traced(&source, "v-0");
     while !writing.is_finished() {
         let now = stats(&source, "v-0");
         moving.goes_on("the guest's writes once room came", &now);
@@ -594,7 +608,7 @@ fn a_tail_longer_than_every_return_at_the_reserve_begins_nothing_and_nothing_spi
     place
         .record
         .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
-    let held = Arc::new(WritesHeld::new(Arc::clone(&place.pool)));
+    let held = Arc::new(WritesHeld::new(place.base()));
     held.let_go();
     let source = place.worker_on("worker-0", Arc::clone(&held) as Arc<dyn PoolIo>);
     let disk = source.warm(&volume).expect("warm");
@@ -685,7 +699,7 @@ fn a_tail_longer_than_every_return_at_the_reserve_begins_nothing_and_nothing_spi
         );
     }
     hand_back(&place, usize::MAX);
-    place.record.state.lock().expect("record").kept = 0;
+    place.record.state.lock().expect("record").kept = RESERVE_ONCE_ROOM_CAME;
     let mut moving = Moving::new();
     while !writing.is_finished() {
         let now = stats(&source, "v-0");
@@ -719,7 +733,7 @@ fn a_return_held_behind_a_tail_with_no_place_is_not_room_on_its_way() {
     place
         .record
         .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
-    let held = Arc::new(WritesHeld::new(Arc::clone(&place.pool)));
+    let held = Arc::new(WritesHeld::new(place.base()));
     held.let_go();
     let source = place.worker_on("worker-0", Arc::clone(&held) as Arc<dyn PoolIo>);
     let disk = source.warm(&volume).expect("warm");
@@ -1074,10 +1088,7 @@ fn at_a_pool_with_no_reserve_left_writes_wait_without_spinning() {
     let source = Engine::new(EngineConfig {
         node: NodeName::from("worker-0"),
         local: place.dir.path().join("worker-0"),
-        pools: HashMap::from([(
-            PoolName::from("pool-a"),
-            Arc::clone(&place.pool) as Arc<dyn PoolIo>,
-        )]),
+        pools: HashMap::from([(PoolName::from("pool-a"), place.base() as Arc<dyn PoolIo>)]),
         chunk: place.chunk,
         segment: place.segment,
         cluster: counting,
@@ -1435,7 +1446,7 @@ fn a_layer_that_only_grows_is_lent_nothing_and_says_what_it_waits_for() {
     place
         .record
         .put("v", 32 * MIB, &[], Some("v-0"), Some("worker-0"));
-    let held = Arc::new(WritesHeld::new(Arc::clone(&place.pool)));
+    let held = Arc::new(WritesHeld::new(place.base()));
     let source = place.worker_on("worker-0", Arc::clone(&held) as Arc<dyn PoolIo>);
     let disk = source.warm(&volume).expect("warm");
     let _watch = watch(
@@ -1531,7 +1542,7 @@ fn a_loan_met(ending: Ending) -> bool {
     place
         .record
         .put("v", DISK, &[], Some("v-0"), Some("worker-0"));
-    let held = Arc::new(WritesHeld::new(Arc::clone(&place.pool)));
+    let held = Arc::new(WritesHeld::new(place.base()));
     held.let_go();
     let source = place.worker_on("worker-0", Arc::clone(&held) as Arc<dyn PoolIo>);
     let disk = source.warm(&volume).expect("warm");
@@ -1571,6 +1582,11 @@ fn a_loan_met(ending: Ending) -> bool {
             );
             return false;
         }
+        // The other layer takes the room the writer gives back meanwhile, so
+        // the pool stays short: with a store's latency the writer's own
+        // give-back can come before its tail asks for room, and then the
+        // tail is placed on it and nothing is lent.
+        fill_to(&place, KEPT);
         thread::sleep(Duration::from_millis(1));
     }
     let carried = match ending {
@@ -1876,11 +1892,15 @@ fn idle_layers_neither_make_the_pool_short_nor_take_its_room() {
 
 /// A pool that counts the reads asked of it.
 struct ReadsCounted {
-    pool: Arc<FilePool>,
+    pool: Arc<dyn PoolIo>,
     reads: AtomicU64,
 }
 
 impl PoolIo for ReadsCounted {
+    fn held_by(&self, holds: virtax_storage::bucket::Holds) {
+        self.pool.held_by(holds);
+    }
+
     fn size(&self) -> u64 {
         self.pool.size()
     }
@@ -1918,6 +1938,30 @@ impl PoolIo for ReadsCounted {
     fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone) {
         self.pool.write_then(at, data, done);
     }
+
+    fn writes_in_flight(&self) -> u64 {
+        self.pool.writes_in_flight()
+    }
+
+    fn reads_given_back_empty(&self) -> bool {
+        self.pool.reads_given_back_empty()
+    }
+
+    fn fresh(&self, at: u64, len: u64) {
+        self.pool.fresh(at, len);
+    }
+
+    fn give_back(
+        &self,
+        at: u64,
+        len: u64,
+    ) -> Result<virtax_storage::engine::LetGo, virtax_storage::engine::PoolFailure> {
+        self.pool.give_back(at, len)
+    }
+
+    fn forget(&self, at: u64, len: u64) {
+        self.pool.forget(at, len);
+    }
 }
 
 /// A quiet layer at the reserve, its cleaning held: segment 0 dead, but
@@ -1944,7 +1988,7 @@ fn quiet_layer(what: &str, light: bool) -> Quiet {
         .record
         .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
     let pool = Arc::new(ReadsCounted {
-        pool: Arc::clone(&place.pool),
+        pool: place.base(),
         reads: AtomicU64::new(0),
     });
     let source = place.worker_on("worker-0", Arc::clone(&pool) as Arc<dyn PoolIo>);
@@ -2069,7 +2113,19 @@ fn a_quiet_layer_that_cannot_make_its_own_room_holds_still_and_reads_nothing() {
         ..
     } = quiet_layer("a quiet layer that cannot make its own room", false);
     source.hold_cleaning(false);
-    // What fits the tail's room is copied; then the end holds.
+    // What fits the tail's room is copied, the copy that would begin a
+    // segment is refused; then the end holds. On a loaded host the copies
+    // may come seconds after the cleaner chose what to empty: the end held
+    // for a while does not say they were tried.
+    let refused = || {
+        source
+            .traced(&LayerName::from("v-0"))
+            .iter()
+            .filter_map(|line| line.split(" copy ").nth(1))
+            .filter_map(|copy| copy.split(" begins ").nth(1))
+            .filter_map(|begun| begun.split(' ').next())
+            .any(|begun| begun.parse::<u64>().is_ok_and(|begun| begun > 0))
+    };
     let mut moving = Moving::traced(&source, "v-0");
     let mut still: Option<(u64, Instant)> = None;
     loop {
@@ -2077,7 +2133,7 @@ fn a_quiet_layer_that_cannot_make_its_own_room_holds_still_and_reads_nothing() {
         assert!(now.pushed < now.end, "it cannot push all: {now:?}");
         match still {
             Some((end, since)) if end == now.end => {
-                if since.elapsed() > Duration::from_secs(1) {
+                if since.elapsed() > Duration::from_secs(1) && refused() {
                     break;
                 }
             }

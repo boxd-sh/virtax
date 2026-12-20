@@ -808,6 +808,15 @@ impl LayerStore {
         self.places.read().ok()?.get(&ordinal).cloned()
     }
 
+    /// Whether a segment of the log has its place at `pool:at`.
+    pub fn has_place(&self, pool: &super::cluster::PoolName, at: u64) -> bool {
+        self.places.read().is_ok_and(|places| {
+            places
+                .values()
+                .any(|place| place.name == *pool && place.at == at)
+        })
+    }
+
     /// Every segment of the log with a place in the pool, and its place:
     /// for a test.
     #[cfg(feature = "testing")]

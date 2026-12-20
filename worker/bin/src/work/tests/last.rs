@@ -255,6 +255,33 @@ fn last(state: &[u8], at: u64, byte: u8) -> Vec<crate::proto::LastChunk> {
     ]
 }
 
+/// What a worker started again answers when told to run a machine whose
+/// last it lost, once it has made sure of the machine's disks (until then it
+/// says only that it does not run it yet).
+async fn said_lost(
+    client: &mut crate::proto::workers_client::WorkersClient<tonic::transport::Channel>,
+    at: u64,
+) -> tonic::Status {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let told = client
+                .run(crate::proto::RunRequest {
+                    machine: "m".into(),
+                    at,
+                    sends_again: true,
+                })
+                .await
+                .expect_err("it does not run what it lost");
+            if !told.message().contains("does not run here yet") {
+                return told;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("it says what it lost once it has made sure of the disks")
+}
+
 impl Coming {
     /// Round 0 and the last: the pages at 0, the last page at 4096, the state.
     async fn sent(&mut self) -> u64 {
@@ -1017,9 +1044,19 @@ struct Restarted {
 }
 
 async fn restart(coming: &mut Coming) -> Restarted {
+    restart_as(coming, false).await
+}
+
+/// As [`restart`]; with `lost`, the host lost what the worker held in memory
+/// meanwhile: the host module's regions and the worker's own record of them.
+async fn restart_as(coming: &mut Coming, lost: bool) -> Restarted {
     coming.stop.cancel();
     (&mut coming.working).await.unwrap().unwrap();
     let directory = coming._directory.path().to_owned();
+    if lost {
+        coming.memory.0.lock().unwrap().regions.clear();
+        let _ = std::fs::remove_file(directory.join("held.json"));
+    }
     let stop = CancellationToken::new();
     {
         let storage = FakeStorage {
@@ -1144,15 +1181,7 @@ async fn a_machine_sent_again_after_its_switch_runs_from_what_was_sent() {
     let mut restarted = restart(&mut coming).await;
     let regions = switched_without_regions(&coming);
     assert!(!regions.is_empty(), "the machine had regions");
-    let lost = restarted
-        .client
-        .run(crate::proto::RunRequest {
-            machine: "m".into(),
-            at: coming.local.position(),
-            sends_again: true,
-        })
-        .await
-        .expect_err("it does not run what it lost");
+    let lost = said_lost(&mut restarted.client, coming.local.position()).await;
     assert_eq!(lost.code(), tonic::Code::NotFound, "{}", lost.message());
     coming
         .local
@@ -1211,15 +1240,7 @@ async fn a_machine_whose_sending_again_cannot_be_held_is_never_started_from_its_
     coming.sent().await;
     let mut restarted = restart(&mut coming).await;
     switched_without_regions(&coming);
-    let lost = restarted
-        .client
-        .run(crate::proto::RunRequest {
-            machine: "m".into(),
-            at: coming.local.position(),
-            sends_again: true,
-        })
-        .await
-        .expect_err("it does not run what it lost");
+    let lost = said_lost(&mut restarted.client, coming.local.position()).await;
     assert_eq!(lost.code(), tonic::Code::NotFound, "{}", lost.message());
     for attempt in ["again-1", "again-2"] {
         assert!(

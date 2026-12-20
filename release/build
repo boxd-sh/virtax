@@ -272,15 +272,15 @@ echo "$linux_sha256  $linux_archive" | sha256sum --check --quiet ||
 linux_stage="$scratch/linux-source"
 mkdir -p "$linux_stage/guest/linux"
 install -m 0644 "$linux_archive" "$linux_stage/linux-$guest_linux_version.tar.xz"
-git show HEAD:guest/linux/config >"$linux_stage/guest/linux/config"
 git show HEAD:guest/linux/build >"$linux_stage/guest/linux/build"
-chmod 0644 "$linux_stage/guest/linux/config"
-# arm64's Image is built from the same tarball with a fragment of its own, which goes beside it.
-if git cat-file -e HEAD:guest/linux/config-arm64 2>/dev/null; then
-    git show HEAD:guest/linux/config-arm64 >"$linux_stage/guest/linux/config-arm64"
-    chmod 0644 "$linux_stage/guest/linux/config-arm64"
-fi
 chmod 0755 "$linux_stage/guest/linux/build"
+# The version's configurations, every architecture's: the delta over the kernel's default and the whole configuration
+# it was built with.
+mkdir -p "$linux_stage/guest/linux/configs/$guest_linux_version"
+git ls-tree --name-only "HEAD:guest/linux/configs/$guest_linux_version" | while read -r file; do
+    git show "HEAD:guest/linux/configs/$guest_linux_version/$file" >"$linux_stage/guest/linux/configs/$guest_linux_version/$file"
+    chmod 0644 "$linux_stage/guest/linux/configs/$guest_linux_version/$file"
+done
 tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C "$linux_stage" \
     -cf "$out/virtax-guest-linux-source.tar" "linux-$guest_linux_version.tar.xz" guest
 

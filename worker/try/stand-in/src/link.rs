@@ -172,7 +172,8 @@ impl TryFrom<wire::Ordered> for Order {
             | O::KeepLog(_)
             | O::KnownStore(_)
             | O::Pin(_)
-            | O::Unpin(_) => return Err(()),
+            | O::Unpin(_)
+            | O::Delete(_) => return Err(()),
         })
     }
 }
@@ -254,6 +255,7 @@ fn change(told: wire::told::Told) -> Option<Change> {
         | T::Fetched(_)
         | T::Local(_)
         | T::GivenBack(_)
+        | T::Deleted(_)
         | T::Sizes(_)
         | T::Disk(_)
         | T::Released(_)

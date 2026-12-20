@@ -64,7 +64,7 @@ def prepared(stage):
 
 def body(stage):
     path = prepared(stage)
-    figures, verdict = aws.run(stage, ["mixed", str(path)], max(60, stage.left()))
+    figures, verdict, _ = aws.run(stage, ["mixed", str(path)], max(60, stage.left()))
     aws.keep(stage, figures, FIGURES)
     aws.finish(stage, path, NAMES, verdict)
 

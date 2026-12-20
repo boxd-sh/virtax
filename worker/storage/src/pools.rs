@@ -17,6 +17,8 @@ pub enum PoolsError {
     },
     #[error("cannot reach the pool volume {name}: {reason}")]
     Namespace { name: String, reason: String },
+    #[error("cannot use the bucket of the pool volume {name}: {reason}")]
+    Bucket { name: String, reason: String },
 }
 
 /// Opens every pool volume the configuration names, all at once: each pool
@@ -55,6 +57,14 @@ fn open_one(name: &str, source: &PoolSource) -> Result<Arc<dyn PoolIo>, PoolsErr
                 }
             })?)
         }
+        PoolSource::Bucket(source) => Arc::new(
+            virtax_bucket::open(source, crate::engine::SEGMENT).map_err(|reason| {
+                PoolsError::Bucket {
+                    name: name.to_owned(),
+                    reason,
+                }
+            })?,
+        ),
         PoolSource::Namespace { target, nguid } => Arc::new(
             virtax_pool::PoolVolume::connect(&namespace(target, nguid.0)).map_err(|error| {
                 PoolsError::Namespace {

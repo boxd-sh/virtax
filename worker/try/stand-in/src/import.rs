@@ -225,6 +225,7 @@ impl engine::Cluster for RecordCluster {
             | engine::Told::Waiting(_)
             | engine::Told::Saving { .. }
             | engine::Told::GivenBack { .. }
+            | engine::Told::Deleted(_)
             | engine::Told::Released(_)
             | engine::Told::Resumed(_)
             | engine::Told::Followed { .. }
