@@ -3,6 +3,8 @@
 //! takes one lock, so a conditional write or an append is atomic under racing
 //! writers. Switches make it refuse what some stores refuse.
 
+pub mod zonal;
+
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};

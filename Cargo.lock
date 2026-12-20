@@ -5487,10 +5487,19 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "bytes",
+ "crc32c",
  "hyper-util",
+ "prost",
+ "prost-types",
+ "protox",
  "s3s",
  "tokio",
+ "tokio-stream",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
  "tracing",
+ "virtax-bucket",
 ]
 
 [[package]]
