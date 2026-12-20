@@ -1071,6 +1071,13 @@ struct Shared<C, P> {
     /// The machines moved here whose disks this worker could not open, while
     /// the cluster still has them on their way here.
     unopened: Mutex<BTreeMap<MachineId, Unopened>>,
+    /// The machines kept arriving here when this program started, whose disks
+    /// it has not yet made sure of: a TakeOver an earlier run of it ordered
+    /// may still land. Nothing is said or promised of their guests meanwhile.
+    unsettled: Mutex<BTreeSet<MachineId>>,
+    /// When it was last said that what the storage server holds is not known
+    /// yet, at most once a minute.
+    unsettled_said: Mutex<Option<Instant>>,
     /// The machines whose last came straight and which are not yet run here,
     /// nor failed to: a move's run is answered only once each has.
     landing: Landing,
@@ -2068,6 +2075,9 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         for id in stale {
             tracing::info!(%id, "a machine kept as arriving here is no longer on its way here: it is let go");
             self.arriving(&id, false);
+            if lock(&self.unsettled).remove(&id) {
+                runs::opening(&self.runs, &id, false);
+            }
         }
         // Kept for as long as the machine is still on its way here from the
         // worker it came from: a stop and start of it, or a move here anew,
@@ -2611,8 +2621,10 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 merge_failed: Mutex::default(),
                 receiving: tokio::sync::Mutex::default(),
                 arrivals: Mutex::default(),
+                unsettled: Mutex::new(arriving.clone()),
                 arriving: Mutex::new(arriving),
                 unopened: Mutex::default(),
+                unsettled_said: Mutex::default(),
                 landing: Arc::default(),
                 runs: Arc::default(),
                 longest: LONGEST,
@@ -2853,6 +2865,9 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     }
 
     pub async fn work(mut self, stop: CancellationToken) -> anyhow::Result<()> {
+        for id in lock(&self.shared.unsettled).iter() {
+            runs::opening(&self.shared.runs, id, true);
+        }
         std::fs::create_dir_all(&self.shared.parts.paths.vmms)?;
         sweep_fetching(&self.shared.parts.processes.assets());
         self.inventory().await?;
@@ -6393,6 +6408,11 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let straight = lock(&self.landing).contains(id) || lock(&self.arrivals).contains_key(id);
         let ran = tokio::time::timeout(RUNNING_HERE, async {
             loop {
+                if lock(&self.unsettled).contains(id) {
+                    return Err(anyhow!(
+                        "machine {id} does not run here yet: this worker started again while it was on its way here, and is making sure of its disks first"
+                    ));
+                }
                 match lock(&self.unopened).get(id) {
                     Some(Unopened::Given { why, .. }) => {
                         return Err(anyhow::Error::new(CannotOpen(format!(
@@ -8113,6 +8133,76 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             })
     }
 
+    /// Makes sure of the disks of `id`, kept arriving here when this program
+    /// started: once the storage server has said what it holds, each is given
+    /// up (behind any TakeOver of it still running there) and unfollowed. When
+    /// the storage server held or took over any of them, this worker cannot
+    /// run the machine; else it goes on as a worker whose restart lost what
+    /// was sent, and the machine is sent again.
+    async fn settle(&mut self, id: &MachineId, wanted: &Machine) -> anyhow::Result<()> {
+        let (sized, held_before) = self.parts.link.heard.read(|heard| {
+            (
+                heard.sized,
+                wanted.disks.iter().any(|disk| {
+                    heard.warm.contains(&disk.volume) || heard.held.contains(&disk.volume)
+                }),
+            )
+        });
+        if !sized {
+            let mut said = lock(&self.shared.unsettled_said);
+            if said.is_none_or(|at| at.elapsed() >= Duration::from_secs(60)) {
+                *said = Some(Instant::now());
+                tracing::warn!(%id, "the storage server has not said what it holds since this worker started: a machine on its way here is not said to run or not until it has");
+            }
+            bail!(
+                "this worker waits for its storage server to say what it holds before it says anything of machine {id}"
+            );
+        }
+        let volumes: Vec<VolumeName> = wanted
+            .disks
+            .iter()
+            .map(|disk| disk.volume.clone())
+            .collect();
+        let error = anyhow!(
+            "this worker started again while the machine's disks were being taken over here"
+        );
+        if held_before {
+            lock(&self.shared.unopened)
+                .insert(id.clone(), Unopened::GivingUp(format!("{error:#}")));
+            self.let_go_unopened(id, &volumes, wanted.arriving.clone(), &error)
+                .await;
+            lock(&self.shared.unsettled).remove(id);
+            bail!(
+                "its disks were being taken over here when this worker started again: it cannot run here"
+            );
+        }
+        // A GiveUp waits behind a TakeOver of the same volume still running
+        // in the storage server; ordering it stops the volume being warm here,
+        // so one told warm again before its answer is a TakeOver that landed.
+        while let Err(not) = self.give_up_disks(&volumes).await {
+            tracing::warn!(%id, "the disks of a machine on its way here are not given up yet after this worker started again: nothing is said of it until they are: {not:#}");
+        }
+        let took_over = self
+            .parts
+            .link
+            .heard
+            .read(|heard| volumes.iter().any(|volume| heard.warm.contains(volume)));
+        self.unfollow_disks(&volumes);
+        if took_over {
+            lock(&self.shared.unopened).insert(
+                id.clone(),
+                Unopened::Given {
+                    why: format!("{error:#}"),
+                    from: wanted.arriving.clone(),
+                },
+            );
+        }
+        runs::opening(&self.shared.runs, id, false);
+        lock(&self.shared.unsettled).remove(id);
+        tracing::info!(%id, took_over, "the disks of a machine on its way here are made sure of after this worker started again");
+        Ok(())
+    }
+
     /// Lets go of the disks of `id` this worker could not open, asking the
     /// storage server to give each up again until it has answered, however
     /// long that takes: a TakeOver ordered here may still land, and the
@@ -8120,7 +8210,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     /// their follow too. Only then does this worker say that it cannot run
     /// the machine, and promise nothing before. Nothing here orders them
     /// resumed: a Resume follows only a start that ran, and every start of
-    /// `id` stops at its first step from now on.
+    /// `id` stops at its first step from now on. So when what was made here
+    /// of the machine could not be given up, it is the left-over pass that
+    /// ends it, as it ends any vmm no machine here has: that is meant.
     async fn let_go_unopened(
         &mut self,
         id: &MachineId,
@@ -8128,6 +8220,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         from: Option<NodeName>,
         error: &anyhow::Error,
     ) {
+        if from.is_none() {
+            tracing::warn!(%id, "a machine whose disks could not be opened here does not say where it came from: that it cannot run here is forgotten at the next pass");
+        }
         let why = format!("{error:#}");
         tracing::warn!(%id, "the disks of a machine that moved here could not be opened: it cannot run here, and they are given up again before it says so: {why}");
         crate::waiting::says(
@@ -8230,12 +8325,19 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         if wanted.from.is_none()
             && let Some((last, regions, ready, mapping, waited)) = self.last_here(id).await
         {
+            // What came of it is here: it is not one this worker started
+            // again without.
+            lock(&self.shared.unsettled).remove(id);
             waits = waited;
             mapped = Some(mapping);
             tracing::info!(%id, "the machine was switched here with no point: it is carried on from what came straight");
             adopted = Some(self.adopt(id, wanted, regions, keeping, &mut waits)?);
             prepared = Some(ready);
             switched = Some(last);
+        }
+        if wanted.from.is_none() && switched.is_none() && lock(&self.shared.unsettled).contains(id)
+        {
+            self.settle(id, wanted).await?;
         }
         if wanted.from.is_none() && switched.is_none() && lock(&self.arriving).contains(id) {
             bail!(
@@ -8311,6 +8413,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             durable::Window::ends(window);
             self.give_up_machine(id, Leaving::Stays).await?;
             return Err(refused);
+        }
+        // Its guest is starting: whatever this worker started again with is
+        // made sure of, and its starting says the rest.
+        if lock(&self.shared.unsettled).remove(id) {
+            runs::opening(&self.shared.runs, id, false);
         }
         if !self.shared.held_already(id) && !self.shared.announce(id).await {
             tracing::warn!(%id, at_most_s = self.shared.announcing_at_most.as_secs(), "the host's speaker did not announce the machine's nets on its connected networks in time: it runs, and they are announced as the speaker answers");
