@@ -1022,6 +1022,10 @@ struct Shared<C, P> {
     stocking: AtomicBool,
     saving: Mutex<BTreeSet<MemoryLayerName>>,
     lives: Mutex<BTreeMap<VolumeName, LayerName>>,
+    /// The places of each volume's live layer a switch this program proposed
+    /// named as held here: the switch hands them to the worker it moves the
+    /// volume to, and none of them is ever given back from here.
+    switched_held: Mutex<BTreeMap<VolumeName, BTreeSet<(PoolVolumeName, u64)>>>,
     /// When each freeze the state named was last ordered here, by volume
     /// and the live layer it makes.
     freezes_ordered: Mutex<BTreeMap<(VolumeName, LayerName), Instant>>,
@@ -2776,6 +2780,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 stocking: AtomicBool::new(false),
                 saving: Mutex::default(),
                 lives: Mutex::default(),
+                switched_held: Mutex::default(),
                 freezes_ordered: Mutex::default(),
                 expecting: Mutex::default(),
                 redirected: Mutex::default(),
@@ -4863,7 +4868,10 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     /// once nothing of this worker writes it, that is, the storage server has
     /// said on its present conversation that it does not keep it, no order
     /// of the volume waits for its answer here, no make of this program
-    /// writes it and no grant of it waits to be agreed.
+    /// writes it and no grant of it waits to be agreed. Only places not
+    /// among those the switch that handed the volume over named as held
+    /// here, and only for a volume whose switch this program proposed: for
+    /// any other nothing is given back.
     fn give_back_handed_over(&mut self, state: &State) {
         let cluster = Arc::clone(&self.shared.parts.cluster);
         if cluster.rules() < 9 {
@@ -4873,6 +4881,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         let heard = &self.shared.parts.link.heard;
         let written = heard.written_here();
         let held = cluster.disk_layers_held_here();
+        lock(&self.shared.switched_held).retain(|volume, _| state.volumes.contains_key(volume));
         self.handed_given_back
             .retain(|layer, at| held.contains(layer) && at.elapsed() < GRANTS_AGREED);
         for layer in held {
@@ -4909,7 +4918,14 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             {
                 continue;
             }
-            let segments = cluster.held_here(&any);
+            let Some(switched) = lock(&self.shared.switched_held).get(volume).cloned() else {
+                continue;
+            };
+            let segments: Vec<(PoolVolumeName, u64)> = cluster
+                .held_here(&any)
+                .into_iter()
+                .filter(|place| !switched.contains(place))
+                .collect();
             if segments.is_empty() {
                 continue;
             }

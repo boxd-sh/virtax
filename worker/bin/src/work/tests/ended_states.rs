@@ -392,6 +392,15 @@ fn handed_over(state: &mut State) {
     );
 }
 
+/// Keeps, as a switch this program proposed does, the places of the volume
+/// handed over that the switch named as held here.
+fn switched(bench: &Bench, held: &[(u64, &str)]) {
+    bench.shared.switched_held.lock().unwrap().insert(
+        VolumeName::from("ho.root"),
+        held.iter().map(|(at, on)| ((*on).into(), *at)).collect(),
+    );
+}
+
 /// From the ninth rules, the places this worker still holds for the live
 /// layer of a volume another worker has now are given back, once its storage
 /// server says it no longer keeps the layer; the other worker's stay.
@@ -405,6 +414,7 @@ async fn places_still_held_for_a_live_layer_handed_over_are_given_back_once_noth
         kind: Some(wire::any_layer::Kind::Disk(live.0.clone())),
     }];
     bench.local.change(handed_over).unwrap();
+    switched(&bench, &[(128 * MIB, "pool")]);
     told_local(&bench).await;
     for _ in 0..20 {
         look(&bench);
@@ -443,6 +453,45 @@ async fn below_the_ninth_rules_places_held_for_a_live_layer_handed_over_stay_hel
     bench.local.change(handed_over).unwrap();
     told_local(&bench).await;
     for _ in 0..20 {
+        look(&bench);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!given_back(&bench));
+    bench.end().await;
+}
+
+/// A place the switch that handed the volume over named as held here is the
+/// other worker's to write: it is never given back from here.
+#[tokio::test]
+async fn a_place_the_switch_named_as_held_here_is_not_given_back() {
+    let bench = Bench::new().await;
+    bench.local.at_the_ninth_rules();
+    let live = LayerName::from("ho.root-live");
+    bench.local.change(handed_over).unwrap();
+    switched(&bench, &[(64 * MIB, "pool")]);
+    told_local(&bench).await;
+    for _ in 0..40 {
+        look(&bench);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        !given_back(&bench),
+        "a place the switch named is given back"
+    );
+    assert_eq!(bench.local.state().layers[&live].segments.len(), 2);
+    bench.end().await;
+}
+
+/// A volume handed over by no switch this program proposed (another kind of
+/// hand-over, or a switch before this program started): what the switch
+/// named is not known here, and nothing is given back.
+#[tokio::test]
+async fn places_of_a_volume_handed_over_by_no_switch_known_here_are_not_given_back() {
+    let bench = Bench::new().await;
+    bench.local.at_the_ninth_rules();
+    bench.local.change(handed_over).unwrap();
+    told_local(&bench).await;
+    for _ in 0..40 {
         look(&bench);
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
