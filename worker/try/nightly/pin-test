@@ -4,10 +4,11 @@
 # and writes the storage server's lines a real one would (chunks of a volume, a layer of memory brought from this
 # worker's disk or the pool, a pinned layer whole) into each worker's log; a stand-in ssh (PIN_SSH_PROGRAM) runs
 # the stage's commands on "a worker's host" here, with sudo, journalctl, systemctl, date and find standing in.
-# iptables, ip6tables and systemd-run stand in on the hosts too: a block's rules are kept in a file of the host's,
+# The storage server's counts are written as a real one says them (a volume's chunks, a layer of memory brought
+# from this worker's disk or the pool). iptables, ip6tables and systemd-run stand in on the hosts too: a block's rules are kept in a file of the host's,
 # and while one rejects, a machine whose disk no pin keeps on that worker does not answer.
-# Checked: a run passes with every figure, none of them of reads from the pool; with the pool out of reach the
-# pinned disk starts and the pinned point wakes, the control does not until the block is lifted, a write lands
+# Checked: a run passes with every figure; the pinned start and wake fetch nothing by the counts; with the pool out
+# of reach the pinned disk starts (also after its storage server's restart) and the pinned point wakes, the control does not until the block is lifted, a write lands
 # after and no fence is said; each block's timer is armed first and no rule is left; every pin is undone and
 # everything made removed; the restart is skipped when every worker holds a machine not the run's; copies written
 # again across the restart, a refusal not given, a pinned start that does not stand under the block (its storage
@@ -215,6 +216,13 @@ if kind == "machine" and verb == "create":
     ident = new("m")
     s["machine"][ident] = {"id": ident, "name": flags["name"][0], "labels": labels(), "on": on, "disk": disk,
                            "point": point}
+    fetched = 0 if covered(disk, on) else 7
+    log(on, f"INFO chunks volume={disk} layer=image-l1 fetched={fetched} found=40 pool_bytes={fetched * 4 * MIB} "
+            f"first_read_ms=-")
+    if point:
+        from_where = "this worker's disk" if on in ((s["point"][point].get("pinned") or {}).get("on") or []) \
+            else "the pool"
+        log(on, f"INFO a layer of memory was brought layer=memory-{point} bytes=300000000 took=1s from=\"{from_where}\"")
     if blocked(on) and not answers(s["machine"][ident]):
         log(on, f"WARN the volume {disk} waits for its map from the pool: connection refused")
     if blocked(on) and os.environ.get("FAKE_FENCE"):
@@ -296,6 +304,7 @@ TOOL
 cat >"$here/stand-ins/systemctl" <<'TOOL'
 #!/bin/bash
 case "$*" in
+*LoadState*virtax-storage*) echo loaded ;;
 *LoadState*) echo not-found ;;
 *ExecStart*) echo ;;
 restart*)
@@ -335,16 +344,19 @@ pinned() { jq -r '[.disk, .point] | map(values[] | select(.pinned)) | length' "$
 
 run one
 check "a run passes" "[ \"\$(jq -r .status '$(result one)')\" = pass ] || { jq -c '.checks[] | select(.ok | not)' '$(result one)'; tail -5 '$here/one.log'; false; }"
-check "every figure is said, none of reads from the pool" "[ \"\$(jq -r '.figures | keys | join(\" \")' '$(result one)')\" = 'block_seconds_most control_after_block_seconds pattern_mib_wrong pin_disk_used_grew_mib pin_whole_seconds placed_seconds point_pin_whole_seconds repin_rewritten_mib repin_seconds start_pinned_seconds start_pool_out_of_reach_seconds start_unpinned_seconds unpin_freed_mib wake_pinned_seconds wake_pool_out_of_reach_seconds wake_unpinned_seconds' ]"
+check "every figure is said" "[ \"\$(jq -r '.figures | keys | join(\" \")' '$(result one)')\" = 'block_seconds_most control_after_block_seconds pattern_mib_wrong pin_whole_mib pin_whole_seconds placed_seconds point_pin_whole_seconds repin_fetched_mib repin_seconds start_after_storage_restart_seconds start_pinned_fetched_mib start_pinned_seconds start_pool_out_of_reach_seconds start_unpinned_fetched_mib start_unpinned_seconds storage_repin_fetched_mib storage_repin_seconds unpin_freed_mib wake_pinned_fetched_mib wake_pinned_seconds wake_pool_out_of_reach_seconds wake_unpinned_fetched_mib wake_unpinned_seconds' ]"
+check "the pinned start fetched nothing, the other one did" "jq -e '.figures.start_pinned_fetched_mib.value == 0 and .figures.start_unpinned_fetched_mib.value == 28' '$(result one)' >/dev/null"
+check "the pinned wake came from the worker's disk" "passed one \"the pinned point's wake fetched nothing from the pool\" && jq -e '.figures.wake_unpinned_fetched_mib.value > 0' '$(result one)' >/dev/null"
 check "it works on x86-64, the most workers" "grep -q \"x86-64 workers \['w-a', 'w-b'\]\" '$here/one.log'"
 check "the pinned disk starts with the pool out of reach, on a worker that had not run it" "jq -e '.checks[] | select(.name == \"a machine from the pinned disk starts and reads its image'\"'\"'s files with the pool out of reach\" and .ok and (.detail | startswith(\"on w-a:\")))' '$(result one)' >/dev/null"
 check "the control does not start under the block, and starts after it" "{ passed one 'the control: a disk not pinned does not start within 20 s with the pool out of reach' || passed one 'the control: a disk not pinned does not start within 2 s with the pool out of reach'; } && passed one 'the control starts once the pool is back'"
 check "the pinned point wakes with the pool out of reach" "passed one 'a machine from the pinned point wakes with the pool out of reach, its pattern right'"
-check "after each block a write lands and no fence is said" "[ \"\$(jq '[.checks[] | select(.name | startswith(\"after the block\") or startswith(\"the worker'\"'\"'s log says no fence\")) | select(.ok)] | length' '$(result one)')\" = 6 ]"
-check "each block: its timer armed first at its most, the pool's port rejected with the cluster's nodes let through, lifted after" "[ \"\$(grep -c -- '--on-active=30 /bin/sh -c' '$here/one/timers')\" = 3 ] && [ \"\$(grep -c 'iptables -p tcp --dport 443 .*virtax-pin-block -j REJECT --reject-with tcp-reset' '$here/one/inserted')\" = 3 ] && [ \"\$(grep -c 'ip6tables -p tcp --dport 443 .*-j REJECT' '$here/one/inserted')\" = 3 ] && grep -q 'iptables -d 192.0.2.10 -p tcp --dport 443 .*-j ACCEPT' '$here/one/inserted' && [ \"\$(jq '[.checks[] | select(.name | startswith(\"the block on \")) | select(.ok)] | length' '$(result one)')\" = 3 ]"
+check "after each block a write lands and no fence is said" "[ \"\$(jq '[.checks[] | select(.name | startswith(\"after the block\") or startswith(\"the worker'\"'\"'s log says no fence\")) | select(.ok)] | length' '$(result one)')\" = 8 ]"
+check "each block: its timer armed first at its most, the pool's port rejected with the cluster's nodes let through, lifted after" "[ \"\$(grep -c -- '--on-active=30 /bin/sh -c' '$here/one/timers')\" = 4 ] && [ \"\$(grep -c 'iptables -p tcp --dport 443 .*virtax-pin-block -j REJECT --reject-with tcp-reset' '$here/one/inserted')\" = 4 ] && [ \"\$(grep -c 'ip6tables -p tcp --dport 443 .*-j REJECT' '$here/one/inserted')\" = 4 ] && grep -q 'iptables -d 192.0.2.10 -p tcp --dport 443 .*-j ACCEPT' '$here/one/inserted' && [ \"\$(jq '[.checks[] | select(.name | startswith(\"the block on \")) | select(.ok)] | length' '$(result one)')\" = 4 ]"
 check "no rule is left on any host" "! cat '$here'/one/rules* 2>/dev/null | grep -q ."
 check "placement lands on the one worker pinned to, the one with most given" "passed one 'a machine with no worker named lands where the pin is whole' && jq -e '.checks[] | select(.detail == \"on w-b, the pin whole on w-b\")' '$(result one)' >/dev/null"
-check "the worker's program is restarted, by its installed unit" "[ \"\$(cat '$here/one/restarts')\" = 'w-a virtax-worker' ]"
+check "the worker's program, then its storage server, are restarted by their installed units" "[ \"\$(cat '$here/one/restarts' | tr '\n' ' ')\" = 'w-a virtax-worker w-a virtax-storage ' ]"
+check "after the storage server's restart the pinned disk starts with the pool out of reach" "passed one \"after the storage server's restart the pinned disk starts with the pool out of reach\" && passed one \"the copies were kept across the storage server's restart\""
 check "the refusals are each in the spec's words" "[ \"\$(jq '[.checks[] | select(.name | startswith(\"a pin to \")) | select(.ok)] | length' '$(result one)')\" = 3 ]"
 check "unpin gives the point's room back, a disk layer staying as cache" "jq -e '.figures.unpin_freed_mib.value == 286.1' '$(result one)' >/dev/null"
 check "nothing is left pinned or made" "[ \"\$(pinned one)\" = 0 ] && [ \"\$(left one)\" = 0 ]"
@@ -374,7 +386,7 @@ run eight FAKE_FENCE=1
 check "a fence said in the worker's log under the block fails it" "failed eight 'the worker'\"'\"'s log says no fence since the block began (w-a)'"
 
 run nine PIN_SSH=
-check "by hand with no PIN_SSH: no block, no restart, and it says so" "[ ! -e '$here/nine/timers' ] && [ ! -e '$here/nine/restarts' ] && grep -q 'the pool not put out of reach (only by hand, with PIN_SSH' '$(result nine)' && grep -q 'no worker.s host is reached' '$(result nine)' && [ \"\$(jq -r .status '$(result nine)')\" = pass ]"
+check "by hand with no PIN_SSH: no block, no restart, the counts said unread, and it says so" "[ ! -e '$here/nine/timers' ] && [ ! -e '$here/nine/restarts' ] && grep -q 'the pool not put out of reach (only by hand, with PIN_SSH' '$(result nine)' && grep -q 'no worker.s host is reached' '$(result nine)' && [ \"\$(jq -c '[.checks[] | select(.ok | not) | .detail]' '$(result nine)')\" = '[\"the storage server'\"'\"'s log on w-b is not read\",\"the storage server'\"'\"'s log on w-b is not read\"]' ]"
 
 mkdir -p "$here/six/logs"
 echo '{"n": 0, "disk": {"d1": {"id": "d1", "labels": {"virtax.test": "nightly-six"}, "pinned": {"on": ["w-a"], "workers": 1}}, "d2": {"id": "d2", "labels": {"virtax.beside": "yes"}, "pinned": {"on": ["w-a"], "workers": 1}}}, "point": {}, "machine": {}}' >"$here/six/state.json"
