@@ -83,6 +83,11 @@ pub struct Layer {
     throttled: std::sync::atomic::AtomicBool,
     /// Whether the push waits for the pool to grant the log a segment.
     starved: std::sync::atomic::AtomicBool,
+    /// The layer's volume is gone from the record: nothing of it is written
+    /// to the pool any more, and its push ends where it stands.
+    removed: std::sync::atomic::AtomicBool,
+    /// How many push threads of the layer have not returned.
+    pushes: std::sync::atomic::AtomicUsize,
     /// Whether the last segment the push asked for was refused: the
     /// worker's share of the pool is short. Cleared by the next one granted.
     short: std::sync::atomic::AtomicBool,
@@ -456,6 +461,8 @@ impl Layer {
             spent: Default::default(),
             throttled: std::sync::atomic::AtomicBool::new(false),
             starved: std::sync::atomic::AtomicBool::new(false),
+            removed: std::sync::atomic::AtomicBool::new(false),
+            pushes: std::sync::atomic::AtomicUsize::new(0),
             short: std::sync::atomic::AtomicBool::new(false),
             pool_short: std::sync::atomic::AtomicBool::new(false),
             short_spells: std::sync::atomic::AtomicU64::new(0),
@@ -1728,6 +1735,54 @@ impl Layer {
         self.changed.notify_all();
     }
 
+    /// The layer's volume is gone from the record: the guest's writes and the
+    /// cleaner end as for a drop, and its push ends before it writes anything
+    /// more to the pool.
+    pub fn removed(&self) {
+        self.removed
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.log().dropped = true;
+        self.changed.notify_all();
+    }
+
+    pub fn is_removed(&self) -> bool {
+        self.removed.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Waits at most `within` for the layer to change.
+    pub fn wait_changed(&self, within: Duration) {
+        let log = self.log();
+        let _ = self.changed.wait_timeout(log, within);
+    }
+
+    /// A push thread of the layer is about to start.
+    pub fn push_began(&self) {
+        self.pushes
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// Whether every push thread of the layer has returned: no write of it
+    /// is on its way to a block pool.
+    pub fn pushes_ended(&self) -> bool {
+        self.pushes.load(std::sync::atomic::Ordering::Acquire) == 0
+    }
+
+    /// Every place the layer holds: its log's segments, both checkpoint
+    /// slots' places and its map's.
+    pub fn every_place(&self) -> Vec<PoolPlace> {
+        let mut places = self.store.places();
+        places.extend(
+            self.checkpoints()
+                .places
+                .iter()
+                .flat_map(|slot| slot.values().cloned()),
+        );
+        if let Ok(map) = self.map_places.lock() {
+            places.extend(map.values().cloned());
+        }
+        places
+    }
+
     pub fn dropped(&self) {
         self.log().dropped = true;
         self.changed.notify_all();
@@ -2517,6 +2572,7 @@ fn write_checkpoint(
 }
 
 pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
+    let _ended = PushEnded(layer);
     let segment = shared.segment;
     let mut told_at = Instant::now();
     let mut wait = Duration::from_millis(50);
@@ -2525,7 +2581,7 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
         let range = {
             let mut log = layer.log();
             loop {
-                if shared.is_stopped() {
+                if shared.is_stopped() || layer.is_removed() {
                     return;
                 }
                 if log.held && !log.dropped {
@@ -3212,6 +3268,15 @@ fn log_place(
     let any = AnyLayer::Disk(layer.name.clone());
     let mut wait = Duration::from_millis(50);
     let segment = loop {
+        if layer.is_removed() {
+            layer
+                .starved
+                .store(false, std::sync::atomic::Ordering::Release);
+            return Err(EngineError::Invalid(format!(
+                "layer {} is let go: its volume is gone",
+                layer.name
+            )));
+        }
         match shared.cluster.segment(any.clone()) {
             Ok(segment) => break segment,
             // A question not answered is not a short pool: asked again.
@@ -3593,6 +3658,18 @@ fn room_for_waiting(shared: &Shared, layer: &Layer) {
     layer.changed.notify_all();
 }
 
+/// Counts a push thread of the layer ended, whatever way it returns.
+struct PushEnded<'a>(&'a Layer);
+
+impl Drop for PushEnded<'_> {
+    fn drop(&mut self) {
+        self.0
+            .pushes
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        self.0.changed.notify_all();
+    }
+}
+
 fn push_range(
     shared: &Arc<Shared>,
     layer: &Arc<Layer>,
@@ -3624,11 +3701,7 @@ fn push_range(
         );
     }
     drop(sender);
-    for _ in 0..pieces {
-        receiver
-            .recv()
-            .map_err(|_| EngineError::Invalid("a write to the pool was dropped".to_owned()))??;
-    }
+    super::place::every_answer(&receiver, pieces)?;
     flush_all(&[&place], mark)?;
     Ok(())
 }

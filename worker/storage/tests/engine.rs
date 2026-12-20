@@ -7750,3 +7750,58 @@ fn a_frozen_layer_opened_warned_learns_its_place_when_a_second_chain_names_it() 
     model.check(&second);
     model.check(&first);
 }
+
+/// A volume whose record is gone is let go with nothing of it frozen or
+/// pushed after, and told let go only once no write of its live layer is on
+/// its way to the pool: while a push's writes are held by the pool, the
+/// let-go fails within its bound, and nothing is let go of.
+#[test]
+fn a_volume_whose_record_is_gone_is_let_go_only_once_no_write_of_it_is_on_its_way() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", 64 * MIB, &[], Some("v-0"), Some("worker-0"));
+    let gated = Arc::new(WritesHeld::new(place.base()));
+    let engine = place.worker_on("worker-0", Arc::clone(&gated) as Arc<dyn PoolIo>);
+    let disk = engine.warm(&volume).expect("warm");
+    disk.write(0, &pattern(3, 256 * 1024)).expect("a write");
+    disk.flush().expect("a flush");
+    let until = Instant::now() + Duration::from_secs(10);
+    while gated.holds() == 0 {
+        assert!(Instant::now() < until, "the push writes to the pool");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(disk);
+    let layers = [LayerName::from("v-0")];
+    let let_go = |told: &Told| matches!(told, Told::LetGo(of) if *of == volume);
+
+    engine.mark_removed(&layers);
+    assert!(
+        engine
+            .let_go_removed(&volume, &layers, Duration::from_millis(300))
+            .is_err(),
+        "let go while a write of its layer is on its way"
+    );
+    assert!(!place.record.told().iter().any(let_go));
+
+    gated.let_go();
+    engine
+        .let_go_removed(&volume, &layers, Duration::from_secs(10))
+        .expect("let go once the writes on their way have landed");
+    assert!(place.record.told().iter().any(let_go));
+    assert!(engine.disk(&volume).is_none(), "it is not served any more");
+
+    gated.hold();
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(gated.holds(), 0, "nothing of it is written after");
+    assert!(
+        !place
+            .record
+            .told()
+            .iter()
+            .any(|told| matches!(told, Told::Frozen { volume: of, .. } if *of == volume)),
+        "nothing of it is frozen"
+    );
+    gated.let_go();
+}

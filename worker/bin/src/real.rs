@@ -2273,6 +2273,41 @@ impl Cluster for Real {
         virtax_cluster::rules_of(&self.cluster.repository().agreed().1)
     }
 
+    fn refers_to(&self, layer: &AnyLayer) -> bool {
+        let Some(stored) = reported::layer(layer) else {
+            return true;
+        };
+        self.cluster
+            .repository()
+            .agreed()
+            .1
+            .refers_to_layer(&stored)
+    }
+
+    fn states_ended_here(&self) -> Vec<PointId> {
+        let (_, agreed) = self.cluster.repository().agreed();
+        let points = agreed.table::<virtax_cluster::state::Points>();
+        let mut ended: BTreeSet<PointId> = BTreeSet::new();
+        for (_, segment) in agreed.segments().held_by_holder(&self.node.0) {
+            let Some(segment::Use::Held(held)) = &segment.r#use else {
+                continue;
+            };
+            let Some(layer) = &held.layer else {
+                continue;
+            };
+            let Some(stored_layer_name::Name::State(point)) = &layer.name else {
+                continue;
+            };
+            let failed = points
+                .get(point)
+                .is_some_and(|found| found.failed.is_some());
+            if failed || !agreed.refers_to_layer(layer) {
+                ended.insert(PointId::from(point.as_str()));
+            }
+        }
+        ended.into_iter().collect()
+    }
+
     fn granted_to(&self, layer: &AnyLayer) -> Vec<Placed> {
         let granted = self.granted.lock().expect("the grants are not poisoned");
         granted.to.get(layer).map_or_else(Vec::new, |places| {

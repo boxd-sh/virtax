@@ -25,6 +25,8 @@ use super::{EngineConfig, EngineError};
 
 #[path = "follow.rs"]
 mod follow;
+#[path = "let_go.rs"]
+mod let_go;
 
 pub use follow::{Followed, Released, Tail};
 
@@ -176,6 +178,10 @@ pub struct Engine {
     forgot: std::sync::atomic::AtomicU64,
     pub(super) memory_work: Mutex<HashMap<MemoryLayerName, InUse>>,
     pub(super) keeping: Mutex<BTreeSet<PointId>>,
+    /// The keeps of points' states ordered and not ended yet, each counted:
+    /// told kept with those under way, as a keep waiting its turn may still
+    /// write the state.
+    keeps_ordered: Mutex<BTreeMap<PointId, usize>>,
     pub(super) saves: Mutex<HashMap<MemoryLayerName, Arc<super::memory::OneSave>>>,
     pub(super) tight: Arc<std::sync::atomic::AtomicBool>,
     pub(super) wanted: Arc<(Mutex<u64>, std::sync::Condvar)>,
@@ -267,6 +273,7 @@ impl Engine {
             forgot: std::sync::atomic::AtomicU64::new(0),
             memory_work: Mutex::new(HashMap::new()),
             keeping: Mutex::new(BTreeSet::new()),
+            keeps_ordered: Mutex::default(),
             saves: Mutex::new(HashMap::new()),
             tight,
             wanted: Arc::new((Mutex::new(0), std::sync::Condvar::new())),
@@ -885,6 +892,7 @@ impl Engine {
         }
         let shared = Arc::clone(&self.shared);
         let pushed = Arc::clone(layer);
+        layer.push_began();
         self.shared
             .spawn(format!("virtax-push-{}", layer.name), move || {
                 virtax_pool::in_background(|| push(&shared, &pushed));
@@ -2760,11 +2768,44 @@ impl Engine {
     /// Hands [`Engine::in_hand`] to `tell` while no save or keep can begin,
     /// so that a layer missing from it asks for its first place only after
     /// `tell` has returned.
+    /// A keep of `point`'s state is ordered: until [`Self::keep_ended`], the
+    /// state is told kept here.
+    pub fn keep_ordered(&self, point: &PointId) {
+        *self
+            .keeps_ordered
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(point.clone())
+            .or_default() += 1;
+    }
+
+    /// A keep of `point`'s state ordered before has ended, kept or failed.
+    pub fn keep_ended(&self, point: &PointId) {
+        let mut ordered = self
+            .keeps_ordered
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = ordered.get_mut(point) {
+            *count -= 1;
+            if *count == 0 {
+                ordered.remove(point);
+            }
+        }
+    }
+
     pub fn tell_in_hand<T>(&self, tell: impl FnOnce(Vec<AnyLayer>) -> T) -> Result<T, EngineError> {
         let work = self.memory_work.lock().map_err(|_| EngineError::Stopped)?;
         let keeping = self.keeping.lock().map_err(|_| EngineError::Stopped)?;
         let mut layers: Vec<AnyLayer> = work.keys().cloned().map(AnyLayer::Memory).collect();
         layers.extend(keeping.iter().cloned().map(AnyLayer::State));
+        layers.extend(
+            self.keeps_ordered
+                .lock()
+                .map_err(|_| EngineError::Stopped)?
+                .keys()
+                .cloned()
+                .map(AnyLayer::State),
+        );
         layers.extend(self.local_layers()?.into_iter().map(AnyLayer::from));
         let mut seen = HashSet::new();
         layers.retain(|layer| seen.insert(layer.clone()));

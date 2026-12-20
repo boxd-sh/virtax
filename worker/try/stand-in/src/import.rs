@@ -220,6 +220,7 @@ impl engine::Cluster for RecordCluster {
             engine::Told::Warm { .. }
             | engine::Told::Fetched { .. }
             | engine::Told::Dropped(_)
+            | engine::Told::LetGo(_)
             | engine::Told::Local(_)
             | engine::Told::Disk(_)
             | engine::Told::Waiting(_)
