@@ -299,6 +299,9 @@ fn at_the_reserve_slowed(cleaned: bool, paced: bool, slowed: Duration, outside: 
     }
     let since = Instant::now();
     let mut copied_since: Option<(u64, Instant)> = None;
+    // A look that found the layer still and said waiting: its end and what
+    // was pushed, and when.
+    let mut first_still: Option<(u64, u64, Instant)> = None;
     let drained = loop {
         let now = stats(&source, "v-0");
         // A live layer never keeps room it could give back: it owes
@@ -323,7 +326,24 @@ fn at_the_reserve_slowed(cleaned: bool, paced: bool, slowed: Duration, outside: 
         });
         let still = (settled || said) && quiet && free(&place) <= KEPT;
         let waits = !source.waiting_volumes(Duration::from_secs(1)).is_empty();
-        if writing.is_finished() || (still && waits) {
+        // The looks above are not made at one instant: a hand-over of room
+        // (a give-back, the ask, the take) can be straddled by them. So an
+        // honest wait is one seen so on two looks at least 500 ms apart, the
+        // log's end and what is pushed unchanged between them.
+        let held = match (still && waits, first_still) {
+            (false, _) => {
+                first_still = None;
+                false
+            }
+            (true, Some((end, pushed, since))) if (end, pushed) == (now.end, now.pushed) => {
+                since.elapsed() >= Duration::from_millis(500)
+            }
+            (true, _) => {
+                first_still = Some((now.end, now.pushed, Instant::now()));
+                false
+            }
+        };
+        if writing.is_finished() || held {
             // The decisions up to the moment it was seen said and settled.
             break (now, source.traced(&LayerName::from("v-0")));
         }
@@ -3908,9 +3928,12 @@ fn a_write_waiting_behind_the_longest_backoff_goes_on_once_its_layer_gives_back(
     let after = asked.duration_since(given_back).unwrap_or_default();
     let early = due.duration_since(asked).unwrap_or_default();
     let traced = source.traced(&name);
+    // Before the backoff's next ask only when the give-back itself came
+    // before it: a give-back after it leaves the due telling nothing of the
+    // reset (the ask within 250 ms of the give-back says it all then).
     assert!(
-        asked < due && after < Duration::from_millis(250),
-        "{what}: room asked for {after:?} after the give-back and {early:?} before the backoff's next ask, which it must come before: {:?}\n{}",
+        after < Duration::from_millis(250) && (given_back >= due || asked < due),
+        "{what}: room asked for {after:?} after the give-back and {early:?} before the backoff's next ask, which it must come before when the give-back came before it: {:?}\n{}",
         stats(&source, "v-0"),
         traced.join("\n")
     );
