@@ -4,49 +4,61 @@
 It runs two ways from this one script:
   as a nightly stage against staging (vx on the control host, the workers reached by their names over ssh);
   by hand against any cluster, when VIRTAX_API is set: vx here (VX, or vx on PATH) with VIRTAX_API and
-  VIRTAX_API_KEY from the environment. The workers' hosts are reached only when PIN_SSH names them, words
-  NODE=DEST (DEST as ssh takes it; PIN_SSH_KEY, a key file for all of them, if ssh's own config does not say one).
+  VIRTAX_API_KEY from the environment. The workers' hosts are reached over ssh only when given: PIN_SSH, words
+  NODE=DEST (DEST as ssh takes it; PIN_SSH_KEY a key file for them), or the runner's file (--aws FILE, aws.py's
+  shape), a host taken for the member whose address is its private or public one. A worker not reached has its
+  counts said as not read.
 Nothing assumes staging's names, its two workers or one architecture: the workers, alive, serving and included,
 and their architectures (none said counts as x86-64) come from `vx node list`; the stage works on the
 architecture with the most of them (x86-64 on a tie), and uses another only for a refusal.
 
-What the stage claims of reads from the pool: nothing in the nightly. The storage server's counts of pool traffic
-are not something this stage reads. By hand with PIN_SSH, step 1b proves the pool is not needed by taking it out of
-reach; against staging it is never done (the owner's machines use staging's pool).
+Two proofs that a pin reads nothing from the pool, each standing alone:
+  the storage server's own counts, read from its log: a line per volume and layer ("chunks volume=V layer=L
+  fetched=N found=M pool_bytes=B", said every 10 s and when the volume is let go of), and a line per layer of
+  memory brought ("a layer of memory was brought ... from=" this worker's disk or the pool). A point's state is
+  said "brought from the pool" whether a pin kept it or not, so it is not counted;
+  by hand only, and only when PIN_SSH names the hosts (hosts the caller owns), the pool out of reach: for the
+  seconds of a start or a wake the worker's host rejects its own outgoing TCP to the pool's port (PIN_BLOCK_PORT,
+  443 for a bucket pool; iptables and ip6tables OUTPUT, REJECT with a reset, the cluster's own nodes' addresses let
+  through). A timer on the host that lifts it is armed first, at BLOCK_MOST (60) seconds; the stage lifts it
+  itself in a finally as soon as it is done. After each block, 16 MiB written and synced in the machine reads back
+  the same with its caches dropped, and the worker's log says no fence since the block began. It is never done
+  against staging, whose pool the owner's machines use.
 
 1. A pinned image disk. A disk of IMAGE_PINNED pinned with no worker named (every worker of its architecture);
-   pin_whole_seconds until every one says it whole (in pinned.on), and pin_disk_used_grew_mib, the most any of them
-   said its used disk grew meanwhile (a worker says per layer whole or what it lacks, never bytes). A machine from
-   a copy of it started on one of them (start_pinned_seconds, the create until the guest answers), beside one from
-   a copy of a disk of IMAGE_UNPINNED, not pinned, on the same worker (start_unpinned_seconds); pinned must not be
-   slower (STARTS_SLACK, STARTS_GRACE). A checksum of the image's files is taken in the pinned machine.
-1b. By hand with PIN_SSH only: the pool out of reach. For the seconds of a start, the worker's host rejects its own
-   outgoing TCP to the pool's port (PIN_BLOCK_PORT, 443 for a bucket pool; iptables and ip6tables OUTPUT, REJECT
-   with a reset, the cluster's own nodes' addresses let through). A timer on the host that lifts it is armed first,
-   at BLOCK_MOST (60) seconds; the stage lifts it itself, in a finally, as soon as it is done. Under it:
-   - a machine from a copy of the pinned disk starts on a worker that has not run it, and its checksum of the
-     image's files is the one taken before (start_pool_out_of_reach_seconds). If it does not, what the storage
-     server said meanwhile is in the notes: a finding about the pin;
-   - the control: a machine from a copy of the disk not pinned, on a worker that has not run it, does not answer
-     within CONTROL_SECONDS (20), and answers once the block is lifted (control_after_block_seconds);
-   - a machine from the pinned point wakes, its pattern read back right (wake_pool_out_of_reach_seconds).
-   After each block: 16 MiB written and synced in the machine read back the same with its caches dropped, and the
-   worker's log says no fence since the block began. block_seconds_most is the longest a block stood.
+   pin_whole_seconds until every one says it whole (in pinned.on), and pin_whole_mib, the most any of them said its
+   used disk grew meanwhile (a worker says per layer whole or what it lacks, never bytes). A machine from a copy of
+   it started on one of them (start_pinned_seconds, the create until the guest answers), beside one from a copy of
+   a disk of IMAGE_UNPINNED, not pinned, on the same worker (start_unpinned_seconds); pinned must not be slower
+   (STARTS_SLACK, STARTS_GRACE). A checksum of the image's files is taken in the pinned machine. Once both stopped,
+   the pinned copy's layers fetched nothing from the pool (start_pinned_fetched_mib, start_unpinned_fetched_mib).
+1b. By hand with PIN_SSH: with the pool out of reach, a machine from a copy of the pinned disk starts on a worker
+   that has not run it, its checksum the one taken before (start_pool_out_of_reach_seconds); if it does not, what
+   the storage server said meanwhile is in the notes, a finding about the pin. The control: a machine from a copy
+   of the disk not pinned, on a worker that has not run it, does not answer within CONTROL_SECONDS (20) under the
+   same block, and answers once it is lifted (control_after_block_seconds).
 2. A pinned point. Two machines of IMAGE_UNPINNED on one worker each fill a tmpfs with PATTERN_MIB MiB of a known
    pattern; a point of each is taken, and one of them is pinned with no worker named (point_pin_whole_seconds).
    A machine from each point on another worker of the architecture (wake_pinned_seconds, wake_unpinned_seconds):
-   the pattern read back, no MiB wrong (pattern_mib_wrong). Needs two workers of the architecture; else it is said
-   and not run.
+   the pattern read back, no MiB wrong (pattern_mib_wrong); the pinned one's memory brought from this worker's
+   disk, none from the pool, and its copy's layers fetched nothing (wake_pinned_fetched_mib,
+   wake_unpinned_fetched_mib: memory from the pool and disk chunks). By hand with PIN_SSH, a third machine from the
+   pinned point wakes with the pool out of reach, its pattern right (wake_pool_out_of_reach_seconds). Needs two
+   workers of the architecture; else it is said and not run.
 3. Placement prefers the pin: the image disk pinned again, to one named worker (the one with the most memory
    given, so that nothing but the pin would pick it), whole there, then a machine from a copy of it with no worker
    named lands on that worker (placed_seconds). Needs two workers.
 4. The copies outlive a restart of the worker's program, only on a worker every machine on (or moving to) which is
    the run's own, as the `last` stage judges it: none of anyone else, none labelled virtax.beside=yes; and only
    where the worker's host is reached. The worker's program is restarted (virtax-worker-NAME on staging,
-   virtax-worker on an installed host); its storage server, which keeps the copies, runs on. The pins are whole
-   there again (repin_seconds), and repin_rewritten_mib counts the bytes of the copies of memory and states
-   (pinned-memory/, pinned-states/ beside the storage server's memory, on the worker's own disk) that are new or
-   were written again across it. A disk layer's copy has no such measure. Otherwise it is skipped, saying why.
+   virtax-worker on an installed host); its storage server runs on. The pins are whole there again
+   (repin_seconds), and repin_fetched_mib counts the bytes of the copies of memory and states (pinned-memory/,
+   pinned-states/ beside the storage server's memory, on the worker's own disk) that are new or were written again
+   across it. Otherwise it is skipped, saying why.
+4b. By hand with PIN_SSH, on that worker with no machine on it: its storage server (virtax-storage) is restarted;
+   the pins are whole there again from what they kept (storage_repin_seconds, storage_repin_fetched_mib, as
+   above), then a machine from a copy of the pinned disk starts with the pool out of reach, its checksum right
+   (start_after_storage_restart_seconds).
 5. Unpin gives the room back: both unpinned; the workers that kept the point's memory say their used disk fell by
    about the copy's size (unpin_freed_mib, the median fall; the copy's size from the storage server's "a pinned
    layer of memory is whole on this worker" line where it is read); a disk layer unpinned stays as cache, as the
@@ -60,13 +72,15 @@ reach; against staging it is never done (the owner's machines use staging's pool
 Whatever it did, it lifts any block, unpins what it pinned, then removes what it made (by id, then by the run's
 label). It never pins, moves, stops or removes what it did not make.
 
-Figures: pin_whole_seconds, pin_disk_used_grew_mib, start_pinned_seconds, start_unpinned_seconds,
-point_pin_whole_seconds, wake_pinned_seconds, wake_unpinned_seconds, pattern_mib_wrong, placed_seconds,
-repin_seconds, repin_rewritten_mib, unpin_freed_mib; by hand with PIN_SSH, start_pool_out_of_reach_seconds,
-wake_pool_out_of_reach_seconds, control_after_block_seconds, block_seconds_most.
+Figures: pin_whole_seconds, pin_whole_mib, start_pinned_seconds, start_unpinned_seconds, start_pinned_fetched_mib,
+start_unpinned_fetched_mib, point_pin_whole_seconds, wake_pinned_seconds, wake_unpinned_seconds,
+wake_pinned_fetched_mib, wake_unpinned_fetched_mib, pattern_mib_wrong, placed_seconds, repin_seconds,
+repin_fetched_mib, unpin_freed_mib; by hand with PIN_SSH, start_pool_out_of_reach_seconds,
+control_after_block_seconds, wake_pool_out_of_reach_seconds, storage_repin_seconds, storage_repin_fetched_mib,
+start_after_storage_restart_seconds, block_seconds_most.
 
-    pin --out DIR --budget SECONDS --run RUN
-    pin --cleanup --run RUN
+    pin --out DIR --budget SECONDS --run RUN [--aws FILE]
+    pin --cleanup --run RUN [--aws FILE]
 """
 
 import hashlib
@@ -154,9 +168,9 @@ if HAND:
 
 # The workers' hosts.
 class Hosts:
-    """How the stage reaches a worker's host: by its name over staging's ssh, or as PIN_SSH says by hand."""
+    """How the stage reaches a worker's host: by its name over staging's ssh, or as PIN_SSH or --aws say by hand."""
 
-    def __init__(self, members):
+    def __init__(self, stage, members):
         self.dest = {}
         self.options = []
         if not HAND:
@@ -168,6 +182,16 @@ class Hosts:
                 self.dest[name] = dest
         if os.environ.get("PIN_SSH_KEY"):
             self.options = ["-i", os.environ["PIN_SSH_KEY"]]
+        if stage.aws:
+            given = json.loads(Path(stage.aws).read_text())
+            user, key = (given.get("ssh") or {}).get("user"), (given.get("ssh") or {}).get("key")
+            if key and not self.options:
+                self.options = ["-i", key, "-o", "StrictHostKeyChecking=accept-new"]
+            for member in members:
+                at = address(member.get("at"))
+                for host in given.get("hosts") or []:
+                    if at and at in (host.get("private"), host.get("public"), host.get("second")):
+                        self.dest.setdefault(member["name"], f"{user}@{host['public']}" if user else host["public"])
 
     def reached(self, worker):
         return worker in self.dest
@@ -175,7 +199,7 @@ class Hosts:
     def run(self, worker, command, timeout=60):
         """(status, stdout, stderr) of COMMAND on WORKER's host; 255 when it is not reached."""
         if worker not in self.dest:
-            return 255, "", f"{worker}'s host is not named in PIN_SSH"
+            return 255, "", f"{worker}'s host is not given (PIN_SSH or --aws)"
         if not HAND:
             return nightly.ssh(worker, command, timeout=timeout)
         try:
@@ -438,6 +462,50 @@ def where(stage, machine):
     return got(stage, "machine", machine).get("on")
 
 
+def stop(stage, machine):
+    stage.vx("machine", "stop", machine, "--force", "--wait", timeout=180, as_json=False)
+
+
+# The storage server's own counts: a line per volume and layer, said every few seconds and when the volume is let
+# go of, and a line per layer of memory brought, saying from where.
+def chunks_fetched(hosts, worker, mark, volume):
+    """The bytes VOLUME's layers fetched from the pool, by the storage server's lines since MARK: (bytes, layers
+    seen), or (None, why) when they cannot be read. The last line of each layer is its count."""
+    lines = hosts.said_since(worker, mark, f"chunks volume={volume} ")
+    if lines is None:
+        return None, f"the storage server's log on {worker} is not read"
+    last = {}
+    for line in lines:
+        found = re.search(r"layer=(\S+) fetched=(\d+) found=(\d+) pool_bytes=(\d+)", line)
+        if found:
+            last[found.group(1)] = (int(found.group(2)), int(found.group(3)), int(found.group(4)))
+    if not last:
+        return None, f"the storage server on {worker} said no chunk line of {volume}"
+    return sum(b for _, _, b in last.values()), len(last)
+
+
+def counted(hosts, worker, mark, volume):
+    """chunks_fetched once its machine has stopped and the storage server had time to say it."""
+    began = time.monotonic()
+    while True:
+        fetched, said = chunks_fetched(hosts, worker, mark, volume)
+        if fetched is not None or time.monotonic() - began > SAID_EVERY * 2 or not hosts.reached(worker):
+            return fetched, said
+        time.sleep(min(2, SAID_EVERY))
+
+
+def memory_brought(hosts, worker, mark):
+    """The storage server's "a layer of memory was brought" lines on WORKER since MARK: (from this worker's disk,
+    from the pool, bytes from the pool), or None when unread."""
+    lines = hosts.said_since(worker, mark, "a layer of memory was brought")
+    if lines is None:
+        return None
+    here = sum(1 for line in lines if "this worker's disk" in line)
+    pool = [line for line in lines if "the pool" in line]
+    pool_bytes = sum(int(m.group(1)) for m in (re.search(r"bytes=(\d+)", line) for line in pool) if m)
+    return here, len(pool), pool_bytes
+
+
 # Inside a machine.
 FILES = ("find /bin /etc /lib /sbin /usr -xdev -type f 2>/dev/null | sort | xargs cat 2>/dev/null | sha256sum | "
          "cut -c1-64")
@@ -516,8 +584,8 @@ class Run:
         self.given = {m["name"]: int(m.get("memoryGiven") or 0) for m in groups[self.arch]}
         self.nodes_at = sorted({address(n.get("at")) for n in (nodes.get("members") or []) +
                                 (nodes.get("controls") or []) if address(n.get("at"))})
-        self.hosts = Hosts([m for ms in groups.values() for m in ms])
-        self.block = HAND and all(self.hosts.reached(w) for w in self.workers)
+        self.hosts = Hosts(stage, [m for ms in groups.values() for m in ms])
+        self.block = HAND and bool(os.environ.get("PIN_SSH")) and all(self.hosts.reached(w) for w in self.workers)
         stage.notes.append(f"{len(self.workers)} {self.arch} worker(s)"
                            + (f"; other architectures: {', '.join(f'{a} {len(w)}' for a, w in self.others.items())}"
                               if self.others else "")
@@ -556,13 +624,15 @@ class Run:
         time.sleep(SAID_EVERY)
         grew = [after - before[w] for w in self.workers
                 if (after := disk_used(s, w)) is not None and before[w] is not None]
-        s.figure("pin_disk_used_grew_mib", mib(max(grew)) if grew else None, "MiB", "lower")
+        s.figure("pin_whole_mib", mib(max(grew)) if grew else None, "MiB", "lower")
         if seconds is None:
             raise nightly.Failed("the pinned disk is not whole on every worker")
 
         target = self.workers[-1]
-        plain, _, unpinned_s = self.machine(self.plain_image, target, "nightly-pin-plain", *IDLE)
-        pinned, _, pinned_s = self.machine(self.pinned_image, target, "nightly-pin-pinned", *IDLE)
+        mark = self.hosts.mark(target)
+        plain, plain_copy, unpinned_s = self.machine(self.plain_image, target, "nightly-pin-plain", *IDLE)
+        mark_pinned = self.hosts.mark(target)
+        pinned, pinned_copy, pinned_s = self.machine(self.pinned_image, target, "nightly-pin-pinned", *IDLE)
         if unpinned_s is None or pinned_s is None:
             raise nightly.Failed(f"a machine on {target} did not answer: pinned {pinned_s}, not pinned {unpinned_s}")
         s.figure("start_unpinned_seconds", unpinned_s, "s", "lower")
@@ -572,6 +642,14 @@ class Run:
                 f"{pinned_s:.2f} s pinned, {unpinned_s:.2f} s not pinned, on {target}")
         self.files = files_sum(s, pinned)
         s.check("the pinned machine reads its image's files", self.files is not None, self.files or "no checksum")
+        for machine in (plain, pinned):
+            stop(s, machine)
+        fetched, said = counted(self.hosts, target, mark_pinned, pinned_copy)
+        plain_fetched, _ = counted(self.hosts, target, mark, plain_copy)
+        s.figure("start_pinned_fetched_mib", mib(fetched), "MiB", "lower")
+        s.figure("start_unpinned_fetched_mib", mib(plain_fetched), "MiB", "lower")
+        s.check("the pinned start read nothing of the disk's layers from the pool", fetched == 0,
+                f"{mib(fetched)} MiB fetched over {said} layer(s)" if fetched is not None else said)
         for machine in (plain, pinned):
             s.remove("machine", machine)
 
@@ -687,11 +765,28 @@ class Run:
         woken = {}
         for which, point in (("pinned", self.pinned_point), ("plain", self.plain_point)):
             copy = made_disk(s, "copy", boot_of(s, point), "--name", f"nightly-pin-{which}-woken-boot")
+            mark = self.hosts.mark(other)
             machine, seconds = started(s, copy, "--point", point, "--name", f"nightly-pin-{which}-woken",
                                        "--on", other)
-            woken[which] = (seconds, wrong(s, machine))
+            brought = memory_brought(self.hosts, other, mark)
+            bad_here = wrong(s, machine)
+            stop(s, machine)
+            disk_fetched, _ = counted(self.hosts, other, mark, copy)
+            woken[which] = (seconds, bad_here, brought, disk_fetched)
             s.remove("machine", machine)
-        (pinned_s, bad), (plain_s, plain_bad) = woken["pinned"], woken["plain"]
+        (pinned_s, bad, brought, disk_fetched), (plain_s, plain_bad, plain_brought, plain_disk) = (
+            woken["pinned"], woken["plain"])
+        if brought is None or disk_fetched is None:
+            s.check("the pinned point's wake fetched nothing from the pool", False,
+                    f"the storage server's log on {other} is not read")
+        else:
+            here, pool, pool_bytes = brought
+            s.figure("wake_pinned_fetched_mib", mib(pool_bytes + disk_fetched), "MiB", "lower")
+            s.check("the pinned point's wake fetched nothing from the pool", here >= 1 and pool == 0
+                    and disk_fetched == 0, f"memory brought {here} time(s) from this worker's disk, {pool} from the "
+                                           f"pool; {mib(disk_fetched)} MiB of disk chunks fetched")
+        if plain_brought is not None and plain_disk is not None:
+            s.figure("wake_unpinned_fetched_mib", mib(plain_brought[2] + plain_disk), "MiB", "lower")
         s.figure("wake_pinned_seconds", pinned_s, "s", "lower")
         s.figure("wake_unpinned_seconds", plain_s, "s", "lower")
         s.figure("pattern_mib_wrong", bad + plain_bad, "MiB", "lower")
@@ -758,7 +853,8 @@ class Run:
             if not theirs:
                 eligible.append(worker)
         if not eligible:
-            why = ("no worker's host is reached (PIN_SSH)" if not any(self.hosts.reached(w) for w in self.workers)
+            reached = any(self.hosts.reached(w) for w in self.workers)
+            why = ("no worker's host is reached (PIN_SSH or --aws)" if not reached
                    else "every worker holds a machine that is not the run's own")
             s.notes.append(f"The copies were not proved across a restart: {why} (the last stage's rule).")
             s.say(f"the restart is skipped: {why}")
@@ -795,9 +891,69 @@ class Run:
             return
         again = sum(size for path, (inode, mtime, size) in after.items()
                     if before.get(path, (None, None, 0))[:2] != (inode, mtime))
-        s.figure("repin_rewritten_mib", mib(again), "MiB", "lower")
+        s.figure("repin_fetched_mib", mib(again), "MiB", "lower")
         s.check("the copies were kept across the restart, almost nothing written again", again <= 4 * MIB,
                 f"{len(before)} copies before, {len(after)} after, {mib(again)} MiB written again")
+        if self.block:
+            self.storage_restart(worker, held)
+
+    def storage_restart(self, worker, held):
+        """4b, by hand only: WORKER's storage server started again with no machine on the worker; the pins whole
+        there again from what they kept, then a machine from the pinned disk starts with the pool out of reach."""
+        s = self.stage
+        on = [m.get("id") for m in s.listed("machine") if worker in (m.get("on"), m.get("moving"))]
+        status, out, _ = self.hosts.run(worker, "systemctl show -p LoadState --value virtax-storage.service")
+        why = (f"machines are on {worker}: {' '.join(on)}" if on else
+               None if status == 0 and out.strip() == "loaded" else f"{worker} has no virtax-storage unit")
+        if why:
+            s.notes.append(f"The storage server was not restarted: {why}.")
+            return
+        before = self.hosts.copies(worker)
+        s.say(f"restarting virtax-storage on {worker}, no machine on it")
+        began = time.monotonic()
+        status, _, err = self.hosts.run(worker, "sudo -n systemctl restart virtax-storage", timeout=120)
+        s.check("the worker's storage server is started again", status == 0, err.strip()[:300])
+        if status != 0:
+            return
+        whole = None
+        time.sleep(SAID_EVERY)
+        while time.monotonic() - began < min(600, max(60, s.left() - 180)):
+            member = next((m for m in members(s).get("members") or [] if m.get("name") == worker), {})
+            if member.get("health") == "alive" and all(worker in pinned_on(s, k, i) for k, i in held):
+                whole = time.monotonic() - began
+                break
+            time.sleep(POLL)
+        s.figure("storage_repin_seconds", whole, "s", "lower")
+        s.check("the pins are whole again after the storage server's restart", whole is not None,
+                f"{whole:.1f} s" if whole is not None else "not within the wait")
+        after = self.hosts.copies(worker)
+        if before is not None and after is not None:
+            again = sum(size for path, (inode, mtime, size) in after.items()
+                        if before.get(path, (None, None, 0))[:2] != (inode, mtime))
+            s.figure("storage_repin_fetched_mib", mib(again), "MiB", "lower")
+            s.check("the copies were kept across the storage server's restart", again <= 4 * MIB,
+                    f"{len(before)} copies before, {len(after)} after, {mib(again)} MiB written again")
+        if whole is None:
+            return
+        copy = made_disk(s, "copy", self.pinned_image, "--name", "nightly-pin-restarted-boot")
+        mark, worker_mark = self.hosts.mark(worker), self.hosts.mark(worker, "worker")
+        files = None
+        with Block(self, worker) as block:
+            machine, seconds = timed_machine(s, copy, "--name", "nightly-pin-restarted", "--on", worker, *IDLE,
+                                             patience=block.left() - 12)
+            if seconds is not None:
+                files = files_sum(s, machine, timeout=block.left())
+        s.figure("start_after_storage_restart_seconds", seconds, "s", "lower")
+        stood = seconds is not None and files == self.files
+        s.check("after the storage server's restart the pinned disk starts with the pool out of reach", stood,
+                f"on {worker}: answered in {seconds and round(seconds, 2)} s, checksum "
+                f"{'the same' if files == self.files else files or 'not read'}")
+        if not stood:
+            s.notes.append(f"After its storage server's restart, with the pool out of reach, the pinned start did "
+                           f"not stand on {worker}; its storage server said: {self.waits(worker, mark)}")
+        if answers_within(s, machine, WAIT) is not None:
+            self.after_block(worker, machine, worker_mark)
+        s.remove("machine", machine)
 
     def unpin(self):
         s = self.stage
@@ -888,7 +1044,7 @@ def unpin_labelled(stage):
 def cleanup(stage):
     """By hand there is no staging cleanup: any block lifted, the run's pins, then what its label names."""
     if HAND:
-        hosts = Hosts([])
+        hosts = Hosts(stage, [])
         for name in hosts.dest:
             hosts.run(name, f"sudo -n sh -c {shlex.quote(UNBLOCK)}", timeout=30)
     unpin_labelled(stage)
