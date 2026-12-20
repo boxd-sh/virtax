@@ -183,6 +183,10 @@ struct Piece {
     changed_from: usize,
     /// Its next put is of the whole piece, not an append.
     whole_next: bool,
+    /// An append of it failed past the volume's patience and may have landed
+    /// all the same: its next append is asked again from `put_len`, the
+    /// store settling what it holds of it, and nothing is put whole for it.
+    landed_maybe: bool,
     /// Written since its last put began.
     dirty: bool,
     putting: bool,
@@ -1048,6 +1052,7 @@ impl Inner {
             put_len,
             changed_from: usize::MAX,
             whole_next: false,
+            landed_maybe: false,
             dirty: false,
             putting: false,
             sent: None,
@@ -1126,12 +1131,15 @@ impl Inner {
             }
         };
         state.putting += 1;
+        // An append that failed may have landed: this one, from the same
+        // place, is asked as one that may have been taken.
+        let maybe_taken = append.is_some() && piece.landed_maybe;
         Some(Put {
             id,
             data,
             condition,
             append,
-            maybe_taken: false,
+            maybe_taken,
             rounds: 0,
             lost: false,
             held: false,
@@ -1320,6 +1328,7 @@ impl Inner {
         let (clean, refusal) = match written {
             Ok(etag) => {
                 piece.etag = Some(etag);
+                piece.landed_maybe = false;
                 piece.put_len = match put.append {
                     Some(offset) => offset as usize - HEADER + put.data.len(),
                     None => put.data.len() - HEADER,
@@ -1344,6 +1353,18 @@ impl Inner {
                             "the bucket refused to write {key} again: another worker wrote it since this one did, so this one writes no more of it"
                         ),
                     )),
+                )
+            }
+            // An append not answered in time may have landed: the next is
+            // asked again from where the bucket last said it ends, and
+            // settled by what is there, so that bytes already answered safe
+            // are never put whole again for it.
+            Err(failure) if put.append.is_some() => {
+                piece.dirty = true;
+                piece.landed_maybe = true;
+                (
+                    false,
+                    Some((false, format!("the bucket did not take {key}: {failure}"))),
                 )
             }
             Err(failure) => {

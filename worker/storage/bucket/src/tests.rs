@@ -778,13 +778,25 @@ fn an_append_asked_again_after_an_answer_lost_is_taken_if_it_is_there() {
     );
     assert_eq!(
         append(3, b"def", Tried::Again),
-        Ok(taken),
+        Ok(taken.clone()),
         "its own earlier try, taken"
     );
     assert_eq!(
         append(3, b"xyz", Tried::Again),
         Err(Failure::Refused),
         "other bytes there"
+    );
+    let grown = append(3, b"defgh", Tried::Again).expect("the rest appended");
+    assert_ne!(grown, taken, "a new writing of it");
+    assert_eq!(
+        objects.get("k").as_deref(),
+        Some(&b"abcdefgh"[..]),
+        "its earlier try's bytes held once, the rest after them"
+    );
+    assert_eq!(
+        append(3, b"dxxxxxxx", Tried::Again),
+        Err(Failure::Refused),
+        "a first byte that is there but others that are not"
     );
 }
 
@@ -1846,4 +1858,80 @@ fn a_segment_said_to_be_of_a_shape_is_put_in_it_until_its_life_here_ends() {
         Some(&(String::from("cluster/pool-a/00000001/00"), Shape::Grows)),
         "given back and granted afresh, it grows until said again"
     );
+}
+
+/// A pool on an appending store whose requests are answered within
+/// `patience`, its writes counted whole or appended.
+fn impatient_pool(objects: &Arc<MemoryObjects>) -> (BucketPool, Arc<Asking>) {
+    let asking = Asking::new(objects, true);
+    let pool = BucketPool::new(
+        Arc::clone(&asking) as Arc<dyn Objects>,
+        Settings {
+            request: Duration::from_millis(300),
+            patience: Duration::from_secs(1),
+            ..Settings::new("cluster/pool-a", 4 * SEGMENT, SEGMENT)
+        },
+    );
+    (pool, asking)
+}
+
+/// An append the store took but whose answer was lost, and then could not
+/// be asked again within the volume's patience, fails its flush. The next
+/// flush appends again from where the bucket last said the tail ends, as
+/// one that may have been taken: the store settles what it holds, and the
+/// rest goes on after it. The tail holds each byte once, and nothing of it
+/// is put whole again.
+#[test]
+fn an_append_lost_past_the_patience_is_settled_by_the_next_flush_not_put_whole() {
+    let objects = Arc::new(MemoryObjects::appending());
+    let (pool, asking) = impatient_pool(&objects);
+    pool.write(0, &pattern(1, 8192)).expect("written");
+    pool.flush().expect("put whole, first");
+    pool.write(8192, &pattern(2, 8192)).expect("written");
+    objects.take_and_answer_late(1);
+    let breaking = {
+        let objects = Arc::clone(&objects);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            objects.set_broken(true);
+        })
+    };
+    assert!(pool.flush().is_err(), "the append was not answered in time");
+    breaking.join().expect("broken");
+    assert_eq!(objects.appended(), 1, "the store took it all the same");
+    objects.set_broken(false);
+    pool.write(16384, &pattern(3, 8192)).expect("written");
+    pool.flush().expect("settled and the rest appended");
+    let mut expected = pattern(1, 8192);
+    expected.extend_from_slice(&pattern(2, 8192));
+    expected.extend_from_slice(&pattern(3, 8192));
+    assert_eq!(
+        differs(&objects.piece(TAIL).expect("the tail"), &expected),
+        None
+    );
+    assert_eq!(asking.asked().len(), 1, "put whole only at first");
+}
+
+/// The same where the append never reached the store: the next flush
+/// appends it and the rest from where the tail ends, nothing put whole.
+#[test]
+fn an_append_that_never_landed_is_appended_by_the_next_flush_not_put_whole() {
+    let objects = Arc::new(MemoryObjects::appending());
+    let (pool, asking) = impatient_pool(&objects);
+    pool.write(0, &pattern(1, 8192)).expect("written");
+    pool.flush().expect("put whole, first");
+    pool.write(8192, &pattern(2, 8192)).expect("written");
+    objects.set_broken(true);
+    assert!(pool.flush().is_err(), "the store out of reach");
+    objects.set_broken(false);
+    pool.write(16384, &pattern(3, 8192)).expect("written");
+    pool.flush().expect("appended");
+    let mut expected = pattern(1, 8192);
+    expected.extend_from_slice(&pattern(2, 8192));
+    expected.extend_from_slice(&pattern(3, 8192));
+    assert_eq!(
+        differs(&objects.piece(TAIL).expect("the tail"), &expected),
+        None
+    );
+    assert_eq!(asking.asked().len(), 1, "put whole only at first");
 }

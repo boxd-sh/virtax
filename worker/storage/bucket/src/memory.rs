@@ -555,6 +555,39 @@ impl Objects for MemoryObjects {
                 }
                 _ => None,
             };
+            // Asked again, an object that ends within this append, its bytes
+            // from `offset` the first of these: an earlier try of it landed
+            // in part, or a shorter one landed whole. The rest goes on from
+            // where the object ends.
+            let rest = match (tried, &held) {
+                (Tried::Again, Some((there, _)))
+                    if taken_before.is_none()
+                        && size > offset
+                        && size < offset + data.len() as u64
+                        && there[usize::try_from(offset).unwrap_or(usize::MAX)..]
+                            == data[..usize::try_from(size - offset).unwrap_or(usize::MAX)] =>
+                {
+                    Some(data.slice(usize::try_from(size - offset).unwrap_or(usize::MAX)..))
+                }
+                _ => None,
+            };
+            if let Some(rest) = rest {
+                let mut joined = held.map(|(bytes, _)| bytes.to_vec()).unwrap_or_default();
+                joined.extend_from_slice(&rest);
+                let etag = ETag(format!(
+                    "\"{}\"",
+                    self.writings.fetch_add(1, Ordering::Relaxed)
+                ));
+                kept.insert(key.to_owned(), (bytes::Bytes::from(joined), etag.clone()));
+                self.appended.fetch_add(1, Ordering::Relaxed);
+                drop(kept);
+                return self.later(by, move |in_time| {
+                    done(match in_time {
+                        true => Ok(etag),
+                        false => Err(Failure::Late),
+                    });
+                });
+            }
             if !(allowed && size == offset) {
                 let answer = taken_before.ok_or(Failure::Refused);
                 drop(kept);
