@@ -3,6 +3,9 @@ use super::*;
 const SEGMENT: u64 = 4 * MIB;
 const KEPT: usize = 8;
 const DISK: u64 = 8 * MIB;
+/// What the worker keeps for what is new once room from outside came: a
+/// reserve a loan comes from.
+const RESERVE_ONCE_ROOM_CAME: usize = 2;
 /// How long a test here may take before its watch says the layer's state
 /// and last decisions about room, and the test binary exits: no wait of a
 /// test that stops can hang the suite.
@@ -279,7 +282,8 @@ fn at_the_reserve_slowed(cleaned: bool, paced: bool, slowed: Duration, outside: 
         }
         assert!(
             since.elapsed() < Duration::from_secs(120),
-            "the layer drains and gives back by itself, or the guest ends: {now:?}"
+            "the layer drains and gives back by itself, or the guest ends: {now:?}\nits last decisions about room:\n{}",
+            source.traced(&LayerName::from("v-0")).join("\n")
         );
         thread::sleep(Duration::from_millis(50));
     };
@@ -512,7 +516,7 @@ fn a_write_waiting_where_the_layer_holds_more_than_its_room_waits_and_nothing_sp
     fill_to(&place, KEPT);
     // Waits until the layer holds still with a write waiting: as long as a
     // loaded host takes, failing only on a layer that moves on end.
-    let mut moving = Moving::new();
+    let mut moving = Moving::traced(&source, "v-0");
     let mut still: Option<(virtax_storage::engine::LogStats, Instant)> = None;
     let held = loop {
         let now = stats(&source, "v-0");
@@ -533,7 +537,7 @@ fn a_write_waiting_where_the_layer_holds_more_than_its_room_waits_and_nothing_sp
             break now;
         }
         if same {
-            moving = Moving::new();
+            moving = Moving::traced(&source, "v-0");
         } else {
             moving.goes_on("the layer coming to hold still", &now);
         }
@@ -561,11 +565,15 @@ fn a_write_waiting_where_the_layer_holds_more_than_its_room_waits_and_nothing_sp
             .contains(&volume),
         "the engine says the volume waits"
     );
-    // Room from outside, enough for all it will hold: every other layer's
-    // segment, and nothing kept for what is new.
+    // Room from outside: every other layer's segment, with a reserve still
+    // kept for what is new, as a worker always keeps one: what the layer is
+    // lent comes from it. With none kept, a layer whose log outruns its
+    // checkpoints can be granted the whole pool, and then nothing can be
+    // lent the tail whose push the checkpoint that gives room back waits
+    // for.
     hand_back(&place, usize::MAX);
-    place.record.state.lock().expect("record").kept = 0;
-    let mut moving = Moving::new();
+    place.record.state.lock().expect("record").kept = RESERVE_ONCE_ROOM_CAME;
+    let mut moving = Moving::traced(&source, "v-0");
     while !writing.is_finished() {
         let now = stats(&source, "v-0");
         moving.goes_on("the guest's writes once room came", &now);
@@ -685,7 +693,7 @@ fn a_tail_longer_than_every_return_at_the_reserve_begins_nothing_and_nothing_spi
         );
     }
     hand_back(&place, usize::MAX);
-    place.record.state.lock().expect("record").kept = 0;
+    place.record.state.lock().expect("record").kept = RESERVE_ONCE_ROOM_CAME;
     let mut moving = Moving::new();
     while !writing.is_finished() {
         let now = stats(&source, "v-0");
@@ -2069,7 +2077,19 @@ fn a_quiet_layer_that_cannot_make_its_own_room_holds_still_and_reads_nothing() {
         ..
     } = quiet_layer("a quiet layer that cannot make its own room", false);
     source.hold_cleaning(false);
-    // What fits the tail's room is copied; then the end holds.
+    // What fits the tail's room is copied, the copy that would begin a
+    // segment is refused; then the end holds. On a loaded host the copies
+    // may come seconds after the cleaner chose what to empty: the end held
+    // for a while does not say they were tried.
+    let refused = || {
+        source
+            .traced(&LayerName::from("v-0"))
+            .iter()
+            .filter_map(|line| line.split(" copy ").nth(1))
+            .filter_map(|copy| copy.split(" begins ").nth(1))
+            .filter_map(|begun| begun.split(' ').next())
+            .any(|begun| begun.parse::<u64>().is_ok_and(|begun| begun > 0))
+    };
     let mut moving = Moving::traced(&source, "v-0");
     let mut still: Option<(u64, Instant)> = None;
     loop {
@@ -2077,7 +2097,7 @@ fn a_quiet_layer_that_cannot_make_its_own_room_holds_still_and_reads_nothing() {
         assert!(now.pushed < now.end, "it cannot push all: {now:?}");
         match still {
             Some((end, since)) if end == now.end => {
-                if since.elapsed() > Duration::from_secs(1) {
+                if since.elapsed() > Duration::from_secs(1) && refused() {
                     break;
                 }
             }
