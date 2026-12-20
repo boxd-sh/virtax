@@ -208,7 +208,7 @@ impl Shared {
         if self.is_stopped() {
             return;
         }
-        self.give_back_later();
+        let _ = self.give_back_later();
         let told = match told {
             Told::GivenBack { layer, segments } => {
                 let kept = self.pools.give_back(&segments);
@@ -227,6 +227,14 @@ impl Shared {
         self.cluster.tell(told);
     }
 
+    #[cfg(feature = "testing")]
+    pub fn kept_back(&self) -> usize {
+        self.given_back_later
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
     fn keep_for_later(&self, layer: &AnyLayer, kept: Vec<(PoolName, u64)>) {
         if kept.is_empty() {
             return;
@@ -238,8 +246,9 @@ impl Shared {
             .extend(kept.into_iter().map(|segment| (layer.clone(), segment)));
     }
 
-    /// Gives back what was kept for a write still on its way, now let go of.
-    fn give_back_later(&self) {
+    /// Gives back what was kept for a write still on its way, now let go of:
+    /// whether anything was.
+    pub(super) fn give_back_later(&self) -> bool {
         let waiting = std::mem::take(
             &mut *self
                 .given_back_later
@@ -261,9 +270,11 @@ impl Shared {
                 None => done.push((layer, vec![segment])),
             }
         }
+        let handed = !done.is_empty();
         for (layer, segments) in done {
             self.cluster.tell(Told::GivenBack { layer, segments });
         }
+        handed
     }
 
     /// Says that a local copy may have become droppable, once the state that
@@ -307,13 +318,27 @@ impl Shared {
     /// by this worker alone, once, and sealed. Its pool is told it is fresh
     /// when it is taken ([`super::place::Pools::take`]), as any grant's is.
     pub fn segment_written_once(&self, layer: AnyLayer) -> Result<Segment, Asking<PoolFull>> {
+        self.segment(layer)
+    }
+
+    /// A segment for `layer`, asked of the cluster once what was kept back
+    /// for a write on its way and has landed since is given back: a place
+    /// kept back goes back as a layer next asks for one, told or not.
+    pub fn segment(&self, layer: AnyLayer) -> Result<Segment, Asking<PoolFull>> {
+        let _ = self.give_back_later();
         self.cluster.segment(layer)
+    }
+
+    /// A loan for `layer`, asked as [`Self::segment`] is.
+    pub fn lend(&self, layer: AnyLayer, count: u32, returns: u32) -> Vec<Segment> {
+        let _ = self.give_back_later();
+        self.cluster.lend(layer, count, returns)
     }
 
     pub fn segment_waiting(&self, layer: &AnyLayer) -> Result<Segment, EngineError> {
         let mut wait = Duration::from_millis(50);
         loop {
-            match self.cluster.segment(layer.clone()) {
+            match self.segment(layer.clone()) {
                 Ok(segment) => return Ok(segment),
                 Err(Asking::No(PoolFull)) => {
                     tracing::warn!(%layer, "the pool has no free segment; asking again")

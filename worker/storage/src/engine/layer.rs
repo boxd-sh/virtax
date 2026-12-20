@@ -2818,7 +2818,7 @@ fn write_checkpoint(
     // does not hold only when the map outgrows a segment.
     let other = 1 - slot;
     if !layer.checkpoints().places[usize::from(other)].contains_key(&0)
-        && let Ok(segment) = shared.cluster.segment(any.clone())
+        && let Ok(segment) = shared.segment(any.clone())
         && let Ok(place) = taken(
             shared,
             &layer.name,
@@ -3065,7 +3065,7 @@ fn segment_for(
     layer: &Arc<Layer>,
     any: &AnyLayer,
 ) -> Result<Segment, EngineError> {
-    if let Ok(segment) = shared.cluster.segment(any.clone()) {
+    if let Ok(segment) = shared.segment(any.clone()) {
         return Ok(segment);
     }
     // The pool is short: what is kept for a follower goes first, and its
@@ -3076,7 +3076,7 @@ fn segment_for(
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         tracing::info!(layer = %layer.name, "the pool has no free segment: the log kept for a follower is given back");
         give_back(shared, layer);
-        if let Ok(segment) = shared.cluster.segment(any.clone()) {
+        if let Ok(segment) = shared.segment(any.clone()) {
             return Ok(segment);
         }
     }
@@ -3660,7 +3660,7 @@ fn log_place(
     let any = AnyLayer::Disk(layer.name.clone());
     let mut wait = Duration::from_millis(50);
     let segment = loop {
-        match shared.cluster.segment(any.clone()) {
+        match shared.segment(any.clone()) {
             Ok(segment) => break segment,
             // A question not answered is not a short pool: asked again.
             Err(super::cluster::Asking::Unanswered(why)) => {
@@ -3837,7 +3837,7 @@ fn checkpoint_segment(
     layer: &Layer,
     any: &AnyLayer,
 ) -> Result<Segment, EngineError> {
-    if let Ok(segment) = shared.cluster.segment(any.clone()) {
+    if let Ok(segment) = shared.segment(any.clone()) {
         return Ok(segment);
     }
     layer
@@ -3846,7 +3846,7 @@ fn checkpoint_segment(
     let returns = layer.unreached_below_pushed();
     let owed = layer.owed.load(std::sync::atomic::Ordering::Acquire);
     if owed < returns {
-        let mut lent = shared.cluster.lend(
+        let mut lent = shared.lend(
             any.clone(),
             1,
             u32::try_from(returns - owed).unwrap_or(u32::MAX),
@@ -3943,7 +3943,7 @@ fn borrow(shared: &Shared, layer: &Layer, ordinal: u32) -> Result<Option<PoolPla
         return Ok(None);
     }
     let any = AnyLayer::Disk(layer.name.clone());
-    let lent = shared.cluster.lend(any.clone(), count, returns);
+    let lent = shared.lend(any.clone(), count, returns);
     layer.trace(|| format!("lend {wanted:?} on {returns} returns: lent {}", lent.len()));
     if lent.len() != wanted.len() {
         // Lent nothing though the layer gives back enough: the pool had too
@@ -3991,6 +3991,16 @@ fn room_for_waiting(shared: &Shared, layer: &Layer) {
     if wanted == 0 {
         return;
     }
+    // A place kept back for a put on its way, given back now that it has
+    // landed, is room in the pool: asked for at once, not after the backoff
+    // the pool's refusals ran up.
+    if shared.give_back_later() {
+        *layer
+            .room_asked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            (Instant::now(), ROOM_ASKED_FIRST);
+    }
     let first = {
         let log = layer.log();
         if log.phase != Phase::Live || log.released || log.dropped {
@@ -4018,7 +4028,7 @@ fn room_for_waiting(shared: &Shared, layer: &Layer) {
             continue;
         }
         layer.trace(|| format!("room for the waiting write asked for {ordinal}"));
-        let Ok(segment) = shared.cluster.segment(any.clone()) else {
+        let Ok(segment) = shared.segment(any.clone()) else {
             let mut asked = layer
                 .room_asked
                 .lock()
