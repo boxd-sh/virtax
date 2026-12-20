@@ -2281,8 +2281,30 @@ fn a_frozen_layer_left_unfinished_is_finished_after_a_restart() {
         let engine = place.worker("worker-0");
         let disk = engine.warm(&VolumeName::from("v")).expect("warm");
         scribble(&mut model, &disk, 21, 400);
+        // All pushed before the pool breaks, the log within its bound (what
+        // it holds given back as far as its checkpoints reach): a broken pool takes no checkpoint and
+        // gives nothing back, so a log over its bound at the break stays
+        // over it, and each write after waits that bound's longest (10 s)
+        // before it goes on. Through a slower pool the log was at times
+        // still over it here, and the test took 100 writes of 10 s each. The
+        // layer is still left unfinished by what the broken pool cannot take.
+        settle(&engine);
+        let until = Instant::now() + Duration::from_secs(60);
+        loop {
+            let now = stats(&engine, "v-0");
+            if !now.throttled && now.pushed == now.end {
+                break;
+            }
+            assert!(
+                Instant::now() < until,
+                "the log within its bound, all pushed: {now:?}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
         place.set_broken(true);
-        scribble(&mut model, &disk, 22, 100);
+        // A few writes the broken pool cannot take: enough to leave the
+        // layer unfinished, too few to bring its log over its bound.
+        scribble(&mut model, &disk, 22, 5);
         engine
             .freeze(&VolumeName::from("v"), LayerName::from("v-1"))
             .expect("freeze");
