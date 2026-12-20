@@ -136,5 +136,58 @@ if not guarded:
     print(f"  exit {ran.returncode}, stdout {ran.stdout!r}, stderr {ran.stderr!r}")
     failed += 1
 
+# A host script runs over ssh with its stdout and stderr the session's pipes, and ssh returns once every holder of
+# them has closed it. A program the script leaves running (started_as's) must hold none of them, nor anything the
+# guard opens: the session's reader sees its end within a moment of the script's end, the program still running.
+# started_as's setpriv, which needs root to change groups, is left out; what the program inherits is the same.
+import os
+import select
+import time
+
+made = subprocess.run(
+    ["bash", "-c", 'eval "$(sed -n \'/^shipped() {/,/^}/p;/^started_as() {/,/^}/p\' "$1")"; shipped started_as', "_", str(tool)],
+    capture_output=True,
+    text=True,
+)
+host_script = made.stdout.replace(
+    '/usr/bin/setpriv --reuid="$user" --regid="$group" --init-groups /usr/bin/setsid', "/usr/bin/setsid"
+)
+log = Path(os.environ.get("TMPDIR", "/tmp")) / f"rollout-shipped-test.{os.getpid()}.log"
+host_script += f"""
+envs=()
+args=(sleep 300)
+started_as "$(id -un)" / {log}
+echo "started $!"
+"""
+session = subprocess.Popen(["bash", "-s"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+session.stdin.write(host_script.encode())
+session.stdin.close()
+open_pipes = {session.stdout.fileno(): session.stdout, session.stderr.fileno(): session.stderr}
+said = b""
+deadline = time.monotonic() + 3
+while open_pipes and time.monotonic() < deadline:
+    ready, _, _ = select.select(list(open_pipes), [], [], 0.1)
+    for fd in ready:
+        chunk = os.read(fd, 4096)
+        if chunk:
+            said += chunk
+        else:
+            del open_pipes[fd]
+session.wait(timeout=5)
+standin = next((line.split()[1] for line in said.decode().splitlines() if line.startswith("started ")), None)
+running = standin is not None and Path(f"/proc/{standin}").exists()
+closed = not open_pipes
+if standin:
+    subprocess.run(["pkill", "-P", standin], capture_output=True)
+    subprocess.run(["kill", standin], capture_output=True)
+log.unlink(missing_ok=True)
+print(
+    ("ok" if closed and running else "FAIL")
+    + ": a program a host script starts through started_as leaves the session's pipes to close at the script's end"
+)
+if not (closed and running):
+    print(f"  pipes closed: {closed}; the stand-in still running: {running}; the script said {said.decode()!r}")
+    failed += 1
+
 print("FAIL" if failed else "PASS: every shipped list ships each function of the tool its functions call")
 sys.exit(1 if failed else 0)

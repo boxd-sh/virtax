@@ -7341,3 +7341,199 @@ fn a_checkpoint_slot_read_whole_twice_with_one_sequence_is_refused_naming_both()
     );
     engine.stop();
 }
+
+/// Volume `v`'s live layer v-0 written on worker-0 in distinct MiBs (every
+/// segment stays reached), settled with a checkpoint, worker-0 stopped and
+/// its local copy removed: the model, and segment 0's place with what the
+/// record had at it.
+fn written_then_left(place: &Place) -> (Model, (PoolName, u64), Use) {
+    let size = 32 * MIB;
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(size);
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&volume).expect("warm");
+    for at in 0..12u64 {
+        model.write(&disk, at * MIB, &pattern(at + 1, MIB as usize));
+    }
+    disk.flush().expect("a flush");
+    settle(&engine);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while engine
+        .log_stats(&LayerName::from("v-0"))
+        .is_none_or(|stats| stats.checkpoint == 0)
+    {
+        assert!(Instant::now() < deadline, "a checkpoint is written");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let (_, on, at) = engine
+        .log_places(&LayerName::from("v-0"))
+        .into_iter()
+        .find(|(ordinal, _, _)| *ordinal == 0)
+        .expect("segment 0 of the log has a place");
+    drop(disk);
+    engine.stop();
+    std::fs::remove_dir_all(place.dir.path().join("worker-0").join("layers"))
+        .expect("the local copy removed");
+    let usage = place
+        .record
+        .state
+        .lock()
+        .expect("record")
+        .segments
+        .iter()
+        .find(|segment| segment.on == on && segment.at == at)
+        .map(|segment| segment.usage.clone())
+        .expect("the place in the record");
+    (model, (on, at), usage)
+}
+
+/// Sets what the record has at `place`.
+fn record_at(place: &Place, at: &(PoolName, u64), usage: Use) {
+    let mut state = place.record.state.lock().expect("record");
+    for segment in &mut state.segments {
+        if segment.on == at.0 && segment.at == at.1 {
+            segment.usage = usage.clone();
+        }
+    }
+}
+
+/// A live layer whose newest checkpoint's map reaches a segment of its log
+/// that no place the cluster names for it holds, however often it is asked
+/// (a place given back from under it, as a take-over before #1731 could):
+/// its open is refused after asking again for a while, naming the segment,
+/// and does not leave a guest's read to find it gone.
+#[test]
+fn a_live_layer_whose_map_reaches_a_segment_with_no_place_is_refused_at_its_open() {
+    let place = Place::small();
+    let (_, lost, _) = written_then_left(&place);
+    record_at(&place, &lost, Use::Free);
+    let engine = place.worker("worker-0");
+    engine.asking_again_at_most(Duration::from_secs(2));
+    let asked = place.record.state.lock().expect("record").volume_asks;
+    match engine.warm(&VolumeName::from("v")) {
+        Err(EngineError::Unplaced { layer, segments }) => {
+            assert_eq!(layer, LayerName::from("v-0"));
+            assert_eq!(segments, vec![0], "the segment is named");
+        }
+        Ok(disk) => {
+            let mut whole = vec![0; MIB as usize];
+            panic!(
+                "the layer was opened, and a read finds what is gone only then: {:?}",
+                disk.read(0, &mut whole)
+            );
+        }
+        Err(other) => panic!("refused, but not for what it lacks: {other}"),
+    }
+    assert!(
+        place.record.state.lock().expect("record").volume_asks > asked + 1,
+        "the volume is asked again before the layer is refused"
+    );
+}
+
+/// The same layer when the place is only missing from the worker's first
+/// answer, as a view behind leaves it out: the open is tried again, the
+/// volume asked again, and the second answer names it: the layer opens and
+/// reads as written.
+#[test]
+fn a_live_layer_whose_segment_has_no_place_in_the_first_answer_opens_once_a_later_one_names_it() {
+    let place = Place::small();
+    let (model, lost, usage) = written_then_left(&place);
+    record_at(&place, &lost, Use::Free);
+    let engine = place.worker("worker-0");
+    engine.asking_again_at_most(Duration::from_secs(20));
+    let asked = place.record.state.lock().expect("record").volume_asks;
+    let giving = {
+        let state = Arc::clone(&place.record.state);
+        let lost = lost.clone();
+        thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while state.lock().expect("record").volume_asks == asked {
+                assert!(Instant::now() < deadline, "the volume is asked");
+                thread::sleep(Duration::from_millis(5));
+            }
+            let mut state = state.lock().expect("record");
+            for segment in &mut state.segments {
+                if segment.on == lost.0 && segment.at == lost.1 {
+                    segment.usage = usage.clone();
+                }
+            }
+        })
+    };
+    let disk = engine
+        .warm(&VolumeName::from("v"))
+        .expect("opened once the place is named");
+    giving.join().expect("the place given in a later answer");
+    assert!(
+        place.record.state.lock().expect("record").volume_asks > asked + 1,
+        "asked again"
+    );
+    model.check(&disk);
+}
+
+/// A whole frozen layer whose map reaches a segment of its log that no place
+/// the cluster names for it holds, as a view behind may answer: its open
+/// warns and goes on, and a read of what that segment holds fails. It never
+/// answers zeros for it.
+#[test]
+fn a_frozen_layer_whose_map_reaches_a_segment_with_no_place_fails_a_read_of_it_and_never_answers_zeros()
+ {
+    let place = Place::small();
+    let size = 32 * MIB;
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(size);
+    let lost = {
+        let engine = place.worker("worker-0");
+        let disk = engine.warm(&volume).expect("warm");
+        // Distinct MiBs, none written over: every segment stays reached.
+        for at in 0..12u64 {
+            model.write(&disk, at * MIB, &pattern(at + 1, MIB as usize));
+        }
+        disk.flush().expect("a flush");
+        engine
+            .freeze(&volume, LayerName::from("v-1"))
+            .expect("freeze");
+        place
+            .record
+            .put("v", size, &["v-0"], Some("v-1"), Some("worker-0"));
+        settle(&engine);
+        assert!(place.record.whole(&AnyLayer::Disk(LayerName::from("v-0"))));
+        let lost = engine
+            .log_places(&LayerName::from("v-0"))
+            .into_iter()
+            .find(|(ordinal, _, _)| *ordinal == 0)
+            .expect("segment 0 of the log has a place");
+        drop(disk);
+        engine.drop_volume(&volume).expect("drop");
+        engine.stop();
+        lost
+    };
+    // Segment 0's place no longer the layer's, as a view behind may say.
+    {
+        let mut state = place.record.state.lock().expect("record");
+        for segment in &mut state.segments {
+            if segment.on == lost.1 && segment.at == lost.2 {
+                segment.usage = Use::Free;
+            }
+        }
+    }
+    place
+        .record
+        .put("v", size, &["v-0"], Some("v-2"), Some("worker-1"));
+    let other = place.worker("worker-1");
+    let disk = other.warm(&volume).expect("the frozen layer opens, warned");
+    let mut read = vec![0; MIB as usize];
+    assert!(
+        disk.read(0, &mut read).is_err(),
+        "a read of what the segment with no place holds fails, and answers no zeros"
+    );
+    let mut further = vec![0; MIB as usize];
+    disk.read(8 * MIB, &mut further)
+        .expect("a read of what other segments hold");
+    assert!(further[..] == model.bytes[(8 * MIB) as usize..(9 * MIB) as usize]);
+}
