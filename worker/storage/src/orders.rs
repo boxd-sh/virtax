@@ -15,6 +15,10 @@ use crate::link::Link;
 use crate::memory::Module;
 use crate::wire::{self, Order};
 
+/// How often the places of an order to delete still running are said
+/// again to the worker: well within the bound it holds them by (600 s).
+const DELETING_SAID_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Subject {
     Volume(VolumeName),
@@ -393,12 +397,40 @@ impl Orders {
             // of its own, never one of the jobs'.
             Order::Delete(segments) => {
                 let (engine, link) = (Arc::clone(&self.engine), Arc::clone(&self.link));
-                let ended = segments.clone();
+                let ended: Vec<(PoolName, u64)> = segments
+                    .iter()
+                    .map(|(on, at, _)| (on.clone(), *at))
+                    .collect();
+                let told = ended.clone();
+                self.link.deleting(&ended);
                 if let Err(error) = std::thread::Builder::new()
                     .name(String::from("delete"))
                     .spawn(move || {
+                        // Said again while it runs, so that a worker holds
+                        // the places past its own bound on a store that
+                        // stalls.
+                        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        let saying = {
+                            let (link, done) = (Arc::clone(&link), Arc::clone(&done));
+                            std::thread::Builder::new()
+                                .name(String::from("deleting"))
+                                .spawn(move || {
+                                    let mut since = std::time::Instant::now();
+                                    while !done.load(std::sync::atomic::Ordering::Acquire) {
+                                        std::thread::sleep(std::time::Duration::from_millis(200));
+                                        if since.elapsed() >= DELETING_SAID_EVERY {
+                                            since = std::time::Instant::now();
+                                            link.still_deleting();
+                                        }
+                                    }
+                                })
+                        };
                         engine.delete_given_back(&segments);
-                        link.tell(Told::Deleted(segments));
+                        done.store(true, std::sync::atomic::Ordering::Release);
+                        if let Ok(saying) = saying {
+                            let _ = saying.join();
+                        }
+                        link.tell(Told::Deleted(told));
                     })
                 {
                     tracing::warn!(%error, "segments given back are not deleted: no thread for it");

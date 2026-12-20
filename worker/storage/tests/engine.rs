@@ -4324,9 +4324,12 @@ mod sent {
         fn held_by(&self, holds: virtax_storage::bucket::Holds) {
             self.inner.held_by(holds);
         }
-        fn delete(&self, at: u64, len: u64) -> Result<bool, PoolFailure> {
+        fn delete(&self, at: u64, len: u64, freed: Option<&str>) -> Result<bool, PoolFailure> {
             told(&self.node, "delete", at, len);
-            self.inner.delete(at, len)
+            self.inner.delete(at, len, freed)
+        }
+        fn owned_by(&self, at: u64, len: u64, owner: &str) {
+            self.inner.owned_by(at, len, owner);
         }
         fn read_then(&self, at: u64, len: usize, done: ReadDone) {
             self.inner.read_then(at, len, done)
@@ -7172,11 +7175,11 @@ fn a_segment_ordered_deleted_leaves_a_bucket_and_one_written_since_stays() {
     pool.flush().expect("flushed");
     let before = place.pool_snapshot();
     assert_eq!(
-        pool.delete(again, segment),
+        pool.delete(again, segment, None),
         Ok(false),
         "written to since: never deleted"
     );
-    engine.delete_given_back(&[(PoolName::from("pool-a"), gone)]);
+    engine.delete_given_back(&[(PoolName::from("pool-a"), gone, None)]);
     let mut read = vec![1; 4096];
     match &place.bucket {
         None => {

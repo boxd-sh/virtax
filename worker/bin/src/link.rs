@@ -136,8 +136,10 @@ pub enum Order {
         volumes: Vec<VolumeName>,
     },
     /// Lets go of the bytes of segments this worker gave back that no
-    /// worker reads any more, in pool volumes that said they do.
-    Delete(Vec<(PoolVolumeName, u64)>),
+    /// worker reads any more, in pool volumes that said they do; each with
+    /// the layer the cluster freed it of, where no give-back of this worker's
+    /// freed it, for the storage server to delete what it wrote for it.
+    Delete(Vec<(PoolVolumeName, u64, Option<AnyLayer>)>),
 }
 
 impl From<Order> for wire::Ordered {
@@ -241,10 +243,14 @@ fn ordered_wire(order: Order, trace: Option<virtax_program::TraceContext>) -> wi
             Order::Delete(segments) => O::Delete(wire::OrderDelete {
                 segments: segments
                     .into_iter()
-                    .map(|(on, at)| wire::Segment {
+                    .map(|(on, at, freed)| wire::Segment {
                         on: on.0,
                         at,
-                        r#use: None,
+                        r#use: freed.map(|layer| {
+                            wire::segment::Use::Sealed(wire::Sealed {
+                                layer: Some(wire_layer(&layer)),
+                            })
+                        }),
                     })
                     .collect(),
             }),
@@ -366,7 +372,13 @@ impl TryFrom<wire::Ordered> for Order {
                 delete
                     .segments
                     .into_iter()
-                    .map(|segment| (PoolVolumeName::from(segment.on), segment.at))
+                    .map(|segment| {
+                        let freed = match segment.r#use {
+                            Some(wire::segment::Use::Sealed(sealed)) => layer(sealed.layer),
+                            _ => None,
+                        };
+                        (PoolVolumeName::from(segment.on), segment.at, freed)
+                    })
                     .collect(),
             ),
         })
@@ -588,6 +600,13 @@ pub struct Hearing {
     /// The segments of orders to delete whose deletes the storage server
     /// told ended: none of their requests can land after it.
     deleted: Mutex<Vec<(PoolVolumeName, u64)>>,
+    /// The places held for deletes, shared with this worker's deletes and
+    /// its grants: what the storage server tells it is still deleting goes
+    /// in at once, before any question of its is answered.
+    held_for_deletes: Arc<Mutex<crate::state::Places>>,
+    /// The segments the storage server told it is still deleting, for this
+    /// worker's deletes to hold until each is told deleted.
+    deleting: Mutex<Vec<(PoolVolumeName, u64)>>,
 }
 
 /// The worker's own disk for local data, as the storage server last told it.
@@ -614,6 +633,8 @@ impl Default for Hearing {
             conversations: std::sync::atomic::AtomicU64::new(0),
             given_back: Mutex::default(),
             deleted: Mutex::default(),
+            held_for_deletes: Arc::default(),
+            deleting: Mutex::default(),
             written_here: Mutex::default(),
             last_local: Mutex::default(),
         }
@@ -782,6 +803,27 @@ impl Hearing {
         std::mem::take(
             &mut *self
                 .given_back
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    /// A hearing that puts what the storage server says it is still
+    /// deleting in `held_for_deletes`.
+    #[cfg(test)]
+    pub fn holding(held_for_deletes: Arc<Mutex<crate::state::Places>>) -> Self {
+        Self {
+            held_for_deletes,
+            ..Self::default()
+        }
+    }
+
+    /// The segments the storage server told it is still deleting since this
+    /// was last asked.
+    pub fn take_deleting(&self) -> Vec<(PoolVolumeName, u64)> {
+        std::mem::take(
+            &mut *self
+                .deleting
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         )
@@ -1077,9 +1119,24 @@ pub struct Link {
 }
 
 impl Link {
+    #[cfg(test)]
     pub fn open<C: Cluster>(at: PathBuf, cluster: Arc<C>) -> Self {
+        Self::open_holding(at, cluster, Arc::default())
+    }
+
+    /// As [`Self::open`], what the storage server says it is still deleting
+    /// put in `held_for_deletes` (this worker's places held for deletes) as
+    /// it is heard, before any of its questions is answered.
+    pub fn open_holding<C: Cluster>(
+        at: PathBuf,
+        cluster: Arc<C>,
+        held_for_deletes: Arc<Mutex<crate::state::Places>>,
+    ) -> Self {
         let (orders, waiting) = mpsc::unbounded_channel();
-        let heard = Arc::new(Hearing::default());
+        let heard = Arc::new(Hearing {
+            held_for_deletes,
+            ..Hearing::default()
+        });
         tokio::spawn(talk(at, cluster, waiting, heard.clone()));
         Self { orders, heard }
     }
@@ -1666,6 +1723,31 @@ async fn hear<C: Cluster>(
                         },
                     );
                 }),
+                T::Deleting(deleting) => {
+                    let segments: Vec<(PoolVolumeName, u64)> = deleting
+                        .segments
+                        .into_iter()
+                        .map(|segment| (PoolVolumeName::from(segment.on), segment.at))
+                        .collect();
+                    tracing::info!(
+                        segments = ?segments,
+                        "the storage server is still deleting these: held, granted to no one, until each is told deleted"
+                    );
+                    {
+                        let mut held = heard
+                            .held_for_deletes
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        for (on, at) in &segments {
+                            held.insert(on.clone(), *at);
+                        }
+                    }
+                    heard
+                        .deleting
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .extend(segments);
+                }
                 T::Deleted(deleted) => {
                     let segments: Vec<(PoolVolumeName, u64)> = deleted
                         .segments
@@ -1825,7 +1907,33 @@ async fn hear<C: Cluster>(
                                     _ => false,
                                 })
                             }
-                            Change::GivenBack { segments, .. } => heard.given_back_told(segments),
+                            Change::GivenBack {
+                                segments,
+                                layer,
+                                by,
+                            } => {
+                                // Deleted only where this give-back frees the
+                                // place: held, as this worker's view has it
+                                // (with its grants on their way), by this
+                                // worker for that layer. The record frees
+                                // nothing else (its give-back is checked by
+                                // layer), and a place given back late, after
+                                // it was freed around it and granted again,
+                                // is someone's.
+                                let wanted = wire_layer(layer);
+                                let (freeing, not): (Vec<_>, Vec<_>) =
+                                    segments.iter().cloned().partition(|(on, at)| {
+                                        at_place(cluster, on, *at).iter().any(|segment| {
+                                            matches!(&segment.r#use,
+                                                Some(wire::segment::Use::Held(held))
+                                                    if held.by == by.0 && held.layer.as_ref() == Some(&wanted))
+                                        })
+                                    });
+                                if !not.is_empty() {
+                                    tracing::info!(%layer, segments = ?not, "a give-back of places this worker's view does not hold for the layer: they are not deleted");
+                                }
+                                heard.given_back_told(&freeing);
+                            }
                             _ => {}
                         }
                         register_unless_known(cluster, heard, change);
@@ -2006,6 +2114,7 @@ fn change(told: wire::told::Told, node: &NodeName) -> Option<Change> {
         | T::Sizes(_)
         | T::Disk(_)
         | T::Deleted(_)
+        | T::Deleting(_)
         | T::Waiting(_)
         | T::Saving(_)
         | T::Released(_)

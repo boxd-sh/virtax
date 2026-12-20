@@ -66,6 +66,29 @@ async fn a_give_back_is_kept_for_deleting_only_in_a_pool_volume_that_said_it_del
             layer: None,
         }))
     };
+    // The view holds both places by this worker for v-0, as the record does
+    // before the give-back frees them.
+    let hold = || {
+        cluster
+            .change(|state| {
+                state.layers.insert(
+                    crate::names::LayerName::from("v-0"),
+                    crate::state::Layer {
+                        is: crate::state::LayerIs::Live { pushed: 0 },
+                        segments: ["bucket-a", "nvme-a"]
+                            .into_iter()
+                            .map(|on| crate::state::Placed {
+                                on: PoolVolumeName::from(on),
+                                at: 64 << 20,
+                                by: NodeName::from("worker-0"),
+                            })
+                            .collect(),
+                    },
+                );
+            })
+            .unwrap();
+    };
+    hold();
     hear(&cluster, &heard, both()).await;
     assert_eq!(heard.take_given_back(), Vec::new(), "nothing said yet");
     hear(
@@ -88,19 +111,54 @@ async fn a_give_back_is_kept_for_deleting_only_in_a_pool_volume_that_said_it_del
         })),
     )
     .await;
+    hold();
     hear(&cluster, &heard, both()).await;
     assert_eq!(
         heard.take_given_back(),
         vec![(PoolVolumeName::from("bucket-a"), 64 << 20)]
     );
     assert_eq!(heard.take_given_back(), Vec::new(), "taken once");
+    // Told late: the places were freed around the give-back and granted to
+    // another layer, which the view has there now. Nothing is kept for a
+    // delete: the give-back frees nothing.
+    cluster
+        .change(|state| {
+            state.layers.remove(&crate::names::LayerName::from("v-0"));
+            state.layers.insert(
+                crate::names::LayerName::from("w-0"),
+                crate::state::Layer {
+                    is: crate::state::LayerIs::Live { pushed: 0 },
+                    segments: vec![crate::state::Placed {
+                        on: PoolVolumeName::from("bucket-a"),
+                        at: 64 << 20,
+                        by: NodeName::from("worker-1"),
+                    }],
+                },
+            );
+        })
+        .unwrap();
+    hear(&cluster, &heard, both()).await;
+    assert_eq!(
+        heard.take_given_back(),
+        Vec::new(),
+        "a give-back of a place now another layer's is not deleted"
+    );
 }
 
 #[test]
 fn an_order_to_delete_names_each_segment_by_its_pool_volume_and_place() {
     let order = Order::Delete(vec![
-        (PoolVolumeName::from("bucket-a"), 64 << 20),
-        (PoolVolumeName::from("bucket-b"), 0),
+        (PoolVolumeName::from("bucket-a"), 64 << 20, None),
+        (
+            PoolVolumeName::from("bucket-b"),
+            0,
+            Some(AnyLayer::Disk("dsk_a-0".into())),
+        ),
+        (
+            PoolVolumeName::from("bucket-b"),
+            64 << 20,
+            Some(AnyLayer::Memory("point-a".into())),
+        ),
     ]);
     let wire = wire::Ordered::from(order.clone());
     assert_eq!(Order::try_from(wire).ok(), Some(order));

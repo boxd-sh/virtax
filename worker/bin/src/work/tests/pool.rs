@@ -34,6 +34,7 @@ use crate::state::{AnyLayer, PIECE, Stretch};
 
 mod answered;
 mod caught_up;
+mod deletes_held;
 mod held_back;
 mod maker_hooks;
 mod pile;

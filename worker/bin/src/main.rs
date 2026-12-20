@@ -1086,6 +1086,7 @@ async fn serve<C: cluster::Cluster>(
         ))
     };
     let held_by_deletes = Arc::<std::sync::Mutex<state::Places>>::default();
+    cluster.held_for_deletes(Arc::clone(&held_by_deletes));
     tokio::spawn(room::tend(
         cluster.clone(),
         Arc::clone(&held_by_deletes),
@@ -1149,7 +1150,7 @@ async fn serve<C: cluster::Cluster>(
         tokio::task::spawn_blocking(move || maker(&node, &own, pools.as_deref(), scratch, reach))
             .await??
     };
-    let link = link::Link::open(flags.link, cluster.clone());
+    let link = link::Link::open_holding(flags.link, cluster.clone(), Arc::clone(&held_by_deletes));
     let heard = link.heard.clone();
     let pinning = link.clone();
     let paths = config::Paths {

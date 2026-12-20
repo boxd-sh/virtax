@@ -376,3 +376,174 @@ fn a_late_put_of_a_layer_freed_under_its_writer_never_lands_over_the_layer_grant
     let _ = server.stop();
     let _ = maker.stop();
 }
+
+/// A layer the cluster freed with no give-back of this worker's, its places
+/// written by this very engine in this life: the delete that names it
+/// deletes them, and they read as nothing after.
+#[test]
+fn a_layer_freed_by_the_cluster_is_deleted_where_this_engine_wrote_it() {
+    let place = Place::small();
+    if place.on_the_file() {
+        return;
+    }
+    let maker = place.worker("worker-0");
+    let (first, _) = image(&place, "first", 131, 8 * MIB);
+    maker
+        .import(&LayerName::from("image-a"), &first)
+        .expect("the image's layer");
+    let layer = AnyLayer::Disk(LayerName::from("image-a"));
+    let places = freed(&place, &layer);
+    assert!(!places.is_empty());
+    let ordered: Vec<(PoolName, u64, Option<AnyLayer>)> = places
+        .iter()
+        .map(|(on, at)| (on.clone(), *at, Some(layer.clone())))
+        .collect();
+    maker.delete_given_back(&ordered);
+    for (_, at) in &places {
+        let mut read = vec![1; 4096];
+        place.pool_read(*at, &mut read);
+        assert!(
+            read.iter().all(|byte| *byte == 0),
+            "{at}: deleted, it reads as nothing"
+        );
+    }
+    maker.stop();
+}
+
+/// The same places granted again here to another image's layer, written
+/// before the delete naming the freed layer comes: the delete leaves them,
+/// and the new layer reads back as made.
+#[test]
+fn a_layer_freed_and_its_places_granted_again_is_not_deleted_over_the_new_writing() {
+    let place = Place::small();
+    if place.on_the_file() {
+        return;
+    }
+    let maker = place.worker("worker-0");
+    let (first, _) = image(&place, "first", 141, 8 * MIB);
+    maker
+        .import(&LayerName::from("image-a"), &first)
+        .expect("the first image's layer");
+    let layer = AnyLayer::Disk(LayerName::from("image-a"));
+    let places = freed(&place, &layer);
+    let (second, content) = image(&place, "second", 142, 8 * MIB);
+    maker
+        .import(&LayerName::from("image-b"), &second)
+        .expect("the second image's layer, at the same places");
+    let ordered: Vec<(PoolName, u64, Option<AnyLayer>)> = places
+        .iter()
+        .map(|(on, at)| (on.clone(), *at, Some(layer.clone())))
+        .collect();
+    maker.delete_given_back(&ordered);
+    reads_as(&place, "v", "image-b", &content);
+    maker.stop();
+}
+
+/// A place freed of a layer this engine wrote, its delete ordered, and
+/// granted on the same worker to an image being made by another engine
+/// (another instance of the pool over the same bucket) that writes it before
+/// the delete runs: the delete asks the record, finds the image there, and
+/// deletes nothing; the image reads back as made.
+#[test]
+fn a_delete_of_a_freed_place_granted_again_to_another_writer_here_deletes_nothing() {
+    let place = Place::small();
+    if place.on_the_file() {
+        return;
+    }
+    let server = place.worker("worker-0");
+    let (first, _) = image(&place, "first", 151, 8 * MIB);
+    server
+        .import(&LayerName::from("image-a"), &first)
+        .expect("the layer this engine writes");
+    let layer = AnyLayer::Disk(LayerName::from("image-a"));
+    let places = freed(&place, &layer);
+    let maker = place.worker("worker-0");
+    let (second, content) = image(&place, "second", 152, 8 * MIB);
+    maker
+        .import(&LayerName::from("image-m"), &second)
+        .expect("the image's layer, at the freed places, by another engine");
+    assert_eq!(
+        place
+            .record
+            .places_of(&AnyLayer::Disk(LayerName::from("image-m"))),
+        places,
+        "the same places"
+    );
+    let ordered: Vec<(PoolName, u64, Option<AnyLayer>)> = places
+        .iter()
+        .map(|(on, at)| (on.clone(), *at, Some(layer.clone())))
+        .collect();
+    server.delete_given_back(&ordered);
+    reads_as(&place, "v", "image-m", &content);
+    server.stop();
+    maker.stop();
+}
+
+/// A give-back told late: v's layer wrote place X here and its pool let X
+/// go; the record had freed X around it and granted it to w's layer on
+/// another worker, which wrote there. The delete of X as a told give-back
+/// then asks the record, finds w there, and deletes nothing; w reads back
+/// as written.
+#[test]
+fn a_give_back_told_late_after_its_place_was_granted_again_deletes_nothing() {
+    let place = Place::small();
+    if place.on_the_file() {
+        return;
+    }
+    place
+        .record
+        .put("v", 8 * MIB, &[], Some("v-0"), Some("worker-0"));
+    let pool = place.base();
+    let server = place.worker_on("worker-0", Arc::clone(&pool));
+    let v = server.warm(&VolumeName::from("v")).expect("warm v");
+    v.write(0, &pattern(161, 6 * MIB as usize))
+        .expect("v's write");
+    v.flush().expect("v's flush");
+    assert!(server.settle(Duration::from_secs(60)));
+    drop(v);
+    server.stop();
+    drop(server);
+    let places = freed(&place, &AnyLayer::Disk(LayerName::from("v-0")));
+    for (_, at) in &places {
+        assert!(pool.give_back(*at, place.segment).is_ok(), "let go here");
+    }
+    place
+        .record
+        .put("w", 8 * MIB, &[], Some("w-0"), Some("worker-1"));
+    let writer = place.worker("worker-1");
+    let w = writer.warm(&VolumeName::from("w")).expect("warm w");
+    let content = pattern(162, 6 * MIB as usize);
+    w.write(0, &content).expect("w's write");
+    w.flush().expect("w's flush");
+    assert!(writer.settle(Duration::from_secs(60)));
+    let again: BTreeSet<(PoolName, u64)> = place
+        .record
+        .places_of(&AnyLayer::Disk(LayerName::from("w-0")));
+    let shared: Vec<(PoolName, u64, Option<AnyLayer>)> = places
+        .intersection(&again)
+        .map(|(on, at)| (on.clone(), *at, None))
+        .collect();
+    assert!(
+        !shared.is_empty(),
+        "w's layer is written where v's was: v {places:?}, w {again:?}"
+    );
+    // The same pool instance, its give-back done, under the server's engine
+    // as it runs on.
+    let server = place.worker_on("worker-0", Arc::clone(&pool));
+    server.delete_given_back(&shared);
+    drop(w);
+    writer.stop();
+    place
+        .record
+        .put("w", 8 * MIB, &[], Some("w-0"), Some("worker-2"));
+    let reader = place.worker("worker-2");
+    let w = reader
+        .warm(&VolumeName::from("w"))
+        .expect("warm w elsewhere");
+    let mut read = vec![0; content.len()];
+    w.read(0, &mut read).expect("a read");
+    assert!(read == content, "w reads as written");
+    drop(w);
+    reader.stop();
+    server.stop();
+}

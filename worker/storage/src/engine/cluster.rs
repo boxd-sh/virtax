@@ -224,6 +224,11 @@ pub enum Told {
     /// condition, the tag each piece had when the order began (the store's
     /// conditional delete, which the probe at start demands).
     Deleted(Vec<(PoolName, u64)>),
+    /// The segments of the orders to delete still being carried out here:
+    /// told first on every conversation, none or some, so that a worker
+    /// whose program started again grants none of them before each is told
+    /// deleted.
+    Deleting(Vec<(PoolName, u64)>),
     /// The volumes a machine's write has waited more than a second on, for
     /// their logs to come within their bound in the pool; all of them, each
     /// time the set changes.

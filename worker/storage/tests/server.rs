@@ -394,6 +394,11 @@ impl FakeWorker {
                 talk_answer::Said::Told(virtax_storage::Told {
                     told: Some(told::Told::Sizes(sizes)),
                 }) => self.sizes.push(sizes),
+                // Told first on every link: what is still being deleted,
+                // which these tests do not look at.
+                talk_answer::Said::Told(virtax_storage::Told {
+                    told: Some(told::Told::Deleting(_)),
+                }) => {}
                 said => return said,
             }
         }

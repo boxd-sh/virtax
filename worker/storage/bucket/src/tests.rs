@@ -375,7 +375,7 @@ fn a_segment_given_back_is_deleted_when_ordered_and_reads_as_nothing_after() {
     pool.write(0, &pattern(5, 4096)).unwrap();
     pool.flush().unwrap();
     assert!(pool.give_back(SEGMENT, SEGMENT).unwrap());
-    assert_eq!(pool.delete(SEGMENT, SEGMENT), Ok(true));
+    assert_eq!(pool.delete(SEGMENT, SEGMENT, None), Ok(true));
     assert_eq!(
         objects.keys(),
         vec!["cluster/pool-a/00000000/00"],
@@ -400,7 +400,7 @@ fn a_segment_written_since_it_was_given_back_is_never_deleted() {
     pool.write(SEGMENT, &written).unwrap();
     pool.flush().unwrap();
     let requests = objects.requests();
-    assert_eq!(pool.delete(SEGMENT, SEGMENT), Ok(false));
+    assert_eq!(pool.delete(SEGMENT, SEGMENT, None), Ok(false));
     assert_eq!(objects.requests(), requests, "nothing asked");
     assert_eq!(
         differs(
@@ -424,7 +424,7 @@ fn a_write_into_a_segment_being_deleted_reads_nothing_of_it_and_is_put_after_the
     objects.hold_answers();
     let deleting = {
         let pool = pool.clone();
-        std::thread::spawn(move || pool.delete(SEGMENT, SEGMENT))
+        std::thread::spawn(move || pool.delete(SEGMENT, SEGMENT, None))
     };
     let waited = Instant::now();
     while objects.requests() < asked + 16 {
@@ -484,10 +484,16 @@ fn a_delete_the_store_does_not_take_is_said_once_its_patience_is_spent() {
     settings.patience = Duration::from_millis(300);
     let pool = BucketPool::new(Arc::new(Arc::clone(&objects)), settings);
     objects.set_broken(true);
-    let failed = pool.delete(0, SEGMENT).expect_err("the store is broken");
+    let failed = pool
+        .delete(0, SEGMENT, None)
+        .expect_err("the store is broken");
     assert!(failed.0.contains("did not delete 16 of 16"), "{failed}");
     objects.set_broken(false);
-    assert_eq!(pool.delete(0, SEGMENT), Ok(true), "asked again later, done");
+    assert_eq!(
+        pool.delete(0, SEGMENT, None),
+        Ok(true),
+        "asked again later, done"
+    );
 }
 
 #[test]
@@ -1082,7 +1088,7 @@ fn a_delete_that_lands_late_does_not_undo_the_writing_after_it() {
     objects.land_late(1, Duration::from_millis(1500));
     let deleting = {
         let pool = pool.clone();
-        std::thread::spawn(move || pool.delete(SEGMENT, SEGMENT))
+        std::thread::spawn(move || pool.delete(SEGMENT, SEGMENT, None))
     };
     std::thread::sleep(Duration::from_millis(100));
     // Written into while its delete is on its way: taken as empty, put once
@@ -1156,7 +1162,7 @@ fn a_delete_that_lands_late_is_refused_by_its_tag() {
     );
     assert_eq!(pool.give_back(SEGMENT, SEGMENT), Ok(true));
     objects.land_late(1, Duration::from_millis(1500));
-    assert_eq!(pool.delete(SEGMENT, SEGMENT), Ok(true));
+    assert_eq!(pool.delete(SEGMENT, SEGMENT, None), Ok(true));
     assert_eq!(
         objects.piece("cluster/pool-a/00000001/00"),
         None,
@@ -1674,4 +1680,94 @@ fn a_piece_without_a_header_is_refused_not_misread() {
             .is_err_and(|why| why.to_string().contains("no piece header")),
         "{filled:?}"
     );
+}
+
+/// A segment the cluster freed of the layer it was made the place of here,
+/// with no give-back of this worker's (a removed disk's or point's): written
+/// here in this life, its tail still kept, it is deleted all the same when
+/// the delete names that layer, and only then.
+#[test]
+fn a_segment_freed_of_its_layer_is_deleted_when_the_delete_names_that_layer() {
+    let objects = Arc::new(MemoryObjects::default());
+    let pool = pool(&objects);
+    pool.fresh(SEGMENT, SEGMENT);
+    pool.owned_by(SEGMENT, SEGMENT, "disk dsk_a-0");
+    pool.write(SEGMENT, &pattern(7, (5 * MIB) as usize))
+        .unwrap();
+    pool.flush().unwrap();
+    assert_eq!(
+        pool.delete(SEGMENT, SEGMENT, None),
+        Ok(false),
+        "written here: no delete without its layer"
+    );
+    assert_eq!(
+        pool.delete(SEGMENT, SEGMENT, Some("disk dsk_b-0")),
+        Ok(false),
+        "nor one naming another layer"
+    );
+    assert_eq!(
+        pool.delete(SEGMENT, SEGMENT, Some("disk dsk_a-0")),
+        Ok(true)
+    );
+    assert!(objects.keys().is_empty(), "every piece of it deleted");
+    let mut read = vec![1; 8192];
+    self::pool(&objects)
+        .read(SEGMENT + 4 * MIB, &mut read)
+        .unwrap();
+    assert!(read.iter().all(|byte| *byte == 0), "it reads as nothing");
+}
+
+/// The same segment granted again here to another layer, and written for
+/// it, before the delete naming the freed layer comes: the new writing is
+/// the other layer's, and the delete leaves it.
+#[test]
+fn a_segment_freed_and_granted_again_is_not_deleted_for_the_layer_it_was_freed_of() {
+    let objects = Arc::new(MemoryObjects::default());
+    let pool = pool(&objects);
+    pool.fresh(SEGMENT, SEGMENT);
+    pool.owned_by(SEGMENT, SEGMENT, "disk dsk_a-0");
+    pool.write(SEGMENT, &pattern(8, (4 * MIB) as usize))
+        .unwrap();
+    pool.flush().unwrap();
+    // Granted again here: the record says this worker holds it.
+    pool.held_by(Arc::new(|_| Holding::Holds));
+    pool.fresh(SEGMENT, SEGMENT);
+    pool.owned_by(SEGMENT, SEGMENT, "memory point-b");
+    let written = pattern(9, (4 * MIB) as usize);
+    pool.write(SEGMENT, &written).unwrap();
+    pool.flush().unwrap();
+    let requests = objects.requests();
+    assert_eq!(
+        pool.delete(SEGMENT, SEGMENT, Some("disk dsk_a-0")),
+        Ok(false)
+    );
+    assert_eq!(objects.requests(), requests, "nothing asked");
+    assert_eq!(
+        differs(
+            &objects.piece("cluster/pool-a/00000001/00").unwrap(),
+            &written
+        ),
+        None,
+        "the new writing stands"
+    );
+}
+
+/// A freed layer's piece written and never put (its flush never came) is
+/// let go of with the layer: the segment is deleted, not kept for ever.
+#[test]
+fn a_freed_layers_piece_written_and_never_put_is_let_go_of_with_it() {
+    let objects = Arc::new(MemoryObjects::default());
+    let pool = pool(&objects);
+    pool.fresh(SEGMENT, SEGMENT);
+    pool.owned_by(SEGMENT, SEGMENT, "disk dsk_a-0");
+    pool.write(SEGMENT, &pattern(10, (5 * MIB) as usize))
+        .unwrap();
+    pool.flush().unwrap();
+    pool.write(SEGMENT + 5 * MIB, &pattern(11, 4096)).unwrap();
+    assert_eq!(
+        pool.delete(SEGMENT, SEGMENT, Some("disk dsk_a-0")),
+        Ok(true)
+    );
+    assert!(objects.keys().is_empty(), "every piece of it deleted");
+    pool.flush().expect("nothing of it is left to put");
 }

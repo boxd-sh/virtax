@@ -1347,8 +1347,31 @@ impl Engine {
     /// Lets go of the bytes of `segments`, given back by this worker and read
     /// by no worker any more, in the pools that do; see [`Pools::delete`].
     /// Waits on the pools: never on the engine's thread.
-    pub fn delete_given_back(&self, segments: &[(PoolName, u64)]) {
-        self.shared.pools.delete(segments);
+    pub fn delete_given_back(&self, segments: &[(PoolName, u64, Option<AnyLayer>)]) {
+        // A place, given back or freed of a layer, is deleted only while
+        // the record names no one at it: granted since (to another writer of
+        // this worker, by a program that started again, or around a
+        // give-back told late), it is someone's again, and the delete would
+        // take its new writing. Asked of each segment just before its own
+        // delete. The worker holds a place from its queueing until its delete
+        // is told ended, and is told what is still being deleted at every new
+        // conversation; this is the belt.
+        let unclaimed = |on: &PoolName, at: u64, freed: Option<&AnyLayer>| match self
+            .shared
+            .cluster
+            .place(on, at)
+        {
+            Ok(held) if held.iter().all(|segment| segment.usage == Use::Free) => true,
+            Ok(held) => {
+                tracing::info!(%on, at, ?freed, usage = ?held.first().map(|segment| &segment.usage), "a place to delete is someone's again: not deleted");
+                false
+            }
+            Err(why) => {
+                tracing::warn!(%on, at, ?freed, %why, "whether a place to delete is someone's again is not known: not deleted, its bytes stay until written again");
+                false
+            }
+        };
+        self.shared.pools.delete(segments, &unclaimed);
     }
 
     /// The worker's room as last answered: free, kept, the band then, and
