@@ -254,6 +254,52 @@ fn an_append_asked_as_held_is_refused_as_a_first_one_is() {
     );
 }
 
+/// An append asked again after a lost answer, carrying more than the try
+/// that landed (the next flush's bytes after it), is settled by what the
+/// directory bucket holds from its offset: the landed bytes are its first,
+/// the rest is appended after them, each byte once.
+#[test]
+fn an_append_asked_again_with_more_than_landed_appends_the_rest() {
+    let rig = rig(true);
+    let by = || Instant::now() + Duration::from_secs(5);
+    let first = wait(|done| {
+        rig.objects.write(
+            "p/y",
+            Bytes::from_static(b"head"),
+            Condition::IfAbsent,
+            virtax_bucket::Tried::First,
+            virtax_bucket::Shape::Grows,
+            by(),
+            done,
+        )
+    })
+    .expect("written");
+    let append = |data: &'static [u8], tried| {
+        wait(|done| {
+            rig.objects.append(
+                "p/y",
+                4,
+                Bytes::from_static(data),
+                Condition::IfMatch(first.clone()),
+                tried,
+                by(),
+                done,
+            )
+        })
+    };
+    append(b"more", virtax_bucket::Tried::First).expect("the try that landed");
+    append(b"moreover", virtax_bucket::Tried::Again).expect("settled, the rest appended");
+    assert_eq!(
+        rig.store.object("p/y").as_deref(),
+        Some(&b"headmoreover"[..])
+    );
+    assert_eq!(
+        append(b"mxreover", virtax_bucket::Tried::Again),
+        Err(Failure::Refused),
+        "other bytes there than these' first"
+    );
+}
+
 /// The probe serves both kinds of store, and says the kind of tags each
 /// gives.
 #[test]

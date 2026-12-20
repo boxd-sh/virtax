@@ -72,7 +72,9 @@ pub type HeadAnswer = Box<dyn FnOnce(Result<Option<(u64, Option<ETag>)>, Failure
 /// try of the same bytes was answered `Late` or `Gone` and may have been
 /// taken. Asked again, a refused condition (another writing there, or an
 /// append's wrong offset) is settled by reading back: taken if the object
-/// holds exactly these bytes, answered with its tag; refused otherwise.
+/// holds exactly these bytes, answered with its tag; an append whose first
+/// bytes are what the object holds from its offset on goes on with the rest
+/// from where the object ends; refused otherwise.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tried {
     First,
