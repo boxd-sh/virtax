@@ -6373,6 +6373,15 @@ impl Bench {
 
     /// A bench whose worker waits this long on a quiet storage server.
     async fn with_silences(silences: Silences) -> Self {
+        Self::prepared(silences, |_, _, _| {}).await
+    }
+
+    /// A bench whose worker starts once `before` has had its directory, its
+    /// cluster and its storage server: as a worker started again finds them.
+    async fn prepared(
+        silences: Silences,
+        before: impl FnOnce(&Path, &Arc<Local>, &Arc<Mutex<Here>>),
+    ) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let local = Arc::new(
             Local::open(
@@ -6401,6 +6410,7 @@ impl Bench {
             )
             .await
         });
+        before(directory.path(), &local, &here);
         let processes = Arc::new(FakeProcesses::default());
         let memory = FakeMemory::default();
         let worker = Worker::new(Parts {

@@ -2284,6 +2284,20 @@ impl Cluster for Real {
             .refers_to_layer(&stored)
     }
 
+    fn disk_layers_held_here(&self) -> Vec<LayerName> {
+        let (_, agreed) = self.cluster.repository().agreed();
+        let mut held: BTreeSet<LayerName> = BTreeSet::new();
+        for (_, segment) in agreed.segments().held_by_holder(&self.node.0) {
+            if let Some(segment::Use::Held(found)) = &segment.r#use
+                && let Some(layer) = &found.layer
+                && let Some(stored_layer_name::Name::Disk(name)) = &layer.name
+            {
+                held.insert(LayerName::from(name.as_str()));
+            }
+        }
+        held.into_iter().collect()
+    }
+
     fn states_ended_here(&self) -> Vec<PointId> {
         let (_, agreed) = self.cluster.repository().agreed();
         let points = agreed.table::<virtax_cluster::state::Points>();
