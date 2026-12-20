@@ -93,6 +93,16 @@ pub fn free(state: &mut State, layer: &proto::StoredLayerName, release: Release)
     state.free_layer(layer, release == Release::HeldToo);
 }
 
+/// Frees what `by` said it is done with of `layer`: its sealed places,
+/// and below the ninth rules every place held for it, whoever holds it;
+/// from them only those `by` itself holds.
+pub fn free_said(state: &mut State, layer: &proto::StoredLayerName, by: &str) {
+    match crate::rules::ninth(state) {
+        true => state.free_layer_of(layer, by),
+        false => free(state, layer, Release::HeldToo),
+    }
+}
+
 /// A hash for the sets the collection only asks "is it in?", which is many
 /// times faster than the default one over the names of every segment's layer.
 #[derive(Default, Clone, Copy)]
@@ -541,6 +551,12 @@ pub(super) fn forget_taken(state: &mut State, carried: &[String]) {
     }
 }
 
-pub fn seal(state: &mut State, layer: &proto::StoredLayerName) {
-    state.seal_layer(layer);
+/// Seals for `layer` the places `by` said it is done with: below the
+/// ninth rules every place held for it, whoever holds it; from them only
+/// those `by` itself holds.
+pub fn seal(state: &mut State, layer: &proto::StoredLayerName, by: &str) {
+    match crate::rules::ninth(state) {
+        true => state.seal_layer_of(layer, by),
+        false => state.seal_layer(layer),
+    }
 }

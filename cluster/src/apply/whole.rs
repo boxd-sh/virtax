@@ -148,12 +148,12 @@ pub(super) fn sealing(
     }
 }
 
-/// Seals `layer`'s places in `state` as `sealing` says.
-pub(super) fn seal(state: &mut State, layer: &proto::StoredLayerName, sealing: Sealing) {
+/// Seals `layer`'s places in `state` as `sealing` says, of `by`'s report.
+pub(super) fn seal(state: &mut State, layer: &proto::StoredLayerName, by: &str, sealing: Sealing) {
     match sealing {
-        Sealing::AsBefore => pool::seal(state, layer),
+        Sealing::AsBefore => pool::seal(state, layer, by),
         Sealing::AsBeforeAnd(free) => {
-            pool::seal(state, layer);
+            pool::seal(state, layer, by);
             for place in free {
                 state.seal_at(&place.on, place.at, layer);
             }
