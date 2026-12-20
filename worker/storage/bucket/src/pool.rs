@@ -1251,6 +1251,24 @@ impl Inner {
                 return unanswered(self, put, why);
             }
         };
+        // The tag there is the one the put was asked on: no one wrote since,
+        // and the refusal was the store's alone. The same put is asked again,
+        // an append still an append, never the piece put whole for it.
+        if let (Condition::IfMatch(asked), Some(there)) = (&put.condition, &etag)
+            && asked == there
+        {
+            let again = Put {
+                held: true,
+                rounds: put.rounds + 1,
+                ..put
+            };
+            tracing::info!(
+                key = %self.key(again.id),
+                round = again.rounds,
+                "a put was refused on the tag the object still has, where this worker holds the place: asked again as it was"
+            );
+            return Inner::issue(&self, again, first);
+        }
         let again = {
             let mut state = self.lock();
             if matches!(put.condition, Condition::IfAbsent) {

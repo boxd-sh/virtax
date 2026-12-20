@@ -1698,6 +1698,7 @@ struct Asking {
     objects: Arc<MemoryObjects>,
     appends: bool,
     asked: Mutex<Vec<(String, crate::objects::Tried, crate::objects::Shape)>>,
+    appended: Mutex<Vec<(String, crate::objects::Tried)>>,
 }
 
 impl Asking {
@@ -1706,11 +1707,17 @@ impl Asking {
             objects: Arc::clone(objects),
             appends,
             asked: Mutex::new(Vec::new()),
+            appended: Mutex::new(Vec::new()),
         })
     }
 
     fn asked(&self) -> Vec<(String, crate::objects::Tried, crate::objects::Shape)> {
         self.asked.lock().expect("the asked").clone()
+    }
+
+    /// The appends asked, in order: each key and how it was tried.
+    fn appends_asked(&self) -> Vec<(String, crate::objects::Tried)> {
+        self.appended.lock().expect("the asked").clone()
     }
 }
 
@@ -1780,6 +1787,10 @@ impl Objects for Asking {
         by: Instant,
         done: crate::objects::WriteAnswer,
     ) {
+        self.appended
+            .lock()
+            .expect("the asked")
+            .push((key.to_owned(), tried));
         self.objects
             .append(key, offset, data, condition, tried, by, done);
     }
@@ -1992,4 +2003,37 @@ fn a_whole_piece_written_again_the_same_puts_nothing() {
     again.flush().expect("nothing to put");
     assert!(asking.asked().is_empty(), "nothing put whole");
     assert_eq!(objects.appended(), appended, "nothing appended");
+}
+
+/// A store that refuses an append though the tail is still the writing it
+/// was asked on (a condition refused wrongly): the record says this worker
+/// holds the place, the HEAD gives the same tag, and the same append is asked
+/// again, held. It is appended, nothing is put whole, nothing fenced.
+#[test]
+fn a_refusal_where_the_tag_there_is_ours_is_asked_again_held_not_put_whole() {
+    use crate::objects::Tried;
+    let objects = Arc::new(MemoryObjects::appending());
+    let asking = Asking::new(&objects, true);
+    let pool = appending_pool(Arc::clone(&asking) as Arc<dyn Objects>);
+    pool.held_by(holding());
+    pool.write(0, &pattern(1, 8192)).expect("written");
+    pool.flush().expect("put whole, first");
+    pool.write(8192, &pattern(2, 8192)).expect("written");
+    objects.refuse_next(1);
+    pool.flush().expect("appended, not fenced");
+    assert_eq!(asking.asked().len(), 1, "put whole only at first");
+    assert_eq!(
+        asking.appends_asked(),
+        [
+            (String::from(TAIL), Tried::First),
+            (String::from(TAIL), Tried::Held)
+        ]
+    );
+    let mut expected = pattern(1, 8192);
+    expected.extend_from_slice(&pattern(2, 8192));
+    assert_eq!(
+        differs(&objects.piece(TAIL).expect("the tail"), &expected),
+        None
+    );
+    assert_eq!(pool.counts().failed.refused, 1, "the one refusal");
 }

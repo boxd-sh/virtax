@@ -300,6 +300,39 @@ fn an_append_asked_again_with_more_than_landed_appends_the_rest() {
     );
 }
 
+/// A directory bucket that refuses an append though the tail is still the
+/// writing it was asked on: the holder's HEAD gives the same tag, the same
+/// append is asked again and taken; the tail is put whole only once, at its
+/// first writing, and nothing is fenced.
+#[test]
+fn a_refusal_on_the_tag_still_there_is_appended_again_not_put_whole() {
+    let rig = rig(true);
+    let key = "p/00000000/00";
+    let first = pool(&rig, Holding::Holds);
+    first.fresh(0, SEGMENT);
+    first.write(0, &pattern(1, 8192)).expect("written");
+    first.flush().expect("put whole");
+    first.write(8192, &pattern(2, 8192)).expect("written");
+    rig.store.refuse_next(1);
+    first.flush().expect("appended, not fenced");
+    let whole = rig
+        .store
+        .landings()
+        .iter()
+        .filter(|landing| landing.key == key && landing.what == "put")
+        .filter(|landing| !landing.condition.contains("append@"))
+        .count();
+    assert_eq!(
+        whole,
+        1,
+        "put whole only at first: {:?}",
+        rig.store.landings()
+    );
+    let grown = rig.store.object(key).expect("the tail");
+    assert!(grown[virtax_bucket::HEADER..][..8192] == pattern(1, 8192)[..]);
+    assert!(grown[virtax_bucket::HEADER..][8192..] == pattern(2, 8192)[..]);
+}
+
 /// The probe serves both kinds of store, and says the kind of tags each
 /// gives.
 #[test]

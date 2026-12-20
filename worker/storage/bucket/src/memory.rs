@@ -56,6 +56,9 @@ pub struct MemoryObjects {
     after_head: Mutex<Vec<(String, bytes::Bytes)>>,
     /// How many HEADs to come fail, as a store out of reach for them.
     heads_failing: AtomicU64,
+    /// How many writes and appends to come are refused though their
+    /// condition holds, as a store that refuses a condition wrongly.
+    refusing: AtomicU64,
     /// How far apart it would have two writings of one name, as a store
     /// that holds a name to a count of writings in a window says it.
     rewrites_apart: Mutex<Option<Duration>>,
@@ -218,6 +221,20 @@ impl MemoryObjects {
             .rewrites_apart
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = apart;
+    }
+
+    /// Refuses the next `count` writes and appends though their condition
+    /// holds, applying nothing.
+    pub fn refuse_next(&self, count: u64) {
+        self.refusing.store(count, Ordering::SeqCst);
+    }
+
+    fn refused_wrongly(&self) -> bool {
+        self.refusing
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
     }
 
     pub fn set_latency(&self, latency: Duration) {
@@ -460,6 +477,9 @@ impl Objects for MemoryObjects {
         if self.broken.load(Ordering::Relaxed) {
             return done(Err(Failure::Gone(String::from("broken on purpose"))));
         }
+        if self.refused_wrongly() {
+            return done(Err(Failure::Refused));
+        }
         if let Some(at) = self.lands_later(key) {
             let (kept, writings, key) = (
                 Arc::clone(&self.kept),
@@ -534,6 +554,9 @@ impl Objects for MemoryObjects {
         }
         if self.broken.load(Ordering::Relaxed) {
             return done(Err(Failure::Gone(String::from("broken on purpose"))));
+        }
+        if self.refused_wrongly() {
+            return done(Err(Failure::Refused));
         }
         let written = {
             let mut kept = self.lock();
