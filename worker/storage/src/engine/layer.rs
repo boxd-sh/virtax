@@ -4008,6 +4008,7 @@ fn room_for_waiting(shared: &Shared, layer: &Layer) {
         if layer.store.place(ordinal).is_some() {
             continue;
         }
+        layer.trace(|| format!("room for the waiting write asked for {ordinal}"));
         let Ok(segment) = shared.cluster.segment(any.clone()) else {
             let mut asked = layer
                 .room_asked
@@ -4027,6 +4028,9 @@ fn room_for_waiting(shared: &Shared, layer: &Layer) {
             });
             return;
         };
+        layer.trace(|| {
+            format!("room for the waiting write: {ordinal} granted by the pool, taking it")
+        });
         let Ok(place) = taken(shared, &layer.name, segment, SegmentKind::Log, ordinal) else {
             return;
         };
