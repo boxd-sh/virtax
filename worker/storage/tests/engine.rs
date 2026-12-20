@@ -885,11 +885,20 @@ struct WritesHeld {
     /// Writes at the start of a segment this large pass, held never: a
     /// segment's header, written as it is granted. 0: none pass.
     passes_headers_of: AtomicU64,
+    /// While set, a place given back is answered not let go of yet, as a
+    /// bucket does while a put of it is on its way, and kept among
+    /// `held_give_backs`.
+    give_backs_held: AtomicBool,
+    /// Places answered not let go of yet, and still so until let go of
+    /// (`let_held_give_backs_go`), whether or not new ones are held.
+    held_give_backs: Mutex<std::collections::BTreeSet<u64>>,
 }
 
 impl WritesHeld {
     fn new(pool: Arc<dyn PoolIo>) -> Self {
         Self {
+            give_backs_held: AtomicBool::new(false),
+            held_give_backs: Mutex::new(std::collections::BTreeSet::new()),
             pool,
             held: Mutex::new(Some(Vec::new())),
             failing: AtomicBool::new(false),
@@ -905,6 +914,22 @@ impl WritesHeld {
     }
 
     /// How many writes it holds now.
+    /// Answers every place given back from now on not let go of yet, as a
+    /// put of it were on its way; or no longer any new one (those already
+    /// answered so stay so until `let_held_give_backs_go`).
+    fn hold_give_backs(&self, held: bool) {
+        self.give_backs_held.store(held, Ordering::SeqCst);
+    }
+
+    /// The puts of the places answered not let go of yet have landed.
+    fn let_held_give_backs_go(&self) {
+        self.give_backs_held.store(false, Ordering::SeqCst);
+        self.held_give_backs
+            .lock()
+            .expect("held give-backs")
+            .clear();
+    }
+
     fn holds(&self) -> usize {
         self.held.lock().expect("held").as_ref().map_or(0, Vec::len)
     }
@@ -1034,6 +1059,12 @@ impl PoolIo for WritesHeld {
         at: u64,
         len: u64,
     ) -> Result<virtax_storage::engine::LetGo, virtax_storage::engine::PoolFailure> {
+        let mut held = self.held_give_backs.lock().expect("held give-backs");
+        if held.contains(&at) || self.give_backs_held.load(Ordering::SeqCst) {
+            held.insert(at);
+            return Ok(virtax_storage::engine::LetGo::NotYet);
+        }
+        drop(held);
         self.pool.give_back(at, len)
     }
 
@@ -7959,7 +7990,11 @@ fn a_save_whose_write_fails_writes_nothing_again_until_every_write_of_its_try_ha
 }
 
 /// A save stopped with writes of it on their way returns only once every one
-/// has answered.
+/// has answered. The save is twice what the pool lets be on its way at once
+/// (16 MiB on a file or memory pool, 64 MiB on a bucket through Remote), so
+/// the stop comes with pieces still to issue and the save fails: on a pool
+/// that took the whole save at once, nothing would be left to stop, and the
+/// save, every write answered, would rightly have saved.
 #[test]
 fn a_stopped_save_returns_only_once_every_write_it_issued_has_answered() {
     let place = Place::small();
@@ -7968,7 +8003,7 @@ fn a_stopped_save_returns_only_once_every_write_it_issued_has_answered() {
         .passes_headers_of
         .store(place.segment, Ordering::SeqCst);
     let engine = place.worker_on("worker-0", Arc::clone(&gated) as Arc<dyn PoolIo>);
-    let size = 32 * MIB;
+    let size = (2 * gated.writes_in_flight()).max(32 * MIB);
     let source = Source {
         pages: vec![Pages {
             from: Bytes(0),
@@ -8003,4 +8038,118 @@ fn a_stopped_save_returns_only_once_every_write_it_issued_has_answered() {
     );
     gated.let_go();
     assert!(saving.join().expect("the save ran").is_err());
+}
+
+/// A live layer with a segment given back while the pool answers that a put
+/// of it is still on its way: the engine keeps it from the cluster. A volume
+/// holding such a place is let go only once its put has landed and it is
+/// handed back: within its bound the let-go fails and nothing is told;
+/// after, it is told.
+#[test]
+fn a_volume_is_let_go_only_once_its_give_backs_kept_for_a_put_have_gone_back() {
+    let (place, engine, gated, volume) = with_a_give_back_kept();
+    let layers = [LayerName::from("v-0")];
+    let let_go = |told: &Told| matches!(told, Told::LetGo(of) if *of == volume);
+    engine.mark_removed(&layers);
+    assert!(
+        engine
+            .let_go_removed(&volume, &layers, Duration::from_millis(300))
+            .is_err(),
+        "let go while a give-back of its layer is kept for a put on its way"
+    );
+    assert!(
+        !place.record.told().iter().any(let_go),
+        "nothing told let go"
+    );
+    assert!(engine.kept_back() > 0, "the give-back is still kept");
+    gated.let_held_give_backs_go();
+    engine
+        .let_go_removed(&volume, &layers, Duration::from_secs(10))
+        .expect("let go once the put has landed");
+    assert!(place.record.told().iter().any(let_go));
+    assert_eq!(engine.kept_back(), 0, "the give-back went back first");
+}
+
+/// The same for a drop: the volume is told dropped only once its layers'
+/// give-backs kept for a put on their way have gone back; within the drop's
+/// bound it fails and nothing is told.
+#[test]
+fn a_volume_is_told_dropped_only_once_its_give_backs_kept_for_a_put_have_gone_back() {
+    let (place, engine, gated, volume) = with_a_give_back_kept();
+    engine.kept_waits_most(Duration::from_millis(300));
+    assert!(
+        engine.drop_volume(&volume).is_err(),
+        "dropped while a give-back of its layer is kept for a put on its way"
+    );
+    assert!(!told_dropped(&place, &volume), "nothing told dropped");
+    assert!(engine.kept_back() > 0, "the give-back is still kept");
+    gated.let_held_give_backs_go();
+    engine.kept_waits_most(Duration::from_secs(10));
+    engine
+        .drop_volume(&volume)
+        .expect("dropped once the put has landed");
+    assert!(told_dropped(&place, &volume));
+    assert_eq!(engine.kept_back(), 0, "the give-back went back first");
+}
+
+/// A volume `v` on worker-0 whose live layer has given back a segment the
+/// pool answered not let go of yet: kept by the engine. Its disk is let go
+/// of here; the pool's give-backs are still held.
+fn with_a_give_back_kept() -> (Place, Arc<Engine>, Arc<WritesHeld>, VolumeName) {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", 64 * MIB, &[], Some("v-0"), Some("worker-0"));
+    let gated = Arc::new(WritesHeld::new(place.base()));
+    gated.let_go();
+    let engine = place.worker_on("worker-0", Arc::clone(&gated) as Arc<dyn PoolIo>);
+    let disk = engine.warm(&volume).expect("warm");
+    for at in 0..4u64 {
+        disk.write(at * 2 * MIB, &pattern(at + 1, (2 * MIB) as usize))
+            .expect("a write");
+    }
+    disk.flush().expect("a flush");
+    settle(&engine);
+    gated.hold_give_backs(true);
+    // The first segment written over, again and again, until a checkpoint
+    // gives it back: kept, its put answered not landed.
+    let until = Instant::now() + Duration::from_secs(60);
+    let mut round = 0u64;
+    while engine.kept_back() == 0 {
+        assert!(Instant::now() < until, "a segment given back is kept");
+        round += 1;
+        disk.write(0, &pattern(round + 100, (4 * MIB) as usize))
+            .expect("a write");
+        disk.flush().expect("a flush");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // That place stays held; others go back as they come.
+    gated.hold_give_backs(false);
+    drop(disk);
+    (place, engine, gated, volume)
+}
+
+/// The same for a volume given up once another worker has it: released for
+/// a switch, its live layer's give-back still kept for a put on its way, it
+/// is told dropped only once that put has landed and it has gone back.
+#[test]
+fn a_volume_given_up_is_told_dropped_only_once_its_give_backs_kept_for_a_put_have_gone_back() {
+    let (place, engine, gated, volume) = with_a_give_back_kept();
+    engine
+        .release(&volume, Duration::from_secs(30))
+        .expect("released");
+    engine.kept_waits_most(Duration::from_millis(300));
+    assert!(
+        engine.give_up_volume(&volume).is_err(),
+        "given up while a give-back of its layer is kept for a put on its way"
+    );
+    assert!(!told_dropped(&place, &volume), "nothing told dropped");
+    gated.let_held_give_backs_go();
+    engine.kept_waits_most(Duration::from_secs(10));
+    engine
+        .give_up_volume(&volume)
+        .expect("given up once the put has landed");
+    assert!(told_dropped(&place, &volume));
+    assert_eq!(engine.kept_back(), 0, "the give-back went back first");
 }
