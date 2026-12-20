@@ -66,6 +66,9 @@ static RESUME_REPLY_LOST: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 static PAUSE_REPLY_LOST: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 /// When the fake worker-1 was first asked to run each refused-then-lost machine.
 static REFUSED_SINCE: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::new());
+
+/// When worker-1 first said it cannot run each machine.
+static CANNOT_RUN_SINCE: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::new());
 /// The still copies the fake worker-1 was told are gone, as forgets.
 static FORGOTTEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -276,6 +279,17 @@ impl crate::proto::workers_server::Workers for TakesPages {
             sends_again,
             ..
         } = request.into_inner();
+        if machine.contains("cannot-open") {
+            CANNOT_RUN_SINCE
+                .lock()
+                .unwrap()
+                .entry(machine.clone())
+                .or_insert_with(Instant::now);
+            return Err(crate::peers::cannot_run_here_for_tests(
+                &machine,
+                String::from("its disks could not be opened (the pool does not answer)"),
+            ));
+        }
         if (machine.contains("forgot-once") || machine.contains("lost-each-time")) && !sends_again {
             return Err(Status::failed_precondition(
                 "the worker it moved from did not say it sends it again: it is not told it was lost",
@@ -2011,6 +2025,12 @@ struct Here {
     /// The disk orders of a move, in the order given: what, and of which
     /// volume.
     disks: Vec<(&'static str, String)>,
+    /// Volumes whose TakeOver fails, once each.
+    take_over_fails: BTreeSet<String>,
+    /// A volume whose TakeOver is answered only from this instant on, and
+    /// then succeeds: a GiveUp of it waits behind it, as one volume's jobs
+    /// do in a storage server.
+    take_over_late: Option<(String, Instant)>,
     /// The places each read on up to a point was given, as the worker that
     /// writes the disk named them.
     followed_with: Vec<Vec<(String, u64)>>,
@@ -2081,6 +2101,19 @@ impl FakeStorage {
                 .disks
                 .iter()
                 .any(|(what, volume)| *what == "resume" && *volume == release.volume),
+            O::TakeOver(wire::OrderTakeOver { volume, .. }) => here
+                .take_over_late
+                .as_ref()
+                .is_some_and(|(late, from)| late == volume && Instant::now() < *from),
+            O::GiveUp(wire::OrderGiveUp { volume }) => {
+                here.take_over_late
+                    .as_ref()
+                    .is_some_and(|(late, _)| late == volume)
+                    && !here
+                        .disks
+                        .iter()
+                        .any(|(what, of)| *what == "take over" && of == volume)
+            }
             _ => false,
         }
     }
@@ -2273,6 +2306,28 @@ impl FakeStorage {
                     at: follow.through,
                     sequence: 0,
                     ready: true,
+                }))]
+            }
+            O::TakeOver(take)
+                if self
+                    .here
+                    .lock()
+                    .unwrap()
+                    .take_over_fails
+                    .remove(&take.volume) =>
+            {
+                self.here
+                    .lock()
+                    .unwrap()
+                    .disks
+                    .push(("take over failed", take.volume.clone()));
+                vec![told(wire::told::Told::Failed(wire::TellFailed {
+                    order: Some(wire::Ordered {
+                        order: Some(O::TakeOver(take)),
+                        trace: None,
+                    }),
+                    why: String::from("the pool does not answer"),
+                    ..Default::default()
                 }))]
             }
             O::TakeOver(take) => {

@@ -12,6 +12,9 @@ pub(super) static RUNS_ASKED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// Every machine the source asked the cluster to have back, in order.
 pub(super) static BROUGHT_BACK: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// When each machine was first asked back.
+pub(super) static BROUGHT_BACK_AT: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::new());
+
 /// For each expect worker-1 was asked, its machine and how many regions it
 /// carried for worker-1 to tell the cluster.
 pub(super) static EXPECT_REGIONS: Mutex<Vec<(String, usize)>> = Mutex::new(Vec::new());
@@ -74,6 +77,11 @@ impl Cluster for Peered {
         _to: &NodeName,
     ) -> Result<(), crate::cluster::Unbrought> {
         BROUGHT_BACK.lock().unwrap().push(machine.0.clone());
+        BROUGHT_BACK_AT
+            .lock()
+            .unwrap()
+            .entry(machine.0.clone())
+            .or_insert_with(Instant::now);
         if machine.0.contains("-runs-there") || machine.0.contains("-said-not-but-runs") {
             return Err(crate::cluster::Unbrought::RunsThere);
         }

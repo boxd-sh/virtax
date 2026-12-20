@@ -7615,9 +7615,9 @@ fn a_frozen_layer_lacking_a_place_opens_warned_when_one_try_outlasts_the_bound()
         .put("v", 32 * MIB, &["v-0"], Some("v-2"), Some("worker-1"));
     let other = place.worker("worker-1");
     other.asking_again_at_most(Duration::from_millis(20));
-    place.pool.set_delay(Duration::from_millis(100));
+    place.set_delay(Duration::from_millis(100));
     let opened = other.warm(&VolumeName::from("v"));
-    place.pool.set_delay(Duration::ZERO);
+    place.set_delay(Duration::ZERO);
     let disk = opened.expect("the frozen layer opens, warned, on the last try");
     let mut read = vec![0; MIB as usize];
     assert!(
@@ -7680,11 +7680,8 @@ fn a_frozen_layer_learns_its_place_past_a_place_sealed_for_it_that_holds_another
         .warm(&VolumeName::from("v"))
         .expect("opened warned at the bound");
     let mut header = vec![0; 4096];
-    place.pool.read(theirs, &mut header).expect("w-0's header");
-    place
-        .pool
-        .write(free.1, &header)
-        .expect("w-0's header at a free place");
+    place.pool_read(theirs, &mut header);
+    place.pool_write(free.1, &header);
     record_at(
         &place,
         &free,

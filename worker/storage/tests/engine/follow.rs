@@ -4278,9 +4278,9 @@ fn a_take_over_whose_frozen_layer_lacks_a_place_opens_it_warned_when_one_try_out
     let place = Place::small();
     let (model, source, destination, released, _, _) = followed_with_a_frozen_layer_lacking(&place);
     destination.asking_again_at_most(Duration::from_millis(20));
-    place.pool.set_delay(Duration::from_millis(100));
+    place.set_delay(Duration::from_millis(100));
     let taken = destination.take_over(&VolumeName::from("v"), &released.tail, false);
-    place.pool.set_delay(Duration::ZERO);
+    place.set_delay(Duration::ZERO);
     let taken = taken.expect("taken over on the last try, the frozen layer warned");
     let mut read = vec![0; MIB as usize];
     assert!(
