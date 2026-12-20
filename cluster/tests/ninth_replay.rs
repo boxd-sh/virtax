@@ -176,8 +176,9 @@ fn below_the_raise_a_build_of_the_eighth_leaves_what_this_one_leaves_and_holds_a
     }
 }
 
-/// What a gated step came to, and what it left of its machine, its disk and
-/// the workers' word of what is pinned.
+/// What a gated step came to, and what it left of its machine, its disk,
+/// the workers' word of what is pinned and the places held for the held
+/// steps' layers.
 #[derive(Debug)]
 struct Seen {
     done: bool,
@@ -186,6 +187,9 @@ struct Seen {
     called_off: Option<proto::CalledOff>,
     pinned: Option<Option<model::Pinned>>,
     said: Vec<String>,
+    /// The places held for the layers the held steps write: by whom and
+    /// for which layer, in the order the pool lists them.
+    held: Vec<(String, String)>,
 }
 
 fn side(after: bool) -> &'static str {
@@ -237,7 +241,31 @@ fn seen(made: &log::Ninth, at: usize, outcome: &Outcome, state: &adapter::Held) 
             .in_order()
             .map(|said| said.node.clone())
             .collect(),
+        held: held_places(state, side(after)),
     }
+}
+
+fn held_places(state: &adapter::Held, side: &str) -> Vec<(String, String)> {
+    use proto::stored_layer_name::Name;
+    let ours = [
+        format!("{side}-making-base"),
+        format!("{side}-held-live"),
+        format!("{side}-p1"),
+    ];
+    state
+        .segments()
+        .iter()
+        .filter_map(|segment| match &segment.r#use {
+            Some(proto::segment::Use::Held(held)) => {
+                let name = match held.layer.as_ref()?.name.as_ref()? {
+                    Name::Disk(name) | Name::State(name) => name.clone(),
+                    _ => return None,
+                };
+                ours.contains(&name).then(|| (held.by.clone(), name))
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 const WRONG_PHASE: &str = "virtax.machine.WrongPhase";
@@ -514,5 +542,49 @@ fn every_gate_of_the_ninth_rules_is_taken_both_ways_by_the_one_log() {
                 true
             )
         );
+
+        // What a worker holds for a layer gone without its word stays held
+        // until it gives it back, after the raise alone.
+        let both = |layer: &str| {
+            vec![
+                (String::from("b-w1"), String::from(layer)),
+                (String::from("b-w1"), String::from(layer)),
+            ]
+        };
+        for (removed, back, layer, what) in [
+            (
+                Gate::MakingRemoved,
+                Gate::MakingGivenBack,
+                "b-making-base",
+                "a disk removed while it is made",
+            ),
+            (
+                Gate::HeldRemoved,
+                Gate::HeldGivenBack,
+                "b-held-live",
+                "a disk removed while its worker has it",
+            ),
+            (
+                Gate::PointFailed,
+                Gate::PointGivenBack,
+                "b-p1",
+                "a point failed before its state is kept",
+            ),
+        ] {
+            let gone = gate(removed, true);
+            assert!(
+                gone.done && gone.held == both(layer),
+                "{}: {:?}",
+                told(&format!("{what}: its places still held"), removed, true),
+                gone.held
+            );
+            let given = gate(back, true);
+            assert!(
+                given.done && given.held.is_empty(),
+                "{}: {:?}",
+                told(&format!("{what}: given back, free"), back, true),
+                given.held
+            );
+        }
     }
 }

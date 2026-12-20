@@ -5,8 +5,10 @@
 //! drained worker leaving; and, after the raise alone, since no door
 //! proposes them before it, pins and unpins, a pin refused for room, the
 //! workers' word of what they have of it, a machine placed by it, and the
-//! last worker a pin names leaving. Rolls no dice: the same seed's log is
-//! the same changes.
+//! last worker a pin names leaving; and what a worker holds for a disk
+//! removed while it is made, a disk removed while it still has it and a
+//! point failed before its state is kept, held until it gives it back.
+//! Rolls no dice: the same seed's log is the same changes.
 
 use virtax_cluster::proto;
 use virtax_cluster::proto::change::Change as C;
@@ -57,6 +59,20 @@ pub enum Gate {
     PlacedAfterNarrowing,
     /// The last worker a pin names leaves.
     LastNamedLeft,
+    /// A disk removed while it is made: its maker still holds its places.
+    MakingRemoved,
+    /// The maker gives them back.
+    MakingGivenBack,
+    /// A disk removed after it was unplugged, while its worker still has
+    /// it: the worker still holds its live layer's places.
+    HeldRemoved,
+    /// The worker gives them back.
+    HeldGivenBack,
+    /// A point fails as its machine stops before its state is kept: the
+    /// worker still holds the state's places.
+    PointFailed,
+    /// The worker gives them back.
+    PointGivenBack,
 }
 
 pub struct Ninth {
@@ -98,6 +114,7 @@ impl Ninth {
         log.arriving("b");
         log.leaving("b");
         log.pins("b");
+        log.held("b");
         log
     }
 
@@ -222,6 +239,10 @@ impl Ninth {
     }
 
     fn grant(&mut self, layer: &str, by: &str, places: &[proto::Segment]) {
+        self.grant_to(disk_layer(layer), by, places);
+    }
+
+    fn grant_to(&mut self, layer: proto::StoredLayerName, by: &str, places: &[proto::Segment]) {
         let Some((first, also)) = places.split_first() else {
             return;
         };
@@ -229,7 +250,7 @@ impl Ninth {
             by,
             Reported::Granted(proto::reported::Granted {
                 granted: Some(first.clone()),
-                to: Some(disk_layer(layer)),
+                to: Some(layer),
                 by: String::from(by),
                 also: also.to_vec(),
                 ..Default::default()
@@ -492,5 +513,150 @@ impl Ninth {
             Gate::LastNamedLeft,
             C::Leave(proto::LeaveNode { node: three }),
         );
+    }
+
+    /// `count` places of storage-1 from `from` on, as the log's grants
+    /// name them.
+    fn places(from: u64, count: u64) -> Vec<proto::Segment> {
+        (0..count)
+            .map(|at| proto::Segment {
+                on: String::from("storage-1"),
+                at: ((1 << 16) + from + at) << 26,
+                r#use: None,
+            })
+            .collect()
+    }
+
+    /// The gate `gate` at the change `by`'s give-back of `places` of
+    /// `layer` makes.
+    fn given_back(
+        &mut self,
+        gate: Gate,
+        by: &str,
+        layer: proto::StoredLayerName,
+        places: &[proto::Segment],
+    ) {
+        self.gates.push((self.changes.len(), gate, self.after));
+        self.stamped(
+            by,
+            Reported::GivenBack(proto::reported::GivenBack {
+                layer: Some(layer),
+                segments: places
+                    .iter()
+                    .map(|place| proto::SegmentAt {
+                        on: place.on.clone(),
+                        at: place.at,
+                    })
+                    .collect(),
+                node: String::from(by),
+                runs: Vec::new(),
+            }),
+        );
+    }
+
+    /// After the raise: what a worker holds for a layer that goes without
+    /// its word stays held until it gives it back. A disk removed while it
+    /// is made; a disk unplugged and removed while its worker still has it;
+    /// a point failed as its machine stops before its state is kept.
+    fn held(&mut self, side: &str) {
+        let one = format!("{side}-w1");
+        let making = format!("{side}-making");
+        self.push(C::CreateDisk(proto::CreateDisk {
+            id: making.clone(),
+            made: None,
+            size: 1 << 30,
+            described: None,
+            live: format!("{making}-live"),
+            base: format!("{making}-base"),
+        }));
+        let made = Self::places(1024, 2);
+        self.grant(&format!("{making}-base"), &one, &made);
+        self.gate(
+            Gate::MakingRemoved,
+            C::RemoveDisk(proto::RemoveDisk {
+                disk: making.clone(),
+            }),
+        );
+        self.given_back(
+            Gate::MakingGivenBack,
+            &one,
+            disk_layer(&format!("{making}-base")),
+            &made,
+        );
+
+        let (boot, held, machine) = (
+            format!("{side}-d4"),
+            format!("{side}-held"),
+            format!("{side}-m4"),
+        );
+        self.disk(&boot, &one, 1, 1040);
+        self.disk(&held, &one, 1, 1044);
+        self.machine(&machine, &boot, &one);
+        self.running(&machine, &one);
+        self.push(C::PlugDevice(proto::PlugDevice {
+            machine: machine.clone(),
+            device: Some(proto::NewDevice {
+                kind: Some(proto::new_device::Kind::Block(model::BlockDevice {
+                    name: String::from("data"),
+                    disk: held.clone(),
+                    ..Default::default()
+                })),
+            }),
+        }));
+        let live = Self::places(1048, 2);
+        self.grant(&format!("{held}-live"), &one, &live);
+        self.push(C::UnplugDevice(proto::UnplugDevice {
+            machine: machine.clone(),
+            name: String::from("data"),
+        }));
+        self.gate(
+            Gate::HeldRemoved,
+            C::RemoveDisk(proto::RemoveDisk { disk: held.clone() }),
+        );
+        self.given_back(
+            Gate::HeldGivenBack,
+            &one,
+            disk_layer(&format!("{held}-live")),
+            &live,
+        );
+
+        let point = format!("{side}-p1");
+        self.push(C::CaptureMachine(proto::CaptureMachine {
+            machine: machine.clone(),
+            point: point.clone(),
+            disks: vec![proto::CapturedDisk {
+                name: String::from("boot"),
+                disk: format!("{point}-boot"),
+                live: format!("{point}-live"),
+            }],
+            ..Default::default()
+        }));
+        self.report(Reported::Taken(proto::TakenHere {
+            point: point.clone(),
+            of: Some(proto::Taken::default()),
+            machine: String::new(),
+        }));
+        let state = Self::places(1052, 2);
+        let layer = proto::StoredLayerName {
+            name: Some(proto::stored_layer_name::Name::State(point.clone())),
+        };
+        self.grant_to(layer.clone(), &one, &state);
+        self.push(C::StopMachine(proto::StopMachine {
+            machine: machine.clone(),
+            force: true,
+            grace: 0,
+        }));
+        self.gate(
+            Gate::PointFailed,
+            C::Reported(proto::Reported {
+                reported: Some(Reported::Transition(proto::Transition {
+                    machine,
+                    to: model::Phase::Stopped as i32,
+                    on: one.clone(),
+                })),
+                ..Default::default()
+            }),
+        );
+        self.given_back(Gate::PointGivenBack, &one, layer, &state);
     }
 }
