@@ -278,11 +278,16 @@ fn at_the_reserve_slowed(cleaned: bool, paced: bool, slowed: Duration, outside: 
         });
     }
     let since = Instant::now();
+    let mut copied_before: Option<u64> = None;
     let drained = loop {
         let now = stats(&source, "v-0");
         // A live layer never keeps room it could give back: it owes
-        // nothing, and holds nothing its map no longer reaches.
-        let still = settled_or_said(&now);
+        // nothing, and holds nothing its map no longer reaches. Nor is it
+        // still while it copies, making room: a tail lent nothing while the
+        // cleaner copies for a waiting write is no honest wait.
+        let copying = copied_before.is_none_or(|before| before != now.copied);
+        copied_before = Some(now.copied);
+        let still = settled_or_said(&now) && !copying;
         let waits = !source.waiting_volumes(Duration::from_secs(1)).is_empty();
         if writing.is_finished() || (still && waits) {
             // The decisions up to the moment it was seen said and settled.
@@ -4328,4 +4333,159 @@ fn traced_at(line: &str) -> std::time::SystemTime {
     std::time::UNIX_EPOCH
         + Duration::from_secs(number("tv_sec: "))
         + Duration::from_nanos(number("tv_nsec: "))
+}
+
+/// Two writes wait, their waits overlapping: the first long, the second
+/// begun once the first has waited three seconds. One segment from outside
+/// lets the first land (it needs one; the second, two). Then the layer is
+/// not said waiting for two seconds until the second has itself waited
+/// that long: the age it tells is the oldest write waiting now, and no
+/// write's start outlives it.
+#[test]
+fn the_age_of_a_wait_is_the_oldest_write_waiting_now() {
+    let what = "two overlapping waits";
+    let place = short_place(16);
+    let volume = VolumeName::from("v");
+    const SIZE: u64 = 32 * MIB;
+    const LONG: Duration = Duration::from_secs(2);
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let source = place.worker("worker-0");
+    let disk = source.warm(&volume).expect("warm");
+    let _watch = watch(what, WATCHED, &place, &[(&source, "v-0")]);
+    let mut model = Model::new(SIZE);
+    // No copy for room: only room from outside ends a wait.
+    source.hold_cleaning(true);
+    // Read whole, up to a full end segment past segment 2.
+    let mut at = 0u64;
+    loop {
+        let end = stats(&source, "v-0").end;
+        if end / SEGMENT >= 2 && end % SEGMENT + PIECE + 2 * 4096 > SEGMENT {
+            break;
+        }
+        model.write(&disk, at, &pattern(at / PIECE, PIECE as usize));
+        disk.flush().expect("a flush");
+        at += PIECE;
+    }
+    let mut moving = Moving::traced(&source, "v-0");
+    loop {
+        let now = stats(&source, "v-0");
+        if now.checkpoint_segments == 2 && now.pushed == now.end {
+            break;
+        }
+        moving.goes_on("both checkpoint slots placed, everything pushed", &now);
+        thread::sleep(Duration::from_millis(5));
+    }
+    fill_to(&place, KEPT);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !stats(&source, "v-0").pool_short {
+        assert!(Instant::now() < deadline, "{what}: the pool short");
+        thread::sleep(Duration::from_millis(5));
+    }
+    let name = LayerName::from("v-0");
+    // When writes needing more than `more` bytes were traced waiting.
+    let waits_traced = |source: &Engine, more: u64| -> Vec<std::time::SystemTime> {
+        source
+            .traced(&name)
+            .iter()
+            .filter(|line| line.contains("guest waits through"))
+            .filter(|line| {
+                line.split("needing ")
+                    .nth(1)
+                    .and_then(|rest| rest.split(' ').next())
+                    .and_then(|needing| needing.parse::<u64>().ok())
+                    .is_some_and(|needing| needing > more)
+            })
+            .map(|line| traced_at(line))
+            .collect()
+    };
+    let write = |at: u64, len: u64, seed: u64| {
+        let disk = Arc::clone(&disk);
+        thread::spawn(move || {
+            disk.write(at, &pattern(seed, len as usize))
+                .expect("a write");
+            disk.flush().expect("a flush");
+        })
+    };
+    // The first: a MiB past the full end segment, one segment.
+    let first = write(16 * MIB, MIB, 900);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while waits_traced(&source, 0).is_empty() {
+        assert!(Instant::now() < deadline, "{what}: the first write waits");
+        thread::sleep(Duration::from_millis(5));
+    }
+    // Its wait is stamped just after it is traced.
+    let first_since = loop {
+        let since = stats(&source, "v-0").waiting_since;
+        if since != 0 {
+            break since;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what}: the first write's wait stamped"
+        );
+        thread::sleep(Duration::from_millis(1));
+    };
+    thread::sleep(Duration::from_secs(3));
+    assert!(
+        source.waiting_volumes(LONG).contains(&volume),
+        "{what}: the first has waited three seconds, and is said waiting: {:?}",
+        stats(&source, "v-0")
+    );
+    // The second: five MiB, two segments.
+    let second = write(20 * MIB, 5 * MIB, 950);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    // The second, told from the first by what it needs.
+    let second_began = loop {
+        if let Some(began) = waits_traced(&source, 4 * MIB).first() {
+            break *began;
+        }
+        assert!(Instant::now() < deadline, "{what}: the second write waits");
+        thread::sleep(Duration::from_millis(5));
+    };
+    hand_back(&place, 1);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !first.is_finished() {
+        assert!(
+            Instant::now() < deadline,
+            "{what}: the first lands with a segment from outside"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+    let now = stats(&source, "v-0");
+    let waited = std::time::SystemTime::now()
+        .duration_since(second_began)
+        .unwrap_or_default();
+    assert!(!second.is_finished(), "{what}: the second still waits");
+    assert!(
+        waited < LONG,
+        "{what}: the first landed {waited:?} into the second's wait, too late to tell"
+    );
+    // The stamps are the engine's own milliseconds: the second's is the
+    // first's and the three seconds between them.
+    assert!(
+        !source.waiting_volumes(LONG).contains(&volume) && now.waiting_since >= first_since + 3000,
+        "{what}: once the first landed, the age told is the second's own ({waited:?}), not the first's: said {}, since {} against the first's {first_since}: {now:?}\n{}",
+        source.waiting_volumes(LONG).contains(&volume),
+        now.waiting_since,
+        source.traced(&name).join("\n")
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !source.waiting_volumes(LONG).contains(&volume) {
+        assert!(
+            !second.is_finished() && Instant::now() < deadline,
+            "{what}: the second, waiting {LONG:?} itself, is said waiting: {:?}",
+            stats(&source, "v-0")
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    hand_back(&place, 4);
+    within_a_minute("the second write, with room from outside", move || {
+        second.join().expect("the second write")
+    });
+    first.join().expect("the first write");
+    model.wrote(16 * MIB, &pattern(900, MIB as usize));
+    model.wrote(20 * MIB, &pattern(950, 5 * MIB as usize));
+    model.check(&disk);
 }
