@@ -37,10 +37,12 @@ async fn each_hook_of_the_maker_answers_from_a_thread_that_is_no_runtimes() {
     .await;
     let hooks = Arc::new(crate::maker::ClusterHooks {
         cluster: Arc::clone(&pool.workers[1]),
+        wanted: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         runtime: tokio::runtime::Handle::current(),
         disk: VolumeName::from("dsk-h"),
         meanwhile: None,
         short: std::sync::atomic::AtomicBool::new(false),
+        granted: std::sync::Mutex::default(),
     });
     // These workers' own reports are not agreed, so a place waits for the
     // view to catch up as long as it may (crate::link::KNOWING) before it is
@@ -62,6 +64,16 @@ async fn each_hook_of_the_maker_answers_from_a_thread_that_is_no_runtimes() {
             .place(&granted.on, granted.at)
             .expect("who holds it, through the bridge");
         assert_eq!(through.len(), 1, "{through:?}");
+        assert!(crate::maker::Hooks::wanted(hooks.as_ref()), "still wanted");
+        assert!(bridge.wanted(), "still wanted, through the bridge");
+        assert_eq!(
+            hooks.granted.lock().expect("not poisoned").clone(),
+            vec![
+                (placed.on.clone(), placed.at),
+                (PoolVolumeName::from(granted.on.as_str()), granted.at),
+            ],
+            "each grant kept as this make's"
+        );
         hooks.waiting(Some(String::from("a test's word")));
         hooks.done();
         bridge.whole(&engine_layer);
