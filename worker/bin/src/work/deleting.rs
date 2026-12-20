@@ -19,6 +19,13 @@
 //! orders no delete and lets what waits go (its bytes stay, said once), so
 //! every delete alive when it leaves took its tags before the drain began.
 //!
+//! A layer the cluster gives back when nothing has it any more (an image's
+//! layer, a removed disk's layers, a removed point's memory and state) is
+//! told by no storage server: the worker whose share of the pool its places
+//! lie in sees them go from used to free in the agreed state, and deletes
+//! them as it deletes the segments its storage server gives back, waiting
+//! the same way. Those freed before this program started are not seen.
+//!
 //! Where a given-back segment's bytes are let go of never, and stay in the
 //! bucket until the segment is written again (nothing lists the bucket to
 //! find them): what waits here is lost when this program starts again; a
@@ -68,6 +75,10 @@ pub(super) struct Deleting {
     /// Ordered deleted, and since when: held until the storage server tells
     /// their deletes ended.
     ordered: Vec<(PoolVolumeName, u64, Instant)>,
+    /// The places of this worker's share the agreed state had in use, and
+    /// at which position: one of them found free later was freed by the
+    /// cluster. None until the first look after this program starts.
+    share: Option<(u64, Places)>,
 }
 
 /// How far a worker following a disk has learned: the round it was asked
@@ -155,7 +166,11 @@ impl Deleting {
                 || self
                     .waiting
                     .iter()
-                    .any(|waiting| waiting.on == on && waiting.at == at);
+                    .any(|waiting| waiting.on == on && waiting.at == at)
+                || self
+                    .ordered
+                    .iter()
+                    .any(|(was, place, _)| *was == on && *place == at);
             if !known {
                 self.told.push((on, at, now));
             }
@@ -184,6 +199,27 @@ impl Deleting {
             }
         }
         ready
+    }
+
+    /// The position the share in use was last seen at.
+    fn share_seen_at(&self) -> Option<u64> {
+        self.share.as_ref().map(|(position, _)| *position)
+    }
+
+    /// Takes `used`, the places of this worker's share the agreed state has
+    /// in use at `position`, and answers those it had in use before and no
+    /// longer has: freed by the cluster. None at the first look.
+    fn freed(&mut self, position: u64, used: Places) -> Vec<(PoolVolumeName, u64)> {
+        let freed = self.share.as_ref().map_or_else(Vec::new, |(_, was)| {
+            was.0
+                .iter()
+                .flat_map(|(on, ats)| ats.iter().map(move |at| (on, *at)))
+                .filter(|(on, at)| !used.holds(on, *at))
+                .map(|(on, at)| (on.clone(), at))
+                .collect()
+        });
+        self.share = Some((position, used));
+        freed
     }
 
     fn idle(&self) -> bool {
@@ -273,10 +309,43 @@ impl Deleting {
 }
 
 impl<C: Cluster, P: Processes> Shared<C, P> {
+    /// The places of this worker's share the cluster freed since this was
+    /// last asked, in pool volumes that let go of their bytes: looked for
+    /// only when the agreed state moved.
+    fn freed_by_the_cluster(&self) -> Vec<(PoolVolumeName, u64)> {
+        let cluster = &self.parts.cluster;
+        let position = cluster.position();
+        if lock(&self.deleting).share_seen_at() == Some(position) {
+            return Vec::new();
+        }
+        let used = cluster.agreed().used_in_share(&self.node());
+        let freed = lock(&self.deleting).freed(position, used);
+        if freed.is_empty() {
+            return freed;
+        }
+        let deletes = self
+            .parts
+            .link
+            .heard
+            .read(|heard| heard.deletes_given_back.clone());
+        let freed: Vec<(PoolVolumeName, u64)> = freed
+            .into_iter()
+            .filter(|(on, _)| deletes.contains(on))
+            .collect();
+        if !freed.is_empty() {
+            tracing::info!(
+                segments = ?freed,
+                "places of this worker's share the cluster freed wait to be deleted, as segments given back do"
+            );
+        }
+        freed
+    }
+
     /// Orders deleted the segments given back that no worker reads any more,
     /// in the pool volumes that let go of their bytes; see [`Deleting`].
     pub(super) fn delete_given_back(&self) {
-        let told = self.parts.link.heard.take_given_back();
+        let mut told = self.parts.link.heard.take_given_back();
+        told.extend(self.freed_by_the_cluster());
         let ended = self.parts.link.heard.take_deleted();
         let now = Instant::now();
         let untold = lock(&self.deleting).deleted(&ended, now);

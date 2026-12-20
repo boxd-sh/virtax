@@ -265,3 +265,68 @@ fn a_draining_worker_orders_no_delete_and_holds_only_what_it_ordered_before() {
     assert_eq!(deleting.deleted(&[(pool(), 32)], now), Vec::new());
     assert!(deleting.idle());
 }
+
+fn share(ats: &[u64]) -> Places {
+    let mut places = Places::default();
+    for at in ats {
+        places.insert(pool(), *at);
+    }
+    places
+}
+
+/// A place of this worker's share the agreed state had in use and has no
+/// more, freed by the cluster with no storage server telling it, is
+/// answered once; nothing at the first look after a start, which has
+/// nothing to compare with.
+#[test]
+fn a_place_of_the_share_the_cluster_freed_is_answered_once_and_none_at_the_first_look() {
+    let mut deleting = Deleting::default();
+    assert_eq!(deleting.share_seen_at(), None);
+    assert_eq!(
+        deleting.freed(10, share(&[0, 64, 128])),
+        Vec::new(),
+        "nothing to compare with at the first look"
+    );
+    assert_eq!(deleting.share_seen_at(), Some(10));
+    assert_eq!(
+        deleting.freed(11, share(&[0, 192])),
+        vec![(pool(), 64), (pool(), 128)],
+        "64 and 128 freed; 192 newly used is not"
+    );
+    assert_eq!(deleting.freed(12, share(&[0, 192])), Vec::new(), "once");
+}
+
+/// What the cluster freed waits as a told give-back does, already agreed:
+/// deleted once no worker following reads it, and never when held again
+/// before; told given back by the storage server as well, it waits once.
+#[test]
+fn a_place_the_cluster_freed_waits_as_a_give_back_and_once_if_told_as_well() {
+    let record = Record::new();
+    let mut deleting = Deleting::default();
+    deleting.freed(10, share(&[64, 128]));
+    let freed: Vec<u64> = deleting
+        .freed(11, share(&[]))
+        .into_iter()
+        .map(|(_, at)| at)
+        .collect();
+    record.agree(64, 11);
+    record.agree(128, 11);
+    record.held.borrow_mut().insert(128);
+    let telling = deleting.begin_telling([VolumeName::from("v")]);
+    let mut told = freed.clone();
+    told.push(64);
+    assert_eq!(
+        record.look(&mut deleting, &told),
+        Vec::<u64>::new(),
+        "a follower"
+    );
+    assert!(holds(&deleting, 64), "held in use while it waits");
+    let round = deleting.round();
+    deleting.learned(telling, &VolumeName::from("v"), round, 11);
+    assert_eq!(
+        record.look(&mut deleting, &[]),
+        vec![64],
+        "64 once; 128 held again is never deleted"
+    );
+    assert!(deleting.idle());
+}
