@@ -729,6 +729,99 @@ fn placement_takes_a_worker_that_has_all_of_what_is_pinned_of_the_machine_when_i
     );
 }
 
+/// A machine asked for on no worker, of a new disk `{id}-d` whose chain
+/// holds `disk`'s base layer as a copy's does, as the apply places it: the
+/// worker it is placed on.
+fn placed(state: &mut State, id: &str, disk: &str) -> Option<String> {
+    let copy = format!("{id}-d");
+    self::disk(state, &copy);
+    let _ = state.update::<Volumes, _>(&copy, |volume| {
+        volume.chain.insert(
+            0,
+            proto::ChainLayer {
+                layer: format!("{disk}-base"),
+                is: Is::Frozen as i32,
+            },
+        );
+    });
+    let placed = done::<proto::Placed>(&apply_to(
+        state,
+        change(Change::CreateMachine(proto::CreateMachine {
+            id: String::from(id),
+            start: Some(model::Start {
+                from: Some(model::start::From::Efi(model::FromEfi {
+                    architecture: None,
+                    disk: copy.clone(),
+                    size: Some(model::Size {
+                        cpus: 1,
+                        memory: 1 << 30,
+                        most: None,
+                    }),
+                })),
+            }),
+            ..Default::default()
+        })),
+    ));
+    placed.on
+}
+
+#[test]
+fn a_worker_a_narrowed_pin_names_no_longer_stops_holding_it_at_the_narrowing() {
+    let mut state = at(9);
+    for name in ["w1", "w2"] {
+        worker(&mut state, name, Architecture::X8664, Some(10 * SEGMENT));
+    }
+    sized(&mut state, "w1", 16 << 30);
+    sized(&mut state, "w2", 4 << 30);
+    disk(&mut state, "d1");
+    done::<model::Disk>(&pin_disk_to(&mut state, "d1", &["w1", "w2"]));
+    for name in ["w1", "w2"] {
+        done::<proto::Noted>(&said(&mut state, name, &["d1-base"], &[]));
+    }
+    assert_eq!(placed(&mut state, "m1", "d1").as_deref(), Some("w1"));
+    assert_eq!(
+        placed(&mut state, "m2", "d1").as_deref(),
+        Some("w2"),
+        "both have it whole: the one with the least of its room given"
+    );
+    done::<model::Disk>(&pin_disk_to(&mut state, "d1", &["w2"]));
+    assert!(
+        state.table::<PinsHeld>().get(&String::from("w1")).is_some(),
+        "no word from w1 since the narrowing: the record still has it whole there"
+    );
+    assert_eq!(
+        placed(&mut state, "m3", "d1").as_deref(),
+        Some("w2"),
+        "the next machine, in the same breath, goes to the one the pin still names, though w1 has the least of its room given"
+    );
+}
+
+#[test]
+fn a_worker_a_pin_names_newly_holds_it_only_once_it_says_whole() {
+    let mut state = at(9);
+    for name in ["w1", "w2"] {
+        worker(&mut state, name, Architecture::X8664, Some(10 * SEGMENT));
+    }
+    sized(&mut state, "w1", 4 << 30);
+    sized(&mut state, "w2", 16 << 30);
+    disk(&mut state, "d1");
+    done::<model::Disk>(&pin_disk_to(&mut state, "d1", &["w1"]));
+    done::<proto::Noted>(&said(&mut state, "w1", &["d1-base"], &[]));
+    assert_eq!(placed(&mut state, "m1", "d1").as_deref(), Some("w1"));
+    done::<model::Disk>(&pin_disk_to(&mut state, "d1", &["w1", "w2"]));
+    assert_eq!(
+        placed(&mut state, "m2", "d1").as_deref(),
+        Some("w1"),
+        "w2 is named but has not said it has it whole"
+    );
+    done::<proto::Noted>(&said(&mut state, "w2", &["d1-base"], &[]));
+    assert_eq!(
+        placed(&mut state, "m3", "d1").as_deref(),
+        Some("w2"),
+        "both have it whole: the one with the least of its room given"
+    );
+}
+
 #[test]
 fn what_is_pinned_of_a_machine_is_every_pinned_layer_its_disks_and_point_read() {
     let mut state = at(9);

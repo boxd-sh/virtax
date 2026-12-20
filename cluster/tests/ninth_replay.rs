@@ -464,6 +464,35 @@ fn every_gate_of_the_ninth_rules_is_taken_both_ways_by_the_one_log() {
             )
         );
         assert!(
+            gate(Gate::SaidWholeBoth, true).said == ["b-w1", "b-w2"],
+            "{}",
+            told("both whole", Gate::SaidWholeBoth, true)
+        );
+        assert!(
+            gate(Gate::Narrowed, true).done
+                && pinned(Gate::Narrowed)
+                    .flatten()
+                    .is_some_and(|p| p.to == ["b-w2"])
+                && gate(Gate::Narrowed, true).said == ["b-w1", "b-w2"],
+            "{}",
+            told(
+                "narrowed to b-w2, b-w1's word still kept",
+                Gate::Narrowed,
+                true
+            )
+        );
+        let narrowed = gate(Gate::PlacedAfterNarrowing, true);
+        assert!(
+            narrowed.done
+                && narrowed.machine.as_ref().and_then(|m| m.on.as_deref()) == Some("b-w2"),
+            "{}",
+            told(
+                "placed on the worker the pin still names",
+                Gate::PlacedAfterNarrowing,
+                true
+            )
+        );
+        assert!(
             gate(Gate::Unpinned, true).done && pinned(Gate::Unpinned) == Some(None),
             "{}",
             told("unpinned", Gate::Unpinned, true)
