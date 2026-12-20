@@ -108,8 +108,8 @@ fn a_live_layer_followed_while_it_is_written_is_taken_over_exactly_where_it_was_
     taken.flush().expect("a flush");
     settle(&destination);
     model.check(&taken);
-    destination.stop();
-    source.stop();
+    let _ = destination.stop();
+    let _ = source.stop();
     place
         .record
         .put("v", SIZE, &[], Some("v-0"), Some("worker-2"));
@@ -207,7 +207,7 @@ fn a_released_volume_taken_back_goes_on_where_it_was_let_go() {
     disk.flush().expect("a flush");
     settle(&source);
     model.check(&disk);
-    source.stop();
+    let _ = source.stop();
     place
         .record
         .put("v", SIZE, &[], Some("v-0"), Some("worker-1"));
@@ -312,14 +312,14 @@ fn a_worker_restarted_after_a_take_over_opens_the_disk_from_the_pool_only_with_a
         .take_over(&volume, &released.tail, false)
         .expect("a take over");
     source.give_up_volume(&volume).expect("given up");
-    destination.stop();
+    let _ = destination.stop();
     let again = place.worker("worker-1");
     model.check(&again.warm(&volume).expect("warm again after a restart"));
     let let_go = again
         .release(&volume, Duration::from_secs(30))
         .expect("a release after the restart");
     assert!(let_go.tail.seq >= released.tail.seq);
-    again.stop();
+    let _ = again.stop();
     left_at(&place, "v-0", let_go.tail.end, let_go.tail.seq + 1);
     place
         .record
@@ -596,7 +596,7 @@ fn a_copy_a_crashed_open_held_aside_never_replaces_what_was_written_after_it() {
     place.set_delay(Duration::from_millis(200));
     scribble(&mut model, &taken, 15, 300);
     taken.flush().expect("a flush");
-    destination.stop();
+    let _ = destination.stop();
     place.set_delay(Duration::ZERO);
     let again = place.worker("worker-1");
     model.check(&again.warm(&volume).expect("warm again after a restart"));
@@ -621,7 +621,7 @@ fn switched_to_worker_1(place: &Place, model: &mut Model) {
     switched(place, "v-0", "worker-0", "worker-1");
     left_at(place, "v-0", released.tail.end, released.tail.seq);
     source.give_up_volume(&volume).expect("given up");
-    source.stop();
+    let _ = source.stop();
 }
 
 /// Writes to `disk` that reach the pool, then writes that stay on this
@@ -634,7 +634,7 @@ fn written_and_stopped(place: &Place, model: &mut Model, engine: &Arc<Engine>, d
     place.set_delay(Duration::from_millis(200));
     scribble(model, disk, 18, 300);
     disk.flush().expect("a flush");
-    engine.stop();
+    let _ = engine.stop();
     place.set_delay(Duration::ZERO);
 }
 
@@ -661,7 +661,7 @@ fn a_live_layer_is_not_opened_while_a_copy_of_it_is_held_aside() {
                 !place.dir.path().join("worker-1/layers/v-0").exists(),
                 "nothing of the layer is made in its place"
             );
-            engine.stop();
+            let _ = engine.stop();
             let started = place.worker("worker-1");
             let disk = started
                 .warm(&volume)
@@ -856,7 +856,7 @@ fn how_long_a_disk_shaped_like_stagings_busiest_takes_to_follow_and_take_over() 
     assert!(whole == there, "the disk reads the same on both workers");
     source.give_up_volume(&volume).expect("given up");
     settle(&destination);
-    destination.stop();
+    let _ = destination.stop();
 
     place.record.put(
         "v",
@@ -909,7 +909,7 @@ fn how_long_the_point_paths_warm_takes_after_a_follow_against_cold() {
     let followed_warm_took = started.elapsed();
     warmed.read(0, &mut whole).expect("a read");
     drop(disk);
-    followed_here.stop();
+    let _ = followed_here.stop();
     place
         .record
         .put("v", size, &frozen, Some(&next), Some("worker-2"));
@@ -957,7 +957,7 @@ fn a_released_volume_is_given_up_by_a_drop_and_never_frozen() {
     source
         .resume(&VolumeName::from("not-here"))
         .expect("taking back a volume not open here changes nothing");
-    source.stop();
+    let _ = source.stop();
     place
         .record
         .put("v", SIZE, &[], Some("v-0"), Some("worker-1"));
@@ -1112,8 +1112,8 @@ fn a_follower_behind_the_grants_reads_on_from_the_places_the_writer_named() {
         .expect("a take over, once the view has the switch and the grants before it");
     model.check(&taken);
     source.give_up_volume(&volume).expect("given up");
-    destination.stop();
-    source.stop();
+    let _ = destination.stop();
+    let _ = source.stop();
 }
 
 /// A writer that outpaces the follower's view: the places of its newest log
@@ -1312,8 +1312,8 @@ fn a_volume_taken_over_until_resumed_writes_nothing_until_it_is_resumed() {
     taken.flush().expect("a flush");
     settle(&destination);
     model.check(&taken);
-    destination.stop();
-    source.stop();
+    let _ = destination.stop();
+    let _ = source.stop();
     place
         .record
         .put("v", SIZE, &[], Some("v-0"), Some("worker-2"));
@@ -1371,8 +1371,8 @@ fn a_volume_taken_over_for_a_machine_that_does_not_run_there_is_left_as_it_was_l
     back.flush().expect("a flush");
     settle(&source);
     model.check(&back);
-    source.stop();
-    destination.stop();
+    let _ = source.stop();
+    let _ = destination.stop();
     place
         .record
         .put("v", SIZE, &[], Some("v-0"), Some("worker-2"));
@@ -1433,8 +1433,8 @@ fn how_long_writes_wait_once_a_held_volume_is_resumed() {
             for writer in writers {
                 writer.join().expect("a writer");
             }
-            destination.stop();
-            source.stop();
+            let _ = destination.stop();
+            let _ = source.stop();
         }
         busy.store(false, Ordering::Relaxed);
         for thread in spinning {
@@ -1503,8 +1503,8 @@ fn a_volume_resumed_here_and_dropped_unwritten_is_frozen_and_sealed() {
         place.record.whole(&AnyLayer::Disk(LayerName::from("v-0"))),
         "and sealed whole"
     );
-    destination.stop();
-    source.stop();
+    let _ = destination.stop();
+    let _ = source.stop();
     place
         .record
         .put("v", SIZE, &["v-0"], Some(fresh.as_str()), Some("worker-2"));
@@ -1577,8 +1577,8 @@ fn a_write_waiting_on_a_held_layer_ends_when_it_is_given_up() {
     assert!(ended.elapsed() < Duration::from_secs(1));
     writing.join().expect("the writer");
     destination.give_up_volume(&volume).expect("given up");
-    destination.stop();
-    source.stop();
+    let _ = destination.stop();
+    let _ = source.stop();
 }
 
 /// The places granted to a held layer that hold no header of it are not
@@ -1623,7 +1623,7 @@ fn a_held_takeover_given_up_after_a_storage_restart_is_never_frozen() {
         .take_over(&volume, &tail, true)
         .expect("a take over");
     assert!(taken.held());
-    destination.stop();
+    let _ = destination.stop();
     let pool = place.pool_snapshot();
     let told = place.record.told().len();
     let restarted = place.worker("worker-1");
@@ -1652,8 +1652,8 @@ fn a_held_takeover_given_up_after_a_storage_restart_is_never_frozen() {
     back.flush().expect("a flush");
     settle(&source);
     model.check(&back);
-    restarted.stop();
-    source.stop();
+    let _ = restarted.stop();
+    let _ = source.stop();
 }
 
 /// A GiveUp of a layer resumed meanwhile is refused as one that takes writes
@@ -1672,8 +1672,8 @@ fn giving_up_a_resumed_layer_is_refused_as_one_that_takes_writes() {
         destination.give_up_volume(&volume),
         Err(virtax_storage::engine::EngineError::TakesWrites(refused)) if refused == volume
     ));
-    destination.stop();
-    source.stop();
+    let _ = destination.stop();
+    let _ = source.stop();
 }
 
 /// Staging's VIR-101 case, the storage server running: a volume only
@@ -1735,12 +1735,12 @@ fn a_volume_only_followed_here_is_dropped_unopened() {
         place.pool_snapshot() == pool,
         "nothing is written into the pool"
     );
-    destination.stop();
+    let _ = destination.stop();
     source.resume(&volume).expect("taken back");
     scribble(&mut model, &disk, 63, 60);
     disk.flush().expect("a flush");
     settle(&source);
-    source.stop();
+    let _ = source.stop();
     place
         .record
         .put("v", SIZE, &["v-0"], Some("v-1"), Some("worker-2"));
@@ -1772,8 +1772,8 @@ fn let_go_unfrozen_by_both(place: &Place, model: &mut Model) {
     source.give_up_volume(&volume).expect("given up");
     destination.unfollow(&volume);
     place.record.put("v", SIZE, &[], Some("v-0"), None);
-    destination.stop();
-    source.stop();
+    let _ = destination.stop();
+    let _ = source.stop();
     assert!(
         !held_by(place, "worker-1", "v-0").is_empty(),
         "its live layer's places are held by worker-1, which no longer has it"
@@ -1810,7 +1810,7 @@ fn a_copy_of_a_disk_let_go_unfrozen_opens_nowhere() {
             && started.elapsed() < Duration::from_secs(5),
         "a start elsewhere fails at once and says why: {refused}"
     );
-    third.stop();
+    let _ = third.stop();
     place
         .record
         .put("v", SIZE, &["v-0"], Some("v-1"), Some("worker-1"));
@@ -1825,7 +1825,7 @@ fn a_copy_of_a_disk_let_go_unfrozen_opens_nowhere() {
         place.record.whole(&AnyLayer::Disk(LayerName::from("v-0"))),
         "and is sealed whole there"
     );
-    holder.stop();
+    let _ = holder.stop();
     place
         .record
         .put("c", SIZE, &["v-0"], Some("c-0"), Some("worker-3"));
@@ -1875,7 +1875,7 @@ fn a_disk_let_go_unfrozen_is_made_whole_by_a_start_and_a_stop() {
         held_by(&place, "worker-1", "v-0").is_empty(),
         "the old holder's places are sealed with the rest"
     );
-    third.stop();
+    let _ = third.stop();
     place
         .record
         .put("v", SIZE, &["v-0"], Some(fresh.as_str()), None);
@@ -1892,7 +1892,7 @@ fn a_disk_let_go_unfrozen_is_made_whole_by_a_start_and_a_stop() {
         .record
         .put("v", SIZE, &["v-0"], Some(fresh.as_str()), Some("worker-3"));
     model.check(&fourth.warm(&volume).expect("and so does the disk"));
-    fourth.stop();
+    let _ = fourth.stop();
 }
 
 /// A healthy disk, stopped normally on its worker, is copied as today: the
@@ -1918,7 +1918,7 @@ fn a_disk_stopped_normally_is_copied_as_before() {
             _ => None,
         })
         .expect("frozen at the stop");
-    worker.stop();
+    let _ = worker.stop();
     assert!(
         held_by(&place, "worker-0", "v-0").is_empty(),
         "sealed whole"
@@ -1935,7 +1935,7 @@ fn a_disk_stopped_normally_is_copied_as_before() {
         .record
         .put("v", SIZE, &["v-0"], Some(fresh.as_str()), Some("worker-1"));
     model.check(&other.warm(&volume).expect("and the disk"));
-    other.stop();
+    let _ = other.stop();
 }
 
 /// The cluster as a worker's view gives it, losing the first whole told of
@@ -2051,7 +2051,7 @@ fn a_layer_whose_whole_was_lost_is_told_whole_again_before_the_volume_is_dropped
             _ => None,
         })
         .expect("frozen at the stop");
-    worker.stop();
+    let _ = worker.stop();
     place.record.put(
         "v",
         SIZE,
@@ -3612,8 +3612,8 @@ fn a_place_read_before_its_header_was_written_is_read_again_and_its_slot_carried
         "the worker it passed to wrote a checkpoint of its own"
     );
     model.check(&taken);
-    destination.stop();
-    source.stop();
+    let _ = destination.stop();
+    let _ = source.stop();
     place
         .record
         .put("v", SIZE, &[], Some("v-0"), Some("worker-2"));
@@ -3721,8 +3721,8 @@ fn a_take_over_reads_every_place_of_the_live_layer_again() {
     );
     model.check(&taken);
     source.give_up_volume(&volume).expect("given up");
-    destination.stop();
-    source.stop();
+    let _ = destination.stop();
+    let _ = source.stop();
 }
 
 /// A live layer left with two places for its checkpoint slot's first
@@ -3769,14 +3769,14 @@ fn a_take_over_settles_a_checkpoint_slot_with_two_places_from_the_newer() {
     );
     source.give_up_volume(&volume).expect("given up");
     settle(&destination);
-    destination.stop();
-    source.stop();
+    let _ = destination.stop();
+    let _ = source.stop();
     place
         .record
         .put("v", 8 * MIB, &[], Some("v-0"), Some("worker-2"));
     let third = place.worker("worker-2");
     model.check(&third.warm(&volume).expect("opened elsewhere"));
-    third.stop();
+    let _ = third.stop();
 }
 
 /// No two segments of `engine`'s log of v-0 name one place: a place is one
@@ -3990,9 +3990,9 @@ fn a_segment_given_back_after_the_followers_last_look_is_never_given_back_again_
         .expect("the layer is taken over from the pool");
     model.check(&again);
     destination.give_up_volume(&volume).expect("given up");
-    third.stop();
-    destination.stop();
-    source.stop();
+    let _ = third.stop();
+    let _ = destination.stop();
+    let _ = source.stop();
 }
 
 /// v-0 written on worker-0 in distinct MiBs (every segment stays reached)
@@ -4355,7 +4355,7 @@ fn a_place_is_held_while_its_volume_is_here_lost_once_moved_and_held_again_when_
         Holding::Holds,
         "granted again to w, which this worker writes"
     );
-    source.stop();
+    let _ = source.stop();
 }
 
 /// A place of a layer of memory this worker is saving is its own while the
@@ -4409,5 +4409,5 @@ fn a_place_of_a_layer_of_memory_being_saved_here_is_held() {
         held.let_go();
         saving.join().expect("joined").expect("saved");
     });
-    saver.stop();
+    let _ = saver.stop();
 }

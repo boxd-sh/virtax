@@ -2900,7 +2900,8 @@ impl Engine {
                 "the engine stops with what was written when the stop was told not all in the pool; it is on this worker's disk and is pushed when opened here again"
             ),
         }
-        self.stop();
+        // A thread left running is said by `Shared::join`, by name.
+        let _ = self.stop();
         pushed
     }
 
@@ -2943,13 +2944,15 @@ impl Engine {
                 );
             }
         }
-        self.stop();
+        // A thread left running is said by `Shared::join`, by name.
+        let _ = self.stop();
         pushed
     }
 
     /// Stops the engine: see [`Self::stop_within`], with [`STOP_WAITS_MOST`].
     /// Stops the engine; whether every thread of it ended (see
     /// [`Engine::stop_within`]).
+    #[must_use = "a thread left running may still write to the pool"]
     pub fn stop(&self) -> bool {
         self.stop_within(STOP_WAITS_MOST)
     }
@@ -2957,6 +2960,7 @@ impl Engine {
     /// Stops the engine, waiting at most `within` for its threads: one held
     /// in a pool write that never answers is left to end with the program.
     /// Whether every thread ended: nothing of the engine still writes.
+    #[must_use = "a thread left running may still write to the pool"]
     pub fn stop_within(&self, within: Duration) -> bool {
         self.shared.halt();
         self.pins.wake();
@@ -3101,7 +3105,8 @@ fn remove_layer_dir(layer: &Layer) -> Result<(), EngineError> {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        self.stop();
+        // A thread left running is said by `Shared::join`, by name.
+        let _ = self.stop();
     }
 }
 

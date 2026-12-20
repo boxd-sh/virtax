@@ -1941,7 +1941,7 @@ fn a_loan_met(ending: Ending) -> bool {
             None
         }
         Ending::Crashed => {
-            source.stop();
+            let _ = source.stop();
             let again = place.worker("worker-0");
             let disk = again.warm(&volume).expect("warm after the crash");
             let opened = stats(&again, "v-0");
@@ -2087,7 +2087,7 @@ fn a_checkpoint_lent_its_place_leaves_nothing_open_at_a_crash() {
             thread::sleep(Duration::from_millis(1));
         }
         let lent = stats(&source, "v-0").borrowed_for_checkpoints > 0;
-        source.stop();
+        let _ = source.stop();
         let written = done.load(Ordering::SeqCst);
         hand_back(&place, usize::MAX);
         let again = place.worker("worker-0");
