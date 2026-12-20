@@ -304,10 +304,14 @@ fn at_the_reserve_slowed(cleaned: bool, paced: bool, slowed: Duration, outside: 
         // A live layer never keeps room it could give back: it owes
         // nothing, and holds nothing its map no longer reaches. Or it says it
         // waits honestly: its tail lacks more than every return it could
-        // still have, those counted at its last loan and the segments below
-        // what is pushed its map no longer reaches since. Nor is it still
-        // while it copies, making room, nor for the push's round after (a
-        // copy becomes a return only once pushed and checkpointed).
+        // still have, the larger of those counted at its last loan and the
+        // segments below what is pushed its map no longer reaches now, less
+        // what it owes, as `borrow` counts them (the same segments, not
+        // two kinds: the larger, not the sum). Nor is it still while it
+        // copies, making room, nor for the push's round after (a copy
+        // becomes a return only once pushed and checkpointed); nor while the
+        // pool holds a segment above its reserve, which the layer may yet be
+        // granted (what it gave back itself among them).
         if copied_since.is_none_or(|(copied, _)| copied != now.copied) {
             copied_since = Some((now.copied, Instant::now()));
         }
@@ -315,9 +319,9 @@ fn at_the_reserve_slowed(cleaned: bool, paced: bool, slowed: Duration, outside: 
             copied_since.is_some_and(|(_, since)| since.elapsed() >= Duration::from_millis(500));
         let settled = now.owed == 0 && now.unreached == 0 && now.pinned.is_empty();
         let said = now.unlent.is_some_and(|(needed, returns)| {
-            u64::from(needed) > u64::from(returns) + now.unreached
+            u64::from(needed) > u64::from(returns).max(now.unreached.saturating_sub(now.owed))
         });
-        let still = (settled || said) && quiet;
+        let still = (settled || said) && quiet && free(&place) <= KEPT;
         let waits = !source.waiting_volumes(Duration::from_secs(1)).is_empty();
         if writing.is_finished() || (still && waits) {
             // The decisions up to the moment it was seen said and settled.
