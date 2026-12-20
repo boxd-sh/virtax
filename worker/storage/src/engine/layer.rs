@@ -3270,9 +3270,15 @@ fn clean(shared: &Arc<Shared>, layer: &Arc<Layer>, written: u64) -> bool {
             )
         });
         // A pass whose first step the rule for a waiting write's room would
-        // refuse reads nothing (see `Layer::copy_refused_for_the_write`).
-        if layer
-            .copy_refused_for_the_write(&layer.log(), copied_bytes(chosen.live.min(RELOCATE_STEP)))
+        // refuse reads nothing (see `Layer::copy_refused_for_the_write`). The
+        // rule holds at a short pool only, as `relocate_step` applies it: a
+        // write that waits for a look (`may_begin`) at a pool with room is
+        // no write it guards.
+        if layer.is_short()
+            && layer.copy_refused_for_the_write(
+                &layer.log(),
+                copied_bytes(chosen.live.min(RELOCATE_STEP)),
+            )
         {
             return cleaned;
         }
