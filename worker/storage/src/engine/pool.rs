@@ -80,6 +80,15 @@ pub trait PoolIo: Send + Sync {
     /// bucket) tells its store so. Nothing for the others.
     fn shaped(&self, _at: u64, _len: u64, _shape: virtax_bucket::Shape) {}
 
+    /// The least time apart a layer's checkpoints should be, where the
+    /// pool's store holds each object's name to a count of writings in a
+    /// window and a checkpoint slot is written again in place each time
+    /// (a zonal bucket of Google Cloud Storage): a checkpoint due sooner is
+    /// taken at the first look after. None for the others.
+    fn checkpoints_apart(&self) -> Option<std::time::Duration> {
+        None
+    }
+
     /// Lets go of the segment `[at, at + len)`, given back to the cluster:
     /// done before the cluster is told, so that nothing of it is let go of
     /// once another worker may write there. Nothing, for a pool that keeps
@@ -525,6 +534,10 @@ impl PoolIo for virtax_bucket::BucketPool {
 
     fn fresh(&self, at: u64, len: u64) {
         virtax_bucket::BucketPool::fresh(self, at, len);
+    }
+
+    fn checkpoints_apart(&self) -> Option<std::time::Duration> {
+        virtax_bucket::BucketPool::checkpoints_apart(self)
     }
 
     fn shaped(&self, at: u64, len: u64, shape: virtax_bucket::Shape) {

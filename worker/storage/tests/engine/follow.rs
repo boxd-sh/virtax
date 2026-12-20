@@ -3020,6 +3020,10 @@ impl PoolIo for ReadsCounted {
         self.pool.shaped(at, len, shape);
     }
 
+    fn checkpoints_apart(&self) -> Option<std::time::Duration> {
+        self.pool.checkpoints_apart()
+    }
+
     fn give_back(
         &self,
         at: u64,
@@ -3159,6 +3163,10 @@ impl PoolIo for Counted {
 
     fn shaped(&self, at: u64, len: u64, shape: virtax_storage::bucket::Shape) {
         self.pool.shaped(at, len, shape);
+    }
+
+    fn checkpoints_apart(&self) -> Option<std::time::Duration> {
+        self.pool.checkpoints_apart()
     }
 
     fn give_back(
@@ -3872,6 +3880,10 @@ impl PoolIo for LastRead {
 
     fn shaped(&self, at: u64, len: u64, shape: virtax_storage::bucket::Shape) {
         self.pool.shaped(at, len, shape);
+    }
+
+    fn checkpoints_apart(&self) -> Option<std::time::Duration> {
+        self.pool.checkpoints_apart()
     }
 
     fn give_back(

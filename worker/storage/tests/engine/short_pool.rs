@@ -2173,6 +2173,10 @@ impl PoolIo for ReadsCounted {
         self.pool.shaped(at, len, shape);
     }
 
+    fn checkpoints_apart(&self) -> Option<std::time::Duration> {
+        self.pool.checkpoints_apart()
+    }
+
     fn give_back(
         &self,
         at: u64,

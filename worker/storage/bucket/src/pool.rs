@@ -455,6 +455,13 @@ impl BucketPool {
         }
     }
 
+    /// The least time apart two writings of one place should be, as its
+    /// store holds each name to a count of writings in a window: a
+    /// checkpoint slot is written again no sooner. None, for most stores.
+    pub fn checkpoints_apart(&self) -> Option<Duration> {
+        self.inner.objects.rewrites_apart()
+    }
+
     /// The object that holds piece `id`: its segment, and its place in it.
     pub fn key(&self, id: u64) -> String {
         self.inner.key(id)

@@ -281,6 +281,12 @@ pub struct ReleasedLog {
 
 #[derive(Debug, Default)]
 struct Checkpoints {
+    /// When the newest checkpoint was begun: the next is begun no sooner
+    /// than the pools' least time apart.
+    begun: Option<Instant>,
+    /// A checkpoint is due and was held back for that time: the push's idle
+    /// look asks again, so that it is taken, never dropped.
+    held_back: bool,
     next_slot: u8,
     at: u64,
     replayed_from: u64,
@@ -2717,10 +2723,22 @@ fn checkpoint(shared: &Arc<Shared>, layer: &Arc<Layer>, pushed: u64) {
         // guest's writes wait for, and what repays a loan: due at once.
         // So is one that repays what the layer was lent.
         let short = layer.is_short() || layer.owed.load(std::sync::atomic::Ordering::Acquire) > 0;
+        // Where a pool's store holds a name to a count of writings in a
+        // window, not sooner than it asks after the last: deferred to the
+        // first look after, never dropped (a short or owing layer looks
+        // again at every idle round, with no push needed).
+        let apart = shared.pools.checkpoints_apart();
+        let soon =
+            apart.is_some_and(|apart| held.begun.is_some_and(|begun| begun.elapsed() < apart));
         // Only a layer that wrote since: a fresh one that wrote nothing has
         // nothing to give back.
-        let due = log.end.saturating_sub(held.at) >= gap
+        let wanted = log.end.saturating_sub(held.at) >= gap
             || ((throttled || short) && log.end > held.at.max(BLOCK_U64));
+        let due = !soon && wanted;
+        held.held_back = soon && wanted;
+        if held.pending.is_none() && due {
+            held.begun = Some(Instant::now());
+        }
         match (held.pending.is_none() && due, throttled) {
             (true, true) => {
                 held.pending = Some(Snapshot {
@@ -2897,7 +2915,10 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
                 let throttled = layer.throttled.load(std::sync::atomic::Ordering::Acquire);
                 let short =
                     layer.is_short() || layer.owed.load(std::sync::atomic::Ordering::Acquire) > 0;
-                if (throttled || short) && !log.released {
+                // A checkpoint held back by the pools' least time apart is
+                // asked for again at each idle look until it is taken.
+                let held_back = layer.checkpoints().held_back;
+                if (throttled || short || held_back) && !log.released {
                     let pushed = log.pushed;
                     drop(log);
                     checkpoint(shared, layer, pushed);
