@@ -8,6 +8,7 @@ mod client;
 mod counted;
 mod credentials;
 mod fetch;
+pub mod google;
 mod host;
 mod layout;
 mod memory;
