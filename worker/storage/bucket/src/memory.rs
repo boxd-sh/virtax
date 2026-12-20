@@ -56,6 +56,9 @@ pub struct MemoryObjects {
     after_head: Mutex<Vec<(String, bytes::Bytes)>>,
     /// How many HEADs to come fail, as a store out of reach for them.
     heads_failing: AtomicU64,
+    /// How far apart it would have two writings of one name, as a store
+    /// that holds a name to a count of writings in a window says it.
+    rewrites_apart: Mutex<Option<Duration>>,
 }
 
 /// The tag of a new writing of `data`: its own, or one drawn from its bytes
@@ -206,6 +209,15 @@ impl MemoryObjects {
             .unwrap_or_else(PoisonError::into_inner)
             .insert(key.to_owned(), at);
         Some(at)
+    }
+
+    /// Says that two writings of one name should be at least `apart`, as a
+    /// store that holds each name to a count of writings in a window would.
+    pub fn set_rewrites_apart(&self, apart: Option<Duration>) {
+        *self
+            .rewrites_apart
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = apart;
     }
 
     pub fn set_latency(&self, latency: Duration) {
@@ -489,6 +501,13 @@ impl Objects for MemoryObjects {
         self.appending
     }
 
+    fn rewrites_apart(&self) -> Option<Duration> {
+        *self
+            .rewrites_apart
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn settled_by(&self, key: &str) -> Option<Instant> {
         self.landing
             .lock()
@@ -668,6 +687,10 @@ impl Objects for Arc<MemoryObjects> {
 
     fn appends(&self) -> bool {
         (**self).appends()
+    }
+
+    fn rewrites_apart(&self) -> Option<Duration> {
+        (**self).rewrites_apart()
     }
 
     fn settled_by(&self, key: &str) -> Option<Instant> {

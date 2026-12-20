@@ -216,6 +216,15 @@ impl Pools {
     }
 
     /// Each pool volume, by name.
+    /// The least time apart a layer's checkpoints should be, by the pool
+    /// that asks the longest; none where no pool asks.
+    pub fn checkpoints_apart(&self) -> Option<std::time::Duration> {
+        self.pools
+            .values()
+            .filter_map(|pool| pool.checkpoints_apart())
+            .max()
+    }
+
     pub fn each(&self) -> impl Iterator<Item = (&PoolName, &Arc<dyn PoolIo>)> {
         self.pools.iter()
     }

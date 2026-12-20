@@ -154,6 +154,10 @@ impl Objects for Counted {
         self.objects.appends()
     }
 
+    fn rewrites_apart(&self) -> Option<std::time::Duration> {
+        self.objects.rewrites_apart()
+    }
+
     fn settled_by(&self, key: &str) -> Option<Instant> {
         self.objects.settled_by(key)
     }

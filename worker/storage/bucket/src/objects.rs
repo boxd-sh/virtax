@@ -158,6 +158,14 @@ pub trait Objects: Send + Sync + 'static {
         false
     }
 
+    /// The least time apart two whole writings of one name should be for the
+    /// store to take them all, where it holds each name to a count of
+    /// writings in a window (a zonal bucket of Google Cloud Storage: ten in
+    /// ten seconds); none where it holds no such count.
+    fn rewrites_apart(&self) -> Option<std::time::Duration> {
+        None
+    }
+
     /// Appends `data` to `key`, which is `offset` bytes long, on
     /// `condition`, by `by`. `Refused` when the object is not `offset` long or
     /// not the writing the condition names; `Denied` where the store does not

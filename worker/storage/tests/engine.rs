@@ -871,6 +871,10 @@ impl PoolIo for Gated {
         self.pool.shaped(at, len, shape);
     }
 
+    fn checkpoints_apart(&self) -> Option<std::time::Duration> {
+        self.pool.checkpoints_apart()
+    }
+
     fn give_back(
         &self,
         at: u64,
@@ -1005,6 +1009,10 @@ impl PoolIo for WritesHeld {
 
     fn shaped(&self, at: u64, len: u64, shape: virtax_storage::bucket::Shape) {
         self.pool.shaped(at, len, shape);
+    }
+
+    fn checkpoints_apart(&self) -> Option<std::time::Duration> {
+        self.pool.checkpoints_apart()
     }
 
     fn give_back(
@@ -3801,6 +3809,10 @@ impl PoolIo for Counted {
         self.pool.shaped(at, len, shape);
     }
 
+    fn checkpoints_apart(&self) -> Option<std::time::Duration> {
+        self.pool.checkpoints_apart()
+    }
+
     fn give_back(
         &self,
         at: u64,
@@ -4269,6 +4281,10 @@ mod sent {
         fn shaped(&self, at: u64, len: u64, shape: virtax_storage::bucket::Shape) {
             self.inner.shaped(at, len, shape);
         }
+
+        fn checkpoints_apart(&self) -> Option<std::time::Duration> {
+            self.inner.checkpoints_apart()
+        }
         fn give_back(&self, at: u64, len: u64) -> Result<LetGo, PoolFailure> {
             told(&self.node, "give back", at, len);
             self.inner.give_back(at, len)
@@ -4371,6 +4387,10 @@ mod sent {
 
         fn appends(&self) -> bool {
             self.inner.appends()
+        }
+
+        fn rewrites_apart(&self) -> Option<std::time::Duration> {
+            self.inner.rewrites_apart()
         }
 
         fn append(
@@ -4957,6 +4977,10 @@ impl PoolIo for HeaderCrash {
 
     fn shaped(&self, at: u64, len: u64, shape: virtax_storage::bucket::Shape) {
         self.pool.shaped(at, len, shape);
+    }
+
+    fn checkpoints_apart(&self) -> Option<std::time::Duration> {
+        self.pool.checkpoints_apart()
     }
 
     fn give_back(
@@ -7911,6 +7935,12 @@ fn what_a_busy_disk_asks_of_each_object() {
         });
     }
     let objects = Arc::new(virtax_storage::bucket::MemoryObjects::appending());
+    // With VIRTAX_TEST_BUSY_FLOOR_MS, the store asks a name's writings be
+    // that far apart, as a zonal bucket would: the engine's checkpoints are.
+    let floor = number("VIRTAX_TEST_BUSY_FLOOR_MS", 0);
+    if floor > 0 {
+        objects.set_rewrites_apart(Some(Duration::from_millis(floor)));
+    }
     let tally = Arc::new(tally::Tally::new(Arc::new(objects)));
     if budget {
         tally.hold_to(10, Duration::from_secs(10));
@@ -8080,10 +8110,13 @@ fn what_a_busy_disk_asks_of_each_object() {
         size / MIB,
         rate / MIB,
         if short { "a short" } else { "a roomy" },
-        if budget {
-            "holding one name to 10 whole writes or deletes in 10 s"
-        } else {
-            "unlimited"
+        match (budget, floor) {
+            (true, 0) => String::from("holding one name to 10 whole writes or deletes in 10 s"),
+            (true, floor) => format!(
+                "holding one name to 10 whole writes or deletes in 10 s, checkpoints {floor} ms apart"
+            ),
+            (false, 0) => String::from("unlimited"),
+            (false, floor) => format!("unlimited, checkpoints {floor} ms apart"),
         },
         half / 2,
         bytes / MIB,
@@ -8131,6 +8164,63 @@ fn what_a_busy_disk_asks_of_each_object() {
         }
     }
     tally.print();
+}
+
+/// Where the pool's store asks a name's writings be far apart, a layer's
+/// checkpoints are begun no sooner than that after the last, and a
+/// checkpoint so held back is taken once the time has passed, not dropped:
+/// a layer written fast, then left, ends checkpointed within a segment of
+/// its end.
+#[test]
+fn checkpoints_are_held_apart_as_the_store_asks_and_none_is_dropped() {
+    const APART: Duration = Duration::from_millis(500);
+    let place = Place::small();
+    let objects = Arc::new(virtax_storage::bucket::MemoryObjects::appending());
+    objects.set_rewrites_apart(Some(APART));
+    let tally = Arc::new(tally::Tally::new(Arc::new(objects)));
+    let mut settings =
+        virtax_storage::bucket::Settings::new("test/pool-a", 512 * MIB, place.segment);
+    settings.piece = place.segment / 4;
+    let pool: Arc<dyn PoolIo> = Arc::new(virtax_storage::bucket::BucketPool::new(
+        Arc::clone(&tally) as Arc<dyn virtax_storage::bucket::Objects>,
+        settings,
+    ));
+    let size = 32 * MIB;
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-0"));
+    let engine = place.worker_on("worker-0", pool);
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    let mut model = Model::new(size);
+    for round in 0..8 {
+        model.write(&disk, 0, &pattern(round + 1, (6 * MIB) as usize));
+        disk.flush().expect("a flush");
+    }
+    for (key, at) in tally.slot_writes() {
+        // A slot piece's first writing is its header at the grant, its next
+        // the checkpoint's own: the ones after are a checkpoint each.
+        for pair in at.windows(2).skip(1) {
+            assert!(
+                pair[1] - pair[0] >= APART - Duration::from_millis(50),
+                "{key} written again {:?} after its last",
+                pair[1] - pair[0]
+            );
+        }
+    }
+    let left = Instant::now();
+    loop {
+        let now = stats(&engine, "v-0");
+        if now.end.saturating_sub(now.checkpoint) < place.segment {
+            break;
+        }
+        assert!(
+            left.elapsed() < APART * 4 + Duration::from_secs(5),
+            "a checkpoint held back was never taken: {} short of the end",
+            now.end - now.checkpoint
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    model.check(&disk);
 }
 
 /// On a bucket that appends, each place's objects go in the shape the engine
@@ -8233,6 +8323,8 @@ mod tally {
         headed: Arc<Mutex<BTreeMap<String, ETag>>>,
         /// The shape each key's last whole writing was put in.
         shapes: Arc<Mutex<BTreeMap<String, Shape>>>,
+        /// When each checkpoint slot's piece was written whole, by key.
+        slots: Arc<Mutex<BTreeMap<String, Vec<Instant>>>>,
         /// Keys appended to after a checkpoint slot's writing.
         appended_whole: Mutex<Vec<String>>,
         /// Keys of pieces that grow, written whole over a writing there on
@@ -8257,6 +8349,7 @@ mod tally {
                 held: Arc::default(),
                 headed: Arc::default(),
                 shapes: Arc::default(),
+                slots: Arc::default(),
                 appended_whole: Mutex::new(Vec::new()),
                 grown_rewritten: Mutex::new(Vec::new()),
                 budget: Mutex::new(None),
@@ -8350,6 +8443,11 @@ mod tally {
         }
 
         /// How many whole writings were taken in each shape.
+        /// When each checkpoint slot's piece was written whole, by key.
+        pub fn slot_writes(&self) -> BTreeMap<String, Vec<Instant>> {
+            self.slots.lock().expect("the tally").clone()
+        }
+
         pub fn shaped(&self) -> BTreeMap<String, usize> {
             let mut shaped = BTreeMap::new();
             for shape in self.shapes.lock().expect("the tally").values() {
@@ -8499,10 +8597,18 @@ mod tally {
                     .expect("the tally")
                     .push(key.to_owned());
             }
-            let shapes = Arc::clone(&self.shapes);
+            let (shapes, slots) = (Arc::clone(&self.shapes), Arc::clone(&self.slots));
             let shaped = key.to_owned();
             let done: WriteAnswer = Box::new(move |answer| {
                 if answer.is_ok() {
+                    if shape == Shape::Slot {
+                        slots
+                            .lock()
+                            .expect("the tally")
+                            .entry(shaped.clone())
+                            .or_default()
+                            .push(Instant::now());
+                    }
                     shapes.lock().expect("the tally").insert(shaped, shape);
                 }
                 done(answer);
@@ -8527,6 +8633,10 @@ mod tally {
 
         fn appends(&self) -> bool {
             self.inner.appends()
+        }
+
+        fn rewrites_apart(&self) -> Option<std::time::Duration> {
+            self.inner.rewrites_apart()
         }
 
         fn append(
