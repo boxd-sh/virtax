@@ -1,6 +1,15 @@
 //! The layout of a pool volume's objects, named by a marker object under
 //! its prefix: read at the volume's open, before anything of it is read or
-//! written, so that no worker reads a pool of another layout as its own.
+//! written, so that no worker of this build reads a pool of another layout
+//! as its own.
+//!
+//! Only this build refuses the other's pool. No build from before the
+//! layout marker may be given a pool this layout made: it reads no marker,
+//! and finds "VXP" and the layout's byte where a segment's own header
+//! ("VXSG") is, so it takes every place as one with no header of it yet. A
+//! frozen layer is then not whole, and refused; but a live layer opens as
+//! new, with nothing in it, and that worker writes it on, without headers,
+//! over what the pool held.
 //!
 //! A marker that is not there is settled by one listing of the prefix. A
 //! piece there means a pool made by an earlier build (a preview's, whose
