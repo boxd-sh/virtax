@@ -99,6 +99,8 @@ pub struct Layer {
     /// Segments with no place the cleaner began while the layer saw the
     /// pool short, moving what it empties.
     cleaner_begun_while_short: std::sync::atomic::AtomicU64,
+    /// The bytes the cleaner has copied, since the layer was opened here.
+    copied: std::sync::atomic::AtomicU64,
     /// The layer's last decisions about room, for a test that stops to say.
     #[cfg(feature = "testing")]
     traced: Mutex<std::collections::VecDeque<String>>,
@@ -128,6 +130,13 @@ pub struct Layer {
     /// `room_needed` say so while any does, and are cleared by the last one
     /// whose wait ends.
     waiters: std::sync::atomic::AtomicU64,
+    /// The log's end when the first of the writes that wait began to wait,
+    /// else `u64::MAX`.
+    wait_began_at: std::sync::atomic::AtomicU64,
+    /// The log's end when the layer began to make room at a short pool, for
+    /// a write that waits or for a tail lent nothing, else `u64::MAX`: while
+    /// it makes room, only the segments below it are victims (see `victim`).
+    room_began_at: std::sync::atomic::AtomicU64,
     /// When room for a waiting write may be asked again, and the wait after
     /// that while it is refused: doubled up to a second, reset by a grant.
     room_asked: Mutex<(Instant, Duration)>,
@@ -316,10 +325,18 @@ struct Waiting<'a> {
 }
 
 impl<'a> Waiting<'a> {
-    fn new(layer: &'a Layer) -> Self {
-        layer
+    /// Counts a write in, the log ending at `end`: the first one in keeps
+    /// where the wait began.
+    fn new(layer: &'a Layer, end: u64) -> Self {
+        if layer
             .waiters
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            == 0
+        {
+            layer
+                .wait_began_at
+                .store(end, std::sync::atomic::Ordering::Release);
+        }
         Self { layer }
     }
 }
@@ -338,6 +355,9 @@ impl Drop for Waiting<'_> {
             layer
                 .room_needed
                 .store(0, std::sync::atomic::Ordering::Release);
+            layer
+                .wait_began_at
+                .store(u64::MAX, std::sync::atomic::Ordering::Release);
         }
     }
 }
@@ -422,6 +442,8 @@ pub struct LogStats {
     /// Segments with no place the cleaner began while the layer saw the
     /// pool short.
     pub cleaner_begun_while_short: u64,
+    /// The bytes the cleaner has copied, since the layer was opened here.
+    pub copied: u64,
     /// Whether the push waits for a segment the pool has none of.
     pub starved: bool,
     /// Segments the log has written into, past what is pushed, that hold
@@ -515,6 +537,7 @@ impl Layer {
             short_spells: std::sync::atomic::AtomicU64::new(0),
             guest_begun_while_short: std::sync::atomic::AtomicU64::new(0),
             cleaner_begun_while_short: std::sync::atomic::AtomicU64::new(0),
+            copied: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "testing")]
             traced: Mutex::default(),
             may_begin: std::sync::atomic::AtomicU64::new(u64::MAX),
@@ -524,6 +547,8 @@ impl Layer {
             cleaning_refused_at: std::sync::atomic::AtomicU64::new(u64::MAX),
             room_needed: std::sync::atomic::AtomicU64::new(0),
             waiters: std::sync::atomic::AtomicU64::new(0),
+            wait_began_at: std::sync::atomic::AtomicU64::new(u64::MAX),
+            room_began_at: std::sync::atomic::AtomicU64::new(u64::MAX),
             room_asked: Mutex::new((Instant::now(), ROOM_ASKED_FIRST)),
             owed: std::sync::atomic::AtomicU64::new(0),
             borrowed: std::sync::atomic::AtomicU64::new(0),
@@ -617,13 +642,13 @@ impl Layer {
         &self,
         runs: &[Moving],
         data: &[u8],
-        for_write: bool,
+        copy_for: CopyFor,
     ) -> Result<Option<u64>, AppendError> {
         let mut moved = 0;
         let mut start = 0;
         while start < runs.len() {
             // Made for a write that waits, which has landed: no step more.
-            if for_write && !self.wants_room() {
+            if copy_for == CopyFor::AWrite && !self.wants_room() {
                 return Ok(Some(moved));
             }
             let mut end = start + 1;
@@ -632,7 +657,7 @@ impl Layer {
                 bytes += runs[end].sectors * 512;
                 end += 1;
             }
-            let Some(step) = self.relocate_step(&runs[start..end], data)? else {
+            let Some(step) = self.relocate_step(&runs[start..end], data, copy_for)? else {
                 return Ok(None);
             };
             moved += step;
@@ -641,7 +666,12 @@ impl Layer {
         Ok(Some(moved))
     }
 
-    fn relocate_step(&self, runs: &[Moving], data: &[u8]) -> Result<Option<u64>, AppendError> {
+    fn relocate_step(
+        &self,
+        runs: &[Moving],
+        data: &[u8],
+        copy_for: CopyFor,
+    ) -> Result<Option<u64>, AppendError> {
         let mut log = self.log();
         if log.phase != Phase::Live || log.released {
             return Err(AppendError::Sealed);
@@ -720,6 +750,12 @@ impl Layer {
                 self.trace(|| "copy refused: it would take the waiting write's room".to_owned());
                 return Ok(None);
             }
+            if begun > 0 && copy_for == CopyFor::Cleaning && !self.a_begun_segment_gains(&log) {
+                self.trace(|| {
+                    "copy refused: ordinary cleaning would begin a segment for no gain".to_owned()
+                });
+                return Ok(None);
+            }
             if begun > 0 && self.refuses_to_begin(&log) {
                 self.cleaning_refused_at
                     .store(log.end, std::sync::atomic::Ordering::Release);
@@ -732,7 +768,64 @@ impl Layer {
         Self::answer(&drained, &appended);
         drop(log);
         self.changed.notify_all();
+        if appended.is_ok() {
+            self.copied
+                .fetch_add(moved, std::sync::atomic::Ordering::AcqRel);
+        }
         appended.map(|()| Some(moved))
+    }
+
+    /// Whether, at a short pool, cleaning not for room may begin a segment:
+    /// only as part of a batch that empties more segments than it begins.
+    /// The batch is counted as `copy_refused_for_the_write` counts it, with no
+    /// write's room to leave: the segments below what is pushed, read least
+    /// first, copied into the end segment's room and one segment more.
+    ///
+    /// This is what closes the chain of makings of room (see `victim`): each
+    /// making of room copies each of a fixed set at most once and ends with
+    /// its write landed, the tail lent, or an honest wait; what opens the next
+    /// one, with the guest writing nothing, is a segment begun outside it.
+    /// A segment ordinary cleaning begins at a short pool empties two or more,
+    /// so the segments the layer holds strictly fall with each, and with the
+    /// guest quiet the chain is finite by that count. Copies that fit in the
+    /// end segment's room begin nothing, and stay allowed.
+    fn a_begun_segment_gains(&self, log: &Log) -> bool {
+        let segment = self.store.segment_size();
+        let left = (log.end / segment + 1) * segment - log.end;
+        let room = left + segment;
+        let before = self.store.ordinal(log.pushed.min(log.end));
+        let mut read: Vec<u64> = self
+            .map
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .live()
+            .range(..before)
+            .map(|(_, bytes)| copied_bytes(*bytes))
+            .collect();
+        read.sort_unstable();
+        let mut batch = 0u64;
+        let mut emptied = 0u64;
+        for bytes in read {
+            if batch + bytes > room {
+                break;
+            }
+            batch += bytes;
+            emptied += 1;
+        }
+        emptied > u64::from(batch > left)
+    }
+
+    /// Whether ordinary cleaning's first step of `step` bytes would begin a
+    /// segment at a short pool that `a_begun_segment_gains` refuses: a pass
+    /// that would only be refused reads nothing.
+    fn ordinary_begin_refused(&self, step: u64) -> bool {
+        if !self.is_short() {
+            return false;
+        }
+        let log = self.log();
+        let segment = self.store.segment_size();
+        let left = (log.end / segment + 1) * segment - log.end;
+        step > left && !self.a_begun_segment_gains(&log)
     }
 
     /// Whether a copy step that appends `step` bytes to the log (its data
@@ -1262,6 +1355,7 @@ impl Layer {
             cleaner_begun_while_short: self
                 .cleaner_begun_while_short
                 .load(std::sync::atomic::Ordering::Acquire),
+            copied: self.copied.load(std::sync::atomic::Ordering::Acquire),
             starved: self.starved.load(std::sync::atomic::Ordering::Acquire),
             unplaced,
             waiting_since: self
@@ -1432,8 +1526,12 @@ impl Layer {
             all.extend(queued.writes.iter().map(Owned::write));
         }
         let (mut log, saw_short) = self.wait_for_room(log, &all);
-        self.waiting_since
-            .store(0, std::sync::atomic::Ordering::Relaxed);
+        // Said waiting as long as any write waits for room: another's wait
+        // that ended does not hide this one's.
+        if self.waiters.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            self.waiting_since
+                .store(0, std::sync::atomic::Ordering::Relaxed);
+        }
         self.spend_begun(&log, &all, saw_short);
         let appended = if log.phase == Phase::Live && !log.released {
             let before = log.end;
@@ -1732,12 +1830,18 @@ impl Layer {
                         self.unlent_now()
                     )
                 });
-                self.waiting_since
-                    .store(now_ms().max(1), std::sync::atomic::Ordering::Relaxed);
+                // Since the first of the writes that wait began to.
+                let _ = self.waiting_since.compare_exchange(
+                    0,
+                    now_ms().max(1),
+                    std::sync::atomic::Ordering::Relaxed,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
                 let now = Instant::now();
                 (now, now)
             });
-            waiting.get_or_insert_with(|| Waiting::new(self));
+            let end = log.end;
+            waiting.get_or_insert_with(|| Waiting::new(self, end));
             // The largest of the writes that wait, at each look: a write that
             // waits again after a grant cleared it is guarded again. The room
             // guarded for them is the room each needs.
@@ -2975,6 +3079,7 @@ fn victim(shared: &Shared, layer: &Layer) -> Option<Victim> {
         None => 0,
     };
     let quiet = layer.tail_lent_nothing(&log);
+    let end = log.end;
     drop(log);
     let map = layer
         .map
@@ -3017,7 +3122,41 @@ fn victim(shared: &Shared, layer: &Layer) -> Option<Victim> {
         (false, true) => shared.segment / 10 * 9,
         (false, false) => shared.segment / 2,
     };
-    live.range(..pushed.min(tail))
+    // While the layer makes room at a short pool (a write waits, or its tail
+    // is lent nothing), only the segments below the end the log had when it
+    // began to: what it copies meanwhile lands at or above that end and is
+    // never a victim of it, so each victim is copied at most once, however
+    // long the push takes to place what the copies begin. That fixed set
+    // ends the making of room: a write's wait and the quiet tail after it
+    // are one, so what a wait copied is not copied again for the tail.
+    let room_from = match for_room {
+        true => {
+            let began = layer
+                .room_began_at
+                .load(std::sync::atomic::Ordering::Acquire);
+            match began {
+                u64::MAX => {
+                    let from = layer
+                        .wait_began_at
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        .min(end);
+                    layer
+                        .room_began_at
+                        .store(from, std::sync::atomic::Ordering::Release);
+                    from
+                }
+                began => began,
+            }
+        }
+        false => {
+            layer
+                .room_began_at
+                .store(u64::MAX, std::sync::atomic::Ordering::Release);
+            u64::MAX
+        }
+    };
+    let room_from = layer.store.ordinal(room_from.min(u64::MAX - 1));
+    live.range(..pushed.min(tail).min(room_from))
         .min_by_key(|(_, bytes)| **bytes)
         .filter(|(_, bytes)| **bytes < most)
         .map(|(ordinal, bytes)| Victim {
@@ -3027,6 +3166,28 @@ fn victim(shared: &Shared, layer: &Layer) -> Option<Victim> {
             for_room,
             for_write: for_room && layer.wants_room(),
         })
+}
+
+/// What a copy of the cleaner is for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CopyFor {
+    /// Room a guest's write waits for at a short pool: the copy ends at its
+    /// next step once no write waits.
+    AWrite,
+    /// The return a quiet layer's tail, lent nothing at a short pool, lacks.
+    TheTail,
+    /// Ordinary cleaning, of mostly dead segments.
+    Cleaning,
+}
+
+impl Victim {
+    fn copy_for(&self) -> CopyFor {
+        match (self.for_write, self.for_room) {
+            (true, _) => CopyFor::AWrite,
+            (false, true) => CopyFor::TheTail,
+            (false, false) => CopyFor::Cleaning,
+        }
+    }
 }
 
 struct Victim {
@@ -3135,6 +3296,13 @@ fn clean(shared: &Arc<Shared>, layer: &Arc<Layer>, written: u64) -> bool {
         {
             return cleaned;
         }
+        // Ordinary cleaning whose first step would begin a segment for no
+        // gain at a short pool reads nothing (see `a_begun_segment_gains`).
+        if chosen.copy_for() == CopyFor::Cleaning
+            && layer.ordinary_begin_refused(copied_bytes(chosen.live.min(RELOCATE_STEP)))
+        {
+            return cleaned;
+        }
         let left = budget.get_or_insert_with(|| allowance(written, shared.segment, &chosen));
         if *left == 0 {
             return cleaned;
@@ -3146,7 +3314,7 @@ fn clean(shared: &Arc<Shared>, layer: &Arc<Layer>, written: u64) -> bool {
         if layer.cleaning_waits_for_room() {
             return cleaned;
         }
-        match clean_segment(shared, layer, ordinal, left, chosen.for_write) {
+        match clean_segment(shared, layer, ordinal, left, chosen.copy_for()) {
             // Refused for room on its way to a guest's write: the pass ends.
             Ok(None) => return cleaned,
             Ok(Some(moved)) => {
@@ -3170,7 +3338,7 @@ fn clean_segment(
     layer: &Layer,
     ordinal: u32,
     budget: &mut u64,
-    for_write: bool,
+    copy_for: CopyFor,
 ) -> Result<Option<u64>, AppendError> {
     let from = u64::from(ordinal) * shared.segment;
     let to = from + shared.segment;
@@ -3214,11 +3382,11 @@ fn clean_segment(
             });
             done += sectors;
             *budget = budget.saturating_sub(sectors * 512);
-            if for_write && !layer.wants_room() {
+            if copy_for == CopyFor::AWrite && !layer.wants_room() {
                 return Ok(Some(moved));
             }
             if data.len() as u64 >= CLEAN_READ || *budget == 0 {
-                let Some(step) = layer.relocate(&moving, &data, for_write)? else {
+                let Some(step) = layer.relocate(&moving, &data, copy_for)? else {
                     return Ok(None);
                 };
                 moved += step;
@@ -3231,7 +3399,7 @@ fn clean_segment(
         }
     }
     if !moving.is_empty() {
-        let Some(step) = layer.relocate(&moving, &data, for_write)? else {
+        let Some(step) = layer.relocate(&moving, &data, copy_for)? else {
             return Ok(None);
         };
         moved += step;
@@ -3901,6 +4069,7 @@ mod tests {
             live,
             over,
             for_room: false,
+            for_write: false,
         };
         let written = 32 << 20;
         assert_eq!(
