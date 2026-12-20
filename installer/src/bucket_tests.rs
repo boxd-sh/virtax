@@ -245,8 +245,8 @@ fn the_dry_run_says_each_bucket_s_name_and_prefix_and_never_its_key() {
     assert_eq!(
         said,
         [
-            "  pool data: bucket b, prefix cluster/data",
-            "  pool more: bucket c, prefix x"
+            "  pool data: store = \"s3\", bucket b, prefix cluster/data",
+            "  pool more: store = \"s3\", bucket c, prefix x"
         ]
     );
     assert!(
@@ -337,4 +337,68 @@ fn one_pool_name_a_bucket_on_one_worker_and_not_on_another_is_refused() {
         said.contains("pool 'data' is a bucket on worker 'worker-0' and not on worker 'worker-1'"),
         "{said}"
     );
+}
+
+/// `store = "s3"` names the store a bucket is in, and a bucket with no store named is the same volume: the file is
+/// taken either way, and every node's configuration is given the same bytes, with no store in them.
+#[test]
+fn a_bucket_with_store_s3_and_one_with_no_store_are_the_same_volume_down_to_each_node_s_configuration()
+ {
+    let without = bucket("data", "virtax-pool", "cluster-a/data", true);
+    let with = without.replacen("\nbucket = ", "\nstore = \"s3\"\nbucket = ", 1);
+    assert_ne!(with, without, "the file names the store");
+    let rendered_of = |pools: &str| {
+        let spec = parsed(&format!(
+            "{CONTROL}{}{}",
+            worker("worker-0", 2, pools),
+            worker("worker-1", 3, pools)
+        ))
+        .expect("a bucket, its store named or not");
+        rendered(&spec)
+            .workers
+            .into_iter()
+            .map(|files| files.storage_toml)
+            .collect::<Vec<_>>()
+    };
+    let (named, unnamed) = (rendered_of(&with), rendered_of(&without));
+    assert_eq!(named, unnamed, "each node is given the same configuration");
+    assert!(
+        named.iter().all(|toml| !toml.contains("store")),
+        "{named:?}"
+    );
+}
+
+/// A store other than "s3" is refused before any change, saying what it may be.
+#[test]
+fn a_bucket_naming_another_store_is_refused_in_words() {
+    for store in ["gcs", "S3", ""] {
+        let pool = bucket("data", "b", "p", false).replacen(
+            "\nbucket = ",
+            &format!("\nstore = \"{store}\"\nbucket = "),
+            1,
+        );
+        assert_eq!(
+            parsed(&format!("{CONTROL}{}", worker("worker-0", 2, &pool)))
+                .expect_err("another store")
+                .to_string(),
+            format!(
+                "worker 'worker-0' storage.pools.data.store is {store:?}, which is no store this release knows: a bucket pool volume's store is \"s3\", an S3-compatible one, or is left out, which is the same"
+            )
+        );
+    }
+}
+
+/// A volume that is not a bucket names no store: an NVMe over TCP volume's or a file's store is refused alike.
+#[test]
+fn a_store_on_a_volume_that_is_not_a_bucket_is_refused_in_words() {
+    let namespace = "\n[worker.storage.target]\npaths = [\"10.0.0.10:4420\"]\nsubsystem = \"nqn.2024-08.example:block\"\nhost_nqn = \"nqn.2014-08.example:worker-0\"\nhost_id = \"00000000-0000-4000-8000-000000000002\"\n\n[worker.storage.pools.data]\nnguid = \"00000000-0000-4000-8000-0000000000aa\"\nstore = \"s3\"\n";
+    let file = "\n[worker.storage.pools.data]\nfile = \"/var/lib/virtax/pool.img\"\nsize = \"64GiB\"\nstore = \"s3\"\n";
+    for pools in [namespace, file] {
+        assert_eq!(
+            parsed(&format!("{CONTROL}{}", worker("worker-0", 2, pools)))
+                .expect_err("a store on no bucket")
+                .to_string(),
+            "worker 'worker-0' storage.pools.data says store = \"s3\", which only a bucket pool volume says (store = \"s3\"): leave it out of a volume of an NVMe over TCP target or of a file"
+        );
+    }
 }
