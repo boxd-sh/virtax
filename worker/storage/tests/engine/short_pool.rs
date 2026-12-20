@@ -3748,3 +3748,82 @@ fn a_write_waiting_after_another_wrote_over_its_fresh_data_is_paid_with_that_seg
     let model = writing.join().expect("B's write");
     model.check(&disk);
 }
+
+/// A pass chosen for a waiting write, held after its first step: the write
+/// lands meanwhile with room from outside, and once the pass is let go it
+/// takes no step more. The next copy is a new pass's, after a victim chosen
+/// anew.
+#[test]
+fn a_pass_for_a_waiting_write_stops_at_its_next_step_once_no_write_waits() {
+    const SMALL: u64 = 512 * 1024;
+    let what = "victims [4, 15], end 8, no place, a pass held after a step";
+    let Walled {
+        place,
+        source,
+        writing,
+        ..
+    } = walled(what, [4, 15], 8, false, SMALL);
+    let name = LayerName::from("v-0");
+    source.hold_copy_steps_after(&name, Some(1));
+    source.hold_cleaning(false);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let traced = source.traced(&name);
+        let chosen = traced
+            .iter()
+            .position(|line| line.contains(" victim ") && line.contains("for_room true"));
+        if chosen.is_some_and(|chosen| traced[chosen..].iter().any(|line| line.contains(" copy ")))
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what}: a pass for the write takes its first step: {}",
+            traced.join("\n")
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    // Held before its second step; its first leaves the write waiting.
+    thread::sleep(Duration::from_millis(200));
+    assert!(
+        !writing.is_finished(),
+        "{what}: the write waits after one step"
+    );
+    hand_back(&place, 4);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let now = stats(&source, "v-0");
+        if writing.is_finished() && now.room_wanted == 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what}: the write lands with room from outside: {now:?}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    // The last line before the pass is let go, stamped with its time: what
+    // follows it in the trace came after.
+    let last = source.traced(&name).last().cloned().expect("a trace");
+    let copied = stats(&source, "v-0").copied;
+    source.hold_copy_steps_after(&name, None);
+    thread::sleep(Duration::from_secs(1));
+    let traced = source.traced(&name);
+    let from = traced
+        .iter()
+        .position(|line| *line == last)
+        .unwrap_or_else(|| {
+            panic!("{what}: the trace still holds its line before the pass was let go")
+        });
+    let after = &traced[from + 1..];
+    let next = after
+        .iter()
+        .position(|line| line.contains(" victim "))
+        .unwrap_or(after.len());
+    assert!(
+        !after[..next].iter().any(|line| line.contains(" copy ")),
+        "{what}: the held pass took a step after its write landed (copied {copied} before): {}",
+        traced.join("\n")
+    );
+    let _ = writing.join().expect("the write");
+}

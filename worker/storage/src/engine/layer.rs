@@ -104,6 +104,10 @@ pub struct Layer {
     /// The layer's last decisions about room, for a test that stops to say.
     #[cfg(feature = "testing")]
     traced: Mutex<std::collections::VecDeque<String>>,
+    /// Set by a test: how many more copy steps the cleaner takes before it
+    /// holds, between two steps, until let go; none, it never holds.
+    #[cfg(feature = "testing")]
+    pub(super) steps_before_held: Mutex<Option<usize>>,
     /// How many segments with no place yet the guest's writes may begin
     /// before the worker's room is looked at again (Engine::look_at_room):
     /// the band holds between looks, whatever the load. u64::MAX while the
@@ -548,6 +552,8 @@ impl Layer {
             copied: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "testing")]
             traced: Mutex::default(),
+            #[cfg(feature = "testing")]
+            steps_before_held: Mutex::new(None),
             may_begin: std::sync::atomic::AtomicU64::new(u64::MAX),
             begun_since_look: std::sync::atomic::AtomicU64::new(0),
             unlent: Mutex::new(None),
@@ -655,6 +661,7 @@ impl Layer {
         let mut moved = 0;
         let mut start = 0;
         while start < runs.len() {
+            self.held_between_steps();
             // Made for a write that waits, which has landed: no step more.
             if copy_for == CopyFor::AWrite && !self.wants_room() {
                 return Ok(Some(moved));
@@ -890,6 +897,32 @@ impl Layer {
         returns + emptied
             < self.unplaced_in(log) + begun + u64::from(self.checkpoint_room_lacking())
     }
+
+    /// Holds the cleaner between two copy steps while a test says so (see
+    /// `steps_before_held`).
+    #[cfg(feature = "testing")]
+    fn held_between_steps(&self) {
+        loop {
+            {
+                let mut left = self
+                    .steps_before_held
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match *left {
+                    None => return,
+                    Some(0) => {}
+                    Some(more) => {
+                        *left = Some(more - 1);
+                        return;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[cfg(not(feature = "testing"))]
+    fn held_between_steps(&self) {}
 
     /// Keeps what `what` says among the layer's last decisions about room,
     /// for a test: nothing is kept, nor said, in a build for machines.
