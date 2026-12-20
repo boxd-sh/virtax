@@ -123,15 +123,20 @@ impl Shared {
         self.stopped.load(Ordering::Acquire)
     }
 
-    pub fn spawn(&self, name: String, work: impl FnOnce() + Send + 'static) {
+    /// Starts `work` on a thread of its own: whether it started.
+    pub fn spawn(&self, name: String, work: impl FnOnce() + Send + 'static) -> bool {
         match thread::Builder::new().name(name).spawn(work) {
             Ok(handle) => {
                 if let Ok(mut threads) = self.threads.lock() {
                     threads.retain(|thread| !thread.is_finished());
                     threads.push(handle);
                 }
+                true
             }
-            Err(error) => tracing::error!(%error, "an engine thread did not start"),
+            Err(error) => {
+                tracing::error!(%error, "an engine thread did not start");
+                false
+            }
         }
     }
 

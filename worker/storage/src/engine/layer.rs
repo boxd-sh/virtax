@@ -2101,6 +2101,13 @@ impl Layer {
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
 
+    /// A push thread counted as about to start did not start.
+    pub fn push_never_began(&self) {
+        self.pushes
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        self.changed.notify_all();
+    }
+
     /// Whether every push thread of the layer has returned: no write of it
     /// is on its way to a block pool.
     pub fn pushes_ended(&self) -> bool {
