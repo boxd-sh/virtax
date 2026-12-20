@@ -36,6 +36,7 @@ mod answered;
 mod caught_up;
 mod deletes_held;
 mod held_back;
+mod maker_hooks;
 mod pile;
 mod questions;
 mod switch_barrier;

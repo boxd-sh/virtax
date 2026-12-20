@@ -181,10 +181,12 @@ impl<C: Cluster> Hooks for ClusterHooks<C> {
         on: &crate::names::PoolVolumeName,
         at: u64,
     ) -> Result<Vec<virtax_storage::Segment>, String> {
-        let caught_up = self.runtime.block_on(tokio::time::timeout(
-            crate::link::KNOWING,
-            self.cluster.caught_up(),
-        ));
+        // Made inside the runtime: this is called from the image maker's
+        // engine threads, which are no runtime's, and a timer made outside
+        // one panics.
+        let caught_up = self.runtime.block_on(async {
+            tokio::time::timeout(crate::link::KNOWING, self.cluster.caught_up()).await
+        });
         if caught_up.is_err() {
             tracing::warn!(%on, at, "this worker's view has not applied a report of its own: who holds a place is answered as the view has it");
         }
@@ -241,7 +243,7 @@ pub fn public_reach(
     )
 }
 
-struct Bridge(Arc<dyn Hooks>);
+pub(crate) struct Bridge(pub(crate) Arc<dyn Hooks>);
 
 impl virtax_images::ClusterHooks for Bridge {
     fn grant(&self, layer: &engine::LayerName) -> Result<Granted, NotGranted> {
