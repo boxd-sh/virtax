@@ -853,6 +853,183 @@ fn a_return_held_behind_a_tail_with_no_place_is_not_room_on_its_way() {
     );
 }
 
+/// The same layer at the reserve, its write waiting for one segment from
+/// outside, but the store slowed past a flush's patience as that segment
+/// comes: the place's header is written, its flush ends unanswered with the
+/// put still on its way, and after the last try the place is given back
+/// while the put is in flight, so the engine keeps it back from the pool. The store then
+/// answers again and the put lands. Nothing else tells the cluster anything:
+/// the place kept back goes back as the layer next asks for one, and the
+/// write ends within a bound, not at the next tell of another layer.
+#[test]
+fn a_place_kept_back_for_a_put_in_flight_goes_back_once_it_lands_and_the_waiting_write_ends() {
+    let mut place = short_place(32);
+    // A file pool takes every give-back at once: nothing is kept back.
+    if place.on_the_file() {
+        return;
+    }
+    // A flush waits twice the patience, 2 s, while a put through the slowed
+    // store is on its way for its whole deadline (5 s; through the proxy each
+    // try is cut at the client's first byte, 2 s, and asked again): the
+    // header's last try ends with its put on its way, on either store.
+    if let Some((_, settings)) = place.bucket.as_mut() {
+        settings.patience = Duration::from_secs(1);
+    }
+    let volume = VolumeName::from("v");
+    const SIZE: u64 = 64 * MIB;
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let held = Arc::new(WritesHeld::new(place.base()));
+    held.let_go();
+    let source = place.worker_on("worker-0", Arc::clone(&held) as Arc<dyn PoolIo>);
+    let disk = source.warm(&volume).expect("warm");
+    let _watch = watch(
+        "a place kept back for a put in flight goes back once it lands",
+        WATCHED,
+        &place,
+        &[(&source, "v-0")],
+    );
+    source.hold_cleaning(true);
+    let mut model = Model::new(SIZE);
+    // A MiB a write, three to a segment: eight segments, written once.
+    let write = |model: &mut Model, at: u64, seed: u64| {
+        model.write(&disk, at * MIB, &pattern(seed, MIB as usize));
+        disk.flush().expect("a flush");
+    };
+    for at in 0..24u64 {
+        write(&mut model, at, at + 1);
+    }
+    settle(&source);
+    // While the layer looks at no room and the cluster holds its answer to
+    // any question for a place: a return, three segments read lightly, the
+    // tail of three segments, the pool filled, and two of the guest's writes
+    // past the tail, in a segment of their own. Nothing the push writes is
+    // held, and nothing waits for the push to ask: whenever it asks for the
+    // tail's first place, before the answers are let go or after, it is
+    // answered only once the pool is at its reserve.
+    source.hold_looks(true);
+    place.record.state.lock().expect("record").grants_held = true;
+    model = mib_writes_within_a_minute(
+        "the tail's writes while the cluster's answers are held",
+        &source,
+        &disk,
+        model,
+        [0u64, 1, 2, 3, 4, 6, 7, 9, 10]
+            .iter()
+            .map(|at| (*at, at + 100))
+            .collect(),
+    );
+    fill_to(&place, KEPT);
+    model = mib_writes_within_a_minute(
+        "the guest's writes past the tail before the layer sees the pool short",
+        &source,
+        &disk,
+        model,
+        vec![(40, 200), (41, 201)],
+    );
+    let begun = stats(&source, "v-0");
+    assert!(
+        !begun.short && !begun.pool_short && begun.guest_begun_while_short == 0,
+        "the guest's writes went in before the layer saw the pool short: {begun:?}"
+    );
+    place.record.state.lock().expect("record").grants_held = false;
+    let mut moving = Moving::traced(&source, "v-0");
+    loop {
+        let now = stats(&source, "v-0");
+        if now.short {
+            break;
+        }
+        moving.goes_on("the push finding the pool short", &now);
+        thread::sleep(Duration::from_millis(5));
+    }
+    let writing = {
+        let disk = Arc::clone(&disk);
+        thread::spawn(move || {
+            model.write(&disk, 42 * MIB, &pattern(202, MIB as usize));
+            disk.flush().expect("a flush");
+            model
+        })
+    };
+    let mut moving = Moving::traced(&source, "v-0");
+    loop {
+        let now = stats(&source, "v-0");
+        if now.room_wanted != 0 {
+            break;
+        }
+        assert!(!writing.is_finished(), "the third write waits: {now:?}");
+        moving.goes_on("the third write coming to wait", &now);
+        thread::sleep(Duration::from_millis(5));
+    }
+    source.hold_looks(false);
+    source.hold_cleaning(false);
+    // Waits until the layer holds still with the write waiting, said: as
+    // long as a loaded host takes, failing only on a layer that moves on end.
+    let mut moving = Moving::traced(&source, "v-0");
+    let mut still: Option<(virtax_storage::engine::LogStats, Instant)> = None;
+    let waits = loop {
+        let now = stats(&source, "v-0");
+        assert!(now.end < 1 << 30, "the log does not grow on end: {now:?}");
+        assert!(!writing.is_finished(), "the write waits for room: {now:?}");
+        let said = source.waiting_volumes(Duration::from_secs(1)) == vec![volume.clone()];
+        let same = still
+            .as_ref()
+            .is_some_and(|(was, _)| (was.end, was.pushed) == (now.end, now.pushed));
+        if !same {
+            still = Some((now.clone(), Instant::now()));
+        } else if said
+            && still
+                .as_ref()
+                .is_some_and(|(_, since)| since.elapsed() > Duration::from_secs(2))
+        {
+            break now;
+        }
+        moving.goes_on("the write coming to wait, said", &now);
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(
+        waits.unlent.map(|(needed, returns)| needed > returns),
+        Some(true),
+        "its tail lacks more than it gives back: {waits:?}"
+    );
+    let given_back = stats(&source, "v-0");
+    // Every request answered after 4.5 s.
+    place.set_delay(Duration::from_millis(4500));
+    hand_back(&place, 1);
+    // The grant's header is tried four times, each flush ending after 2 s;
+    // the last ends with its put on its way, and the place is given back
+    // then: kept back from the pool.
+    let slowed = Instant::now();
+    while source.kept_back() == 0 {
+        assert!(
+            slowed.elapsed() < Duration::from_secs(60),
+            "a place is kept back for a put on its way: {:?}",
+            stats(&source, "v-0")
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        !writing.is_finished(),
+        "the write waits while the store is slow"
+    );
+    place.set_delay(Duration::ZERO);
+    let landed = Instant::now();
+    let mut moving = Moving::traced(&source, "v-0");
+    while !writing.is_finished() {
+        let now = stats(&source, "v-0");
+        assert!(
+            landed.elapsed() < Duration::from_secs(10),
+            "the write ends within 10 s of the store answering again: {now:?} (before the place came: {given_back:?})\nits last decisions about room:\n{}",
+            source.traced(&LayerName::from("v-0")).join("\n")
+        );
+        moving.goes_on("the write once the store answers again", &now);
+        thread::sleep(Duration::from_millis(20));
+    }
+    let model = writing.join().expect("the writes");
+    settle(&source);
+    model.check(&disk);
+}
+
 /// As above, with the push a segment behind when the pool reaches its
 /// reserve (its question for the tail's first place answered only then)
 /// and the guest's first two writes past the tail appended before the layer

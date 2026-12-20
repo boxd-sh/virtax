@@ -676,6 +676,13 @@ impl Engine {
 
     /// Whether this worker holds `pool:at` by the record, as a refused put
     /// of it asks, for a test.
+    /// How many places given back with a write still on its way are kept
+    /// back from the pool, for a test.
+    #[cfg(feature = "testing")]
+    pub fn kept_back(&self) -> usize {
+        self.shared.kept_back()
+    }
+
     #[cfg(feature = "testing")]
     pub fn holds_place(&self, pool: &PoolName, at: u64) -> virtax_bucket::Holding {
         holding(
