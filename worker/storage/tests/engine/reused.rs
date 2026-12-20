@@ -407,7 +407,7 @@ fn a_layer_freed_by_the_cluster_is_deleted_where_this_engine_wrote_it() {
             "{at}: deleted, it reads as nothing"
         );
     }
-    maker.stop();
+    let _ = maker.stop();
 }
 
 /// The same places granted again here to another image's layer, written
@@ -436,7 +436,7 @@ fn a_layer_freed_and_its_places_granted_again_is_not_deleted_over_the_new_writin
         .collect();
     maker.delete_given_back(&ordered);
     reads_as(&place, "v", "image-b", &content);
-    maker.stop();
+    let _ = maker.stop();
 }
 
 /// A place freed of a layer this engine wrote, its delete ordered, and
@@ -475,8 +475,8 @@ fn a_delete_of_a_freed_place_granted_again_to_another_writer_here_deletes_nothin
         .collect();
     server.delete_given_back(&ordered);
     reads_as(&place, "v", "image-m", &content);
-    server.stop();
-    maker.stop();
+    let _ = server.stop();
+    let _ = maker.stop();
 }
 
 /// A give-back told late: v's layer wrote place X here and its pool let X
@@ -501,7 +501,7 @@ fn a_give_back_told_late_after_its_place_was_granted_again_deletes_nothing() {
     v.flush().expect("v's flush");
     assert!(server.settle(Duration::from_secs(60)));
     drop(v);
-    server.stop();
+    let _ = server.stop();
     drop(server);
     let places = freed(&place, &AnyLayer::Disk(LayerName::from("v-0")));
     for (_, at) in &places {
@@ -532,7 +532,7 @@ fn a_give_back_told_late_after_its_place_was_granted_again_deletes_nothing() {
     let server = place.worker_on("worker-0", Arc::clone(&pool));
     server.delete_given_back(&shared);
     drop(w);
-    writer.stop();
+    let _ = writer.stop();
     place
         .record
         .put("w", 8 * MIB, &[], Some("w-0"), Some("worker-2"));
@@ -544,6 +544,6 @@ fn a_give_back_told_late_after_its_place_was_granted_again_deletes_nothing() {
     w.read(0, &mut read).expect("a read");
     assert!(read == content, "w reads as written");
     drop(w);
-    reader.stop();
-    server.stop();
+    let _ = reader.stop();
+    let _ = server.stop();
 }
