@@ -176,7 +176,11 @@ impl Pools {
     /// ([`PoolIo::deletes_given_back`]); a segment written to here since is
     /// left as it is, unless it was written for the layer the cluster freed it
     /// of, named with it. Says what it did, and what a pool could not do.
-    pub fn delete(&self, segments: &[(PoolName, u64, Option<AnyLayer>)]) {
+    pub fn delete(
+        &self,
+        segments: &[(PoolName, u64, Option<AnyLayer>)],
+        unclaimed: &dyn Fn(&PoolName, u64, &AnyLayer) -> bool,
+    ) {
         let (mut deleted, mut kept) = (0usize, 0usize);
         let mut undeleted: Vec<(PoolName, u64)> = Vec::new();
         let mut first = None;
@@ -188,6 +192,15 @@ impl Pools {
             else {
                 continue;
             };
+            // Asked of a place freed of a layer just before its own delete,
+            // not of every segment first: the window to a grant elsewhere is
+            // this segment's alone.
+            if let Some(layer) = freed
+                && !unclaimed(name, *at, layer)
+            {
+                kept += 1;
+                continue;
+            }
             let freed = freed.as_ref().map(ToString::to_string);
             match pool.delete(*at, self.segment, freed.as_deref()) {
                 Ok(true) => deleted += 1,

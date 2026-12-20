@@ -254,6 +254,7 @@ fn change(told: wire::told::Told) -> Option<Change> {
         | T::Local(_)
         | T::GivenBack(_)
         | T::Deleted(_)
+        | T::Deleting(_)
         | T::Sizes(_)
         | T::Disk(_)
         | T::Released(_)

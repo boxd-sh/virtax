@@ -159,6 +159,7 @@ impl Deleting {
         released: &dyn Fn(&PoolVolumeName, u64) -> bool,
         position: u64,
         free: &dyn Fn(&PoolVolumeName, u64) -> bool,
+        publish: &dyn Fn(Places),
     ) -> Vec<Waiting> {
         self.looked = Some(now);
         for (on, at) in told {
@@ -178,6 +179,10 @@ impl Deleting {
                 self.told.push((on, at, now));
             }
         }
+        // Held from here, before any is looked at as free: a grant made
+        // between the look and the order cannot take a place about to be
+        // ordered deleted.
+        publish(self.held());
         let round = self.rounds;
         for (on, at, since) in std::mem::take(&mut self.told) {
             match (released(&on, at), now.duration_since(since) < AGREEING) {
@@ -201,6 +206,13 @@ impl Deleting {
                 false => self.waiting.push(waiting),
             }
         }
+        // What is ready is held too, until it is ordered (then held as
+        // ordered).
+        let mut held = self.held();
+        for waiting in &ready {
+            held.insert(waiting.on.clone(), waiting.at);
+        }
+        publish(held);
         ready
     }
 
@@ -278,6 +290,21 @@ impl Deleting {
             }
         }
         let_go
+    }
+
+    /// `segments` the storage server says it is still deleting: held as
+    /// ordered from `now`, each that is not held already, until told
+    /// deleted (or let go of after [`ORDERED_MOST`]).
+    fn resumed(&mut self, segments: &[(PoolVolumeName, u64)], now: Instant) {
+        for (on, at) in segments {
+            let held = self
+                .ordered
+                .iter()
+                .any(|(was, place, _)| was == on && place == at);
+            if !held {
+                self.ordered.push((on.clone(), *at, now));
+            }
+        }
     }
 
     /// `segments` are ordered deleted at `now`: held until told deleted.
@@ -375,6 +402,14 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// Orders deleted the segments given back that no worker reads any more,
     /// in the pool volumes that let go of their bytes; see [`Deleting`].
     pub(super) fn delete_given_back(&self) {
+        // What the storage server says it is still deleting (first, on every
+        // conversation): held as ordered until each is told deleted.
+        let resumed = self.parts.link.heard.take_deleting();
+        if !resumed.is_empty() {
+            let mut deleting = lock(&self.deleting);
+            deleting.resumed(&resumed, Instant::now());
+            *lock(&self.held_by_deletes) = deleting.held();
+        }
         let mut told = self.parts.link.heard.take_given_back();
         told.extend(self.freed_by_the_cluster());
         let ended = self.parts.link.heard.take_deleted();
@@ -429,12 +464,20 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             !agreed_used.holds(on, at) && !used.holds(on, at) && !granted.holds(on, at)
         };
         let mut deleting = lock(&self.deleting);
-        let ready = deleting.look(told, now, &released, position, &|on, at| {
-            released(on, at)
-                && pieces.iter().any(|stretch| {
-                    stretch.on == *on && stretch.from <= at && at + state.segment <= stretch.to
-                })
-        });
+        let publish = |held: Places| *lock(&self.held_by_deletes) = held;
+        let ready = deleting.look(
+            told,
+            now,
+            &released,
+            position,
+            &|on, at| {
+                released(on, at)
+                    && pieces.iter().any(|stretch| {
+                        stretch.on == *on && stretch.from <= at && at + state.segment <= stretch.to
+                    })
+            },
+            &publish,
+        );
         // A storage server that no longer says it deletes (a link of a build
         // before, or not told yet): they wait for one that does.
         let (ready, later): (Vec<_>, Vec<_>) = ready

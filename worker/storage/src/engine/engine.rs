@@ -1248,33 +1248,28 @@ impl Engine {
     pub fn delete_given_back(&self, segments: &[(PoolName, u64, Option<AnyLayer>)]) {
         // A place freed of a layer, with no give-back of this worker's, is
         // deleted only while the record names no one at it: granted since,
-        // to another writer of this worker (an image being made) or one a
-        // program that started again granted, it is someone's again, and
-        // the delete would take its new writing. Asked just before the
-        // pool's delete; the worker holds such a place from any grant until
-        // its delete is told ended, and this covers a worker that started
-        // again meanwhile.
-        let segments: Vec<(PoolName, u64, Option<AnyLayer>)> = segments
-            .iter()
-            .filter(|(on, at, freed)| {
-                let Some(freed) = freed else {
-                    return true;
-                };
-                match self.shared.cluster.place(on, *at) {
-                    Ok(held) if held.iter().all(|segment| segment.usage == Use::Free) => true,
-                    Ok(held) => {
-                        tracing::info!(%on, at, %freed, usage = ?held.first().map(|segment| &segment.usage), "a place freed of a layer is someone's again: not deleted");
-                        false
-                    }
-                    Err(why) => {
-                        tracing::warn!(%on, at, %freed, %why, "whether a place freed of a layer is someone's again is not known: not deleted, its bytes stay until written again");
-                        false
-                    }
-                }
-            })
-            .cloned()
-            .collect();
-        self.shared.pools.delete(&segments);
+        // to another writer of this worker (an image being made) or by a
+        // program that started again, it is someone's again, and the delete
+        // would take its new writing. Asked of each segment just before its
+        // own delete. The worker holds such a place from any grant until its
+        // delete is told ended, and is told what is still being deleted at
+        // every new conversation; this is the belt.
+        let unclaimed = |on: &PoolName, at: u64, freed: &AnyLayer| match self
+            .shared
+            .cluster
+            .place(on, at)
+        {
+            Ok(held) if held.iter().all(|segment| segment.usage == Use::Free) => true,
+            Ok(held) => {
+                tracing::info!(%on, at, %freed, usage = ?held.first().map(|segment| &segment.usage), "a place freed of a layer is someone's again: not deleted");
+                false
+            }
+            Err(why) => {
+                tracing::warn!(%on, at, %freed, %why, "whether a place freed of a layer is someone's again is not known: not deleted, its bytes stay until written again");
+                false
+            }
+        };
+        self.shared.pools.delete(segments, &unclaimed);
     }
 
     /// The worker's room as last answered: free, kept, the band then, and

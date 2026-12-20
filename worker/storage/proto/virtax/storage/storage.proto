@@ -295,6 +295,7 @@ message Told {
     TellReleased released = 16;
     TellBehind behind = 19;
     TellDeleted deleted = 21;
+    TellDeleting deleting = 22;
   }
 }
 
@@ -305,6 +306,14 @@ message Told {
 // at start demands that the store keeps that condition). Told once each
 // order's thread is done, whatever it deleted; a worker holds the segments as
 // in use until it hears this.
+// The segments of the orders to delete this storage server is still
+// carrying out, told first on every conversation (none: an empty list): a
+// worker whose program started again holds them, granting none, until each
+// is told deleted. A worker of a build before ignores it.
+message TellDeleting {
+  repeated Segment segments = 1;
+}
+
 message TellDeleted {
   repeated Segment segments = 1;
 }

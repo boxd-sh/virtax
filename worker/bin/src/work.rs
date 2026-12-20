@@ -4526,6 +4526,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             return;
         }
         let (cluster, making_now) = (self.shared.parts.cluster.clone(), self.making.clone());
+        let spoke = self.shared.parts.link.heard.spoke();
         let (disk, source, layer) = (disk.clone(), source.clone(), layer.clone());
         let position = cluster.position();
         let source_kind = match &source {
@@ -4559,6 +4560,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                     disk: disk.clone(),
                     meanwhile: crate::maker::meanwhile(&source),
                     short: std::sync::atomic::AtomicBool::new(false),
+                    spoke: Some(spoke),
                 });
                 if hooks.meanwhile.is_some() {
                     hooks.waiting(hooks.meanwhile.clone());

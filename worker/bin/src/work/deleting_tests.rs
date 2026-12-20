@@ -36,6 +36,7 @@ impl Record {
                 &|_, at| self.agreed.borrow().contains(&at),
                 *self.position.borrow(),
                 &|_, at| !self.held.borrow().contains(&at),
+                &|_| {},
             )
             .into_iter()
             .map(|waiting| waiting.at)
@@ -156,9 +157,14 @@ fn a_give_back_never_agreed_is_no_longer_looked_for_after_a_while() {
     let record = Record::new();
     let mut deleting = Deleting::default();
     let long_ago = Instant::now() - AGREEING - Duration::from_secs(1);
-    let ready = deleting.look(vec![(pool(), 64)], long_ago, &|_, _| false, 10, &|_, _| {
-        true
-    });
+    let ready = deleting.look(
+        vec![(pool(), 64)],
+        long_ago,
+        &|_, _| false,
+        10,
+        &|_, _| true,
+        &|_| {},
+    );
     assert!(ready.is_empty());
     assert_eq!(record.look(&mut deleting, &[]), Vec::<u64>::new());
     assert!(deleting.idle());
@@ -377,5 +383,44 @@ fn a_place_freed_and_used_again_before_its_order_names_no_layer() {
     assert_eq!(
         deleting.naming(vec![(pool(), 64)]),
         vec![(pool(), 64, None)]
+    );
+}
+
+/// A look publishes what it holds before it asks whether a place is free,
+/// with what was just told in it, and again with what is ready: a grant
+/// between the look and the order never sees a place about to be ordered as
+/// free.
+#[test]
+fn a_look_publishes_what_it_holds_before_asking_whether_a_place_is_free() {
+    let record = Record::new();
+    record.agree(64, 12);
+    let mut deleting = Deleting::default();
+    let published: RefCell<Vec<Places>> = RefCell::new(Vec::new());
+    let asked_free: RefCell<Vec<usize>> = RefCell::new(Vec::new());
+    let ready = deleting.look(
+        vec![(pool(), 64)],
+        Instant::now(),
+        &|_, at| record.agreed.borrow().contains(&at),
+        12,
+        &|_, _| {
+            asked_free.borrow_mut().push(published.borrow().len());
+            true
+        },
+        &|held| published.borrow_mut().push(held),
+    );
+    assert_eq!(ready.len(), 1);
+    assert_eq!(
+        asked_free.borrow().as_slice(),
+        &[1],
+        "published once before the free check"
+    );
+    let published = published.borrow();
+    assert!(
+        published[0].holds(&pool(), 64),
+        "held before it was asked free"
+    );
+    assert!(
+        published.last().unwrap().holds(&pool(), 64),
+        "held while ready, until ordered"
     );
 }

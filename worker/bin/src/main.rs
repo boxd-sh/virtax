@@ -1149,7 +1149,7 @@ async fn serve<C: cluster::Cluster>(
         tokio::task::spawn_blocking(move || maker(&node, &own, pools.as_deref(), scratch, reach))
             .await??
     };
-    let link = link::Link::open(flags.link, cluster.clone());
+    let link = link::Link::open_holding(flags.link, cluster.clone(), Arc::clone(&held_by_deletes));
     let heard = link.heard.clone();
     let paths = config::Paths {
         vmm: vmm_program(flags.vmm)?,

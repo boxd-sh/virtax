@@ -364,6 +364,7 @@ impl Orders {
                     .map(|(on, at, _)| (on.clone(), *at))
                     .collect();
                 let told = ended.clone();
+                self.link.deleting(&ended);
                 if let Err(error) = std::thread::Builder::new()
                     .name(String::from("delete"))
                     .spawn(move || {

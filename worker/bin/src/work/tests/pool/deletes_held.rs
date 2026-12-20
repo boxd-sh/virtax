@@ -55,6 +55,7 @@ async fn a_place_held_for_a_delete_is_not_granted_through_the_makers_hook() {
         disk: VolumeName::from("dsk-d"),
         meanwhile: None,
         short: std::sync::atomic::AtomicBool::new(false),
+        spoke: None,
     });
     let layer = LayerName::from(LIVE);
     let placed = tokio::task::spawn_blocking(move || hooks.grant(&layer))
@@ -71,6 +72,91 @@ async fn a_place_held_for_a_delete_is_not_granted_through_the_makers_hook() {
     assert!(
         holding.contains(&(again.on.clone(), again.at)),
         "a place no longer held is granted: {again:?}"
+    );
+    pool.down().await;
+}
+
+/// A worker whose program started again while its storage server was still
+/// deleting: an image's grant waits for the storage server's first word,
+/// which says what it is still deleting; those places are then held, and the
+/// grant takes none of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_started_again_grants_none_of_what_its_storage_server_still_deletes() {
+    let pool = Pool::up(24).await;
+    pool.propose(cluster::change::Change::CreateDisk(cluster::CreateDisk {
+        id: "dsk-d".into(),
+        made: None,
+        size: 8 << 30,
+        described: None,
+        live: LIVE.into(),
+        base: "dsk-d-base".into(),
+    }))
+    .await;
+    pool.until("the disk is made", |pool| {
+        pool.agreed()
+            .table::<virtax_cluster::state::Volumes>()
+            .get(&String::from("dsk-d"))
+            .is_some()
+    })
+    .await;
+    pool.until(
+        "worker-1, started with nothing, is handed a piece",
+        |pool| pool.held("worker-1") == PIECE && pool.sees_its_room(1),
+    )
+    .await;
+    let writer = Arc::clone(&pool.workers[1]);
+    let held = Arc::new(std::sync::Mutex::new(crate::state::Places::default()));
+    writer.held_for_deletes(Arc::clone(&held));
+    let hearing = Arc::new(crate::link::Hearing::holding(Arc::clone(&held)));
+    let live = AnyLayer::Disk(LayerName::from(LIVE));
+    let first = writer.grant(&live).await.expect("a place");
+    let segment = writer.state().segment;
+    let deleting: Vec<(PoolVolumeName, u64)> = (1..=2)
+        .map(|step| (first.on.clone(), first.at + step * segment))
+        .collect();
+    let hooks = Arc::new(crate::maker::ClusterHooks {
+        cluster: Arc::clone(&writer),
+        runtime: tokio::runtime::Handle::current(),
+        disk: VolumeName::from("dsk-d"),
+        meanwhile: None,
+        short: std::sync::atomic::AtomicBool::new(false),
+        spoke: Some(hearing.spoke()),
+    });
+    let layer = LayerName::from(LIVE);
+    let granting = tokio::task::spawn_blocking(move || hooks.grant(&layer));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !granting.is_finished(),
+        "no grant before the storage server's first word"
+    );
+    crate::link::heard_for_test(
+        writer.as_ref(),
+        &hearing,
+        virtax_storage::told::Told::Deleting(virtax_storage::TellDeleting {
+            segments: deleting
+                .iter()
+                .map(|(on, at)| virtax_storage::Segment {
+                    on: on.0.clone(),
+                    at: *at,
+                    r#use: None,
+                })
+                .collect(),
+        }),
+    )
+    .await;
+    hearing.has_spoken();
+    let placed = granting
+        .await
+        .expect("joined")
+        .expect("a place, once the storage server spoke");
+    assert!(
+        !deleting.contains(&(placed.on.clone(), placed.at)),
+        "{placed:?} is still being deleted: {deleting:?}"
+    );
+    assert_eq!(
+        hearing.take_deleting(),
+        deleting,
+        "for the deletes to hold until told deleted"
     );
     pool.down().await;
 }

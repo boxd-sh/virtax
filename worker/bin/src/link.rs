@@ -523,6 +523,16 @@ pub struct Hearing {
     /// The segments of orders to delete whose deletes the storage server
     /// told ended: none of their requests can land after it.
     deleted: Mutex<Vec<(PoolVolumeName, u64)>>,
+    /// The places held for deletes, shared with this worker's deletes and
+    /// its grants: what the storage server tells it is still deleting goes
+    /// in at once, before any question of its is answered.
+    held_for_deletes: Arc<Mutex<crate::state::Places>>,
+    /// The segments the storage server told it is still deleting, for this
+    /// worker's deletes to hold until each is told deleted.
+    deleting: Mutex<Vec<(PoolVolumeName, u64)>>,
+    /// Whether the storage server has said anything since this program
+    /// started: its first word of a conversation is what it is deleting.
+    spoke: watch::Sender<bool>,
 }
 
 /// The worker's own disk for local data, as the storage server last told it.
@@ -549,6 +559,9 @@ impl Default for Hearing {
             conversations: std::sync::atomic::AtomicU64::new(0),
             given_back: Mutex::default(),
             deleted: Mutex::default(),
+            held_for_deletes: Arc::default(),
+            deleting: Mutex::default(),
+            spoke: watch::channel(false).0,
         }
     }
 }
@@ -663,6 +676,40 @@ impl Hearing {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         )
+    }
+
+    /// A hearing that puts what the storage server says it is still
+    /// deleting in `held_for_deletes`.
+    #[cfg(test)]
+    pub fn holding(held_for_deletes: Arc<Mutex<crate::state::Places>>) -> Self {
+        Self {
+            held_for_deletes,
+            ..Self::default()
+        }
+    }
+
+    /// The segments the storage server told it is still deleting since this
+    /// was last asked.
+    pub fn take_deleting(&self) -> Vec<(PoolVolumeName, u64)> {
+        std::mem::take(
+            &mut *self
+                .deleting
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    /// Whether the storage server has said anything since this program
+    /// started, as it changes: a grant of this program's own (an image
+    /// being made) waits for it, as the storage server's first word is what
+    /// it is still deleting.
+    pub fn spoke(&self) -> watch::Receiver<bool> {
+        self.spoke.subscribe()
+    }
+
+    pub(crate) fn has_spoken(&self) {
+        self.spoke
+            .send_if_modified(|spoke| !std::mem::replace(spoke, true));
     }
 
     /// The segments told deleted since this was last asked.
@@ -948,9 +995,24 @@ pub struct Link {
 }
 
 impl Link {
+    #[cfg(test)]
     pub fn open<C: Cluster>(at: PathBuf, cluster: Arc<C>) -> Self {
+        Self::open_holding(at, cluster, Arc::default())
+    }
+
+    /// As [`Self::open`], what the storage server says it is still deleting
+    /// put in `held_for_deletes` (this worker's places held for deletes) as
+    /// it is heard, before any of its questions is answered.
+    pub fn open_holding<C: Cluster>(
+        at: PathBuf,
+        cluster: Arc<C>,
+        held_for_deletes: Arc<Mutex<crate::state::Places>>,
+    ) -> Self {
         let (orders, waiting) = mpsc::unbounded_channel();
-        let heard = Arc::new(Hearing::default());
+        let heard = Arc::new(Hearing {
+            held_for_deletes,
+            ..Hearing::default()
+        });
         tokio::spawn(talk(at, cluster, waiting, heard.clone()));
         Self { orders, heard }
     }
@@ -1079,7 +1141,8 @@ async fn talk<C: Cluster>(
                         }
                     }
                     message = said.message() => {
-                        if let Ok(Some(_)) = &message {
+                        let spoken = matches!(&message, Ok(Some(_)));
+                        if spoken {
                             heard.heard_from();
                         }
                         match message {
@@ -1112,6 +1175,11 @@ async fn talk<C: Cluster>(
                                 tracing::warn!(%status, "the conversation with the storage server broke");
                                 break;
                             }
+                        }
+                        // Its first word, handled: what it is still deleting is
+                        // held, or it is of a build that does not say.
+                        if spoken {
+                            heard.has_spoken();
                         }
                     }
                 }
@@ -1498,6 +1566,31 @@ async fn hear<C: Cluster>(
                         },
                     );
                 }),
+                T::Deleting(deleting) => {
+                    let segments: Vec<(PoolVolumeName, u64)> = deleting
+                        .segments
+                        .into_iter()
+                        .map(|segment| (PoolVolumeName::from(segment.on), segment.at))
+                        .collect();
+                    tracing::info!(
+                        segments = ?segments,
+                        "the storage server is still deleting these: held, granted to no one, until each is told deleted"
+                    );
+                    {
+                        let mut held = heard
+                            .held_for_deletes
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        for (on, at) in &segments {
+                            held.insert(on.clone(), *at);
+                        }
+                    }
+                    heard
+                        .deleting
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .extend(segments);
+                }
                 T::Deleted(deleted) => {
                     let segments: Vec<(PoolVolumeName, u64)> = deleted
                         .segments
@@ -1821,6 +1914,7 @@ fn change(told: wire::told::Told, node: &NodeName) -> Option<Change> {
         | T::Sizes(_)
         | T::Disk(_)
         | T::Deleted(_)
+        | T::Deleting(_)
         | T::Waiting(_)
         | T::Saving(_)
         | T::Released(_)
