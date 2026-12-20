@@ -4592,3 +4592,53 @@ fn the_age_of_a_wait_is_the_oldest_write_waiting_now() {
     model.wrote(20 * MIB, &pattern(950, 5 * MIB as usize));
     model.check(&disk);
 }
+
+/// A live layer opened while the pool is short, between two looks at the
+/// worker's room: it starts short, as the last look said, rather than free
+/// to run ahead until the next look; and one opened once the room has come
+/// back starts with room.
+#[test]
+fn a_live_layer_opened_between_looks_starts_from_what_the_last_look_said() {
+    let place = short_place(48);
+    let source = place.worker("worker-0");
+    fill_to(&place, KEPT);
+    place
+        .record
+        .put("a", DISK, &[], Some("a-0"), Some("worker-0"));
+    let _a = source.warm(&VolumeName::from("a")).expect("warm");
+    let began = Instant::now();
+    while !stats(&source, "a-0").pool_short {
+        assert!(
+            began.elapsed() < Duration::from_secs(10),
+            "a look says the pool short"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    place
+        .record
+        .put("b", DISK, &[], Some("b-0"), Some("worker-0"));
+    let _b = source.warm(&VolumeName::from("b")).expect("warm");
+    let seeded = |layer: &str| {
+        source
+            .traced(&LayerName::from(layer))
+            .into_iter()
+            .find(|line| line.contains("opened between looks"))
+    };
+    let said = seeded("b-0").expect("b-0 starts from the last look");
+    assert!(said.contains("short: true"), "{said}");
+    hand_back(&place, 24);
+    let began = Instant::now();
+    while stats(&source, "a-0").pool_short {
+        assert!(
+            began.elapsed() < Duration::from_secs(10),
+            "a look says the room back"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    place
+        .record
+        .put("c", DISK, &[], Some("c-0"), Some("worker-0"));
+    let _c = source.warm(&VolumeName::from("c")).expect("warm");
+    let said = seeded("c-0").expect("c-0 starts from the last look");
+    assert!(said.contains("short: false, may begin 1"), "{said}");
+}
