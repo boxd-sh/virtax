@@ -121,6 +121,7 @@ impl Nets {
                     gateway: self.gateway.to_string(),
                     largest: u32::from(self.largest),
                     name_servers: vec![self.gateway.to_string()],
+                    routes: net.routes.clone(),
                 })
             })
             .collect()
@@ -474,7 +475,7 @@ mod tests {
     }
 
     #[test]
-    fn each_net_is_told_with_its_address_the_gateway_the_largest_packet_and_the_gateway_as_its_name_server()
+    fn each_net_is_told_with_its_address_the_gateway_the_largest_packet_the_gateway_as_its_name_server_and_its_routes()
      {
         let nets = Nets {
             gateway: Ipv4Addr::new(10, 64, 0, 1),
@@ -485,16 +486,19 @@ mod tests {
                 name: "eth0".into(),
                 address: "10.64.0.3".into(),
                 scope: None,
+                routes: Vec::new(),
             },
             Net {
                 name: "eth1".into(),
                 address: "10.64.0.9".into(),
-                scope: None,
+                scope: Some(10042),
+                routes: vec!["10.200.0.0/16".into()],
             },
             Net {
                 name: "eth2".into(),
                 address: String::new(),
                 scope: None,
+                routes: Vec::new(),
             },
         ];
         let begin = init::BeginRequest {
@@ -513,6 +517,7 @@ mod tests {
                     gateway: "10.64.0.1".into(),
                     largest: 1450,
                     name_servers: vec!["10.64.0.1".into()],
+                    routes: Vec::new(),
                 },
                 init::NetSettings {
                     net: "eth1".into(),
@@ -520,6 +525,7 @@ mod tests {
                     gateway: "10.64.0.1".into(),
                     largest: 1450,
                     name_servers: vec!["10.64.0.1".into()],
+                    routes: vec!["10.200.0.0/16".into()],
                 },
             ]
         );

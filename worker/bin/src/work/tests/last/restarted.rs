@@ -240,12 +240,17 @@ async fn the_gates_restart(found: Found) {
     );
     {
         let here = coming.here.lock().unwrap();
+        // Given up here it may be (a GiveUp of what this worker's storage
+        // server does not hold touches nothing, and is how a worker started
+        // again makes sure no TakeOver of an earlier run of it is still
+        // running), never dropped, taken over or resumed.
         assert!(
             !here.dropped.contains(&volume)
-                && !here.disks.iter().any(|(what, of)| {
-                    matches!(*what, "give up" | "take over" | "resume") && *of == volume
-                }),
-            "its disk is neither dropped, taken over nor given up here: {:?} {:?}",
+                && !here
+                    .disks
+                    .iter()
+                    .any(|(what, of)| { matches!(*what, "take over" | "resume") && *of == volume }),
+            "its disk is neither dropped, taken over nor resumed here: {:?} {:?}",
             here.dropped,
             here.disks
         );

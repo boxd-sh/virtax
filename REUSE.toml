@@ -50,7 +50,7 @@ path = [
   "guest/kernel/Kbuild",
   "worker/ebpf/**",
   "ingress/ebpf/**",
-  "guest/linux/config",
+  "guest/linux/configs/**",
   "release/config-*",
 ]
 SPDX-FileCopyrightText = "2026 Azin Tech Operating Company B.V."

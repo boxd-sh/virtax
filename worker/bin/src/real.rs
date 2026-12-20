@@ -2655,7 +2655,7 @@ fn phase(value: i32) -> Phase {
     }
 }
 
-fn shape(shape: Option<&model::Shape>) -> (Shape, Vec<Disk>) {
+fn shape(agreed: &Agreed, shape: Option<&model::Shape>) -> (Shape, Vec<Disk>) {
     let devices = shape
         .map(|shape| shape.devices.as_slice())
         .unwrap_or_default();
@@ -2681,6 +2681,7 @@ fn shape(shape: Option<&model::Shape>) -> (Shape, Vec<Disk>) {
                 name: net.name.as_str().into(),
                 address: net.address.clone().unwrap_or_default(),
                 scope: net.scope,
+                routes: connected_range(agreed, &net.network),
             }),
             Some(device::Kind::Block(_)) | None => None,
         })
@@ -2696,6 +2697,18 @@ fn shape(shape: Option<&model::Shape>) -> (Shape, Vec<Disk>) {
         },
         disks,
     )
+}
+
+/// The range of `network` when it is connected to a routed network: the
+/// block a net on it is the way to when it is not its machine's first net.
+fn connected_range(agreed: &Agreed, network: &str) -> Vec<String> {
+    agreed
+        .table::<virtax_cluster::state::Networks>()
+        .get(&network.to_owned())
+        .filter(|network| network.extern_.is_some())
+        .and_then(|network| network.range.clone())
+        .into_iter()
+        .collect()
 }
 
 /// Whether one of `own`, this node's changes on their way, reports that
@@ -2967,7 +2980,7 @@ fn machine_of(
     fitted: &Fitted,
     secrets: &Stores<'_>,
 ) -> Machine {
-    let (shape, disks) = shape(placed.shape.as_ref());
+    let (shape, disks) = shape(agreed, placed.shape.as_ref());
     Machine {
         shape,
         most: placed
@@ -3042,7 +3055,7 @@ fn listed_point(agreed: &Agreed, point: &model::Point, fitted: &Fitted) -> Point
     let found = agreed
         .table::<PointsTaken>()
         .get(&carrier_of(agreed, &point.id));
-    let (shape, _) = shape(point.shape.as_ref());
+    let (shape, _) = shape(agreed, point.shape.as_ref());
     Point {
         of: point.of.as_str().into(),
         kept: Kept::ForCallers,
@@ -3094,7 +3107,7 @@ fn taken_point(
             Kept::WhileMoving,
         ),
     };
-    let (shape, _) = shape(placed.shape.as_ref());
+    let (shape, _) = shape(agreed, placed.shape.as_ref());
     Some(Point {
         of: placed.id.as_str().into(),
         kept,
@@ -3388,6 +3401,66 @@ mod held_tests;
 #[cfg(test)]
 #[allow(deprecated, reason = "tests build and read agreed states whole")]
 mod tests {
+
+    #[test]
+    fn a_net_of_a_connected_network_is_the_way_to_its_range_and_no_other_net_to_anything() {
+        use super::{Agreed, device, model};
+        let mut agreed = Agreed::default();
+        let networks = [
+            virtax_cluster::proto::KeptNetwork {
+                id: "net_own".into(),
+                range: Some("192.0.2.0/24".into()),
+                ..Default::default()
+            },
+            virtax_cluster::proto::KeptNetwork {
+                id: "net_connected".into(),
+                range: Some("10.200.0.0/16".into()),
+                extern_: Some(model::Extern {
+                    kind: Some(model::extern_::Kind::Evpn(model::Evpn {
+                        vni: 10042,
+                        import: vec!["65000:1".into()],
+                        export: vec!["65000:1".into()],
+                    })),
+                }),
+                ..Default::default()
+            },
+        ];
+        for network in networks {
+            let Ok(_) = agreed.put::<virtax_cluster::state::Networks>(network);
+        }
+        let net = |name: &str, network: &str, address: &str| model::Device {
+            kind: Some(device::Kind::Net(model::NetDevice {
+                name: name.into(),
+                network: network.into(),
+                address: Some(address.into()),
+                ..Default::default()
+            })),
+        };
+        let shape = model::Shape {
+            devices: vec![
+                net("eth0", "", "10.64.0.3"),
+                net("eth1", "net_own", "192.0.2.5"),
+                net("eth2", "net_connected", "10.200.0.5"),
+                net("eth3", "net_gone", "10.64.0.9"),
+            ],
+            ..Default::default()
+        };
+        let (shape, _) = super::shape(&agreed, Some(&shape));
+        let routes: Vec<(&str, &[String])> = shape
+            .nets
+            .iter()
+            .map(|net| (net.name.0.as_str(), net.routes.as_slice()))
+            .collect();
+        assert_eq!(
+            routes,
+            vec![
+                ("eth0", &[][..]),
+                ("eth1", &[][..]),
+                ("eth2", &["10.200.0.0/16".to_owned()][..]),
+                ("eth3", &[][..]),
+            ]
+        );
+    }
 
     #[test]
     fn a_machine_is_given_the_interrupt_controller_its_needs_say() {

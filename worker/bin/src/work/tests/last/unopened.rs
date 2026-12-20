@@ -365,3 +365,189 @@ async fn a_machine_no_longer_arriving_from_where_it_came_is_not_refused_for_a_fa
     .expect("the failed take-over is forgotten once the machine is not arriving from there");
     coming.end().await;
 }
+
+/// This worker's program starts again while the machine's TakeOver still
+/// runs in its storage server, which carries it on and tells it held once it
+/// lands: the worker started again never says, before, that it cannot run
+/// the machine nor that what was sent is lost; the volume is given up behind
+/// the TakeOver, unfollowed, and only then does it say it cannot run it.
+#[tokio::test]
+async fn a_take_over_that_lands_after_this_worker_started_again_is_given_up_before_it_cannot_run() {
+    let mut coming = coming_built(Some(built())).await;
+    coming
+        .local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.wanted = Phase::Running;
+                m.phase = Phase::Running;
+            }
+        })
+        .unwrap();
+    coming.sent().await;
+    prepared(&coming.processes).await;
+    let lands = Instant::now() + Duration::from_secs(12);
+    coming.here.lock().unwrap().take_over_late = Some((String::from("m.root"), lands));
+    handed_over(&mut coming).await;
+    switched_from_worker_0(&coming);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !crate::work::runs::is_opening(&coming.shared.runs, &MachineId::from("m")) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("its disks are being taken over here");
+    let mut restarted = super::restart_as(&mut coming, true).await;
+    let ask =
+        |client: &mut crate::proto::workers_client::WorkersClient<tonic::transport::Channel>| {
+            let mut client = client.clone();
+            async move {
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    client.run(crate::proto::RunRequest {
+                        machine: "m".into(),
+                        at: 1,
+                        sends_again: true,
+                    }),
+                )
+                .await
+            }
+        };
+    while Instant::now() + Duration::from_secs(1) < lands {
+        if let Ok(Err(status)) = ask(&mut restarted.client).await {
+            assert!(
+                crate::work::cannot_run_there(&status).is_none()
+                    && status.code() != tonic::Code::NotFound,
+                "nothing but not yet while its TakeOver may still land: {}",
+                status.message()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Ok(Err(status)) = ask(&mut restarted.client).await
+                && crate::work::cannot_run_there(&status).is_some()
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("once the landed TakeOver is given up, it says it cannot run the machine");
+    let orders = disk_orders(&coming);
+    assert!(
+        position(&orders, "take over") < position(&orders, "give up")
+            && position(&orders, "give up") < position(&orders, "unfollow"),
+        "the TakeOver lands, is given up, then unfollowed: {orders:?}"
+    );
+    assert!(
+        !orders.contains(&"resume"),
+        "never resumed here: {orders:?}"
+    );
+    restarted.stop.cancel();
+    let _ = restarted.working.await;
+}
+
+/// This worker's program starts again while a machine is on its way here,
+/// and its storage server does not say what it holds: nothing is said of the
+/// machine, neither that it runs nor that what was sent is lost, and the
+/// worker says what it waits for.
+#[tokio::test]
+async fn a_worker_started_again_says_nothing_of_a_coming_machine_until_its_storage_server_says_what_it_holds()
+ {
+    let mut coming = coming_built(Some(built())).await;
+    coming
+        .local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.wanted = Phase::Running;
+                m.phase = Phase::Running;
+            }
+        })
+        .unwrap();
+    coming.sent().await;
+    prepared(&coming.processes).await;
+    coming.here.lock().unwrap().never_sized = true;
+    let mut restarted = super::restart_as(&mut coming, true).await;
+    switched_from_worker_0(&coming);
+    for _ in 0..10 {
+        let told = tokio::time::timeout(
+            Duration::from_secs(2),
+            restarted.client.run(crate::proto::RunRequest {
+                machine: "m".into(),
+                at: 1,
+                sends_again: true,
+            }),
+        )
+        .await;
+        if let Ok(Err(status)) = told {
+            assert!(
+                status.code() != tonic::Code::NotFound
+                    && crate::work::cannot_run_there(&status).is_none(),
+                "only not yet: {}",
+                status.message()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(
+        !coming
+            .here
+            .lock()
+            .unwrap()
+            .disks
+            .iter()
+            .any(|(what, of)| *what == "give up" && of == "m.root"),
+        "nothing is given up before the storage server says what it holds"
+    );
+    restarted.stop.cancel();
+    let _ = restarted.working.await;
+}
+
+/// A machine this worker started again with, unsettled, whose last then comes
+/// here and runs (its disks warmed, as after a send-again): once it runs, this
+/// worker says it runs it, never that it cannot tell.
+#[tokio::test]
+async fn a_machine_unsettled_whose_last_comes_and_runs_is_said_to_run() {
+    let mut coming = coming_built(Some(built())).await;
+    coming
+        .local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.wanted = Phase::Running;
+                m.phase = Phase::Running;
+            }
+        })
+        .unwrap();
+    lock(&coming.shared.unsettled).insert(MachineId::from("m"));
+    crate::work::runs::opening(&coming.shared.runs, &MachineId::from("m"), true);
+    coming.sent().await;
+    prepared(&coming.processes).await;
+    switched_from_worker_0(&coming);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while told_to_run(&mut coming).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the machine runs here");
+    let said = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match answer(&coming) {
+                crate::work::runs::Answer::Starting => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                said => return said,
+            }
+        }
+    })
+    .await
+    .expect("its start is over");
+    assert_eq!(
+        said,
+        crate::work::runs::Answer::Runs,
+        "a machine that runs here is said to run here"
+    );
+    coming.end().await;
+}

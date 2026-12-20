@@ -377,6 +377,9 @@ pub struct Heard {
     pub given_up: BTreeSet<VolumeName>,
     /// The volumes ordered given up whose answer has not come.
     pub giving_up: BTreeSet<VolumeName>,
+    /// The volumes told warm while a GiveUp of them was waiting: a TakeOver
+    /// that landed ahead of it, which the GiveUp then gave up.
+    pub landed_while_giving_up: BTreeSet<VolumeName>,
     /// Whether the storage server holds a volume taken over until it is
     /// resumed, as it said on this link: one of a build before does not, and
     /// never sees a GiveUp for a volume it was not told held. None until this
@@ -960,6 +963,7 @@ impl Link {
                     heard.resumed.remove(volume);
                     if giving_up {
                         heard.giving_up.insert(volume.clone());
+                        heard.landed_while_giving_up.remove(volume);
                     }
                 });
             }
@@ -1299,7 +1303,9 @@ async fn hear<C: Cluster>(
                             false => heard.held.remove(&volume),
                         };
                         heard.given_up.remove(&volume);
-                        heard.giving_up.remove(&volume);
+                        if heard.giving_up.remove(&volume) {
+                            heard.landed_while_giving_up.insert(volume.clone());
+                        }
                         heard.give_up_refused.remove(&volume);
                         match warm.live.is_empty() {
                             true => {
