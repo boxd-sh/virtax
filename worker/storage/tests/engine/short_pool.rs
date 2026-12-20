@@ -1878,11 +1878,15 @@ fn idle_layers_neither_make_the_pool_short_nor_take_its_room() {
 
 /// A pool that counts the reads asked of it.
 struct ReadsCounted {
-    pool: Arc<FilePool>,
+    pool: Arc<dyn PoolIo>,
     reads: AtomicU64,
 }
 
 impl PoolIo for ReadsCounted {
+    fn held_by(&self, holds: virtax_storage::bucket::Holds) {
+        self.pool.held_by(holds);
+    }
+
     fn size(&self) -> u64 {
         self.pool.size()
     }
@@ -1920,6 +1924,30 @@ impl PoolIo for ReadsCounted {
     fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone) {
         self.pool.write_then(at, data, done);
     }
+
+    fn writes_in_flight(&self) -> u64 {
+        self.pool.writes_in_flight()
+    }
+
+    fn reads_given_back_empty(&self) -> bool {
+        self.pool.reads_given_back_empty()
+    }
+
+    fn fresh(&self, at: u64, len: u64) {
+        self.pool.fresh(at, len);
+    }
+
+    fn give_back(
+        &self,
+        at: u64,
+        len: u64,
+    ) -> Result<virtax_storage::engine::LetGo, virtax_storage::engine::PoolFailure> {
+        self.pool.give_back(at, len)
+    }
+
+    fn forget(&self, at: u64, len: u64) {
+        self.pool.forget(at, len);
+    }
 }
 
 /// A quiet layer at the reserve, its cleaning held: segment 0 dead, but
@@ -1946,7 +1974,7 @@ fn quiet_layer(what: &str, light: bool) -> Quiet {
         .record
         .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
     let pool = Arc::new(ReadsCounted {
-        pool: Arc::clone(&place.pool),
+        pool: place.base(),
         reads: AtomicU64::new(0),
     });
     let source = place.worker_on("worker-0", Arc::clone(&pool) as Arc<dyn PoolIo>);
