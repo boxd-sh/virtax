@@ -237,9 +237,11 @@ fn length(path: &Path) -> Result<u64, MakeError> {
     Ok(std::fs::metadata(path).map_err(MakeError::Scratch)?.len())
 }
 
-/// The layers being made on this node now, by every make at once.
-static MADE_HERE: std::sync::Mutex<std::collections::BTreeSet<LayerName>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
+/// The layers being made on this node now, by every make at once, each with
+/// how many makes of it go on: a layer made twice at once stays here until
+/// both end.
+static MADE_HERE: std::sync::Mutex<std::collections::BTreeMap<LayerName, usize>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// A layer marked as being made here while its make goes on.
 struct MadeHere(LayerName);
@@ -249,7 +251,9 @@ impl MadeHere {
         MADE_HERE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(layer.clone());
+            .entry(layer.clone())
+            .and_modify(|makes| *makes += 1)
+            .or_insert(1);
         Self(layer.clone())
     }
 
@@ -257,16 +261,21 @@ impl MadeHere {
         MADE_HERE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(layer)
+            .contains_key(layer)
     }
 }
 
 impl Drop for MadeHere {
     fn drop(&mut self) {
-        MADE_HERE
+        let mut made = MADE_HERE
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.0);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(makes) = made.get_mut(&self.0) {
+            *makes -= 1;
+            if *makes == 0 {
+                made.remove(&self.0);
+            }
+        }
     }
 }
 
