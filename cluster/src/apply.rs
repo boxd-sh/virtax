@@ -2523,7 +2523,7 @@ fn remove_disk(state: &mut State, change: proto::RemoveDisk) -> Applied {
         .is_some()
     {
         true => pool::Release::Sealed,
-        false => pool::Release::HeldToo,
+        false => pool::Release::unsaid(state),
     };
     let layers: Vec<proto::StoredLayerName> = volume(state, &change.disk)
         .map(|volume| {
@@ -3543,6 +3543,8 @@ mod point_carried_tests;
 #[cfg(test)]
 mod fourth_tests;
 
+#[cfg(test)]
+mod held_until_given_back_tests;
 #[cfg(test)]
 mod point_failed_tests;
 
@@ -4968,7 +4970,7 @@ fn fail_points(state: &mut State) {
             &proto::StoredLayerName {
                 name: Some(proto::stored_layer_name::Name::State(id)),
             },
-            pool::Release::HeldToo,
+            pool::Release::unsaid(state),
         );
     }
 }
