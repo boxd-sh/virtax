@@ -174,12 +174,13 @@ impl Pools {
     /// Lets go of the bytes of `segments`, given back by this worker and
     /// read by no worker any more, in each pool that does
     /// ([`PoolIo::deletes_given_back`]); a segment written to here since is
-    /// left as it is. Says what it did, and what a pool could not do.
-    pub fn delete(&self, segments: &[(PoolName, u64)]) {
+    /// left as it is, unless it was written for the layer the cluster freed it
+    /// of, named with it. Says what it did, and what a pool could not do.
+    pub fn delete(&self, segments: &[(PoolName, u64, Option<AnyLayer>)]) {
         let (mut deleted, mut kept) = (0usize, 0usize);
         let mut undeleted: Vec<(PoolName, u64)> = Vec::new();
         let mut first = None;
-        for (name, at) in segments {
+        for (name, at, freed) in segments {
             let Some(pool) = self
                 .pools
                 .get(name)
@@ -187,7 +188,8 @@ impl Pools {
             else {
                 continue;
             };
-            match pool.delete(*at, self.segment) {
+            let freed = freed.as_ref().map(ToString::to_string);
+            match pool.delete(*at, self.segment, freed.as_deref()) {
                 Ok(true) => deleted += 1,
                 Ok(false) => kept += 1,
                 Err(failure) => {
@@ -318,6 +320,11 @@ impl Pools {
         layer: &AnyLayer,
     ) -> Result<PoolPlace, EngineError> {
         let header = self.header(kind, ordinal, layer, &place)?;
+        // The place is the layer's from its header on: what is written there
+        // is the layer's, deleted with it once the cluster frees it.
+        place
+            .pool
+            .owned_by(place.at, self.segment, &layer.to_string());
         let mut tries = 0;
         loop {
             let mark = self.mark();

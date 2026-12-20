@@ -1245,7 +1245,7 @@ impl Engine {
     /// Lets go of the bytes of `segments`, given back by this worker and read
     /// by no worker any more, in the pools that do; see [`Pools::delete`].
     /// Waits on the pools: never on the engine's thread.
-    pub fn delete_given_back(&self, segments: &[(PoolName, u64)]) {
+    pub fn delete_given_back(&self, segments: &[(PoolName, u64, Option<AnyLayer>)]) {
         self.shared.pools.delete(segments);
     }
 

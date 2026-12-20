@@ -457,8 +457,10 @@ pub enum Order {
         live: LayerName,
         from: u64,
     },
-    /// Lets go of the bytes of segments given back that no worker reads.
-    Delete(Vec<(PoolName, u64)>),
+    /// Lets go of the bytes of segments given back that no worker reads;
+    /// each with the layer the cluster freed it of, where it was freed with
+    /// no give-back of this worker's.
+    Delete(Vec<(PoolName, u64, Option<AnyLayer>)>),
 }
 
 pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
@@ -563,8 +565,15 @@ pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
             delete
                 .segments
                 .into_iter()
-                .map(|segment| (PoolName::from(segment.on), segment.at))
-                .collect(),
+                .map(|named| {
+                    let (on, at) = (PoolName::from(named.on.as_str()), named.at);
+                    let freed = match named.r#use {
+                        None => None,
+                        Some(_) => segment(named)?.layer().cloned(),
+                    };
+                    Ok((on, at, freed))
+                })
+                .collect::<Result<_, Unreadable>>()?,
         )),
         None => Err(Unreadable("an order of no kind")),
     }

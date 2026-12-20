@@ -117,8 +117,10 @@ pub enum Order {
         volumes: Vec<VolumeName>,
     },
     /// Lets go of the bytes of segments this worker gave back that no
-    /// worker reads any more, in pool volumes that said they do.
-    Delete(Vec<(PoolVolumeName, u64)>),
+    /// worker reads any more, in pool volumes that said they do; each with
+    /// the layer the cluster freed it of, where no give-back of this worker's
+    /// freed it, for the storage server to delete what it wrote for it.
+    Delete(Vec<(PoolVolumeName, u64, Option<AnyLayer>)>),
 }
 
 impl From<Order> for wire::Ordered {
@@ -218,10 +220,14 @@ fn ordered_wire(order: Order, trace: Option<virtax_program::TraceContext>) -> wi
             Order::Delete(segments) => O::Delete(wire::OrderDelete {
                 segments: segments
                     .into_iter()
-                    .map(|(on, at)| wire::Segment {
+                    .map(|(on, at, freed)| wire::Segment {
                         on: on.0,
                         at,
-                        r#use: None,
+                        r#use: freed.map(|layer| {
+                            wire::segment::Use::Sealed(wire::Sealed {
+                                layer: Some(wire_layer(&layer)),
+                            })
+                        }),
                     })
                     .collect(),
             }),
@@ -319,7 +325,13 @@ impl TryFrom<wire::Ordered> for Order {
                 delete
                     .segments
                     .into_iter()
-                    .map(|segment| (PoolVolumeName::from(segment.on), segment.at))
+                    .map(|segment| {
+                        let freed = match segment.r#use {
+                            Some(wire::segment::Use::Sealed(sealed)) => layer(sealed.layer),
+                            _ => None,
+                        };
+                        (PoolVolumeName::from(segment.on), segment.at, freed)
+                    })
                     .collect(),
             ),
         })

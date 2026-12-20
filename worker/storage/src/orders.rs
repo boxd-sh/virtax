@@ -359,12 +359,16 @@ impl Orders {
             // of its own, never one of the jobs'.
             Order::Delete(segments) => {
                 let (engine, link) = (Arc::clone(&self.engine), Arc::clone(&self.link));
-                let ended = segments.clone();
+                let ended: Vec<(PoolName, u64)> = segments
+                    .iter()
+                    .map(|(on, at, _)| (on.clone(), *at))
+                    .collect();
+                let told = ended.clone();
                 if let Err(error) = std::thread::Builder::new()
                     .name(String::from("delete"))
                     .spawn(move || {
                         engine.delete_given_back(&segments);
-                        link.tell(Told::Deleted(segments));
+                        link.tell(Told::Deleted(told));
                     })
                 {
                     tracing::warn!(%error, "segments given back are not deleted: no thread for it");

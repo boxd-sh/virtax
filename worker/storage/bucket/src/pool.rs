@@ -268,8 +268,12 @@ struct State {
     /// reads nothing from the bucket.
     fresh: std::collections::HashSet<u64>,
     /// The segments written to since this worker last gave them back, or
-    /// since it began: one of them is never deleted.
+    /// since it began: one of them is never deleted, unless the delete names
+    /// the layer the segment was last made the place of here.
     written: std::collections::HashSet<u64>,
+    /// The layer each segment was last made the place of here
+    /// ([`BucketPool::owned_by`]): a write for another since is a new life.
+    owners: HashMap<u64, String>,
     /// Pieces being deleted: none of them is put until the delete is done,
     /// and a write into one takes it as empty.
     deleting: std::collections::HashSet<u64>,
@@ -455,6 +459,7 @@ impl BucketPool {
             let segment = self.inner.settings.segment;
             for index in at / segment..(at + len).div_ceil(segment) {
                 state.written.remove(&index);
+                state.owners.remove(&index);
             }
         }
         for answered in unanswered {
@@ -471,17 +476,46 @@ impl BucketPool {
     /// it was given back, as it is someone's again. A write into it while the
     /// delete is on its way takes it as empty, and its puts wait for the
     /// delete to be done. Says the pieces the bucket did not delete.
-    pub fn delete(&self, at: u64, len: u64) -> Result<bool, BucketError> {
+    pub fn delete(&self, at: u64, len: u64, freed: Option<&str>) -> Result<bool, BucketError> {
         let (piece, segment) = (self.inner.settings.piece, self.inner.settings.segment);
         let ids: Vec<u64> = (at / piece..(at + len).div_ceil(piece)).collect();
         {
             let mut state = self.inner.lock();
-            let written = (at / segment..(at + len).div_ceil(segment))
-                .any(|index| state.written.contains(&index));
-            if written
-                || ids
-                    .iter()
-                    .any(|id| state.pieces.contains_key(id) || state.deleting.contains(id))
+            let indexes = at / segment..(at + len).div_ceil(segment);
+            // Written to here since, by a life other than the layer the delete
+            // names (a grant to another layer made it that layer's first).
+            let written = indexes.clone().any(|index| {
+                state.written.contains(&index)
+                    && freed.is_none_or(|freed| {
+                        state.owners.get(&index).map(String::as_str) != Some(freed)
+                    })
+            });
+            if written {
+                return Ok(false);
+            }
+            // The freed layer's own pieces this worker still keeps, landed:
+            // let go of with it. One still being written is not deleted.
+            if freed.is_some() {
+                let settled = ids.iter().all(|id| {
+                    state.pieces.get(id).is_none_or(|piece| {
+                        !piece.dirty && !piece.putting && piece.waiting.is_empty()
+                    })
+                });
+                if !settled {
+                    return Ok(false);
+                }
+                for id in &ids {
+                    state.pieces.remove(id);
+                }
+                state.kept.retain(|kept| !ids.contains(kept));
+                for index in indexes {
+                    state.written.remove(&index);
+                    state.owners.remove(&index);
+                }
+            }
+            if ids
+                .iter()
+                .any(|id| state.pieces.contains_key(id) || state.deleting.contains(id))
             {
                 return Ok(false);
             }
@@ -575,6 +609,17 @@ impl BucketPool {
         }
         state.kept.retain(|kept| !ids.contains(kept));
         self.inner.unknown(&mut state, &ids);
+    }
+
+    /// Notes `[at, at + len)` as made the place of `owner` here: its writes
+    /// from now on are that layer's, and a delete that names that layer once
+    /// the cluster frees it deletes what they wrote.
+    pub fn owned_by(&self, at: u64, len: u64, owner: &str) {
+        let segment = self.inner.settings.segment;
+        let mut state = self.inner.lock();
+        for index in at / segment..(at + len).div_ceil(segment) {
+            state.owners.insert(index, owner.to_owned());
+        }
     }
 
     pub fn write(&self, at: u64, data: &[u8]) -> Result<(), BucketError> {

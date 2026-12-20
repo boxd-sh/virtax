@@ -99,8 +99,17 @@ async fn a_give_back_is_kept_for_deleting_only_in_a_pool_volume_that_said_it_del
 #[test]
 fn an_order_to_delete_names_each_segment_by_its_pool_volume_and_place() {
     let order = Order::Delete(vec![
-        (PoolVolumeName::from("bucket-a"), 64 << 20),
-        (PoolVolumeName::from("bucket-b"), 0),
+        (PoolVolumeName::from("bucket-a"), 64 << 20, None),
+        (
+            PoolVolumeName::from("bucket-b"),
+            0,
+            Some(AnyLayer::Disk("dsk_a-0".into())),
+        ),
+        (
+            PoolVolumeName::from("bucket-b"),
+            64 << 20,
+            Some(AnyLayer::Memory("point-a".into())),
+        ),
     ]);
     let wire = wire::Ordered::from(order.clone());
     assert_eq!(Order::try_from(wire).ok(), Some(order));

@@ -40,7 +40,7 @@ use std::time::{Duration, Instant};
 use super::{Cluster, Processes, Shared, lock};
 use crate::link::Order;
 use crate::names::*;
-use crate::state::Places;
+use crate::state::{AnyLayer, Places, ShareInUse};
 
 /// How long a segment told given back waits for the cluster to agree the
 /// give-back before it is no longer looked for: kept as it is.
@@ -78,7 +78,10 @@ pub(super) struct Deleting {
     /// The places of this worker's share the agreed state had in use, and
     /// at which position: one of them found free later was freed by the
     /// cluster. None until the first look after this program starts.
-    share: Option<(u64, Places)>,
+    share: Option<(u64, ShareInUse)>,
+    /// The layer each place the cluster freed was freed of, until it is
+    /// ordered deleted: named in the order.
+    freed_of: BTreeMap<(PoolVolumeName, u64), AnyLayer>,
 }
 
 /// How far a worker following a disk has learned: the round it was asked
@@ -207,19 +210,47 @@ impl Deleting {
     }
 
     /// Takes `used`, the places of this worker's share the agreed state has
-    /// in use at `position`, and answers those it had in use before and no
-    /// longer has: freed by the cluster. None at the first look.
-    fn freed(&mut self, position: u64, used: Places) -> Vec<(PoolVolumeName, u64)> {
-        let freed = self.share.as_ref().map_or_else(Vec::new, |(_, was)| {
-            was.0
-                .iter()
-                .flat_map(|(on, ats)| ats.iter().map(move |at| (on, *at)))
-                .filter(|(on, at)| !used.holds(on, *at))
-                .map(|(on, at)| (on.clone(), at))
-                .collect()
-        });
+    /// in use at `position` and the layer each is of, and answers those it
+    /// had in use before and no longer has: freed by the cluster, each kept
+    /// with the layer it was freed of. None at the first look, nor at a
+    /// position below the last one looked at.
+    fn freed(&mut self, position: u64, used: ShareInUse) -> Vec<(PoolVolumeName, u64)> {
+        if self
+            .share
+            .as_ref()
+            .is_some_and(|(seen, _)| position < *seen)
+        {
+            return Vec::new();
+        }
+        let freed: Vec<((PoolVolumeName, u64), AnyLayer)> =
+            self.share.as_ref().map_or_else(Vec::new, |(_, was)| {
+                was.iter()
+                    .filter(|(place, _)| !used.contains_key(*place))
+                    .map(|(place, layer)| (place.clone(), layer.clone()))
+                    .collect()
+            });
+        // One in use again before it was ordered deleted is someone's again:
+        // the layer it was freed of is no longer named for it.
+        self.freed_of.retain(|place, _| !used.contains_key(place));
         self.share = Some((position, used));
-        freed
+        let places = freed.iter().map(|(place, _)| place.clone()).collect();
+        self.freed_of.extend(freed);
+        places
+    }
+
+    /// `ready`, each with the layer the cluster freed it of, if it did:
+    /// what an order to delete names.
+    fn naming(
+        &mut self,
+        ready: Vec<(PoolVolumeName, u64)>,
+    ) -> Vec<(PoolVolumeName, u64, Option<AnyLayer>)> {
+        ready
+            .into_iter()
+            .map(|(on, at)| {
+                let freed = self.freed_of.remove(&(on.clone(), at));
+                (on, at, freed)
+            })
+            .collect()
     }
 
     fn idle(&self) -> bool {
@@ -423,11 +454,12 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             .into_iter()
             .map(|waiting| (waiting.on, waiting.at))
             .collect();
-        {
+        let ready = {
             let mut deleting = lock(&self.deleting);
             deleting.ordered_at(&ready, now);
             *lock(&self.held_by_deletes) = deleting.held();
-        }
+            deleting.naming(ready)
+        };
         if !ready.is_empty() {
             tracing::info!(
                 segments = ready.len(),

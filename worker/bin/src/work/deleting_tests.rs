@@ -266,12 +266,15 @@ fn a_draining_worker_orders_no_delete_and_holds_only_what_it_ordered_before() {
     assert!(deleting.idle());
 }
 
-fn share(ats: &[u64]) -> Places {
-    let mut places = Places::default();
-    for at in ats {
-        places.insert(pool(), *at);
-    }
-    places
+fn share(ats: &[u64]) -> BTreeMap<(PoolVolumeName, u64), AnyLayer> {
+    ats.iter()
+        .map(|at| {
+            (
+                (pool(), *at),
+                AnyLayer::Disk(format!("d-{at}").as_str().into()),
+            )
+        })
+        .collect()
 }
 
 /// A place of this worker's share the agreed state had in use and has no
@@ -329,4 +332,50 @@ fn a_place_the_cluster_freed_waits_as_a_give_back_and_once_if_told_as_well() {
         "64 once; 128 held again is never deleted"
     );
     assert!(deleting.idle());
+}
+
+/// A position below the last one looked at frees nothing: a place used
+/// later and free earlier is not taken as freed.
+#[test]
+fn a_position_below_the_last_one_looked_at_frees_nothing() {
+    let mut deleting = Deleting::default();
+    deleting.freed(10, share(&[0, 64]));
+    assert_eq!(deleting.freed(9, share(&[0])), Vec::new(), "gone back");
+    assert_eq!(deleting.share_seen_at(), Some(10), "kept as it was");
+    assert_eq!(deleting.freed(11, share(&[0])), vec![(pool(), 64)]);
+}
+
+/// The order to delete a place the cluster freed names the layer it was
+/// freed of; one told given back names none.
+#[test]
+fn an_order_names_the_layer_a_place_was_freed_of_and_none_for_a_give_back() {
+    let mut deleting = Deleting::default();
+    deleting.freed(10, share(&[64]));
+    deleting.freed(11, share(&[]));
+    assert_eq!(
+        deleting.naming(vec![(pool(), 64), (pool(), 128)]),
+        vec![
+            (pool(), 64, Some(AnyLayer::Disk("d-64".into()))),
+            (pool(), 128, None),
+        ]
+    );
+    assert_eq!(
+        deleting.naming(vec![(pool(), 64)]),
+        vec![(pool(), 64, None)],
+        "named once"
+    );
+}
+
+/// A place freed and in use again before it is ordered deleted no longer
+/// names the layer it was freed of.
+#[test]
+fn a_place_freed_and_used_again_before_its_order_names_no_layer() {
+    let mut deleting = Deleting::default();
+    deleting.freed(10, share(&[64]));
+    deleting.freed(11, share(&[]));
+    deleting.freed(12, share(&[64]));
+    assert_eq!(
+        deleting.naming(vec![(pool(), 64)]),
+        vec![(pool(), 64, None)]
+    );
 }

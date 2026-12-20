@@ -270,6 +270,10 @@ impl Machine {
     }
 }
 
+/// The places of a worker's share in use, each with the layer, layer of
+/// memory or point's state it is of.
+pub type ShareInUse = BTreeMap<(PoolVolumeName, u64), AnyLayer>;
+
 /// Places of the pool, by pool.
 #[derive(Debug, Clone, Default)]
 pub struct Places(pub BTreeMap<PoolVolumeName, BTreeSet<u64>>);
@@ -876,17 +880,37 @@ impl State {
 
     /// The places of `node`'s pieces the state has a layer, a layer of
     /// memory, a point or anything else in: its share of the pool in use.
-    pub fn used_in_share(&self, node: &NodeName) -> Places {
-        let used = self.places_used();
+    pub fn used_in_share(&self, node: &NodeName) -> ShareInUse {
         let mut share = Places::default();
         for stretch in self.pieces_of(node) {
             for at in self.segments_in(stretch) {
-                if used.holds(&stretch.on, at) {
-                    share.insert(stretch.on.clone(), at);
-                }
+                share.insert(stretch.on.clone(), at);
             }
         }
-        share
+        let disks = self.layers.iter().flat_map(|(name, layer)| {
+            layer
+                .segments
+                .iter()
+                .map(move |placed| (placed, AnyLayer::Disk(name.clone())))
+        });
+        let memory = self.memory.iter().flat_map(|(name, layer)| {
+            layer
+                .segments
+                .iter()
+                .map(move |placed| (placed, AnyLayer::Memory(name.clone())))
+        });
+        let points = self.points.iter().flat_map(|(point, found)| {
+            found
+                .segments
+                .iter()
+                .map(move |placed| (placed, AnyLayer::State(point.clone())))
+        });
+        disks
+            .chain(memory)
+            .chain(points)
+            .filter(|(placed, _)| share.holds(&placed.on, placed.at))
+            .map(|(placed, layer)| ((placed.on.clone(), placed.at), layer))
+            .collect()
     }
 
     fn segments_in(&self, stretch: &Stretch) -> impl Iterator<Item = u64> + use<> {
@@ -2688,12 +2712,19 @@ mod tests {
             },
         );
         let share = state.used_in_share(&node);
-        assert!(share.holds(&on, 0));
-        assert!(
-            share.holds(&on, 128 * MIB),
+        assert_eq!(
+            share.get(&(on.clone(), 0)),
+            Some(&AnyLayer::Disk(LayerName::from("an-image")))
+        );
+        assert_eq!(
+            share.get(&(on.clone(), 128 * MIB)),
+            Some(&AnyLayer::Memory(MemoryLayerName::from("point-a"))),
             "written by another, in this share"
         );
-        assert!(!share.holds(&on, 64 * MIB), "free");
-        assert!(!share.holds(&on, 320 * MIB), "another worker's share");
+        assert!(!share.contains_key(&(on.clone(), 64 * MIB)), "free");
+        assert!(
+            !share.contains_key(&(on.clone(), 320 * MIB)),
+            "another worker's share"
+        );
     }
 }

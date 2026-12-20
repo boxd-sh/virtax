@@ -376,3 +376,65 @@ fn a_late_put_of_a_layer_freed_under_its_writer_never_lands_over_the_layer_grant
     server.stop();
     maker.stop();
 }
+
+/// A layer the cluster freed with no give-back of this worker's, its places
+/// written by this very engine in this life: the delete that names it
+/// deletes them, and they read as nothing after.
+#[test]
+fn a_layer_freed_by_the_cluster_is_deleted_where_this_engine_wrote_it() {
+    let place = Place::small();
+    if place.on_the_file() {
+        return;
+    }
+    let maker = place.worker("worker-0");
+    let (first, _) = image(&place, "first", 131, 8 * MIB);
+    maker
+        .import(&LayerName::from("image-a"), &first)
+        .expect("the image's layer");
+    let layer = AnyLayer::Disk(LayerName::from("image-a"));
+    let places = freed(&place, &layer);
+    assert!(!places.is_empty());
+    let ordered: Vec<(PoolName, u64, Option<AnyLayer>)> = places
+        .iter()
+        .map(|(on, at)| (on.clone(), *at, Some(layer.clone())))
+        .collect();
+    maker.delete_given_back(&ordered);
+    for (_, at) in &places {
+        let mut read = vec![1; 4096];
+        place.pool_read(*at, &mut read);
+        assert!(
+            read.iter().all(|byte| *byte == 0),
+            "{at}: deleted, it reads as nothing"
+        );
+    }
+    maker.stop();
+}
+
+/// The same places granted again here to another image's layer, written
+/// before the delete naming the freed layer comes: the delete leaves them,
+/// and the new layer reads back as made.
+#[test]
+fn a_layer_freed_and_its_places_granted_again_is_not_deleted_over_the_new_writing() {
+    let place = Place::small();
+    if place.on_the_file() {
+        return;
+    }
+    let maker = place.worker("worker-0");
+    let (first, _) = image(&place, "first", 141, 8 * MIB);
+    maker
+        .import(&LayerName::from("image-a"), &first)
+        .expect("the first image's layer");
+    let layer = AnyLayer::Disk(LayerName::from("image-a"));
+    let places = freed(&place, &layer);
+    let (second, content) = image(&place, "second", 142, 8 * MIB);
+    maker
+        .import(&LayerName::from("image-b"), &second)
+        .expect("the second image's layer, at the same places");
+    let ordered: Vec<(PoolName, u64, Option<AnyLayer>)> = places
+        .iter()
+        .map(|(on, at)| (on.clone(), *at, Some(layer.clone())))
+        .collect();
+    maker.delete_given_back(&ordered);
+    reads_as(&place, "v", "image-b", &content);
+    maker.stop();
+}
