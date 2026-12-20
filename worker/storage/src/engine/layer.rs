@@ -326,8 +326,10 @@ struct Waiting<'a> {
 
 impl<'a> Waiting<'a> {
     /// Counts a write in, the log ending at `end`: the first one in keeps
-    /// where the wait began.
+    /// where the wait began, and each re-bases a making of room under way
+    /// (see `Layer::rebase_making`).
     fn new(layer: &'a Layer, end: u64) -> Self {
+        layer.rebase_making(end, "a write begins to wait");
         if layer
             .waiters
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
@@ -454,6 +456,9 @@ pub struct LogStats {
     /// How long until a write that waits for room may ask the pool again,
     /// and the backoff after that ask if it is refused.
     pub room_asked: (Duration, Duration),
+    /// Where the making of room under way began, if one is: its victims are
+    /// the segments below it.
+    pub making_from: Option<u64>,
     /// What the push last needed and the layer would have given back, when
     /// it was lent nothing and waits: refused as needing more than it gives
     /// back, or, needing no more, for want of places in the pool.
@@ -1223,6 +1228,36 @@ impl Layer {
         u64::from(last - first + 1) - self.store.placed_between(first, last)
     }
 
+    /// Moves the start of a making of room under way to `end`, the log's end
+    /// now: what the guest wrote since it began, below `end`, is among its
+    /// victims (see `victim`). Done when a write begins to wait, and when the
+    /// guest writes while a write waits: a writer that lands and writes over
+    /// its fresh data leaves segments past where the making began light, that
+    /// a write still waiting could be paid with. Each re-base costs a guest's
+    /// write, so with the guest quiet none comes and the making's set stays
+    /// fixed; a write's own landing re-bases nothing, so the quiet tail after
+    /// a wait copies nothing the wait copied.
+    fn rebase_making(&self, end: u64, why: &str) {
+        let began = self
+            .room_began_at
+            .load(std::sync::atomic::Ordering::Acquire);
+        if began == u64::MAX || began >= end {
+            return;
+        }
+        if self
+            .room_began_at
+            .compare_exchange(
+                began,
+                end,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            self.trace(|| format!("making of room re-based from {began} to {end}: {why}"));
+        }
+    }
+
     /// Whether a write has waited at least `long` for the log to come within
     /// its bound in the pool, and waits still.
     pub fn waiting_for(&self, long: Duration) -> bool {
@@ -1331,6 +1366,13 @@ impl Layer {
             copied: self.copied.load(std::sync::atomic::Ordering::Acquire),
             starved: self.starved.load(std::sync::atomic::Ordering::Acquire),
             unplaced,
+            making_from: match self
+                .room_began_at
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                u64::MAX => None,
+                began => Some(began),
+            },
             room_asked: {
                 let asked = self
                     .room_asked
@@ -1506,6 +1548,7 @@ impl Layer {
             all.extend(queued.writes.iter().map(Owned::write));
         }
         let (mut log, saw_short) = self.wait_for_room(log, &all);
+        let others_wait = self.waiters.load(std::sync::atomic::Ordering::Acquire) > 0;
         // Said waiting as long as any write waits for room: another's wait
         // that ended does not hide this one's.
         if self.waiters.load(std::sync::atomic::Ordering::Acquire) == 0 {
@@ -1516,6 +1559,9 @@ impl Layer {
         let appended = if log.phase == Phase::Live && !log.released {
             let before = log.end;
             let appended = self.append_locked(&mut log, &all);
+            if others_wait && appended.is_ok() {
+                self.rebase_making(log.end, "the guest wrote while a write waits");
+            }
             self.written.fetch_add(
                 log.end.saturating_sub(before),
                 std::sync::atomic::Ordering::Relaxed,

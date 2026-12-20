@@ -2541,7 +2541,7 @@ enum Ended {
 /// seconds. Throughout, the log's end never passes where it stood plus the
 /// write's need and two segments; no segment is a victim twice, the guest
 /// writing nothing more than the one write (so neither within one making of
-/// room); and over the whole run the cleaner copies at most three times the
+/// room, which a guest's write re-bases); and over the whole run the cleaner copies at most three times the
 /// live bytes the layer held at the start and the write, whatever shape a
 /// spin takes. Then, if it waits, a segment
 /// from outside at a time until the write lands: a refused state is looked
@@ -2591,6 +2591,11 @@ fn run_to_its_end(state: Walled, write: u64, what: &str) -> Ended {
         }
         let mut making: Vec<u32> = Vec::new();
         for line in &traced {
+            // A re-based making is one anew: it may take what the guest wrote.
+            if line.contains("making of room re-based") {
+                making.clear();
+                continue;
+            }
             let Some(chosen) = line.split(" victim ").nth(1) else {
                 continue;
             };
@@ -3606,5 +3611,140 @@ fn a_write_waiting_behind_the_longest_backoff_goes_on_once_its_layer_gives_back(
         traced.join("\n")
     );
     let model = writing.join().expect("the write");
+    model.check(&disk);
+}
+
+/// Two writers at a short pool, one with a hot spot. Writer A waits, and a
+/// making of room begins below the log's end: every segment there is read
+/// whole, so nothing pays for A, and room from outside lets it land in a
+/// fresh segment. A then writes over what it wrote but a piece: that
+/// segment, past where the making began, is light. Writer B waits next:
+/// its wait re-bases the making, so the light segment is among its victims,
+/// and B's write ends by a copy of what A wrote during the making, with no
+/// room from outside.
+#[test]
+fn a_write_waiting_after_another_wrote_over_its_fresh_data_is_paid_with_that_segment() {
+    let what = "two writers, the hot spot";
+    let place = short_place(16);
+    let volume = VolumeName::from("v");
+    const SIZE: u64 = 32 * MIB;
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let source = place.worker("worker-0");
+    let disk = source.warm(&volume).expect("warm");
+    let _watch = watch(what, WATCHED, &place, &[(&source, "v-0")]);
+    let mut model = Model::new(SIZE);
+    source.hold_cleaning(true);
+    // Read whole: pieces up to the end of segment 2 at least, the last
+    // segment full, so a write of a segment's size begins a fresh one.
+    let mut at = 0u64;
+    loop {
+        let end = stats(&source, "v-0").end;
+        if end / SEGMENT >= 2 && end % SEGMENT + PIECE + 2 * 4096 > SEGMENT {
+            break;
+        }
+        model.write(&disk, at, &pattern(at / PIECE, PIECE as usize));
+        disk.flush().expect("a flush");
+        at += PIECE;
+    }
+    fill_to(&place, KEPT);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let ready = loop {
+        let now = stats(&source, "v-0");
+        if now.pool_short && now.pushed == now.end {
+            break now;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what}: the pool short, all pushed: {now:?}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    };
+    let heavy = ready.end / SEGMENT;
+    // Writer A: a segment's worth and a MiB, past the full end segment.
+    let a_at = 12 * MIB;
+    let a_len = SEGMENT + MIB;
+    assert!(at <= a_at, "{what}: what is read whole lies below A's");
+    let spawn = |mut model: Model, at: u64, len: u64, seed: u64| {
+        let disk = Arc::clone(&disk);
+        thread::spawn(move || {
+            model.write(&disk, at, &pattern(seed, len as usize));
+            disk.flush().expect("a flush");
+            model
+        })
+    };
+    let writing = spawn(model, a_at, a_len, 900);
+    source.hold_cleaning(false);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let now = stats(&source, "v-0");
+        if now.room_wanted != 0 && now.making_from.is_some() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what}: A waits and a making of room begins: {now:?}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    thread::sleep(Duration::from_millis(300));
+    assert!(
+        !writing.is_finished(),
+        "{what}: nothing below the making's start pays for A"
+    );
+    source.hold_cleaning(true);
+    hand_back(&place, 3);
+    let mut model = within_a_minute("A's write, with room from outside", move || {
+        writing.join().expect("A's write")
+    });
+    fill_to(&place, KEPT);
+    // The hot spot: A writes over what it wrote, but its first piece.
+    model.zero(&disk, a_at + PIECE, a_len - PIECE);
+    disk.flush().expect("a flush");
+    let landed = stats(&source, "v-0");
+    let light = heavy + 1;
+    assert!(
+        landed.end / SEGMENT > light
+            && landed
+                .live
+                .get(&u32::try_from(light).expect("an ordinal"))
+                .is_some_and(|live| *live < SEGMENT / 4)
+            && landed
+                .making_from
+                .is_some_and(|from| from / SEGMENT <= heavy),
+        "{what}: segment {light}, A's, light and past where the making began, the end past it: {landed:?}"
+    );
+    // Writer B: past the end segment's room.
+    let b_len = (landed.end / SEGMENT + 1) * SEGMENT - landed.end + MIB;
+    let writing = spawn(model, 24 * MIB, b_len, 950);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while stats(&source, "v-0").room_wanted == 0 {
+        assert!(
+            !writing.is_finished() && Instant::now() < deadline,
+            "{what}: B waits"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    source.hold_cleaning(false);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !writing.is_finished() {
+        let now = stats(&source, "v-0");
+        assert!(
+            Instant::now() < deadline,
+            "{what}: B's write ends by a copy of segment {light}, with no room from outside: {now:?}\n{}",
+            source.traced(&LayerName::from("v-0")).join("\n")
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let traced = source.traced(&LayerName::from("v-0"));
+    assert!(
+        traced.iter().any(
+            |line| line.contains(&format!("victim {light} ")) && line.contains("for_room true")
+        ),
+        "{what}: segment {light} copied for B's room: {}",
+        traced.join("\n")
+    );
+    let model = writing.join().expect("B's write");
     model.check(&disk);
 }
