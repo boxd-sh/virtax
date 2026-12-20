@@ -230,6 +230,7 @@ fn routed_net() -> Vec<Net> {
         name: NetName::from("eth0"),
         address: String::from(ADDRESS),
         scope: Some(VNI),
+        routes: Vec::new(),
     }]
 }
 

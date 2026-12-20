@@ -97,6 +97,11 @@ pub struct Net {
     /// the cluster's own. Given with the net and never changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<u32>,
+    /// The blocks the net is the way to when it is not the machine's first:
+    /// for a net of a connected network, that network's own range; none for
+    /// the cluster's own. Given with the net and never changed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<String>,
 }
 
 impl Net {

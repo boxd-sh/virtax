@@ -3631,6 +3631,7 @@ fn eth0(address: &str) -> Vec<Net> {
         name: "eth0".into(),
         address: address.into(),
         scope: None,
+        routes: Vec::new(),
     }]
 }
 
@@ -3641,6 +3642,7 @@ fn settings(address: &str) -> Vec<init::NetSettings> {
         gateway: "10.64.0.1".into(),
         largest: 1450,
         name_servers: vec!["10.64.0.1".into()],
+        routes: Vec::new(),
     }]
 }
 
@@ -7329,6 +7331,7 @@ fn a_move_carries_each_net_with_its_own_scope_and_never_guesses_one() {
         name: name.into(),
         address: address.into(),
         scope,
+        routes: Vec::new(),
     };
     let machine = Machine {
         interrupt_controller: crate::state::InterruptController::GicV3,
@@ -7409,6 +7412,7 @@ fn a_machine_with_a_net_on_a_connected_network_is_named_for_a_host_without_an_en
         name: NetName::from(name),
         address: String::from("10.0.0.2"),
         scope,
+        routes: Vec::new(),
     };
     assert_eq!(super::connected_net(&[net("own", None)]), None);
     assert_eq!(
