@@ -32,6 +32,9 @@ struct Said {
     /// was warmed; a freeze since is in `frozen`.
     warm: BTreeMap<VolumeName, Option<LayerName>>,
     unheard_drops: BTreeSet<VolumeName>,
+    /// The segments told deleted that no worker heard: told on the next
+    /// link, as a worker holds them in use until it hears it.
+    unheard_deleted: Vec<(PoolName, u64)>,
     kept: BTreeMap<PointId, Option<Vec<(PoolName, u64)>>>,
     fetched: BTreeMap<PointId, (Vec<u8>, Option<SeenFile>)>,
     frozen: BTreeMap<VolumeName, LayerName>,
@@ -169,7 +172,7 @@ impl Said {
             Told::Behind { volume, live } => {
                 self.behind.insert(volume.clone(), live.clone());
             }
-            Told::Local(_) | Told::Disk(_) | Told::Waiting(_) => {}
+            Told::Local(_) | Told::Disk(_) | Told::Waiting(_) | Told::Deleted(_) => {}
         }
     }
 
@@ -203,6 +206,10 @@ impl Said {
                 held: self.held.contains(volume),
             })
             .chain(self.unheard_drops.iter().cloned().map(Told::Dropped))
+            .chain(
+                (!self.unheard_deleted.is_empty())
+                    .then(|| Told::Deleted(self.unheard_deleted.clone())),
+            )
             .chain(self.behind.iter().map(|(volume, live)| Told::Behind {
                 volume: volume.clone(),
                 live: live.clone(),
@@ -339,6 +346,7 @@ impl Link {
         }
         if sent {
             state.said.unheard_drops.clear();
+            state.said.unheard_deleted.clear();
         }
         if state.talk.replace(Talk { id, out }).is_some() {
             tracing::info!("the worker opened the link again; the earlier conversation is over");
@@ -512,6 +520,9 @@ impl Link {
         if let (Told::Dropped(volume), false) = (&told, heard) {
             state.said.unheard_drops.insert(volume.clone());
         }
+        if let (Told::Deleted(segments), false) = (&told, heard) {
+            state.said.unheard_deleted.extend(segments.iter().cloned());
+        }
         tracing::debug!(?told, "told the worker");
     }
 
@@ -542,11 +553,17 @@ impl Link {
         }
     }
 
-    pub fn sizes(&self, sizes: impl IntoIterator<Item = (String, u64)>) {
+    /// Tells each pool volume's size, and whether it lets go of a given-back
+    /// segment's bytes when ordered.
+    pub fn sizes(&self, sizes: impl IntoIterator<Item = (String, (u64, bool))>) {
         let told = crate::TellSizes {
             pools: sizes
                 .into_iter()
-                .map(|(pool, size)| crate::PoolSize { pool, size })
+                .map(|(pool, (size, deletes_given_back))| crate::PoolSize {
+                    pool,
+                    size,
+                    deletes_given_back,
+                })
                 .collect(),
             keeps_logs: true,
             store: self

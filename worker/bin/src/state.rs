@@ -283,6 +283,15 @@ impl Places {
         self.0.entry(on).or_default().insert(at);
     }
 
+    pub fn extend(&mut self, other: &Places) {
+        for (on, ats) in &other.0 {
+            self.0
+                .entry(on.clone())
+                .or_default()
+                .extend(ats.iter().copied());
+        }
+    }
+
     /// Keeps only the places `keep` says to keep.
     pub fn retain(&mut self, keep: impl Fn(&PoolVolumeName, u64) -> bool) {
         for (on, ats) in &mut self.0 {

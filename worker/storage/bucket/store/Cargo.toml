@@ -1,0 +1,17 @@
+[package]
+name = "virtax-bucket-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait = "0.1"
+bytes.workspace = true
+hyper-util = { workspace = true, features = ["server-auto", "tokio"] }
+s3s = "0.17"
+tokio = { workspace = true, features = ["net", "rt", "macros", "sync", "time"] }
+tracing.workspace = true
+
+[lints]
+workspace = true

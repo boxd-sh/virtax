@@ -213,7 +213,7 @@ enum Outside {
 fn at_the_reserve_slowed(cleaned: bool, paced: bool, slowed: Duration, outside: Outside) {
     let place = short_place(16);
     if !slowed.is_zero() {
-        place.pool.set_delay(slowed);
+        place.set_delay(slowed);
     }
     let volume = VolumeName::from("v");
     place
@@ -365,7 +365,7 @@ fn the_guest_and_the_cleaner_at_the_reserve_of_a_slow_pool_end_with_no_room_from
 #[test]
 fn a_write_waiting_where_every_segment_is_partly_read_ends_at_the_reserve_of_a_slow_pool() {
     let place = short_place(16);
-    place.pool.set_delay(Duration::from_millis(5));
+    place.set_delay(Duration::from_millis(5));
     let volume = VolumeName::from("v");
     const SIZE: u64 = 32 * MIB;
     place
@@ -478,7 +478,7 @@ fn a_write_waiting_where_every_segment_is_partly_read_ends_at_the_reserve_of_a_s
 #[test]
 fn a_write_waiting_where_the_layer_holds_more_than_its_room_waits_and_nothing_spins() {
     let place = short_place(16);
-    place.pool.set_delay(Duration::from_millis(5));
+    place.set_delay(Duration::from_millis(5));
     let volume = VolumeName::from("v");
     const SIZE: u64 = 64 * MIB;
     place
@@ -608,7 +608,7 @@ fn a_tail_longer_than_every_return_at_the_reserve_begins_nothing_and_nothing_spi
     place
         .record
         .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
-    let held = Arc::new(WritesHeld::new(Arc::clone(&place.pool)));
+    let held = Arc::new(WritesHeld::new(place.base()));
     held.let_go();
     let source = place.worker_on("worker-0", Arc::clone(&held) as Arc<dyn PoolIo>);
     let disk = source.warm(&volume).expect("warm");
@@ -733,7 +733,7 @@ fn a_return_held_behind_a_tail_with_no_place_is_not_room_on_its_way() {
     place
         .record
         .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
-    let held = Arc::new(WritesHeld::new(Arc::clone(&place.pool)));
+    let held = Arc::new(WritesHeld::new(place.base()));
     held.let_go();
     let source = place.worker_on("worker-0", Arc::clone(&held) as Arc<dyn PoolIo>);
     let disk = source.warm(&volume).expect("warm");
@@ -1088,10 +1088,7 @@ fn at_a_pool_with_no_reserve_left_writes_wait_without_spinning() {
     let source = Engine::new(EngineConfig {
         node: NodeName::from("worker-0"),
         local: place.dir.path().join("worker-0"),
-        pools: HashMap::from([(
-            PoolName::from("pool-a"),
-            Arc::clone(&place.pool) as Arc<dyn PoolIo>,
-        )]),
+        pools: HashMap::from([(PoolName::from("pool-a"), place.base() as Arc<dyn PoolIo>)]),
         chunk: place.chunk,
         segment: place.segment,
         cluster: counting,
@@ -1449,7 +1446,7 @@ fn a_layer_that_only_grows_is_lent_nothing_and_says_what_it_waits_for() {
     place
         .record
         .put("v", 32 * MIB, &[], Some("v-0"), Some("worker-0"));
-    let held = Arc::new(WritesHeld::new(Arc::clone(&place.pool)));
+    let held = Arc::new(WritesHeld::new(place.base()));
     let source = place.worker_on("worker-0", Arc::clone(&held) as Arc<dyn PoolIo>);
     let disk = source.warm(&volume).expect("warm");
     let _watch = watch(
@@ -1545,7 +1542,7 @@ fn a_loan_met(ending: Ending) -> bool {
     place
         .record
         .put("v", DISK, &[], Some("v-0"), Some("worker-0"));
-    let held = Arc::new(WritesHeld::new(Arc::clone(&place.pool)));
+    let held = Arc::new(WritesHeld::new(place.base()));
     held.let_go();
     let source = place.worker_on("worker-0", Arc::clone(&held) as Arc<dyn PoolIo>);
     let disk = source.warm(&volume).expect("warm");
@@ -1585,6 +1582,11 @@ fn a_loan_met(ending: Ending) -> bool {
             );
             return false;
         }
+        // The other layer takes the room the writer gives back meanwhile, so
+        // the pool stays short: with a store's latency the writer's own
+        // give-back can come before its tail asks for room, and then the
+        // tail is placed on it and nothing is lent.
+        fill_to(&place, KEPT);
         thread::sleep(Duration::from_millis(1));
     }
     let carried = match ending {
@@ -1890,11 +1892,15 @@ fn idle_layers_neither_make_the_pool_short_nor_take_its_room() {
 
 /// A pool that counts the reads asked of it.
 struct ReadsCounted {
-    pool: Arc<FilePool>,
+    pool: Arc<dyn PoolIo>,
     reads: AtomicU64,
 }
 
 impl PoolIo for ReadsCounted {
+    fn held_by(&self, holds: virtax_storage::bucket::Holds) {
+        self.pool.held_by(holds);
+    }
+
     fn size(&self) -> u64 {
         self.pool.size()
     }
@@ -1932,6 +1938,30 @@ impl PoolIo for ReadsCounted {
     fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone) {
         self.pool.write_then(at, data, done);
     }
+
+    fn writes_in_flight(&self) -> u64 {
+        self.pool.writes_in_flight()
+    }
+
+    fn reads_given_back_empty(&self) -> bool {
+        self.pool.reads_given_back_empty()
+    }
+
+    fn fresh(&self, at: u64, len: u64) {
+        self.pool.fresh(at, len);
+    }
+
+    fn give_back(
+        &self,
+        at: u64,
+        len: u64,
+    ) -> Result<virtax_storage::engine::LetGo, virtax_storage::engine::PoolFailure> {
+        self.pool.give_back(at, len)
+    }
+
+    fn forget(&self, at: u64, len: u64) {
+        self.pool.forget(at, len);
+    }
 }
 
 /// A quiet layer at the reserve, its cleaning held: segment 0 dead, but
@@ -1958,7 +1988,7 @@ fn quiet_layer(what: &str, light: bool) -> Quiet {
         .record
         .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
     let pool = Arc::new(ReadsCounted {
-        pool: Arc::clone(&place.pool),
+        pool: place.base(),
         reads: AtomicU64::new(0),
     });
     let source = place.worker_on("worker-0", Arc::clone(&pool) as Arc<dyn PoolIo>);

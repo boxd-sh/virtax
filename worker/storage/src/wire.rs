@@ -344,6 +344,16 @@ pub fn told(told: &Told) -> crate::Told {
                 saved: *saved,
                 of: *of,
             }),
+            Told::Deleted(segments) => crate::told::Told::Deleted(crate::TellDeleted {
+                segments: segments
+                    .iter()
+                    .map(|(on, at)| crate::Segment {
+                        on: on.as_str().to_owned(),
+                        at: *at,
+                        r#use: None,
+                    })
+                    .collect(),
+            }),
             Told::Disk(usage) => crate::told::Told::Disk(crate::TellDisk {
                 size: usage.size,
                 used: usage.used,
@@ -434,6 +444,8 @@ pub enum Order {
         live: LayerName,
         from: u64,
     },
+    /// Lets go of the bytes of segments given back that no worker reads.
+    Delete(Vec<(PoolName, u64)>),
 }
 
 pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
@@ -534,6 +546,13 @@ pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
             live: LayerName::from(keep.live.as_str()),
             from: keep.from,
         }),
+        Some(crate::ordered::Order::Delete(delete)) => Ok(Order::Delete(
+            delete
+                .segments
+                .into_iter()
+                .map(|segment| (PoolName::from(segment.on), segment.at))
+                .collect(),
+        )),
         None => Err(Unreadable("an order of no kind")),
     }
 }

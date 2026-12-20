@@ -143,10 +143,7 @@ fn a_volume_rewritten_over_and_over_at_full_speed_holds_its_bound_in_the_pool_at
     let engine = Engine::new(EngineConfig {
         node: NodeName::from("worker-0"),
         local: place.dir.path().join("worker-0"),
-        pools: HashMap::from([(
-            PoolName::from("pool-a"),
-            Arc::clone(&place.pool) as Arc<dyn PoolIo>,
-        )]),
+        pools: HashMap::from([(PoolName::from("pool-a"), place.base() as Arc<dyn PoolIo>)]),
         chunk: place.chunk,
         segment: place.segment,
         cluster: Arc::new(Watching {

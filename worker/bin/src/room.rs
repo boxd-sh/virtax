@@ -5,6 +5,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::cluster::Cluster;
+use crate::state::Places;
 
 /// How often the worker looks at its room in the pool when nothing changes.
 const LOOK: Duration = Duration::from_secs(5);
@@ -16,8 +17,14 @@ const FULL: Duration = Duration::from_secs(30);
 /// the worker runs dry, and gives back a piece it holds nothing in while it
 /// has more than it needs. A worker held up does neither: its view would not
 /// show a piece handed to it, and would still show one it gave back as its
-/// own to grant from.
-pub async fn tend<C: Cluster>(cluster: Arc<C>, stop: CancellationToken) {
+/// own to grant from. Nor does it give back a piece that holds a segment in
+/// `held_by_deletes`: one this worker gave back whose delete may still land,
+/// which would delete what the worker handed the piece next wrote there.
+pub async fn tend<C: Cluster>(
+    cluster: Arc<C>,
+    held_by_deletes: Arc<std::sync::Mutex<Places>>,
+    stop: CancellationToken,
+) {
     let mut changes = cluster.changes();
     let mut again: Option<(Instant, u64)> = None;
     loop {
@@ -47,7 +54,15 @@ pub async fn tend<C: Cluster>(cluster: Arc<C>, stop: CancellationToken) {
                     again = Some((Instant::now() + FULL, state.unhanded()));
                 }
             }
-        } else if let Some(piece) = state.spare_beside(&node, &granted) {
+        } else if let Some(piece) = state.spare_beside(&node, &{
+            let mut used = granted.clone();
+            used.extend(
+                &held_by_deletes
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            used
+        }) {
             match cluster.give_back(piece.clone()).await {
                 Ok(()) => {
                     tracing::info!(on = %piece.on, from = piece.from, to = piece.to, "a piece of the pool this worker does not use is given back");
@@ -73,7 +88,7 @@ mod tests {
     use super::*;
     use crate::cluster::Local;
     use crate::names::{MemoryLayerName, NodeName};
-    use crate::state::{AnyLayer, MemoryLayer, PIECE, State};
+    use crate::state::{AnyLayer, MemoryLayer, PIECE, State, Stretch};
 
     const GIB: u64 = 1 << 30;
 
@@ -111,8 +126,8 @@ mod tests {
         );
         let b = Arc::new(a.beside(NodeName::from("worker-b")));
         let stop = CancellationToken::new();
-        tokio::spawn(tend(a.clone(), stop.clone()));
-        tokio::spawn(tend(b.clone(), stop.clone()));
+        tokio::spawn(tend(a.clone(), Arc::default(), stop.clone()));
+        tokio::spawn(tend(b.clone(), Arc::default(), stop.clone()));
         until("each worker is handed a piece", || {
             pieces(&a) == 1 && pieces(&b) == 1
         })
@@ -175,6 +190,76 @@ mod tests {
         stop.cancel();
     }
 
+    /// A piece this worker would give back, holding a segment it gave back
+    /// whose delete may still land: kept until the delete is done, so that
+    /// no other worker is handed it and writes there first.
+    #[tokio::test]
+    async fn a_piece_holding_a_segment_whose_delete_may_still_land_is_given_back_only_once_it_is_done()
+     {
+        let directory = tempfile::tempdir().unwrap();
+        let a = Arc::new(
+            Local::open(
+                NodeName::from("worker-a"),
+                directory.path().join("record.json"),
+                || {
+                    let mut state = State::new(GIB, Vec::new());
+                    state.sizes.insert("pool".into(), 6 * PIECE);
+                    state
+                },
+            )
+            .unwrap(),
+        );
+        a.room().await.unwrap();
+        a.room().await.unwrap();
+        a.room().await.unwrap();
+        let state = a.state();
+        let mut handed: Vec<Stretch> = state
+            .pieces_of(a.node())
+            .iter()
+            .flat_map(|stretch| {
+                (stretch.from..stretch.to)
+                    .step_by(PIECE as usize)
+                    .map(|from| Stretch {
+                        on: stretch.on.clone(),
+                        from,
+                        to: from + PIECE,
+                    })
+            })
+            .collect();
+        handed.sort_by_key(|piece| piece.from);
+        assert_eq!(handed.len(), 3, "{handed:?}");
+        let held = Arc::new(std::sync::Mutex::new(Places::default()));
+        for piece in &handed {
+            held.lock()
+                .unwrap()
+                .insert(piece.on.clone(), piece.from + GIB);
+        }
+        let stop = CancellationToken::new();
+        tokio::spawn(tend(a.clone(), Arc::clone(&held), stop.clone()));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            pieces(&a),
+            3,
+            "no piece is given back while a delete in it may still land"
+        );
+        let (kept, done) = (handed[1].clone(), handed[2].clone());
+        held.lock()
+            .unwrap()
+            .retain(|on, at| !(*on == done.on && done.from <= at && at < done.to));
+        until("the piece whose delete is done is given back", || {
+            pieces(&a) == 2
+        })
+        .await;
+        let holds = |piece: &Stretch| {
+            a.state().pieces_of(a.node()).iter().any(|stretch| {
+                stretch.on == piece.on && stretch.from <= piece.from && piece.to <= stretch.to
+            })
+        };
+        assert!(!holds(&done), "it is the one given back");
+        assert!(holds(&kept), "and not the one whose delete may still land");
+        stop.cancel();
+    }
+
     #[tokio::test]
     async fn a_held_worker_asks_for_no_room_and_gives_none_back() {
         let directory = tempfile::tempdir().unwrap();
@@ -192,7 +277,7 @@ mod tests {
         );
         a.hold(Some("its build cannot apply what the cluster agreed"));
         let stop = CancellationToken::new();
-        tokio::spawn(tend(a.clone(), stop.clone()));
+        tokio::spawn(tend(a.clone(), Arc::default(), stop.clone()));
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(pieces(&a), 0, "a held worker asks for no room");
         a.hold(None);

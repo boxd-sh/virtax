@@ -1084,7 +1084,12 @@ async fn serve<C: cluster::Cluster>(
             stop.clone(),
         ))
     };
-    tokio::spawn(room::tend(cluster.clone(), stop.clone()));
+    let held_by_deletes = Arc::<std::sync::Mutex<state::Places>>::default();
+    tokio::spawn(room::tend(
+        cluster.clone(),
+        Arc::clone(&held_by_deletes),
+        stop.clone(),
+    ));
     {
         let cluster = cluster.clone();
         waiting::report_with(move |machine, why| {
@@ -1222,6 +1227,7 @@ async fn serve<C: cluster::Cluster>(
     .with_move_way(own.move_way)
     .with_stills(move_still, move_still_at_most)
     .with_landing(landing)
+    .with_held_by_deletes(held_by_deletes)
     .with_runs(runs)
     .with_move_connections(own.move_connections)
     .with_library(
