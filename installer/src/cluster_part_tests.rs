@@ -282,7 +282,7 @@ nguid = "00000000-0000-4000-8000-0000000000cc"
     assert_eq!(target.subsystem, "nqn.2024-08.example:block");
     assert_eq!(target.host_nqn, "nqn.2014-08.example:w");
     let nguid = |pool: &str| match worker.storage.pools.get(pool) {
-        Some(crate::spec::StoragePoolSpec::Namespace { nguid }) => nguid.clone(),
+        Some(crate::spec::StoragePoolSpec::Namespace { nguid, .. }) => nguid.clone(),
         other => panic!("{pool}: {other:?}"),
     };
     assert_eq!(
