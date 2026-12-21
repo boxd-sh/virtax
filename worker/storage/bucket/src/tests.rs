@@ -2162,3 +2162,43 @@ fn a_freed_layers_piece_written_and_never_put_is_let_go_of_with_it() {
     assert!(objects.keys().is_empty(), "every piece of it deleted");
     pool.flush().expect("nothing of it is left to put");
 }
+
+/// A read of a piece whose tag this worker knows, kept or let go, that finds
+/// the object missing (moved onto its key, or written again in place) asks
+/// again and reads its bytes; missing for good, the read fails, never
+/// zeroes. A pool that knows no tag of it reads zeroes, as before.
+#[test]
+fn a_read_of_a_piece_whose_tag_is_known_found_missing_is_asked_again_never_zeroes() {
+    let objects = Arc::new(MemoryObjects::appending());
+    let settings = Settings {
+        request: Duration::from_millis(300),
+        patience: Duration::from_secs(2),
+        tails_kept: 0,
+        ..Settings::new("cluster/pool-a", 4 * SEGMENT, SEGMENT)
+    };
+    let pool = BucketPool::new(Arc::new(Arc::clone(&objects)), settings.clone());
+    pool.write(0, &pattern(1, 8192)).expect("written");
+    pool.flush().expect("put and let go");
+    let mut read = vec![0; 8192];
+    objects.missing_next(1);
+    pool.read(0, &mut read).expect("asked again");
+    assert_eq!(
+        differs(&read, &pattern(1, 8192)),
+        None,
+        "the bytes, not zeroes"
+    );
+    objects.missing_next(1000);
+    assert!(
+        pool.read(0, &mut read).is_err(),
+        "missing for good: a failure, not zeroes"
+    );
+    objects.missing_next(0);
+    let other = BucketPool::new(Arc::new(Arc::clone(&objects)), settings);
+    objects.missing_next(1);
+    let mut unknown = vec![1; 8192];
+    other.read(0, &mut unknown).expect("read");
+    assert!(
+        unknown.iter().all(|byte| *byte == 0),
+        "no tag known: zeroes"
+    );
+}
