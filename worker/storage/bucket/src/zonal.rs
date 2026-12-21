@@ -483,9 +483,9 @@ impl<'a> Tries<'a> {
 
     /// One try: its answer, or none to try again, after waiting where the
     /// store asked to.
-    async fn ask<T>(
+    async fn ask<T, E: Into<TryError>>(
         &mut self,
-        asked: impl Future<Output = Result<T, Status>>,
+        asked: impl Future<Output = Result<T, E>>,
     ) -> Option<Result<T, Ended>> {
         // A slow-down the store asked of any try holds every try.
         if let Some(slowed) = self.slowed() {
@@ -504,9 +504,9 @@ impl<'a> Tries<'a> {
         };
         Counted::add(&self.inner.counted.requests, 1);
         self.sent = true;
-        let status = match tokio::time::timeout_at(until, asked).await {
+        let error: TryError = match tokio::time::timeout_at(until, asked).await {
             Ok(Ok(answered)) => return Some(Ok(answered)),
-            Ok(Err(status)) => status,
+            Ok(Err(error)) => error.into(),
             Err(_) => {
                 // A try out of time after the store asked to slow down
                 // still says why it was held back.
@@ -518,21 +518,37 @@ impl<'a> Tries<'a> {
                 return None;
             }
         };
-        // The connection's own error, whatever code it was given: a cut of
-        // what was in flight, asked again on a new connection; no key held
-        // back, as the store refused nothing.
-        if from_transport(&status) {
-            self.cut = true;
-            Counted::add(&self.inner.counted.connection, 1);
-            self.last = Failure::Gone(said(&status));
-            let wake = Instant::now() + self.back_off;
-            if wake >= self.by {
-                return Some(Err(Ended::Failed(self.ending())));
+        let (status, after_data) = match error {
+            TryError::Store(status) => (status, false),
+            TryError::AfterData(status) => (status, true),
+            // A move this client did not take, its key's moves spent: no
+            // gate set and no slow-down counted, as the store refused
+            // nothing. The next try waits to the move's own time where that
+            // is before the deadline; otherwise the call ends at once.
+            TryError::MovesSpent(at) => {
+                self.last = Failure::Throttled;
+                if at >= self.by {
+                    return Some(Err(Ended::Failed(self.ending())));
+                }
+                tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await;
+                return None;
             }
-            tokio::time::sleep_until(tokio::time::Instant::from_std(wake)).await;
-            self.back_off = (self.back_off * 2).min(self.inner.settings.most_back_off);
-            return None;
-        }
+            // The connection's own error, whatever code it was given: a cut
+            // of what was in flight, asked again on a new connection; no key
+            // held back, as the store refused nothing.
+            TryError::Transport(status) => {
+                self.cut = true;
+                Counted::add(&self.inner.counted.connection, 1);
+                self.last = Failure::Gone(said(&status));
+                let wake = Instant::now() + self.back_off;
+                if wake >= self.by {
+                    return Some(Err(Ended::Failed(self.ending())));
+                }
+                tokio::time::sleep_until(tokio::time::Instant::from_std(wake)).await;
+                self.back_off = (self.back_off * 2).min(self.inner.settings.most_back_off);
+                return None;
+            }
+        };
         if status.code() == Code::Unauthenticated && !self.renewed {
             self.renewed = true;
             self.inner.counted.again(Some(&status));
@@ -554,25 +570,13 @@ impl<'a> Tries<'a> {
             }
             return None;
         }
-        // A move this client did not take, its key's moves spent: no gate
-        // set and no slow-down counted, as the store refused nothing. The
-        // next try waits to the move's own time where that is before the
-        // deadline; otherwise the call ends at once.
-        if let Some(at) = moves_spent_until(&status) {
-            self.last = Failure::Throttled;
-            if at >= self.by {
-                return Some(Err(Ended::Failed(self.ending())));
-            }
-            tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await;
-            return None;
-        }
         let Some(failure) = again(&status) else {
             return Some(Err(Ended::Said(status)));
         };
         self.inner.counted.again(Some(&status));
         // A slow-down asked of a call's first message refused it whole; one
         // asked after bytes were sent may follow some that landed.
-        self.cut |= status.code() != Code::ResourceExhausted || sent_data(&status);
+        self.cut |= status.code() != Code::ResourceExhausted || after_data;
         self.last = failure;
         // The delay the store asks for, where it says one.
         let delay = retry_delay(&status).unwrap_or(self.back_off);
@@ -616,56 +620,39 @@ impl<'a> Tries<'a> {
     }
 }
 
-/// The metadata a move this client did not take carries: in how many
-/// milliseconds the key's next move could go.
-const MOVES_SPENT: &str = "x-virtax-moves-spent-for-ms";
+/// Why one try ended without its answer: told apart by kind, not by marks a
+/// status could lose on its way.
+pub(super) enum TryError {
+    /// The store's own answer.
+    Store(Status),
+    /// The connection's own error (a GOAWAY, a stream reset): a cut of what
+    /// was on it, whatever code it was given.
+    Transport(Status),
+    /// The store's answer to a stream after it had sent its bytes: a
+    /// slow-down asked then may follow some that landed, a cut.
+    AfterData(Status),
+    /// A move this client did not take, its key's moves spent: the next
+    /// could go at this instant. The store refused nothing.
+    MovesSpent(Instant),
+}
 
-/// A key's moves spent past a try's end, said by this client, not the store:
-/// a status the tries tell from the store's own RESOURCE_EXHAUSTED.
-fn moves_spent(key: &str, at: Instant) -> Status {
-    let mut metadata = tonic::metadata::MetadataMap::new();
-    let ms = at.saturating_duration_since(Instant::now()).as_millis();
-    if let Ok(value) = ms.to_string().parse() {
-        metadata.insert(MOVES_SPENT, value);
+impl From<Status> for TryError {
+    fn from(status: Status) -> Self {
+        match from_transport(&status) {
+            true => Self::Transport(status),
+            false => Self::Store(status),
+        }
     }
-    Status::with_metadata(
-        Code::ResourceExhausted,
-        format!("{key}: its moves are spent past this try's end"),
-        metadata,
-    )
 }
 
-/// When a key's next move could go, where `status` says this client did not
-/// take one.
-fn moves_spent_until(status: &Status) -> Option<Instant> {
-    let ms: u64 = status
-        .metadata()
-        .get(MOVES_SPENT)?
-        .to_str()
-        .ok()?
-        .parse()
-        .ok()?;
-    Some(Instant::now() + Duration::from_millis(ms))
-}
-
-/// The metadata a status carries where it came after a stream had sent its
-/// bytes.
-const AFTER_DATA: &str = "x-virtax-after-data";
-
-/// `status` marked as come after a stream's bytes were sent, where it is a
-/// RESOURCE_EXHAUSTED: the tries then take it as a cut.
-fn after_data(mut status: Status) -> Status {
-    if status.code() == Code::ResourceExhausted {
-        status
-            .metadata_mut()
-            .insert(AFTER_DATA, tonic::metadata::MetadataValue::from_static("1"));
+impl TryError {
+    /// As answered after a stream's bytes were sent.
+    pub(super) fn after_data(self) -> Self {
+        match self {
+            Self::Store(status) => Self::AfterData(status),
+            other => other,
+        }
     }
-    status
-}
-
-/// Whether `status` came after a stream's bytes were sent.
-fn sent_data(status: &Status) -> bool {
-    status.metadata().get(AFTER_DATA).is_some()
 }
 
 /// A random share of `most`.

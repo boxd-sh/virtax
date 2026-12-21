@@ -30,7 +30,7 @@ use tokio::sync::mpsc;
 use tonic::Streaming;
 
 use super::lanes::Busy;
-use super::{Inner, Tag, Tries};
+use super::{Inner, Tag, Tries, TryError};
 use crate::google::rpc::Status as Detailed;
 use crate::google::storage::v2::{
     self as storage, AppendObjectSpec, BidiWriteObjectRedirectedError, BidiWriteObjectRequest,
@@ -89,8 +89,8 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// A refusal on the writing's condition, as this client words it to itself.
-pub(super) fn refusal(why: &str) -> Status {
-    Status::failed_precondition(why.to_owned())
+pub(super) fn refusal(why: &str) -> TryError {
+    TryError::Store(Status::failed_precondition(why.to_owned()))
 }
 
 /// Whether the store refused the write itself, not the try: another writing
@@ -441,10 +441,10 @@ impl Inner {
         stream: &mut Stream,
         content: &[u8],
         finish: bool,
-    ) -> Result<Option<storage::Object>, Status> {
+    ) -> Result<Option<storage::Object>, TryError> {
         self.send_on(stream, content, finish)
             .await
-            .map_err(super::after_data)
+            .map_err(|status| TryError::from(status).after_data())
     }
 
     async fn send_on(
@@ -563,7 +563,7 @@ impl Inner {
         read: Option<Tag>,
         token: Option<String>,
         progress: &mut Progress,
-    ) -> Result<Tag, Status> {
+    ) -> Result<Tag, TryError> {
         let len = content.len();
         // A writing just read at exactly `base` is not read again.
         let there = match read.filter(|read| read.size == base) {
@@ -643,7 +643,7 @@ impl Inner {
         tried: Tried,
         token: Option<String>,
         progress: &mut Progress,
-    ) -> Result<Tag, Status> {
+    ) -> Result<Tag, TryError> {
         // A Slot alone is finalized: a Whole may grow by appends while it
         // is written (025).
         let finish = shape == Shape::Slot;
@@ -675,7 +675,7 @@ impl Inner {
                 // object there is ours if it holds their start.
                 let there = self.described(key, 0, 0, 0, token.clone()).await?;
                 let Some((tag, _)) = there else {
-                    return Err(Status::unavailable("gone between the create and its read"));
+                    return Err(Status::unavailable("gone between the create and its read").into());
                 };
                 progress.generation = Some(tag.generation);
                 return self
@@ -693,7 +693,7 @@ impl Inner {
             }
             Err(status) => {
                 progress.unsure = settle;
-                return Err(status);
+                return Err(status.into());
             }
         };
         progress.generation = Some(object.generation);
@@ -729,7 +729,7 @@ impl Inner {
         tried: Tried,
         token: Option<String>,
         progress: &mut Progress,
-    ) -> Result<Tag, Status> {
+    ) -> Result<Tag, TryError> {
         // A stream of ours on another length of the writing is stale: taken
         // and dropped.
         if !progress.unsure
