@@ -69,15 +69,16 @@ pub(super) struct Writes {
     /// Writings refused to this client: no open of them after, unless held.
     lost: Mutex<HashSet<(String, i64)>>,
     /// The routing token a redirect gave, by key.
-    route: Mutex<HashMap<String, String>>,
+    route: Mutex<HashMap<String, Routed>>,
     /// The routing token a read stream's redirect gave, by key.
-    read_route: Mutex<HashMap<String, String>>,
+    read_route: Mutex<HashMap<String, Routed>>,
     /// Keys whose last write was cut, and when.
     cut: Mutex<HashMap<String, Instant>>,
     /// Keys with a scratch object of this client's not moved onto them.
     scratches: Mutex<HashSet<String>>,
-    /// When each key was last moved onto.
-    moves: Mutex<HashMap<String, Instant>>,
+    /// For each key moved onto, the moves it has in hand and when that was
+    /// said.
+    moves: Mutex<HashMap<String, (f64, Instant)>>,
     /// Keys a whole write was refused for as the engine's bug, said once.
     bugs: Mutex<HashSet<String>>,
 }
@@ -135,14 +136,62 @@ pub(super) fn read_redirect_of(
         })
 }
 
+/// A routing token a redirect gave, and when it was last used.
+pub(super) struct Routed {
+    token: String,
+    used: Instant,
+}
+
+/// A routing token unused this long is let go: a pool has many keys, and
+/// a key not written or read a while is redirected again if need be.
+const ROUTE_KEPT: Duration = Duration::from_secs(10 * 60);
+
+/// The token kept for `key`, its use noted.
+fn routed(routes: &Mutex<HashMap<String, Routed>>, key: &str) -> Option<String> {
+    let mut routes = locked(routes);
+    let routed = routes.get_mut(key)?;
+    routed.used = Instant::now();
+    Some(routed.token.clone())
+}
+
+/// Keeps `token` for `key`, letting go of those unused a while.
+fn keep_route(routes: &Mutex<HashMap<String, Routed>>, key: &str, token: String) {
+    let mut routes = locked(routes);
+    let now = Instant::now();
+    routes.retain(|_, routed| now.saturating_duration_since(routed.used) < ROUTE_KEPT);
+    routes.insert(key.to_owned(), Routed { token, used: now });
+}
+
+/// Moves onto one key: so many at once, then so many a second, under what
+/// the store took on 21 December 2026 (ten, then two and a half).
+pub(super) const MOVES_AT_ONCE: f64 = 10.0;
+pub(super) const MOVES_A_SECOND: f64 = 2.0;
+
 impl Writes {
     /// The routing token `key`'s read streams were redirected with.
     pub(super) fn read_route(&self, key: &str) -> Option<String> {
-        locked(&self.read_route).get(key).cloned()
+        routed(&self.read_route, key)
     }
 
     pub(super) fn read_routed(&self, key: &str, token: String) {
-        locked(&self.read_route).insert(key.to_owned(), token);
+        keep_route(&self.read_route, key, token);
+    }
+
+    /// Takes one of `key`'s moves, in one step: when it may go, none if now.
+    /// Moves asked at once each take their own, the later ones later.
+    pub(super) fn reserve_move(&self, key: &str) -> Option<Instant> {
+        let mut moves = locked(&self.moves);
+        let now = Instant::now();
+        moves.retain(|_, (left, since)| {
+            *left + now.saturating_duration_since(*since).as_secs_f64() * MOVES_A_SECOND
+                < MOVES_AT_ONCE
+        });
+        let (left, since) = moves.entry(key.to_owned()).or_insert((MOVES_AT_ONCE, now));
+        *left = (*left + now.saturating_duration_since(*since).as_secs_f64() * MOVES_A_SECOND)
+            .min(MOVES_AT_ONCE)
+            - 1.0;
+        *since = now;
+        (*left < 0.0).then(|| now + Duration::from_secs_f64(-*left / MOVES_A_SECOND))
     }
 }
 
@@ -184,23 +233,6 @@ impl Writes {
 
     pub(super) fn drop_stream(&self, key: &str) {
         locked(&self.streams).remove(key);
-    }
-
-    /// When `key` may next be moved onto, `apart` after its last move; none
-    /// if it may now.
-    pub(super) fn next_move(&self, key: &str, apart: Duration) -> Option<Instant> {
-        locked(&self.moves)
-            .get(key)
-            .map(|last| *last + apart)
-            .filter(|next| *next > Instant::now())
-    }
-
-    /// `key` is being moved onto now.
-    pub(super) fn moving(&self, key: &str) {
-        let mut moves = locked(&self.moves);
-        let now = Instant::now();
-        moves.retain(|_, last| now.saturating_duration_since(*last) < Duration::from_secs(60));
-        moves.insert(key.to_owned(), now);
     }
 
     /// Whether this is the first time `key` met the engine's bug here.
@@ -302,7 +334,7 @@ impl Inner {
                     .unwrap_or_default(),
                 FirstMessage::UploadId(_) => String::new(),
             };
-            let route = locked(&self.writes.route).get(&key).cloned();
+            let route = routed(&self.writes.route, &key);
             if let (FirstMessage::AppendObjectSpec(spec), Some(route)) = (&mut first, &route) {
                 spec.routing_token = Some(route.clone());
             }
@@ -335,7 +367,7 @@ impl Inner {
                 Err(status) if asked == 0 => match redirect_of(&status) {
                     Some(redirect) => {
                         if let Some(token) = redirect.routing_token {
-                            locked(&self.writes.route).insert(key, token);
+                            keep_route(&self.writes.route, &key, token);
                         }
                     }
                     None => return Err(status),

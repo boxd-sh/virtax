@@ -1492,14 +1492,14 @@ fn a_whole_grows_by_appends_while_written_and_after_its_move() {
     rig.clean();
 }
 
-/// A key's moves go a second apart, whatever asks them sooner: under the
-/// store's two and a half a second.
+/// A key's moves go ten at once, then two a second, whatever asks them
+/// sooner: under the store's ten, then two and a half, none refused.
 #[test]
-fn a_key_s_moves_go_a_second_apart() {
+fn a_key_s_moves_go_ten_at_once_then_two_a_second() {
     let rig = rig_with(|switches| switches.mutations = Some((1000, Duration::from_secs(60))));
     let zonal = client(&rig);
     let mut tag = first_written(&zonal, "p/m", 1, Shape::Whole);
-    for seed in 2..5 {
+    for seed in 2..15 {
         tag = whole(
             &zonal,
             "p/m",
@@ -1517,12 +1517,45 @@ fn a_key_s_moves_go_a_second_apart() {
         .filter(|landing| landing.key == "p/m" && landing.what == "move")
         .map(|landing| landing.at)
         .collect();
-    assert_eq!(moves.len(), 3);
-    for pair in moves.windows(2) {
-        let apart = pair[1] - pair[0];
-        assert!(apart >= Duration::from_millis(950), "{apart:?}");
+    assert_eq!(moves.len(), 13);
+    // Over any stretch of them, no more than ten and two a second.
+    for (i, first) in moves.iter().enumerate() {
+        for (j, last) in moves.iter().enumerate().skip(i) {
+            let most = 10.0 + 2.0 * (*last - *first).as_secs_f64() + 0.1;
+            assert!(
+                ((j - i + 1) as f64) <= most,
+                "moves {i} to {j}: {:?}",
+                *last - *first
+            );
+        }
     }
+    assert_eq!(
+        zonal.retried().map(|retried| retried.slowed),
+        Some(0),
+        "none refused by the store's limit"
+    );
     rig.clean();
+}
+
+/// Moves of one key asked at once each take a move of their own, the later
+/// ones later: never two at one instant.
+#[test]
+fn moves_asked_at_once_take_a_move_each() {
+    let rig = rig();
+    let zonal = client(&rig);
+    let asked = Instant::now();
+    let at: Vec<Option<Instant>> = (0..12)
+        .map(|_| zonal.inner.writes.reserve_move("p/m"))
+        .collect();
+    assert!(at[..10].iter().all(Option::is_none), "ten at once");
+    let later = |n: usize| at[n].expect("later") - asked;
+    assert!(later(10) >= Duration::from_millis(450) && later(10) < Duration::from_millis(600));
+    assert!(later(11) >= Duration::from_millis(950) && later(11) < Duration::from_millis(1100));
+    assert_eq!(
+        zonal.inner.writes.reserve_move("p/other"),
+        None,
+        "another key's own"
+    );
 }
 
 /// A key the store says is over its moves' limit slows alone: its whole

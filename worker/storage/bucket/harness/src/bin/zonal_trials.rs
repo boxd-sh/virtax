@@ -2,7 +2,7 @@
 //! stand-in can only guess, asked through the zonal client's connection:
 //! one line per answer on standard output, after a monotonic time.
 //!
-//! `bucket-zonal-trials BUCKET PREFIX [q0 q1 q2 q3 q4 q5]` asks the bucket
+//! `bucket-zonal-trials BUCKET PREFIX [q0 q1 q2 q3 q4 q5 q6]` asks the bucket
 //! (its name alone), making everything under PREFIX and deleting it all at
 //! the end. It reads:
 //! - `VIRTAX_ZONAL_TOKEN`: the bearer token, required, never written
@@ -66,7 +66,7 @@ fn trials() -> Result<(), String> {
         false => {
             let [bucket, prefix, rest @ ..] = args.as_slice() else {
                 return Err(String::from(
-                    "usage: bucket-zonal-trials BUCKET PREFIX [q0 q1 q2 q3 q4 q5] | dry [q0 …]",
+                    "usage: bucket-zonal-trials BUCKET PREFIX [q0 q1 q2 q3 q4 q5 q6] | dry [q0 …]",
                 ));
             };
             let token = std::env::var(TOKEN)

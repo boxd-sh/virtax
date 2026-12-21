@@ -16,6 +16,8 @@
 //! - Q4: a 2 MiB first write in messages of 512 KiB, each flushed, the last
 //!   asking the size held: every response.
 //! - Q5: the same, the last finishing the object: every response.
+//! - Q6: an append stream open on a key while a scratch is moved onto it:
+//!   what its next append is answered, and what a read by name gives.
 //!
 //! The asks of Q1 to Q5 go by the store's protocol on a connection made as
 //! the zonal client makes its own (its TLS, its HTTP/2), with its token;
@@ -967,6 +969,110 @@ impl Asker {
         }
     }
 
+    /// Q6: five rounds, each an append on a stream open on the key, a
+    /// scratch moved onto the key, then the same stream's next append (what
+    /// the store answers a writer whose writing was moved over), a read by
+    /// name, and a new stream on the moved writing; a second and more
+    /// apart, under the moves' limit.
+    pub async fn q6(&self) {
+        let q = "q6";
+        let key = self.key("q6-key");
+        let block = 4 * KIB;
+        let Some((_, mut writer)) = self.made(q, &key, &pattern(1, block)).await else {
+            return;
+        };
+        let mut size = block;
+        for round in 1..=5u8 {
+            let _ = writer
+                .sent
+                .send(data(size, &pattern(round, block), true, true))
+                .await;
+            self.answers(q, &format!("round {round} append before the move"), &mut writer, SILENT, |answer| {
+                matches!(answer.write_status, Some(WriteStatus::PersistedSize(at)) if at as usize == size + block)
+            })
+            .await;
+            size += block;
+            let scratch = self.key(&format!("q6-scratch-{round}"));
+            let Some((generation, scratch_writer)) = self
+                .made(q, &scratch, &pattern(round.wrapping_add(100), block))
+                .await
+            else {
+                return;
+            };
+            drop(scratch_writer);
+            let asked = Instant::now();
+            let moved = self
+                .client
+                .clone()
+                .move_object(self.request(
+                    storage::MoveObjectRequest {
+                        bucket: self.path.clone(),
+                        source_object: scratch.clone(),
+                        destination_object: key.clone(),
+                        if_source_generation_match: Some(generation),
+                        ..storage::MoveObjectRequest::default()
+                    },
+                    Form::Encoded,
+                ))
+                .await;
+            let moved = match moved {
+                Ok(made) => {
+                    let made = made.into_inner();
+                    self.line(
+                        q,
+                        &format!(
+                            "round {round} move ok in {:?} {}",
+                            asked.elapsed(),
+                            object(&made)
+                        ),
+                    );
+                    made
+                }
+                Err(status) => {
+                    self.line(
+                        q,
+                        &format!(
+                            "round {round} move failed in {:?} {}",
+                            asked.elapsed(),
+                            said(&status)
+                        ),
+                    );
+                    return;
+                }
+            };
+            let _ = writer
+                .sent
+                .send(data(size, &pattern(round, block), true, true))
+                .await;
+            self.answers(
+                q,
+                &format!("round {round} append on the stream open across the move"),
+                &mut writer,
+                SILENT,
+                |_| true,
+            )
+            .await;
+            self.described(q, &format!("round {round} after the move"), &key)
+                .await;
+            let Some((next, _)) = self
+                .opened(
+                    q,
+                    &format!("round {round} open of the moved writing"),
+                    &key,
+                    self.open_spec(&key, moved.generation),
+                    Form::Encoded,
+                    false,
+                )
+                .await
+            else {
+                return;
+            };
+            writer = next;
+            size = usize::try_from(moved.size).unwrap_or(block);
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+        }
+    }
+
     /// Q4 (no finish) and Q5 (a finish): a 2 MiB first write in messages of
     /// 512 KiB, each flushed, the last asking the size held: every response.
     pub async fn q4_q5(&self, finish: bool) {
@@ -1182,10 +1288,13 @@ pub async fn questions(asker: Arc<Asker>, zonal: Arc<Zonal>, trials: Arc<Trials>
     if asked("q5") {
         asker.q4_q5(true).await;
     }
+    if asked("q6") {
+        asker.q6().await;
+    }
 }
 
 /// Every question, in the order they are asked.
-pub const QUESTIONS: [&str; 6] = ["q0", "q1", "q2", "q3", "q4", "q5"];
+pub const QUESTIONS: [&str; 7] = ["q0", "q1", "q2", "q3", "q4", "q5", "q6"];
 
 /// Runs the questions as a task of their own, then cleans up: after them,
 /// after one of them fails or panics, or after an interrupt. What is left

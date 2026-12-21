@@ -30,9 +30,10 @@ use crate::objects::{
 };
 use crate::transport::Wire;
 
-/// The least time apart two whole writings of one name: a zonal bucket takes
-/// ten creates of a name in ten seconds, and a checkpoint's two slots take
-/// turns, five of each.
+/// The least time apart two checkpoints of a layer: a zonal bucket takes ten
+/// creates of a name in ten seconds [T19], and a checkpoint's two slots take
+/// turns, five of each. (Moves onto a key are held by a measure of their
+/// own: ten at once, then two a second, under the store's two and a half.)
 pub const REWRITES_APART: Duration = Duration::from_secs(1);
 
 /// The tag of a writing: its generation, length and whole crc32c, and
@@ -458,6 +459,12 @@ impl<'a> Tries<'a> {
         self.last = failure;
         // The delay the store asks for, where it says one.
         let delay = retry_delay(&status).unwrap_or(self.back_off);
+        // Calls held on one key wake apart, not all at one instant to be
+        // refused together again.
+        let delay = match (&self.key, status.code()) {
+            (Some(_), Code::ResourceExhausted) => delay + jitter(delay / 2),
+            _ => delay,
+        };
         let wake = Instant::now() + delay;
         // A mutation's refusal is about its key (the store's limit on one
         // object's mutations): that key slows. Anything else, every call.
@@ -491,6 +498,13 @@ impl<'a> Tries<'a> {
         self.back_off = (self.back_off * 2).min(self.inner.settings.most_back_off);
         None
     }
+}
+
+/// A random share of `most`.
+fn jitter(most: Duration) -> Duration {
+    use std::hash::BuildHasher;
+    let drawn = std::collections::hash_map::RandomState::new().hash_one(Instant::now());
+    most.mul_f64((drawn % 1024) as f64 / 1024.0)
 }
 
 /// The delay a status's RetryInfo asks for, if it carries one.
