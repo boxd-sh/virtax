@@ -124,6 +124,10 @@ pub trait Bearer: Send + Sync + 'static {
     }
 }
 
+/// How long a read stream that has given what it was asked is waited on to
+/// end of itself.
+const DRAIN: Duration = Duration::from_millis(200);
+
 /// How long a call whose token was refused waits for a new one.
 const RENEWAL_WAIT: Duration = Duration::from_secs(2);
 
@@ -207,10 +211,44 @@ const SAID_AT_MOST: usize = 200;
 
 fn said(status: &Status) -> String {
     let message = status.message();
-    match message.char_indices().nth(SAID_AT_MOST) {
+    let said = match message.char_indices().nth(SAID_AT_MOST) {
         None => format!("{:?}: {message}", status.code()),
         Some((cut, _)) => format!("{:?}: {}…", status.code(), &message[..cut]),
+    };
+    // A transport's own error says its reason and a GOAWAY's debug data
+    // only in its source.
+    match sources(status) {
+        Some(sources) => format!("{said} ({sources})"),
+        None => said,
     }
+}
+
+/// The errors under a status, said one after the other; none for a status
+/// the store answered.
+fn sources(status: &Status) -> Option<String> {
+    let mut said = Vec::new();
+    let mut source = std::error::Error::source(status);
+    while let Some(error) = source {
+        said.push(error.to_string());
+        source = error.source();
+    }
+    (!said.is_empty()).then(|| said.join(": "))
+}
+
+/// Whether `status` came from the connection, not from the store: an HTTP/2
+/// error (a GOAWAY or a stream reset, which tonic turns into a code by its
+/// reason, ENHANCE_YOUR_CALM into RESOURCE_EXHAUSTED). It takes what was in
+/// flight on the connection, which may have landed: never the store's
+/// refusal, always a cut.
+fn from_transport(status: &Status) -> bool {
+    let mut source = std::error::Error::source(status);
+    while let Some(error) = source {
+        if error.is::<h2::Error>() || error.is::<hyper::Error>() {
+            return true;
+        }
+        source = error.source();
+    }
+    false
 }
 
 impl Ended {
@@ -480,6 +518,21 @@ impl<'a> Tries<'a> {
                 return None;
             }
         };
+        // The connection's own error, whatever code it was given: a cut of
+        // what was in flight, asked again on a new connection; no key held
+        // back, as the store refused nothing.
+        if from_transport(&status) {
+            self.cut = true;
+            Counted::add(&self.inner.counted.connection, 1);
+            self.last = Failure::Gone(said(&status));
+            let wake = Instant::now() + self.back_off;
+            if wake >= self.by {
+                return Some(Err(Ended::Failed(self.ending())));
+            }
+            tokio::time::sleep_until(tokio::time::Instant::from_std(wake)).await;
+            self.back_off = (self.back_off * 2).min(self.inner.settings.most_back_off);
+            return None;
+        }
         if status.code() == Code::Unauthenticated && !self.renewed {
             self.renewed = true;
             self.inner.counted.again(Some(&status));
@@ -846,6 +899,13 @@ impl Inner {
                 ended |= range.range_end;
             }
         }
+        // Read to the stream's end, which the store gives once it has
+        // answered (this side asked once and closed its half), so that the
+        // stream ends as the store ends it and not by a reset of ours: a
+        // server answers many resets on one connection by ending it. One the
+        // store does not end soon is let go as before.
+        let drained = tokio::time::Instant::now() + DRAIN.min(self.settings.stall);
+        while let Ok(Ok(Some(_))) = tokio::time::timeout_at(drained, answers.message()).await {}
         let described = described.ok_or_else(|| Status::unavailable("no description"))?;
         Ok((described, got))
     }

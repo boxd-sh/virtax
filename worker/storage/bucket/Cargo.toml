@@ -17,6 +17,7 @@ prost-types.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["client", "http1"] }
 hyper-util.workspace = true
+h2 = "0.4"
 jiff.workspace = true
 quick-xml = "0.42"
 rustls.workspace = true
