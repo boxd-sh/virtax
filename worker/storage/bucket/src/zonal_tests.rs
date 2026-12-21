@@ -540,11 +540,11 @@ impl Rig {
     }
 }
 
-/// A first writing is a create on there being none: a Grows left open for
-/// its appends, a Slot or a Whole finalized with its crc32c in its last
-/// message; refused where an object is.
+/// A first writing is a create on there being none: a Slot finalized with
+/// its crc32c in its last message; a Grows and a Whole left open, as a Whole
+/// may grow by appends while it is written; refused where an object is.
 #[test]
-fn a_first_writing_is_created_and_a_slot_or_whole_finalized() {
+fn a_first_writing_is_created_and_a_slot_alone_finalized() {
     let rig = rig();
     let zonal = client(&rig);
     for (key, shape) in [
@@ -562,8 +562,8 @@ fn a_first_writing_is_created_and_a_slot_or_whole_finalized() {
             (data.len() as u64, crc32c::crc32c(&data))
         );
         assert_eq!(tag.generation, kept.generation);
-        assert_eq!(tag.finalized, shape != Shape::Grows, "{shape:?}");
-        assert_eq!(kept.finalized, shape != Shape::Grows, "{shape:?}");
+        assert_eq!(tag.finalized, shape == Shape::Slot, "{shape:?}");
+        assert_eq!(kept.finalized, shape == Shape::Slot, "{shape:?}");
     }
     assert_eq!(
         first(&zonal, "p/g", &pattern(2, 16), Shape::Grows, Tried::First),
@@ -1022,8 +1022,8 @@ fn first_written(zonal: &Zonal, key: &str, seed: u8, shape: Shape) -> ETag {
 }
 
 /// A Whole over a writing with bytes is written to a scratch object and
-/// moved onto the key on its generation; over one not finalized, that is
-/// first opened and finished on its crc32c. No scratch is left.
+/// moved onto the key on its generation, the writing (a Whole is never
+/// finalized) first opened and finished on its crc32c. No scratch is left.
 #[test]
 fn a_whole_over_a_writing_goes_by_scratch_and_move() {
     let rig = rig();
@@ -1038,9 +1038,20 @@ fn a_whole_over_a_writing_goes_by_scratch_and_move() {
         Tried::First,
     )
     .expect("moved");
-    assert!(Tag::of(&moved).is_some_and(|tag| tag.finalized));
+    assert!(
+        Tag::of(&moved).is_some_and(|tag| !tag.finalized),
+        "a Whole stays open"
+    );
     assert!(rig.data("p/w") == pattern(2, 8192));
-    assert_eq!((rig.count("p/w", "move"), rig.count("p/w", "open")), (1, 0));
+    assert_eq!(
+        (
+            rig.count("p/w", "open"),
+            rig.count("p/w", "finalize"),
+            rig.count("p/w", "move")
+        ),
+        (1, 1, 1),
+        "an open Whole is settled before its move"
+    );
     let open = rig.put("p/o", &pattern(3, 8192), false);
     whole(
         &zonal,
@@ -1202,7 +1213,10 @@ fn a_writing_with_no_bytes_is_created_on_in_place() {
         Tried::First,
     )
     .expect("created");
-    assert!(Tag::of(&tag).is_some_and(|tag| tag.finalized));
+    assert!(
+        Tag::of(&tag).is_some_and(|tag| !tag.finalized),
+        "a Whole stays open"
+    );
     assert!(rig.data("p/e") == pattern(1, 4096));
     assert_eq!(
         (rig.count("p/e", "move"), rig.count("p/e", "create")),
@@ -1248,7 +1262,7 @@ fn a_store_that_answers_each_flush_is_answered_at_the_end_and_a_finish_by_its_ob
     ] {
         let tag = first(&zonal, key, &big, shape, Tried::First).expect("written");
         let tag = Tag::of(&tag).expect("a tag");
-        assert_eq!(tag.finalized, shape != Shape::Grows, "{shape:?}");
+        assert_eq!(tag.finalized, shape == Shape::Slot, "{shape:?}");
         assert_eq!(tag.size, big.len() as u64);
         assert!(rig.data(key) == big);
     }
@@ -1422,4 +1436,39 @@ fn a_read_stream_with_no_first_answer_in_time_is_asked_again() {
         asked.elapsed()
     );
     assert_eq!(zonal.retried().map(|retried| retried.timeout), Some(1));
+}
+
+/// A Whole grows by appends while it is written, as a memory save puts a
+/// piece partial at one flush and bigger at the next: no refusal, no open,
+/// no move. Written whole over, it is moved from an open scratch and grows
+/// again by appends.
+#[test]
+fn a_whole_grows_by_appends_while_written_and_after_its_move() {
+    let rig = rig();
+    let zonal = client(&rig);
+    let tag = first(&zonal, "p/m", &pattern(1, 4096), Shape::Whole, Tried::First).expect("created");
+    let tag = grow(&zonal, "p/m", &tag, &pattern(2, 4096), Tried::First).expect("grown");
+    assert_eq!(
+        (rig.count("p/m", "open"), rig.count("p/m", "move")),
+        (0, 0),
+        "on the create's stream"
+    );
+    let moved = whole(
+        &zonal,
+        "p/m",
+        &tag,
+        &pattern(3, 4096),
+        Shape::Whole,
+        Tried::First,
+    )
+    .expect("moved");
+    let grown = grow(&zonal, "p/m", &moved, &pattern(4, 4096), Tried::First).expect("grown again");
+    assert!(rig.data("p/m") == [pattern(3, 4096), pattern(4, 4096)].concat());
+    assert_eq!(
+        Tag::of(&grown).map(|tag| (tag.size, tag.finalized)),
+        Some((8192, false))
+    );
+    assert_eq!(rig.count("p/m", "move"), 1);
+    assert!(!rig.stand_in.object("p/m").expect("there").finalized);
+    rig.clean();
 }

@@ -72,6 +72,8 @@ pub(super) struct Writes {
     cut: Mutex<HashMap<String, Instant>>,
     /// Keys with a scratch object of this client's not moved onto them.
     scratches: Mutex<HashSet<String>>,
+    /// Keys a whole write was refused for as the engine's bug, said once.
+    bugs: Mutex<HashSet<String>>,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -143,6 +145,11 @@ impl Writes {
 
     pub(super) fn drop_stream(&self, key: &str) {
         locked(&self.streams).remove(key);
+    }
+
+    /// Whether this is the first time `key` met the engine's bug here.
+    pub(super) fn first_bug(&self, key: &str) -> bool {
+        locked(&self.bugs).insert(key.to_owned())
     }
 
     /// Notes that `key` has a scratch object of ours not moved, or not.
@@ -496,7 +503,9 @@ impl Inner {
         token: Option<String>,
         progress: &mut Progress,
     ) -> Result<Tag, Status> {
-        let finish = shape != Shape::Grows;
+        // A Slot alone is finalized: a Whole may grow by appends while it
+        // is written (025).
+        let finish = shape == Shape::Slot;
         if let Some(generation) = progress.generation {
             return self
                 .resume(key, generation, 0, content, finish, None, token, progress)
