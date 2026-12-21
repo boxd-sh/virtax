@@ -45,7 +45,10 @@ fn asked(taken: &str, questions: &[&str]) -> (String, Vec<String>) {
         .build()
         .expect("a runtime");
     let stand_in = StandIn::new();
-    stand_in.switch(|switches| switches.token = Some(taken.to_owned()));
+    stand_in.switch(|switches| {
+        switches.token = Some(taken.to_owned());
+        switches.redirect = true;
+    });
     let at = runtime.block_on(stand_in.serve()).expect("served").0;
     let config = |bearer: Arc<dyn virtax_bucket::zonal::Bearer>| Config {
         bucket: String::from("bucket"),
@@ -89,8 +92,9 @@ fn asked(taken: &str, questions: &[&str]) -> (String, Vec<String>) {
     (lines.text(), left)
 }
 
-/// Every question answers, each answer a line with its time; the token is
-/// in no line; nothing is left.
+/// Every question answers, each answer a line with its time, through a
+/// stand-in that redirects every new stream once, the redirects written as
+/// answers and followed; the token is in no line; nothing is left.
 #[test]
 fn every_question_is_asked_of_the_stand_in_and_nothing_is_left() {
     let (text, left) = asked(SECRET, &QUESTIONS);
@@ -102,7 +106,11 @@ fn every_question_is_asked_of_the_stand_in_and_nothing_is_left() {
         );
     }
     for said in [
-        "q1 raw create answer resource",
+        "q1 raw create redirected status=Aborted",
+        "q1 raw create (redirected) answer resource",
+        "q1 encoded open (redirected) answer resource",
+        "q1 encoded read redirected status=Aborted",
+        "BidiReadObjectRedirectedError[routing_token=Some(\"stand-in-route\")",
         "q1 absent read",
         "q2 summary moves ok=",
         "q3 at size 0 after a create",

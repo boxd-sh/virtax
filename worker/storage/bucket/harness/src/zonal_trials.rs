@@ -170,6 +170,55 @@ pub fn said(status: &Status) -> String {
     text
 }
 
+/// The routing token a write redirect carries.
+fn write_redirect(status: &Status) -> Option<String> {
+    if status.code() != Code::Aborted {
+        return None;
+    }
+    Detailed::decode(status.details())
+        .ok()?
+        .details
+        .into_iter()
+        .filter(|detail| {
+            detail
+                .type_url
+                .ends_with("google.storage.v2.BidiWriteObjectRedirectedError")
+        })
+        .find_map(|detail| BidiWriteObjectRedirectedError::decode(detail.value.as_slice()).ok())?
+        .routing_token
+}
+
+/// The routing token and read handle a read redirect carries.
+fn read_redirect(status: &Status) -> Option<(String, Option<storage::BidiReadHandle>)> {
+    if status.code() != Code::Aborted {
+        return None;
+    }
+    let redirect = Detailed::decode(status.details())
+        .ok()?
+        .details
+        .into_iter()
+        .filter(|detail| {
+            detail
+                .type_url
+                .ends_with("google.storage.v2.BidiReadObjectRedirectedError")
+        })
+        .find_map(|detail| BidiReadObjectRedirectedError::decode(detail.value.as_slice()).ok())?;
+    Some((redirect.routing_token?, redirect.read_handle))
+}
+
+/// `value` percent-encoded as a routing parameter's value.
+fn percent(value: &str) -> String {
+    value
+        .bytes()
+        .map(|byte| match byte {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                char::from(byte).to_string()
+            }
+            other => format!("%{other:02X}"),
+        })
+        .collect()
+}
+
 fn object(object: &storage::Object) -> String {
     let crc = object.checksums.as_ref().and_then(|sums| sums.crc32c);
     format!(
@@ -241,6 +290,9 @@ pub struct Asker {
     token: Option<String>,
     log: Arc<Log>,
     made: Mutex<BTreeSet<String>>,
+    /// Routing tokens write and read redirects gave, by key.
+    routes: Mutex<std::collections::HashMap<String, String>>,
+    read_routes: Mutex<std::collections::HashMap<String, String>>,
 }
 
 impl Asker {
@@ -264,6 +316,8 @@ impl Asker {
             token: trials.token.clone(),
             log,
             made: Mutex::new(BTreeSet::new()),
+            routes: Mutex::new(std::collections::HashMap::new()),
+            read_routes: Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -277,11 +331,23 @@ impl Asker {
     }
 
     fn request<T>(&self, message: T, form: Form) -> tonic::Request<T> {
+        self.routed(message, form, None)
+    }
+
+    /// A request with the routing header in `form`, and the routing token a
+    /// redirect gave, in the same form, where there is one.
+    fn routed<T>(&self, message: T, form: Form, route: Option<&str>) -> tonic::Request<T> {
         let mut request = tonic::Request::new(message);
-        let params = match form {
-            Form::Encoded => Some(virtax_bucket::zonal::routing(&self.bucket)),
-            Form::Raw => Some(format!("bucket={}", self.path)),
-            Form::Absent => None,
+        let params = match (form, route) {
+            (Form::Encoded, None) => Some(virtax_bucket::zonal::routing(&self.bucket)),
+            (Form::Encoded, Some(route)) => Some(format!(
+                "{}&routing_token={}",
+                virtax_bucket::zonal::routing(&self.bucket),
+                percent(route)
+            )),
+            (Form::Raw, None) => Some(format!("bucket={}", self.path)),
+            (Form::Raw, Some(route)) => Some(format!("bucket={}&routing_token={route}", self.path)),
+            (Form::Absent, _) => None,
         };
         if let Some(params) = params.and_then(|params| params.parse().ok()) {
             request
@@ -300,7 +366,12 @@ impl Asker {
         self.log.line(question, text);
     }
 
-    async fn write_stream(&self, first: FirstMessage, form: Form) -> Result<Writer, Status> {
+    async fn write_stream(
+        &self,
+        first: FirstMessage,
+        form: Form,
+        route: Option<&str>,
+    ) -> Result<Writer, Status> {
         let (sent, asking) = mpsc::channel(16);
         sent.send(BidiWriteObjectRequest {
             first_message: Some(first),
@@ -314,7 +385,7 @@ impl Asker {
         let answers = self
             .client
             .clone()
-            .bidi_write_object(self.request(outgoing, form))
+            .bidi_write_object(self.routed(outgoing, form, route))
             .await?
             .into_inner();
         Ok(Writer { sent, answers })
@@ -340,6 +411,82 @@ impl Asker {
             generation,
             ..AppendObjectSpec::default()
         })
+    }
+
+    /// Opens a write stream on `key` by `first`, its routing header in
+    /// `form`, and its first answer, both written. A redirect is an answer
+    /// too: written, and followed once with its routing token (in the
+    /// header, in `form`, and in an open's spec), the token kept for the
+    /// key's later opens. A `fresh` open asks first without the kept token,
+    /// so that whether it is redirected is seen.
+    async fn opened(
+        &self,
+        question: &str,
+        what: &str,
+        key: &str,
+        first: FirstMessage,
+        form: Form,
+        fresh: bool,
+    ) -> Option<(Writer, BidiWriteObjectResponse)> {
+        let mut route = match fresh {
+            true => None,
+            false => self.route(&self.routes, key),
+        };
+        for asked in 0..2 {
+            let what = match asked {
+                0 => what.to_owned(),
+                _ => format!("{what} (redirected)"),
+            };
+            let mut first = first.clone();
+            if let (FirstMessage::AppendObjectSpec(spec), Some(route)) = (&mut first, &route) {
+                spec.routing_token = Some(route.clone());
+            }
+            let status = match self.write_stream(first, form, route.as_deref()).await {
+                Ok(mut writer) => match next(&mut writer.answers, SILENT).await {
+                    Next::Answer(answer) => {
+                        self.line(question, &format!("{what} answer {}", response(&answer)));
+                        return Some((writer, answer));
+                    }
+                    Next::Failed(status) => status,
+                    Next::Ended => {
+                        self.line(question, &format!("{what} ended"));
+                        return None;
+                    }
+                    Next::Silent => {
+                        self.line(question, &format!("{what} silent for {SILENT:?}"));
+                        return None;
+                    }
+                },
+                Err(status) => status,
+            };
+            match (asked, write_redirect(&status)) {
+                (0, Some(token)) => {
+                    self.line(question, &format!("{what} redirected {}", said(&status)));
+                    self.routes
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(key.to_owned(), token.clone());
+                    route = Some(token);
+                }
+                _ => {
+                    self.line(question, &format!("{what} failed {}", said(&status)));
+                    return None;
+                }
+            }
+        }
+        None
+    }
+
+    fn route(
+        &self,
+        routes: &Mutex<std::collections::HashMap<String, String>>,
+        key: &str,
+    ) -> Option<String> {
+        routes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(key)
+            .cloned()
     }
 
     /// Logs every answer of `writer` until one says `until`, it ends, fails
@@ -382,26 +529,17 @@ impl Asker {
     /// Creates `key` with `content` flushed, by the encoded form: its
     /// generation.
     async fn made(&self, question: &str, key: &str, content: &[u8]) -> Option<(i64, Writer)> {
-        let mut writer = match self
-            .write_stream(self.create_spec(key), Form::Encoded)
-            .await
-        {
-            Ok(writer) => writer,
-            Err(status) => {
-                self.line(question, &format!("create {key} failed {}", said(&status)));
-                return None;
-            }
-        };
-        let made = self
-            .answers(
+        let (mut writer, made) = self
+            .opened(
                 question,
                 &format!("create {key}"),
-                &mut writer,
-                SILENT,
-                |_| true,
+                key,
+                self.create_spec(key),
+                Form::Encoded,
+                false,
             )
-            .await;
-        let generation = match made.and_then(|answer| answer.write_status) {
+            .await?;
+        let generation = match made.write_status {
             Some(WriteStatus::Resource(made)) => made.generation,
             _ => return None,
         };
@@ -424,12 +562,56 @@ impl Asker {
         generation: i64,
         range: Option<usize>,
         form: Form,
+        fresh: bool,
     ) -> (String, bool, Option<storage::Object>) {
+        let mut route = match fresh {
+            true => None,
+            false => self.route(&self.read_routes, key),
+        };
+        let mut handle = None;
+        let mut said_first = String::new();
+        for asked in 0..2 {
+            let (text, whole, described, redirect) = self
+                .read_on(key, generation, range, form, route.clone(), handle.take())
+                .await;
+            match (asked, redirect) {
+                (0, Some((status, token, read_handle))) => {
+                    said_first = format!("redirected {}, then ", said(&status));
+                    self.read_routes
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(key.to_owned(), token.clone());
+                    route = Some(token);
+                    handle = read_handle;
+                }
+                _ => return (format!("{said_first}{text}"), whole, described),
+            }
+        }
+        (said_first, false, None)
+    }
+
+    /// One read stream; a redirect it met, with its token and read handle.
+    async fn read_on(
+        &self,
+        key: &str,
+        generation: i64,
+        range: Option<usize>,
+        form: Form,
+        route: Option<String>,
+        handle: Option<storage::BidiReadHandle>,
+    ) -> (
+        String,
+        bool,
+        Option<storage::Object>,
+        Option<(Status, String, Option<storage::BidiReadHandle>)>,
+    ) {
         let first = BidiReadObjectRequest {
             read_object_spec: Some(BidiReadObjectSpec {
                 bucket: self.path.clone(),
                 object: key.to_owned(),
                 generation,
+                routing_token: route.clone(),
+                read_handle: handle,
                 ..BidiReadObjectSpec::default()
             }),
             read_ranges: range
@@ -442,12 +624,25 @@ impl Asker {
                 .collect(),
         };
         let mut client = self.client.clone();
-        let asked =
-            client.bidi_read_object(self.request(futures_util::stream::iter([first]), form));
+        let asked = client.bidi_read_object(self.routed(
+            futures_util::stream::iter([first]),
+            form,
+            route.as_deref(),
+        ));
+        let redirected = |status: Status| {
+            let redirect = read_redirect(&status);
+            let text = said(&status);
+            (
+                text,
+                false,
+                None,
+                redirect.map(|(token, handle)| (status, token, handle)),
+            )
+        };
         let mut answers = match tokio::time::timeout(SILENT, asked).await {
             Ok(Ok(answers)) => answers.into_inner(),
-            Ok(Err(status)) => return (said(&status), false, None),
-            Err(_) => return (format!("silent for {SILENT:?}"), false, None),
+            Ok(Err(status)) => return redirected(status),
+            Err(_) => return (format!("silent for {SILENT:?}"), false, None, None),
         };
         let mut described = None;
         let mut got = 0;
@@ -466,9 +661,12 @@ impl Asker {
                         break;
                     }
                 }
-                Next::Failed(status) => return (said(&status), false, described),
+                Next::Failed(status) => {
+                    let (text, whole, _, redirect) = redirected(status);
+                    return (text, whole, described, redirect);
+                }
                 Next::Ended => break,
-                Next::Silent => return (format!("silent for {SILENT:?}"), false, described),
+                Next::Silent => return (format!("silent for {SILENT:?}"), false, described, None),
             }
         }
         let text = format!(
@@ -477,7 +675,7 @@ impl Asker {
                 .as_ref()
                 .map_or_else(|| String::from("no description"), object)
         );
-        (text, range.is_none_or(|len| got == len), described)
+        (text, range.is_none_or(|len| got == len), described, None)
     }
 
     /// Every key under the prefix, by listings of the encoded form.
@@ -577,24 +775,26 @@ impl Asker {
         for form in Form::ALL {
             let f = form.name();
             let key = self.key(&format!("q1-{f}"));
-            match self.write_stream(self.create_spec(&key), form).await {
-                Ok(mut writer) => {
-                    self.answers(q, &format!("{f} create"), &mut writer, SILENT, |_| true)
-                        .await;
-                }
-                Err(status) => self.line(q, &format!("{f} create failed {}", said(&status))),
-            }
-            match self
-                .write_stream(self.open_spec(&base, generation), form)
-                .await
-            {
-                Ok(mut writer) => {
-                    self.answers(q, &format!("{f} open"), &mut writer, SILENT, |_| true)
-                        .await;
-                }
-                Err(status) => self.line(q, &format!("{f} open failed {}", said(&status))),
-            }
-            let (read, _, _) = self.read(&base, 0, Some(4 * KIB), form).await;
+            // Each asked first with no routing token, then on the redirect's.
+            self.opened(
+                q,
+                &format!("{f} create"),
+                &key,
+                self.create_spec(&key),
+                form,
+                true,
+            )
+            .await;
+            self.opened(
+                q,
+                &format!("{f} open"),
+                &base,
+                self.open_spec(&base, generation),
+                form,
+                true,
+            )
+            .await;
+            let (read, _, _) = self.read(&base, 0, Some(4 * KIB), form, true).await;
             self.line(q, &format!("{f} read {read}"));
             let listed = self
                 .client
@@ -682,7 +882,9 @@ impl Asker {
             let (mut run_from, mut longest_for) = (Instant::now(), Duration::ZERO);
             while Instant::now() < until {
                 let asked = Instant::now();
-                let (text, whole, _) = self.read(&key, 0, Some(4 * KIB), Form::Encoded).await;
+                let (text, whole, _) = self
+                    .read(&key, 0, Some(4 * KIB), Form::Encoded, false)
+                    .await;
                 reads += 1;
                 match whole {
                     true => run = 0,
@@ -712,7 +914,7 @@ impl Asker {
     }
 
     async fn described(&self, question: &str, what: &str, key: &str) {
-        let (text, _, _) = self.read(key, 0, None, Form::Encoded).await;
+        let (text, _, _) = self.read(key, 0, None, Form::Encoded, false).await;
         self.line(question, &format!("{what}: {text}"));
     }
 
@@ -750,16 +952,18 @@ impl Asker {
             }
         };
         tokio::join!(sending, describing);
-        match self
-            .write_stream(self.open_spec(&key, generation), Form::Encoded)
+        if let Some((_taker, _)) = self
+            .opened(
+                q,
+                "take-over open",
+                &key,
+                self.open_spec(&key, generation),
+                Form::Encoded,
+                false,
+            )
             .await
         {
-            Ok(mut taker) => {
-                self.answers(q, "take-over open", &mut taker, SILENT, |_| true)
-                    .await;
-                self.described(q, "after a take-over", &key).await;
-            }
-            Err(status) => self.line(q, &format!("take-over open failed {}", said(&status))),
+            self.described(q, "after a take-over", &key).await;
         }
     }
 
@@ -771,18 +975,19 @@ impl Asker {
             false => "q4",
         };
         let key = self.key(q);
-        let mut writer = match self
-            .write_stream(self.create_spec(&key), Form::Encoded)
+        let Some((mut writer, _)) = self
+            .opened(
+                q,
+                "create",
+                &key,
+                self.create_spec(&key),
+                Form::Encoded,
+                false,
+            )
             .await
-        {
-            Ok(writer) => writer,
-            Err(status) => {
-                self.line(q, &format!("create failed {}", said(&status)));
-                return;
-            }
+        else {
+            return;
         };
-        self.answers(q, "create", &mut writer, SILENT, |_| true)
-            .await;
         let content = pattern(4, 2 * MIB);
         let parts = content.chunks(MESSAGE).count();
         for (at, part) in content.chunks(MESSAGE).enumerate() {

@@ -65,6 +65,7 @@ pub const ROUTE: &str = "stand-in-route";
 const DOMAIN: &str = "storage.googleapis.com";
 const ERROR_INFO: &str = "type.googleapis.com/google.rpc.ErrorInfo";
 const REDIRECTED: &str = "type.googleapis.com/google.storage.v2.BidiWriteObjectRedirectedError";
+const READ_REDIRECTED: &str = "type.googleapis.com/google.storage.v2.BidiReadObjectRedirectedError";
 
 /// What the stand-in does beyond what it was seen to do.
 #[derive(Clone, Debug)]
@@ -75,8 +76,8 @@ pub struct Switches {
     pub mutations: Option<(u32, Duration)>,
     /// Moves onto one key a window (seven or eight measured).
     pub moves: u32,
-    /// A write stream's first message is redirected unless it carries
-    /// [`ROUTE`], as one from outside the bucket's zone is.
+    /// A write stream's first message, and a read stream's, is redirected
+    /// unless it carries [`ROUTE`], as one from outside the bucket's zone is.
     pub redirect: bool,
     /// Every write stream is cut after this many messages.
     pub cut: Option<Cut>,
@@ -308,6 +309,28 @@ fn redirected(generation: Option<i64>) -> Status {
         }],
     };
     Status::with_details(Code::Aborted, "Redirected.", details.encode_to_vec().into())
+}
+
+fn read_redirected() -> Status {
+    let redirect = storage::BidiReadObjectRedirectedError {
+        read_handle: Some(storage::BidiReadHandle {
+            handle: b"stand-in-read-handle".to_vec(),
+        }),
+        routing_token: Some(ROUTE.to_owned()),
+    };
+    let details = Detailed {
+        code: Code::Aborted as i32,
+        message: String::from("The object is not available from this location."),
+        details: vec![prost_types::Any {
+            type_url: READ_REDIRECTED.to_owned(),
+            value: redirect.encode_to_vec(),
+        }],
+    };
+    Status::with_details(
+        Code::Aborted,
+        "The object is not available from this location.",
+        details.encode_to_vec().into(),
+    )
 }
 
 /// Whether `metadata`'s routing parameters carry the redirect's token.
@@ -992,6 +1015,12 @@ impl Storage for Zonal {
         let kept = {
             let mut state = locked(&self.state);
             state.admit(&metadata, true)?;
+            if state.switches.redirect
+                && !routed(&metadata)
+                && spec.routing_token.as_deref() != Some(ROUTE)
+            {
+                return Err(read_redirected());
+            }
             let kept = state
                 .objects
                 .get(&key)
