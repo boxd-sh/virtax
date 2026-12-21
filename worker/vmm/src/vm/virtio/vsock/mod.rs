@@ -263,10 +263,13 @@ impl Device {
 
     fn serve(&mut self) -> Result<(), virtio_queue::Error> {
         let memory = &self.memory;
-        if let Some(tx) = &mut self.tx
-            && transmitted(memory, &mut tx.queue, &self.shared.connections)?
-        {
-            interrupt(memory, tx);
+        let mut taking = Taking::Open;
+        if let Some(tx) = &mut self.tx {
+            let (used, now) = transmitted(memory, &mut tx.queue, &self.shared.connections)?;
+            taking = now;
+            if used {
+                interrupt(memory, tx);
+            }
         }
         if self.announce == Announce::TransportReset
             && let Some(event) = &mut self.event
@@ -308,6 +311,12 @@ impl Device {
             && received(memory, &mut rx.queue, &self.shared.connections)?
         {
             interrupt(memory, rx);
+            if taking == Taking::Stopped
+                && let Some(tx) = &mut self.tx
+                && transmitted(memory, &mut tx.queue, &self.shared.connections)?.0
+            {
+                interrupt(memory, tx);
+            }
         }
         Ok(())
     }
@@ -384,17 +393,25 @@ fn room(descriptors: &[Descriptor]) -> usize {
         .sum()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Taking {
+    Open,
+    Stopped,
+}
+
 fn transmitted<M: GuestMemory>(
     memory: &M,
     queue: &mut Queue,
     connections: &Mutex<Connections>,
-) -> Result<bool, virtio_queue::Error> {
+) -> Result<(bool, Taking), virtio_queue::Error> {
     let mut used = false;
     let mut buffer = Vec::new();
     if !super::ring::reachable(queue, memory) {
-        return Ok(false);
+        return Ok((false, Taking::Open));
     }
-    while let Some(chain) = queue.pop_descriptor_chain(memory) {
+    let owed = usize::from(QUEUE_SIZE);
+    let mut more = lock(connections).takes_more(owed);
+    while more && let Some(chain) = queue.pop_descriptor_chain(memory) {
         let head = chain.head_index();
         let descriptors: Vec<_> = chain.collect();
         if buffer.is_empty() {
@@ -406,14 +423,20 @@ fn transmitted<M: GuestMemory>(
                 let length = usize::try_from(header.len).unwrap_or(usize::MAX);
                 let payload = &bytes[HEADER..];
                 let payload = &payload[..length.min(payload.len())];
-                lock(connections).receive(&header, payload);
+                let mut connections = lock(connections);
+                connections.receive(&header, payload);
+                more = connections.takes_more(owed);
             }
             None => tracing::debug!("a vsock packet too short for its header"),
         }
         queue.add_used(memory, head, 0)?;
         used = true;
     }
-    Ok(used)
+    let taking = match more {
+        true => Taking::Open,
+        false => Taking::Stopped,
+    };
+    Ok((used, taking))
 }
 
 fn received<M: GuestMemory>(
@@ -1013,7 +1036,11 @@ mod tests {
             )
             .expect("a chain");
             let mut tx_queue = tx.create_queue().expect("a queue");
-            assert!(transmitted(&memory, &mut tx_queue, &connections).expect("served"));
+            assert!(
+                transmitted(&memory, &mut tx_queue, &connections)
+                    .expect("served")
+                    .0
+            );
             assert_eq!(used(&tx), vec![0]);
 
             let rx = MockSplitQueue::create(&memory, GuestAddress(0x1_0000), 16);

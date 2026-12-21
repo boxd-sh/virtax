@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::task::{Context, Poll, Waker};
 
@@ -7,6 +7,8 @@ use tokio::io::ReadBuf;
 use super::packet::{GUEST_CID, HOST_CID, Header, Op, SHUTDOWN_RECEIVE, SHUTDOWN_SEND, STREAM};
 
 pub const BUFFER: u32 = 256 * 1024;
+const ROOM: usize = 256 * 1024;
+const _: () = assert!(ROOM == BUFFER as usize);
 pub const MOST_PAYLOAD: usize = 64 * 1024;
 const OUTGOING: usize = 256 * 1024;
 const FIRST_PORT: u32 = 1024;
@@ -155,6 +157,7 @@ pub struct Connections {
     next_port: u32,
     open: HashMap<Key, Connection>,
     due: VecDeque<(Key, Op, u32)>,
+    owed: HashSet<(Key, Op, u32)>,
     signs: tokio::sync::watch::Sender<u64>,
 }
 
@@ -165,6 +168,7 @@ impl Default for Connections {
             next_port: FIRST_PORT,
             open: HashMap::new(),
             due: VecDeque::new(),
+            owed: HashSet::new(),
             signs: tokio::sync::watch::channel(0).0,
         }
     }
@@ -206,6 +210,7 @@ impl Connections {
     pub fn reset(&mut self) {
         self.driver = Driver::Absent;
         self.due.clear();
+        self.owed.clear();
         self.open.retain(|_, connection| {
             connection.outgoing.clear();
             if matches!(connection.state, State::Requested | State::Established) {
@@ -217,9 +222,15 @@ impl Connections {
     }
 
     fn owe(&mut self, key: Key, op: Op, flags: u32) {
-        if !self.due.contains(&(key, op, flags)) {
+        if self.owed.insert((key, op, flags)) {
             self.due.push_back((key, op, flags));
         }
+    }
+
+    /// Whether the machine's transmit queue may be taken from: not while the
+    /// answers owed to it are as many as `queue`, its receive queue's size.
+    pub fn takes_more(&self, queue: usize) -> bool {
+        self.due.len() < queue
     }
 
     pub fn receive(&mut self, header: &Header, payload: &[u8]) {
@@ -271,6 +282,21 @@ impl Connections {
                 self.owe(key, Op::Rst, 0);
             }
             (State::Established, Op::Rw) => match connection.handle {
+                Handle::Held if connection.incoming.len() + payload.len() > ROOM => {
+                    tracing::debug!(
+                        ?key,
+                        unread = connection.incoming.len(),
+                        sent = payload.len(),
+                        "the machine sent past the room the vmm said it has: the connection is reset"
+                    );
+                    let unread = u32::try_from(connection.incoming.len()).unwrap_or(u32::MAX);
+                    connection.consumed = connection.consumed.wrapping_add(unread);
+                    connection.incoming = VecDeque::new();
+                    connection.outgoing.clear();
+                    connection.state = State::Reset;
+                    connection.wake();
+                    self.owe(key, Op::Rst, 0);
+                }
                 Handle::Held => {
                     connection.incoming.extend(payload);
                     connection.wake_reader();
@@ -344,6 +370,7 @@ impl Connections {
     pub fn next(&mut self, room: usize) -> Option<(Header, Vec<u8>)> {
         self.settle();
         if let Some((key, op, flags)) = self.due.pop_front() {
+            self.owed.remove(&(key, op, flags));
             let header = match self.open.get_mut(&key) {
                 Some(connection) => {
                     if op == Op::Shutdown {
@@ -812,5 +839,157 @@ mod tests {
         connections.receive(&guest(knock, Op::Request, 0, 0), &[]);
         assert!(signs.has_changed().expect("the sender lives"));
         assert_eq!(sent(&mut connections), vec![(Op::Rst, 0, vec![])]);
+    }
+    fn unread(connections: &Connections, key: Key) -> usize {
+        connections
+            .open
+            .get(&key)
+            .map_or(0, |connection| connection.incoming.len())
+    }
+
+    #[test]
+    fn a_machine_that_sends_past_the_room_said_loses_the_connection_at_the_room() {
+        let mut connections = Connections::default();
+        let key = established(&mut connections);
+        let chunk = vec![7u8; MOST_PAYLOAD];
+        let mut taken = 0;
+        for _ in 0..16 * ROOM / MOST_PAYLOAD {
+            connections.receive(&guest(key, Op::Rw, 0, chunk.len()), &chunk);
+            assert!(unread(&connections, key) <= ROOM);
+            taken = taken.max(unread(&connections, key));
+        }
+        assert_eq!(
+            taken, ROOM,
+            "the machine's data is taken up to the room said"
+        );
+        assert_eq!(unread(&connections, key), 0, "its buffered data is let go");
+        let mut space = [0u8; 16];
+        let mut buffer = ReadBuf::new(&mut space);
+        let Poll::Ready(Err(error)) = connections.poll_read(key, &context(), &mut buffer) else {
+            panic!("the host's side sees the connection ended");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+        assert_eq!(sent(&mut connections), vec![(Op::Rst, 0, vec![])]);
+    }
+
+    /// The guest's sender as Linux's: it sends at most the room the host
+    /// last said, buf_alloc less what it sent that fwd_cnt has not counted.
+    struct Keeping {
+        sent: u32,
+        room: u32,
+        forwarded: u32,
+    }
+
+    impl Keeping {
+        fn credit(&self) -> usize {
+            let used = self.sent.wrapping_sub(self.forwarded);
+            usize::try_from(self.room.saturating_sub(used)).unwrap_or(usize::MAX)
+        }
+
+        fn heard(&mut self, header: &Header) {
+            self.room = header.buf_alloc;
+            self.forwarded = header.fwd_cnt;
+        }
+    }
+
+    #[test]
+    fn a_machine_keeping_to_the_room_said_loses_nothing_to_a_slow_reader() {
+        let mut connections = Connections::default();
+        connections.ready();
+        let key = connections.connect(PORT).expect("the driver is ready");
+        let (request, _) = connections.next(4096).expect("a request");
+        let mut machine = Keeping {
+            sent: 0,
+            room: 0,
+            forwarded: 0,
+        };
+        machine.heard(&request);
+        connections.receive(&guest(key, Op::Response, 0, 0), &[]);
+        let total = 32 * ROOM;
+        let stream: Vec<u8> = (0..total).map(|at| (at % 251) as u8).collect();
+        let mut read = Vec::with_capacity(total);
+        let mut space = vec![0u8; 3000];
+        while read.len() < total {
+            let at = usize::try_from(machine.sent).expect("a small count");
+            let length = machine.credit().min(MOST_PAYLOAD).min(total - at);
+            if length > 0 {
+                connections.receive(&guest(key, Op::Rw, 0, length), &stream[at..at + length]);
+                machine.sent = machine
+                    .sent
+                    .wrapping_add(u32::try_from(length).expect("small"));
+            }
+            let mut buffer = ReadBuf::new(&mut space);
+            let Poll::Ready(Ok(())) = connections.poll_read(key, &context(), &mut buffer) else {
+                panic!("the connection stays up and has bytes");
+            };
+            read.extend_from_slice(buffer.filled());
+            while let Some((header, _)) = connections.next(4096) {
+                assert_ne!(header.op, Op::Rst as u16, "the connection is never reset");
+                machine.heard(&header);
+            }
+        }
+        assert!(read == stream, "every byte arrives in order");
+    }
+
+    #[test]
+    fn the_room_said_falls_as_the_buffer_fills_and_comes_back_as_it_is_read() {
+        let mut connections = Connections::default();
+        let key = established(&mut connections);
+        let chunk = vec![1u8; MOST_PAYLOAD];
+        for _ in 0..ROOM / MOST_PAYLOAD {
+            connections.receive(&guest(key, Op::Rw, 0, chunk.len()), &chunk);
+        }
+        let mut space = vec![0u8; MOST_PAYLOAD];
+        let mut buffer = ReadBuf::new(&mut space);
+        assert!(
+            connections
+                .poll_read(key, &context(), &mut buffer)
+                .is_ready()
+        );
+        let (update, _) = connections
+            .next(4096)
+            .expect("a credit update once a chunk is read");
+        assert_eq!(update.op, Op::CreditUpdate as u16);
+        assert_eq!(update.buf_alloc, BUFFER);
+        assert_eq!(
+            usize::try_from(update.fwd_cnt).expect("small"),
+            MOST_PAYLOAD
+        );
+    }
+
+    #[test]
+    fn the_answers_owed_stop_the_taking_at_the_queue_and_the_same_one_is_owed_once() {
+        const QUEUE: usize = 256;
+        let mut connections = Connections::default();
+        connections.ready();
+        let wrong = |port: u32| Key {
+            host: 9000,
+            guest: port,
+        };
+        connections.receive(&guest(wrong(1), Op::Rw, 0, 0), &[]);
+        connections.receive(&guest(wrong(1), Op::Rw, 0, 0), &[]);
+        assert_eq!(
+            sent(&mut connections).len(),
+            1,
+            "the same answer is owed once"
+        );
+        let started = std::time::Instant::now();
+        let mut taken = 0u32;
+        let mut answered = 0;
+        while taken < 80_000 {
+            while taken < 80_000 && connections.takes_more(QUEUE) {
+                connections.receive(&guest(wrong(taken + 2), Op::Rw, 0, 0), &[]);
+                taken += 1;
+            }
+            assert!(connections.due.len() <= QUEUE);
+            assert!(connections.owed.len() <= QUEUE);
+            answered += sent(&mut connections).len();
+        }
+        assert_eq!(answered, 80_000, "nothing is dropped");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "the time grows with the packets, not with their square: {:?}",
+            started.elapsed()
+        );
     }
 }
