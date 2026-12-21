@@ -358,6 +358,26 @@ fn a_fill_under_a_known_tag_answered_missing_waits_through_the_store() {
     assert!(grown[virtax_bucket::HEADER..][8192..16384] == pattern(2, 8192)[..]);
 }
 
+/// A read through the store of a piece whose tag the pool knows, answered
+/// 404 a while as while an object is moved onto its key, is asked again and
+/// reads the bytes; never zeroes.
+#[test]
+fn a_read_on_a_known_tag_answered_missing_is_asked_again_through_the_store() {
+    let rig = rig(true);
+    let mut settings = Settings::new("p", 4 * SEGMENT, SEGMENT);
+    settings.patience = Duration::from_secs(3);
+    settings.tails_kept = 0;
+    let pool = BucketPool::new(Arc::clone(&rig.objects) as Arc<dyn Objects>, settings);
+    pool.held_by(Arc::new(|_| Holding::Holds));
+    pool.fresh(0, SEGMENT);
+    pool.write(0, &pattern(1, 8192)).expect("written");
+    pool.flush().expect("put and let go");
+    rig.store.missing_next(1);
+    let mut read = vec![0; 8192];
+    pool.read(0, &mut read).expect("asked again");
+    assert!(read == pattern(1, 8192), "the bytes, not zeroes");
+}
+
 /// The probe serves both kinds of store, and says the kind of tags each
 /// gives.
 #[test]

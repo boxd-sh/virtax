@@ -909,36 +909,52 @@ impl BucketPool {
         // read from what it holds. A piece the bucket has its writing of is
         // read from the bucket, even one this worker keeps: another worker
         // may have written it since (the layer moved away and back).
-        let asked: Vec<(u64, usize, usize, usize)> = {
+        // A piece whose writing this worker knows the tag of is there: found
+        // missing, it is not yet (moved onto its key, or written again in
+        // place), and is asked again.
+        let asked: Vec<(u64, usize, usize, usize, bool)> = {
             let state = self.inner.lock();
             self.inner
                 .spans(at, into.len())
                 .into_iter()
-                .filter(|(id, within, from, len)| match state.pieces.get(id) {
+                .filter_map(|(id, within, from, len)| match state.pieces.get(&id) {
                     Some(piece) if piece.dirty || piece.putting => {
-                        into[*from..*from + *len]
-                            .copy_from_slice(&piece.bytes()[*within..*within + *len]);
-                        false
+                        into[from..from + len]
+                            .copy_from_slice(&piece.bytes()[within..within + len]);
+                        None
                     }
-                    _ => true,
+                    piece => {
+                        let known = piece.is_some_and(|piece| piece.etag.is_some())
+                            || state.tags.contains_key(&id);
+                        Some((id, within, from, len, known))
+                    }
                 })
                 .collect()
         };
         match asked.as_slice() {
             [] => done(Ok(into)),
-            [(id, within, 0, len)] if *len == into.len() => {
-                Inner::fetch(&self.inner, *id, *within as u64, into, Instant::now(), done);
+            [(id, within, 0, len, known)] if *len == into.len() => {
+                Inner::fetch(
+                    &self.inner,
+                    *id,
+                    *within as u64,
+                    into,
+                    *known,
+                    Instant::now(),
+                    done,
+                );
             }
             _ => {
                 let total = asked.len();
                 let joined = Arc::new(Mutex::new((into, 0usize, None::<BucketError>, Some(done))));
-                for (id, within, from, len) in asked {
+                for (id, within, from, len, known) in asked {
                     let joined = Arc::clone(&joined);
                     Inner::fetch(
                         &self.inner,
                         id,
                         within as u64,
                         vec![0; len],
+                        known,
                         Instant::now(),
                         Box::new(move |read| {
                             let mut joined = joined.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1613,26 +1629,17 @@ impl Inner {
 
     /// Reads part of piece `id` from the bucket into `into`, asking again
     /// within the volume's patience; what the object does not have reads as
-    /// zeroes.
-    fn fetch(inner: &Arc<Self>, id: u64, from: u64, into: Vec<u8>, first: Instant, done: ReadDone) {
-        Inner::fetch_counted(
-            inner,
-            id,
-            from,
-            into,
-            first,
-            Box::new(move |read| done(read.map(|(into, _)| into))),
-        );
-    }
-
-    /// As [`Inner::fetch`], answering too how many bytes the object had there.
-    fn fetch_counted(
+    /// zeroes. Where this worker knows the tag of its writing (`known`), an
+    /// object found missing is not yet there: asked again within the
+    /// patience, then a failure, never zeroes.
+    fn fetch(
         inner: &Arc<Self>,
         id: u64,
         from: u64,
         into: Vec<u8>,
+        known: bool,
         first: Instant,
-        done: CountedDone,
+        done: ReadDone,
     ) {
         let key = inner.key(id);
         let by = Instant::now() + inner.settings.request;
@@ -1649,18 +1656,27 @@ impl Inner {
                 Ok((mut into, Read::Bytes(got))) => {
                     let got = got.min(len);
                     into[got..].fill(0);
-                    done(Ok((into, got)));
+                    done(Ok(into));
                 }
+                Ok((_, Read::Absent)) if known && first.elapsed() < again.settings.patience => {
+                    std::thread::spawn(move || {
+                        std::thread::sleep(AGAIN_AFTER);
+                        Inner::fetch(&again, id, from, vec![0; len], known, first, done);
+                    });
+                }
+                Ok((_, Read::Absent)) if known => done(Err(BucketError(format!(
+                    "{key} is missing though this worker knows a writing of it, and did not come back within the patience"
+                )))),
                 Ok((mut into, Read::Absent)) => {
                     into.fill(0);
-                    done(Ok((into, 0)));
+                    done(Ok(into));
                 }
                 Err(Failure::Late | Failure::Throttled | Failure::Gone(_))
                     if first.elapsed() < again.settings.patience =>
                 {
                     std::thread::spawn(move || {
                         std::thread::sleep(AGAIN_AFTER);
-                        Inner::fetch_counted(&again, id, from, vec![0; len], first, done);
+                        Inner::fetch(&again, id, from, vec![0; len], known, first, done);
                     });
                 }
                 Err(failure) => done(Err(BucketError(format!(
@@ -1842,8 +1858,6 @@ type OnTagDone = Box<dyn FnOnce(Result<Option<(Vec<u8>, usize)>, BucketError>) +
 /// How many times a piece is read again on its tag when it was written
 /// again between its HEAD and its GET, before the write that needs it fails.
 const FILL_ROUNDS: u32 = 4;
-
-type CountedDone = Box<dyn FnOnce(Result<(Vec<u8>, usize), BucketError>) + Send>;
 
 #[cfg(test)]
 #[path = "tests.rs"]
