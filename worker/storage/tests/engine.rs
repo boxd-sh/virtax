@@ -809,10 +809,11 @@ impl Place {
     /// zonal store itself does.
     fn small_on_zonal() -> Self {
         let mut place = Self::small();
-        place.bucket = Some((
-            TestBucket::zonal(),
-            suite_settings(512 * MIB, place.segment),
-        ));
+        let mut settings = suite_settings(512 * MIB, place.segment);
+        // A request's own deadline as in production: the store's tests wait
+        // out its limits as a worker would, past the suite's shorter one.
+        settings.request = virtax_storage::bucket::Settings::new("", 0, 1).request;
+        place.bucket = Some((TestBucket::zonal(), settings));
         place.tally = None;
         place
     }
