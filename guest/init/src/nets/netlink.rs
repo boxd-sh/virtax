@@ -3,6 +3,7 @@ use std::net::Ipv4Addr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 const RTM_NEWLINK: u16 = 16;
+const RTM_GETLINK: u16 = 18;
 const RTM_NEWADDR: u16 = 20;
 const RTM_DELADDR: u16 = 21;
 const RTM_GETADDR: u16 = 22;
@@ -23,6 +24,8 @@ const NLMSG_DONE: u16 = 3;
 
 const IFLA_ADDRESS: u16 = 1;
 const IFLA_MTU: u16 = 4;
+const IFLA_LINK: u16 = 5;
+const IFLA_MASTER: u16 = 10;
 const IFA_ADDRESS: u16 = 1;
 const IFA_LOCAL: u16 = 2;
 const RTA_DST: u16 = 1;
@@ -164,6 +167,16 @@ fn rule_body(source: u8) -> Vec<u8> {
     body[2] = source;
     body[7] = FR_ACT_TO_TBL;
     body
+}
+
+/// An interface's place among the others: the device it is made over (a
+/// VLAN's or an ipvlan's parent), and the one it is a port of (a bond's or a
+/// bridge's), when it has them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Link {
+    pub index: u32,
+    pub over: Option<u32>,
+    pub master: Option<u32>,
 }
 
 /// A rule "from this address, look in this table", as the kernel lists it.
@@ -434,6 +447,50 @@ impl Netlink {
             .attribute(RTA_GATEWAY, &gateway.octets())
             .attribute(RTA_OIF, &index.to_ne_bytes()),
         )
+    }
+
+    /// Every interface, with the device it is over and its master.
+    pub fn links(&mut self) -> io::Result<Vec<Link>> {
+        let sequence = self.send(Message::new(
+            RTM_GETLINK,
+            NLM_F_REQUEST | NLM_F_DUMP,
+            &link_body(0, 0, 0),
+        ))?;
+        let mut found = Vec::new();
+        loop {
+            let bytes = self.receive()?;
+            for (kind, body) in messages(&bytes) {
+                match kind {
+                    NLMSG_DONE => return Ok(found),
+                    NLMSG_ERROR => {
+                        let code = read_i32(body, 0).unwrap_or(0);
+                        if code != 0 && read_u32(body, 12) == Some(sequence) {
+                            return Err(io::Error::from_raw_os_error(-code));
+                        }
+                    }
+                    RTM_NEWLINK => {
+                        let Some(index) = read_u32(body, 4) else {
+                            continue;
+                        };
+                        let mut link = Link {
+                            index,
+                            over: None,
+                            master: None,
+                        };
+                        for (kind, value) in attributes(body.get(16..).unwrap_or_default()) {
+                            let number = read_u32(value, 0).filter(|number| *number != 0);
+                            match kind {
+                                IFLA_LINK => link.over = number.filter(|number| *number != index),
+                                IFLA_MASTER => link.master = number,
+                                _ => {}
+                            }
+                        }
+                        found.push(link);
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 
     /// Every IPv4 route of `table`.

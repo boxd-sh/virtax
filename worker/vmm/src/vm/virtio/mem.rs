@@ -6,10 +6,11 @@ use std::time::{Duration, Instant};
 
 use virtio_queue::{Queue, QueueT};
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
-use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
+use super::ring::{self, Stop};
 use super::{
-    Activation, Active, Backend, Position, Positions, RING_EVENT_IDX, RING_INDIRECT_DESC, VERSION_1,
+    Activation, Active, Backend, Ending, Position, Positions, RING_EVENT_IDX, RING_INDIRECT_DESC,
+    VERSION_1,
 };
 use crate::proto::saved;
 use crate::vm::bus::lock;
@@ -277,7 +278,7 @@ impl Plugged {
 }
 
 struct Worker {
-    stop: EventFd,
+    stop: Stop,
     thread: JoinHandle<Queue>,
 }
 
@@ -328,15 +329,15 @@ impl Backend for Mem {
     }
 
     fn activate(&mut self, activation: Activation) -> anyhow::Result<()> {
-        self.reset();
+        self.reset().end();
         let Some(active) = activation.queues.into_iter().next().flatten() else {
             return Ok(());
         };
-        let stop = EventFd::new(EFD_NONBLOCK)?;
+        let stop = Stop::new()?;
         let serving = Serving {
             memory: activation.memory,
             plugged: self.plugged.clone(),
-            stop: stop.try_clone()?,
+            stop: stop.clone(),
             active,
         };
         let thread = std::thread::Builder::new()
@@ -350,7 +351,7 @@ impl Backend for Mem {
         let Some(worker) = self.worker.take() else {
             return Ok(vec![None]);
         };
-        worker.stop.write(1)?;
+        worker.stop.set();
         let queue = worker
             .thread
             .join()
@@ -358,11 +359,13 @@ impl Backend for Mem {
         Ok(vec![Some(Position::of(&queue))])
     }
 
-    fn reset(&mut self) {
+    fn reset(&mut self) -> Ending {
+        let mut ending = Ending::default();
         if let Some(worker) = self.worker.take() {
-            let _ = worker.stop.write(1);
-            let _ = worker.thread.join();
+            worker.stop.set();
+            ending.join(worker.thread);
         }
+        ending
     }
 
     fn save_more(&self, device: &mut saved::Device) {
@@ -379,14 +382,14 @@ impl Backend for Mem {
 
 impl Drop for Mem {
     fn drop(&mut self) {
-        self.reset();
+        self.reset().end();
     }
 }
 
 struct Serving {
     memory: GuestMemoryMmap,
     plugged: Arc<Plugged>,
-    stop: EventFd,
+    stop: Stop,
     active: Active,
 }
 
@@ -403,7 +406,7 @@ impl Serving {
                     revents: 0,
                 },
                 libc::pollfd {
-                    fd: self.stop.as_raw_fd(),
+                    fd: self.stop.fd(),
                     events: libc::POLLIN,
                     revents: 0,
                 },
@@ -435,14 +438,24 @@ impl Serving {
         let queue: &mut Queue = &mut self.active.queue;
         loop {
             queue.disable_notification(memory)?;
-            if !super::ring::reachable(queue, memory) {
+            if !ring::reachable(queue, memory) {
                 return Ok(());
             }
-            while let Some(chain) = queue.pop_descriptor_chain(memory) {
+            let mut pass = ring::Pass::new(&self.stop);
+            while let Some(chain) = pass.next(queue, memory) {
                 let head = chain.head_index();
-                let descriptors: Vec<_> = chain.collect();
+                let Some(descriptors) = ring::parts(chain, queue.size()) else {
+                    ring::wrong(
+                        queue,
+                        "a request links more parts than the queue has places",
+                    );
+                    return Ok(());
+                };
                 let written = answer(memory, &self.plugged, &descriptors);
                 queue.add_used(memory, head, written)?;
+            }
+            if self.stop.is_set() {
+                break;
             }
             if !queue.enable_notification(memory)? {
                 break;

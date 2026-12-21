@@ -483,6 +483,9 @@ pub struct VhostUserBlock {
     region: Option<Region>,
     /// Set when a stop was given up on: refused again until a new session.
     in_flight: Option<InFlight>,
+    /// A stop given up on after a reset, off the PCI root's lock: taken up
+    /// at the block's next start or quiet.
+    given_up: Arc<Mutex<Option<InFlight>>>,
     started: Vec<Started>,
     lease: Option<Lease>,
     join: Join,
@@ -506,6 +509,7 @@ impl VhostUserBlock {
             link: Some(link),
             region: None,
             in_flight: None,
+            given_up: Arc::default(),
             started: Vec::new(),
             volume: lease.volume().clone(),
             lease: Some(lease),
@@ -527,6 +531,7 @@ impl VhostUserBlock {
             link: None,
             region: None,
             in_flight: None,
+            given_up: Arc::default(),
             started: Vec::new(),
             lease: None,
             volume: volume.clone(),
@@ -650,16 +655,120 @@ impl VhostUserBlock {
     /// nothing it took can be answered into the machine, and the stop fails
     /// with [`InFlight`].
     fn stop(&mut self) -> anyhow::Result<Positions> {
-        let Some(link) = self.link.as_mut() else {
+        let Some(stopping) = self.stop_rings()? else {
             return Ok(Vec::new());
         };
-        let mut positions = vec![None; usize::from(link.queues)];
+        match stopping.wait() {
+            Ok(positions) => Ok(positions),
+            Err(Waited::InFlight(in_flight)) => {
+                self.give_up(in_flight.clone());
+                Err(in_flight.into())
+            }
+            Err(Waited::Failed(error)) => Err(error),
+        }
+    }
+
+    /// Asks the storage server to stop every started ring: what is left is
+    /// to wait for the requests it still had ([`Stopping::wait`]), which
+    /// needs nothing of the block.
+    fn stop_rings(&mut self) -> anyhow::Result<Option<Stopping>> {
+        self.asking()?.map(Asking::ask).transpose()
+    }
+
+    /// What asking the storage server to stop every started ring needs,
+    /// taken out of the block with nothing asked yet: the asking can then
+    /// be done where no lock is held.
+    fn asking(&mut self) -> anyhow::Result<Option<Asking>> {
+        let Some(link) = self.link.as_ref() else {
+            return Ok(None);
+        };
+        Ok(Some(Asking {
+            frontend: link.frontend.clone(),
+            volume: self.volume.clone(),
+            queues: link.queues,
+            watched: link.watched.try_clone()?,
+            started: std::mem::take(&mut self.started),
+        }))
+    }
+
+    /// The link of a stop given up on is dropped, so that nothing it took
+    /// can be answered into the machine, and the block refuses a stop again
+    /// until a new session.
+    fn give_up(&mut self, in_flight: InFlight) {
+        tracing::error!(volume = %self.volume, error = %in_flight, "the block's link is dropped");
+        self.link = None;
+        drop(self.lease.take());
+        self.in_flight = Some(in_flight);
+    }
+
+    /// Takes up a stop given up on after a reset, off the PCI root's lock.
+    fn taken_up(&mut self) {
+        let given_up = self
+            .given_up
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(in_flight) = given_up {
+            self.give_up(in_flight);
+        }
+    }
+}
+
+/// A block's started rings, to be asked to stop.
+struct Asking {
+    frontend: Frontend,
+    volume: VolumeName,
+    queues: u16,
+    watched: UnixStream,
+    started: Vec<Started>,
+}
+
+impl Asking {
+    /// Asks the storage server to stop each ring (vhost-user's
+    /// GET_VRING_BASE), which ours answers once every request it took is
+    /// answered: what is left is to wait for those a server answered after.
+    fn ask(self) -> anyhow::Result<Stopping> {
         let mut stopped = Vec::new();
-        for started in std::mem::take(&mut self.started) {
-            let next = u16::try_from(link.frontend.get_vring_base(started.index)?)?;
+        for started in self.started {
+            let next = u16::try_from(self.frontend.get_vring_base(started.index)?)?;
             stopped.push((started, next));
         }
-        let asked = Instant::now();
+        Ok(Stopping {
+            volume: self.volume,
+            queues: self.queues,
+            watched: self.watched,
+            stopped,
+            asked: Instant::now(),
+        })
+    }
+}
+
+/// Why a wait for a stopped block's requests ended without them.
+enum Waited {
+    InFlight(InFlight),
+    Failed(anyhow::Error),
+}
+
+/// A block's rings, asked to stop: the requests the storage server took are
+/// waited for.
+struct Stopping {
+    volume: VolumeName,
+    queues: u16,
+    watched: UnixStream,
+    stopped: Vec<(Started, u16)>,
+    asked: Instant,
+}
+
+impl Stopping {
+    fn wait(self) -> Result<Positions, Waited> {
+        let Self {
+            volume,
+            queues,
+            watched,
+            stopped,
+            asked,
+        } = self;
+        let mut positions = vec![None; usize::from(queues)];
         let mut behind = 0_u16;
         for (started, next) in stopped {
             let mut first = true;
@@ -667,7 +776,8 @@ impl VhostUserBlock {
                 let used: u16 = started
                     .memory
                     .read_obj(GuestAddress(started.used.0 + 2))
-                    .context("cannot read a ring's used index")?;
+                    .context("cannot read a ring's used index")
+                    .map_err(Waited::Failed)?;
                 if used == next {
                     break;
                 }
@@ -675,24 +785,19 @@ impl VhostUserBlock {
                     behind = behind.saturating_add(next.wrapping_sub(used));
                     first = false;
                 }
-                anyhow::ensure!(
-                    !gone(&link.watched),
-                    "the storage server of {} hung up with {} requests of ring {} still in flight",
-                    self.volume,
-                    next.wrapping_sub(used),
-                    started.index
-                );
+                if gone(&watched) {
+                    return Err(Waited::Failed(anyhow::anyhow!(
+                        "the storage server of {volume} hung up with {} requests of ring {} still in flight",
+                        next.wrapping_sub(used),
+                        started.index
+                    )));
+                }
                 if asked.elapsed() >= IN_FLIGHT {
-                    let in_flight = InFlight {
+                    return Err(Waited::InFlight(InFlight {
                         ring: started.index,
-                        volume: self.volume.clone(),
+                        volume: volume.clone(),
                         count: next.wrapping_sub(used),
-                    };
-                    tracing::error!(volume = %self.volume, error = %in_flight, "the block's link is dropped");
-                    self.link = None;
-                    drop(self.lease.take());
-                    self.in_flight = Some(in_flight.clone());
-                    return Err(in_flight.into());
+                    }));
                 }
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -701,7 +806,7 @@ impl VhostUserBlock {
             }
         }
         if behind > 0 {
-            tracing::warn!(volume = %self.volume, behind, waited_us = asked.elapsed().as_micros(), "the storage server answered a stop before the requests it took: they were waited for");
+            tracing::warn!(volume = %volume, behind, waited_us = asked.elapsed().as_micros(), "the storage server answered a stop before the requests it took: they were waited for");
         }
         Ok(positions)
     }
@@ -750,6 +855,7 @@ impl Backend for VhostUserBlock {
     }
 
     fn activate(&mut self, activation: Activation) -> anyhow::Result<()> {
+        self.taken_up();
         let Err(first) = self.start(&activation) else {
             return Ok(());
         };
@@ -765,6 +871,7 @@ impl Backend for VhostUserBlock {
     }
 
     fn quiesce(&mut self) -> anyhow::Result<Positions> {
+        self.taken_up();
         if let Some(in_flight) = &self.in_flight {
             return Err(in_flight.clone().into());
         }
@@ -783,12 +890,41 @@ impl Backend for VhostUserBlock {
 
     /// Stops the queues; the machine reset the device, so what the storage
     /// server kept in flight for it is let go: its next start asks for a
-    /// new region.
-    fn reset(&mut self) {
-        if let Err(error) = self.stop() {
-            tracing::warn!(volume = %self.volume, error = format!("{error:#}"), "cannot stop a block's queues");
+    /// new region. The storage server is asked to stop, and what it still
+    /// had is waited for, once the PCI root's lock is let go.
+    fn reset(&mut self) -> super::Ending {
+        self.taken_up();
+        let mut ending = super::Ending::default();
+        match self.asking() {
+            Ok(Some(asking)) => {
+                let given_up = self.given_up.clone();
+                ending.then(move || {
+                    match asking
+                        .ask()
+                        .map_err(Waited::Failed)
+                        .and_then(Stopping::wait)
+                    {
+                        Ok(_) => {}
+                        Err(Waited::InFlight(in_flight)) => {
+                            *given_up.lock().unwrap_or_else(PoisonError::into_inner) =
+                                Some(in_flight);
+                        }
+                        Err(Waited::Failed(error)) => {
+                            tracing::warn!(
+                                error = format!("{error:#}"),
+                                "cannot stop a block's queues"
+                            );
+                        }
+                    }
+                });
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(volume = %self.volume, error = format!("{error:#}"), "cannot stop a block's queues");
+            }
         }
         self.region = None;
+        ending
     }
 
     fn join(&mut self) -> anyhow::Result<()> {
@@ -1107,6 +1243,81 @@ mod tests {
         );
     }
 
+    /// A block the machine resets while the storage server still has a
+    /// request it took asks for the stop and returns at once: the request
+    /// is waited for in what the reset leaves to end, once the PCI root's
+    /// lock is let go.
+    #[test]
+    fn a_reset_with_a_request_in_flight_waits_for_it_only_once_it_ends() {
+        let memory = memory_answered(4);
+        let late = memory.clone();
+        let (mut block, serving) = stopping(&memory, 5, move || {
+            let late = late.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                late.write_obj(5u16, GuestAddress(USED + 2)).unwrap();
+            });
+        });
+        let asked = Instant::now();
+        let ending = block.reset();
+        assert!(
+            asked.elapsed() < Duration::from_millis(100),
+            "the reset waits for nothing in flight itself: {:?}",
+            asked.elapsed()
+        );
+        ending.end();
+        assert!(
+            asked.elapsed() >= Duration::from_millis(200),
+            "what the reset left to end waits for the late answer"
+        );
+        drop(block);
+        serving.join().unwrap();
+    }
+
+    /// A storage server that answers the stop only once every request it
+    /// took is answered (as ours does: it settles first), here after 300 ms:
+    /// the block's reset asks nothing itself, and what it leaves to end,
+    /// done once the PCI root's lock is let go, asks and waits.
+    #[test]
+    fn a_reset_asks_the_storage_server_to_stop_only_once_it_ends() {
+        let memory = memory_answered(5);
+        let (mut block, serving) = stopping(&memory, 5, || {
+            std::thread::sleep(Duration::from_millis(300));
+        });
+        let asked = Instant::now();
+        let ending = block.reset();
+        assert!(
+            asked.elapsed() < Duration::from_millis(100),
+            "the reset asks nothing of the storage server itself: {:?}",
+            asked.elapsed()
+        );
+        ending.end();
+        assert!(
+            asked.elapsed() >= Duration::from_millis(300),
+            "what the reset left to end asks for the stop and waits for its answer"
+        );
+        assert!(block.link.is_some(), "the link stays");
+        drop(block);
+        serving.join().unwrap();
+    }
+
+    /// One that never answers what it took after a reset has the wait given
+    /// up on off the lock, and the block takes it up as a stop given up on:
+    /// its link dropped, its saves refused until a new session.
+    #[test]
+    fn a_reset_whose_request_is_never_answered_drops_the_link_once_it_is_taken_up() {
+        let memory = memory_answered(3);
+        let (mut block, serving) = stopping(&memory, 5, || {});
+        let asked = Instant::now();
+        let ending = block.reset();
+        assert!(asked.elapsed() < Duration::from_millis(100));
+        ending.end();
+        let refused = block.quiesce().expect_err("no state that loses a write");
+        assert!(refused.downcast_ref::<InFlight>().is_some());
+        assert!(block.link.is_none(), "the link is dropped");
+        serving.join().unwrap();
+    }
+
     /// One that hangs up while its requests are waited for ends the wait at
     /// once: the block is a broken link's, going on from the used index.
     #[test]
@@ -1140,7 +1351,19 @@ mod tests {
     /// A storage server's backend that keeps its requests in flight in a
     /// region it gives (a new memfd for each GET_INFLIGHT_FD), and refuses
     /// every SET_INFLIGHT_FD when `refusing`.
-    fn serve_inflight_refusing(mut stream: UnixStream, asked: Asked, refusing: bool) {
+    fn serve_inflight_refusing(stream: UnixStream, asked: Asked, refusing: bool) {
+        serve_inflight_settling(stream, asked, refusing, Duration::ZERO);
+    }
+
+    /// As [`serve_inflight_refusing`], answering a ring's stop only once
+    /// `settle` has passed, as ours answers it once every request it took
+    /// is answered.
+    fn serve_inflight_settling(
+        mut stream: UnixStream,
+        asked: Asked,
+        refusing: bool,
+        settle: Duration,
+    ) {
         let offered = PROTOCOL_FEATURES | VERSION_1;
         let protocol = (VhostUserProtocolFeatures::CONFIG
             | VhostUserProtocolFeatures::REPLY_ACK
@@ -1169,6 +1392,7 @@ mod tests {
                     reply(&mut stream, request, &config);
                 }
                 GET_VRING_BASE => {
+                    std::thread::sleep(settle);
                     let mut state = body[..4].to_vec();
                     state.extend_from_slice(&0u32.to_le_bytes());
                     reply(&mut stream, request, &state);
@@ -1313,7 +1537,7 @@ mod tests {
         block
             .start(&activation())
             .expect("a start on the server started again");
-        block.reset();
+        block.reset().end();
         let again = closed(&mut block, &again, serving);
         assert_eq!(
             at(&again, GET_INFLIGHT_FD),
@@ -1350,5 +1574,178 @@ mod tests {
             at(&refusing, SET_INFLIGHT_FD) < at(&refusing, SET_VRING_NUM),
             "the rings are set after the refused region: {refusing:?}"
         );
+    }
+
+    const SET_VRING_KICK: u32 = 12;
+
+    /// Waits until a session was asked `request` `times` times, as a
+    /// request answered nothing may be read after its write returned.
+    fn asked_times(asked: &Asked, request: u32, times: usize) -> bool {
+        let since = Instant::now();
+        while count(asked, request) < times {
+            if since.elapsed() > Duration::from_secs(5) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        true
+    }
+
+    /// How many times a session was asked `request`.
+    fn count(asked: &Asked, request: u32) -> usize {
+        asked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(asked, _)| *asked == request)
+            .count()
+    }
+
+    /// A driver that sets DRIVER_OK again without a reset (0x0B, then 0x0F)
+    /// starts nothing: the device says it needs a reset, and its storage
+    /// server, which answers a ring's stop only once it settled (300 ms
+    /// here), is asked to stop it once the PCI root's lock is let go, the
+    /// root free meanwhile. The device then goes quiet for a pause, and a
+    /// reset and a start serve its ring again.
+    #[test]
+    #[ignore = "needs /dev/kvm"]
+    fn a_driver_s_start_without_a_reset_starts_nothing_and_the_device_needs_one() {
+        use crate::vm::bus::Device as _;
+        use crate::vm::pci::Function as _;
+        let vm = crate::vm::arch::machine_for_tests();
+        let routes = Arc::new(
+            crate::vm::interrupts::Routes::new(Arc::new(vm), Default::default()).expect("routes"),
+        );
+        let backing = vmm_sys_util::tempfile::TempFile::new().unwrap().into_file();
+        backing.set_len(0x10000).unwrap();
+        let memory = GuestMemoryMmap::from_ranges_with_files([(
+            GuestAddress(0),
+            0x10000,
+            Some(vm_memory::FileOffset::new(backing, 0)),
+        )])
+        .unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut block = VhostUserBlock::pending(
+            crate::storage::Storage::new(
+                std::path::Path::new("/nowhere/blocks.sock"),
+                runtime.handle().clone(),
+            ),
+            VolumeName::from("kept"),
+            virtax_machine::BlockName::from("root"),
+            1,
+            1,
+        );
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let asked = Asked::default();
+        let serving = std::thread::spawn({
+            let asked = asked.clone();
+            move || serve_inflight_settling(theirs, asked, false, Duration::from_millis(300))
+        });
+        block.link = Some(Link::open(ours, VolumeName::from("kept"), 1).unwrap());
+        let base = 0xe000_0000;
+        let mut device = super::super::Transport::new(
+            super::super::Label {
+                kind: crate::proto::saved::Kind::Block,
+                name: String::from("root"),
+            },
+            Box::new(block),
+            routes,
+            Arc::new(super::super::Windows(vec![(base, 0x1000_0000)])),
+            memory,
+            base,
+            0,
+        )
+        .expect("a transport");
+        device.config_write(
+            crate::vm::pci::COMMAND,
+            &crate::vm::pci::COMMAND_MEMORY.to_le_bytes(),
+        );
+        let root = Arc::new(Mutex::new(crate::vm::pci::Root::new()));
+        assert!(crate::vm::bus::lock(&root).place(1, Box::new(device)));
+        let mut window = crate::vm::pci::Window {
+            root: root.clone(),
+            base: 0,
+        };
+        let status = |window: &mut crate::vm::pci::Window| {
+            let mut status = [0u8];
+            window.read(base + 0x14, &mut status);
+            status[0]
+        };
+        let start = |window: &mut crate::vm::pci::Window| {
+            window.write(base + 0x14, &[1 | 2]);
+            window.write(base + 0x14, &[1 | 2 | 8]);
+            window.write(base + 0x16, &0u16.to_le_bytes());
+            window.write(base + 0x18, &16u16.to_le_bytes());
+            window.write(base + 0x20, &0x1000u32.to_le_bytes());
+            window.write(base + 0x24, &0u32.to_le_bytes());
+            window.write(base + 0x28, &0x2000u32.to_le_bytes());
+            window.write(base + 0x2c, &0u32.to_le_bytes());
+            window.write(base + 0x30, &0x3000u32.to_le_bytes());
+            window.write(base + 0x34, &0u32.to_le_bytes());
+            window.write(base + 0x1c, &1u16.to_le_bytes());
+            window.write(base + 0x14, &[1 | 2 | 8 | 4]);
+        };
+        start(&mut window);
+        assert!(
+            asked_times(&asked, SET_VRING_KICK, 1),
+            "the driver's start starts the ring"
+        );
+
+        let writing = std::thread::spawn({
+            let root = root.clone();
+            move || {
+                let mut window = crate::vm::pci::Window { root, base: 0 };
+                window.write(base + 0x14, &[1 | 2 | 8]);
+                window.write(base + 0x14, &[1 | 2 | 8 | 4]);
+            }
+        });
+        let since = Instant::now();
+        while count(&asked, GET_VRING_BASE) == 0 {
+            assert!(
+                since.elapsed() < Duration::from_secs(5),
+                "the ring is asked to stop"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let free = (0..1000).any(|_| {
+            let free = root.try_lock().is_ok();
+            if !free {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            free
+        });
+        let written_meanwhile = writing.is_finished();
+        writing.join().unwrap();
+        assert!(free, "the root is free while the storage server settles");
+        assert!(
+            !written_meanwhile,
+            "the write returns once the ring has stopped"
+        );
+        assert_ne!(
+            status(&mut window) & 0x40,
+            0,
+            "the device says it needs a reset"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(count(&asked, SET_VRING_KICK), 1, "nothing is started");
+        assert_eq!(count(&asked, GET_VRING_BASE), 1, "the ring is stopped once");
+        crate::vm::bus::lock(&root)
+            .quiesce()
+            .expect("the device goes quiet for a pause");
+        crate::vm::bus::lock(&root).thaw();
+
+        window.write(base + 0x14, &[0]);
+        start(&mut window);
+        assert_eq!(status(&mut window) & 0x40, 0, "reset, it needs nothing");
+        assert!(
+            asked_times(&asked, SET_VRING_KICK, 2),
+            "a reset and a start serve the ring again: {:?}",
+            asked.lock().unwrap()
+        );
+        drop(window);
+        drop(root);
+        serving.join().unwrap();
     }
 }

@@ -80,6 +80,18 @@ pub trait Through: Send + Sync {
         self.inner().give_back(at, len)
     }
 
+    fn life(&self, at: u64) -> u64 {
+        self.inner().life(at)
+    }
+
+    fn new_life(&self, at: u64, len: u64) {
+        self.inner().new_life(at, len);
+    }
+
+    fn give_back_in(&self, at: u64, len: u64, life: u64) -> Result<Option<LetGo>, PoolFailure> {
+        self.inner().give_back_in(at, len, life)
+    }
+
     fn deletes_given_back(&self) -> bool {
         self.inner().deletes_given_back()
     }
@@ -183,6 +195,18 @@ macro_rules! through {
 
             fn give_back(&self, at: u64, len: u64) -> Result<virtax_storage::engine::LetGo, virtax_storage::engine::PoolFailure> {
                 crate::through::Through::give_back(self, at, len)
+            }
+
+            fn life(&self, at: u64) -> u64 {
+                crate::through::Through::life(self, at)
+            }
+
+            fn new_life(&self, at: u64, len: u64) {
+                crate::through::Through::new_life(self, at, len);
+            }
+
+            fn give_back_in(&self, at: u64, len: u64, life: u64) -> Result<Option<virtax_storage::engine::LetGo>, virtax_storage::engine::PoolFailure> {
+                crate::through::Through::give_back_in(self, at, len, life)
             }
 
             fn deletes_given_back(&self) -> bool {

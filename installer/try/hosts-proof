@@ -304,7 +304,7 @@ fi
 sudo modprobe -r nvmet_tcp nvmet 2>/dev/null
 sudo systemctl stop virtax-proof-pool-back.timer >/dev/null 2>&1; sudo nft delete table inet virtax_proof_pool_out 2>/dev/null
 for g in $(getent passwd | cut -d: -f1 | grep '^virtax-'); do sudo userdel -r "$g" 2>/dev/null; done
-[ -n "$second" ] && [ -f ~/virtax-proof/second-added ] && sudo ip addr del "$second/24" dev "$card" 2>/dev/null
+[ -n "$second" ] && [ -f ~/virtax-proof/second-added ] && for a in $(ip -4 -o addr show dev "$card" | awk '{print $4}' | grep "^$second/"); do sudo ip addr del "$a" dev "$card"; done
 rm -rf ~/virtax-proof
 if [ "$forward_before" = 0 ]; then sudo rm -f /etc/sysctl.d/60-virtax-forward.conf; sudo sysctl -qw net.ipv4.ip_forward=0; fi
 echo "taken down: $(systemctl list-units 'virtax*' --no-legend | wc -l) units, $(pgrep -c -x virtax-vmm) vmms left"
@@ -1147,7 +1147,9 @@ cross_architecture() {
 architecture_of() { case "$(on "$1" uname -m)" in aarch64) echo arm64 ;; *) echo x86-64 ;; esac; }
 add_second() {
     local host=$1
-    on "$host" "ip -4 -o addr show $(card "$host") | grep -q ' $(second "$host")/' || { sudo ip addr add $(second "$host")/24 dev $(card "$host") && mkdir -p ~/virtax-proof && touch ~/virtax-proof/second-added; }"
+    # The second address takes the prefix the card's own address has: a /32 where the cloud has no layer 2 (Google's
+    # network, whose gateway is reached by a host route) must stay a /32, or the host would ask its subnet by ARP.
+    on "$host" "ip -4 -o addr show $(card "$host") | grep -q ' $(second "$host")/' || { p=\$(ip -4 -o addr show $(card "$host") | awk '{print \$4}' | head -1 | cut -d/ -f2); sudo ip addr add $(second "$host")/\${p:-24} dev $(card "$host") && mkdir -p ~/virtax-proof && touch ~/virtax-proof/second-added; }"
 }
 target_of() {
     printf '[worker.storage.target]\nhost_nqn = "nqn.2026-12.dev.virtax:proof-%s"\nhost_id = "%s"\n' "$1" "$(cat /proc/sys/kernel/random/uuid)"
