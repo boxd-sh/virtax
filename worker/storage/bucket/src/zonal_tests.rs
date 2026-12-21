@@ -396,8 +396,8 @@ fn a_refused_token_is_renewed_once_then_the_call_is_denied() {
         given: Mutex<Vec<String>>,
     }
     impl Bearer for Renewing {
-        fn token(&self) -> Option<String> {
-            self.given.lock().expect("tokens").last().cloned()
+        fn token(&self) -> Result<Option<String>, String> {
+            Ok(self.given.lock().expect("tokens").last().cloned())
         }
         fn refused(&self, token: &str) {
             let mut given = self.given.lock().expect("tokens");

@@ -99,22 +99,38 @@ impl Tag {
 
 /// The bearer token every call carries, from whatever gives it.
 pub trait Bearer: Send + Sync + 'static {
-    /// The token to send now; none to send none.
-    fn token(&self) -> Option<String>;
+    /// The token to send now; none to send none. Why there is none where
+    /// there should be one (it ended, and no new one came): the call fails
+    /// at once, saying so, rather than sending a dead token.
+    ///
+    /// # Errors
+    ///
+    /// When the token there should be is not.
+    fn token(&self) -> Result<Option<String>, String>;
 
-    /// The store refused `token` as unauthenticated: the next one asked
-    /// should be fresh.
+    /// The store refused `token` as unauthenticated: a fresh one should be
+    /// asked for. Never blocks: a call waits for the renewal by
+    /// [`Bearer::renewals`], on its own runtime.
     fn refused(&self, token: &str) {
         let _ = token;
     }
+
+    /// What changes each time a new token comes, where tokens are renewed:
+    /// a call refused waits on it a short while before asking again.
+    fn renewals(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        None
+    }
 }
+
+/// How long a call whose token was refused waits for a new one.
+const RENEWAL_WAIT: Duration = Duration::from_secs(2);
 
 /// No token: a store that asks for none.
 pub struct NoToken;
 
 impl Bearer for NoToken {
-    fn token(&self) -> Option<String> {
-        None
+    fn token(&self) -> Result<Option<String>, String> {
+        Ok(None)
     }
 }
 
@@ -122,8 +138,8 @@ impl Bearer for NoToken {
 pub struct FixedToken(pub String);
 
 impl Bearer for FixedToken {
-    fn token(&self) -> Option<String> {
-        Some(self.0.clone())
+    fn token(&self) -> Result<Option<String>, String> {
+        Ok(Some(self.0.clone()))
     }
 }
 
@@ -337,7 +353,11 @@ impl<'a> Tries<'a> {
         if Instant::now() >= self.by {
             return Err(Ended::Failed(self.last.clone()));
         }
-        self.token = self.inner.bearer.token();
+        self.token = self
+            .inner
+            .bearer
+            .token()
+            .map_err(|why| Ended::Failed(Failure::Gone(why)))?;
         Ok(self.token.clone())
     }
 
@@ -379,8 +399,19 @@ impl<'a> Tries<'a> {
         if status.code() == Code::Unauthenticated && !self.renewed {
             self.renewed = true;
             self.inner.counted.again(Some(&status));
+            // Seen before the refusal is said, so that a renewal after it
+            // is not missed; waited for here, on this runtime, a while.
+            let mut renewals = self.inner.bearer.renewals();
             if let Some(token) = &self.token {
                 self.inner.bearer.refused(token);
+            }
+            if let Some(renewals) = renewals.as_mut() {
+                let until = self.by.min(Instant::now() + RENEWAL_WAIT);
+                let _ = tokio::time::timeout_at(
+                    tokio::time::Instant::from_std(until),
+                    renewals.changed(),
+                )
+                .await;
             }
             return None;
         }
