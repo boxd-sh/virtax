@@ -208,3 +208,35 @@ test("the call-off of the move before, read from behind this move's agreement, e
   if (!("calledOff" in arrival)) return;
   expect(arrival.why).toBe(why);
 });
+
+test("a waited move is asked only once its stream has started, and a call-off before its first read still ends it", async () => {
+  let calledOff = false;
+  let following: { write(event: unknown): void } | undefined;
+  const events = Object.assign(
+    async (call: { write(event: unknown): void }) => {
+      following = call;
+      await new Promise(() => {});
+    },
+    { startsLate: 600 },
+  );
+  server = await fake({
+    // The move is called off before it is answered: the wait's first read already shows the call-off, which it cannot
+    // tell from the one before it; only the call-off's event, told to a stream started before the move, ends it.
+    "Machine.Move": () => {
+      calledOff = true;
+      following?.write({ at: 7, time: { seconds: 10, nanos: 0 }, machine_called_off: { machine: "mch_m1", doing: "DOING_MOVE", why } });
+      return placed({ moving: "worker-1" });
+    },
+    "Machine.Get": () => (calledOff ? placed({ called_off: { doing: "DOING_MOVE", why, at: { seconds: 1_798_761_600, nanos: 0 } } }) : placed()),
+    "Cluster.Events": events,
+  });
+  client = await connect({ endpoint: "api.virtax.example" });
+  const waited = client.machine.move("mch_m1", { to: "worker-1", wait: true });
+  const arrival = await Promise.race([waited, Bun.sleep(5_000).then(() => "still waiting" as const)]);
+  expect(arrival).not.toBe("still waiting");
+  if (arrival === "still waiting" || !("calledOff" in arrival)) throw new Error(JSON.stringify(arrival));
+  expect(arrival.doing).toBe("move");
+  expect(arrival.why).toBe(why);
+  const order = server.calls.map((call) => call.method).filter((method) => method === "Cluster.Events" || method === "Machine.Move");
+  expect(order).toEqual(["Cluster.Events", "Machine.Move"]);
+});

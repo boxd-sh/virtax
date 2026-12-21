@@ -4,7 +4,8 @@ import protobuf from "protobufjs";
 import { dialWith, lookedUp, outsideNow, outsideWith, protos } from "../internal/wire.js";
 import { byReason, kebab, renamed } from "../internal/failures.js";
 
-export type Handler = (call: any, callback?: grpc.sendUnaryData<unknown>) => unknown;
+/** A method's answer. A stream's handler may say `startsLate`, in milliseconds: its stream is started (its headers sent) only then, as a control slow to start it does. */
+export type Handler = ((call: any, callback?: grpc.sendUnaryData<unknown>) => unknown) & { startsLate?: number };
 export type Handlers = Record<string, Handler>;
 
 export interface Fake {
@@ -147,7 +148,10 @@ export async function fake(handlers: Handlers, at: { address?: string; port?: nu
         implementation[method] = async (call: any) => {
           record(call, call.request);
           if (!handler) return call.emit("error", unimplemented(name));
-          if (shape.responseStream && !shape.requestStream) call.sendMetadata(new grpc.Metadata());
+          if (shape.responseStream && !shape.requestStream) {
+            if (handler.startsLate) await new Promise((later) => setTimeout(later, handler.startsLate));
+            call.sendMetadata(new grpc.Metadata());
+          }
           try {
             await handler(call);
             if (!call.writableEnded) call.end();

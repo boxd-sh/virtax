@@ -4477,3 +4477,41 @@ fn a_place_of_a_layer_of_memory_being_saved_here_is_held() {
     });
     let _ = saver.stop();
 }
+
+/// A take-over refused (a segment of the live layer's log with no place)
+/// leaves no volume warm on the destination: not in what it says it serves,
+/// nor a slot in its map; and a drop of the volume there says dropped and
+/// leaves none either.
+#[test]
+fn a_take_over_refused_leaves_no_warm_volume_and_a_drop_of_it_leaves_none() {
+    let place = Place::small();
+    let (_model, source, destination, released, lost, _usage) = followed_then_let_go(&place);
+    record_at(&place, &lost, Use::Free);
+    destination.asking_again_at_most(Duration::from_millis(300));
+    let volume = VolumeName::from("v");
+    assert!(
+        matches!(
+            destination.take_over(&volume, &released.tail, false),
+            Err(EngineError::Unplaced { .. })
+        ),
+        "refused for the segment with no place"
+    );
+    assert!(
+        !destination
+            .warm_volumes()
+            .expect("answered")
+            .contains(&volume),
+        "not said warm"
+    );
+    assert!(
+        !destination.volume_slots().contains(&volume),
+        "no slot of it is left: {:?}",
+        destination.volume_slots()
+    );
+    destination.unfollow(&volume);
+    destination.drop_volume(&volume).expect("dropped");
+    assert!(told_dropped(&place, &volume), "said dropped");
+    assert!(!destination.volume_slots().contains(&volume));
+    drop(released);
+    source.resume(&volume).expect("resumed on the source");
+}
