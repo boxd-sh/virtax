@@ -20,6 +20,7 @@ mod remote;
 pub mod sign;
 mod transport;
 pub mod xml;
+pub mod zonal;
 
 use std::fmt;
 use std::time::Duration;

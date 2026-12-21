@@ -29,6 +29,7 @@ tokio = { workspace = true, features = ["net", "time", "sync", "rt", "rt-multi-t
 tokio-rustls.workspace = true
 tonic = { version = "0.14", default-features = false, features = ["channel", "codegen"] }
 tonic-prost.workspace = true
+tower = { workspace = true, features = ["util"] }
 tracing.workspace = true
 
 [build-dependencies]
@@ -38,6 +39,7 @@ tonic-prost-build.workspace = true
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 virtax-bucket-store = { path = "store" }
+tokio-stream.workspace = true
 
 [lints]
 workspace = true
