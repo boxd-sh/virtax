@@ -87,6 +87,11 @@ fn flags(control: &OwnedFd, net: &Net) -> io::Result<c_short> {
     Ok(unsafe { request.ifr_ifru.ifru_flags })
 }
 
+pub fn is_up(net: &Net) -> io::Result<bool> {
+    let control = control()?;
+    Ok(flags(&control, net)? & c_short::try_from(libc::IFF_UP).unwrap_or(1) != 0)
+}
+
 pub fn up(net: &Net) -> io::Result<()> {
     let control = control()?;
     let mut request = named(net)?;

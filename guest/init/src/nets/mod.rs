@@ -188,19 +188,24 @@ struct Interface {
     mac: Mac,
     /// Whether it is one of the machine's own nets, by its driver.
     ours: bool,
+    up: bool,
 }
 
 /// The interface of each net: the one it was set on before, else the one
-/// whose hardware address follows from its address, and, once `late`, the
-/// first not taken by order: for a net whose address changed (a machine
-/// carried on from a point) under an init that did not set it before. Only
-/// the machine's own nets are ever taken; a net none of them is for yet has
-/// no interface.
+/// whose hardware address follows from its address. Once `late`, a net still
+/// without one takes, by order, one of the machine's nets not taken that is
+/// up or came while init waited (`before` lists those there when it began):
+/// for a net whose address changed (a machine carried on from a point) under
+/// an init that did not set it before, which therefore waits the whole
+/// patience (10 s) first; never one there before and down, as a net being
+/// taken away is. Only the machine's own nets are ever taken; a net none of
+/// them is for yet has no interface.
 fn choose(
     known: &BTreeMap<String, u32>,
     wanted: &[Wanted],
     interfaces: &[Interface],
     late: bool,
+    before: &[u32],
 ) -> Result<Vec<(Wanted, Interface)>, Unset> {
     let ours: Vec<&Interface> = interfaces
         .iter()
@@ -226,7 +231,10 @@ fn choose(
         }
         let interface = ours
             .iter()
-            .find(|interface| late && !claimed.contains(&interface.index))
+            .find(|interface| {
+                late && !claimed.contains(&interface.index)
+                    && (interface.up || !before.contains(&interface.index))
+            })
             .ok_or_else(|| Unset::NoInterface(net.net.clone()))?;
         claimed.push(interface.index);
         chosen.push((at, (*interface).clone()));
@@ -250,6 +258,7 @@ fn interfaces(drivers: &[&str]) -> io::Result<Vec<Interface>> {
                 Err(error) => return Err(error),
             };
             Ok(Interface {
+                up: interfaces::is_up(&net).unwrap_or(false),
                 index: net.index,
                 name: net.name,
                 mac,
@@ -321,34 +330,64 @@ fn free(present: &[Present], to: (Ipv4Addr, u8), net: &str) -> bool {
     !theirs
 }
 
-/// Takes back what an init before this one set on an interface that is not
-/// one of the machine's nets (0.1.16 could give a plugged net to bond0 when
-/// its device came late): the addresses of the wanted nets leave it, and one
-/// that has a net's hardware address, which init gave it, is taken down.
-fn heal(netlink: &mut Netlink, found: &[Interface], wanted: &[Wanted]) -> Result<(), Unset> {
-    for interface in found.iter().filter(|interface| !interface.ours) {
-        let given = wanted.iter().find(|net| interface.mac == mac(net.address));
+/// Takes back what 0.1.16 could set on an interface that is not one of the
+/// machine's nets, when a plugged net's device came late: bond0, which the
+/// kernel makes by itself, given the net's hardware address and address
+/// while the net's own device got neither address nor link. Only such an
+/// interface is touched: one made over no other device and no device's
+/// master (a VLAN, an ipvlan, a bond or a bridge of the machine's own over
+/// its nets is left as it is, though it shares a net's hardware address and
+/// may hold its address), which holds both a net's hardware address and its
+/// address while that net's own device does not hold the address. It loses
+/// the address and is taken down.
+fn heal(
+    netlink: &mut Netlink,
+    found: &[Interface],
+    chosen: &[(Wanted, Interface)],
+) -> Result<(), Unset> {
+    let strays: Vec<&Interface> = found.iter().filter(|interface| !interface.ours).collect();
+    if strays.is_empty() {
+        return Ok(());
+    }
+    let links = netlink.links().map_err(Unset::Listing)?;
+    for stray in strays {
+        let alone = links
+            .iter()
+            .any(|link| link.index == stray.index && link.over.is_none())
+            && !links.iter().any(|link| link.master == Some(stray.index));
+        let Some((net, device)) = chosen
+            .iter()
+            .find(|(net, _)| stray.mac == mac(net.address))
+            .filter(|_| alone)
+        else {
+            continue;
+        };
         let healed = (|| {
-            let mut taken = Vec::new();
-            for (address, prefix) in netlink.addresses(interface.index)? {
-                if wanted.iter().any(|net| net.address == address) {
-                    netlink.forget(interface.index, address, prefix)?;
-                    taken.push(address);
-                }
+            let holds = |netlink: &mut Netlink, index: u32| {
+                netlink.addresses(index).map(|addresses| {
+                    addresses
+                        .into_iter()
+                        .find(|(address, _)| *address == net.address)
+                })
+            };
+            let Some((address, prefix)) = holds(netlink, stray.index)? else {
+                return Ok(false);
+            };
+            if holds(netlink, device.index)?.is_some() {
+                return Ok(false);
             }
-            if given.is_some() {
-                netlink.link(interface.index, false)?;
-            }
-            Ok::<_, io::Error>(taken)
+            netlink.forget(stray.index, address, prefix)?;
+            netlink.link(stray.index, false)?;
+            Ok::<_, io::Error>(true)
         })();
         match healed {
-            Ok(taken) if !taken.is_empty() || given.is_some() => {
-                tracing::warn!(interface = %interface.name, ?taken, "an interface that is not one of the machine's nets had a net's address or hardware address; init takes them back");
+            Ok(true) => {
+                tracing::warn!(interface = %stray.name, net = %net.net, device = %device.name, "an interface the kernel made had the net's hardware address and address, as 0.1.16 left a net whose device came late; init takes the address back and the interface down");
             }
-            Ok(_) => {}
+            Ok(false) => {}
             Err(error) => {
                 return Err(Unset::Io {
-                    net: given.map_or_else(|| interface.name.clone(), |net| net.net.clone()),
+                    net: net.net.clone(),
                     error,
                 });
             }
@@ -437,10 +476,13 @@ impl Known {
             .collect::<Result<Vec<_>, _>>()?;
         let started = Instant::now();
         let mut waited = false;
+        let mut before: Option<Vec<u32>> = None;
         let (found, chosen) = loop {
             let found = interfaces(self.drivers).map_err(Unset::Listing)?;
+            let before = before
+                .get_or_insert_with(|| found.iter().map(|interface| interface.index).collect());
             let late = started.elapsed() >= self.patience;
-            match choose(&self.interfaces, &wanted, &found, late) {
+            match choose(&self.interfaces, &wanted, &found, late, before) {
                 Ok(chosen) => break (found, chosen),
                 Err(Unset::NoInterface(net)) if !late => {
                     if !waited {
@@ -461,7 +503,7 @@ impl Known {
             return Ok(());
         };
         let mut netlink = Netlink::open().map_err(Unset::Listing)?;
-        heal(&mut netlink, &found, &wanted)?;
+        heal(&mut netlink, &found, &chosen)?;
         let mut rules = Vec::new();
         for (net, interface) in chosen {
             let way = if net.net == first {
@@ -533,6 +575,7 @@ mod tests {
             name: name.into(),
             mac,
             ours: true,
+            up: true,
         }
     }
 
@@ -595,6 +638,7 @@ mod tests {
             &[wanted("a", "10.64.0.2"), wanted("b", "10.64.0.9")],
             &interfaces,
             true,
+            &[],
         )
         .unwrap();
         assert_eq!(chosen[0].1.name, "eth0");
@@ -608,7 +652,7 @@ mod tests {
             interface(3, "eth1", [2, 0, 9, 9, 9, 9]),
         ];
         let known = BTreeMap::from([("a".to_owned(), 2)]);
-        let chosen = choose(&known, &[wanted("a", "10.64.0.2")], &interfaces, false).unwrap();
+        let chosen = choose(&known, &[wanted("a", "10.64.0.2")], &interfaces, false, &[]).unwrap();
         assert_eq!(chosen[0].1.name, "eth0");
     }
 
@@ -620,6 +664,7 @@ mod tests {
             &[wanted("a", "10.64.0.2"), wanted("b", "10.64.0.3")],
             &interfaces,
             true,
+            &[],
         );
         assert!(matches!(refused, Err(Unset::NoInterface(net)) if net == "b"));
     }
@@ -646,11 +691,18 @@ mod tests {
                     interface(3, "eth0", mac("10.64.0.2".parse().unwrap())),
                 ],
                 late,
+                &[],
             );
             assert!(matches!(refused, Err(Unset::NoInterface(net)) if net == "side"));
         }
         let remembered = BTreeMap::from([("side".to_owned(), 2)]);
-        let refused = choose(&remembered, &nets[1..], std::slice::from_ref(&bond), true);
+        let refused = choose(
+            &remembered,
+            &nets[1..],
+            std::slice::from_ref(&bond),
+            true,
+            &[],
+        );
         assert!(
             matches!(refused, Err(Unset::NoInterface(_))),
             "remembered on bond0"
@@ -661,14 +713,14 @@ mod tests {
             interface(3, "eth0", mac("10.64.0.2".parse().unwrap())),
             interface(4, "eth1", [2, 0, 9, 9, 9, 9]),
         ];
-        assert!(choose(&BTreeMap::new(), &nets, &unmatched, false).is_err());
-        let chosen = choose(&BTreeMap::new(), &nets, &unmatched, true).unwrap();
+        assert!(choose(&BTreeMap::new(), &nets, &unmatched, false, &[]).is_err());
+        let chosen = choose(&BTreeMap::new(), &nets, &unmatched, true, &[]).unwrap();
         assert_eq!(
             chosen[1].1.name, "eth1",
             "by order, once late, and only among its nets"
         );
         let both = [bond, interface(4, "eth1", mac(side))];
-        let chosen = choose(&BTreeMap::new(), &nets[1..], &both, false).unwrap();
+        let chosen = choose(&BTreeMap::new(), &nets[1..], &both, false, &[]).unwrap();
         assert_eq!(
             chosen[0].1.name, "eth1",
             "bond0 with the same hardware address is not it"
@@ -717,6 +769,15 @@ mod tests {
             .status()
             .expect("ip runs");
         assert!(made.success());
+        // Up, as the devices of a running machine are: a net taken by order
+        // never takes one there before and down.
+        for name in ["virtax0", "virtax1"] {
+            let up = std::process::Command::new("ip")
+                .args(["link", "set", name, "up"])
+                .status()
+                .expect("ip runs");
+            assert!(up.success());
+        }
         let line = |mac: &str| {
             shown(&["-o", "link"])
                 .lines()
@@ -824,6 +885,15 @@ mod tests {
             .status()
             .expect("ip runs");
         assert!(made.success());
+        // Up, as the devices of a running machine are: a net taken by order
+        // never takes one there before and down.
+        for name in ["virtax0", "virtax1"] {
+            let up = std::process::Command::new("ip")
+                .args(["link", "set", name, "up"])
+                .status()
+                .expect("ip runs");
+            assert!(up.success());
+        }
     }
 
     /// The interface the net with `address` was set on.
@@ -1347,5 +1417,86 @@ mod tests {
             ),
             "the test failed inside a namespace of its own"
         );
+    }
+
+    /// What the machine makes over its nets shares their hardware addresses
+    /// and may hold their addresses: a VLAN over a net, a bridge over another
+    /// that the net's address moved to. Init leaves them as they are.
+    #[test]
+    #[ignore = "run inside a net namespace of its own by what_the_machine_makes_over_its_nets_is_left_as_it_is_in_a_namespace_of_its_own"]
+    fn inside_what_the_machine_makes_over_its_nets_is_left_as_it_is() {
+        tap("vxm", "10.64.0.2");
+        tap("vxs", "10.64.1.2");
+        let mut known = the_machine_s_nets(Duration::from_secs(10));
+        known
+            .set(&[main_net(), side_net()])
+            .expect("the nets are set");
+        ip("link add link vxm name vxm.10 type vlan id 10");
+        ip("addr add 192.0.2.10/24 dev vxm.10");
+        ip("link set vxm.10 up");
+        ip("link add br0 type bridge");
+        ip("link set vxs master br0");
+        ip("link set br0 address 02:00:0a:40:01:02");
+        ip("addr del 10.64.1.2/32 dev vxs");
+        ip("addr add 10.64.1.2/32 dev br0");
+        ip("link set br0 up");
+        let made = |name: &str| (link_of(name), addresses_of(name));
+        let (vlan, bridge) = (made("vxm.10"), made("br0"));
+        assert!(
+            vlan.0.contains("02:00:0a:40:00:02"),
+            "the VLAN has the net's: {}",
+            vlan.0
+        );
+        for _ in 0..2 {
+            known
+                .set(&[main_net(), side_net()])
+                .expect("the nets are set again");
+            assert_eq!(made("vxm.10"), vlan, "the VLAN over the first net");
+            assert_eq!(made("br0"), bridge, "the bridge over the later net");
+        }
+    }
+
+    #[test]
+    fn what_the_machine_makes_over_its_nets_is_left_as_it_is_in_a_namespace_of_its_own() {
+        assert!(
+            passes_inside_a_namespace_of_its_own(
+                "nets::tests::inside_what_the_machine_makes_over_its_nets_is_left_as_it_is"
+            ),
+            "the test failed inside a namespace of its own"
+        );
+    }
+
+    /// Once the patience is spent, a net without its own device takes, by
+    /// order, one of the machine's nets that is up or came while init waited,
+    /// never one there before and down: a net being taken away.
+    #[test]
+    fn a_net_taken_by_order_takes_no_device_there_before_and_down() {
+        let nets = [wanted("main", "10.64.0.2"), wanted("side", "10.64.1.2")];
+        let main = interface(3, "eth0", mac("10.64.0.2".parse().unwrap()));
+        let going = Interface {
+            up: false,
+            ..interface(4, "eth1", [2, 0, 9, 9, 9, 9])
+        };
+        let before = [3, 4];
+        let refused = choose(
+            &BTreeMap::new(),
+            &nets,
+            &[main.clone(), going.clone()],
+            true,
+            &before,
+        );
+        assert!(matches!(refused, Err(Unset::NoInterface(net)) if net == "side"));
+        let chosen = choose(
+            &BTreeMap::new(),
+            &nets,
+            &[main.clone(), going.clone()],
+            true,
+            &[3],
+        )
+        .unwrap();
+        assert_eq!(chosen[1].1.name, "eth1", "one that came while init waited");
+        let up = Interface { up: true, ..going };
+        let chosen = choose(&BTreeMap::new(), &nets, &[main, up], true, &before).unwrap();
+        assert_eq!(chosen[1].1.name, "eth1", "one that is up");
     }
 }
