@@ -2,18 +2,26 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::EngineError;
 use super::cluster::PoolName;
 use super::cluster::{AnyLayer, Asking, Cluster, PoolFull, Segment, Told};
+use super::format::SegmentKind;
 use super::pieces::Pieces;
-use super::place::Pools;
+use super::place::{PoolPlace, Pools};
 use super::store::ChunkWriter;
 
 /// How long a drop waits for its layers' give-backs kept for a put still on
 /// its way to be handed back before it tells the volume dropped.
 pub const KEPT_WAITS_MOST: Duration = Duration::from_secs(30);
+
+/// Why a wait for kept give-backs ended with some still kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum KeptWait {
+    Stopped,
+    Late,
+}
 
 pub struct Shared {
     pub layers_root: PathBuf,
@@ -273,27 +281,45 @@ impl Shared {
     }
 
     /// Gives back what was kept for a write still on its way, now let go of:
-    /// whether anything was.
+    /// whether anything was. What is kept stays in the list while it is
+    /// tried, so that a wait for a layer's kept give-backs (a drop's, a
+    /// let-go's, a freeze's) never finds it gone while it is still on its
+    /// way; each is taken off only once let go of, by the one caller that
+    /// takes it off, who alone tells it given back. The pools are asked with
+    /// the list let go of: they answer writes waiting on what they let go
+    /// of, which may tell the cluster.
     pub(super) fn give_back_later(&self) -> bool {
-        let waiting = std::mem::take(
-            &mut *self
+        let waiting: Vec<(AnyLayer, (PoolName, u64))> = self
+            .given_back_later
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if waiting.is_empty() {
+            return false;
+        }
+        let landed: Vec<(AnyLayer, (PoolName, u64))> = waiting
+            .into_iter()
+            .filter(|(_, segment)| {
+                self.pools
+                    .give_back(std::slice::from_ref(segment))
+                    .is_empty()
+            })
+            .collect();
+        let mut done: Vec<(AnyLayer, Vec<(PoolName, u64)>)> = Vec::new();
+        {
+            let mut kept = self
                 .given_back_later
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
-        let mut done: Vec<(AnyLayer, Vec<(PoolName, u64)>)> = Vec::new();
-        for (layer, segment) in waiting {
-            if !self
-                .pools
-                .give_back(std::slice::from_ref(&segment))
-                .is_empty()
-            {
-                self.keep_for_later(&layer, vec![segment]);
-                continue;
-            }
-            match done.iter_mut().find(|(held, _)| *held == layer) {
-                Some((_, segments)) => segments.push(segment),
-                None => done.push((layer, vec![segment])),
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for entry in landed {
+                let Some(at) = kept.iter().position(|held| *held == entry) else {
+                    continue;
+                };
+                let (layer, segment) = kept.remove(at);
+                match done.iter_mut().find(|(held, _)| *held == layer) {
+                    Some((_, segments)) => segments.push(segment),
+                    None => done.push((layer, vec![segment])),
+                }
             }
         }
         let handed = !done.is_empty();
@@ -301,6 +327,71 @@ impl Shared {
             self.cluster.tell(Told::GivenBack { layer, segments });
         }
         handed
+    }
+
+    /// Waits until no give-back of `layers` is kept for a put on its way,
+    /// handing back what has landed meanwhile, until `until`.
+    pub(super) fn kept_handed_back(
+        &self,
+        layers: &[AnyLayer],
+        until: Instant,
+    ) -> Result<(), KeptWait> {
+        loop {
+            let _ = self.give_back_later();
+            if !self.keeps_any_of(layers) {
+                return Ok(());
+            }
+            // Stopped: nothing is told, and the wait does not hold the stop.
+            if self.is_stopped() {
+                return Err(KeptWait::Stopped);
+            }
+            if Instant::now() >= until {
+                return Err(KeptWait::Late);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Waits, within the shared bound, until no give-back of `layer` is kept
+    /// for a put on its way, before the cluster is told it `what` (whole, or
+    /// a point's state kept): that frees every place this worker holds for
+    /// the layer that the report does not name, and a kept one would be
+    /// freed, and could be granted again, under its put.
+    pub(super) fn kept_gone_before(&self, layer: &AnyLayer, what: &str) -> Result<(), EngineError> {
+        match self.kept_handed_back(
+            std::slice::from_ref(layer),
+            Instant::now() + self.kept_waits_most(),
+        ) {
+            Ok(()) => Ok(()),
+            Err(KeptWait::Stopped) => Err(EngineError::Stopped),
+            Err(KeptWait::Late) => Err(EngineError::Invalid(format!(
+                "layer {layer}: a segment it gave back is still kept for a put on its way; it is not told {what} yet"
+            ))),
+        }
+    }
+
+    /// How long a wait for kept give-backs lasts at most.
+    pub(super) fn kept_waits_most(&self) -> Duration {
+        Duration::from_millis(self.kept_waits_most_ms.load(Ordering::Acquire))
+    }
+
+    /// Takes `segment`, granted to `layer`, as its `kind` segment `ordinal`.
+    /// The cluster grants only a place it has freed: what was kept of it for
+    /// a put of its life before is let go of here, and never given back
+    /// later in the pool, where it would let go of the new life's writes.
+    pub(super) fn take(
+        &self,
+        segment: Segment,
+        kind: SegmentKind,
+        ordinal: u32,
+        layer: &AnyLayer,
+    ) -> Result<PoolPlace, EngineError> {
+        let place = (segment.on.clone(), segment.at);
+        self.given_back_later
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(_, kept)| *kept != place);
+        self.pools.take(segment, kind, ordinal, layer)
     }
 
     /// Says that a local copy may have become droppable, once the state that

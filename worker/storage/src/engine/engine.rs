@@ -2712,21 +2712,13 @@ impl Engine {
         layers: &[AnyLayer],
         until: Instant,
     ) -> Result<(), EngineError> {
-        loop {
-            let _ = self.shared.give_back_later();
-            if !self.shared.keeps_any_of(layers) {
-                return Ok(());
-            }
+        match self.shared.kept_handed_back(layers, until) {
+            Ok(()) => Ok(()),
             // Stopped: nothing is told, and the wait does not hold the stop.
-            if self.shared.is_stopped() {
-                return Err(EngineError::Stopped);
-            }
-            if Instant::now() >= until {
-                return Err(EngineError::Invalid(format!(
-                    "volume {volume}: a segment of its layers given back is still kept for a put on its way; it is not told let go of"
-                )));
-            }
-            std::thread::sleep(Duration::from_millis(20));
+            Err(super::shared::KeptWait::Stopped) => Err(EngineError::Stopped),
+            Err(super::shared::KeptWait::Late) => Err(EngineError::Invalid(format!(
+                "volume {volume}: a segment of its layers given back is still kept for a put on its way; it is not told let go of"
+            ))),
         }
     }
 
@@ -2755,6 +2747,13 @@ impl Engine {
         self.kept_handed_back(volume, &layers, Instant::now() + within)?;
         self.shared.tell(Told::Dropped(volume.clone()));
         Ok(())
+    }
+
+    /// Hands back, for a test, what was kept for a put and has landed since,
+    /// as a tell does: whether anything was.
+    #[cfg(feature = "testing")]
+    pub fn give_back_kept(&self) -> bool {
+        self.shared.give_back_later()
     }
 
     /// Shortens, for a test, how long a drop waits for its layers' kept

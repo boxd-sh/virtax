@@ -307,6 +307,7 @@ impl Engine {
                 tracing::info!(%layer, "a layer of memory is whole in the pool already; it is not saved again");
                 let any = AnyLayer::Memory(layer.clone());
                 self.give_back_unused(&any, &strays);
+                self.shared.kept_gone_before(&any, "whole")?;
                 self.shared.tell(Told::Whole {
                     layer: any,
                     of: None,
@@ -444,7 +445,6 @@ impl Engine {
                         let granted = self.shared.pools.place(&segment)?;
                         match self
                             .shared
-                            .pools
                             .take(segment, SegmentKind::Memory, ordinal, &any)
                         {
                             Ok(place) => place,
@@ -630,6 +630,7 @@ impl Engine {
                 .map(|place| (place.name.clone(), place.at))
                 .collect()
         });
+        self.shared.kept_gone_before(&any, "whole")?;
         self.shared.tell(Told::Whole { layer: any, of });
         Ok(())
     }

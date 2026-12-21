@@ -51,6 +51,7 @@ impl Engine {
         if found.sealed > 0 || found.held_elsewhere > 0 {
             return match self.read_state(point, &found.state) {
                 Ok(kept) if kept == state => {
+                    self.shared.kept_gone_before(&any, "kept")?;
                     self.shared.tell(Told::Kept {
                         point: point.clone(),
                         of: None,
@@ -89,11 +90,7 @@ impl Engine {
                     None => {
                         let segment = self.shared.segment_written_once(any.clone())?;
                         let granted = self.shared.pools.place(&segment)?;
-                        match self
-                            .shared
-                            .pools
-                            .take(segment, SegmentKind::State, ordinal, &any)
-                        {
+                        match self.shared.take(segment, SegmentKind::State, ordinal, &any) {
                             Ok(place) => place,
                             Err(error) => {
                                 strays.push(granted);
@@ -148,6 +145,7 @@ impl Engine {
                 .map(|place| (place.name.clone(), place.at))
                 .collect()
         });
+        self.shared.kept_gone_before(&any, "kept")?;
         self.shared.tell(Told::Kept {
             point: point.clone(),
             of,

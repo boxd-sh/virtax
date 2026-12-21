@@ -3242,9 +3242,7 @@ fn taken(
     ordinal: u32,
 ) -> Result<PoolPlace, EngineError> {
     let (on, at) = (segment.on.clone(), segment.at);
-    let made = shared
-        .pools
-        .take(segment, kind, ordinal, &AnyLayer::Disk(layer.clone()));
+    let made = shared.take(segment, kind, ordinal, &AnyLayer::Disk(layer.clone()));
     if let Err(error) = &made {
         tracing::warn!(%layer, %on, at, %error, "a place granted to the layer was not made its own; it is given back");
         shared.tell(Told::GivenBack {
@@ -4337,6 +4335,10 @@ fn finish(shared: &Arc<Shared>, layer: &Arc<Layer>) -> Result<(), EngineError> {
     if let Some(of) = &of {
         layer.found_whole_at(of.clone());
     }
+    // Told only once its give-backs kept for a put have gone back, as a
+    // let-go and a drop wait: past the bound, the layer is finished again at
+    // its next look.
+    shared.kept_gone_before(&any, "whole")?;
     tracing::info!(layer = %layer.name, extents = extents.len(), end, places = of.as_ref().map(Vec::len), "a frozen layer is whole in the pool");
     shared.tell(Told::Whole { layer: any, of });
     layer.log().phase = Phase::Whole;
