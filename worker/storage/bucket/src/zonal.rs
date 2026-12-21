@@ -124,10 +124,6 @@ pub trait Bearer: Send + Sync + 'static {
     }
 }
 
-/// How long a read stream that has given what it was asked is waited on to
-/// end of itself.
-const DRAIN: Duration = Duration::from_millis(200);
-
 /// How long a call whose token was refused waits for a new one.
 const RENEWAL_WAIT: Duration = Duration::from_secs(2);
 
@@ -840,7 +836,7 @@ impl Inner {
             token.as_deref(),
             route.as_deref(),
         )?;
-        let (mut client, _busy) = self.reads.take();
+        let (mut client, busy) = self.reads.take();
         // The first answer within first_byte, each after within stall.
         let mut wait = self.settings.first_byte;
         let mut answers = tokio::time::timeout(wait, client.bidi_read_object(request))
@@ -889,10 +885,17 @@ impl Inner {
         // Read to the stream's end, which the store gives once it has
         // answered (this side asked once and closed its half), so that the
         // stream ends as the store ends it and not by a reset of ours: a
-        // server answers many resets on one connection by ending it. One the
-        // store does not end soon is let go as before.
-        let drained = tokio::time::Instant::now() + DRAIN.min(self.settings.stall);
-        while let Ok(Ok(Some(_))) = tokio::time::timeout_at(drained, answers.message()).await {}
+        // server answers many resets on one connection by ending it. Off the
+        // call's way, its place on the connection held till then: the answer
+        // goes at once. One the store does not end within a stall is let go.
+        let stall = self.settings.stall;
+        tokio::spawn(async move {
+            let _busy = busy;
+            let _ = tokio::time::timeout(stall, async {
+                while let Ok(Some(_)) = answers.message().await {}
+            })
+            .await;
+        });
         let described = described.ok_or_else(|| Status::unavailable("no description"))?;
         Ok((described, got))
     }

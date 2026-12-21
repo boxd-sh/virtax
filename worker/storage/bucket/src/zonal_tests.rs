@@ -2046,3 +2046,32 @@ fn a_slow_down_after_bytes_were_sent_is_a_cut_and_one_at_the_first_message_is_no
         "its first message refused"
     );
 }
+
+/// A read is answered once it has what it asked, not once its stream ends:
+/// the stream is read to its end off the call's way. Four reads of a store
+/// that ends each stream two seconds after its last answer take nothing
+/// like four times the wait.
+#[test]
+fn a_read_is_answered_before_its_stream_ends() {
+    let rig = rig_with(|switches| switches.read_ends_after = Some(Duration::from_secs(2)));
+    rig.put("p/a", &pattern(1, 4096), false);
+    let zonal = client_with(
+        &rig,
+        Settings {
+            stall: Duration::from_secs(3),
+            ..Settings::default()
+        },
+    );
+    let asked = Instant::now();
+    for _ in 0..4 {
+        let (read, found) =
+            wait(|done| zonal.read("p/a", 0, vec![0; 4096], soon(), done)).expect("read");
+        assert_eq!(found, Read::Bytes(4096));
+        assert!(read == pattern(1, 4096));
+    }
+    assert!(
+        asked.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        asked.elapsed()
+    );
+}
