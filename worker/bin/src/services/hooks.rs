@@ -2,7 +2,6 @@ use std::time::Duration;
 
 use anyhow::Context;
 use prost::Message;
-use tokio_stream::StreamExt;
 use virtax_init_proto::init;
 use virtax_vmm as vmm;
 
@@ -49,11 +48,11 @@ async fn asked(orders: &mut Orders, moment: init::Hook) -> anyhow::Result<init::
         let cx = tracing::Span::current().context();
         virtax_program::telemetry::propagate::inject_grpc(&cx, req.metadata_mut());
     }
-    let mut answer = orders.call(req).await?.into_inner();
-    let mut bytes = Vec::new();
-    while let Some(chunk) = answer.next().await {
-        bytes.extend(chunk?.bytes);
-    }
+    let answer = orders.call(req).await?.into_inner();
+    let bytes = crate::inside::gathered(answer, || {
+        String::from("init answered something that is no ToldAnswer")
+    })
+    .await?;
     init::ToldAnswer::decode(bytes.as_slice())
         .context("init answered something that is no ToldAnswer")
 }
