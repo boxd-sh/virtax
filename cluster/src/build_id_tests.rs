@@ -225,10 +225,11 @@ fn a_file_of_another_kind_under_the_sources_is_refused_in_words() {
 
 /// The features the cluster's sources are built with do not change how a
 /// change is applied, so the id need not count them:
-/// - `from-rest`, `rules-five` and `keeper-rig` only add functions, for the
-///   tests and tools (`put_again`, `into_rest`, `raised`) and the power-cut
-///   rig's seeded fault in the keeper: a build without the feature cannot
-///   call them, so no path a node applies by can;
+/// - `from-rest`, `rules-five`, `keeper-rig` and `rules-at` only add
+///   functions, for the tests and tools (`put_again`, `into_rest`, `raised`,
+///   `start_applying`) and the power-cut rig's seeded fault in the keeper: a
+///   build without the feature cannot call them, so no path a node applies
+///   by can;
 /// - `counted` and `telemetry` also swap an implementation, under
 ///   `cfg(not(..))`: counting reads and writes for the tests that hold them
 ///   against a no-op, tracing against none; neither changes what is
@@ -242,6 +243,7 @@ fn the_sources_name_only_features_that_do_not_change_how_a_change_is_applied() {
         "from-rest",
         "rules-five",
         "keeper-rig",
+        "rules-at",
         "counted",
         "telemetry",
     ];

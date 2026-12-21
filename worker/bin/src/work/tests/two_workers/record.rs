@@ -18,11 +18,18 @@ use super::*;
 /// places of the pool it names, in order.
 #[derive(Clone, Default)]
 pub(super) struct Journal(
-    Arc<Mutex<Vec<(u64, String, BTreeSet<u64>)>>>,
+    Arc<Mutex<Vec<Applied>>>,
     /// Places given back while their layer may still write them, found as
     /// each give-back is applied: what, the place, the layer.
-    Arc<Mutex<Vec<(String, u64, Option<String>)>>>,
+    Arc<Mutex<Vec<Wrong>>>,
 );
+
+/// A change applied: its log index, how it shows, the places it names.
+type Applied = (u64, String, BTreeSet<u64>);
+
+/// Something the record and the pool disagree on: what, the place, and the
+/// layer.
+pub(super) type Wrong = (String, u64, Option<String>);
 
 /// The disk layer and the places of the pool a give-back names, if `change`
 /// is one.
@@ -79,6 +86,14 @@ impl Journal {
     /// Keeps every change `control` applies from now on.
     pub(super) fn keep(control: &Nodes, pool: &Path, stop: &CancellationToken) -> Self {
         let journal = Self::default();
+        journal.follow(control, pool, stop);
+        journal
+    }
+
+    /// Keeps every change `control`, the control node started again, applies
+    /// from now on, after what its run before applied.
+    pub(super) fn follow(&self, control: &Nodes, pool: &Path, stop: &CancellationToken) {
+        let journal = self;
         let (pool, nodes) = (pool.to_owned(), control.repository().clone());
         let mut agreed = control
             .repository()
@@ -91,6 +106,11 @@ impl Journal {
                     () = stop.cancelled() => return,
                     next = agreed.recv() => match next {
                         Ok(applied) => {
+                            // A control node started again may apply again
+                            // what it applied before it stopped.
+                            if kept.0.lock().unwrap().last().is_some_and(|(at, _, _)| *at >= applied.at.0) {
+                                continue;
+                            }
                             let shown = format!("{:?}", applied.change.change);
                             let places = places_named(&applied.change, &shown);
                             kept.0.lock().unwrap().push((applied.at.0, shown, places));
@@ -110,11 +130,10 @@ impl Journal {
                 }
             }
         });
-        journal
     }
 
     /// The places given back while their layer could still write them.
-    pub(super) fn freed_while_written(&self) -> Vec<(String, u64, Option<String>)> {
+    pub(super) fn freed_while_written(&self) -> Vec<Wrong> {
         self.1.lock().unwrap().clone()
     }
 
@@ -155,55 +174,66 @@ fn shorten(change: &str) -> String {
 }
 
 /// Of the places `given` back for disk layer `layer`, as the record stands
-/// just after: each that holds a segment of the layer's log at or after the
-/// oldest the record still holds for it, while the layer is a volume's live
-/// one: its writer may still write there, and the place may be granted
-/// again.
+/// just after: each that holds a segment of the layer's log past every one
+/// the worker it is open on still holds, while the layer is a volume's live
+/// one: the segment its writer writes. An older segment is freed once
+/// nothing reads it, in whatever order its blocks die; that none was freed
+/// while it was still read, the read-backs through each worker the volume
+/// moves to, which reads it from the pool, show.
 fn freed_while_written(
     pool: &Path,
     agreed: &virtax_cluster::state::State,
     layer: &str,
     given: &[u64],
 ) -> Vec<(u64, String)> {
-    let live = agreed
+    let Some(open) = agreed
         .table::<virtax_cluster::state::Volumes>()
         .in_order()
-        .any(|volume| {
+        .find(|volume| {
             volume
                 .chain
                 .last()
                 .is_some_and(|top| top.is() == Is::Live && top.layer == layer)
-        });
-    if !live {
+        })
+        .map(|volume| volume.open.clone())
+    else {
         return Vec::new();
-    }
+    };
     let Ok(pool) = std::fs::File::open(pool) else {
         return Vec::new();
     };
-    let oldest = agreed
+    let held: Vec<(u64, SegmentHeader)> = agreed
         .segments()
         .iter()
         .filter(|segment| {
             segment.on == "p0"
-                && matches!(&segment.r#use, Some(Use::Held(held)) if disk_name(held.layer.as_ref()) == Some(layer))
+                && matches!(&segment.r#use, Some(Use::Held(held))
+                    if disk_name(held.layer.as_ref()) == Some(layer)
+                        && open.as_deref() == Some(held.by.as_str()))
         })
-        .filter_map(|segment| header(&pool, segment.at))
-        .filter(|found| found.kind == SegmentKind::Log && found.layer == layer)
-        .map(|found| found.ordinal)
-        .min();
+        .filter_map(|segment| Some((segment.at, header(&pool, segment.at)?)))
+        .filter(|(_, found)| found.kind == SegmentKind::Log && found.layer == layer)
+        .collect();
+    let newest = held.iter().map(|(_, found)| found.ordinal).max();
+    let shown: Vec<String> = held
+        .iter()
+        .map(|(at, found)| format!("log {} at {at} by {}", found.ordinal, found.node))
+        .collect();
     given
         .iter()
         .filter_map(|at| {
             let found = header(&pool, *at)?;
             (found.kind == SegmentKind::Log
                 && found.layer == layer
-                && oldest.is_none_or(|oldest| found.ordinal >= oldest))
+                && newest.is_none_or(|newest| found.ordinal > newest))
             .then(|| {
                 (
                     *at,
                     format!(
-                        "it holds log segment {} of the live layer, whose oldest held is {oldest:?}",
-                        found.ordinal
+                        "it holds log segment {} of the live layer (written by {}), past every one the worker it is open on still holds ({newest:?}), the one it writes; held then: {}",
+                        found.ordinal,
+                        found.node,
+                        shown.join(", ")
                     ),
                 )
             })
@@ -255,9 +285,6 @@ fn shown(header: Option<&SegmentHeader>) -> String {
 }
 
 impl Bench {
-    /// Checks the record against the pool after `step`, `moved_away`
-    /// naming each volume moved between workers: panics with what a reader
-    /// needs on the first thing wrong.
     /// Says `what` went wrong, with what the record and the pool disagree
     /// on now, and every change of the record naming each place: all a
     /// reader needs, from this one run.
@@ -300,6 +327,9 @@ impl Bench {
         said
     }
 
+    /// Checks the record against the pool after `step`, `moved_away`
+    /// naming each volume moved between workers: panics with what a reader
+    /// needs on the first thing wrong.
     pub(super) fn check(&self, step: &str, moved_away: &[&str]) {
         // The pool is written while it is read, after the record: a place
         // granted and written between the two reads looks free with the
@@ -331,7 +361,7 @@ impl Bench {
 
     /// Everything the record and the pool disagree on: what, the place, and
     /// the layer.
-    fn wrongs(&self, moved_away: &[&str]) -> Vec<(String, u64, Option<String>)> {
+    fn wrongs(&self, moved_away: &[&str]) -> Vec<Wrong> {
         let agreed = self.agreed();
         let pool = std::fs::File::open(&self.pool).expect("the pool file");
         let headers: BTreeMap<u64, SegmentHeader> = (0..POOL / SEGMENT)
@@ -383,43 +413,26 @@ impl Bench {
             else {
                 continue;
             };
-            // The live layer's log, by the places the record holds for it:
-            // its ordinals with no gap.
-            let held: BTreeMap<u32, u64> = listed
+            // The live layer's log, by the places the record holds for it by
+            // the worker it is open on. Its older segments are freed as
+            // nothing reads them any more, in whatever order, but the one its
+            // writer writes, the newest, stays held: no free place holds a
+            // segment of the log past the newest held.
+            let newest = listed
                 .iter()
-                .filter(|(_, segment)| matches!(&segment.r#use, Some(Use::Held(held)) if disk_name(held.layer.as_ref()) == Some(live.as_str())))
+                .filter(|(_, segment)| {
+                    matches!(&segment.r#use, Some(Use::Held(held))
+                    if disk_name(held.layer.as_ref()) == Some(live.as_str())
+                        && volume.open.as_deref() == Some(held.by.as_str()))
+                })
                 .filter_map(|(at, _)| {
                     headers
                         .get(at)
                         .filter(|found| found.kind == SegmentKind::Log && found.layer == live)
-                        .map(|found| (found.ordinal, *at))
+                        .map(|found| found.ordinal)
                 })
-                .collect();
-            if let (Some(first), Some(last)) = (held.keys().next(), held.keys().last()) {
-                for ordinal in *first..=*last {
-                    if !held.contains_key(&ordinal) {
-                        let elsewhere = headers.iter().find(|(_, found)| {
-                            found.layer == live
-                                && found.kind == SegmentKind::Log
-                                && found.ordinal == ordinal
-                        });
-                        let at = elsewhere.map_or(0, |(at, _)| *at);
-                        wrong.push((
-                            format!(
-                                "live layer {live} of {} holds log segments {first} to {last}, and no place the record holds for it is segment {ordinal}{}",
-                                volume.name,
-                                elsewhere.map_or_else(String::new, |(at, _)| format!(
-                                    " (p0 at {at} has its header, and is {})",
-                                    listed.get(at).map_or_else(|| String::from("free"), said)
-                                ))
-                            ),
-                            at,
-                            Some(live.clone()),
-                        ));
-                    }
-                }
-                // No free place holds a segment of the live layer's log at or
-                // after the oldest it holds: one would be written again.
+                .max();
+            if let Some(newest) = newest {
                 for (at, found) in &headers {
                     let free = listed
                         .get(at)
@@ -427,13 +440,12 @@ impl Bench {
                     if free
                         && found.layer == live
                         && found.kind == SegmentKind::Log
-                        && found.ordinal >= *first
-                        && !held.contains_key(&found.ordinal)
+                        && found.ordinal > newest
                     {
                         wrong.push((
                             format!(
-                                "p0 at {at} is free in the record, and holds log segment {} of live layer {live} of {}, whose oldest held is {first}",
-                                found.ordinal, volume.name
+                                "p0 at {at} is free in the record, and holds log segment {} of live layer {live} of {}, past the newest {:?} holds ({newest})",
+                                found.ordinal, volume.name, volume.open
                             ),
                             *at,
                             Some(live.clone()),

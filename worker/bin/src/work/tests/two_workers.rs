@@ -47,6 +47,10 @@ struct Side {
     processes: Arc<FakeProcesses>,
     storage: Option<Serving>,
     worker: Option<Running>,
+    /// Holds one pass of its program when a switch to it arms it.
+    hold: Arc<slowed::Hold>,
+    /// Every worker's hold, by name: what a switch from this worker arms.
+    holds: Arc<slowed::Holds>,
 }
 
 /// The control node and two workers.
@@ -58,6 +62,13 @@ struct Bench {
     journal: Journal,
     common: Common,
     control: Arc<Nodes>,
+    /// Where the control node keeps its state and is reached, and what
+    /// serves it: it can be started again on another build.
+    control_keep: PathBuf,
+    control_at: Ipv4Addr,
+    control_serving: ControlServing,
+    /// Every worker's hold of one pass, armed by a switch.
+    holds: Arc<slowed::Holds>,
     sides: [Side; 2],
     stop: CancellationToken,
     _logs: tracing::dispatcher::DefaultGuard,
@@ -70,8 +81,65 @@ fn addresses(place: u8) -> [Ipv4Addr; 3] {
     [0, 1, 2].map(|n| Ipv4Addr::new(127, b, c, 200 + 3 * place + n))
 }
 
+/// What serves the control node: it ends once `served` returns.
+struct ControlServing {
+    stop: CancellationToken,
+    served: tokio::task::JoinHandle<()>,
+}
+
+/// Serves control node `control` at `at` until `stop`.
+fn serve_control(control: &Nodes, at: Ipv4Addr, stop: CancellationToken) -> ControlServing {
+    let replica = tokio::spawn(virtax_program::serve_tcp(
+        tonic::transport::Server::builder().add_service(control.replica()),
+        SocketAddr::new(IpAddr::V4(at), ports::REPLICA),
+        stop.clone(),
+    ));
+    let nodes = tokio::spawn(virtax_program::serve_tcp(
+        tonic::transport::Server::builder().add_service(control.nodes()),
+        SocketAddr::new(IpAddr::V4(at), ports::NODES),
+        stop.clone(),
+    ));
+    ControlServing {
+        stop,
+        served: tokio::spawn(async move {
+            let _ = replica.await;
+            let _ = nodes.await;
+        }),
+    }
+}
+
+/// Starts the control node on `keep`, as a node of a build that applies
+/// `applies` (this build's when none), and waits until it leads.
+async fn start_control(
+    common: &Common,
+    keep: &Path,
+    at: Ipv4Addr,
+    applies: Option<cluster::Applies>,
+    stop: &CancellationToken,
+) -> (Arc<Nodes>, ControlServing) {
+    let node = Node::Control(common.controls[0].clone());
+    let control = Arc::new(match applies {
+        Some(applies) => Nodes::start_applying(node, common.clone(), keep, applies)
+            .await
+            .unwrap(),
+        None => Nodes::start(node, common.clone(), keep).await.unwrap(),
+    });
+    let serving = serve_control(&control, at, stop.child_token());
+    tokio::time::timeout(PATIENCE, async {
+        while control.leader().is_none() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the control node leads");
+    (control, serving)
+}
+
 impl Bench {
-    async fn up(place: u8) -> Self {
+    /// The bench at `place`, its control node of a build that applies
+    /// `applies` (this build's when none): a new cluster is raised to the
+    /// newest it applies.
+    async fn up(place: u8, applies: Option<cluster::Applies>) -> Self {
         let logs = tracing::dispatcher::set_default(logs());
         // The bench's local stores share a host whose disk may be smaller
         // than a worker's usual reserve.
@@ -83,27 +151,14 @@ impl Bench {
         ))
         .unwrap();
         let stop = CancellationToken::new();
-        let control = Arc::new(
-            Nodes::start(
-                Node::Control(common.controls[0].clone()),
-                common.clone(),
-                &directory.path().join("ctl-0"),
-            )
-            .await
-            .unwrap(),
-        );
-        serve_cluster(&control, control_at, true, &stop);
-        tokio::time::timeout(PATIENCE, async {
-            while control.leader().is_none() {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        })
-        .await
-        .expect("the control node leads");
+        let control_keep = directory.path().join("ctl-0");
+        let (control, control_serving) =
+            start_control(&common, &control_keep, control_at, applies, &stop).await;
         let pool = directory.path().join("pool");
         // One host: what a vmm of either worker saves, a vmm of the other
         // takes.
         let states = Arc::new(States::default());
+        let holds = Arc::<slowed::Holds>::default();
         let mut sides = Vec::new();
         for (index, at) in [w0, w1].into_iter().enumerate() {
             sides.push(
@@ -111,11 +166,14 @@ impl Bench {
                     &format!("worker-{index}"),
                     at,
                     &directory.path().join(format!("worker-{index}")),
-                    &pool,
-                    &states,
-                    &common,
-                    &control,
-                    &stop,
+                    Around {
+                        pool: &pool,
+                        states: &states,
+                        common: &common,
+                        control: &control,
+                        holds: &holds,
+                        stop: &stop,
+                    },
                 )
                 .await,
             );
@@ -128,6 +186,10 @@ impl Bench {
             journal,
             common,
             control,
+            control_keep,
+            control_at,
+            control_serving,
+            holds,
             sides,
             stop,
             _logs: logs,
@@ -138,11 +200,25 @@ impl Bench {
                     name: side.name.clone(),
                     at: side.at.to_string(),
                     kind: cluster::NodeKind::Worker as i32,
+                    // The workers are of this build: only the control
+                    // node's may be older.
                     applies: Some(virtax_cluster::APPLIES),
                     has: Some(virtax_machine::proto::Has {
                         architecture: virtax_machine::proto::Architecture::X8664 as i32,
                         interrupt_controllers: Vec::new(),
                     }),
+                }))
+                .await;
+        }
+        // Each worker says its build, as its program does when it starts: a
+        // raise waits for every member to have said that it can apply it.
+        for side in &bench.sides {
+            bench
+                .propose(cluster::change::Change::Built(cluster::Built {
+                    node: side.name.clone(),
+                    build: virtax_cluster::BUILD.to_owned(),
+                    applies: Some(virtax_cluster::APPLIES),
+                    size: None,
                 }))
                 .await;
         }
@@ -297,6 +373,65 @@ impl Bench {
         .map(drop)
     }
 
+    /// Stops the control node and starts it again on its keep, of this
+    /// build, as a roll of the control nodes does before a raise: the
+    /// workers reach it again where they did.
+    async fn restart_control(&mut self) {
+        self.control.stop().await;
+        let serving = std::mem::replace(
+            &mut self.control_serving,
+            ControlServing {
+                stop: CancellationToken::new(),
+                served: tokio::spawn(async {}),
+            },
+        );
+        serving.stop.cancel();
+        let _ = serving.served.await;
+        let (control, serving) = start_control(
+            &self.common,
+            &self.control_keep,
+            self.control_at,
+            None,
+            &self.stop,
+        )
+        .await;
+        self.journal.follow(&control, &self.pool, &self.stop);
+        self.control = control;
+        self.control_serving = serving;
+    }
+
+    /// Raises the cluster's rules to `to` and waits until they are agreed.
+    async fn raise(&self, to: u32) {
+        if let Err(why) = self
+            .try_propose(cluster::change::Change::RaiseRules(cluster::RaiseRules {
+                to,
+            }))
+            .await
+        {
+            let members: Vec<String> = self
+                .agreed()
+                .table::<virtax_cluster::state::Members>()
+                .in_order()
+                .map(|member| {
+                    format!(
+                        "{:?}: {:?} applies {:?}",
+                        member.node,
+                        member.health(),
+                        member.applies
+                    )
+                })
+                .collect();
+            panic!("the raise to {to} is refused: {why}; the members: {members:?}");
+        }
+        let raised = tokio::time::timeout(PATIENCE, async {
+            while virtax_cluster::rules_of(&self.agreed()) < to {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(raised.is_ok(), "the rules are raised to {to}");
+    }
+
     /// Stops side `side`'s worker program and starts it again, as a restart
     /// of its process does: its vmms and its storage server go on.
     async fn restart_worker(&mut self, side: usize) {
@@ -325,17 +460,27 @@ impl Bench {
     }
 }
 
+/// What both workers of a bench share as they come up.
+#[derive(Clone, Copy)]
+struct Around<'a> {
+    pool: &'a Path,
+    states: &'a Arc<States>,
+    common: &'a Common,
+    control: &'a Nodes,
+    holds: &'a Arc<slowed::Holds>,
+    stop: &'a CancellationToken,
+}
+
 impl Side {
-    async fn up(
-        name: &str,
-        at: Ipv4Addr,
-        directory: &Path,
-        pool: &Path,
-        states: &Arc<States>,
-        common: &Common,
-        control: &Nodes,
-        stop: &CancellationToken,
-    ) -> Self {
+    async fn up(name: &str, at: Ipv4Addr, directory: &Path, around: Around<'_>) -> Self {
+        let Around {
+            pool,
+            states,
+            common,
+            control,
+            holds,
+            stop,
+        } = around;
         std::fs::create_dir_all(directory).unwrap();
         std::fs::write(
             directory.join("storage.toml"),
@@ -388,6 +533,8 @@ impl Side {
             processes,
             storage: Some(storage),
             worker: None,
+            hold: holds.of(name),
+            holds: Arc::clone(holds),
         };
         side.start_worker(common, stop);
         side
@@ -399,15 +546,33 @@ impl Side {
         let stop = bench_stop.child_token();
         let (peers, asked) = crate::peers::peers();
         let proof = virtax_cluster::proof::NodeProof::new(common.node_key.as_ref());
+        // Its peers and its reach, as its program serves them: the worker a
+        // machine moved from asks this one whether it runs it.
+        let (sockets, landing, runs) = (
+            Sockets::default(),
+            crate::work::Landing::default(),
+            crate::work::runs::Runs::default(),
+        );
         tokio::spawn(virtax_program::serve_tcp(
-            tonic::transport::Server::builder().add_service(
-                crate::proto::workers_server::WorkersServer::with_interceptor(peers, proof.check()),
-            ),
+            tonic::transport::Server::builder()
+                .add_service(
+                    crate::proto::workers_server::WorkersServer::with_interceptor(
+                        peers,
+                        proof.check(),
+                    ),
+                )
+                .add_service(crate::reach::reach(
+                    sockets.clone(),
+                    landing.clone(),
+                    runs.clone(),
+                    proof.check(),
+                )),
             SocketAddr::new(IpAddr::V4(self.at), ports::WORKERS),
             stop.clone(),
         ));
         let program_stop = stop;
         let directory = self.directory.clone();
+        let (hold, holds) = (Arc::clone(&self.hold), Arc::clone(&self.holds));
         let (real, memories, processes, name) = (
             Arc::clone(&self.real),
             self.memories.clone(),
@@ -425,7 +590,7 @@ impl Side {
             let stop = stop.clone();
             async move {
                 let pools = virtax_storage::Config::load(&directory.join("storage.toml"))?.pools;
-                let slowed = Arc::new(slowed::Slowed(real, SLOW_PASS));
+                let slowed = Arc::new(slowed::Slowed(real, SLOW_PASS, hold, holds));
                 let worker = Worker::new(Parts {
                     cluster: Arc::clone(&slowed),
                     link: Link::open(directory.join("link.sock"), slowed),
@@ -439,7 +604,7 @@ impl Side {
                         taps: "vx".into(),
                     },
                     spare: 1,
-                    sockets: Sockets::default(),
+                    sockets,
                     maker: Some(Arc::new(crate::maker::Images {
                         node: name.as_str().into(),
                         pools: virtax_images::open_pools(&pools)?,
@@ -449,7 +614,9 @@ impl Side {
                     network: None,
                     nets: nets(),
                 })?
-                .answering(asked);
+                .answering(asked)
+                .with_landing(landing)
+                .with_runs(runs);
                 worker.work(stop).await
             }
         });
@@ -488,12 +655,16 @@ struct Asked {
     end: bool,
 }
 
+/// A read back: the worker it was read from, and each slot that did not
+/// hold its last write (slot, written, held).
+type ReadBack = (String, Vec<(u64, u64, u64)>);
+
 /// What a guest says back.
 #[derive(Default)]
 struct Said {
     /// Each read back: the worker it was read from and the slots that did
     /// not hold their last write (slot, written, held).
-    read_back: Vec<(String, Vec<(u64, u64, u64)>)>,
+    read_back: Vec<ReadBack>,
     /// The writes answered so far.
     answered: u64,
     /// Every session in order: the worker, and the writes answered when it
@@ -654,7 +825,8 @@ impl Writing {
         self.asked.lock().unwrap().read_back = true;
         let read = tokio::time::timeout(PATIENCE, async {
             loop {
-                if let Some(done) = self.said.lock().unwrap().read_back.get(before).cloned() {
+                let done = self.said.lock().unwrap().read_back.get(before).cloned();
+                if let Some(done) = done {
                     return Some(done);
                 }
                 if self.failed().is_err() {
@@ -765,6 +937,14 @@ struct Scenario {
     /// The move that is undone: worker-1 cannot run the machine, and it is
     /// brought back to worker-0, which writes on.
     undone: Option<usize>,
+    /// The move before which the cluster's rules are raised: it starts at
+    /// rules 8, its control node of a build that applies no newer, and that
+    /// node is started again on this build just before the raise.
+    raised: Option<usize>,
+    /// Whether, at each move, a pass of the worker it moves to is held
+    /// after it took its state until the switch is agreed: that pass then
+    /// decides from a state from before the switch, every time.
+    held: bool,
 }
 
 /// Runs `scenario`: a machine whose disk is written all along moves between
@@ -780,8 +960,18 @@ async fn run(scenario: Scenario) {
         tag,
         moves,
         undone,
+        raised,
+        held,
     } = scenario;
-    let bench = Bench::up(place).await;
+    let older = raised.map(|_| cluster::Applies { from: 5, to: 8 });
+    let mut bench = Bench::up(place, older).await;
+    if let Some(older) = older {
+        assert_eq!(
+            virtax_cluster::rules_of(&bench.agreed()),
+            older.to,
+            "the cluster starts at the rules its control node's build applies"
+        );
+    }
     tracing::info!(
         rules = virtax_cluster::rules_of(&bench.agreed()),
         tag,
@@ -805,12 +995,33 @@ async fn run(scenario: Scenario) {
         } else {
             "worker-0"
         };
+        if raised == Some(n) {
+            bench.restart_control().await;
+            bench.raise(virtax_cluster::APPLIES.to).await;
+            bench.check("the raise", &[&moved_disk]);
+            bench.ok("the read back after the raise", writing.read_back().await);
+            tracing::info!(
+                to = virtax_cluster::APPLIES.to,
+                "the bench's cluster is raised"
+            );
+        }
         let undoes = undone == Some(n);
         if undoes {
-            bench.sides[1]
-                .processes
-                .starts
+            // Worker-1's vmm built ahead refuses the machine's state, and the
+            // vmm that would take it instead refuses to start it: worker-1
+            // says it does not run it, and worker-0 asks it back.
+            let starts = &bench.sides[1].processes.starts;
+            starts
                 .unfit
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            starts
+                .refusing
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        if held {
+            bench
+                .holds
+                .armed
                 .store(true, std::sync::atomic::Ordering::SeqCst);
         }
         if let Err(why) = bench.move_to(&moved, to).await {
@@ -837,10 +1048,12 @@ async fn run(scenario: Scenario) {
                     bench.placed(&moved)
                 ));
             }
-            bench.sides[1]
-                .processes
-                .starts
+            let starts = &bench.sides[1].processes.starts;
+            starts
                 .unfit
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            starts
+                .refusing
                 .store(false, std::sync::atomic::Ordering::SeqCst);
         }
         bench.until_on(&moved, ends_on, model::Phase::Running).await;
@@ -861,6 +1074,18 @@ async fn run(scenario: Scenario) {
         );
         bench.check(&format!("the writes after {step}"), &[&moved_disk]);
         tracing::info!(step, answered = writing.answered(), "a bench step is done");
+    }
+    if held {
+        let held_over = bench.holds.over.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            held_over > 0,
+            "no move held a pass of the worker it moved to over its switch: the case is not tried"
+        );
+        tracing::info!(
+            held_over,
+            moves,
+            "moves whose switch was agreed while the pass of the worker it moved to was held"
+        );
     }
     let said = writing.end();
     let pressed = pressure.end();
@@ -895,7 +1120,6 @@ async fn run(scenario: Scenario) {
             disk: moved_disk.clone(),
         }))
         .await;
-    let mut bench = bench;
     for side in 0..2 {
         bench.restart_worker(side).await;
     }
@@ -921,6 +1145,8 @@ async fn a_disk_written_all_along_moves_six_times_and_the_record_holds_what_it_w
         tag: "a",
         moves: 6,
         undone: None,
+        raised: None,
+        held: false,
     })
     .await;
 }
@@ -932,6 +1158,39 @@ async fn a_move_undone_takes_the_machine_back_and_its_writes_go_on_with_their_pl
         tag: "c",
         moves: 5,
         undone: Some(2),
+        raised: None,
+        held: false,
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disk_written_all_along_moves_through_a_raise_of_the_rules_and_the_record_holds_what_it_writes()
+ {
+    run(Scenario {
+        place: 6,
+        tag: "b",
+        moves: 6,
+        undone: None,
+        raised: Some(2),
+        held: false,
+    })
+    .await;
+}
+
+/// As the first, with a pass of the worker each move goes to held, after it
+/// took its state, until the switch is agreed: the case a busy worker meets
+/// by chance, every time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disk_moved_while_its_destination_decides_from_before_each_switch_keeps_the_record_whole()
+{
+    run(Scenario {
+        place: 8,
+        tag: "h",
+        moves: 4,
+        undone: None,
+        raised: None,
+        held: true,
     })
     .await;
 }
@@ -952,8 +1211,88 @@ mod slowed {
     /// after it takes the state it decides from, as a busy worker's pass is (one
     /// with many machines, on a loaded host): a change of the record, a switch
     /// among them, can land while the pass decides from a state from before it.
-    /// The worker's program sees no other difference.
-    pub(super) struct Slowed(pub(super) Arc<Real>, pub(super) Duration);
+    /// The worker's program sees no other difference. One pass is held
+    /// until the bench lets it go, when it arms the worker's [`Hold`].
+    pub(super) struct Slowed(
+        pub(super) Arc<Real>,
+        pub(super) Duration,
+        pub(super) Arc<Hold>,
+        pub(super) Arc<Holds>,
+    );
+
+    /// A hold of one pass of a worker, after it took the state it decides
+    /// from: armed, the next pass waits until the bench lets it go, or
+    /// [`PATIENCE`] has passed.
+    #[derive(Default)]
+    pub(super) struct Hold(Mutex<Option<Held>>);
+
+    /// One armed hold: whether a pass reached it, and its release.
+    #[derive(Clone, Default)]
+    pub(super) struct Held {
+        pub(super) reached: CancellationToken,
+        pub(super) released: CancellationToken,
+    }
+
+    /// Every worker's hold, by name, and whether the next switch arms the
+    /// hold of the worker it goes to: how many switches were agreed while a
+    /// pass of that worker was held, after it took its state.
+    #[derive(Default)]
+    pub(super) struct Holds {
+        by: Mutex<BTreeMap<String, Arc<Hold>>>,
+        pub(super) armed: std::sync::atomic::AtomicBool,
+        pub(super) over: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Holds {
+        /// The hold of worker `name`.
+        pub(super) fn of(&self, name: &str) -> Arc<Hold> {
+            Arc::clone(self.by.lock().unwrap().entry(name.to_owned()).or_default())
+        }
+
+        /// Proposes `switch` through `switching`: when armed, once a pass of
+        /// the worker it goes to has taken its state and is held there, and
+        /// that pass is let go only once the switch is answered.
+        async fn around<T, E>(
+            &self,
+            switch: &Switch,
+            switching: impl Future<Output = Result<T, E>>,
+        ) -> Result<T, E> {
+            if !self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                return switching.await;
+            }
+            let held = self.of(&switch.to.0).arm();
+            let reached = tokio::time::timeout(Duration::from_secs(2), held.reached.cancelled())
+                .await
+                .is_ok();
+            let answered = switching.await;
+            let over = reached && answered.is_ok();
+            if over {
+                self.over.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            held.released.cancel();
+            tracing::info!(machine = %switch.machine, to = %switch.to, reached, over, "a switch was answered while a pass of the worker it goes to was held");
+            answered
+        }
+    }
+
+    impl Hold {
+        /// Arms the hold for the worker's next pass.
+        pub(super) fn arm(&self) -> Held {
+            let held = Held::default();
+            *self.0.lock().unwrap() = Some(held.clone());
+            held
+        }
+
+        /// Holds this pass if the hold is armed, and disarms it.
+        async fn pass(&self) -> bool {
+            let Some(held) = self.0.lock().unwrap().take() else {
+                return false;
+            };
+            held.reached.cancel();
+            let _ = tokio::time::timeout(PATIENCE, held.released.cancelled()).await;
+            true
+        }
+    }
 
     impl crate::cluster::Cluster for Slowed {
         fn node(&self) -> &NodeName {
@@ -1078,12 +1417,9 @@ mod slowed {
             self.0.decide_placing(change, machine)
         }
 
-        fn switch(
-            &self,
-            switch: Switch,
-            by: std::time::Instant,
-        ) -> impl Future<Output = Result<u64, Unswitched>> + Send {
-            self.0.switch(switch, by)
+        async fn switch(&self, switch: Switch, by: std::time::Instant) -> Result<u64, Unswitched> {
+            let shown = switch.clone();
+            self.3.around(&shown, self.0.switch(switch, by)).await
         }
 
         fn grant(&self, layer: &AnyLayer) -> impl Future<Output = Result<Placed, Refused>> + Send {
@@ -1183,13 +1519,13 @@ mod slowed {
             self.0.triggered(of, through)
         }
 
-        fn keep_triggers(
+        async fn keep_triggers(
             &self,
             through: u64,
             relevant: &(dyn Fn(&crate::triggers::Subject) -> bool + Sync),
-        ) -> impl Future<Output = ()> + Send {
-            async move {
-                self.0.keep_triggers(through, relevant).await;
+        ) {
+            self.0.keep_triggers(through, relevant).await;
+            if !self.2.pass().await {
                 tokio::time::sleep(self.1).await;
             }
         }

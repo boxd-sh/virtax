@@ -2005,6 +2005,10 @@ const DEV_ONLY_FEATURES: &[(&str, &str)] = &[
         "keeper-rig",
         "the keeper reached from outside the crate, by the power-cut rig and kept_state alone",
     ),
+    (
+        "rules-at",
+        "a control node started as one of a build that applies older rules, by the two-worker bench",
+    ),
 ];
 
 /// The features of this crate a build may turn on, each with the build
