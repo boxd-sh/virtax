@@ -202,7 +202,15 @@ impl Inner {
             token,
         )?;
         taken.sent();
-        let moved = self.reads.take().0.move_object(request).await?.into_inner();
+        let moved = match self.reads.take().0.move_object(request).await {
+            Ok(moved) => moved.into_inner(),
+            // The scratch is not there: another process's sweep took it.
+            // The key is untouched; asked again, the scratch is made again.
+            Err(status) if status.code() == Code::NotFound => {
+                return Err(TryError::ScratchGone(status));
+            }
+            Err(status) => return Err(status.into()),
+        };
         Tag::described(&moved)
             .ok_or_else(|| Status::unavailable("a move answered with no crc32c").into())
     }

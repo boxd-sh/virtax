@@ -30,7 +30,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use prost::Message;
 use tokio::net::TcpListener;
@@ -189,6 +189,8 @@ struct Object {
     /// Its size as a unary read of its metadata gives it while it is not
     /// finalized: as of its writer's last close, or none.
     closed: Option<usize>,
+    /// When it was last made, flushed or moved: its listing's update time.
+    updated: SystemTime,
 }
 
 /// What the store counts against a window.
@@ -598,6 +600,51 @@ impl Zonal {
             .map(|object| object.kept.clone())
     }
 
+    /// Makes `key` look last updated `ago` before now, as an object a
+    /// stopped process left long since.
+    pub fn age(&self, key: &str, ago: Duration) {
+        if let Some(object) = locked(&self.state).objects.get_mut(key) {
+            object.updated = SystemTime::now() - ago;
+        }
+    }
+
+    /// For tests only: keeps `data` as the object `key` at once, as another
+    /// writer's whole write would, finalized, under a new generation; a
+    /// stream open on what was there is broken. Counted against no limit.
+    pub fn put(&self, key: &str, data: &[u8]) {
+        let mut state = locked(&self.state);
+        state.generation += 1;
+        let generation = 1_797_776_800_000_000 + state.generation;
+        if let Some(owner) = state.objects.get(key).and_then(|object| object.owner) {
+            state.orphaned.insert(owner);
+        }
+        let object = Object {
+            kept: Kept {
+                generation,
+                data: data.to_vec(),
+                finalized: true,
+            },
+            flushed: data.len(),
+            owner: None,
+            closed: Some(data.len()),
+            updated: SystemTime::now(),
+        };
+        state.objects.insert(key.to_owned(), object);
+        state.landed(key, "put", generation, data.len());
+    }
+
+    /// For tests only: deletes the object `key` at once, as a delete
+    /// already done; a stream open on it is broken. Counted against no limit.
+    pub fn delete_now(&self, key: &str) {
+        let mut state = locked(&self.state);
+        if let Some(object) = state.objects.remove(key) {
+            if let Some(owner) = object.owner {
+                state.orphaned.insert(owner);
+            }
+            state.landed(key, "delete", object.kept.generation, 0);
+        }
+    }
+
     /// The keys there, in order.
     #[must_use]
     pub fn keys(&self) -> Vec<String> {
@@ -684,6 +731,7 @@ impl Zonal {
         moved.kept.generation = 1_797_776_800_000_000 + state.generation;
         moved.owner = None;
         moved.closed = Some(moved.kept.data.len());
+        moved.updated = SystemTime::now();
         let answer = resource(&to, &moved.kept);
         let (generation, size) = (moved.kept.generation, moved.kept.data.len());
         state.objects.insert(to.clone(), moved);
@@ -750,6 +798,7 @@ impl Zonal {
                         flushed: 0,
                         owner: Some(id),
                         closed: None,
+                        updated: SystemTime::now(),
                     },
                 );
                 state.landed(&key, "create", generation, 0);
@@ -920,6 +969,7 @@ impl Zonal {
         if lands {
             object.kept.data.append(&mut writing.buffer);
             object.flushed = object.kept.data.len();
+            object.updated = SystemTime::now();
         }
         let (generation, size) = (object.kept.generation, object.flushed);
         if message.finish_write {
@@ -1275,6 +1325,7 @@ impl Storage for Zonal {
                 // As seen through its listings: an object not finalized lists
                 // as empty.
                 let mut listed = resource(key, &object.kept);
+                listed.update_time = Some(prost_types::Timestamp::from(object.updated));
                 if !object.kept.finalized {
                     listed.size = 0;
                 }

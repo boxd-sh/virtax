@@ -16,7 +16,7 @@ use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use tokio::runtime::{Handle, Runtime};
 use tonic::{Code, Status};
@@ -206,16 +206,16 @@ enum Ended {
 const SAID_AT_MOST: usize = 200;
 
 fn said(status: &Status) -> String {
-    let message = status.message();
-    let said = match message.char_indices().nth(SAID_AT_MOST) {
-        None => format!("{:?}: {message}", status.code()),
-        Some((cut, _)) => format!("{:?}: {}…", status.code(), &message[..cut]),
-    };
     // A transport's own error says its reason and a GOAWAY's debug data
-    // only in its source.
-    match sources(status) {
-        Some(sources) => format!("{said} ({sources})"),
-        None => said,
+    // only in its source; that data is the server's to choose, so the
+    // whole is held to the cap, not the message alone.
+    let whole = match sources(status) {
+        Some(sources) => format!("{:?}: {} ({sources})", status.code(), status.message()),
+        None => format!("{:?}: {}", status.code(), status.message()),
+    };
+    match whole.char_indices().nth(SAID_AT_MOST) {
+        None => whole,
+        Some((cut, _)) => format!("{}…", &whole[..cut]),
     }
 }
 
@@ -315,12 +315,20 @@ impl Inner {
     /// Deletes the scratch object a whole write over `key` left unmoved,
     /// within `by`, whatever it holds: no one reads it.
     async fn forget_scratch(&self, key: &str, by: Instant) {
-        let _ = self.forget_scratch_key(&whole::scratch(key), by).await;
+        let _ = self
+            .forget_scratch_key(&whole::scratch(key), None, by)
+            .await;
     }
 
-    /// Deletes the scratch object `path`, whatever it holds: no one reads
-    /// it. Gone already counts as deleted.
-    async fn forget_scratch_key(&self, path: &str, by: Instant) -> Result<(), Failure> {
+    /// Deletes the scratch object `path`, whatever it holds, or only its
+    /// writing `generation` where one is given: no one reads it. Gone
+    /// already, or another writing there now, counts as done.
+    async fn forget_scratch_key(
+        &self,
+        path: &str,
+        generation: Option<i64>,
+        by: Instant,
+    ) -> Result<(), Failure> {
         let deleted = async {
             let mut tries = Tries::new(self, by);
             loop {
@@ -330,6 +338,7 @@ impl Inner {
                         storage::DeleteObjectRequest {
                             bucket: self.bucket.clone(),
                             object: path.to_owned(),
+                            if_generation_match: generation,
                             ..storage::DeleteObjectRequest::default()
                         },
                         token.as_deref(),
@@ -344,7 +353,11 @@ impl Inner {
         .await;
         match deleted {
             Ok(_) => Ok(()),
-            Err(Ended::Said(status)) if status.code() == Code::NotFound => Ok(()),
+            Err(Ended::Said(status))
+                if matches!(status.code(), Code::NotFound | Code::FailedPrecondition) =>
+            {
+                Ok(())
+            }
             Err(ended) => Err(ended.failure()),
         }
     }
@@ -544,6 +557,18 @@ impl<'a> Tries<'a> {
                 self.back_off = (self.back_off * 2).min(self.inner.settings.most_back_off);
                 return None;
             }
+            TryError::ScratchGone(status) => {
+                self.cut = true;
+                Counted::add(&self.inner.counted.other, 1);
+                self.last = Failure::Gone(said(&status));
+                let wake = Instant::now() + self.back_off;
+                if wake >= self.by {
+                    return Some(Err(Ended::Failed(self.ending())));
+                }
+                tokio::time::sleep_until(tokio::time::Instant::from_std(wake)).await;
+                self.back_off = (self.back_off * 2).min(self.inner.settings.most_back_off);
+                return None;
+            }
         };
         if status.code() == Code::Unauthenticated && !self.renewed {
             self.renewed = true;
@@ -630,6 +655,10 @@ pub(super) enum TryError {
     /// A move this client did not take, its key's moves spent: the next
     /// could go at this instant. The store refused nothing.
     MovesSpent(Instant),
+    /// A move whose scratch was not there (another process's sweep took
+    /// it): the key's writing is untouched, and the next try makes the
+    /// scratch again. A cut, not a refusal.
+    ScratchGone(Status),
 }
 
 impl From<Status> for TryError {
@@ -1005,12 +1034,20 @@ impl Zonal {
     }
 
     /// Deletes every scratch object a whole write left under `prefix` (each
-    /// key ending ".scratch"), listed by the store itself, by `by`: how many.
+    /// key ending ".scratch"), listed by the store itself, not updated for
+    /// `left` or more, by `by`: how many. A younger one may be another
+    /// process's, between its create and its move, and is left; each is
+    /// deleted only as the writing listed, never one made since.
     ///
     /// # Errors
     ///
     /// When the listing or a delete is refused or not answered by then.
-    pub fn sweep_scratches(&self, prefix: &str, by: Instant) -> Result<usize, Failure> {
+    pub fn sweep_scratches(
+        &self,
+        prefix: &str,
+        left: Duration,
+        by: Instant,
+    ) -> Result<usize, Failure> {
         let glob = format!("{}/**{}", prefix.trim_end_matches('/'), whole::SCRATCH);
         let listed = format!("{}/", prefix.trim_end_matches('/'));
         self.waited(move |inner| async move {
@@ -1041,14 +1078,29 @@ impl Zonal {
                 .await
                 .map_err(Ended::failure)?
                 .into_inner();
-                keys.extend(asked.objects.into_iter().map(|object| object.name));
+                let now = SystemTime::now();
+                keys.extend(
+                    asked
+                        .objects
+                        .into_iter()
+                        .filter(|object| {
+                            object
+                                .update_time
+                                .or(object.create_time)
+                                .and_then(|at| SystemTime::try_from(at).ok())
+                                .is_some_and(|at| {
+                                    now.duration_since(at).is_ok_and(|age| age >= left)
+                                })
+                        })
+                        .map(|object| (object.name, object.generation)),
+                );
                 if asked.next_page_token.is_empty() {
                     break;
                 }
                 page = asked.next_page_token;
             }
-            for key in &keys {
-                inner.forget_scratch_key(key, by).await?;
+            for (key, generation) in &keys {
+                inner.forget_scratch_key(key, Some(*generation), by).await?;
             }
             Ok(keys.len())
         })
