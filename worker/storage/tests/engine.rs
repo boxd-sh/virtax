@@ -515,6 +515,41 @@ impl ZonalBucket {
     }
 }
 
+/// `bytes` written at `at` straight into the zonal stand-in's objects, piece
+/// by piece: each piece's bytes as they are with `bytes` laid over them, kept
+/// as a new writing of its key.
+fn forge_on_zonal(
+    stand_in: &virtax_bucket_store::zonal::Zonal,
+    settings: &virtax_storage::bucket::Settings,
+    at: u64,
+    bytes: &[u8],
+) {
+    let pieces = settings.segment / settings.piece;
+    let mut done = 0;
+    while done < bytes.len() {
+        let place = at + done as u64;
+        let id = place / settings.piece;
+        let within = (place % settings.piece) as usize;
+        let len = (bytes.len() - done).min(settings.piece as usize - within);
+        let key = format!(
+            "{}/{:08x}/{:02x}",
+            settings.prefix,
+            id / pieces,
+            id % pieces
+        );
+        let mut piece = stand_in
+            .object(&key)
+            .map(|kept| kept.data[virtax_storage::bucket::HEADER..].to_vec())
+            .unwrap_or_default();
+        if piece.len() < within + len {
+            piece.resize(within + len, 0);
+        }
+        piece[within..within + len].copy_from_slice(&bytes[done..done + len]);
+        stand_in.put(&key, &virtax_storage::bucket::object_of(&piece));
+        done += len;
+    }
+}
+
 struct RemoteBucket {
     store: virtax_bucket_store::Store,
     proxy: virtax_bucket_harness::Proxy,
@@ -850,6 +885,12 @@ impl Place {
                     .expect("the pool's file")
                     .write_all_at(bytes, at)
                     .expect("a write to the pool's file");
+            }
+            // The zonal client writes over a piece only as the store allows
+            // (a piece that grows on the record's word): what a test forges,
+            // the stand-in keeps at once, as another writer's whole write.
+            Some((TestBucket::Zonal(zonal), settings)) => {
+                forge_on_zonal(&zonal.stand_in, settings, at, bytes);
             }
             Some(_) => {
                 let pool = self.base();
