@@ -1309,10 +1309,58 @@ stage_beside() {
 
 # A writer in machine M appends numbered lines to /data/log, and says each number in /data/acked once sync returned:
 # every number it said must be in the log, in order, whatever happened between.
+# The writer says each line synced in /data/acked, written whole by a rename: a `>` would truncate it first, and a
+# read between the truncate and the write finds it empty (about one read in fifty at this pace).
 start_writer() {
-    in_m "$1" 'nohup sh -c "i=0; while true; do i=\$((i+1)); echo \$i >> /data/log && sync && echo \$i > /data/acked; done" >/dev/null 2>&1 &'
+    in_m "$1" 'nohup sh -c "i=0; while true; do i=\$((i+1)); echo \$i >> /data/log && sync && echo \$i > /data/acked.new && mv /data/acked.new /data/acked; done" >/dev/null 2>&1 &'
 }
-acked_of() { in_m "$1" 'cat /data/acked 2>/dev/null || echo 0'; }
+# The writer's count: a number, read again while a read is empty or the exec gets no answer, PROOF_READ_TRIES (10)
+# times a second apart; else what each try got, and a failure.
+acked_of() {
+    local m=$1 out rc=0 tries=0
+    while :; do
+        out=$(in_m "$m" 'cat /data/acked 2>/dev/null || echo 0' 2>"$run/acked.err") && rc=0 || rc=$?
+        [[ "$out" =~ ^[0-9]+$ ]] && { echo "$out"; return 0; }
+        tries=$((tries + 1))
+        [ "$tries" -lt "${PROOF_READ_TRIES:-10}" ] || break
+        sleep 1
+    done
+    if [ "$rc" = 0 ]; then
+        echo "empty: the exec answered with nothing, $tries times"
+    else
+        echo "no answer: the exec failed ($rc), $tries times: $(tr '\n' ' ' <"$run/acked.err" | cut -c1-120)"
+    fi
+    return 1
+}
+# The storage server on HOST killed once under M's writer (kill N of 3). Its unit is waited for (systemd's restart
+# back-off holds a server killed again and again up to a minute; PROOF_STORAGE_BACK, 120 s), then the writer's count
+# read every second until it grows past what it was before the kill (PROOF_WRITER_BACK, 60 s). It says ok, or what
+# failed and what was empty; it returns 0 when the writer went on.
+kill_under_writer() {
+    local host=$1 m=$2 n=$3 before after="" took grew began state
+    before=$(acked_of "$m")
+    on "$host" 'sudo systemctl kill -s KILL virtax-storage.service'
+    began=$SECONDS
+    until on "$host" 'systemctl is-active --quiet virtax-storage.service' && [ $((SECONDS - began)) -ge 2 ]; do
+        [ $((SECONDS - began)) -lt "${PROOF_STORAGE_BACK:-120}" ] || break
+        sleep 1
+    done
+    took=$((SECONDS - began))
+    state=$(on "$host" 'systemctl is-active virtax-storage.service')
+    began=$SECONDS
+    while [ $((SECONDS - began)) -lt "${PROOF_WRITER_BACK:-60}" ]; do
+        after=$(acked_of "$m")
+        [[ "$before" =~ ^[0-9]+$ ]] && [[ "$after" =~ ^[0-9]+$ ]] && [ "$after" -gt "$before" ] && break
+        sleep 1
+    done
+    grew=$((SECONDS - began))
+    if [ "$state" = active ] && [[ "$before" =~ ^[0-9]+$ ]] && [[ "$after" =~ ^[0-9]+$ ]] && [ "$after" -gt "$before" ]; then
+        ok "storage server killed under the writer ($n of 3) on $host: back in ${took} s, the writer went on ${grew} s after ($before -> $after)"
+        return 0
+    fi
+    failed "storage server killed ($n of 3) on $host: the unit $state after ${took} s; the writer's count before: $before; after ${grew} s: ${after:-no read}"
+    return 1
+}
 # Every number the writer said, 1 to the last, in the log, in order: "acked lines" or what is wrong.
 writes_kept() {
     in_m "$1" 'a=$(cat /data/acked); awk -v a="$a" '"'"'NR <= a && $1 != NR { print "line " NR " says " $1; bad = 1; exit } END { if (!bad && NR < a) print "only " NR " lines of " a; else if (!bad) print "kept " a " " NR }'"'"' /data/log'
@@ -1393,22 +1441,7 @@ stage_bucket() {
     start_writer "$m1"
     sleep 5
     for n in 1 2 3; do
-        before=$(acked_of "$m1")
-        on SINGLE 'sudo systemctl kill -s KILL virtax-storage.service'
-        began=$SECONDS
-        until on SINGLE 'systemctl is-active --quiet virtax-storage.service' && [ $((SECONDS - began)) -ge 2 ]; do
-            [ $((SECONDS - began)) -lt 60 ] || break
-            sleep 1
-        done
-        took=$((SECONDS - began))
-        sleep 10
-        after=$(acked_of "$m1")
-        if on SINGLE 'systemctl is-active --quiet virtax-storage.service' && [ "$after" -gt "$before" ]; then
-            ok "storage server killed under the writer ($n of 3): back in ${took} s, the writer went on ($before -> $after)"
-            kill_ok=$((kill_ok + 1))
-        else
-            failed "storage server killed ($n of 3): $(on SINGLE 'systemctl is-active virtax-storage.service'), the writer $before -> $after"
-        fi
+        kill_under_writer SINGLE "$m1" "$n" && kill_ok=$((kill_ok + 1))
     done
     figure storage_kills_survived "$kill_ok"
     in_m "$m1" 'for p in $(pgrep -f "while true; do i="); do kill $p; done' 2>/dev/null
@@ -1606,22 +1639,7 @@ stage_gcs() {
     start_writer "$m1"
     sleep 5
     for n in 1 2 3; do
-        before=$(acked_of "$m1")
-        on "$h" 'sudo systemctl kill -s KILL virtax-storage.service'
-        began=$SECONDS
-        until on "$h" 'systemctl is-active --quiet virtax-storage.service' && [ $((SECONDS - began)) -ge 2 ]; do
-            [ $((SECONDS - began)) -lt 60 ] || break
-            sleep 1
-        done
-        took=$((SECONDS - began))
-        sleep 10
-        after=$(acked_of "$m1")
-        if on "$h" 'systemctl is-active --quiet virtax-storage.service' && [ "$after" -gt "$before" ]; then
-            ok "storage server killed under the writer ($n of 3) on $h: back in ${took} s, the writer went on ($before -> $after)"
-            kill_ok=$((kill_ok + 1))
-        else
-            failed "storage server killed ($n of 3) on $h: $(on "$h" 'systemctl is-active virtax-storage.service'), the writer $before -> $after"
-        fi
+        kill_under_writer "$h" "$m1" "$n" && kill_ok=$((kill_ok + 1))
     done
     figure storage_kills_survived "$kill_ok"
     in_m "$m1" 'for p in $(pgrep -f "while true; do i="); do kill $p; done' 2>/dev/null
