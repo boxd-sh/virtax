@@ -19,6 +19,13 @@
 //! orders no delete and lets what waits go (its bytes stay, said once), so
 //! every delete alive when it leaves took its tags before the drain began.
 //!
+//! A layer the cluster gives back when nothing has it any more (an image's
+//! layer, a removed disk's layers, a removed point's memory and state) is
+//! told by no storage server: the worker whose share of the pool its places
+//! lie in sees them go from used to free in the agreed state, and deletes
+//! them as it deletes the segments its storage server gives back, waiting
+//! the same way. Those freed before this program started are not seen.
+//!
 //! Where a given-back segment's bytes are let go of never, and stay in the
 //! bucket until the segment is written again (nothing lists the bucket to
 //! find them): what waits here is lost when this program starts again; a
@@ -33,7 +40,33 @@ use std::time::{Duration, Instant};
 use super::{Cluster, Processes, Shared, lock};
 use crate::link::Order;
 use crate::names::*;
-use crate::state::Places;
+use crate::state::{AnyLayer, Places, ShareInUse};
+
+/// The file this program keeps what it ordered deleted in, beside what the
+/// worker holds: a run of this program that starts again holds those
+/// places, granting none, until each is told deleted, as the storage
+/// server may still be deleting them.
+pub(super) fn path(held: &std::path::Path) -> std::path::PathBuf {
+    held.with_file_name("deleting.json")
+}
+
+/// The places the file at `path` keeps as ordered deleted; none when there
+/// is no file, or one that cannot be read, which is said.
+pub(super) fn kept(path: &std::path::Path) -> Vec<(PoolVolumeName, u64)> {
+    match std::fs::read(path) {
+        Ok(bytes) => match serde_json::from_slice::<Vec<(String, u64)>>(&bytes) {
+            Ok(kept) => kept
+                .into_iter()
+                .map(|(on, at)| (PoolVolumeName::from(on.as_str()), at))
+                .collect(),
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "the places ordered deleted were kept unreadable: none are held for a delete still running");
+                Vec::new()
+            }
+        },
+        Err(_) => Vec::new(),
+    }
+}
 
 /// How long a segment told given back waits for the cluster to agree the
 /// give-back before it is no longer looked for: kept as it is.
@@ -68,6 +101,13 @@ pub(super) struct Deleting {
     /// Ordered deleted, and since when: held until the storage server tells
     /// their deletes ended.
     ordered: Vec<(PoolVolumeName, u64, Instant)>,
+    /// The places of this worker's share the agreed state had in use, and
+    /// at which position: one of them found free later was freed by the
+    /// cluster. None until the first look after this program starts.
+    share: Option<(u64, ShareInUse)>,
+    /// The layer each place the cluster freed was freed of, until it is
+    /// ordered deleted: named in the order.
+    freed_of: BTreeMap<(PoolVolumeName, u64), AnyLayer>,
 }
 
 /// How far a worker following a disk has learned: the round it was asked
@@ -145,6 +185,7 @@ impl Deleting {
         released: &dyn Fn(&PoolVolumeName, u64) -> bool,
         position: u64,
         free: &dyn Fn(&PoolVolumeName, u64) -> bool,
+        publish: &dyn Fn(Places),
     ) -> Vec<Waiting> {
         self.looked = Some(now);
         for (on, at) in told {
@@ -155,11 +196,19 @@ impl Deleting {
                 || self
                     .waiting
                     .iter()
-                    .any(|waiting| waiting.on == on && waiting.at == at);
+                    .any(|waiting| waiting.on == on && waiting.at == at)
+                || self
+                    .ordered
+                    .iter()
+                    .any(|(was, place, _)| *was == on && *place == at);
             if !known {
                 self.told.push((on, at, now));
             }
         }
+        // Held from here, before any is looked at as free: a grant made
+        // between the look and the order cannot take a place about to be
+        // ordered deleted.
+        publish(self.held());
         let round = self.rounds;
         for (on, at, since) in std::mem::take(&mut self.told) {
             match (released(&on, at), now.duration_since(since) < AGREEING) {
@@ -183,7 +232,63 @@ impl Deleting {
                 false => self.waiting.push(waiting),
             }
         }
+        // What is ready is held too, until it is ordered (then held as
+        // ordered).
+        let mut held = self.held();
+        for waiting in &ready {
+            held.insert(waiting.on.clone(), waiting.at);
+        }
+        publish(held);
         ready
+    }
+
+    /// The position the share in use was last seen at.
+    fn share_seen_at(&self) -> Option<u64> {
+        self.share.as_ref().map(|(position, _)| *position)
+    }
+
+    /// Takes `used`, the places of this worker's share the agreed state has
+    /// in use at `position` and the layer each is of, and answers those it
+    /// had in use before and no longer has: freed by the cluster, each kept
+    /// with the layer it was freed of. None at the first look, nor at a
+    /// position below the last one looked at.
+    fn freed(&mut self, position: u64, used: ShareInUse) -> Vec<(PoolVolumeName, u64)> {
+        if self
+            .share
+            .as_ref()
+            .is_some_and(|(seen, _)| position < *seen)
+        {
+            return Vec::new();
+        }
+        let freed: Vec<((PoolVolumeName, u64), AnyLayer)> =
+            self.share.as_ref().map_or_else(Vec::new, |(_, was)| {
+                was.iter()
+                    .filter(|(place, _)| !used.contains_key(*place))
+                    .map(|(place, layer)| (place.clone(), layer.clone()))
+                    .collect()
+            });
+        // One in use again before it was ordered deleted is someone's again:
+        // the layer it was freed of is no longer named for it.
+        self.freed_of.retain(|place, _| !used.contains_key(place));
+        self.share = Some((position, used));
+        let places = freed.iter().map(|(place, _)| place.clone()).collect();
+        self.freed_of.extend(freed);
+        places
+    }
+
+    /// `ready`, each with the layer the cluster freed it of, if it did:
+    /// what an order to delete names.
+    fn naming(
+        &mut self,
+        ready: Vec<(PoolVolumeName, u64)>,
+    ) -> Vec<(PoolVolumeName, u64, Option<AnyLayer>)> {
+        ready
+            .into_iter()
+            .map(|(on, at)| {
+                let freed = self.freed_of.remove(&(on.clone(), at));
+                (on, at, freed)
+            })
+            .collect()
     }
 
     fn idle(&self) -> bool {
@@ -211,6 +316,41 @@ impl Deleting {
             }
         }
         let_go
+    }
+
+    /// What an earlier run of this program ordered deleted and kept:
+    /// held as ordered from now.
+    pub(super) fn resuming(kept: &[(PoolVolumeName, u64)]) -> Self {
+        let mut deleting = Self::default();
+        deleting.resumed(kept, Instant::now());
+        deleting
+    }
+
+    /// What is ordered deleted and not told deleted: what the file keeps.
+    fn ordered_places(&self) -> Vec<(String, u64)> {
+        self.ordered
+            .iter()
+            .map(|(on, at, _)| (on.0.clone(), *at))
+            .collect()
+    }
+
+    /// `segments` the storage server says it is still deleting: held as
+    /// ordered from `now`, each that is not held already, until told
+    /// deleted (or let go of after [`ORDERED_MOST`]).
+    /// One held already is held anew from `now`: a delete the storage
+    /// server says it still carries out is not let go of after
+    /// [`ORDERED_MOST`] counted from its order, however long it runs.
+    fn resumed(&mut self, segments: &[(PoolVolumeName, u64)], now: Instant) {
+        for (on, at) in segments {
+            match self
+                .ordered
+                .iter_mut()
+                .find(|(was, place, _)| was == on && place == at)
+            {
+                Some((_, _, since)) => *since = now,
+                None => self.ordered.push((on.clone(), *at, now)),
+            }
+        }
     }
 
     /// `segments` are ordered deleted at `now`: held until told deleted.
@@ -273,13 +413,97 @@ impl Deleting {
 }
 
 impl<C: Cluster, P: Processes> Shared<C, P> {
+    /// The places of this worker's share the cluster freed since this was
+    /// last asked, in pool volumes that let go of their bytes: looked for
+    /// only when the agreed state moved.
+    fn freed_by_the_cluster(&self) -> Vec<(PoolVolumeName, u64)> {
+        let cluster = &self.parts.cluster;
+        let position = cluster.position();
+        if lock(&self.deleting).share_seen_at() == Some(position) {
+            return Vec::new();
+        }
+        let used = cluster.agreed().used_in_share(&self.node());
+        let freed = lock(&self.deleting).freed(position, used);
+        if freed.is_empty() {
+            return freed;
+        }
+        let deletes = self
+            .parts
+            .link
+            .heard
+            .read(|heard| heard.deletes_given_back.clone());
+        let freed: Vec<(PoolVolumeName, u64)> = freed
+            .into_iter()
+            .filter(|(on, _)| deletes.contains(on))
+            .collect();
+        if !freed.is_empty() {
+            tracing::info!(
+                segments = ?freed,
+                "places of this worker's share the cluster freed wait to be deleted, as segments given back do"
+            );
+        }
+        freed
+    }
+
+    /// Publishes `held` as the places held for deletes, with what the
+    /// storage server said it is still deleting and this worker's deletes
+    /// have not taken yet: a tell heard between their take and this publish
+    /// is not wiped.
+    ///
+    /// Locks: the held set, then the link's list of what is still being
+    /// deleted, as the link takes them when it hears one: a tell either lands
+    /// before this (and is peeked) or waits and lands after.
+    fn publish_held(&self, mut held: Places) {
+        let mut published = lock(&self.held_by_deletes);
+        for (on, at) in self.parts.link.heard.deleting_untaken() {
+            held.insert(on, at);
+        }
+        *published = held;
+    }
+
+    /// Keeps what is ordered deleted and not told deleted, synced, for a run
+    /// of this program that starts again to hold.
+    fn keep_deleting(&self, deleting: &Deleting) {
+        let path = path(&self.parts.paths.held);
+        match serde_json::to_vec(&deleting.ordered_places()) {
+            Ok(bytes) => {
+                if let Err(error) = super::durable::replace(
+                    &*self.steps,
+                    &path,
+                    &bytes,
+                    super::durable::Keeping::Synced,
+                ) {
+                    tracing::warn!(path = %path.display(), %error, "what is ordered deleted is not kept: a run of this program that starts again may grant a place still being deleted");
+                }
+            }
+            Err(error) => tracing::error!("cannot keep what is ordered deleted: {error:#}"),
+        }
+    }
+
     /// Orders deleted the segments given back that no worker reads any more,
     /// in the pool volumes that let go of their bytes; see [`Deleting`].
     pub(super) fn delete_given_back(&self) {
-        let told = self.parts.link.heard.take_given_back();
+        // What the storage server says it is still deleting (first, on every
+        // conversation): held as ordered until each is told deleted.
+        let resumed = self.parts.link.heard.take_deleting();
+        if !resumed.is_empty() {
+            let mut deleting = lock(&self.deleting);
+            deleting.resumed(&resumed, Instant::now());
+            self.publish_held(deleting.held());
+            self.keep_deleting(&deleting);
+        }
+        let mut told = self.parts.link.heard.take_given_back();
+        told.extend(self.freed_by_the_cluster());
         let ended = self.parts.link.heard.take_deleted();
         let now = Instant::now();
-        let untold = lock(&self.deleting).deleted(&ended, now);
+        let untold = {
+            let mut deleting = lock(&self.deleting);
+            let untold = deleting.deleted(&ended, now);
+            if !ended.is_empty() || !untold.is_empty() {
+                self.keep_deleting(&deleting);
+            }
+            untold
+        };
         if !untold.is_empty() {
             tracing::warn!(segments = ?untold, "segments ordered deleted that the storage server never told deleted are no longer held as in use");
         }
@@ -295,7 +519,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             let let_go = {
                 let mut deleting = lock(&self.deleting);
                 let let_go = deleting.drained(told);
-                *lock(&self.held_by_deletes) = deleting.held();
+                self.publish_held(deleting.held());
                 let_go
             };
             if !let_go.is_empty() {
@@ -329,12 +553,20 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             !agreed_used.holds(on, at) && !used.holds(on, at) && !granted.holds(on, at)
         };
         let mut deleting = lock(&self.deleting);
-        let ready = deleting.look(told, now, &released, position, &|on, at| {
-            released(on, at)
-                && pieces.iter().any(|stretch| {
-                    stretch.on == *on && stretch.from <= at && at + state.segment <= stretch.to
-                })
-        });
+        let publish = |held: Places| self.publish_held(held);
+        let ready = deleting.look(
+            told,
+            now,
+            &released,
+            position,
+            &|on, at| {
+                released(on, at)
+                    && pieces.iter().any(|stretch| {
+                        stretch.on == *on && stretch.from <= at && at + state.segment <= stretch.to
+                    })
+            },
+            &publish,
+        );
         // A storage server that no longer says it deletes (a link of a build
         // before, or not told yet): they wait for one that does.
         let (ready, later): (Vec<_>, Vec<_>) = ready
@@ -354,11 +586,17 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             .into_iter()
             .map(|waiting| (waiting.on, waiting.at))
             .collect();
-        {
+        let ready = {
             let mut deleting = lock(&self.deleting);
             deleting.ordered_at(&ready, now);
-            *lock(&self.held_by_deletes) = deleting.held();
-        }
+            self.publish_held(deleting.held());
+            // Kept before the order is sent: a run that starts again while
+            // its deletes go on holds them.
+            if !ready.is_empty() {
+                self.keep_deleting(&deleting);
+            }
+            deleting.naming(ready)
+        };
         if !ready.is_empty() {
             tracing::info!(
                 segments = ready.len(),

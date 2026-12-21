@@ -253,11 +253,13 @@ ids! {
     point::UpdateRequest => point;
     point::ReadyRequest => point;
     point::RemoveRequest => point;
+    point::UnpinRequest => point;
     disk::CopyRequest => disk;
     disk::GetRequest => disk;
     disk::UpdateRequest => disk;
     disk::ReadyRequest => disk;
     disk::RemoveRequest => disk;
+    disk::UnpinRequest => disk;
     disk::FromUrlRequest => url;
     secret::GetStoreRequest => store;
     secret::UpdateStoreRequest => store;
@@ -755,6 +757,20 @@ impl Given for disk::FromImageRequest {
             }
         }
         some_filled(self.credential.as_ref(), &of("credential"))
+    }
+}
+
+impl Given for disk::PinRequest {
+    fn given(&self) -> Result<(), Status> {
+        filled(&self.disk, &of("disk"))?;
+        each_filled(&self.on, &of("on"))
+    }
+}
+
+impl Given for point::PinRequest {
+    fn given(&self) -> Result<(), Status> {
+        filled(&self.point, &of("point"))?;
+        each_filled(&self.on, &of("on"))
     }
 }
 

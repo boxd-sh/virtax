@@ -233,7 +233,7 @@ fn a_save_of_memory_says_how_far_it_has_come_until_the_layer_is_whole() {
         .rposition(|told| matches!(told, Told::Saving { .. }))
         .expect("a saving");
     assert!(last_saving < whole_after, "whole comes last");
-    engine.stop();
+    let _ = engine.stop();
 }
 
 /// An engine on a fresh pool, every segment of it free in `record`.
@@ -355,7 +355,7 @@ fn a_place_held_for_a_layer_of_memory_its_save_never_had_is_given_back_before_it
         lost.iter().all(|place| !named.contains(place)),
         "the place it never had is not named"
     );
-    engine.stop();
+    let _ = engine.stop();
 }
 
 /// The same for a point's state: a place held for it that its writing never
@@ -400,5 +400,5 @@ fn a_place_held_for_a_points_state_its_writing_never_had_is_given_back_before_it
         .collect();
     assert_eq!(named.len(), 1, "it names its one place");
     assert!(lost.iter().all(|place| !named.contains(place)));
-    engine.stop();
+    let _ = engine.stop();
 }

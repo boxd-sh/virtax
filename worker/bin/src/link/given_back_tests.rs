@@ -66,6 +66,29 @@ async fn a_give_back_is_kept_for_deleting_only_in_a_pool_volume_that_said_it_del
             layer: None,
         }))
     };
+    // The view holds both places by this worker for v-0, as the record does
+    // before the give-back frees them.
+    let hold = || {
+        cluster
+            .change(|state| {
+                state.layers.insert(
+                    crate::names::LayerName::from("v-0"),
+                    crate::state::Layer {
+                        is: crate::state::LayerIs::Live { pushed: 0 },
+                        segments: ["bucket-a", "nvme-a"]
+                            .into_iter()
+                            .map(|on| crate::state::Placed {
+                                on: PoolVolumeName::from(on),
+                                at: 64 << 20,
+                                by: NodeName::from("worker-0"),
+                            })
+                            .collect(),
+                    },
+                );
+            })
+            .unwrap();
+    };
+    hold();
     hear(&cluster, &heard, both()).await;
     assert_eq!(heard.take_given_back(), Vec::new(), "nothing said yet");
     hear(
@@ -88,20 +111,98 @@ async fn a_give_back_is_kept_for_deleting_only_in_a_pool_volume_that_said_it_del
         })),
     )
     .await;
+    hold();
     hear(&cluster, &heard, both()).await;
     assert_eq!(
         heard.take_given_back(),
         vec![(PoolVolumeName::from("bucket-a"), 64 << 20)]
     );
     assert_eq!(heard.take_given_back(), Vec::new(), "taken once");
+    // Told late: the places were freed around the give-back and granted to
+    // another layer, which the view has there now. Nothing is kept for a
+    // delete: the give-back frees nothing.
+    cluster
+        .change(|state| {
+            state.layers.remove(&crate::names::LayerName::from("v-0"));
+            state.layers.insert(
+                crate::names::LayerName::from("w-0"),
+                crate::state::Layer {
+                    is: crate::state::LayerIs::Live { pushed: 0 },
+                    segments: vec![crate::state::Placed {
+                        on: PoolVolumeName::from("bucket-a"),
+                        at: 64 << 20,
+                        by: NodeName::from("worker-1"),
+                    }],
+                },
+            );
+        })
+        .unwrap();
+    hear(&cluster, &heard, both()).await;
+    assert_eq!(
+        heard.take_given_back(),
+        Vec::new(),
+        "a give-back of a place now another layer's is not deleted"
+    );
 }
 
 #[test]
 fn an_order_to_delete_names_each_segment_by_its_pool_volume_and_place() {
     let order = Order::Delete(vec![
-        (PoolVolumeName::from("bucket-a"), 64 << 20),
-        (PoolVolumeName::from("bucket-b"), 0),
+        (PoolVolumeName::from("bucket-a"), 64 << 20, None),
+        (
+            PoolVolumeName::from("bucket-b"),
+            0,
+            Some(AnyLayer::Disk("dsk_a-0".into())),
+        ),
+        (
+            PoolVolumeName::from("bucket-b"),
+            64 << 20,
+            Some(AnyLayer::Memory("point-a".into())),
+        ),
     ]);
     let wire = wire::Ordered::from(order.clone());
     assert_eq!(Order::try_from(wire).ok(), Some(order));
+}
+
+/// What the storage server says it is still deleting is seen without being
+/// taken (so a publish of the places held keeps it), and taken once by the
+/// worker's deletes.
+#[tokio::test]
+async fn what_is_still_being_deleted_is_seen_untaken_and_taken_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let held = std::sync::Arc::new(std::sync::Mutex::new(crate::state::Places::default()));
+    let heard = std::sync::Arc::new(Hearing::holding(std::sync::Arc::clone(&held)));
+    let cluster = crate::cluster::Local::open(
+        "worker-0".into(),
+        directory.path().join("record.json"),
+        || crate::state::State::new(64 << 20, Vec::new()),
+    )
+    .unwrap();
+    let place = (PoolVolumeName::from("bucket-a"), 64 << 20);
+    hear(
+        &cluster,
+        &heard,
+        wire::talk_answer::Said::Told(wire::Told {
+            told: Some(wire::told::Told::Deleting(wire::TellDeleting {
+                segments: vec![wire::Segment {
+                    on: place.0.0.clone(),
+                    at: place.1,
+                    ..Default::default()
+                }],
+            })),
+        }),
+    )
+    .await;
+    assert!(
+        held.lock().unwrap().holds(&place.0, place.1),
+        "held at once"
+    );
+    assert_eq!(heard.deleting_untaken(), vec![place.clone()]);
+    assert_eq!(
+        heard.deleting_untaken(),
+        vec![place.clone()],
+        "seen, not taken"
+    );
+    assert_eq!(heard.take_deleting(), vec![place]);
+    assert_eq!(heard.deleting_untaken(), Vec::new());
 }

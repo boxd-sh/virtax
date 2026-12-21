@@ -15,6 +15,19 @@ pub struct PoolPlace {
     losses: Arc<AtomicU64>,
 }
 
+impl PoolPlace {
+    /// A place in `pool`, a copy on this worker of what the cluster's pool
+    /// holds, named `name`.
+    pub(super) fn local(pool: Arc<dyn PoolIo>, name: PoolName, at: u64) -> Self {
+        Self {
+            pool,
+            name,
+            at,
+            losses: Arc::default(),
+        }
+    }
+}
+
 impl std::fmt::Debug for PoolPlace {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}@{}", self.name, self.at)
@@ -174,12 +187,17 @@ impl Pools {
     /// Lets go of the bytes of `segments`, given back by this worker and
     /// read by no worker any more, in each pool that does
     /// ([`PoolIo::deletes_given_back`]); a segment written to here since is
-    /// left as it is. Says what it did, and what a pool could not do.
-    pub fn delete(&self, segments: &[(PoolName, u64)]) {
+    /// left as it is, unless it was written for the layer the cluster freed it
+    /// of, named with it. Says what it did, and what a pool could not do.
+    pub fn delete(
+        &self,
+        segments: &[(PoolName, u64, Option<AnyLayer>)],
+        unclaimed: &dyn Fn(&PoolName, u64, Option<&AnyLayer>) -> bool,
+    ) {
         let (mut deleted, mut kept) = (0usize, 0usize);
         let mut undeleted: Vec<(PoolName, u64)> = Vec::new();
         let mut first = None;
-        for (name, at) in segments {
+        for (name, at, freed) in segments {
             let Some(pool) = self
                 .pools
                 .get(name)
@@ -187,7 +205,15 @@ impl Pools {
             else {
                 continue;
             };
-            match pool.delete(*at, self.segment) {
+            // Asked of each place just before its own delete, not of every
+            // segment first: the window to a grant elsewhere is this
+            // segment's alone.
+            if !unclaimed(name, *at, freed.as_ref()) {
+                kept += 1;
+                continue;
+            }
+            let freed = freed.as_ref().map(ToString::to_string);
+            match pool.delete(*at, self.segment, freed.as_deref()) {
                 Ok(true) => deleted += 1,
                 Ok(false) => kept += 1,
                 Err(failure) => {
@@ -328,6 +354,11 @@ impl Pools {
     ) -> Result<PoolPlace, EngineError> {
         place.pool.shaped(place.at, self.segment, shape_of(kind));
         let header = self.header(kind, ordinal, layer, &place)?;
+        // The place is the layer's from its header on: what is written there
+        // is the layer's, deleted with it once the cluster frees it.
+        place
+            .pool
+            .owned_by(place.at, self.segment, &layer.to_string());
         let mut tries = 0;
         loop {
             let mark = self.mark();
@@ -614,11 +645,17 @@ impl Stream {
         let (sender, receiver) = mpsc::channel();
         let spans = self.spans(from, data.len() as u64);
         let mut offset = 0;
+        let mut issued = 0;
         for &(ordinal, within, len) in &spans {
-            let place = places.get(&ordinal).ok_or_else(|| {
-                EngineError::Invalid(format!("no segment {ordinal} to write {len} bytes into"))
-            })?;
+            let Some(place) = places.get(&ordinal) else {
+                drop(sender);
+                every_answer(&receiver, issued)?;
+                return Err(EngineError::Invalid(format!(
+                    "no segment {ordinal} to write {len} bytes into"
+                )));
+            };
             place.pool.shaped(place.at, self.segment, shape_of(kind));
+            issued += 1;
             let piece: Arc<[u8]> = Arc::from(&data[offset..offset + len as usize]);
             offset += len as usize;
             let sender = sender.clone();
@@ -631,13 +668,33 @@ impl Stream {
             );
         }
         drop(sender);
-        for _ in 0..spans.len() {
-            receiver
-                .recv()
-                .map_err(|_| PoolFailure("a write was dropped".to_owned()))??;
-        }
+        every_answer(&receiver, issued)?;
         Ok(())
     }
+}
+
+/// Waits for the answer of every one of `issued` writes to the pool, then
+/// answers the first that failed: none is on its way once this returns, so
+/// that a place given back after is never written by one landing late.
+pub fn every_answer(
+    receiver: &mpsc::Receiver<Result<(), PoolFailure>>,
+    issued: usize,
+) -> Result<(), PoolFailure> {
+    let mut first = None;
+    for _ in 0..issued {
+        match receiver.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(failure)) => {
+                first.get_or_insert(failure);
+            }
+            // Every write's answer is dropped: none of them is left to land.
+            Err(_) => {
+                first.get_or_insert_with(|| PoolFailure("a write was dropped".to_owned()));
+                break;
+            }
+        }
+    }
+    first.map_or(Ok(()), Err)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -659,5 +716,38 @@ pub fn flush_all(places: &[&PoolPlace], since: Mark) -> Result<(), PoolFailure> 
             "a flush failed since these writes were made, so they may not be safe; they are written again".to_owned(),
         )),
         Some(_) | None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod every_answer_tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_write_is_answered_only_once_every_other_write_has_landed() {
+        let (sender, receiver) = mpsc::channel();
+        let landed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        sender
+            .send(Err(PoolFailure("the first piece failed".to_owned())))
+            .unwrap();
+        let late = sender.clone();
+        let landing = Arc::clone(&landed);
+        let writing = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            landing.store(true, Ordering::SeqCst);
+            late.send(Ok(())).unwrap();
+        });
+        drop(sender);
+        let answered = every_answer(&receiver, 2);
+        assert!(
+            landed.load(Ordering::SeqCst),
+            "answered with a write on its way"
+        );
+        assert_eq!(
+            answered.unwrap_err().0,
+            "the first piece failed",
+            "the first failure is the one answered"
+        );
+        writing.join().unwrap();
     }
 }

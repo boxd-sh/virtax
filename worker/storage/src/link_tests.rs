@@ -147,6 +147,10 @@ fn kinds_on_open(link: &Link) -> Vec<&'static str> {
     while let Ok(Ok(answer)) = heard.try_recv() {
         if let Some(crate::talk_answer::Said::Told(crate::Told { told: Some(told) })) = answer.said
         {
+            // Told first on every link; not what these tests count.
+            if matches!(told, crate::told::Told::Deleting(_)) {
+                continue;
+            }
             kinds.push(match told {
                 crate::told::Told::Pushed(_) => "pushed",
                 crate::told::Told::GivenBack(_) => "given back",
@@ -280,6 +284,10 @@ fn order_on_open(link: &Link) -> Vec<&'static str> {
     while let Ok(Ok(answer)) = heard.try_recv() {
         if let Some(crate::talk_answer::Said::Told(crate::Told { told: Some(told) })) = answer.said
         {
+            // Told first on every link; not what these tests count.
+            if matches!(told, crate::told::Told::Deleting(_)) {
+                continue;
+            }
             kinds.push(match told {
                 crate::told::Told::GivenBack(_) => "given back",
                 crate::told::Told::Whole(_) => "whole",
@@ -429,4 +437,109 @@ fn a_worker_opening_the_link_again_hears_every_volume_still_followed_here_and_no
         vec![String::from("followed")],
         "on every link, until it is no longer followed"
     );
+}
+
+/// What a worker opening the link hears first: the segments of the orders
+/// to delete still being carried out here, none or some, before any question
+/// is asked again; once told deleted, they are no longer named.
+#[test]
+fn a_worker_opening_the_link_hears_first_what_is_still_being_deleted() {
+    let link = Link::new();
+    let first = |link: &Link| {
+        let (out, mut heard) = unbounded_channel();
+        link.open(out);
+        match heard.try_recv() {
+            Ok(Ok(crate::TalkAnswer {
+                said:
+                    Some(crate::talk_answer::Said::Told(crate::Told {
+                        told: Some(crate::told::Told::Deleting(deleting)),
+                    })),
+            })) => deleting
+                .segments
+                .into_iter()
+                .map(|segment| (segment.on, segment.at))
+                .collect::<Vec<_>>(),
+            other => panic!("the first word is what is being deleted: {other:?}"),
+        }
+    };
+    assert_eq!(first(&link), Vec::new(), "none, said all the same");
+    let pool = crate::engine::PoolName::from("bucket-a");
+    link.deleting(&[(pool.clone(), 64 << 20), (pool.clone(), 0)]);
+    assert_eq!(
+        first(&link),
+        vec![
+            (String::from("bucket-a"), 0),
+            (String::from("bucket-a"), 64 << 20)
+        ]
+    );
+    link.tell(Told::Deleted(vec![(pool.clone(), 64 << 20)]));
+    assert_eq!(first(&link), vec![(String::from("bucket-a"), 0)]);
+}
+
+/// An order to delete begun while a worker listens is told to it at once,
+/// with everything still being deleted: a worker of a conversation that
+/// began before the order was read hears it all the same.
+#[test]
+fn a_delete_begun_while_a_worker_listens_is_told_to_it_at_once() {
+    let link = Link::new();
+    let (out, mut heard) = unbounded_channel();
+    link.open(out);
+    while heard.try_recv().is_ok() {}
+    let pool = crate::engine::PoolName::from("bucket-a");
+    link.deleting(&[(pool.clone(), 0)]);
+    link.deleting(&[(pool, 64 << 20)]);
+    let mut last = None;
+    while let Ok(Ok(crate::TalkAnswer {
+        said:
+            Some(crate::talk_answer::Said::Told(crate::Told {
+                told: Some(crate::told::Told::Deleting(deleting)),
+            })),
+    })) = heard.try_recv()
+    {
+        last = Some(
+            deleting
+                .segments
+                .into_iter()
+                .map(|segment| (segment.on, segment.at))
+                .collect::<Vec<_>>(),
+        );
+    }
+    assert_eq!(
+        last,
+        Some(vec![
+            (String::from("bucket-a"), 0),
+            (String::from("bucket-a"), 64 << 20)
+        ])
+    );
+}
+
+/// While an order to delete runs, what is still being deleted is said again
+/// to the worker listening; nothing is said when nothing is.
+#[test]
+fn what_is_still_being_deleted_is_said_again_while_it_runs() {
+    let link = Link::new();
+    let (out, mut heard) = unbounded_channel();
+    link.open(out);
+    while heard.try_recv().is_ok() {}
+    link.still_deleting();
+    assert!(
+        heard.try_recv().is_err(),
+        "nothing being deleted: nothing said"
+    );
+    let pool = crate::engine::PoolName::from("bucket-a");
+    link.deleting(&[(pool.clone(), 0)]);
+    while heard.try_recv().is_ok() {}
+    link.still_deleting();
+    assert!(matches!(
+        heard.try_recv(),
+        Ok(Ok(crate::TalkAnswer {
+            said: Some(crate::talk_answer::Said::Told(crate::Told {
+                told: Some(crate::told::Told::Deleting(_)),
+            })),
+        }))
+    ));
+    link.tell(Told::Deleted(vec![(pool, 0)]));
+    while heard.try_recv().is_ok() {}
+    link.still_deleting();
+    assert!(heard.try_recv().is_err(), "told deleted: nothing more said");
 }

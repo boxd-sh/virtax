@@ -34,7 +34,9 @@ use crate::state::{AnyLayer, PIECE, Stretch};
 
 mod answered;
 mod caught_up;
+mod deletes_held;
 mod held_back;
+mod maker_hooks;
 mod pile;
 mod questions;
 mod switch_barrier;
@@ -326,6 +328,7 @@ impl Pool {
                         disk_used: None,
                         disk_unpushed: None,
                         disk_cached: None,
+                        pinned: Vec::new(),
                     })
                     .await;
                     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -705,7 +708,7 @@ async fn two_workers_share_one_pool_through_the_real_control_and_never_hold_the_
         let disk = reader.warm(&EngineVolume::from("dsk-a")).unwrap();
         let mut read = vec![0u8; DISK];
         disk.read(0, &mut read).unwrap();
-        reader.stop();
+        let _ = reader.stop();
         read
     })
     .await

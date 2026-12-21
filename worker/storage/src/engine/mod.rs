@@ -1,4 +1,5 @@
 mod cluster;
+mod copies;
 mod disk;
 #[allow(clippy::module_inception)]
 mod engine;
@@ -8,6 +9,7 @@ mod import;
 mod layer;
 mod memory;
 mod pieces;
+mod pin;
 mod place;
 mod pool;
 mod room;
@@ -23,8 +25,8 @@ use std::sync::Arc;
 
 pub use cluster::{
     AnyLayer, Asking, Chain, Cluster, DiskUsage, LayerName, LiveLeft, LocalLayer, MemoryLayerName,
-    NoSuchLayer, NoSuchPoint, NoSuchVolume, NodeName, PointId, PoolFull, PoolName, SeenFile,
-    Segment, Told, Use, Volume, VolumeName,
+    NoSuchDiskLayer, NoSuchLayer, NoSuchPoint, NoSuchVolume, NodeName, PointId, PoolFull, PoolName,
+    SeenFile, Segment, Told, Use, Volume, VolumeName,
 };
 pub use disk::{Chunks, Disk};
 pub use engine::{

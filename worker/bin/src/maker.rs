@@ -15,6 +15,12 @@ pub trait Hooks: Send + Sync {
 
     fn whole(&self, layer: &LayerName);
 
+    /// Whether the disk being made is still wanted: once it is not, the make
+    /// ends at its next step and writes nothing more.
+    fn wanted(&self) -> bool {
+        true
+    }
+
     /// Who holds `on:at` by the record, with this worker's grants still on
     /// their way, as the storage server reads a segment: asked where a put
     /// of the layer being made there was refused.
@@ -32,6 +38,27 @@ pub trait Hooks: Send + Sync {
 pub struct Made {
     pub size: u64,
     pub says: Option<virtax_machine::proto::ImageSays>,
+    /// Whether every write of the make ended: nothing of it is still on its
+    /// way to the pool.
+    pub settled: bool,
+}
+
+/// A make that ended because its disk is no longer wanted: whether every
+/// write of it ended (`settled`), so that its layer's places may be given
+/// back, or one may still reach the pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the disk is no longer wanted: its make ended")]
+pub struct NotWanted {
+    pub settled: bool,
+}
+
+/// A make that failed with a write of its layer that may still reach the
+/// pool: its places are not given back, nor taken as written by no one,
+/// until this worker's program starts again.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{why}")]
+pub struct Unsettled {
+    pub why: String,
 }
 
 pub use engine::Readability;
@@ -51,12 +78,17 @@ pub trait Maker: Send + Sync + 'static {
 
 pub struct ClusterHooks<C> {
     pub cluster: Arc<C>,
+    /// Cleared once the disk is no longer wanted here.
+    pub wanted: Arc<std::sync::atomic::AtomicBool>,
     pub runtime: Handle,
     /// The disk being made, and why it waits while nothing else holds it up:
     /// its image being fetched, or nothing.
     pub disk: VolumeName,
     pub meanwhile: Option<String>,
     pub short: std::sync::atomic::AtomicBool,
+    /// Every place this make was granted: what it gives back, and nothing
+    /// another make of the layer was granted.
+    pub granted: std::sync::Mutex<Vec<(crate::names::PoolVolumeName, u64)>>,
 }
 
 impl<C: Cluster> ClusterHooks<C> {
@@ -120,6 +152,12 @@ impl<C: Cluster> Hooks for ClusterHooks<C> {
             }
             _ => {}
         }
+        if let Ok(placed) = &granted {
+            self.granted
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((placed.on.clone(), placed.at));
+        }
         granted
     }
 
@@ -128,6 +166,10 @@ impl<C: Cluster> Hooks for ClusterHooks<C> {
             layer: AnyLayer::Disk(layer.clone()),
             of: None,
         });
+    }
+
+    fn wanted(&self) -> bool {
+        self.wanted.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Answered as the storage server's question of a place is: from a
@@ -139,10 +181,12 @@ impl<C: Cluster> Hooks for ClusterHooks<C> {
         on: &crate::names::PoolVolumeName,
         at: u64,
     ) -> Result<Vec<virtax_storage::Segment>, String> {
-        let caught_up = self.runtime.block_on(tokio::time::timeout(
-            crate::link::KNOWING,
-            self.cluster.caught_up(),
-        ));
+        // Made inside the runtime: this is called from the image maker's
+        // engine threads, which are no runtime's, and a timer made outside
+        // one panics.
+        let caught_up = self.runtime.block_on(async {
+            tokio::time::timeout(crate::link::KNOWING, self.cluster.caught_up()).await
+        });
         if caught_up.is_err() {
             tracing::warn!(%on, at, "this worker's view has not applied a report of its own: who holds a place is answered as the view has it");
         }
@@ -199,7 +243,7 @@ pub fn public_reach(
     )
 }
 
-struct Bridge(Arc<dyn Hooks>);
+pub(crate) struct Bridge(pub(crate) Arc<dyn Hooks>);
 
 impl virtax_images::ClusterHooks for Bridge {
     fn grant(&self, layer: &engine::LayerName) -> Result<Granted, NotGranted> {
@@ -229,6 +273,10 @@ impl virtax_images::ClusterHooks for Bridge {
 
     fn whole(&self, layer: &engine::LayerName) {
         self.0.whole(&LayerName::from(layer.as_str()));
+    }
+
+    fn wanted(&self) -> bool {
+        self.0.wanted()
     }
 }
 
@@ -309,6 +357,15 @@ impl Maker for Images {
         };
         let made =
             match virtax_images::make(&source, &layer, &making, Arc::new(Bridge(hooks.clone()))) {
+                Err(virtax_images::MakeError::NotWanted { settled }) => {
+                    return Err(NotWanted { settled }.into());
+                }
+                Err(virtax_images::MakeError::Unsettled(error)) => {
+                    return Err(Unsettled {
+                        why: error.to_string(),
+                    }
+                    .into());
+                }
                 Err(virtax_images::MakeError::Finish(virtax_images::FinishError::TooSmall {
                     size: 0,
                     needs,
@@ -329,13 +386,25 @@ impl Maker for Images {
                         },
                         other => other,
                     };
-                    virtax_images::make(&source, &layer, &making, Arc::new(Bridge(hooks)))?
+                    match virtax_images::make(&source, &layer, &making, Arc::new(Bridge(hooks))) {
+                        Err(virtax_images::MakeError::NotWanted { settled }) => {
+                            return Err(NotWanted { settled }.into());
+                        }
+                        Err(virtax_images::MakeError::Unsettled(error)) => {
+                            return Err(Unsettled {
+                                why: error.to_string(),
+                            }
+                            .into());
+                        }
+                        made => made?,
+                    }
                 }
                 made => made?,
             };
         Ok(Made {
             size: made.size,
             says: made.says.map(checked).transpose()?,
+            settled: made.settled,
         })
     }
 

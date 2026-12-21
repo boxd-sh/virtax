@@ -416,6 +416,32 @@ impl State {
         self.use_places(changed);
     }
 
+    /// Seals for `layer` every place `by` holds for it.
+    pub(crate) fn seal_layer_of(&mut self, layer: &proto::StoredLayerName, by: &str) {
+        let held: Vec<u64> = self
+            .segments()
+            .on_layer(layer)
+            .filter(|(_, segment)| matches!(&segment.r#use, Some(Use::Held(held)) if held.by == by))
+            .map(|(position, _)| position)
+            .collect();
+        self.use_places(held.into_iter().map(|position| (position, sealed(layer))));
+    }
+
+    /// Frees the places sealed for `layer` and those `by` holds for it.
+    pub(crate) fn free_layer_of(&mut self, layer: &proto::StoredLayerName, by: &str) {
+        let freed: Vec<u64> = self
+            .segments()
+            .on_layer(layer)
+            .filter(|(_, segment)| match &segment.r#use {
+                Some(Use::Sealed(sealed)) => sealed.layer.as_ref() == Some(layer),
+                Some(Use::Held(held)) => held.by == by && held.layer.as_ref() == Some(layer),
+                Some(Use::Free(_)) | None => false,
+            })
+            .map(|(position, _)| position)
+            .collect();
+        self.use_places(freed.into_iter().map(|position| (position, free())));
+    }
+
     /// Frees the places sealed for `layer`, and with `held_too` those held
     /// for it as well.
     pub(crate) fn free_layer(&mut self, layer: &proto::StoredLayerName, held_too: bool) {

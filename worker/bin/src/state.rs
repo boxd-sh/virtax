@@ -270,8 +270,12 @@ impl Machine {
     }
 }
 
+/// The places of a worker's share in use, each with the layer, layer of
+/// memory or point's state it is of.
+pub type ShareInUse = BTreeMap<(PoolVolumeName, u64), AnyLayer>;
+
 /// Places of the pool, by pool.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Places(pub BTreeMap<PoolVolumeName, BTreeSet<u64>>);
 
 impl Places {
@@ -874,6 +878,41 @@ impl State {
             .map_or(self.pools.as_slice(), Vec::as_slice)
     }
 
+    /// The places of `node`'s pieces the state has a layer, a layer of
+    /// memory, a point or anything else in: its share of the pool in use.
+    pub fn used_in_share(&self, node: &NodeName) -> ShareInUse {
+        let mut share = Places::default();
+        for stretch in self.pieces_of(node) {
+            for at in self.segments_in(stretch) {
+                share.insert(stretch.on.clone(), at);
+            }
+        }
+        let disks = self.layers.iter().flat_map(|(name, layer)| {
+            layer
+                .segments
+                .iter()
+                .map(move |placed| (placed, AnyLayer::Disk(name.clone())))
+        });
+        let memory = self.memory.iter().flat_map(|(name, layer)| {
+            layer
+                .segments
+                .iter()
+                .map(move |placed| (placed, AnyLayer::Memory(name.clone())))
+        });
+        let points = self.points.iter().flat_map(|(point, found)| {
+            found
+                .segments
+                .iter()
+                .map(move |placed| (placed, AnyLayer::State(point.clone())))
+        });
+        disks
+            .chain(memory)
+            .chain(points)
+            .filter(|(placed, _)| share.holds(&placed.on, placed.at))
+            .map(|(placed, layer)| ((placed.on.clone(), placed.at), layer))
+            .collect()
+    }
+
     fn segments_in(&self, stretch: &Stretch) -> impl Iterator<Item = u64> + use<> {
         let segment = self.segment;
         let first = stretch.from.next_multiple_of(segment);
@@ -1267,6 +1306,30 @@ impl State {
             .filter(|placed| seen.insert((placed.on.clone(), placed.at)))
             .map(|placed| segment(placed, wire_memory(name), layer.whole))
             .collect())
+    }
+
+    /// Where a frozen layer of a disk is in the pool.
+    pub fn disk_layer(&self, name: &LayerName) -> Result<Vec<wire::Segment>, Refused> {
+        let layer = self
+            .layers
+            .get(name)
+            .ok_or_else(|| Refused::NoSuchLayer(name.clone()))?;
+        let mut seen = BTreeSet::new();
+        Ok(layer
+            .segments
+            .iter()
+            .filter(|placed| seen.insert((placed.on.clone(), placed.at)))
+            .map(|placed| segment(placed, wire_disk(name), layer.is_whole()))
+            .collect())
+    }
+
+    /// Where any layer is in the pool, of whichever kind.
+    pub fn places(&self, layer: &AnyLayer) -> Result<Vec<wire::Segment>, Refused> {
+        match layer {
+            AnyLayer::Disk(name) => self.disk_layer(name),
+            AnyLayer::Memory(name) => self.memory_layer(name),
+            AnyLayer::State(point) => self.state_segments(point),
+        }
     }
 
     /// Every layer, layer of memory and point's state this state has at
@@ -2626,6 +2689,66 @@ mod tests {
             state
                 .at_place(&PoolVolumeName::from("storage-2"), 0)
                 .is_empty()
+        );
+    }
+
+    /// A worker's share in use: the places of its own pieces the state has
+    /// anything in, and none of another worker's.
+    #[test]
+    fn the_share_in_use_is_the_places_of_the_workers_own_pieces_that_hold_something() {
+        let on = PoolVolumeName::from("storage-1");
+        let mut state = State::new(
+            64 * MIB,
+            vec![Stretch {
+                on: on.clone(),
+                from: 0,
+                to: 512 * MIB,
+            }],
+        );
+        let node = NodeName::from("worker-1");
+        state.handed.insert(
+            node.clone(),
+            vec![Stretch {
+                on: on.clone(),
+                from: 0,
+                to: 256 * MIB,
+            }],
+        );
+        let placed = |at: u64, by: &str| Placed {
+            on: on.clone(),
+            at,
+            by: NodeName::from(by),
+        };
+        state.layers.insert(
+            LayerName::from("an-image"),
+            Layer {
+                is: LayerIs::Frozen { whole: true },
+                segments: vec![placed(0, "worker-1"), placed(320 * MIB, "worker-2")],
+            },
+        );
+        state.memory.insert(
+            MemoryLayerName::from("point-a"),
+            MemoryLayer {
+                size: MIB,
+                segments: vec![placed(128 * MIB, "worker-2")],
+                whole: true,
+                here: BTreeSet::new(),
+            },
+        );
+        let share = state.used_in_share(&node);
+        assert_eq!(
+            share.get(&(on.clone(), 0)),
+            Some(&AnyLayer::Disk(LayerName::from("an-image")))
+        );
+        assert_eq!(
+            share.get(&(on.clone(), 128 * MIB)),
+            Some(&AnyLayer::Memory(MemoryLayerName::from("point-a"))),
+            "written by another, in this share"
+        );
+        assert!(!share.contains_key(&(on.clone(), 64 * MIB)), "free");
+        assert!(
+            !share.contains_key(&(on.clone(), 320 * MIB)),
+            "another worker's share"
         );
     }
 }

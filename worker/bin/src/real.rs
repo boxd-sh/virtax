@@ -143,6 +143,8 @@ pub struct Real {
     views: Views,
     agreed_views: Views,
     free: Mutex<Option<Arc<Free>>>,
+    /// The places held for deletes, as the worker's deletes keep them.
+    deletes: std::sync::OnceLock<Arc<std::sync::Mutex<Places>>>,
     #[cfg_attr(not(test), allow(dead_code))]
     held_back: Arc<std::sync::atomic::AtomicBool>,
     /// For tests: the next grant's first proposal is made and its answer lost.
@@ -223,6 +225,9 @@ struct Free {
     view: Arc<State>,
     taken: Places,
     free: u64,
+    /// The places held for deletes it was made with: made again when they
+    /// change, as when the agreed state does.
+    deleting: Places,
 }
 
 /// The places this worker granted that the agreed state does not hold yet,
@@ -341,6 +346,18 @@ fn held_places(agreed: &Agreed, pieces: &[Stretch]) -> Places {
     held
 }
 
+/// A layer the record pins, as this worker names it; none for one named
+/// without a name, which nothing can fetch.
+fn pinned_layer(key: virtax_cluster::state::places::LayerKey) -> Option<AnyLayer> {
+    use virtax_cluster::state::places::LayerKey;
+    match key {
+        LayerKey::Disk(name) => Some(AnyLayer::Disk(name.into())),
+        LayerKey::Memory(name) => Some(AnyLayer::Memory(name.into())),
+        LayerKey::State(point) => Some(AnyLayer::State(point.into())),
+        LayerKey::Unnamed => None,
+    }
+}
+
 /// What a worker tells the control nodes of itself: its usage, its size, how
 /// far its memory may be promised, and its build.
 fn usage_request(
@@ -354,6 +371,7 @@ fn usage_request(
         from: node.0.clone(),
         usage: Some(cluster::Usage {
             has: Some(virtax_cluster::host_has()),
+            pinned: usage.pinned.clone(),
             endpoint: None,
             networks: Vec::new(),
             load: usage.load,
@@ -520,6 +538,7 @@ impl Real {
             views: Mutex::new(None),
             agreed_views: Mutex::new(None),
             free: Mutex::new(None),
+            deletes: std::sync::OnceLock::new(),
             held_back,
             #[cfg(test)]
             unknown_once: std::sync::atomic::AtomicBool::new(false),
@@ -665,25 +684,35 @@ impl Real {
             .free
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A place queued or ordered deleted is no one's to grant until its
+        // delete is told ended: granted, its new writing could be deleted.
+        let deleting = self
+            .deletes
+            .get()
+            .map(|held| {
+                held.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+            })
+            .unwrap_or_default();
         if let Some(made) = free.as_ref()
             && Arc::ptr_eq(&made.agreed, &agreed)
+            && made.deleting == deleting
         {
             return (Arc::clone(made), false);
         }
         let view = self.view_of(&self.agreed_views, Arc::clone(&agreed), &lineage);
         let held = held_places(&agreed, view.pieces_of(&self.node));
         let mut taken = view.places_used();
-        for (on, ats) in &held.0 {
-            for at in ats {
-                taken.insert(on.clone(), *at);
-            }
-        }
+        taken.extend(&held);
+        taken.extend(&deleting);
         let free_count = view.free_places(&self.node, &|on, at| taken.holds(on, at));
         let made = Arc::new(Free {
             agreed,
             view,
             taken,
             free: free_count,
+            deleting,
         });
         *free = Some(Arc::clone(&made));
         (made, true)
@@ -1977,6 +2006,20 @@ impl Cluster for Real {
         self.report_and_wait(self.said(reported)).await
     }
 
+    fn pinned_here(&self) -> std::collections::BTreeSet<AnyLayer> {
+        let (_, agreed) = self.cluster.repository().agreed();
+        let Some(member) = agreed
+            .table::<virtax_cluster::state::Members>()
+            .get(&self.node.0)
+        else {
+            return std::collections::BTreeSet::new();
+        };
+        virtax_cluster::apply::pin::pinned_layers(&agreed, member)
+            .into_iter()
+            .filter_map(pinned_layer)
+            .collect()
+    }
+
     fn held(&self) -> Option<String> {
         self.cluster.repository().held().or_else(|| {
             outrun(
@@ -2230,8 +2273,68 @@ impl Cluster for Real {
             })
     }
 
+    fn held_for_deletes(&self, held: Arc<std::sync::Mutex<Places>>) {
+        let _ = self.deletes.set(held);
+    }
+
+    fn held_here(&self, layer: &AnyLayer) -> Vec<(PoolVolumeName, u64)> {
+        let Some(stored) = reported::layer(layer) else {
+            return Vec::new();
+        };
+        let (_, agreed) = self.cluster.repository().agreed();
+        agreed
+            .segments()
+            .held_by(&self.node.0, &stored)
+            .map(|segment| (PoolVolumeName::from(segment.on.as_str()), segment.at))
+            .collect()
+    }
+
+    fn rules(&self) -> u32 {
+        virtax_cluster::rules_of(&self.cluster.repository().agreed().1)
+    }
+
+    fn refers_to(&self, layer: &AnyLayer) -> bool {
+        let Some(stored) = reported::layer(layer) else {
+            return true;
+        };
+        self.cluster
+            .repository()
+            .agreed()
+            .1
+            .refers_to_layer(&stored)
+    }
+
+    fn states_ended_here(&self) -> Vec<PointId> {
+        let (_, agreed) = self.cluster.repository().agreed();
+        let points = agreed.table::<virtax_cluster::state::Points>();
+        let mut ended: BTreeSet<PointId> = BTreeSet::new();
+        for (_, segment) in agreed.segments().held_by_holder(&self.node.0) {
+            let Some(segment::Use::Held(held)) = &segment.r#use else {
+                continue;
+            };
+            let Some(layer) = &held.layer else {
+                continue;
+            };
+            let Some(stored_layer_name::Name::State(point)) = &layer.name else {
+                continue;
+            };
+            let failed = points
+                .get(point)
+                .is_some_and(|found| found.failed.is_some());
+            if failed || !agreed.refers_to_layer(layer) {
+                ended.insert(PointId::from(point.as_str()));
+            }
+        }
+        ended.into_iter().collect()
+    }
+
     fn granted_at(&self, on: &PoolVolumeName, at: u64) -> Option<AnyLayer> {
-        let granted = self.granted.lock().expect("the grants are not poisoned");
+        let mut granted = self.granted.lock().expect("the grants are not poisoned");
+        // Brought up to the agreed state first, as a grant is: a grant the
+        // agreed state holds by now, or has let go of, is no longer one on
+        // its way.
+        let free = self.free();
+        checked_against(&mut granted, &free);
         if !granted.places.holds(on, at) {
             return None;
         }
@@ -5015,6 +5118,7 @@ mod tests {
                     disk_used: None,
                     disk_unpushed: None,
                     disk_cached: None,
+                    pinned: Vec::new(),
                 },
                 overcommit,
                 &[],
@@ -5043,6 +5147,42 @@ mod tests {
     }
 
     #[test]
+    fn every_usage_report_carries_what_the_storage_server_said_of_each_pinned_layer() {
+        let pinned = vec![cluster::PinnedHere {
+            of: Some(cluster::StoredLayerName {
+                name: Some(cluster::stored_layer_name::Name::Disk("image".into())),
+            }),
+            whole: false,
+            lacks: Some(4096),
+        }];
+        let usage = usage_request(
+            &NodeName::from("worker-0"),
+            &Usage {
+                load: 0.0,
+                cpu: 0.0,
+                memory: 0.0,
+                cpus: 8,
+                memory_total: 32 << 30,
+                memory_in_use: None,
+                memory_reclaimable: None,
+                memory_put_away: None,
+                put_away_room: None,
+                disk: None,
+                disk_used: None,
+                disk_unpushed: None,
+                disk_cached: None,
+                pinned: pinned.clone(),
+            },
+            virtax_cluster::Overcommit::default(),
+            &[],
+            &BTreeMap::new(),
+        )
+        .usage
+        .expect("a usage");
+        assert_eq!(usage.pinned, pinned);
+    }
+
+    #[test]
     fn every_usage_report_carries_the_workers_stretches_of_the_pool_and_the_segment_size() {
         let usage = usage_request(
             &NodeName::from("worker-0"),
@@ -5060,6 +5200,7 @@ mod tests {
                 disk_used: None,
                 disk_unpushed: None,
                 disk_cached: None,
+                pinned: Vec::new(),
             },
             virtax_cluster::Overcommit::default(),
             &[Stretch {
@@ -5155,9 +5296,10 @@ mod tests {
             disk_used: Some(300 << 30),
             disk_unpushed: Some(2 << 30),
             disk_cached: Some(200 << 30),
+            pinned: Vec::new(),
         })
         .await;
-        let sent = usages.lock().unwrap().get("worker-0").copied();
+        let sent = usages.lock().unwrap().get("worker-0").cloned();
         assert_eq!(
             sent,
             Some(Usage {
@@ -5174,6 +5316,7 @@ mod tests {
                 disk_used: Some(300 << 30),
                 disk_unpushed: Some(2 << 30),
                 disk_cached: Some(200 << 30),
+                pinned: Vec::new(),
             })
         );
         stop.cancel();
@@ -5248,7 +5391,7 @@ mod tests {
             "the control node hears what the worker's build applies within a moment of its start, not {} s after",
             crate::measure::EVERY.as_secs()
         );
-        let told = control.usage().lock().unwrap().get("worker-0").copied();
+        let told = control.usage().lock().unwrap().get("worker-0").cloned();
         assert_eq!(told.map(|usage| usage.cpu), Some(0.0));
         stop.cancel();
         measuring.await.unwrap().unwrap();
@@ -5461,5 +5604,30 @@ mod room_said_tests {
             logged.contains("took_us=3000") && logged.contains("counted=true"),
             "{logged}"
         );
+    }
+}
+
+#[cfg(test)]
+mod pinned_tests {
+    use virtax_cluster::state::places::LayerKey;
+
+    use super::*;
+
+    #[test]
+    fn each_layer_the_record_pins_is_named_as_this_worker_names_it_and_one_without_a_name_is_none()
+    {
+        assert_eq!(
+            pinned_layer(LayerKey::Disk("image".into())),
+            Some(AnyLayer::Disk("image".into()))
+        );
+        assert_eq!(
+            pinned_layer(LayerKey::Memory("mch_a.1".into())),
+            Some(AnyLayer::Memory("mch_a.1".into()))
+        );
+        assert_eq!(
+            pinned_layer(LayerKey::State("p".into())),
+            Some(AnyLayer::State("p".into()))
+        );
+        assert_eq!(pinned_layer(LayerKey::Unnamed), None);
     }
 }

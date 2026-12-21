@@ -1293,3 +1293,197 @@ fn a_mixed_roll_in_either_order_leaves_a_switched_machine_as_it_was() {
         );
     }
 }
+
+fn move_to(to: &str) -> proto::Change {
+    change(Change::MoveMachine(proto::MoveMachine {
+        machine: String::from("m1"),
+        to: String::from(to),
+        ..Default::default()
+    }))
+}
+
+#[test]
+fn from_the_ninth_rules_an_arriving_machine_is_refused_a_second_move_and_can_still_be_brought_back()
+{
+    for to in ["w1", ""] {
+        let mut state = switched(9);
+        let machine = held::machine(&state, 0);
+        assert_eq!(
+            (machine.on.as_deref(), machine.arriving.clone()),
+            (
+                Some("w2"),
+                Some(proto::Arriving {
+                    from: String::from("w1")
+                })
+            ),
+            "the switch is applied and the machine arrives"
+        );
+        let before = state.clone();
+        let Outcome::Refused(refusal) = apply(&mut state, move_to(to)) else {
+            panic!("a second move to {to:?} of an arriving machine is taken");
+        };
+        assert_eq!(refusal.detail_type, "virtax.machine.WrongPhase", "{to:?}");
+        assert!(state == before, "{to:?}: nothing changes");
+        let placed: proto::Placed = done(apply(&mut state, back_naming("w1", "w2")))
+            .decode()
+            .unwrap();
+        assert_eq!(placed.on.as_deref(), Some("w1"), "{to:?}: brought back");
+    }
+}
+
+#[test]
+fn below_the_ninth_rules_a_second_move_of_an_arriving_machine_is_applied_as_before() {
+    let mut state = switched(8);
+    let placed: proto::Placed = done(apply(&mut state, move_to("w1"))).decode().unwrap();
+    assert_eq!(
+        (placed.moving.as_deref(), placed.arriving),
+        (Some("w1"), None),
+        "every node applies a log at rules 8 with its own build alike"
+    );
+}
+
+/// The call-off the state keeps of `m1`: its last one, and how many times
+/// it was called off.
+fn calls_off(state: &State) -> (Option<proto::LastCalledOff>, Option<u64>) {
+    (
+        held::machine(state, 0).called_off,
+        state
+            .table::<CallsOff>()
+            .get(&String::from("m1"))
+            .map(|called_off| called_off.off().times),
+    )
+}
+
+fn stayed_by_w2(why: &str) -> proto::Change {
+    report(
+        "w2",
+        20,
+        Reported::Stayed(proto::reported::Stayed {
+            machine: String::from("m1"),
+            why: String::from(why),
+            doing: proto::Doing::Move as i32,
+            at: None,
+            point: String::new(),
+        }),
+    )
+}
+
+#[test]
+fn from_the_ninth_rules_a_bring_back_leaves_the_move_called_off_once() {
+    let mut state = switched(9);
+    assert_eq!(
+        calls_off(&state),
+        (None, None),
+        "arriving, nothing called off"
+    );
+    done(apply(&mut state, back_naming("w1", "w2")));
+    assert_eq!(
+        calls_off(&state),
+        (
+            Some(proto::LastCalledOff {
+                doing: proto::Doing::Move as i32,
+                why: String::from(
+                    "the move was undone: it was brought back to w1 before w2 ran it"
+                ),
+                at: None,
+            }),
+            Some(1)
+        ),
+        "the move undone ends in its call-off"
+    );
+
+    let mut state = switched(9);
+    let why = "a move of it was cut short: it is taken back here";
+    done(apply(&mut state, stayed_by_w2(why)));
+    let called = calls_off(&state);
+    assert_eq!(called.1, Some(1), "the worker called it off first");
+    done(apply(&mut state, back_naming("w1", "w2")));
+    assert_eq!(
+        calls_off(&state),
+        called,
+        "once for one move: the worker's stays"
+    );
+}
+
+#[test]
+fn below_the_ninth_rules_a_bring_back_records_no_call_off() {
+    let mut state = switched(8);
+    done(apply(&mut state, back_naming("w1", "w2")));
+    assert_eq!(calls_off(&state), (None, None));
+}
+
+/// A resize to what the machine has, a plug of a net and an unplug of its
+/// first net: what changes a machine's shape.
+fn reshaping() -> [(&'static str, proto::Change); 3] {
+    [
+        (
+            "resize",
+            change(Change::ResizeMachine(proto::ResizeMachine {
+                machine: String::from("m1"),
+                ..Default::default()
+            })),
+        ),
+        (
+            "plug",
+            change(Change::PlugDevice(proto::PlugDevice {
+                machine: String::from("m1"),
+                device: Some(proto::NewDevice {
+                    kind: Some(proto::new_device::Kind::Net(proto::NewNet {
+                        name: String::from("eth1"),
+                        network: String::from("n1"),
+                        address: String::from("10.1.0.3"),
+                        ..Default::default()
+                    })),
+                }),
+            })),
+        ),
+        (
+            "unplug",
+            change(Change::UnplugDevice(proto::UnplugDevice {
+                machine: String::from("m1"),
+                name: String::from("eth0"),
+            })),
+        ),
+    ]
+}
+
+fn ran_on_w2() -> proto::Change {
+    report(
+        "w2",
+        1,
+        Reported::Transition(proto::Transition {
+            machine: String::from("m1"),
+            to: Phase::Running as i32,
+            on: String::from("w2"),
+        }),
+    )
+}
+
+#[test]
+fn from_the_ninth_rules_an_arriving_machine_is_neither_resized_nor_plugged_nor_unplugged() {
+    for (what, asked) in reshaping() {
+        let mut state = switched(9);
+        let before = state.clone();
+        let Outcome::Refused(refusal) = apply(&mut state, asked.clone()) else {
+            panic!("{what} of an arriving machine is taken");
+        };
+        assert_eq!(refusal.detail_type, "virtax.machine.WrongPhase", "{what}");
+        assert!(state == before, "{what}: nothing changes");
+
+        let mut ran = state.clone();
+        done(apply(&mut ran, ran_on_w2()));
+        done(apply(&mut ran, asked.clone()));
+
+        done(apply(&mut state, back_naming("w1", "w2")));
+        done(apply(&mut state, asked));
+    }
+}
+
+#[test]
+fn below_the_ninth_rules_an_arriving_machine_is_resized_plugged_and_unplugged_as_before() {
+    for (what, asked) in reshaping() {
+        let mut state = switched(8);
+        let outcome = apply(&mut state, asked);
+        assert!(matches!(outcome, Outcome::Done(_)), "{what}: {outcome:?}");
+    }
+}

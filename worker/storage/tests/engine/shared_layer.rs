@@ -17,7 +17,7 @@ fn image(place: &Place, size: u64) -> Model {
             .freeze(&VolumeName::from("seed"), LayerName::from("seed-1"))
             .expect("a freeze");
         settle(&engine);
-        engine.stop();
+        let _ = engine.stop();
     }
     model
 }
@@ -94,6 +94,6 @@ fn two_warms_at_once_over_the_same_image_open_its_layer_once() {
                 warmed.unwrap_or_else(|error| panic!("round {round}: warm {volume}: {error}"));
             model.check(&disk);
         }
-        engine.stop();
+        let _ = engine.stop();
     }
 }

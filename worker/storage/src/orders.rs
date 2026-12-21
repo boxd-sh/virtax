@@ -15,6 +15,31 @@ use crate::link::Link;
 use crate::memory::Module;
 use crate::wire::{self, Order};
 
+/// How often the places of an order to delete still running are said
+/// again to the worker: well within the bound it holds them by (600 s).
+const DELETING_SAID_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// An order to delete's end: its helper stopped and joined, and its
+/// segments told deleted, when the order's thread leaves, whichever way.
+struct Ended {
+    done: Arc<std::sync::atomic::AtomicBool>,
+    link: Arc<Link>,
+    told: Option<Vec<(PoolName, u64)>>,
+    saying: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        self.done.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(saying) = self.saying.take() {
+            let _ = saying.join();
+        }
+        if let Some(told) = self.told.take() {
+            self.link.tell(Told::Deleted(told));
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Subject {
     Volume(VolumeName),
@@ -61,6 +86,10 @@ enum Job {
     Release(VolumeName),
     Resume(VolumeName),
     GiveUp(VolumeName),
+    LetGo {
+        volume: VolumeName,
+        layers: Vec<LayerName>,
+    },
     Follow {
         volume: VolumeName,
         through: Option<u64>,
@@ -83,6 +112,11 @@ enum Job {
 /// before it takes the volume back and fails.
 const RELEASING: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// The longest a let-go of a volume whose record is gone waits for its
+/// layers' writes on their way to the pool: past it, it fails and its places
+/// stay held.
+const LETTING_GO: std::time::Duration = std::time::Duration::from_secs(60);
+
 impl Job {
     fn subject(&self) -> Subject {
         match self {
@@ -93,6 +127,7 @@ impl Job {
             | Self::Release(volume)
             | Self::Resume(volume)
             | Self::GiveUp(volume)
+            | Self::LetGo { volume, .. }
             | Self::Follow { volume, .. }
             | Self::TakeOver { volume, .. }
             | Self::Unfollow(volume)
@@ -163,6 +198,13 @@ impl Job {
                 Self::Resume(volume) => crate::ordered::Order::Resume(crate::OrderResume {
                     volume: volume.as_str().to_owned(),
                 }),
+                Self::LetGo { volume, layers } => crate::ordered::Order::LetGo(crate::OrderLetGo {
+                    volume: volume.as_str().to_owned(),
+                    layers: layers
+                        .iter()
+                        .map(|layer| layer.as_str().to_owned())
+                        .collect(),
+                }),
                 Self::GiveUp(volume) => crate::ordered::Order::GiveUp(crate::OrderGiveUp {
                     volume: volume.as_str().to_owned(),
                 }),
@@ -232,6 +274,7 @@ impl Job {
             Self::Release(_) => Some("release"),
             Self::Resume(_) => Some("resume"),
             Self::GiveUp(_) => Some("give up"),
+            Self::LetGo { .. } => Some("let go"),
             Self::Follow { through: None, .. } => Some("follow"),
             Self::Follow {
                 through: Some(_), ..
@@ -310,6 +353,15 @@ impl Orders {
     ) {
         tracing::info!(?order, "ordered");
         let jobs = match order {
+            Order::Pin(layers) => {
+                self.engine.pin(&layers);
+                Vec::new()
+            }
+            Order::Unpin(layers) => {
+                self.engine.unpin(&layers);
+                self.link.unpinned(&layers);
+                Vec::new()
+            }
             Order::Warm {
                 volume,
                 until_resumed,
@@ -320,16 +372,23 @@ impl Orders {
             Order::Freeze { volume, live } => vec![Job::Freeze { volume, live }],
             Order::Save(layer) => vec![Job::Save(layer)],
             Order::Bring(layers) => layers.into_iter().map(Job::Bring).collect(),
-            Order::Keep { point, state, seen } => vec![Job::Keep { point, state, seen }],
+            Order::Keep { point, state, seen } => {
+                self.engine.keep_ordered(&point);
+                vec![Job::Keep { point, state, seen }]
+            }
             Order::Fetch { point, seen } => vec![Job::Fetch { point, seen }],
             Order::Drop { volume, removed } => vec![Job::Drop { volume, removed }],
             Order::Grow { volume, size } => vec![Job::Grow { volume, size }],
             Order::Forget(layers) => vec![Job::Forget(layers)],
-            Order::Local => vec![Job::Local],
+            Order::Local => {
+                self.engine.conversation_began();
+                vec![Job::Local]
+            }
             Order::KnownStore { store, volumes } => vec![Job::KnownStore { store, volumes }],
             Order::Release(volume) => vec![Job::Release(volume)],
             Order::Resume(volume) => vec![Job::Resume(volume)],
             Order::GiveUp(volume) => vec![Job::GiveUp(volume)],
+            Order::LetGo { volume, layers } => vec![Job::LetGo { volume, layers }],
             Order::Follow(volume) => vec![Job::Follow {
                 volume,
                 through: None,
@@ -359,12 +418,45 @@ impl Orders {
             // of its own, never one of the jobs'.
             Order::Delete(segments) => {
                 let (engine, link) = (Arc::clone(&self.engine), Arc::clone(&self.link));
-                let ended = segments.clone();
+                let ended: Vec<(PoolName, u64)> = segments
+                    .iter()
+                    .map(|(on, at, _)| (on.clone(), *at))
+                    .collect();
+                let told = ended.clone();
+                self.link.deleting(&ended);
                 if let Err(error) = std::thread::Builder::new()
                     .name(String::from("delete"))
                     .spawn(move || {
+                        // Said again while it runs, so that a worker holds
+                        // the places past its own bound on a store that
+                        // stalls.
+                        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        // Ended and told deleted however the delete returns,
+                        // a panic included: else the places would be said
+                        // as being deleted for ever, and never told deleted.
+                        let mut end = Ended {
+                            done: Arc::clone(&done),
+                            link: Arc::clone(&link),
+                            told: Some(told),
+                            saying: None,
+                        };
+                        let saying = {
+                            let (link, done) = (Arc::clone(&link), Arc::clone(&done));
+                            std::thread::Builder::new()
+                                .name(String::from("deleting"))
+                                .spawn(move || {
+                                    let mut since = std::time::Instant::now();
+                                    while !done.load(std::sync::atomic::Ordering::Acquire) {
+                                        std::thread::sleep(std::time::Duration::from_millis(200));
+                                        if since.elapsed() >= DELETING_SAID_EVERY {
+                                            since = std::time::Instant::now();
+                                            link.still_deleting();
+                                        }
+                                    }
+                                })
+                        };
+                        end.saying = saying.ok();
                         engine.delete_given_back(&segments);
-                        link.tell(Told::Deleted(segments));
                     })
                 {
                     tracing::warn!(%error, "segments given back are not deleted: no thread for it");
@@ -488,7 +580,9 @@ impl Orders {
                 });
             }
             Job::Keep { point, state, seen } => {
-                self.engine.keep_state_seeing(point, state, seen.as_ref())?;
+                let kept = self.engine.keep_state_seeing(point, state, seen.as_ref());
+                self.engine.keep_ended(point);
+                kept?;
             }
             Job::Fetch { point, seen } => {
                 self.engine.fetch_state_seeing(point, *seen)?;
@@ -530,6 +624,14 @@ impl Orders {
             Job::Resume(volume) => {
                 self.engine.resume(volume)?;
                 self.link.tell(Told::Resumed(volume.clone()));
+            }
+            Job::LetGo { volume, layers } => {
+                if let Some(disk) = self.engine.disk(volume) {
+                    disk.end_waiting();
+                }
+                self.engine.mark_removed(layers);
+                self.blocks.let_go(volume, crate::blocks::LetGo::Dropped);
+                self.engine.let_go_removed(volume, layers, LETTING_GO)?;
             }
             Job::GiveUp(volume) => {
                 if let Some(disk) = self.engine.disk(volume) {
@@ -712,6 +814,35 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+
+    /// An order to delete whose thread leaves by a panic is ended all the
+    /// same: its places told deleted, and no longer said as being deleted.
+    #[test]
+    fn an_order_to_delete_left_by_a_panic_is_told_deleted_all_the_same() {
+        let link = Link::new();
+        let pool = PoolName::from("bucket-a");
+        link.deleting(&[(pool.clone(), 0)]);
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ended = {
+            let (link, done) = (Arc::clone(&link), Arc::clone(&done));
+            std::thread::spawn(move || {
+                let _end = Ended {
+                    done,
+                    link,
+                    told: Some(vec![(pool, 0)]),
+                    saying: None,
+                };
+                panic!("a delete that panics");
+            })
+            .join()
+        };
+        assert!(ended.is_err(), "the thread panicked");
+        assert!(
+            done.load(std::sync::atomic::Ordering::Acquire),
+            "the helper is told to stop"
+        );
+        assert!(!link.is_deleting(), "no longer said as being deleted");
+    }
     use crate::engine::{EngineConfig, NodeName, PageSink, PageSource};
     use crate::vhost;
 

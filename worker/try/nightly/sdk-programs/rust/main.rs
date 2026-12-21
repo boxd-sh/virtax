@@ -25,8 +25,9 @@ use tokio_stream::{Stream, StreamExt};
 use virtax::{
     Api, ApiKey, Arrival, Block, Bytes, CertificateChoice, CertificateState, Client, Conflict,
     DiskState, Egress, Environment, Error, Exec, Forbidden, Invalid, Learner, Missing, Most,
-    MoveStep, Net, Phase, PointState, PortProtocol, Proof, RecordKind, RemoveDisks, SecretFile,
-    SecretRef, Size, Terminal, TunnelTo, Typed, Unavailable, UsesService, With, Written,
+    MoveStep, Net, NodeName, Phase, Pinned, PointState, PortProtocol, Proof, RecordKind,
+    RemoveDisks, SecretFile, SecretRef, Size, Terminal, TunnelTo, Typed, Unavailable, UsesService,
+    With, Written,
 };
 
 const SSH_KEY: &str =
@@ -417,7 +418,11 @@ async fn main() {
         }
         machine
     };
-    let (machine, ()) = tokio::join!(main_line, section("efi", efi(&it)));
+    let (machine, (), ()) = tokio::join!(
+        main_line,
+        section("efi", efi(&it)),
+        section("pinning", pinning(&it))
+    );
     section("removal", removal(&it, machine, data, network, store)).await;
     // Last of all: to an API key it is refused (NeedsPerson); a session it would end.
     let access = it.client.access();
@@ -1393,6 +1398,278 @@ async fn storage(
         }
     }
     (network, boot, data)
+}
+
+/// GET until the `pinned` it answers says THERE, within SECONDS: the last `pinned` seen.
+async fn whole<G, F>(
+    get: G,
+    seconds: u64,
+    there: impl Fn(&Pinned) -> bool,
+) -> Result<Option<Pinned>, Error>
+where
+    G: Fn() -> F,
+    F: Future<Output = Result<Option<Pinned>, Error>>,
+{
+    let until = Instant::now() + Duration::from_secs(seconds);
+    loop {
+        let pinned = get().await?;
+        if pinned.as_ref().is_some_and(&there) || Instant::now() >= until {
+            return Ok(pinned);
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+}
+
+fn every_worker(pinned: &Pinned) -> bool {
+    pinned.workers > 0 && pinned.on.len() >= pinned.workers as usize
+}
+
+/// What is wrong with a pin's answer, or nothing: pinned, to every worker or to ONE alone, on workers the cluster
+/// has.
+fn pin_wrong(
+    pinned: Option<&Pinned>,
+    workers: &[NodeName],
+    one: Option<&NodeName>,
+) -> Option<String> {
+    let Some(pinned) = pinned else {
+        return Some("not pinned".to_owned());
+    };
+    let known = pinned.on.iter().all(|on| workers.contains(on));
+    let right = match one {
+        None => {
+            pinned.to.is_none() && pinned.workers >= 1 && pinned.workers as usize <= workers.len()
+        }
+        Some(one) => pinned.workers == 1 && pinned.to.as_deref() == Some(std::slice::from_ref(one)),
+    };
+    (!known || !right).then(|| format!("{pinned:?}"))
+}
+
+/// Pinning: a small disk of its own and a point of a small machine of its own, each pinned to every worker (and
+/// waited for until `pinned` says it is on all of them), then to one worker named, then unpinned; and the refusals of
+/// a pin to a node that is no worker and to one that does not exist. Whatever fails, what it made is unpinned and
+/// removed at its end.
+async fn pinning(it: &Run) -> Result<(), String> {
+    let c = &it.client;
+    let nodes = c.nodes().await.map_err(|error| format!("{error:?}"))?;
+    let workers: Vec<NodeName> = nodes
+        .members
+        .iter()
+        .filter_map(|member| match member {
+            virtax::Member::Worker(worker) => Some(worker.name.clone()),
+            _ => None,
+        })
+        .collect();
+    let not_worker = nodes
+        .leader
+        .clone()
+        .or_else(|| nodes.controls.first().map(|control| control.name.clone()));
+    let Some(one) = workers.first().cloned() else {
+        return Err("the cluster has no worker".to_owned());
+    };
+    let nonode = format!("nightly-sdk-{}-nonode", it.slug);
+    let disks = call!(c => disks());
+    let disk = step(
+        "Disks::from_image (to pin)",
+        300,
+        named!(call!(disks => from_image(it.image.clone())), "pin").wait(),
+        |d| (!matches!(d.state, DiskState::Ready)).then(|| format!("{:?}", d.state)),
+    )
+    .await;
+    if let Some(disk) = &disk {
+        let handle = call!(c => disk(disk.id.clone()));
+        let get = || async { handle.get().await.map(|d| d.pinned) };
+        step(
+            "DiskHandle::pin (every worker)",
+            60,
+            call!(handle => pin()),
+            |d| pin_wrong(d.pinned.as_ref(), &workers, None),
+        )
+        .await;
+        step(
+            "DiskHandle::pin: on every worker it is to be on",
+            270,
+            whole(get, 240, every_worker),
+            |p| {
+                (!p.as_ref()
+                    .is_some_and(|p| every_worker(p) && p.on.len() == p.workers as usize))
+                .then(|| format!("{p:?}"))
+            },
+        )
+        .await;
+        step(
+            "DiskHandle::pin (one worker named)",
+            60,
+            call!(handle => pin()).on(one.clone()),
+            |d| pin_wrong(d.pinned.as_ref(), &workers, Some(&one)),
+        )
+        .await;
+        step(
+            "DiskHandle::pin: on the worker named",
+            150,
+            whole(get, 120, |p| p.workers == 1 && p.on.contains(&one)),
+            |p| {
+                (!p.as_ref()
+                    .is_some_and(|p| p.workers == 1 && p.on.contains(&one)))
+                .then(|| format!("{p:?}"))
+            },
+        )
+        .await;
+        if let Some(not_worker) = &not_worker {
+            refused(
+                "DiskHandle::pin (to a node that is no worker)",
+                call!(handle => pin()).on(not_worker.clone()),
+                |error| matches!(error, Error::Invalid(Invalid::NotWorker { .. })),
+            )
+            .await;
+        }
+        refused(
+            "DiskHandle::pin (to a node that does not exist)",
+            call!(handle => pin()).on(nonode.clone()),
+            |error| matches!(error, Error::Missing(Missing::NoSuchNode { .. })),
+        )
+        .await;
+        step("DiskHandle::unpin", 60, call!(handle => unpin()), |d| {
+            d.pinned.as_ref().map(|p| format!("{p:?}"))
+        })
+        .await;
+    }
+    let point_work = async {
+        let boot = step(
+            "Disks::from_image (a machine to pin a point of)",
+            300,
+            named!(disks.from_image(it.image.clone()), "pin-boot").wait(),
+            |d| (!matches!(d.state, DiskState::Ready)).then(|| format!("{:?}", d.state)),
+        )
+        .await?;
+        let made = step(
+            "Machines::create_oci (a point to pin)",
+            120,
+            named!(
+                c.machines()
+                    .create_oci(boot.id.clone(), Size::new(1, Bytes::mib(512))),
+                "pin-machine"
+            )
+            .command(["sh", "-c", "exec sleep 1000000"]),
+            |m| (m.shape.kind != virtax::Kind::Oci).then(|| format!("{:?}", m.shape.kind)),
+        )
+        .await;
+        let Some(made) = made else {
+            let _ = c.disk(boot.id.clone()).remove().await;
+            return None;
+        };
+        let m = c.machine(made.id.clone());
+        let point = match step(
+            "MachineHandle::until (a point to pin)",
+            180,
+            m.until(Phase::Running),
+            |x| (x.phase != Phase::Running).then(|| format!("{:?}", x.phase)),
+        )
+        .await
+        {
+            Some(_) => {
+                step(
+                    "MachineHandle::capture (a point to pin)",
+                    240,
+                    named!(m.capture(), "pin-point").wait(),
+                    |p| (!matches!(p.state, PointState::Ready)).then(|| format!("{:?}", p.state)),
+                )
+                .await
+            }
+            None => None,
+        };
+        Some((made.id, point))
+    };
+    let (machine, point) = match point_work.await {
+        Some((machine, point)) => (Some(machine), point),
+        None => (None, None),
+    };
+    if let Some(point) = &point {
+        let handle = call!(c => point(point.id.clone()));
+        let get = || async { handle.get().await.map(|p| p.pinned) };
+        step(
+            "PointHandle::pin (every worker)",
+            60,
+            call!(handle => pin()),
+            |p| pin_wrong(p.pinned.as_ref(), &workers, None),
+        )
+        .await;
+        step(
+            "PointHandle::pin: on every worker it is to be on",
+            270,
+            whole(get, 240, every_worker),
+            |p| {
+                (!p.as_ref()
+                    .is_some_and(|p| every_worker(p) && p.on.len() == p.workers as usize))
+                .then(|| format!("{p:?}"))
+            },
+        )
+        .await;
+        step(
+            "PointHandle::pin (one worker named)",
+            60,
+            call!(handle => pin()).on(one.clone()),
+            |p| pin_wrong(p.pinned.as_ref(), &workers, Some(&one)),
+        )
+        .await;
+        step(
+            "PointHandle::pin: on the worker named",
+            150,
+            whole(get, 120, |p| p.workers == 1 && p.on.contains(&one)),
+            |p| {
+                (!p.as_ref()
+                    .is_some_and(|p| p.workers == 1 && p.on.contains(&one)))
+                .then(|| format!("{p:?}"))
+            },
+        )
+        .await;
+        if let Some(not_worker) = &not_worker {
+            refused(
+                "PointHandle::pin (to a node that is no worker)",
+                call!(handle => pin()).on(not_worker.clone()),
+                |error| matches!(error, Error::Invalid(Invalid::NotWorker { .. })),
+            )
+            .await;
+        }
+        refused(
+            "PointHandle::pin (to a node that does not exist)",
+            call!(handle => pin()).on(nonode.clone()),
+            |error| matches!(error, Error::Missing(Missing::NoSuchNode { .. })),
+        )
+        .await;
+        step("PointHandle::unpin", 60, call!(handle => unpin()), |p| {
+            p.pinned.as_ref().map(|p| format!("{p:?}"))
+        })
+        .await;
+    }
+    // What it made, unpinned and removed, whatever failed above.
+    if let Some(point) = &point {
+        let handle = c.point(point.id.clone());
+        let _ = handle.unpin().await;
+        step("PointHandle::remove (pinned)", 120, handle.remove(), |_| {
+            None
+        })
+        .await;
+    }
+    if let Some(machine) = machine {
+        let m = c.machine(machine.clone());
+        let _ = m.stop().force().wait().await;
+        step(
+            "MachineHandle::remove (a point to pin, with its disks)",
+            120,
+            m.remove().disks(RemoveDisks::All),
+            |r| (r.removed != machine).then(|| r.removed.to_string()),
+        )
+        .await;
+    }
+    if let Some(disk) = &disk {
+        let handle = c.disk(disk.id.clone());
+        let _ = handle.unpin().await;
+        step("DiskHandle::remove (pinned)", 120, handle.remove(), |_| {
+            None
+        })
+        .await;
+    }
+    Ok(())
 }
 
 async fn efi(it: &Run) -> Result<(), String> {

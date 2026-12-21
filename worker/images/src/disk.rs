@@ -71,6 +71,12 @@ pub trait ClusterHooks: Send + Sync {
     /// Every segment `layer` was granted is written and sealed: the layer is a
     /// frozen layer, whole in the pool.
     fn whole(&self, layer: &LayerName);
+    /// Whether the layer is still wanted: once it is not, the make ends at
+    /// its next step, writing nothing more.
+    fn wanted(&self) -> bool {
+        true
+    }
+
     /// Every segment the record has at `on:at`, held or sealed, with the
     /// making node's grants still on their way: what a put refused there asks,
     /// before what an earlier life left there is written over.
@@ -87,6 +93,13 @@ pub struct Made {
     pub says: Option<ImageSays>,
     pub size: u64,
     pub data: u64,
+    /// Whether every thread of the make ended: no write of it waits for a
+    /// block pool's answer. A bucket's put the make gave up on may still
+    /// land after, and that is harmless: it carries its condition (on the
+    /// object's tag, or that there is none) and the writing's own header, so
+    /// once another holder has written the place it is refused, and if it
+    /// lands first, that holder's first write finds a life before it.
+    pub settled: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -103,6 +116,14 @@ pub enum MakeError {
     Scratch(#[source] io::Error),
     #[error("the layer was not written into the pool")]
     Engine(#[from] EngineError),
+    /// The layer is no longer wanted: the make ended. Whether every write
+    /// of it ended (`settled`), or one may still reach the pool.
+    #[error("the layer is no longer wanted: its make ended")]
+    NotWanted { settled: bool },
+    /// The make failed with a write of its layer that may still reach the
+    /// pool.
+    #[error("{0} (a write of the layer may still reach the pool)")]
+    Unsettled(Box<MakeError>),
 }
 
 const SECTOR: u64 = 512;
@@ -124,14 +145,20 @@ pub fn make(
         .tempdir_in(making.scratch)
         .map_err(MakeError::Scratch)?;
     let path = scratch.path().join("disk");
+    if !hooks.wanted() {
+        return Err(MakeError::NotWanted { settled: true });
+    }
     let (says, size) = write(source, making.public, &path)?;
+    if !hooks.wanted() {
+        return Err(MakeError::NotWanted { settled: true });
+    }
     let cluster = Arc::new(Hooked {
         layer: layer.clone(),
         node: making.node.clone(),
         hooks: Arc::clone(&hooks),
     });
     let _made_here = MadeHere::begin(layer);
-    let engine = Engine::new(EngineConfig {
+    let engine = Arc::new(Engine::new(EngineConfig {
         node: making.node.clone(),
         local: scratch.path().join("engine"),
         pools: making.pools.clone(),
@@ -139,7 +166,7 @@ pub fn make(
         segment: engine::SEGMENT,
         cluster: Arc::clone(&cluster) as Arc<dyn engine::Cluster>,
         pieces: engine::PIECES,
-    })?;
+    })?);
     // The pools are this program's, shared by every make at once, and each
     // engine made puts its own holder on them: the one put here answers for
     // every layer being made on this node, so that a make's put refused
@@ -156,10 +183,19 @@ pub fn make(
             )
         }));
     }
+    let watching = ended_when_not_wanted(&engine, &hooks);
     let imported = engine.import(layer, &path);
-    engine.stop();
+    let watched = watching.done();
+    let settled = engine.stop() && watched;
     drop(engine);
-    let imported = imported?;
+    if !hooks.wanted() {
+        return Err(MakeError::NotWanted { settled });
+    }
+    let imported = match imported {
+        Ok(imported) => imported,
+        Err(error) if !settled => return Err(MakeError::Unsettled(Box::new(error.into()))),
+        Err(error) => return Err(error.into()),
+    };
     hooks.whole(layer);
     tracing::info!(%layer, size, data = imported.data, took = ?started.elapsed(), "a disk's layer was made");
     Ok(Made {
@@ -167,7 +203,45 @@ pub fn make(
         says,
         size,
         data: imported.data,
+        settled,
     })
+}
+
+/// Stops `engine` as soon as the layer is no longer wanted, until it is told
+/// the make is done: its asks for segments and its writes then end.
+fn ended_when_not_wanted(engine: &Arc<Engine>, hooks: &Arc<dyn ClusterHooks>) -> Watching {
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (engine, hooks, ending) = (Arc::clone(engine), Arc::clone(hooks), Arc::clone(&done));
+    let thread = std::thread::Builder::new()
+        .name(String::from("make-watch"))
+        .spawn(move || {
+            while !ending.load(std::sync::atomic::Ordering::Acquire) {
+                if !hooks.wanted() {
+                    tracing::info!("the layer being made is no longer wanted: its make ends");
+                    return engine.stop();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            true
+        })
+        .ok();
+    Watching { done, thread }
+}
+
+struct Watching {
+    done: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<bool>>,
+}
+
+impl Watching {
+    /// Ends the watch; whether, if it stopped the engine, every thread of it
+    /// ended then (a stop takes the threads it waits for, so the stop after
+    /// it would find none left to say so of).
+    fn done(self) -> bool {
+        self.done.store(true, std::sync::atomic::Ordering::Release);
+        self.thread
+            .is_none_or(|thread| thread.join().unwrap_or(false))
+    }
 }
 
 fn write(
@@ -237,9 +311,11 @@ fn length(path: &Path) -> Result<u64, MakeError> {
     Ok(std::fs::metadata(path).map_err(MakeError::Scratch)?.len())
 }
 
-/// The layers being made on this node now, by every make at once.
-static MADE_HERE: std::sync::Mutex<std::collections::BTreeSet<LayerName>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
+/// The layers being made on this node now, by every make at once, each with
+/// how many makes of it go on: a layer made twice at once stays here until
+/// both end.
+static MADE_HERE: std::sync::Mutex<std::collections::BTreeMap<LayerName, usize>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// A layer marked as being made here while its make goes on.
 struct MadeHere(LayerName);
@@ -249,7 +325,9 @@ impl MadeHere {
         MADE_HERE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(layer.clone());
+            .entry(layer.clone())
+            .and_modify(|makes| *makes += 1)
+            .or_insert(1);
         Self(layer.clone())
     }
 
@@ -257,16 +335,21 @@ impl MadeHere {
         MADE_HERE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(layer)
+            .contains_key(layer)
     }
 }
 
 impl Drop for MadeHere {
     fn drop(&mut self) {
-        MADE_HERE
+        let mut made = MADE_HERE
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.0);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(makes) = made.get_mut(&self.0) {
+            *makes -= 1;
+            if *makes == 0 {
+                made.remove(&self.0);
+            }
+        }
     }
 }
 
@@ -407,5 +490,21 @@ fn namespace(target: &Target, nguid: [u8; 16]) -> virtax_pool::Config {
         nguid,
         connections: target.connections,
         timeout: target.timeout,
+    }
+}
+
+#[cfg(test)]
+mod made_here_tests {
+    use super::*;
+
+    #[test]
+    fn a_layer_two_makes_make_here_is_made_here_until_both_have_ended() {
+        let layer = LayerName::from("made-twice");
+        let first = MadeHere::begin(&layer);
+        let second = MadeHere::begin(&layer);
+        drop(first);
+        assert!(MadeHere::is(&layer), "the second make goes on");
+        drop(second);
+        assert!(!MadeHere::is(&layer));
     }
 }

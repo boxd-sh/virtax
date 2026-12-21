@@ -17,6 +17,14 @@ export function pointActions(point: Point, describe: () => void): (Action | "lin
   return [
     ...machineFrom(point),
     { label: "Edit name, labels and tags", does: async () => describe() },
+    point.pinned
+      ? { label: "Unpin", does: () => api.point.unpin({ point: point.id }), done: `Unpinned ${name}` }
+      : {
+          label: "Pin to every worker",
+          does: () => api.point.pin({ point: point.id }),
+          off: point.failed !== undefined ? "The point can never be used" : point.ready ? undefined : "The point is still being kept",
+          done: `Pinned ${name}`,
+        },
     "line",
     {
       label: "Remove",

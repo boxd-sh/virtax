@@ -80,7 +80,7 @@ fn a_save_of_memory_beside_disks_pushing_on_a_slow_pool() {
         "the disks finished pushing {:?} after the save",
         settling.elapsed()
     );
-    engine.stop();
+    let _ = engine.stop();
 }
 
 #[test]
@@ -154,5 +154,5 @@ fn random_writes_while_the_layer_is_cleaned() {
             .log_stats(&LayerName::from("w-0"))
             .map_or(0, |stats| stats.live.len())
     );
-    engine.stop();
+    let _ = engine.stop();
 }

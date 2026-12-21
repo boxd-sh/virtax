@@ -88,8 +88,12 @@ pub trait Through: Send + Sync {
         self.inner().held_by(holds);
     }
 
-    fn delete(&self, at: u64, len: u64) -> Result<bool, PoolFailure> {
-        self.inner().delete(at, len)
+    fn delete(&self, at: u64, len: u64, freed: Option<&str>) -> Result<bool, PoolFailure> {
+        self.inner().delete(at, len, freed)
+    }
+
+    fn owned_by(&self, at: u64, len: u64, owner: &str) {
+        self.inner().owned_by(at, len, owner);
     }
 
     fn read_then(&self, at: u64, len: usize, done: ReadDone) {
@@ -189,8 +193,12 @@ macro_rules! through {
                 crate::through::Through::held_by(self, holds);
             }
 
-            fn delete(&self, at: u64, len: u64) -> Result<bool, virtax_storage::engine::PoolFailure> {
-                crate::through::Through::delete(self, at, len)
+            fn delete(&self, at: u64, len: u64, freed: Option<&str>) -> Result<bool, virtax_storage::engine::PoolFailure> {
+                crate::through::Through::delete(self, at, len, freed)
+            }
+
+            fn owned_by(&self, at: u64, len: u64, owner: &str) {
+                crate::through::Through::owned_by(self, at, len, owner);
             }
 
             fn read_then(&self, at: u64, len: usize, done: virtax_storage::engine::ReadDone) {

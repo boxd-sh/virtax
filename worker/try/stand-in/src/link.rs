@@ -165,12 +165,15 @@ impl TryFrom<wire::Ordered> for Order {
             | O::Release(_)
             | O::Resume(_)
             | O::GiveUp(_)
+            | O::LetGo(_)
             | O::Follow(_)
             | O::FollowTo(_)
             | O::TakeOver(_)
             | O::Unfollow(_)
             | O::KeepLog(_)
             | O::KnownStore(_)
+            | O::Pin(_)
+            | O::Unpin(_)
             | O::Delete(_) => return Err(()),
         })
     }
@@ -250,10 +253,12 @@ fn change(told: wire::told::Told) -> Option<Change> {
         T::Failed(_)
         | T::Warm(_)
         | T::Dropped(_)
+        | T::LetGo(_)
         | T::Fetched(_)
         | T::Local(_)
         | T::GivenBack(_)
         | T::Deleted(_)
+        | T::Deleting(_)
         | T::Sizes(_)
         | T::Disk(_)
         | T::Released(_)
@@ -261,7 +266,8 @@ fn change(told: wire::told::Told) -> Option<Change> {
         | T::Saving(_)
         | T::Resumed(_)
         | T::Followed(_)
-        | T::Behind(_) => return None,
+        | T::Behind(_)
+        | T::Pinned(_) => return None,
     })
 }
 

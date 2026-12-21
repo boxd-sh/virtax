@@ -406,6 +406,31 @@ async fn disks_networks_and_points_send_what_they_were_given() {
         .unwrap();
     assert_eq!(grow.size, 200 << 30);
 
+    let pinned = disk.pin().await.unwrap().pinned.unwrap();
+    assert_eq!(pinned.on, ["worker-1".into()]);
+    assert_eq!(pinned.to, None);
+    assert_eq!(pinned.workers, 2);
+    assert_eq!(pinned.waiting.as_deref(), Some("worker-2 is fetching it"));
+    let to = disk
+        .pin()
+        .on("worker-1")
+        .on("worker-3")
+        .await
+        .unwrap()
+        .pinned
+        .unwrap();
+    assert_eq!(to.to, Some(vec!["worker-1".into(), "worker-3".into()]));
+    assert_eq!(to.workers, 2);
+    assert_eq!(disk.unpin().await.unwrap().pinned, None);
+    let [all, some] = fake.asked::<d::PinRequest>("Disk.Pin").try_into().unwrap();
+    assert_eq!((all.disk.as_str(), all.on.len()), ("dsk_1", 0));
+    assert_eq!(some.on, ["worker-1", "worker-3"]);
+    let [unpin] = fake
+        .asked::<d::UnpinRequest>("Disk.Unpin")
+        .try_into()
+        .unwrap();
+    assert_eq!(unpin.disk, "dsk_1");
+
     client.networks().create().name("db").await.unwrap();
     client.network("net_1").update().name("").await.unwrap();
     client.network("net_1").remove().await.unwrap();
@@ -419,6 +444,16 @@ async fn disks_networks_and_points_send_what_they_were_given() {
     point.ready().await.unwrap();
     point.update().tag("kept").await.unwrap();
     point.remove().await.unwrap();
+    assert_eq!(point.pin().await.unwrap().pinned.unwrap().workers, 2);
+    let to = point.pin().on("worker-2").await.unwrap().pinned.unwrap();
+    assert_eq!(to.to, Some(vec!["worker-2".into()]));
+    assert_eq!(to.workers, 1);
+    let [_, some] = fake.asked::<p::PinRequest>("Point.Pin").try_into().unwrap();
+    assert_eq!(
+        (some.point.as_str(), some.on),
+        ("pnt_1", vec!["worker-2".to_owned()])
+    );
+    assert_eq!(point.unpin().await.unwrap().pinned, None);
     assert_eq!(
         fake.methods(),
         [
@@ -430,12 +465,18 @@ async fn disks_networks_and_points_send_what_they_were_given() {
             "Disk.Grow",
             "Disk.Ready",
             "Disk.Remove",
+            "Disk.Pin",
+            "Disk.Pin",
+            "Disk.Unpin",
             "Network.Create",
             "Network.Update",
             "Network.Remove",
             "Point.Ready",
             "Point.Update",
             "Point.Remove",
+            "Point.Pin",
+            "Point.Pin",
+            "Point.Unpin",
         ]
     );
 }
@@ -469,4 +510,46 @@ async fn a_net_whose_kept_egress_says_nothing_is_shown_as_letting_nothing_out() 
     let machine = client.machines().get("mch_1").await.unwrap();
     let egress: Vec<&Egress> = machine.shape.nets().map(|net| &net.egress).collect();
     assert_eq!(egress, [&Egress::Nothing]);
+}
+
+#[tokio::test]
+async fn a_pin_or_an_unpin_before_the_cluster_agrees_to_its_rules_is_refused_typed() {
+    use prost::Message;
+    use virtax::{Error, Unavailable};
+    let (fake, client) = Fake::start().await;
+    let rules = || {
+        fake::failure(
+            tonic::Code::Unavailable,
+            "the cluster's nodes do not all run a build that can do this yet",
+            "virtax.control.machine.RulesNotAgreed",
+            virtax_client::api::machine::RulesNotAgreed {
+                needs: 9,
+                agreed: 8,
+                waits_for: vec!["worker-2".into()],
+            }
+            .encode_to_vec(),
+        )
+    };
+    let refused = |error: Error| {
+        assert!(
+            matches!(&error, Error::Unavailable(Unavailable::RulesNotAgreed { needs: 9, agreed: 8, waits_for })
+                if waits_for.len() == 1 && waits_for[0].as_str() == "worker-2"),
+            "{error:?}"
+        );
+    };
+    fake.fail("Disk.Pin", rules());
+    refused(client.disk("dsk_1").pin().await.unwrap_err());
+    fake.fail("Disk.Unpin", rules());
+    refused(client.disk("dsk_1").unpin().await.unwrap_err());
+    fake.fail("Point.Pin", rules());
+    refused(
+        client
+            .point("pnt_1")
+            .pin()
+            .on("worker-2")
+            .await
+            .unwrap_err(),
+    );
+    fake.fail("Point.Unpin", rules());
+    refused(client.point("pnt_1").unpin().await.unwrap_err());
 }

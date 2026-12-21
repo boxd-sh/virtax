@@ -674,6 +674,22 @@ fn table() -> Vec<Sent> {
         },
         Sent {
             code: Code::ResourceExhausted,
+            sentence: "a worker's own disk has no room to keep all of it",
+            name: "virtax.machine.NoRoomToPin",
+            detail: model::NoRoomToPin {
+                worker: "worker-2".into(),
+                lacks: 3 << 30,
+            }
+            .encode_to_vec(),
+            shown: &["worker worker-2", "lacks 3 GiB"],
+            class: Class::Exhausted,
+            is: |e| {
+                matches!(e, Error::Exhausted(Exhausted::NoRoomToPin { worker, lacks })
+                    if worker.as_str() == "worker-2" && *lacks == virtax::Bytes::gib(3))
+            },
+        },
+        Sent {
+            code: Code::ResourceExhausted,
             sentence: "no worker has room for the machine",
             name: "virtax.machine.NoRoom",
             detail: model::NoRoom {
@@ -787,6 +803,23 @@ fn table() -> Vec<Sent> {
             is: |e| {
                 matches!(e, Error::Conflict(Conflict::OtherArchitecture { disk, disk_architecture: virtax::Architecture::Arm64, machine: virtax::Architecture::X86_64 })
                     if disk.as_str() == "dsk_a")
+            },
+        },
+        Sent {
+            code: Code::FailedPrecondition,
+            sentence: "the worker is of another architecture than what is pinned",
+            name: "virtax.machine.WorkerOtherArchitecture",
+            detail: model::WorkerOtherArchitecture {
+                worker: "pi-one".into(),
+                architecture: model::Architecture::Arm64 as i32,
+                pinned: model::Architecture::X8664 as i32,
+            }
+            .encode_to_vec(),
+            shown: &["worker pi-one", "architecture arm64", "pinned x86-64"],
+            class: Class::Conflict,
+            is: |e| {
+                matches!(e, Error::Conflict(Conflict::WorkerOtherArchitecture { worker, architecture: virtax::Architecture::Arm64, pinned: virtax::Architecture::X86_64 })
+                    if worker.as_str() == "pi-one")
             },
         },
         Sent {

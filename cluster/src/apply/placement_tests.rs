@@ -593,12 +593,16 @@ fn of_workers_with_the_same_room_the_pick_is_the_one_that_joined_first_and_a_rej
         reach: place::Reach::Anywhere,
     };
     assert_eq!(
-        place::pick(&state, need, None).ok().as_deref(),
+        place::pick(&state, need, None, place::MadeFrom::NOTHING)
+            .ok()
+            .as_deref(),
         Some("wb"),
         "the first joined, not the lowest name"
     );
     assert_eq!(
-        place::pick(&state, need, Some("wb")).ok().as_deref(),
+        place::pick(&state, need, Some("wb"), place::MadeFrom::NOTHING)
+            .ok()
+            .as_deref(),
         Some("wc")
     );
     for left in [
@@ -613,7 +617,9 @@ fn of_workers_with_the_same_room_the_pick_is_the_one_that_joined_first_and_a_rej
     }
     worker(&mut state, "wb", 8, 16 << 30);
     assert_eq!(
-        place::pick(&state, need, None).ok().as_deref(),
+        place::pick(&state, need, None, place::MadeFrom::NOTHING)
+            .ok()
+            .as_deref(),
         Some("wc"),
         "wb left and joined again: it is now the last"
     );

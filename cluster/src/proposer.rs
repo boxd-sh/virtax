@@ -185,7 +185,7 @@ fn written(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Usage {
     pub load: f64,
     pub cpu: f64,
@@ -200,6 +200,9 @@ pub struct Usage {
     pub disk_used: Option<u64>,
     pub disk_unpushed: Option<u64>,
     pub disk_cached: Option<u64>,
+    /// How far each layer ordered pinned is on the worker's own disk, as its
+    /// storage server last told it.
+    pub pinned: Vec<crate::proto::PinnedHere>,
 }
 
 type Up = NodesClient<InterceptedService<crate::traced::Up, Carry>>;
@@ -897,6 +900,81 @@ pub fn has_told(
 #[cfg(test)]
 mod has_told_tests;
 
+/// The change that records what the worker `from` says it has of what is
+/// pinned to it, when that differs from what `agreed` holds of it: only the
+/// layers pinned to it count, each once, in the order of their names, and
+/// one it says nothing of is not whole there. Nothing below the ninth rules,
+/// nor for a node that is not a worker the cluster knows.
+pub fn pinned_told(
+    agreed: &crate::state::State,
+    from: &str,
+    told: &[crate::proto::PinnedHere],
+) -> Option<crate::proto::PinnedSaid> {
+    use crate::state::places::LayerKey;
+    use std::collections::BTreeMap;
+    if !crate::rules::ninth(agreed) {
+        return None;
+    }
+    let member = agreed
+        .table::<crate::state::Members>()
+        .get(&String::from(from))
+        .filter(|member| crate::state::is_worker(member))?;
+    let kept = crate::apply::pin::pinned_layers(agreed, member);
+    let mut whole = BTreeMap::new();
+    let mut lacking = BTreeMap::new();
+    for here in told {
+        let Some(layer) = here.of.as_ref() else {
+            continue;
+        };
+        let key = LayerKey::of(layer);
+        if !kept.contains(&key) {
+            continue;
+        }
+        match here.whole {
+            true => {
+                lacking.remove(&key);
+                whole.insert(key, layer.clone());
+            }
+            false if !whole.contains_key(&key) => {
+                lacking.insert(
+                    key,
+                    crate::proto::PinLacking {
+                        layer: Some(layer.clone()),
+                        lacks: here.lacks.map(lacks_told),
+                    },
+                );
+            }
+            false => {}
+        }
+    }
+    let said = crate::proto::PinnedSaid {
+        node: String::from(from),
+        whole: whole.into_values().collect(),
+        lacking: lacking.into_values().collect(),
+    };
+    let known = agreed
+        .table::<crate::state::PinsHeld>()
+        .get(&String::from(from));
+    let same = match known {
+        Some(known) => *known == said,
+        None => said.whole.is_empty() && said.lacking.is_empty(),
+    };
+    (!same).then_some(said)
+}
+
+#[cfg(test)]
+mod pinned_told_tests;
+
+/// The step a worker's room short of a pinned layer is recorded in.
+const LACKS_STEP: u64 = 256 << 20;
+
+/// `lacks` as the record keeps it: rounded up to [`LACKS_STEP`], so that a
+/// worker's room moving a little with its disk's use between two reports
+/// proposes nothing, and what a person is told moves only by a step.
+fn lacks_told(lacks: u64) -> u64 {
+    lacks.div_ceil(LACKS_STEP).saturating_mul(LACKS_STEP)
+}
+
 /// The record of the build a member `from` says it runs, with the rules it
 /// applies and its size, when that differs from what `agreed` holds of it:
 /// what the leader proposes. The rules are told as the node says them,
@@ -1198,6 +1276,7 @@ impl nodes_server::Nodes for Nodes {
                     disk_used: usage.disk_used,
                     disk_unpushed: usage.disk_unpushed,
                     disk_cached: usage.disk_cached,
+                    pinned: usage.pinned.clone(),
                 },
             );
         }
@@ -1210,6 +1289,10 @@ impl nodes_server::Nodes for Nodes {
         let agreed = self.repository.agreed().1;
         let endpoint = endpoint_told(&agreed, &request.from, &usage).filter(|_| leading);
         let has = has_told(&agreed, &request.from, usage.has.clone()).filter(|_| leading);
+        let pinned = match leading {
+            true => pinned_told(&agreed, &request.from, &usage.pinned),
+            false => None,
+        };
         let kept = agreed
             .table::<crate::state::Pools>()
             .get(&request.from)
@@ -1246,6 +1329,14 @@ impl nodes_server::Nodes for Nodes {
         }
         if let Some(said) = has {
             self.propose_has(said, &request.from).await;
+        }
+        if let Some(said) = pinned.filter(|_| leading) {
+            let change = Change {
+                change: Some(crate::proto::change::Change::PinnedSaid(said)),
+            };
+            if let Err(error) = self.proposer.propose(change).await {
+                tracing::warn!(%error, node = request.from, "what the worker has of what is pinned is not recorded");
+            }
         }
         Ok(Response::new(UsageAnswer {}))
     }
