@@ -664,6 +664,44 @@ fn a_first_write_into_a_fresh_segment_reads_nothing_from_the_bucket() {
 }
 
 #[test]
+fn past_a_layers_end_an_earlier_life_is_taken_as_none_only_where_the_store_appends() {
+    for appending in [false, true] {
+        let objects = Arc::new(match appending {
+            true => MemoryObjects::appending(),
+            false => MemoryObjects::default(),
+        });
+        let pool = pool(&objects);
+        pool.held_by(holding());
+        let piece = Settings::new("cluster/pool-a", 4 * SEGMENT, SEGMENT).piece;
+        // An earlier life's piece, past the layer's end.
+        objects.put_piece(
+            "cluster/pool-a/00000001/01",
+            bytes::Bytes::from(vec![7u8; 8192]),
+        );
+        pool.unwritten(SEGMENT + 4096, SEGMENT - 4096);
+        let asked = objects.gets();
+        pool.write(SEGMENT + piece, &pattern(1, 4096)).unwrap();
+        pool.flush().unwrap();
+        let kept = objects.piece("cluster/pool-a/00000001/01").unwrap();
+        assert_eq!(differs(&kept[..4096], &pattern(1, 4096)), None);
+        match appending {
+            true => assert_eq!(objects.gets(), asked, "nothing read before the write"),
+            false => {
+                assert_eq!(
+                    objects.gets(),
+                    asked + 1,
+                    "filled from the bucket, as released"
+                );
+                assert!(
+                    kept[4096..].iter().all(|byte| *byte == 7),
+                    "the rest kept in place"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn a_put_the_store_took_but_answered_late_does_not_fence_the_pool() {
     let objects = Arc::new(MemoryObjects::default());
     let mut settings = Settings::new("cluster/pool-a", 4 * SEGMENT, SEGMENT);

@@ -686,7 +686,16 @@ impl BucketPool {
     /// only on its tag, after the record is asked. A piece holding the
     /// range's first byte but beginning before it is left as it is, and so
     /// is any piece with writes the bucket lacks.
+    ///
+    /// Only where the store appends: a piece that grows is appended to at
+    /// the length the pool takes it to have, which an earlier life's object
+    /// would make wrong. Where it does not, a write there fills from what the
+    /// bucket has and puts on the fill's tag, as a pool volume writes over
+    /// its bytes in place, and the record is not asked.
     pub fn unwritten(&self, at: u64, len: u64) {
+        if !self.inner.objects.appends() {
+            return;
+        }
         let piece = self.inner.settings.piece;
         let ids: Vec<u64> = (at.div_ceil(piece)..(at + len) / piece).collect();
         let mut state = self.inner.lock();
