@@ -117,6 +117,8 @@ fn every_question_is_asked_of_the_stand_in_and_nothing_is_left() {
         "q3 after a take-over",
         "q4 write answer persisted_size=2097152",
         "q5 write answer resource",
+        "q6 round 1 append on the stream open across the move",
+        "q6 round 5 open of the moved writing",
         "end nothing left under the prefix",
     ] {
         assert!(text.contains(said), "{said}:\n{text}");
