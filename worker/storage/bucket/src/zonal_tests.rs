@@ -1322,3 +1322,104 @@ fn a_new_writing_of_a_key_forgets_what_was_lost_of_it() {
     assert_eq!(before.inner.writes.lost_count(), 0);
     rig.clean();
 }
+
+/// A store that asks to slow down with a delay in its RetryInfo: the try is
+/// asked again only after that delay, and every other try of the client
+/// waits it out too, though the store no longer refuses them.
+#[test]
+fn a_slow_down_the_store_asks_for_is_waited_by_every_try() {
+    let rig = rig();
+    rig.put("p/a", &pattern(1, 4096), false);
+    let zonal = Arc::new(client(&rig));
+    rig.stand_in.switch(|switches| {
+        switches.exhausted = 1000;
+        switches.retry_delay = Some(Duration::from_millis(600));
+    });
+    let asked = Instant::now();
+    let first = {
+        let zonal = Arc::clone(&zonal);
+        std::thread::spawn(move || {
+            wait(|done| zonal.head("p/a", asked + Duration::from_secs(5), done))
+        })
+    };
+    std::thread::sleep(Duration::from_millis(150));
+    rig.stand_in.switch(|switches| switches.exhausted = 0);
+    let second_asked = Instant::now();
+    let second = wait(|done| zonal.head("p/a", soon(), done));
+    let second_took = second_asked.elapsed();
+    assert!(second.expect("answered").is_some());
+    assert!(
+        first
+            .join()
+            .expect("the first")
+            .expect("answered")
+            .is_some()
+    );
+    assert!(
+        asked.elapsed() >= Duration::from_millis(600),
+        "the delay asked for"
+    );
+    assert!(
+        second_took >= Duration::from_millis(300),
+        "held by the slow-down: {second_took:?}"
+    );
+}
+
+/// No more tries on their way at once than the client's limit.
+#[test]
+fn no_more_tries_are_on_their_way_than_the_limit() {
+    let rig = rig();
+    rig.put("p/a", &pattern(1, 4096), false);
+    let zonal = Arc::new(client_with(
+        &rig,
+        Settings {
+            in_flight: 2,
+            ..Settings::default()
+        },
+    ));
+    rig.stand_in
+        .switch(|switches| switches.slow_reads = Some((6, Duration::from_millis(300))));
+    let asked = Instant::now();
+    let heads: Vec<_> = (0..6)
+        .map(|_| {
+            let zonal = Arc::clone(&zonal);
+            std::thread::spawn(move || wait(|done| zonal.head("p/a", soon(), done)))
+        })
+        .collect();
+    for head in heads {
+        assert!(head.join().expect("a head").expect("answered").is_some());
+    }
+    assert!(
+        asked.elapsed() >= Duration::from_millis(850),
+        "three rounds of two: {:?}",
+        asked.elapsed()
+    );
+}
+
+/// A read stream that gives no first answer in time is asked again at once,
+/// not after the whole try's time.
+#[test]
+fn a_read_stream_with_no_first_answer_in_time_is_asked_again() {
+    let rig = rig();
+    rig.put("p/a", &pattern(1, 4096), false);
+    let zonal = client_with(
+        &rig,
+        Settings {
+            first_byte: Duration::from_millis(200),
+            ..Settings::default()
+        },
+    );
+    rig.stand_in
+        .switch(|switches| switches.slow_reads = Some((1, Duration::from_secs(3))));
+    let asked = Instant::now();
+    let (read, found) =
+        wait(|done| zonal.read("p/a", 0, vec![0; 4096], soon(), done)).expect("read");
+    assert_eq!(found, Read::Bytes(4096));
+    assert!(read == pattern(1, 4096));
+    assert!(
+        asked.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        asked.elapsed()
+    );
+    assert_eq!(zonal.retried().map(|retried| retried.timeout), Some(1));
+}

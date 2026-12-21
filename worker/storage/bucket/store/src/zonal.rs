@@ -103,6 +103,10 @@ pub struct Switches {
     /// lookup asked or not, and a finish with that size before its object:
     /// as a store may answer, which no trial has pinned yet.
     pub answers_flushes: bool,
+    /// The delay a refusal to slow down asks for, in its RetryInfo.
+    pub retry_delay: Option<Duration>,
+    /// The next read streams, so many, give their first answer this late.
+    pub slow_reads: Option<(u32, Duration)>,
 }
 
 impl Default for Switches {
@@ -121,6 +125,8 @@ impl Default for Switches {
             bare_descriptions: false,
             move_cut: None,
             answers_flushes: false,
+            retry_delay: None,
+            slow_reads: None,
         }
     }
 }
@@ -356,16 +362,38 @@ impl State {
             *entry = (now, 0);
         }
         if entry.1 >= most {
-            return Err(refused(
-                Code::ResourceExhausted,
-                format!(
-                    "The object bucket/{key} exceeded the rate limit for object mutation operations (create, update, and delete). Please reduce your request rate."
-                ),
-                None,
-            ));
+            return Err(self.exhausted(format!(
+                "The object bucket/{key} exceeded the rate limit for object mutation operations (create, update, and delete). Please reduce your request rate."
+            )));
         }
         entry.1 += 1;
         Ok(())
+    }
+
+    /// A refusal to slow down, with the delay its switch asks for.
+    fn exhausted(&self, message: String) -> Status {
+        let Some(delay) = self.switches.retry_delay else {
+            return refused(Code::ResourceExhausted, message, None);
+        };
+        let info = virtax_bucket::google::rpc::RetryInfo {
+            retry_delay: Some(prost_types::Duration {
+                seconds: i64::try_from(delay.as_secs()).unwrap_or(i64::MAX),
+                nanos: i32::try_from(delay.subsec_nanos()).unwrap_or(0),
+            }),
+        };
+        let details = Detailed {
+            code: Code::ResourceExhausted as i32,
+            message: message.clone(),
+            details: vec![prost_types::Any {
+                type_url: String::from("type.googleapis.com/google.rpc.RetryInfo"),
+                value: info.encode_to_vec(),
+            }],
+        };
+        Status::with_details(
+            Code::ResourceExhausted,
+            message,
+            details.encode_to_vec().into(),
+        )
     }
 
     /// The token, and the shares refused.
@@ -390,7 +418,7 @@ impl State {
             u64::from(self.switches.unavailable),
         );
         if roll < exhausted {
-            return Err(Status::resource_exhausted("The stand-in refuses a share."));
+            return Err(self.exhausted(String::from("The stand-in refuses a share.")));
         }
         if roll < exhausted + unavailable {
             return Err(Status::unavailable("The stand-in refuses a share."));
@@ -980,19 +1008,33 @@ impl Storage for Zonal {
         };
         let ranges = self.ranges(&key, kept.generation, &first.read_ranges)?;
         let mut described = resource(&key, &kept);
-        if locked(&self.state).switches.bare_descriptions {
-            described.checksums = None;
-        }
+        let late = {
+            let mut state = locked(&self.state);
+            if state.switches.bare_descriptions {
+                described.checksums = None;
+            }
+            match state.switches.slow_reads {
+                Some((left, by)) if left > 0 => {
+                    state.switches.slow_reads = Some((left - 1, by));
+                    Some(by)
+                }
+                _ => None,
+            }
+        };
         let (sent, answers) = mpsc::channel(64);
-        let _ = sent
-            .send(Ok(storage::BidiReadObjectResponse {
+        let zonal = self.clone();
+        tokio::spawn(async move {
+            if let Some(late) = late {
+                tokio::time::sleep(late).await;
+            }
+            let first = storage::BidiReadObjectResponse {
                 object_data_ranges: ranges,
                 metadata: Some(described),
                 read_handle: None,
-            }))
-            .await;
-        let zonal = self.clone();
-        tokio::spawn(async move {
+            };
+            if sent.send(Ok(first)).await.is_err() {
+                return;
+            }
             while let Ok(Some(message)) = inbound.message().await {
                 let answer = zonal
                     .ranges(&key, kept.generation, &message.read_ranges)
