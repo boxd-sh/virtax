@@ -5,11 +5,11 @@ use std::thread::JoinHandle;
 
 use virtio_queue::{Queue, QueueT};
 use vm_memory::{GuestAddress, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
-use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
 use crate::vm::memory::Giver;
 
-use super::{Activation, Active, Backend, Position, Positions, RING_EVENT_IDX, VERSION_1};
+use super::ring::{self, Stop};
+use super::{Activation, Active, Backend, Ending, Position, Positions, RING_EVENT_IDX, VERSION_1};
 
 const QUEUE_SIZE: u16 = 128;
 const REPORTING: u64 = 1 << 5;
@@ -29,7 +29,7 @@ impl Given {
 }
 
 struct Worker {
-    stop: EventFd,
+    stop: Stop,
     thread: JoinHandle<Vec<Option<Queue>>>,
 }
 
@@ -81,13 +81,13 @@ impl Backend for Balloon {
     }
 
     fn activate(&mut self, activation: Activation) -> anyhow::Result<()> {
-        self.reset();
-        let stop = EventFd::new(EFD_NONBLOCK)?;
+        self.reset().end();
+        let stop = Stop::new()?;
         let serving = Serving {
             memory: activation.memory,
             given: self.given.clone(),
             giver: self.giver.clone(),
-            stop: stop.try_clone()?,
+            stop: stop.clone(),
             queues: activation.queues,
         };
         let thread = std::thread::Builder::new()
@@ -101,7 +101,7 @@ impl Backend for Balloon {
         let Some(worker) = self.worker.take() else {
             return Ok(vec![None; usize::from(QUEUES)]);
         };
-        worker.stop.write(1)?;
+        worker.stop.set();
         let queues = worker
             .thread
             .join()
@@ -112,17 +112,19 @@ impl Backend for Balloon {
             .collect())
     }
 
-    fn reset(&mut self) {
+    fn reset(&mut self) -> Ending {
+        let mut ending = Ending::default();
         if let Some(worker) = self.worker.take() {
-            let _ = worker.stop.write(1);
-            let _ = worker.thread.join();
+            worker.stop.set();
+            ending.join(worker.thread);
         }
+        ending
     }
 }
 
 impl Drop for Balloon {
     fn drop(&mut self) {
-        self.reset();
+        self.reset().end();
     }
 }
 
@@ -130,16 +132,25 @@ struct Serving {
     memory: GuestMemoryMmap,
     given: Arc<Given>,
     giver: Arc<Giver>,
-    stop: EventFd,
+    stop: Stop,
     queues: Vec<Option<Active>>,
 }
 
 impl Serving {
     fn run(mut self) -> Vec<Option<Queue>> {
+        let mut again = [false; QUEUES as usize];
         for index in [INFLATE, DEFLATE, REPORT] {
-            self.serve(index);
+            again[index] = self.serve(index);
         }
         loop {
+            if again.contains(&true) {
+                for index in [INFLATE, DEFLATE, REPORT] {
+                    if again[index] {
+                        again[index] = self.serve(index);
+                    }
+                }
+                continue;
+            }
             let mut polled: Vec<libc::pollfd> = self
                 .queues
                 .iter()
@@ -150,7 +161,7 @@ impl Serving {
                 })
                 .collect();
             polled.push(libc::pollfd {
-                fd: self.stop.as_raw_fd(),
+                fd: self.stop.fd(),
                 events: libc::POLLIN,
                 revents: 0,
             });
@@ -171,7 +182,7 @@ impl Serving {
                     if let Some(active) = &self.queues[index] {
                         let _ = active.kick.read();
                     }
-                    self.serve(index);
+                    again[index] = self.serve(index);
                 }
             }
         }
@@ -181,34 +192,72 @@ impl Serving {
             .collect()
     }
 
-    fn serve(&mut self, index: usize) {
+    /// Serves queue `index` for one pass: whether the pass spent its budget.
+    fn serve(&mut self, index: usize) -> bool {
         let memory = &self.memory;
+        let stop = &self.stop;
         let given = &self.given;
         let giver = &self.giver;
         let Some(Some(active)) = self.queues.get_mut(index) else {
-            return;
+            return false;
         };
-        let served = (|| -> Result<(), virtio_queue::Error> {
+        let served = (|| -> Result<bool, virtio_queue::Error> {
             let queue: &mut Queue = &mut active.queue;
+            let mut pass = ring::Pass::budgeted(stop, queue);
             loop {
                 queue.disable_notification(memory)?;
-                if !super::ring::reachable(queue, memory) {
-                    return Ok(());
+                if !ring::reachable(queue, memory) {
+                    return Ok(false);
                 }
-                while let Some(chain) = queue.pop_descriptor_chain(memory) {
+                while let Some(chain) = pass.next(queue, memory) {
                     let head = chain.head_index();
                     if index == REPORT {
-                        for descriptor in chain {
-                            let bytes = give_back(
-                                memory,
-                                giver,
-                                descriptor.addr(),
-                                u64::from(descriptor.len()),
+                        // The host is asked once for each run of places
+                        // that follow one another, not once for each part.
+                        let size = usize::from(queue.size());
+                        let mut run: Option<(GuestAddress, u64)> = None;
+                        let mut over = false;
+                        for (part, descriptor) in chain.take(size + 1).enumerate() {
+                            if part == size {
+                                over = true;
+                                break;
+                            }
+                            let (at, length) = (descriptor.addr(), u64::from(descriptor.len()));
+                            run = match run {
+                                Some((start, so_far))
+                                    if start.0.checked_add(so_far) == Some(at.0) =>
+                                {
+                                    Some((start, so_far + length))
+                                }
+                                Some((start, so_far)) => {
+                                    let bytes = give_back(memory, giver, start, so_far);
+                                    given.0.fetch_add(bytes, Ordering::Relaxed);
+                                    Some((at, length))
+                                }
+                                None => Some((at, length)),
+                            };
+                        }
+                        if over {
+                            ring::wrong(
+                                queue,
+                                "a request links more parts than the queue has places",
                             );
+                            return Ok(false);
+                        }
+                        if let Some((start, length)) = run {
+                            let bytes = give_back(memory, giver, start, length);
                             given.0.fetch_add(bytes, Ordering::Relaxed);
                         }
                     }
                     queue.add_used(memory, head, 0)?;
+                }
+                // Spent, it goes around again at once: what it used is told
+                // when a pass finds the ring empty, as before.
+                if pass.spent() {
+                    return Ok(true);
+                }
+                if stop.is_set() {
+                    break;
                 }
                 if !queue.enable_notification(memory)? {
                     break;
@@ -217,22 +266,34 @@ impl Serving {
             if queue.needs_notification(memory)? {
                 active.interrupt.trigger();
             }
-            Ok(())
+            Ok(pass.spent())
         })();
-        if let Err(error) = served {
-            tracing::warn!(%error, queue = index, "the balloon's queue failed");
+        match served {
+            Ok(spent) => spent,
+            Err(error) => {
+                tracing::warn!(%error, queue = index, "the balloon's queue failed");
+                false
+            }
         }
     }
 }
 
+/// Gives the host back the machine's memory from `at` on for `length`
+/// bytes, region by region: what was given back.
 fn give_back(memory: &GuestMemoryMmap, giver: &Giver, at: GuestAddress, length: u64) -> u64 {
-    let Some(region) = memory.find_region(at) else {
-        return 0;
-    };
-    let Some(file) = region.file_offset() else {
-        return 0;
-    };
-    let within = at.0 - region.start_addr().0;
-    let length = length.min(region.len() - within);
-    giver.give_back(file.start() + within, length)
+    let (mut at, mut left, mut given) = (at, length, 0);
+    while left > 0 {
+        let Some(region) = memory.find_region(at) else {
+            break;
+        };
+        let Some(file) = region.file_offset() else {
+            break;
+        };
+        let within = at.0 - region.start_addr().0;
+        let length = left.min(region.len() - within);
+        given += giver.give_back(file.start() + within, length);
+        left -= length;
+        at = GuestAddress(at.0 + length);
+    }
+    given
 }

@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use super::bus::{Device, Shared, lock, read_le, write_le};
-use super::virtio::Label;
+use super::virtio::{Ending, Label};
 use crate::proto::saved;
 
 pub const CONFIG_SIZE: usize = 4096;
@@ -26,6 +26,11 @@ pub trait Function: Send {
     fn bar(&self) -> Option<(u64, u64)>;
     fn bar_read(&mut self, offset: u64, data: &mut [u8]);
     fn bar_write(&mut self, offset: u64, data: &[u8]);
+    /// What a write to the function left to end once the PCI root's lock is
+    /// let go: the threads of a device it reset, joined.
+    fn ending(&mut self) -> Ending {
+        Ending::default()
+    }
     fn quiesce(&mut self) -> anyhow::Result<()>;
     fn thaw(&mut self);
     fn save(&mut self) -> anyhow::Result<saved::Device>;
@@ -310,6 +315,15 @@ impl Root {
         }
     }
 
+    /// What writes to the functions left to end once this root's lock is
+    /// let go.
+    pub fn ending(&mut self) -> Ending {
+        self.functions()
+            .fold(Ending::default(), |ending, function| {
+                ending.and(function.ending())
+            })
+    }
+
     pub fn functions(&mut self) -> impl Iterator<Item = &mut Box<dyn Function>> {
         self.functions.iter_mut().flatten()
     }
@@ -591,7 +605,12 @@ impl Device for Ecam {
 
     fn write(&mut self, offset: u64, data: &[u8]) {
         let (bus, slot, number, register) = ecam(offset);
-        lock(&self.0).config_write(bus, slot, number, register, data);
+        let ending = {
+            let mut root = lock(&self.0);
+            root.config_write(bus, slot, number, register, data);
+            root.ending()
+        };
+        ending.end();
     }
 }
 
@@ -640,16 +659,20 @@ impl Device for Ports {
     }
 
     fn write(&mut self, offset: u64, data: &[u8]) {
-        let mut root = lock(&self.0);
-        if offset < 4 {
-            if offset == 0 && data.len() == 4 {
-                root.address = read_le(data) as u32;
+        let ending = {
+            let mut root = lock(&self.0);
+            if offset < 4 {
+                if offset == 0 && data.len() == 4 {
+                    root.address = read_le(data) as u32;
+                }
+                return;
             }
-            return;
-        }
-        if let Some((bus, slot, number, register)) = Self::target(root.address, offset) {
-            root.config_write(bus, slot, number, register, data);
-        }
+            if let Some((bus, slot, number, register)) = Self::target(root.address, offset) {
+                root.config_write(bus, slot, number, register, data);
+            }
+            root.ending()
+        };
+        ending.end();
     }
 }
 
@@ -668,10 +691,17 @@ impl Device for Window {
     }
 
     fn write(&mut self, offset: u64, data: &[u8]) {
-        let mut root = lock(&self.root);
-        if let Some((function, offset)) = root.at(self.base + offset) {
-            function.bar_write(offset, data);
-        }
+        let ending = {
+            let mut root = lock(&self.root);
+            match root.at(self.base + offset) {
+                Some((function, offset)) => {
+                    function.bar_write(offset, data);
+                    function.ending()
+                }
+                None => Ending::default(),
+            }
+        };
+        ending.end();
     }
 }
 
@@ -917,5 +947,124 @@ mod tests {
         assert_eq!(config.get16(0), 1);
         config.write(COMMAND, &0xffffu16.to_le_bytes());
         assert_eq!(config.get16(COMMAND), 0x0406);
+    }
+
+    /// A function behind a BAR at `base`: a write to it leaves an ending
+    /// that waits until it is let end, saying that it began; a read answers
+    /// its tag.
+    struct Resets {
+        label: Label,
+        base: u64,
+        tag: u8,
+        gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
+        began: Arc<std::sync::atomic::AtomicBool>,
+        left: Option<Ending>,
+    }
+
+    impl Function for Resets {
+        fn label(&self) -> &Label {
+            &self.label
+        }
+        fn config_read(&mut self, _offset: usize, data: &mut [u8]) {
+            data.fill(0);
+        }
+        fn config_write(&mut self, _offset: usize, _data: &[u8]) {}
+        fn bar(&self) -> Option<(u64, u64)> {
+            Some((self.base, 0x1000))
+        }
+        fn bar_read(&mut self, _offset: u64, data: &mut [u8]) {
+            data.fill(self.tag);
+        }
+        fn bar_write(&mut self, _offset: u64, _data: &[u8]) {
+            let (gate, began) = (self.gate.clone(), self.began.clone());
+            let mut ending = Ending::default();
+            ending.then(move || {
+                began.store(true, std::sync::atomic::Ordering::SeqCst);
+                let (open, told) = &*gate;
+                let mut open = open.lock().unwrap();
+                while !*open {
+                    open = told.wait(open).unwrap();
+                }
+            });
+            self.left = Some(ending);
+        }
+        fn ending(&mut self) -> Ending {
+            self.left.take().unwrap_or_default()
+        }
+        fn quiesce(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn thaw(&mut self) {}
+        fn save(&mut self) -> anyhow::Result<saved::Device> {
+            Ok(saved::Device::default())
+        }
+        fn restore(&mut self, _device: &saved::Device) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A write that resets a device ends what the reset left once the root's
+    /// lock is let go, and before the write returns: meanwhile another
+    /// function's BAR is read, and the write is not done until its device
+    /// has ended.
+    #[test]
+    fn a_write_that_resets_a_device_ends_it_with_the_root_free_before_it_returns() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let gate: Arc<(Mutex<bool>, std::sync::Condvar)> = Arc::default();
+        let began = Arc::new(AtomicBool::new(false));
+        let resets = |name: &str, base, tag| -> Box<dyn Function> {
+            Box::new(Resets {
+                label: Label {
+                    kind: saved::Kind::Block,
+                    name: name.to_owned(),
+                },
+                base,
+                tag,
+                gate: gate.clone(),
+                began: began.clone(),
+                left: None,
+            })
+        };
+        let root = Arc::new(Mutex::new(Root::new()));
+        assert!(lock(&root).place(1, resets("reset", 0x1000, 1)));
+        assert!(lock(&root).place(2, resets("other", 0x2000, 2)));
+        let writing = std::thread::spawn({
+            let root = root.clone();
+            move || Window { root, base: 0 }.write(0x1000, &[0])
+        });
+        let asked = std::time::Instant::now();
+        while !began.load(Ordering::SeqCst) {
+            assert!(
+                asked.elapsed() < std::time::Duration::from_secs(5),
+                "the reset ends"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let mut read = [0u8; 4];
+        let reading = std::thread::spawn({
+            let root = root.clone();
+            move || {
+                Window { root, base: 0 }.read(0x2000, &mut read);
+                read
+            }
+        });
+        let asked = std::time::Instant::now();
+        while !reading.is_finished() && asked.elapsed() < std::time::Duration::from_secs(2) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let read_meanwhile = reading.is_finished();
+        let written_meanwhile = writing.is_finished();
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        writing.join().unwrap();
+        assert!(
+            read_meanwhile,
+            "another function's BAR is read while a device ends"
+        );
+        assert_eq!(reading.join().unwrap(), [2; 4]);
+        assert!(
+            !written_meanwhile,
+            "the write returns only once its device has ended"
+        );
     }
 }
