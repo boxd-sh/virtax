@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::task::{Context, Poll, Waker};
 
@@ -157,7 +157,6 @@ pub struct Connections {
     next_port: u32,
     open: HashMap<Key, Connection>,
     due: VecDeque<(Key, Op, u32)>,
-    owed: HashSet<(Key, Op, u32)>,
     signs: tokio::sync::watch::Sender<u64>,
 }
 
@@ -168,7 +167,6 @@ impl Default for Connections {
             next_port: FIRST_PORT,
             open: HashMap::new(),
             due: VecDeque::new(),
-            owed: HashSet::new(),
             signs: tokio::sync::watch::channel(0).0,
         }
     }
@@ -210,7 +208,6 @@ impl Connections {
     pub fn reset(&mut self) {
         self.driver = Driver::Absent;
         self.due.clear();
-        self.owed.clear();
         self.open.retain(|_, connection| {
             connection.outgoing.clear();
             if matches!(connection.state, State::Requested | State::Established) {
@@ -222,7 +219,7 @@ impl Connections {
     }
 
     fn owe(&mut self, key: Key, op: Op, flags: u32) {
-        if self.owed.insert((key, op, flags)) {
+        if !self.due.contains(&(key, op, flags)) {
             self.due.push_back((key, op, flags));
         }
     }
@@ -370,7 +367,6 @@ impl Connections {
     pub fn next(&mut self, room: usize) -> Option<(Header, Vec<u8>)> {
         self.settle();
         if let Some((key, op, flags)) = self.due.pop_front() {
-            self.owed.remove(&(key, op, flags));
             let header = match self.open.get_mut(&key) {
                 Some(connection) => {
                     if op == Op::Shutdown {
@@ -982,7 +978,6 @@ mod tests {
                 taken += 1;
             }
             assert!(connections.due.len() <= QUEUE);
-            assert!(connections.owed.len() <= QUEUE);
             answered += sent(&mut connections).len();
         }
         assert_eq!(answered, 80_000, "nothing is dropped");

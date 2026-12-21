@@ -140,6 +140,7 @@ impl Backend for Vsock {
                 Activated::FromState => Announce::TransportReset,
                 Activated::ByDriver | Activated::AfterPause => Announce::Nothing,
             },
+            taking: Taking::Open,
         };
         let thread = std::thread::Builder::new()
             .name("virtax-vsock".into())
@@ -204,6 +205,7 @@ struct Device {
     shared: Arc<Shared>,
     stop: EventFd,
     announce: Announce,
+    taking: Taking,
 }
 
 fn pollfd(fd: &impl AsRawFd) -> libc::pollfd {
@@ -263,10 +265,10 @@ impl Device {
 
     fn serve(&mut self) -> Result<(), virtio_queue::Error> {
         let memory = &self.memory;
-        let mut taking = Taking::Open;
         if let Some(tx) = &mut self.tx {
-            let (used, now) = transmitted(memory, &mut tx.queue, &self.shared.connections)?;
-            taking = now;
+            let (used, taking) =
+                transmitted(memory, &mut tx.queue, &self.shared.connections, self.taking)?;
+            self.taking = taking;
             if used {
                 interrupt(memory, tx);
             }
@@ -308,14 +310,23 @@ impl Device {
         }
         if self.announce == Announce::Nothing
             && let Some(rx) = &mut self.rx
-            && received(memory, &mut rx.queue, &self.shared.connections)?
         {
-            interrupt(memory, rx);
-            if taking == Taking::Stopped
+            let stopped = self.taking == Taking::Stopped;
+            let (used, taking) = received(memory, &mut rx.queue, &self.shared.connections)?;
+            self.taking = taking;
+            if used {
+                interrupt(memory, rx);
+            }
+            if stopped
+                && taking == Taking::Open
                 && let Some(tx) = &mut self.tx
-                && transmitted(memory, &mut tx.queue, &self.shared.connections)?.0
             {
-                interrupt(memory, tx);
+                let (used, taking) =
+                    transmitted(memory, &mut tx.queue, &self.shared.connections, taking)?;
+                self.taking = taking;
+                if used {
+                    interrupt(memory, tx);
+                }
             }
         }
         Ok(())
@@ -403,14 +414,15 @@ fn transmitted<M: GuestMemory>(
     memory: &M,
     queue: &mut Queue,
     connections: &Mutex<Connections>,
+    taking: Taking,
 ) -> Result<(bool, Taking), virtio_queue::Error> {
     let mut used = false;
     let mut buffer = Vec::new();
     if !super::ring::reachable(queue, memory) {
-        return Ok((false, Taking::Open));
+        return Ok((false, taking));
     }
     let owed = usize::from(QUEUE_SIZE);
-    let mut more = lock(connections).takes_more(owed);
+    let mut more = taking == Taking::Open;
     while more && let Some(chain) = queue.pop_descriptor_chain(memory) {
         let head = chain.head_index();
         let descriptors: Vec<_> = chain.collect();
@@ -443,11 +455,15 @@ fn received<M: GuestMemory>(
     memory: &M,
     queue: &mut Queue,
     connections: &Mutex<Connections>,
-) -> Result<bool, virtio_queue::Error> {
+) -> Result<(bool, Taking), virtio_queue::Error> {
     let mut used = false;
     let mut connections = lock(connections);
+    let taking = |connections: &Connections| match connections.takes_more(usize::from(QUEUE_SIZE)) {
+        true => Taking::Open,
+        false => Taking::Stopped,
+    };
     if !super::ring::reachable(queue, memory) {
-        return Ok(false);
+        return Ok((false, taking(&connections)));
     }
     while let Some(chain) = queue.pop_descriptor_chain(memory) {
         let head = chain.head_index();
@@ -466,7 +482,7 @@ fn received<M: GuestMemory>(
         queue.add_used(memory, head, u32::try_from(written).unwrap_or(u32::MAX))?;
         used = true;
     }
-    Ok(used)
+    Ok((used, taking(&connections)))
 }
 
 fn announced<M: GuestMemory>(memory: &M, queue: &mut Queue) -> Result<bool, virtio_queue::Error> {
@@ -985,7 +1001,7 @@ mod tests {
         use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
         use super::super::packet::{GUEST_CID, HEADER, HOST_CID, Header, Op, STREAM};
-        use super::super::{Connections, Mutex, announced, received, transmitted};
+        use super::super::{Connections, Mutex, Taking, announced, received, transmitted};
 
         const NEXT: u16 = 1;
         const WRITE: u16 = 2;
@@ -1008,6 +1024,57 @@ mod tests {
                         .len()
                 })
                 .collect()
+        }
+
+        #[test]
+        fn the_machine_s_packets_are_taken_until_the_answers_owed_fill_its_queue_and_stay_untaken_across_passes()
+         {
+            let memory = memory();
+            let connections = Mutex::new(Connections::default());
+            connections.lock().expect("unpoisoned").ready();
+            let tx = MockSplitQueue::create(&memory, GuestAddress(0), 1024);
+            let chains: Vec<RawDescriptor> = (0..600u16)
+                .map(|port| {
+                    let at = BUFFER + u64::from(port) * 64;
+                    let request = Header {
+                        src_cid: GUEST_CID,
+                        dst_cid: HOST_CID,
+                        src_port: 5000 + u32::from(port),
+                        dst_port: 99,
+                        kind: STREAM,
+                        op: Op::Request as u16,
+                        buf_alloc: 1 << 16,
+                        ..Header::default()
+                    };
+                    memory
+                        .write_slice(&request.bytes(), GuestAddress(at))
+                        .expect("room");
+                    RawDescriptor::from(Split::new(at, HEADER as u32, 0, 0))
+                })
+                .collect();
+            tx.add_desc_chains(&chains, 0).expect("the chains");
+            let mut tx_queue = tx.create_queue().expect("a queue");
+            let owed = usize::from(super::super::QUEUE_SIZE);
+
+            let (used, taking) =
+                transmitted(&memory, &mut tx_queue, &connections, Taking::Open).expect("served");
+            assert!(used);
+            assert_eq!(taking, Taking::Stopped);
+            assert_eq!(usize::from(tx_queue.next_avail()), owed);
+
+            let (used, taking) =
+                transmitted(&memory, &mut tx_queue, &connections, taking).expect("served");
+            assert!(
+                !used,
+                "nothing more is taken while the answers owed fill the queue"
+            );
+            assert_eq!(taking, Taking::Stopped);
+            assert_eq!(usize::from(tx_queue.next_avail()), owed);
+
+            let (_, taking) =
+                transmitted(&memory, &mut tx_queue, &connections, Taking::Open).expect("served");
+            assert_eq!(taking, Taking::Stopped);
+            assert_eq!(usize::from(tx_queue.next_avail()), owed + 1);
         }
 
         #[test]
@@ -1037,7 +1104,7 @@ mod tests {
             .expect("a chain");
             let mut tx_queue = tx.create_queue().expect("a queue");
             assert!(
-                transmitted(&memory, &mut tx_queue, &connections)
+                transmitted(&memory, &mut tx_queue, &connections, Taking::Open)
                     .expect("served")
                     .0
             );
@@ -1045,7 +1112,11 @@ mod tests {
 
             let rx = MockSplitQueue::create(&memory, GuestAddress(0x1_0000), 16);
             let mut rx_queue = rx.create_queue().expect("a queue");
-            assert!(!received(&memory, &mut rx_queue, &connections).expect("served"));
+            assert!(
+                !received(&memory, &mut rx_queue, &connections)
+                    .expect("served")
+                    .0
+            );
             rx.add_desc_chains(
                 &[
                     RawDescriptor::from(Split::new(BUFFER + 0x1000, 20, WRITE | NEXT, 1)),
@@ -1055,7 +1126,11 @@ mod tests {
             )
             .expect("a chain");
             let mut rx_queue = rx.create_queue().expect("a queue");
-            assert!(received(&memory, &mut rx_queue, &connections).expect("served"));
+            assert!(
+                received(&memory, &mut rx_queue, &connections)
+                    .expect("served")
+                    .0
+            );
             assert_eq!(used(&rx), vec![HEADER as u32]);
             let mut bytes = [0u8; HEADER];
             memory
@@ -1068,7 +1143,11 @@ mod tests {
             assert_eq!(reset.op, Op::Rst as u16);
             assert_eq!((reset.src_cid, reset.dst_cid), (HOST_CID, GUEST_CID));
             assert_eq!((reset.src_port, reset.dst_port), (99, 4321));
-            assert!(!received(&memory, &mut rx_queue, &connections).expect("served"));
+            assert!(
+                !received(&memory, &mut rx_queue, &connections)
+                    .expect("served")
+                    .0
+            );
             assert_eq!(rx_queue.next_avail(), 1);
         }
 
