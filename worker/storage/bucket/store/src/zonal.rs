@@ -209,6 +209,8 @@ struct State {
     objects: BTreeMap<String, Object>,
     generation: i64,
     streams: u64,
+    /// Read streams asked of each key, found or not.
+    read_streams: HashMap<String, u64>,
     /// For each thing counted, when its window began and how many in it.
     mutations: HashMap<Counted, (Duration, u32)>,
     /// For each key moved onto, the moves it has left and when that was.
@@ -643,6 +645,16 @@ impl Zonal {
             }
             state.landed(key, "delete", object.kept.generation, 0);
         }
+    }
+
+    /// How many read streams were asked of `key`, found or not.
+    #[must_use]
+    pub fn read_streams(&self, key: &str) -> u64 {
+        locked(&self.state)
+            .read_streams
+            .get(key)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// The keys there, in order.
@@ -1193,6 +1205,7 @@ impl Storage for Zonal {
         let key = key_in(&spec.bucket, &spec.object)?;
         let kept = {
             let mut state = locked(&self.state);
+            *state.read_streams.entry(key.clone()).or_insert(0) += 1;
             state.admit(&metadata, true)?;
             if state.switches.redirect
                 && !routed(&metadata)
