@@ -1231,3 +1231,94 @@ fn a_description_with_no_crc32c_fails_a_head_and_not_a_read() {
     assert_eq!(found, Read::Bytes(4096));
     assert!(read == pattern(1, 4096));
 }
+
+/// A store that answers every flush with what it holds, and a finish with
+/// its size before its object: a write over many messages is answered at
+/// its end, with no failure, settle or open; a finish only by its finalized
+/// object, tagged so.
+#[test]
+fn a_store_that_answers_each_flush_is_answered_at_the_end_and_a_finish_by_its_object() {
+    let rig = rig_with(|switches| switches.answers_flushes = true);
+    let zonal = client(&rig);
+    let big = pattern(1, 4 * MESSAGE);
+    for (key, shape) in [
+        ("p/s", Shape::Slot),
+        ("p/w", Shape::Whole),
+        ("p/g", Shape::Grows),
+    ] {
+        let tag = first(&zonal, key, &big, shape, Tried::First).expect("written");
+        let tag = Tag::of(&tag).expect("a tag");
+        assert_eq!(tag.finalized, shape != Shape::Grows, "{shape:?}");
+        assert_eq!(tag.size, big.len() as u64);
+        assert!(rig.data(key) == big);
+    }
+    let tag = Tag::of(
+        &first(
+            &zonal,
+            "p/g2",
+            &pattern(2, 8192),
+            Shape::Grows,
+            Tried::First,
+        )
+        .expect("created"),
+    )
+    .expect("a tag")
+    .etag();
+    let grown = grow(&zonal, "p/g2", &tag, &big, Tried::First).expect("appended");
+    assert_eq!(
+        Tag::of(&grown).map(|tag| tag.size),
+        Some(8192 + big.len() as u64)
+    );
+    let slot = Tag::of(
+        &first(&zonal, "p/s2", &pattern(3, 8192), Shape::Slot, Tried::First).expect("created"),
+    )
+    .expect("a tag");
+    assert!(slot.finalized);
+    whole(
+        &zonal,
+        "p/s2",
+        &slot.etag(),
+        &big,
+        Shape::Slot,
+        Tried::First,
+    )
+    .expect("in place");
+    assert_eq!(
+        (
+            rig.count("p/g", "open"),
+            rig.count("p/g2", "open"),
+            rig.count("p/s2", "open")
+        ),
+        (0, 0, 0),
+        "no settle, no reopen"
+    );
+    assert_eq!(zonal.retried().map(|retried| retried.connection), Some(0));
+    rig.clean();
+}
+
+/// What was lost to this client of a key is forgotten once it writes a new
+/// writing of it.
+#[test]
+fn a_new_writing_of_a_key_forgets_what_was_lost_of_it() {
+    let rig = rig();
+    let before = client(&rig);
+    let after = client(&rig);
+    let tag = first_written(&before, "p/a", 1, Shape::Grows);
+    let taken = grow(&after, "p/a", &tag, &pattern(2, 4096), Tried::First).expect("taken over");
+    assert_eq!(
+        grow(&before, "p/a", &tag, &pattern(3, 4096), Tried::First),
+        Err(Failure::Refused)
+    );
+    assert_eq!(before.inner.writes.lost_count(), 1);
+    whole(
+        &before,
+        "p/a",
+        &taken,
+        &pattern(4, 4096),
+        Shape::Grows,
+        Tried::Held,
+    )
+    .expect("held");
+    assert_eq!(before.inner.writes.lost_count(), 0);
+    rig.clean();
+}
