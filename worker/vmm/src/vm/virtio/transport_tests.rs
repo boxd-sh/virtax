@@ -522,3 +522,159 @@ fn a_reset_written_to_the_status_is_done_when_the_write_returns() {
     window.read(base + COMMON + 0x14, &mut status);
     assert_eq!(status, [0], "the status reads 0 at once");
 }
+
+/// A device whose start ends what served it before, as every device of the
+/// vmm's own does: what was running ends only when let end.
+struct Restarting {
+    running: bool,
+    gate: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    began: Arc<AtomicBool>,
+}
+
+impl Backend for Restarting {
+    fn id(&self) -> u16 {
+        2
+    }
+    fn class(&self) -> u32 {
+        0x01_8000
+    }
+    fn features(&self) -> u64 {
+        1 << 32
+    }
+    fn queues(&self) -> u16 {
+        1
+    }
+    fn queue_size(&self) -> u16 {
+        256
+    }
+    fn read_config(&self, _offset: u64, data: &mut [u8]) {
+        data.fill(0);
+    }
+    fn activate(&mut self, _activation: Activation) -> anyhow::Result<()> {
+        self.reset().end();
+        self.running = true;
+        Ok(())
+    }
+    fn quiesce(&mut self) -> anyhow::Result<Positions> {
+        Ok(vec![Some(Position::settled(0))])
+    }
+    fn reset(&mut self) -> crate::vm::virtio::Ending {
+        let mut ending = crate::vm::virtio::Ending::default();
+        if std::mem::take(&mut self.running) {
+            let (gate, began) = (self.gate.clone(), self.began.clone());
+            ending.then(move || {
+                began.store(true, Ordering::SeqCst);
+                let (open, told) = &*gate;
+                let mut open = open.lock().unwrap();
+                while !*open {
+                    open = told.wait(open).unwrap();
+                }
+            });
+        }
+        ending
+    }
+}
+
+/// A driver clears DRIVER_OK without a reset and sets it again: the start
+/// ends what served the device before once the PCI root's lock is let go,
+/// and before the write returns. Meanwhile another device's registers are
+/// read.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_driver_s_start_over_a_running_device_ends_it_with_the_root_free() {
+    let vm = Arc::new(crate::vm::arch::machine_for_tests());
+    let routes = Arc::new(Routes::new(vm, Default::default()).expect("routes"));
+    let gate: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)> = Arc::default();
+    let began = Arc::new(AtomicBool::new(false));
+    let (base, other) = (0xe000_0000, 0xe001_0000);
+    let windows = Arc::new(Windows(vec![(base, 0x1000_0000)]));
+    let made = |backend: Box<dyn Backend>, at| {
+        let mut device = Transport::new(
+            Label {
+                kind: saved::Kind::Block,
+                name: format!("at-{at:x}"),
+            },
+            backend,
+            routes.clone(),
+            windows.clone(),
+            memory(),
+            at,
+            0,
+        )
+        .expect("a transport");
+        device.config_write(
+            crate::vm::pci::COMMAND,
+            &crate::vm::pci::COMMAND_MEMORY.to_le_bytes(),
+        );
+        started(&mut device, 0x1000);
+        device
+    };
+    let restarting = made(
+        Box::new(Restarting {
+            running: false,
+            gate: gate.clone(),
+            began: began.clone(),
+        }),
+        base,
+    );
+    let activated = Arc::new(AtomicUsize::new(0));
+    let reading = made(
+        Box::new(Taking {
+            activated,
+            failing: Arc::new(AtomicBool::new(false)),
+        }),
+        other,
+    );
+    let root = Arc::new(std::sync::Mutex::new(crate::vm::pci::Root::new()));
+    assert!(crate::vm::bus::lock(&root).place(1, Box::new(restarting)));
+    assert!(crate::vm::bus::lock(&root).place(2, Box::new(reading)));
+    use crate::vm::bus::Device as _;
+    let writing = std::thread::spawn({
+        let root = root.clone();
+        move || {
+            let mut window = crate::vm::pci::Window { root, base: 0 };
+            window.write(base + COMMON + 0x14, &[ACKNOWLEDGE | DRIVER | FEATURES_OK]);
+            window.write(
+                base + COMMON + 0x14,
+                &[ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK],
+            );
+        }
+    });
+    let since = std::time::Instant::now();
+    while !began.load(Ordering::SeqCst) {
+        assert!(
+            since.elapsed() < std::time::Duration::from_secs(5),
+            "the start ends what ran before"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let read = std::thread::spawn({
+        let root = root.clone();
+        move || {
+            let mut status = [0u8];
+            crate::vm::pci::Window { root, base: 0 }.read(other + COMMON + 0x14, &mut status);
+            status
+        }
+    });
+    let since = std::time::Instant::now();
+    while !read.is_finished() && since.elapsed() < std::time::Duration::from_secs(2) {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let read_meanwhile = read.is_finished();
+    let written_meanwhile = writing.is_finished();
+    *gate.0.lock().unwrap() = true;
+    gate.1.notify_all();
+    writing.join().unwrap();
+    assert!(
+        read_meanwhile,
+        "another device's registers are read while the start ends what ran"
+    );
+    assert_eq!(
+        read.join().unwrap(),
+        [ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK]
+    );
+    assert!(
+        !written_meanwhile,
+        "the write returns once what ran has ended"
+    );
+}

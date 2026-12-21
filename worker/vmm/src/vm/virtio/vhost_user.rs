@@ -672,20 +672,22 @@ impl VhostUserBlock {
     /// to wait for the requests it still had ([`Stopping::wait`]), which
     /// needs nothing of the block.
     fn stop_rings(&mut self) -> anyhow::Result<Option<Stopping>> {
-        let Some(link) = self.link.as_mut() else {
+        self.asking()?.map(Asking::ask).transpose()
+    }
+
+    /// What asking the storage server to stop every started ring needs,
+    /// taken out of the block with nothing asked yet: the asking can then
+    /// be done where no lock is held.
+    fn asking(&mut self) -> anyhow::Result<Option<Asking>> {
+        let Some(link) = self.link.as_ref() else {
             return Ok(None);
         };
-        let mut stopped = Vec::new();
-        for started in std::mem::take(&mut self.started) {
-            let next = u16::try_from(link.frontend.get_vring_base(started.index)?)?;
-            stopped.push((started, next));
-        }
-        Ok(Some(Stopping {
+        Ok(Some(Asking {
+            frontend: link.frontend.clone(),
             volume: self.volume.clone(),
             queues: link.queues,
             watched: link.watched.try_clone()?,
-            stopped,
-            asked: Instant::now(),
+            started: std::mem::take(&mut self.started),
         }))
     }
 
@@ -709,6 +711,35 @@ impl VhostUserBlock {
         if let Some(in_flight) = given_up {
             self.give_up(in_flight);
         }
+    }
+}
+
+/// A block's started rings, to be asked to stop.
+struct Asking {
+    frontend: Frontend,
+    volume: VolumeName,
+    queues: u16,
+    watched: UnixStream,
+    started: Vec<Started>,
+}
+
+impl Asking {
+    /// Asks the storage server to stop each ring (vhost-user's
+    /// GET_VRING_BASE), which ours answers once every request it took is
+    /// answered: what is left is to wait for those a server answered after.
+    fn ask(self) -> anyhow::Result<Stopping> {
+        let mut stopped = Vec::new();
+        for started in self.started {
+            let next = u16::try_from(self.frontend.get_vring_base(started.index)?)?;
+            stopped.push((started, next));
+        }
+        Ok(Stopping {
+            volume: self.volume,
+            queues: self.queues,
+            watched: self.watched,
+            stopped,
+            asked: Instant::now(),
+        })
     }
 }
 
@@ -859,24 +890,31 @@ impl Backend for VhostUserBlock {
 
     /// Stops the queues; the machine reset the device, so what the storage
     /// server kept in flight for it is let go: its next start asks for a
-    /// new region. The requests the storage server still had are waited
-    /// for once the PCI root's lock is let go.
+    /// new region. The storage server is asked to stop, and what it still
+    /// had is waited for, once the PCI root's lock is let go.
     fn reset(&mut self) -> super::Ending {
         self.taken_up();
         let mut ending = super::Ending::default();
-        match self.stop_rings() {
-            Ok(Some(stopping)) => {
+        match self.asking() {
+            Ok(Some(asking)) => {
                 let given_up = self.given_up.clone();
-                ending.then(move || match stopping.wait() {
-                    Ok(_) => {}
-                    Err(Waited::InFlight(in_flight)) => {
-                        *given_up.lock().unwrap_or_else(PoisonError::into_inner) = Some(in_flight);
-                    }
-                    Err(Waited::Failed(error)) => {
-                        tracing::warn!(
-                            error = format!("{error:#}"),
-                            "cannot stop a block's queues"
-                        );
+                ending.then(move || {
+                    match asking
+                        .ask()
+                        .map_err(Waited::Failed)
+                        .and_then(Stopping::wait)
+                    {
+                        Ok(_) => {}
+                        Err(Waited::InFlight(in_flight)) => {
+                            *given_up.lock().unwrap_or_else(PoisonError::into_inner) =
+                                Some(in_flight);
+                        }
+                        Err(Waited::Failed(error)) => {
+                            tracing::warn!(
+                                error = format!("{error:#}"),
+                                "cannot stop a block's queues"
+                            );
+                        }
                     }
                 });
             }
@@ -1232,6 +1270,33 @@ mod tests {
             asked.elapsed() >= Duration::from_millis(200),
             "what the reset left to end waits for the late answer"
         );
+        drop(block);
+        serving.join().unwrap();
+    }
+
+    /// A storage server that answers the stop only once every request it
+    /// took is answered (as ours does: it settles first), here after 300 ms:
+    /// the block's reset asks nothing itself, and what it leaves to end,
+    /// done once the PCI root's lock is let go, asks and waits.
+    #[test]
+    fn a_reset_asks_the_storage_server_to_stop_only_once_it_ends() {
+        let memory = memory_answered(5);
+        let (mut block, serving) = stopping(&memory, 5, || {
+            std::thread::sleep(Duration::from_millis(300));
+        });
+        let asked = Instant::now();
+        let ending = block.reset();
+        assert!(
+            asked.elapsed() < Duration::from_millis(100),
+            "the reset asks nothing of the storage server itself: {:?}",
+            asked.elapsed()
+        );
+        ending.end();
+        assert!(
+            asked.elapsed() >= Duration::from_millis(300),
+            "what the reset left to end asks for the stop and waits for its answer"
+        );
+        assert!(block.link.is_some(), "the link stays");
         drop(block);
         serving.join().unwrap();
     }

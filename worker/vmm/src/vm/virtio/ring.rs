@@ -146,7 +146,10 @@ impl<'a> Pass<'a> {
 
 /// The parts of a request, read up to one past as many as its queue has
 /// places: `None` when it links more, a ring written wrong, with nothing past
-/// that one read.
+/// that one read. Parts reached through an indirect table count as any
+/// other: a driver links no more parts than its queue has places, whichever
+/// way (the virtio rules), so a driver that sets a queue smaller than what it
+/// then links, such as a block's queue below its seg_max and two, is refused.
 pub fn parts<I: Iterator>(chain: I, size: u16) -> Option<Vec<I::Item>> {
     let parts: Vec<I::Item> = chain.take(usize::from(size) + 1).collect();
     (parts.len() <= usize::from(size)).then_some(parts)

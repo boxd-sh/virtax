@@ -594,6 +594,11 @@ impl Transport {
         if !starting {
             return;
         }
+        // What still serves the device from its driver's start before (one
+        // that cleared DRIVER_OK without a reset) ends once the PCI root's
+        // lock is let go, not here.
+        let ended = self.backend.reset();
+        self.ending = std::mem::take(&mut self.ending).and(ended);
         match self.start(Activated::ByDriver, &[]) {
             Ok(()) => {}
             Err(Unstarted::Queues(error)) => {

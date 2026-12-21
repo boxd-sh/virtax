@@ -172,15 +172,11 @@ impl Backend for Vsock {
 
     fn reset(&mut self) -> Ending {
         let mut ending = Ending::default();
-        match self.worker.take() {
-            Some(worker) => {
-                worker.stop.set();
-                ending.join(worker.thread);
-                let shared = self.shared.clone();
-                ending.then(move || lock(&shared.connections).reset());
-            }
-            None => lock(&self.shared.connections).reset(),
+        if let Some(worker) = self.worker.take() {
+            worker.stop.set();
+            ending.join(worker.thread);
         }
+        lock(&self.shared.connections).reset();
         ending
     }
 }
