@@ -162,13 +162,20 @@ def pin(kind_, ident):
         for worker in on:
             copies = fake / "copies" / worker / "pinned-memory"
             copies.mkdir(parents=True, exist_ok=True)
-            with open(copies / f"memory-{ident}", "wb") as copy:
-                copy.truncate(300000000)
+            (copies / f"memory-{ident}").write_bytes(b"m" * (5 * MIB))
+            states = fake / "copies" / worker / "pinned-states"
+            states.mkdir(parents=True, exist_ok=True)
+            (states / ident).write_bytes(b"s" * 4096)
             log(worker, f"INFO a pinned layer of memory is whole on this worker layer=memory-{ident} bytes=300000000")
     answer(t)
 
 
 def members():
+    # A busy worker's used disk grows for other reasons at every look.
+    busy = 0
+    if os.environ.get("FAKE_BUSY"):
+        s["busy"] = s.get("busy", 0) + 1
+        busy = s["busy"]
     found = []
     for worker, arch in WORKERS.items():
         disks = len(s.setdefault("cached", {}).get(worker, []))
@@ -176,7 +183,7 @@ def members():
         found.append({"kind": "worker", "name": worker, "at": f"192.0.2.{len(found) + 1}:7000", "health": "alive", "membership": "serving",
                       "placement": "included", "has": {"architecture": arch},
                       "memoryGiven": {"w-a": 1 * GIB, "w-b": 8 * GIB}.get(worker, 0),
-                      "diskUsed": GIB + 50 * MIB * disks + 300000000 * points, "diskCached": 0})
+                      "diskUsed": GIB + 50 * MIB * disks + 300000000 * points + busy * GIB, "diskCached": 0})
     found.append({"kind": "ingress", "name": "ingress-0", "health": "alive", "at": "192.0.2.9:7000"})
     return {"controls": [{"name": "ctl-0", "at": "192.0.2.10:7000"}], "members": found}
 
@@ -207,8 +214,9 @@ if verb == "pin":
 if verb == "unpin":
     t = thing(kind, positional[0])
     t.pop("pinned", None)
-    if kind == "point":
-        for copy in (fake / "copies").glob(f"*/pinned-memory/memory-{positional[0]}"):
+    if kind == "point" and not os.environ.get("FAKE_UNPIN_KEEPS"):
+        for copy in [*(fake / "copies").glob(f"*/pinned-memory/memory-{positional[0]}"),
+                     *(fake / "copies").glob(f"*/pinned-states/{positional[0]}")]:
             copy.unlink()
     answer(t)
 if verb in ("remove", "release"):
@@ -340,7 +348,7 @@ cat >"$here/stand-ins/find" <<'TOOL'
 #!/bin/bash
 # The copies' directories are the stand-in cluster's; a find of what is in one is the real find.
 case "$*" in
-*"-type d"*) ls -d "$FAKE/copies/$W"/pinned-memory 2>/dev/null ;;
+*"-type d"*) ls -d "$FAKE/copies/$W"/pinned-memory "$FAKE/copies/$W"/pinned-states 2>/dev/null ;;
 *) exec /usr/bin/find "$@" ;;
 esac
 TOOL
@@ -366,7 +374,7 @@ pinned() { jq -r '[.disk, .point] | map(values[] | select(.pinned)) | length' "$
 
 run one
 check "a run passes" "[ \"\$(jq -r .status '$(result one)')\" = pass ] || { jq -c '.checks[] | select(.ok | not)' '$(result one)'; tail -5 '$here/one.log'; false; }"
-check "every figure is said" "[ \"\$(jq -r '.figures | keys | join(\" \")' '$(result one)')\" = 'block_seconds_most control_after_block_seconds pattern_mib_wrong pin_whole_mib pin_whole_seconds placed_seconds point_pin_whole_seconds repin_fetched_mib repin_seconds start_after_storage_restart_seconds start_pinned_fetched_mib start_pinned_seconds start_pool_out_of_reach_seconds start_unpinned_fetched_mib start_unpinned_seconds storage_repin_fetched_mib storage_repin_seconds unpin_freed_mib wake_pinned_fetched_mib wake_pinned_seconds wake_pool_out_of_reach_seconds wake_unpinned_fetched_mib wake_unpinned_seconds' ]"
+check "every figure is said" "[ \"\$(jq -r '.figures | keys | join(\" \")' '$(result one)')\" = 'block_seconds_most control_after_block_seconds pattern_mib_wrong pin_whole_mib pin_whole_seconds placed_seconds point_pin_whole_seconds repin_fetched_mib repin_seconds start_after_storage_restart_seconds start_pinned_fetched_mib start_pinned_seconds start_pool_out_of_reach_seconds start_unpinned_fetched_mib start_unpinned_seconds storage_repin_fetched_mib storage_repin_seconds unpin_copies_gone_seconds unpin_disk_used_fell_mib unpin_freed_mib wake_pinned_fetched_mib wake_pinned_seconds wake_pool_out_of_reach_seconds wake_unpinned_fetched_mib wake_unpinned_seconds' ]"
 check "the pinned start fetched nothing, the other one did" "jq -e '.figures.start_pinned_fetched_mib.value == 0 and .figures.start_unpinned_fetched_mib.value == 28' '$(result one)' >/dev/null"
 check "the pinned wake came from the worker's disk" "passed one \"the pinned point's wake fetched nothing from the pool\" && jq -e '.figures.wake_unpinned_fetched_mib.value > 0' '$(result one)' >/dev/null"
 check "it works on x86-64, the most workers" "grep -q \"x86-64 workers \['w-a', 'w-b'\]\" '$here/one.log'"
@@ -382,7 +390,7 @@ check "placement lands on the one worker pinned to, the one with most given" "pa
 check "the worker's program, then its storage server, are restarted by their installed units" "[ \"\$(cat '$here/one/restarts' | tr '\n' ' ')\" = 'w-a virtax-worker w-a virtax-storage ' ]"
 check "after the storage server's restart the pinned disk starts with the pool out of reach" "passed one \"after the storage server's restart the pinned disk starts with the pool out of reach\" && passed one \"the copies were kept across the storage server's restart\""
 check "the refusals are each in the spec's words" "[ \"\$(jq '[.checks[] | select(.name | startswith(\"a pin to \")) | select(.ok)] | length' '$(result one)')\" = 3 ]"
-check "unpin gives the point's room back, a disk layer staying as cache" "jq -e '.figures.unpin_freed_mib.value == 286.1' '$(result one)' >/dev/null"
+check "unpin gives the point's copies' room back on each worker that kept them" "passed one \"unpin gives the room of the point's copies back on each worker that kept them\" && jq -e '.figures.unpin_freed_mib.value == 5.0 and .figures.unpin_copies_gone_seconds.value != null' '$(result one)' >/dev/null"
 check "nothing is left pinned or made" "[ \"\$(pinned one)\" = 0 ] && [ \"\$(left one)\" = 0 ]"
 
 run two FAKE_REWRITE=1
@@ -412,8 +420,14 @@ check "a fence said in the worker's log under the block fails it" "failed eight 
 run ten FAKE_NO_PATTERN=1
 check "a pattern that cannot be read fails in words, and is counted as no wrong MiB" "jq -e '.checks[] | select(.name == \"the pattern reads back whole from the pinned point\" and (.ok | not) and (.detail | startswith(\"the pattern is not read: no pattern of 256 MiB\")))' '$(result ten)' >/dev/null && jq -e '.figures.pattern_mib_wrong == null' '$(result ten)' >/dev/null"
 
+run eleven FAKE_BUSY=1
+check "a worker whose used disk grows for other reasons does not fail the unpin" "passed eleven \"unpin gives the room of the point's copies back on each worker that kept them\" && jq -e '.figures.unpin_disk_used_fell_mib.value < 0' '$(result eleven)' >/dev/null"
+
+run twelve FAKE_UNPIN_KEEPS=1 PIN_UNPIN_GONE_WAIT=1
+check "copies still there after the unpin fail it, said per worker" "jq -e '.checks[] | select(.name == \"unpin gives the room of the point'\"'\"'s copies back on each worker that kept them\" and (.ok | not) and (.detail | test(\"w-a: 2 copies, 5.0 MiB, still there\")))' '$(result twelve)' >/dev/null"
+
 run nine PIN_SSH=
-check "by hand with no PIN_SSH: no block, no restart, the counts said unread, and it says so" "[ ! -e '$here/nine/timers' ] && [ ! -e '$here/nine/restarts' ] && grep -q 'the pool not put out of reach (only by hand, with PIN_SSH' '$(result nine)' && grep -q 'no worker.s host is reached' '$(result nine)' && [ \"\$(jq -c '[.checks[] | select(.ok | not) | .detail]' '$(result nine)')\" = '[\"the storage server'\"'\"'s log on w-b is not read\",\"the storage server'\"'\"'s log on w-b is not read\"]' ]"
+check "by hand with no PIN_SSH: no block, no restart, the counts said unread, and it says so" "[ ! -e '$here/nine/timers' ] && [ ! -e '$here/nine/restarts' ] && grep -q 'the pool not put out of reach (only by hand, with PIN_SSH' '$(result nine)' && grep -q 'no worker.s host is reached' '$(result nine)' && [ \"\$(jq -c '[.checks[] | select(.ok | not) | .detail]' '$(result nine)')\" = '[\"the storage server'\"'\"'s log on w-b is not read\",\"the storage server'\"'\"'s log on w-b is not read\",\"not read: the copies on w-a, w-b are not read\"]' ]"
 
 mkdir -p "$here/six/logs"
 echo '{"n": 0, "disk": {"d1": {"id": "d1", "labels": {"virtax.test": "nightly-six"}, "pinned": {"on": ["w-a"], "workers": 1}}, "d2": {"id": "d2", "labels": {"virtax.beside": "yes"}, "pinned": {"on": ["w-a"], "workers": 1}}}, "point": {}, "machine": {}}' >"$here/six/state.json"
