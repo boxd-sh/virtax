@@ -2075,3 +2075,49 @@ fn a_read_is_answered_before_its_stream_ends() {
         asked.elapsed()
     );
 }
+
+/// A failure's words are held to the cap as a whole: a transport error's
+/// sources (a GOAWAY's debug data, the server's to choose) included.
+#[test]
+fn a_status_said_is_capped_with_its_sources() {
+    let mut status = Status::unavailable("h2 protocol error: http2 error");
+    status.set_source(std::sync::Arc::new(std::io::Error::other("d".repeat(5000))));
+    let words = said(&status);
+    assert_eq!(words.chars().count(), SAID_AT_MOST + 1, "{words}");
+    assert!(
+        words.starts_with("Unavailable: h2 protocol error"),
+        "{words}"
+    );
+    assert!(words.ends_with('…'), "{words}");
+    let short = said(&Status::not_found("no such object"));
+    assert_eq!(short, "NotFound: no such object");
+}
+
+/// The stand-in's hooks for tests: an object set behind the client's back
+/// reads as set, a writing the client held is gone from under its tag, and
+/// one deleted at once is absent.
+#[test]
+fn the_stand_ins_put_and_delete_now_go_behind_the_clients_back() {
+    let rig = rig();
+    let zonal = client(&rig);
+    let tag = first(&zonal, "p/a", &pattern(1, 4096), Shape::Grows, Tried::First).expect("written");
+    rig.stand_in.put("p/a", &pattern(9, 4096));
+    let (bytes, found) =
+        wait(|done| zonal.read("p/a", 0, vec![0; 8192], soon(), done)).expect("read");
+    assert_eq!(found, Read::Bytes(4096));
+    assert_eq!(bytes[..4096], pattern(9, 4096)[..]);
+    let appended = wait(|done| {
+        zonal.append(
+            "p/a",
+            4096,
+            bytes::Bytes::from(pattern(2, 4096)),
+            Condition::IfMatch(tag),
+            Tried::First,
+            soon(),
+            done,
+        )
+    });
+    assert_eq!(appended, Err(Failure::Refused), "not the writing it held");
+    rig.stand_in.delete_now("p/a");
+    assert_eq!(wait(|done| zonal.head("p/a", soon(), done)), Ok(None));
+}

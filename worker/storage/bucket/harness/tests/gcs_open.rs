@@ -161,21 +161,35 @@ fn a_vm_that_cannot_write_to_storage_is_refused_before_the_bucket_is_asked() {
     assert!(rig.stand_in.keys().is_empty(), "nothing asked");
 }
 
-/// Scratch objects whole writes left under the prefix (a process that
-/// stopped before its move) are deleted at the open; nothing else is.
+/// Scratch objects whole writes left under the prefix long since (a
+/// process that stopped before its move) are deleted at the open; one made
+/// a moment ago (another worker's, before its move) is left, and nothing
+/// else is touched.
 #[test]
 fn scratch_objects_left_under_the_prefix_are_swept_at_the_open() {
     let rig = rig();
     rig.leave("cluster/g/00000000/00.scratch");
     rig.leave("cluster/g/00000003/02.scratch");
+    rig.leave("cluster/g/00000004/01.scratch");
     rig.leave("cluster/other/00000000/00.scratch");
+    for old in [
+        "cluster/g/00000000/00.scratch",
+        "cluster/g/00000003/02.scratch",
+        "cluster/other/00000000/00.scratch",
+    ] {
+        rig.stand_in
+            .age(old, std::time::Duration::from_secs(60 * 60));
+    }
     open_gcs_at(&rig.source(), SEGMENT, &rig.reach()).expect("opened");
     let keys = rig.stand_in.keys();
-    assert!(
-        !keys
-            .iter()
-            .any(|key| key.starts_with("cluster/g/") && key.ends_with(".scratch")),
-        "{keys:?}"
+    let scratches: Vec<&String> = keys
+        .iter()
+        .filter(|key| key.starts_with("cluster/g/") && key.ends_with(".scratch"))
+        .collect();
+    assert_eq!(
+        scratches,
+        ["cluster/g/00000004/01.scratch"],
+        "the fresh one left: {keys:?}"
     );
     assert!(
         keys.contains(&String::from("cluster/other/00000000/00.scratch")),

@@ -40,6 +40,11 @@ const THREADS: usize = 4;
 /// The longest each question asked at the open may take.
 const ASKED: Duration = Duration::from_secs(30);
 
+/// How long a scratch object must have been left before a start sweeps it:
+/// far past any whole write's deadline, so that one younger may be another
+/// worker's, between its create and its move, and is left to it.
+const SCRATCH_LEFT: Duration = Duration::from_secs(15 * 60);
+
 impl Reach {
     /// Google's own: storage.googleapis.com by TLS, checked with the host's
     /// certificates, and the VM's metadata server.
@@ -126,7 +131,7 @@ pub fn open_gcs_at(source: &GcsSource, segment: u64, reach: &Reach) -> Result<Bu
     let probed = crate::probe(&zonal, &source.prefix).map_err(|refused| refused.to_string())?;
     tracing::info!(bucket = source.bucket, tags = %probed.tags, "the store gives {}", probed.tags);
     let swept = zonal
-        .sweep_scratches(&source.prefix, Instant::now() + ASKED)
+        .sweep_scratches(&source.prefix, SCRATCH_LEFT, Instant::now() + ASKED)
         .map_err(|failure| {
             format!(
                 "the scratch objects under {} cannot be swept: {failure}",
