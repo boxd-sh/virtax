@@ -50,14 +50,14 @@ const REDIRECTED: &str = "type.googleapis.com/google.storage.v2.BidiWriteObjectR
 /// One write stream of this client's: on which writing, how far the store
 /// holds it, and that length's crc32c.
 pub(super) struct Stream {
-    generation: i64,
-    size: u64,
-    crc32c: u32,
-    sent: mpsc::Sender<BidiWriteObjectRequest>,
-    answers: Streaming<BidiWriteObjectResponse>,
-    last: Instant,
+    pub(super) generation: i64,
+    pub(super) size: u64,
+    pub(super) crc32c: u32,
+    pub(super) sent: mpsc::Sender<BidiWriteObjectRequest>,
+    pub(super) answers: Streaming<BidiWriteObjectResponse>,
+    pub(super) last: Instant,
     /// Its place on its connection.
-    _busy: Busy,
+    pub(super) _busy: Busy,
 }
 
 /// What the client keeps of its writes beyond one call.
@@ -70,6 +70,8 @@ pub(super) struct Writes {
     route: Mutex<Option<String>>,
     /// Keys whose last write was cut, and when.
     cut: Mutex<HashMap<String, Instant>>,
+    /// Keys with a scratch object of this client's not moved onto them.
+    scratches: Mutex<HashSet<String>>,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -77,13 +79,13 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// A refusal on the writing's condition, as this client words it to itself.
-fn refusal(why: &str) -> Status {
+pub(super) fn refusal(why: &str) -> Status {
     Status::failed_precondition(why.to_owned())
 }
 
 /// Whether the store refused the write itself, not the try: another writing
 /// there, another writer of it, a wrong offset, a finalized object.
-fn refused_by(status: &Status) -> bool {
+pub(super) fn refused_by(status: &Status) -> bool {
     matches!(
         status.code(),
         Code::FailedPrecondition | Code::OutOfRange | Code::NotFound
@@ -105,11 +107,11 @@ fn redirect_of(status: &Status) -> Option<BidiWriteObjectRedirectedError> {
 
 /// How a write began, so that a try after a cut knows what may be its own.
 #[derive(Default)]
-struct Progress {
+pub(super) struct Progress {
     /// The generation this call created or opened.
-    generation: Option<i64>,
+    pub(super) generation: Option<i64>,
     /// A try sent something whose answer did not come.
-    unsure: bool,
+    pub(super) unsure: bool,
 }
 
 impl Writes {
@@ -118,7 +120,7 @@ impl Writes {
         (stream.last.elapsed() < idle).then_some(stream)
     }
 
-    fn keep(&self, key: &str, mut stream: Stream) {
+    pub(super) fn keep(&self, key: &str, mut stream: Stream) {
         stream.last = Instant::now();
         let mut streams = locked(&self.streams);
         streams.insert(key.to_owned(), stream);
@@ -139,15 +141,29 @@ impl Writes {
         locked(&self.streams).retain(|_, stream| stream.last.elapsed() < idle);
     }
 
-    fn drop_stream(&self, key: &str) {
+    pub(super) fn drop_stream(&self, key: &str) {
         locked(&self.streams).remove(key);
     }
 
-    fn lose(&self, key: &str, generation: i64) {
+    /// Notes that `key` has a scratch object of ours not moved, or not.
+    pub(super) fn scratched(&self, key: &str, left: bool) {
+        let mut scratches = locked(&self.scratches);
+        match left {
+            true => scratches.insert(key.to_owned()),
+            false => scratches.remove(key),
+        };
+    }
+
+    /// Whether `key` has a scratch object of ours not moved, forgotten.
+    pub(super) fn take_scratch(&self, key: &str) -> bool {
+        locked(&self.scratches).remove(key)
+    }
+
+    pub(super) fn lose(&self, key: &str, generation: i64) {
         locked(&self.lost).insert((key.to_owned(), generation));
     }
 
-    fn is_lost(&self, key: &str, generation: i64) -> bool {
+    pub(super) fn is_lost(&self, key: &str, generation: i64) -> bool {
         locked(&self.lost).contains(&(key.to_owned(), generation))
     }
 
@@ -159,7 +175,7 @@ impl Writes {
             .filter(|by| *by > Instant::now())
     }
 
-    fn ended(&self, key: &str, cut: bool) {
+    pub(super) fn ended(&self, key: &str, cut: bool) {
         let mut cuts = locked(&self.cut);
         match cut {
             true => {
@@ -187,7 +203,7 @@ fn message(offset: u64, content: &[u8]) -> BidiWriteObjectRequest {
 impl Inner {
     /// Opens a write stream by `first`: the store's description of the
     /// object, and the stream. A redirect is followed once.
-    async fn open_stream(
+    pub(super) async fn open_stream(
         &self,
         first: FirstMessage,
         token: Option<&str>,
@@ -260,7 +276,7 @@ impl Inner {
     /// Sends `content` at `stream`'s end, each message flushed, the last
     /// asking what the store holds; finalized with the whole object's crc32c
     /// where `finish`. Answers once the store holds it all.
-    async fn send(
+    pub(super) async fn send(
         &self,
         stream: &mut Stream,
         content: &[u8],
@@ -326,7 +342,7 @@ impl Inner {
 
     /// `key`'s writing `generation` as a read stream gives it, and its bytes
     /// `[from, from + len)`; none where there is no such writing.
-    async fn described(
+    pub(super) async fn described(
         &self,
         key: &str,
         generation: i64,
@@ -632,7 +648,7 @@ impl super::Zonal {
 impl Inner {
     /// A write's answer: a refusal marks its writing lost; a cut one marks
     /// its key unsettled a while.
-    fn answered(
+    pub(super) fn answered(
         &self,
         key: &str,
         generation: Option<i64>,
