@@ -48,11 +48,22 @@ impl Inner {
     /// R2's settling of `key`'s writing `tag`: the tag read back exactly, and
     /// a writing not finalized finished on it with its crc32c, so that the
     /// store holds it to exactly those bytes before anything is done on G.
-    async fn settle(&self, key: &str, tag: Tag, token: Option<String>) -> Result<(), Status> {
-        match self
-            .described(key, tag.generation, 0, 0, token.clone())
-            .await?
-        {
+    async fn settle(
+        &self,
+        key: &str,
+        tag: Tag,
+        read: Option<Tag>,
+        token: Option<String>,
+    ) -> Result<(), Status> {
+        // A description just read is not asked again.
+        let there = match read {
+            Some(read) => Some((read, Vec::new())),
+            None => {
+                self.described(key, tag.generation, 0, 0, token.clone())
+                    .await?
+            }
+        };
+        match there {
             Some((there, _))
                 if (there.generation, there.size, there.crc32c)
                     == (tag.generation, tag.size, tag.crc32c) =>
@@ -141,7 +152,7 @@ impl Inner {
             last: Instant::now(),
             _busy: busy,
         };
-        let finish = shape != Shape::Grows;
+        let finish = shape == Shape::Slot;
         let finished = self.send(&mut stream, content, finish).await?;
         let tag = Tag {
             generation: stream.generation,
@@ -196,6 +207,7 @@ impl Inner {
         progress: &mut Progress,
     ) -> Result<Tag, Status> {
         let mut tag = tag;
+        let mut read = None;
         if content.is_none() || progress.unsure || tried == Tried::Again {
             // A try before may have done it: the key is ours if it holds
             // exactly these bytes under another generation; still the tag's
@@ -208,6 +220,8 @@ impl Inner {
                         && there.size == content.len() as u64
                         && there.crc32c == crc32c::crc32c(content) =>
                 {
+                    // Moved: its scratch is gone with the move.
+                    self.writes.scratched(key, false);
                     return Ok(there);
                 }
                 (Some((there, _)), _)
@@ -215,6 +229,7 @@ impl Inner {
                         == (tag.generation, tag.size, tag.crc32c) =>
                 {
                     tag = there;
+                    read = Some(there);
                 }
                 _ => return Err(refusal("the key holds another writing")),
             }
@@ -226,6 +241,12 @@ impl Inner {
             (Some(_), Shape::Whole) => After::Move,
             (Some(_), Shape::Grows) if tried == Tried::Held => After::Move,
             (Some(_), Shape::Grows) => {
+                if self.writes.first_bug(key) {
+                    tracing::error!(
+                        key,
+                        "a piece that grows was asked written whole over a writing without the record's word: the engine's bug; refused"
+                    );
+                }
                 return Err(Status::permission_denied(format!(
                     "{key}: a piece that grows written whole over a writing without the record's word: the engine's bug"
                 )));
@@ -246,7 +267,7 @@ impl Inner {
             }
             _ => None,
         };
-        self.settle(key, tag, token.clone()).await?;
+        self.settle(key, tag, read, token.clone()).await?;
         self.writes.drop_stream(key);
         let done = match (after, content, scratched) {
             (After::Delete, _, _) => {

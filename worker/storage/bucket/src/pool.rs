@@ -198,6 +198,8 @@ struct Piece {
     shape: Option<Shape>,
     /// Written since its last put began.
     dirty: bool,
+    /// A whole put of it was denied and said at error.
+    denied_said: bool,
     putting: bool,
     /// The piece's bytes handed to its put as they were, with no copy, while
     /// `data` is empty: a full piece put whole.
@@ -1206,6 +1208,7 @@ impl Inner {
             over_held,
             shape: None,
             dirty: false,
+            denied_said: false,
             putting: false,
             sent: None,
             waiting: Vec::new(),
@@ -1548,6 +1551,13 @@ impl Inner {
             Err(failure) => {
                 piece.dirty = true;
                 piece.whole_next = true;
+                // The store refusing a whole put of the key is no passing
+                // fault: said at error, once per piece, and counted with the
+                // failures.
+                if matches!(failure, Failure::Denied(_)) && !piece.denied_said {
+                    piece.denied_said = true;
+                    tracing::error!(key, %failure, "the bucket denies a whole put; the flush fails");
+                }
                 (
                     false,
                     Some((false, format!("the bucket did not take {key}: {failure}"))),
