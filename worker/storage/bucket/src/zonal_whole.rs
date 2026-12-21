@@ -292,6 +292,9 @@ impl Inner {
                 ))));
             }
         };
+        // Whether a try before this one may have made the scratch: taken
+        // before this try marks itself unsure.
+        let again = progress.unsure;
         progress.unsure = true;
         // The scratch is written before the writing is settled, so that the
         // settled writing waits on nothing but the move.
@@ -301,7 +304,7 @@ impl Inner {
                 // Asked again (its move refused or cut): a scratch of these
                 // very bytes, not finalized, is taken as it is, not created
                 // again: one create of the scratch's name per rewrite.
-                let kept = match progress.unsure {
+                let kept = match again {
                     true => self
                         .described(&path, 0, 0, 0, token.clone())
                         .await?

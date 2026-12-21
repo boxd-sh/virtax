@@ -2121,3 +2121,26 @@ fn the_stand_ins_put_and_delete_now_go_behind_the_clients_back() {
     rig.stand_in.delete_now("p/a");
     assert_eq!(wait(|done| zonal.head("p/a", soon(), done)), Ok(None));
 }
+
+/// A whole write's first try looks for no scratch a try before it left: no
+/// read stream asks for the scratch before it is made.
+#[test]
+fn a_whole_writes_first_try_reads_no_scratch() {
+    let rig = rig();
+    let zonal = client(&rig);
+    let tag = first(&zonal, "p/a", &pattern(1, 4096), Shape::Whole, Tried::First).expect("written");
+    let data = bytes::Bytes::from(pattern(2, 4096));
+    wait(|done| {
+        zonal.write(
+            "p/a",
+            data,
+            Condition::IfMatch(tag),
+            Tried::First,
+            Shape::Whole,
+            soon(),
+            done,
+        )
+    })
+    .expect("written over");
+    assert_eq!(rig.stand_in.read_streams("p/a.scratch"), 0);
+}
