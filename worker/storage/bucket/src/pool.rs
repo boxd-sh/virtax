@@ -687,13 +687,13 @@ impl BucketPool {
     /// range's first byte but beginning before it is left as it is, and so
     /// is any piece with writes the bucket lacks.
     ///
-    /// Only where the store appends: a piece that grows is appended to at
-    /// the length the pool takes it to have, which an earlier life's object
-    /// would make wrong. Where it does not, a write there fills from what the
-    /// bucket has and puts on the fill's tag, as a pool volume writes over
-    /// its bytes in place, and the record is not asked.
+    /// Only where the store writes a growing object whole again on its
+    /// writer's word alone: a fill of an earlier life there would be such a
+    /// write without it. Elsewhere (appending or not) a write there fills
+    /// from what the bucket has and puts on the fill's tag, as a pool volume
+    /// writes over its bytes in place, and the record is not asked.
     pub fn unwritten(&self, at: u64, len: u64) {
-        if !self.inner.objects.appends() {
+        if !self.inner.objects.whole_over_grows_needs_held() {
             return;
         }
         let piece = self.inner.settings.piece;

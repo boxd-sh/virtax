@@ -158,6 +158,10 @@ impl Objects for Counted {
         self.objects.appends()
     }
 
+    fn whole_over_grows_needs_held(&self) -> bool {
+        self.objects.whole_over_grows_needs_held()
+    }
+
     fn rewrites_apart(&self) -> Option<std::time::Duration> {
         self.objects.rewrites_apart()
     }

@@ -31,6 +31,7 @@ pub struct MemoryObjects {
     deletes_on_any_tag: bool,
     /// Whether it appends, as a directory bucket does.
     appending: bool,
+    whole_over_grows_needs_held: bool,
     /// Whether a writing's tag is drawn from its bytes alone.
     tags_by_content: bool,
     /// While set, every request fails as a store that cannot be reached.
@@ -181,6 +182,16 @@ impl MemoryObjects {
     pub fn appending() -> Self {
         Self {
             appending: true,
+            ..Self::default()
+        }
+    }
+
+    /// A store that appends and writes a growing object whole again only on
+    /// its writer's word, as a zonal bucket does.
+    pub fn appending_held() -> Self {
+        Self {
+            appending: true,
+            whole_over_grows_needs_held: true,
             ..Self::default()
         }
     }
@@ -538,6 +549,10 @@ impl Objects for MemoryObjects {
         self.appending
     }
 
+    fn whole_over_grows_needs_held(&self) -> bool {
+        self.whole_over_grows_needs_held
+    }
+
     fn rewrites_apart(&self) -> Option<Duration> {
         *self
             .rewrites_apart
@@ -768,6 +783,10 @@ impl Objects for Arc<MemoryObjects> {
 
     fn appends(&self) -> bool {
         (**self).appends()
+    }
+
+    fn whole_over_grows_needs_held(&self) -> bool {
+        (**self).whole_over_grows_needs_held()
     }
 
     fn rewrites_apart(&self) -> Option<Duration> {

@@ -1345,6 +1345,10 @@ impl Objects for Zonal {
         true
     }
 
+    fn whole_over_grows_needs_held(&self) -> bool {
+        true
+    }
+
     fn rewrites_apart(&self) -> Option<Duration> {
         Some(REWRITES_APART)
     }
