@@ -94,6 +94,15 @@ pub struct Switches {
     /// The streams one connection carries at once, the rest waiting without
     /// a word, as about 100 were seen to [T6]; taken when it is served.
     pub streams: Option<u32>,
+    /// A read stream describes its object with no checksums, as no trial
+    /// has seen it do.
+    pub bare_descriptions: bool,
+    /// The next move's answer is cut: the move done first, or not.
+    pub move_cut: Option<bool>,
+    /// Every flush is answered with the size the store holds, a state
+    /// lookup asked or not, and a finish with that size before its object:
+    /// as a store may answer, which no trial has pinned yet.
+    pub answers_flushes: bool,
 }
 
 impl Default for Switches {
@@ -109,6 +118,9 @@ impl Default for Switches {
             location_type: String::from("zone"),
             moves: 8,
             streams: None,
+            bare_descriptions: false,
+            move_cut: None,
+            answers_flushes: false,
         }
     }
 }
@@ -414,6 +426,16 @@ fn resource(key: &str, kept: &Kept) -> storage::Object {
     }
 }
 
+fn persisted_size(size: usize) -> storage::BidiWriteObjectResponse {
+    storage::BidiWriteObjectResponse {
+        write_status: Some(
+            storage::bidi_write_object_response::WriteStatus::PersistedSize(size as i64),
+        ),
+        persisted_data_checksums: None,
+        write_handle: None,
+    }
+}
+
 /// One write stream as the store keeps it.
 struct Writing {
     id: u64,
@@ -430,6 +452,8 @@ struct Writing {
 /// What one message of a write stream comes to.
 enum Step {
     Answer(Option<storage::BidiWriteObjectResponse>),
+    /// One answer, then what the step comes to.
+    Before(storage::BidiWriteObjectResponse, Box<Step>),
     End(storage::BidiWriteObjectResponse),
     Fail(Status),
     Cut,
@@ -739,31 +763,31 @@ impl Zonal {
             object.kept.finalized = true;
             object.owner = None;
             let answer = resource(&writing.key, &object.kept);
+            let answers_flushes = state.switches.answers_flushes;
             state.landed(&writing.key, "finalize", generation, size);
-            return Step::End(storage::BidiWriteObjectResponse {
+            let end = Step::End(storage::BidiWriteObjectResponse {
                 write_status: Some(storage::bidi_write_object_response::WriteStatus::Resource(
                     answer,
                 )),
                 persisted_data_checksums: None,
                 write_handle: None,
             });
+            return match answers_flushes {
+                true => Step::Before(persisted_size(size), Box::new(end)),
+                false => end,
+            };
         }
         if message.flush {
             state.landed(&writing.key, "flush", generation, size);
         }
-        Step::Answer(
-            message
-                .state_lookup
-                .then_some(storage::BidiWriteObjectResponse {
-                    write_status: Some(
-                        storage::bidi_write_object_response::WriteStatus::PersistedSize(
-                            size as i64,
-                        ),
-                    ),
-                    persisted_data_checksums: None,
-                    write_handle: None,
-                }),
-        )
+        let answered = message.state_lookup || (message.flush && state.switches.answers_flushes);
+        Step::Answer(answered.then_some(storage::BidiWriteObjectResponse {
+            write_status: Some(
+                storage::bidi_write_object_response::WriteStatus::PersistedSize(size as i64),
+            ),
+            persisted_data_checksums: None,
+            write_handle: None,
+        }))
     }
 
     /// `writing` was closed by its writer.
@@ -888,7 +912,15 @@ impl Storage for Zonal {
                     ),
                     Some(open) => zonal.write(open, message),
                 };
+                let mut step = step;
+                while let Step::Before(answer, next) = step {
+                    if sent.send(Ok(answer)).await.is_err() {
+                        return;
+                    }
+                    step = *next;
+                }
                 match step {
+                    Step::Before(..) => {}
                     Step::Answer(None) => {}
                     Step::Answer(Some(answer)) => {
                         if sent.send(Ok(answer)).await.is_err() {
@@ -947,11 +979,15 @@ impl Storage for Zonal {
             kept
         };
         let ranges = self.ranges(&key, kept.generation, &first.read_ranges)?;
+        let mut described = resource(&key, &kept);
+        if locked(&self.state).switches.bare_descriptions {
+            described.checksums = None;
+        }
         let (sent, answers) = mpsc::channel(64);
         let _ = sent
             .send(Ok(storage::BidiReadObjectResponse {
                 object_data_ranges: ranges,
-                metadata: Some(resource(&key, &kept)),
+                metadata: Some(described),
                 read_handle: None,
             }))
             .await;
@@ -1107,6 +1143,10 @@ impl Storage for Zonal {
             }
             return Err(preconditions());
         }
+        let cut = state.switches.move_cut.take();
+        if cut == Some(false) {
+            return Err(Status::unavailable("The stand-in cut the move before it."));
+        }
         state.mutate(Counted::Move(to.clone()))?;
         let mut moved = state.objects.remove(&from).ok_or_else(|| no_such(&from))?;
         state.generation += 1;
@@ -1117,6 +1157,9 @@ impl Storage for Zonal {
         let (generation, size) = (moved.kept.generation, moved.kept.data.len());
         state.objects.insert(to.clone(), moved);
         state.landed(&to, "move", generation, size);
+        if cut == Some(true) {
+            return Err(Status::unavailable("The stand-in cut the move's answer."));
+        }
         Ok(Response::new(answer))
     }
 

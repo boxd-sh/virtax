@@ -50,14 +50,14 @@ const REDIRECTED: &str = "type.googleapis.com/google.storage.v2.BidiWriteObjectR
 /// One write stream of this client's: on which writing, how far the store
 /// holds it, and that length's crc32c.
 pub(super) struct Stream {
-    generation: i64,
-    size: u64,
-    crc32c: u32,
-    sent: mpsc::Sender<BidiWriteObjectRequest>,
-    answers: Streaming<BidiWriteObjectResponse>,
-    last: Instant,
+    pub(super) generation: i64,
+    pub(super) size: u64,
+    pub(super) crc32c: u32,
+    pub(super) sent: mpsc::Sender<BidiWriteObjectRequest>,
+    pub(super) answers: Streaming<BidiWriteObjectResponse>,
+    pub(super) last: Instant,
     /// Its place on its connection.
-    _busy: Busy,
+    pub(super) _busy: Busy,
 }
 
 /// What the client keeps of its writes beyond one call.
@@ -66,10 +66,12 @@ pub(super) struct Writes {
     streams: Mutex<HashMap<String, Stream>>,
     /// Writings refused to this client: no open of them after, unless held.
     lost: Mutex<HashSet<(String, i64)>>,
-    /// The routing token a redirect gave.
-    route: Mutex<Option<String>>,
+    /// The routing token a redirect gave, by key.
+    route: Mutex<HashMap<String, String>>,
     /// Keys whose last write was cut, and when.
     cut: Mutex<HashMap<String, Instant>>,
+    /// Keys with a scratch object of this client's not moved onto them.
+    scratches: Mutex<HashSet<String>>,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -77,13 +79,13 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// A refusal on the writing's condition, as this client words it to itself.
-fn refusal(why: &str) -> Status {
+pub(super) fn refusal(why: &str) -> Status {
     Status::failed_precondition(why.to_owned())
 }
 
 /// Whether the store refused the write itself, not the try: another writing
 /// there, another writer of it, a wrong offset, a finalized object.
-fn refused_by(status: &Status) -> bool {
+pub(super) fn refused_by(status: &Status) -> bool {
     matches!(
         status.code(),
         Code::FailedPrecondition | Code::OutOfRange | Code::NotFound
@@ -105,11 +107,11 @@ fn redirect_of(status: &Status) -> Option<BidiWriteObjectRedirectedError> {
 
 /// How a write began, so that a try after a cut knows what may be its own.
 #[derive(Default)]
-struct Progress {
+pub(super) struct Progress {
     /// The generation this call created or opened.
-    generation: Option<i64>,
+    pub(super) generation: Option<i64>,
     /// A try sent something whose answer did not come.
-    unsure: bool,
+    pub(super) unsure: bool,
 }
 
 impl Writes {
@@ -118,7 +120,7 @@ impl Writes {
         (stream.last.elapsed() < idle).then_some(stream)
     }
 
-    fn keep(&self, key: &str, mut stream: Stream) {
+    pub(super) fn keep(&self, key: &str, mut stream: Stream) {
         stream.last = Instant::now();
         let mut streams = locked(&self.streams);
         streams.insert(key.to_owned(), stream);
@@ -139,15 +141,41 @@ impl Writes {
         locked(&self.streams).retain(|_, stream| stream.last.elapsed() < idle);
     }
 
-    fn drop_stream(&self, key: &str) {
+    pub(super) fn drop_stream(&self, key: &str) {
         locked(&self.streams).remove(key);
     }
 
-    fn lose(&self, key: &str, generation: i64) {
+    /// Notes that `key` has a scratch object of ours not moved, or not.
+    pub(super) fn scratched(&self, key: &str, left: bool) {
+        let mut scratches = locked(&self.scratches);
+        match left {
+            true => scratches.insert(key.to_owned()),
+            false => scratches.remove(key),
+        };
+    }
+
+    /// Whether `key` has a scratch object of ours not moved, forgotten.
+    pub(super) fn take_scratch(&self, key: &str) -> bool {
+        locked(&self.scratches).remove(key)
+    }
+
+    pub(super) fn lose(&self, key: &str, generation: i64) {
         locked(&self.lost).insert((key.to_owned(), generation));
     }
 
-    fn is_lost(&self, key: &str, generation: i64) -> bool {
+    /// A new writing of `key` is this client's: what was lost of it before
+    /// is no longer asked about.
+    pub(super) fn renewed(&self, key: &str) {
+        locked(&self.lost).retain(|(lost, _)| lost != key);
+    }
+
+    /// How many writings are lost to this client.
+    #[cfg(test)]
+    pub(super) fn lost_count(&self) -> usize {
+        locked(&self.lost).len()
+    }
+
+    pub(super) fn is_lost(&self, key: &str, generation: i64) -> bool {
         locked(&self.lost).contains(&(key.to_owned(), generation))
     }
 
@@ -159,7 +187,7 @@ impl Writes {
             .filter(|by| *by > Instant::now())
     }
 
-    fn ended(&self, key: &str, cut: bool) {
+    pub(super) fn ended(&self, key: &str, cut: bool) {
         let mut cuts = locked(&self.cut);
         match cut {
             true => {
@@ -187,7 +215,7 @@ fn message(offset: u64, content: &[u8]) -> BidiWriteObjectRequest {
 impl Inner {
     /// Opens a write stream by `first`: the store's description of the
     /// object, and the stream. A redirect is followed once.
-    async fn open_stream(
+    pub(super) async fn open_stream(
         &self,
         first: FirstMessage,
         token: Option<&str>,
@@ -202,7 +230,16 @@ impl Inner {
     > {
         let mut first = first;
         for asked in 0..2 {
-            let route = locked(&self.writes.route).clone();
+            let key = match &first {
+                FirstMessage::AppendObjectSpec(spec) => spec.object.clone(),
+                FirstMessage::WriteObjectSpec(spec) => spec
+                    .resource
+                    .as_ref()
+                    .map(|object| object.name.clone())
+                    .unwrap_or_default(),
+                FirstMessage::UploadId(_) => String::new(),
+            };
+            let route = locked(&self.writes.route).get(&key).cloned();
             if let (FirstMessage::AppendObjectSpec(spec), Some(route)) = (&mut first, &route) {
                 spec.routing_token = Some(route.clone());
             }
@@ -247,7 +284,9 @@ impl Inner {
                 Ok((object, answers)) => return Ok((object, sent, answers, busy)),
                 Err(status) if asked == 0 => match redirect_of(&status) {
                     Some(redirect) => {
-                        *locked(&self.writes.route) = redirect.routing_token;
+                        if let Some(token) = redirect.routing_token {
+                            locked(&self.writes.route).insert(key, token);
+                        }
                     }
                     None => return Err(status),
                 },
@@ -260,7 +299,7 @@ impl Inner {
     /// Sends `content` at `stream`'s end, each message flushed, the last
     /// asking what the store holds; finalized with the whole object's crc32c
     /// where `finish`. Answers once the store holds it all.
-    async fn send(
+    pub(super) async fn send(
         &self,
         stream: &mut Stream,
         content: &[u8],
@@ -305,19 +344,27 @@ impl Inner {
                 .message()
                 .await?
                 .ok_or_else(|| Status::unavailable("the write stream ended unanswered"))?;
-            match answer.write_status {
-                Some(WriteStatus::PersistedSize(size)) if u64::try_from(size).ok() == Some(end) => {
+            // A store may answer each flush with what it holds, and a finish
+            // with its size before its object: only the end answers, and a
+            // finish only by its finalized object. A real failure ends the
+            // stream with its own status.
+            let size = match answer.write_status {
+                Some(WriteStatus::PersistedSize(size)) => u64::try_from(size).ok(),
+                Some(WriteStatus::Resource(object)) if finish && object.finalize_time.is_some() => {
+                    stream.size = end;
+                    stream.crc32c = crc;
+                    return Ok(Some(object));
+                }
+                _ => continue,
+            };
+            match size {
+                Some(size) if size == end && !finish => {
                     stream.size = end;
                     stream.crc32c = crc;
                     return Ok(None);
                 }
-                Some(WriteStatus::PersistedSize(_)) => {
-                    return Err(Status::unavailable("the store holds less than was flushed"));
-                }
-                Some(WriteStatus::Resource(object)) if object.finalize_time.is_some() => {
-                    stream.size = end;
-                    stream.crc32c = crc;
-                    return Ok(Some(object));
+                Some(size) if size > end => {
+                    return Err(Status::unavailable("the store holds more than was sent"));
                 }
                 _ => {}
             }
@@ -326,7 +373,7 @@ impl Inner {
 
     /// `key`'s writing `generation` as a read stream gives it, and its bytes
     /// `[from, from + len)`; none where there is no such writing.
-    async fn described(
+    pub(super) async fn described(
         &self,
         key: &str,
         generation: i64,
@@ -356,7 +403,7 @@ impl Inner {
     /// opened by the generation once a read stream gave its tag (R4, R5).
     #[expect(
         clippy::too_many_arguments,
-        reason = "a writing is its key, generation, base and bytes, with how it ends and its token"
+        reason = "a writing is its key, generation, base and bytes, how it ends, what was just read of it and its token"
     )]
     async fn resume(
         &self,
@@ -365,13 +412,19 @@ impl Inner {
         base: u64,
         content: &[u8],
         finish: bool,
+        read: Option<Tag>,
         token: Option<String>,
         progress: &mut Progress,
     ) -> Result<Tag, Status> {
         let len = content.len();
-        let there = self
-            .described(key, generation, base, len, token.clone())
-            .await?;
+        // A writing just read at exactly `base` is not read again.
+        let there = match read.filter(|read| read.size == base) {
+            Some(read) => Some((read, Vec::new())),
+            None => {
+                self.described(key, generation, base, len, token.clone())
+                    .await?
+            }
+        };
         let Some((tag, held)) = there else {
             return Err(refusal("the writing is gone"));
         };
@@ -446,7 +499,7 @@ impl Inner {
         let finish = shape != Shape::Grows;
         if let Some(generation) = progress.generation {
             return self
-                .resume(key, generation, 0, content, finish, token, progress)
+                .resume(key, generation, 0, content, finish, None, token, progress)
                 .await;
         }
         let spec = WriteObjectSpec {
@@ -476,7 +529,16 @@ impl Inner {
                 };
                 progress.generation = Some(tag.generation);
                 return self
-                    .resume(key, tag.generation, 0, content, finish, token, progress)
+                    .resume(
+                        key,
+                        tag.generation,
+                        0,
+                        content,
+                        finish,
+                        None,
+                        token,
+                        progress,
+                    )
                     .await;
             }
             Err(status) => {
@@ -541,6 +603,7 @@ impl Inner {
         if tried == Tried::Again {
             progress.unsure = true;
         }
+        let mut read = None;
         if !progress.unsure {
             // Nothing of these bytes can be there: the writing must be
             // exactly the tag before an open (R5).
@@ -548,7 +611,7 @@ impl Inner {
                 .described(key, tag.generation, 0, 0, token.clone())
                 .await?
             {
-                Some((there, _)) if there == tag => {}
+                Some((there, _)) if there == tag => read = Some(there),
                 _ => return Err(refusal("the writing is not the tag")),
             }
         }
@@ -558,6 +621,7 @@ impl Inner {
             tag.size,
             content,
             false,
+            read,
             token,
             progress,
         )
@@ -632,7 +696,7 @@ impl super::Zonal {
 impl Inner {
     /// A write's answer: a refusal marks its writing lost; a cut one marks
     /// its key unsettled a while.
-    fn answered(
+    pub(super) fn answered(
         &self,
         key: &str,
         generation: Option<i64>,
@@ -642,6 +706,9 @@ impl Inner {
         match written {
             Ok(tag) => {
                 self.writes.ended(key, false);
+                if generation != Some(tag.generation) {
+                    self.writes.renewed(key);
+                }
                 Ok(tag.etag())
             }
             Err(super::Ended::Said(status)) if refused_by(&status) => {

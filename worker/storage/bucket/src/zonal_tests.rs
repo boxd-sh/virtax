@@ -337,10 +337,9 @@ fn a_read_on_a_tag_is_refused_once_the_writing_is_another() {
 }
 
 /// A delete on a finalized tag deletes that generation alone; on another,
-/// refused; an absent key counts as deleted. On a tag not finalized it is
-/// not asked of the store at all yet, and a whole write on a tag neither.
+/// refused; an absent key counts as deleted; on none, whatever is there.
 #[test]
-fn a_delete_goes_on_a_finalized_generation_and_whole_writes_on_a_tag_wait() {
+fn a_delete_goes_on_a_finalized_generation_alone() {
     let rig = rig();
     let zonal = client(&rig);
     let first = rig.put("p/a", &pattern(1, 4096), true);
@@ -365,31 +364,9 @@ fn a_delete_goes_on_a_finalized_generation_and_whole_writes_on_a_tag_wait() {
         "absent"
     );
     let open = rig.put("p/b", &pattern(3, 4096), false);
-    assert!(matches!(
-        wait(|done| zonal.delete("p/b", Some(tag_of(&open)), soon(), done)),
-        Err(Failure::Denied(_))
-    ));
-    assert!(rig.stand_in.object("p/b").is_some());
     assert_eq!(wait(|done| zonal.delete("p/b", None, soon(), done)), Ok(()));
     assert_eq!(rig.stand_in.object("p/b"), None);
-    let there = rig.put("p/c", &pattern(4, 4096), false);
-    assert!(matches!(
-        wait(|done| zonal.write(
-            "p/c",
-            bytes::Bytes::from_static(b"x"),
-            Condition::IfMatch(tag_of(&there)),
-            Tried::First,
-            Shape::Whole,
-            soon(),
-            done
-        )),
-        Err(Failure::Denied(_))
-    ));
-    assert!(
-        rig.stand_in
-            .object("p/c")
-            .is_some_and(|kept| kept.data == pattern(4, 4096))
-    );
+    assert!(open.finalize_time.is_none());
 }
 
 /// A listing gives the names under the prefix, objects being written among
@@ -982,4 +959,366 @@ fn tries_asked_again_are_counted_by_why() {
     let retried = zonal.retried().expect("counted");
     assert!(retried.slowed >= 2, "{retried:?}");
     assert_eq!(retried.connection, 0);
+}
+
+fn whole(
+    zonal: &Zonal,
+    key: &str,
+    tag: &ETag,
+    data: &[u8],
+    shape: Shape,
+    tried: Tried,
+) -> Result<ETag, Failure> {
+    let data = bytes::Bytes::copy_from_slice(data);
+    let condition = Condition::IfMatch(tag.clone());
+    wait(|done| zonal.write(key, data, condition, tried, shape, soon(), done))
+}
+
+/// A checkpoint slot is written again in place, created on its generation
+/// and finalized with its crc32c: no open, no move. On a tag no longer the
+/// slot's it is refused.
+#[test]
+fn a_slot_is_written_again_in_place_on_its_generation() {
+    let rig = rig();
+    let zonal = client(&rig);
+    let first = super::Tag::of(&first_written(&zonal, "p/s", 1, Shape::Slot)).expect("a tag");
+    let again = whole(
+        &zonal,
+        "p/s",
+        &first.etag(),
+        &pattern(2, 8192),
+        Shape::Slot,
+        Tried::First,
+    )
+    .expect("written again");
+    let again = Tag::of(&again).expect("a tag");
+    assert!(again.finalized && again.generation != first.generation);
+    assert!(rig.data("p/s") == pattern(2, 8192));
+    assert_eq!(
+        (
+            rig.count("p/s", "create"),
+            rig.count("p/s", "open"),
+            rig.count("p/s", "move")
+        ),
+        (2, 0, 0)
+    );
+    assert_eq!(
+        whole(
+            &zonal,
+            "p/s",
+            &first.etag(),
+            &pattern(3, 8192),
+            Shape::Slot,
+            Tried::First
+        ),
+        Err(Failure::Refused)
+    );
+    assert!(rig.data("p/s") == pattern(2, 8192));
+    rig.clean();
+}
+
+fn first_written(zonal: &Zonal, key: &str, seed: u8, shape: Shape) -> ETag {
+    first(zonal, key, &pattern(seed, 8192), shape, Tried::First).expect("created")
+}
+
+/// A Whole over a writing with bytes is written to a scratch object and
+/// moved onto the key on its generation; over one not finalized, that is
+/// first opened and finished on its crc32c. No scratch is left.
+#[test]
+fn a_whole_over_a_writing_goes_by_scratch_and_move() {
+    let rig = rig();
+    let zonal = client(&rig);
+    let tag = first_written(&zonal, "p/w", 1, Shape::Whole);
+    let moved = whole(
+        &zonal,
+        "p/w",
+        &tag,
+        &pattern(2, 8192),
+        Shape::Whole,
+        Tried::First,
+    )
+    .expect("moved");
+    assert!(Tag::of(&moved).is_some_and(|tag| tag.finalized));
+    assert!(rig.data("p/w") == pattern(2, 8192));
+    assert_eq!((rig.count("p/w", "move"), rig.count("p/w", "open")), (1, 0));
+    let open = rig.put("p/o", &pattern(3, 8192), false);
+    whole(
+        &zonal,
+        "p/o",
+        &tag_of(&open),
+        &pattern(4, 4096),
+        Shape::Whole,
+        Tried::First,
+    )
+    .expect("settled and moved");
+    assert!(rig.data("p/o") == pattern(4, 4096));
+    assert_eq!(
+        (
+            rig.count("p/o", "open"),
+            rig.count("p/o", "finalize"),
+            rig.count("p/o", "move")
+        ),
+        (1, 1, 1)
+    );
+    assert_eq!(
+        rig.stand_in.keys(),
+        vec![String::from("p/o"), String::from("p/w")]
+    );
+    rig.clean();
+}
+
+/// A piece that grows written whole over its bytes is the engine's bug
+/// unless the record said this worker holds it: refused then, nothing done;
+/// asked as held, it is settled, moved from a scratch and left open for its
+/// appends.
+#[test]
+fn a_piece_that_grows_is_written_whole_only_when_held() {
+    let rig = rig();
+    let zonal = client(&rig);
+    let tag = first_written(&zonal, "p/g", 1, Shape::Grows);
+    let tag = grow(&zonal, "p/g", &tag, &pattern(2, 4096), Tried::First).expect("appended");
+    assert!(matches!(
+        whole(
+            &zonal,
+            "p/g",
+            &tag,
+            &pattern(3, 4096),
+            Shape::Grows,
+            Tried::First
+        ),
+        Err(Failure::Denied(_))
+    ));
+    assert_eq!(rig.data("p/g").len(), 12288, "nothing done");
+    let held = whole(
+        &zonal,
+        "p/g",
+        &tag,
+        &pattern(3, 4096),
+        Shape::Grows,
+        Tried::Held,
+    )
+    .expect("held");
+    assert!(Tag::of(&held).is_some_and(|tag| !tag.finalized));
+    let grown = grow(&zonal, "p/g", &held, &pattern(4, 4096), Tried::First).expect("appended");
+    assert!(rig.data("p/g") == [pattern(3, 4096), pattern(4, 4096)].concat());
+    assert_eq!(Tag::of(&grown).map(|tag| tag.size), Some(8192));
+    rig.clean();
+}
+
+/// A whole write or a delete on a tag no longer the writing's costs a read,
+/// not the holder's stream: refused, no open.
+#[test]
+fn a_whole_write_on_a_stale_tag_costs_a_read() {
+    let rig = rig();
+    let holder = client(&rig);
+    let other = client(&rig);
+    let stale = first_written(&holder, "p/a", 1, Shape::Grows);
+    let now = grow(&holder, "p/a", &stale, &pattern(2, 4096), Tried::First).expect("appended");
+    assert_eq!(
+        whole(
+            &other,
+            "p/a",
+            &stale,
+            &pattern(9, 4096),
+            Shape::Grows,
+            Tried::Held
+        ),
+        Err(Failure::Refused)
+    );
+    assert_eq!(
+        wait(|done| other.delete("p/a", Some(stale.clone()), soon(), done)),
+        Err(Failure::Refused)
+    );
+    assert_eq!(rig.count("p/a", "open"), 0);
+    grow(&holder, "p/a", &now, &pattern(3, 4096), Tried::First).expect("the holder goes on");
+    rig.clean();
+}
+
+/// A delete of a writing not finalized finishes it on its crc32c first,
+/// then deletes its generation.
+#[test]
+fn a_delete_of_a_writing_not_finalized_settles_it_first() {
+    let rig = rig();
+    let zonal = client(&rig);
+    let tag = first_written(&zonal, "p/a", 1, Shape::Grows);
+    assert_eq!(
+        wait(|done| zonal.delete("p/a", Some(tag.clone()), soon(), done)),
+        Ok(())
+    );
+    assert_eq!(rig.stand_in.object("p/a"), None);
+    assert_eq!(
+        (rig.count("p/a", "finalize"), rig.count("p/a", "delete")),
+        (1, 1)
+    );
+    assert_eq!(
+        wait(|done| zonal.delete("p/a", Some(tag), soon(), done)),
+        Ok(()),
+        "absent"
+    );
+    rig.clean();
+}
+
+/// A move whose answer is cut, done or not: asked again, the key holding
+/// these bytes under a new generation is this write's; still the tag's
+/// writing, it is done again. One move lands, no scratch is left.
+#[test]
+fn a_cut_move_is_settled_by_reading_the_key_back() {
+    for lands in [true, false] {
+        let rig = rig();
+        let zonal = client(&rig);
+        let tag = first_written(&zonal, "p/m", 1, Shape::Whole);
+        rig.stand_in
+            .switch(|switches| switches.move_cut = Some(lands));
+        let moved = whole(
+            &zonal,
+            "p/m",
+            &tag,
+            &pattern(2, 8192),
+            Shape::Whole,
+            Tried::First,
+        )
+        .expect("settled");
+        assert!(rig.data("p/m") == pattern(2, 8192), "{lands}");
+        assert_eq!(Tag::of(&moved).map(|tag| tag.size), Some(8192));
+        assert_eq!(rig.count("p/m", "move"), 1, "{lands}");
+        assert_eq!(rig.stand_in.keys(), vec![String::from("p/m")], "{lands}");
+        rig.clean();
+    }
+}
+
+/// Over a writing with no bytes, any shape is created on its generation in
+/// place: no scratch, no move.
+#[test]
+fn a_writing_with_no_bytes_is_created_on_in_place() {
+    let rig = rig();
+    let zonal = client(&rig);
+    let empty = rig.put("p/e", &[], false);
+    let tag = whole(
+        &zonal,
+        "p/e",
+        &tag_of(&empty),
+        &pattern(1, 4096),
+        Shape::Whole,
+        Tried::First,
+    )
+    .expect("created");
+    assert!(Tag::of(&tag).is_some_and(|tag| tag.finalized));
+    assert!(rig.data("p/e") == pattern(1, 4096));
+    assert_eq!(
+        (rig.count("p/e", "move"), rig.count("p/e", "create")),
+        (0, 2)
+    );
+    rig.clean();
+}
+
+/// A read stream that describes its object with no crc32c, as no trial has
+/// seen: a HEAD has no tag to give and fails Gone, saying why; a read
+/// needs none and reads.
+#[test]
+fn a_description_with_no_crc32c_fails_a_head_and_not_a_read() {
+    let rig = rig();
+    let zonal = client(&rig);
+    rig.put("p/a", &pattern(1, 4096), false);
+    rig.stand_in
+        .switch(|switches| switches.bare_descriptions = true);
+    let head = wait(|done| zonal.head("p/a", soon(), done));
+    assert!(
+        matches!(&head, Err(Failure::Gone(why)) if why.contains("no crc32c")),
+        "{head:?}"
+    );
+    let (read, found) =
+        wait(|done| zonal.read("p/a", 0, vec![0; 4096], soon(), done)).expect("read");
+    assert_eq!(found, Read::Bytes(4096));
+    assert!(read == pattern(1, 4096));
+}
+
+/// A store that answers every flush with what it holds, and a finish with
+/// its size before its object: a write over many messages is answered at
+/// its end, with no failure, settle or open; a finish only by its finalized
+/// object, tagged so.
+#[test]
+fn a_store_that_answers_each_flush_is_answered_at_the_end_and_a_finish_by_its_object() {
+    let rig = rig_with(|switches| switches.answers_flushes = true);
+    let zonal = client(&rig);
+    let big = pattern(1, 4 * MESSAGE);
+    for (key, shape) in [
+        ("p/s", Shape::Slot),
+        ("p/w", Shape::Whole),
+        ("p/g", Shape::Grows),
+    ] {
+        let tag = first(&zonal, key, &big, shape, Tried::First).expect("written");
+        let tag = Tag::of(&tag).expect("a tag");
+        assert_eq!(tag.finalized, shape != Shape::Grows, "{shape:?}");
+        assert_eq!(tag.size, big.len() as u64);
+        assert!(rig.data(key) == big);
+    }
+    let tag = Tag::of(
+        &first(
+            &zonal,
+            "p/g2",
+            &pattern(2, 8192),
+            Shape::Grows,
+            Tried::First,
+        )
+        .expect("created"),
+    )
+    .expect("a tag")
+    .etag();
+    let grown = grow(&zonal, "p/g2", &tag, &big, Tried::First).expect("appended");
+    assert_eq!(
+        Tag::of(&grown).map(|tag| tag.size),
+        Some(8192 + big.len() as u64)
+    );
+    let slot = Tag::of(
+        &first(&zonal, "p/s2", &pattern(3, 8192), Shape::Slot, Tried::First).expect("created"),
+    )
+    .expect("a tag");
+    assert!(slot.finalized);
+    whole(
+        &zonal,
+        "p/s2",
+        &slot.etag(),
+        &big,
+        Shape::Slot,
+        Tried::First,
+    )
+    .expect("in place");
+    assert_eq!(
+        (
+            rig.count("p/g", "open"),
+            rig.count("p/g2", "open"),
+            rig.count("p/s2", "open")
+        ),
+        (0, 0, 0),
+        "no settle, no reopen"
+    );
+    assert_eq!(zonal.retried().map(|retried| retried.connection), Some(0));
+    rig.clean();
+}
+
+/// What was lost to this client of a key is forgotten once it writes a new
+/// writing of it.
+#[test]
+fn a_new_writing_of_a_key_forgets_what_was_lost_of_it() {
+    let rig = rig();
+    let before = client(&rig);
+    let after = client(&rig);
+    let tag = first_written(&before, "p/a", 1, Shape::Grows);
+    let taken = grow(&after, "p/a", &tag, &pattern(2, 4096), Tried::First).expect("taken over");
+    assert_eq!(
+        grow(&before, "p/a", &tag, &pattern(3, 4096), Tried::First),
+        Err(Failure::Refused)
+    );
+    assert_eq!(before.inner.writes.lost_count(), 1);
+    whole(
+        &before,
+        "p/a",
+        &taken,
+        &pattern(4, 4096),
+        Shape::Grows,
+        Tried::Held,
+    )
+    .expect("held");
+    assert_eq!(before.inner.writes.lost_count(), 0);
+    rig.clean();
 }

@@ -8,9 +8,9 @@
 //! an object's metadata by a unary read is stale while it is written, so it
 //! is never asked.
 //!
-//! A first writing and appends go by write streams ([`streams`]). A whole
-//! write on a tag, and a delete on a tag not finalized, are not served yet:
-//! they are answered `Denied`.
+//! A first writing and appends go by write streams ([`streams`]); a whole
+//! write over a writing, and a delete of one not finalized, by settling it
+//! first ([`whole`]).
 
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
@@ -232,6 +232,35 @@ struct Inner {
     bearer: Arc<dyn Bearer>,
     settings: Settings,
     writes: streams::Writes,
+}
+
+impl Inner {
+    /// Deletes the scratch object a whole write over `key` left unmoved,
+    /// within `by`, whatever it holds: no one reads it.
+    async fn forget_scratch(&self, key: &str, by: Instant) {
+        let path = whole::scratch(key);
+        let _ = async {
+            let mut tries = Tries::new(self, by);
+            loop {
+                let token = tries.token()?;
+                let asked = async {
+                    let request = self.sendable(
+                        storage::DeleteObjectRequest {
+                            bucket: self.bucket.clone(),
+                            object: path.clone(),
+                            ..storage::DeleteObjectRequest::default()
+                        },
+                        token.as_deref(),
+                    )?;
+                    self.reads.take().0.delete_object(request).await
+                };
+                if let Some(answer) = tries.ask(asked).await {
+                    return answer;
+                }
+            }
+        }
+        .await;
+    }
 }
 
 /// The zonal bucket's client.
@@ -504,10 +533,6 @@ impl Zonal {
     }
 }
 
-fn not_yet(what: &str) -> Failure {
-    Failure::Denied(format!("this client does not {what} yet"))
-}
-
 impl Objects for Zonal {
     /// An object not found, or one created and given no bytes yet, is
     /// absent; a read past its end reads nothing.
@@ -617,7 +642,10 @@ impl Objects for Zonal {
     ) {
         match condition {
             Condition::IfAbsent => self.write_first(key, data, shape, tried, by, done),
-            Condition::IfMatch(_) => done(Err(not_yet("write whole over a writing"))),
+            Condition::IfMatch(tag) => match Tag::of(&tag) {
+                Some(tag) => self.whole_over(key, tag, Some(data), shape, tried, by, done),
+                None => done(Err(Failure::Refused)),
+            },
             Condition::Always => done(Err(Failure::Denied(String::from(
                 "a zonal bucket is written on a condition",
             )))),
@@ -686,7 +714,17 @@ impl Objects for Zonal {
         let generation = match tag.as_ref().map(Tag::of) {
             None => None,
             Some(Some(tag)) if tag.finalized => Some(tag.generation),
-            Some(Some(_)) => return done(Err(not_yet("delete a writing not finalized"))),
+            Some(Some(tag)) => {
+                return self.whole_over(
+                    key,
+                    tag,
+                    None,
+                    Shape::Grows,
+                    Tried::First,
+                    by,
+                    Box::new(move |deleted| done(deleted.map(drop))),
+                );
+            }
             Some(None) => return done(Err(Failure::Refused)),
         };
         let key = key.to_owned();
@@ -715,6 +753,9 @@ impl Objects for Zonal {
                 }
             }
             .await;
+            if deleted.is_ok() && inner.writes.take_scratch(&key) {
+                inner.forget_scratch(&key, by).await;
+            }
             done(match deleted {
                 Ok(_) => Ok(()),
                 Err(Ended::Said(status)) if status.code() == Code::NotFound => Ok(()),
@@ -809,6 +850,8 @@ impl Objects for Zonal {
 mod lanes;
 #[path = "zonal_streams.rs"]
 mod streams;
+#[path = "zonal_whole.rs"]
+mod whole;
 
 #[cfg(test)]
 #[path = "zonal_tests.rs"]
