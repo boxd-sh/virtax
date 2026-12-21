@@ -119,6 +119,10 @@ pub struct Switches {
     pub retry_delay: Option<Duration>,
     /// The next read streams, so many, give their first answer this late.
     pub slow_reads: Option<(u32, Duration)>,
+    /// A read stream ends (its trailers) this long after the client is done
+    /// with it, not at once: a client that drops it before resets it, and
+    /// one that waits on it waits that long.
+    pub read_ends_after: Option<Duration>,
 }
 
 impl Default for Switches {
@@ -142,6 +146,7 @@ impl Default for Switches {
             answers_flushes: false,
             retry_delay: None,
             slow_reads: None,
+            read_ends_after: None,
         }
     }
 }
@@ -1178,6 +1183,7 @@ impl Storage for Zonal {
                 _ => None,
             }
         };
+        let ends_after = locked(&self.state).switches.read_ends_after;
         let (sent, answers) = mpsc::channel(64);
         let zonal = self.clone();
         tokio::spawn(async move {
@@ -1205,6 +1211,10 @@ impl Storage for Zonal {
                     return;
                 }
             }
+            if let Some(after) = ends_after {
+                tokio::time::sleep(after).await;
+            }
+            drop(sent);
         });
         Ok(Response::new(Box::pin(ReceiverStream::new(answers))))
     }
