@@ -243,15 +243,27 @@ echo "packages $(dpkg -l 2>/dev/null | grep -c '^ii')"
 echo "home $(ls ~ | tr '\n' ' ')"
 LOOK
 }
+# A look is whole (it ends with its home line) or it is no look: a host not answering yet (a metal host still booting)
+# is waited for, PROOF_SSH_WAIT seconds (600) at most; then the look fails, and the stage does not go on without it.
 look() {
-    local host=$1 when=$2
+    local host=$1 when=$2 began=$SECONDS out
     $dry && { printf '  [%s] the %s-look\n' "$host" "$when"; return 0; }
-    look_script | on_script "$host" >"$run/looks/$host.$when"
+    out=$run/looks/$host.$when
+    until look_script | on_script "$host" >"$out" 2>"$out.err" && grep -q '^home' "$out"; do
+        if [ $((SECONDS - began)) -ge "${PROOF_SSH_WAIT:-600}" ]; then
+            failed "$host cannot be looked at ($when-look) in ${PROOF_SSH_WAIT:-600} s: $(tr '\n' ' ' <"$out.err" | cut -c1-200)"
+            : >"$out"
+            return 1
+        fi
+        sleep 10
+    done
+    rm -f "$out.err"
 }
 # The after-look against the before-look: what differs but the packages is a failure.
 judge_look() {
     local host=$1 differs
     $dry && return 0
+    [ -s "$run/looks/$host.before" ] || { failed "$host has no before-look to be judged against"; return; }
     differs=$(diff <(grep -v '^packages ' "$run/looks/$host.before") <(grep -v '^packages ' "$run/looks/$host.after"))
     if [ -z "$differs" ]; then
         ok "$host is as it was before (packages $(sed -n 's/^packages //p' "$run/looks/$host.before") -> $(sed -n 's/^packages //p' "$run/looks/$host.after"))"
@@ -265,12 +277,13 @@ judge_look() {
 # the edge's link, state and programs, the module and its package, the release served here, the registry, the pool,
 # a second address this tool added, and forwarding as it was before.
 down_script() {
-    local forward_before=$1 second=$2 card=$3
+    local forward_before=$1 second=$2 card=$3 kept=${4:-}
     cat <<DOWN
-forward_before=$forward_before second=$second card=$card
+forward_before=$forward_before second=$second card=$card kept="$kept"
 DOWN
     cat <<'DOWN'
-units=$(systemctl list-unit-files 'virtax*' --no-legend | awk '{print $1}')
+ours() { case " $kept " in *" $1 "*) return 1 ;; esac; case "$1" in virtax-nightly-*) return 1 ;; esac; return 0; }
+units=$(for u in $(systemctl list-unit-files 'virtax*' --no-legend | awk '{print $1}'); do ours "$u" && echo "$u"; done)
 for u in $units; do sudo systemctl disable --now "$u" >/dev/null 2>&1; done
 for u in $units; do f=/sys/fs/cgroup/system.slice/$u/cgroup.procs; [ -f "$f" ] && sudo sh -c "cat $f | xargs -r kill -9"; done
 sudo systemctl stop virtax-proof-release virtax-proof-undo.timer >/dev/null 2>&1
@@ -279,7 +292,8 @@ for l in $(ip -o link | awk -F': ' '{print $2}' | cut -d@ -f1 | grep -E '^(virta
 for n in $(ip netns list | awk '{print $1}' | grep -E '^vx-'); do sudo ip netns del "$n"; done
 for t in $(sudo nft list tables 2>/dev/null | awk '{print $3}' | grep -E '^virtax'); do sudo nft delete table ip "$t"; done
 sudo sh -c 'rm -rf /sys/fs/bpf/virtax-*'
-cd /etc/systemd/system && sudo rm -rf virtax*.service virtax*.service.d && sudo systemctl daemon-reload && sudo systemctl reset-failed
+cd /etc/systemd/system && for f in virtax*.service virtax*.service.d; do [ -e "$f" ] && ours "${f%.d}" && sudo rm -rf "$f"; done
+sudo systemctl daemon-reload && sudo systemctl reset-failed
 sudo rm -rf /etc/virtax /var/lib/virtax /run/virtax /usr/share/virtax /usr/local/lib/virtax /usr/local/bin/virtax-* /usr/local/sbin/virtax-proof-pool
 lsmod | grep -q '^virtax_host' && sudo rmmod virtax_host
 dpkg -l virtax-host-dkms 2>/dev/null | grep -q '^ii' && sudo DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq virtax-host-dkms >/dev/null 2>&1
@@ -296,10 +310,17 @@ if [ "$forward_before" = 0 ]; then sudo rm -f /etc/sysctl.d/60-virtax-forward.co
 echo "taken down: $(systemctl list-units 'virtax*' --no-legend | wc -l) units, $(pgrep -c -x virtax-vmm) vmms left"
 DOWN
 }
+# Forwarding is put back to 0 only where the before-look said 0; with no before-look it is left as it is. The units
+# the before-look lists were there before this tool and are left alone, as are a runner's own (virtax-nightly-*),
+# which end the host: virtax-install's and this tool's are the ones the host did not have before.
 take_down() {
-    local host=$1 forward=0
-    [ -f "$run/looks/$host.before" ] && forward=$(sed -n 's/^forward //p' "$run/looks/$host.before")
-    down_script "$forward" "$(second "$host" 2>/dev/null)" "$(card "$host")" | on_script "$host" | sed "s/^/  [$host] /"
+    local host=$1 forward="" kept=""
+    if [ -s "$run/looks/$host.before" ]; then
+        forward=$(sed -n 's/^forward //p' "$run/looks/$host.before")
+        kept=$(sed -n 's/^units //p' "$run/looks/$host.before")
+    fi
+    down_script "$forward" "$(second "$host" 2>/dev/null)" "$(card "$host")" "$kept" | on_script "$host" |
+        sed "s/^/  [$host] /"
 }
 
 # The pool's device on HOST: PROOF_POOL_DEVICE, or the host's first whole disk of 128 GiB or more with no partition,
@@ -504,6 +525,14 @@ new_machine() {
     echo "$id"
 }
 worker_of() { vxq --json machine get "$1" | jq -r '.on // empty'; }
+# The host of the worker MACHINE is on now (a wake or a move may have carried it from where it began), by the
+# workers' names this tool gives (worker-arm-a is ARM_A); DEFAULT when the worker is not one of those.
+host_of() {
+    local worker host
+    worker=$(worker_of "$1")
+    host=$(tr 'a-z-' 'A-Z_' <<<"${worker#worker-}")
+    if [ -n "$worker" ] && have "$host"; then echo "$host"; else echo "$2"; fi
+}
 mem_of() { in_m "$1" "awk '/MemTotal/ {print \$2}' /proc/meminfo"; }
 online_of() { in_m "$1" 'cat /sys/devices/system/cpu/online'; }
 address_of() { in_m "$1" "ip -4 -o addr show $2 | awk '{print \$4}' | cut -d/ -f1"; }
@@ -850,13 +879,15 @@ prove_plug_disk() {
 # that network; the host has a tap more, the one its worker says carries the net's address; unplugged, the address
 # goes, and that tap after it. HOST is the worker's host.
 prove_plug_net() {
-    local m1=$1 net2=$2 m3=$3 host=$4 taps_before taps_after tap e1 e3 began
+    local m1=$1 net2=$2 m3=$3 host=$4 taps_before taps_after tap e1 e3 began name1 name3
+    host=$(host_of "$m1" "$host")
     taps_before=$(on "$host" "ip -o link | grep -c virtax-x")
     vxq machine plug "$m1" net eth1 "$net2" >/dev/null || { failed "the net is not plugged into the running machine"; return 1; }
     until_in "$m1" 15 "ip -4 -o addr show eth1 | grep -q inet" >/dev/null || { failed "the plugged net has no address inside in 15 s"; return 1; }
     e1=$(address_of "$m1" eth1)
     e3=$(address_of "$m3" eth0)
     ok "the plugged net's address $e1 appears"
+    say "m1 is on $(worker_of "$m1"): its taps are counted on $host"
     taps_after=$(on "$host" "ip -o link | grep -c virtax-x")
     tap=$(on "$host" "sudo journalctl -u virtax-worker --since '-3min' --no-pager -o cat | sed -E 's/\x1b\[[0-9;]*m//g' | grep 'the tap carries its net' | grep ' address=$e1 ' | tail -1 | sed -n 's/.* tap=\([^ ]*\).*/\1/p'")
     if [ -n "$tap" ] && on "$host" "ip link show $tap" >/dev/null 2>&1 && [ "$taps_after" -gt "$taps_before" ]; then
@@ -866,9 +897,14 @@ prove_plug_net() {
     fi
     in_m "$m1" "ping -c 3 -W 2 -I eth1 $e3" >/dev/null 2>&1 && in_m "$m3" "ping -c 3 -W 2 $e1" >/dev/null 2>&1 &&
         ok "ping both ways over the plugged net" || failed "no ping both ways over the plugged net"
-    [ "$(in_m "$m1" "wget -T 5 -qO- http://$e3:8080/")" = "page of $(vxq --json machine get "$m3" | jq -r .name)" ] &&
-        [ "$(in_m "$m3" "wget -T 5 -qO- http://$e1:8080/")" = "page of $(vxq --json machine get "$m1" | jq -r .name)" ] &&
-        ok "a page fetched each way over the plugged net" || failed "pages are not fetched both ways over the plugged net"
+    # A later net carries what is sent from its own address, and the answers to what came in on it; what a machine
+    # sends unbound leaves through its first net (guest/init.ts), so the fetch out is bound to eth1's address.
+    name1=$(vxq --json machine get "$m1" | jq -r .name) name3=$(vxq --json machine get "$m3" | jq -r .name)
+    [ "$(in_m "$m3" "wget -T 5 -qO- http://$e1:8080/")" = "page of $name1" ] &&
+        ok "a page fetched in over the plugged net, to its address" || failed "no page fetched in over the plugged net"
+    in_m "$m1" "printf 'GET / HTTP/1.0\\r\\n\\r\\n' | nc -s $e1 -w 5 $e3 8080" | grep -q "page of $name3" &&
+        ok "a page fetched out over the plugged net, sent from its address" ||
+        failed "no page fetched out over the plugged net from its address $e1"
     vxq machine unplug "$m1" eth1 >/dev/null || failed "the net is not unplugged"
     until_in "$m1" 15 "! ip -o link | grep -q eth1" >/dev/null && ok "unplugged: eth1 and its address are gone inside" || failed "eth1 is still inside after the unplug"
     began=$SECONDS
@@ -1157,7 +1193,7 @@ stage_mixed() {
     have ARM_A && have ARM_B || { echo "hosts-proof: mixed needs ARM_A and ARM_B" >&2; exit 2; }
     hosts=(CONTROL "${workers[@]}")
     choose_addresses
-    for h in "${hosts[@]}"; do look "$h" before; done
+    for h in "${hosts[@]}"; do look "$h" before || return; done
     add_second CONTROL
     serve_here
     for h in "${hosts[@]}"; do serve_on "$h" || return; done
@@ -1212,7 +1248,7 @@ stage_beside() {
     pool=${PROOF_POOL_HOST:-ARM_B}
     hosts=(ARM_A ARM_B)
     choose_addresses
-    for h in "${hosts[@]}"; do look "$h" before; done
+    for h in "${hosts[@]}"; do look "$h" before || return; done
     add_second ARM_A
     serve_here
     for h in "${hosts[@]}"; do serve_on "$h" || return; done
