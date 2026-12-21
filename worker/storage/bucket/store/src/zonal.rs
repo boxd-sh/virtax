@@ -123,6 +123,11 @@ pub struct Switches {
     /// with it, not at once: a client that drops it before resets it, and
     /// one that waits on it waits that long.
     pub read_ends_after: Option<Duration>,
+    /// Every answer is held back this long, its effect landed at once as
+    /// without it: unary answers, and each answer of a write or read stream
+    /// (in order, each from when it was made). Read as each answer is made,
+    /// so it may be set while a test runs.
+    pub latency: Option<Duration>,
 }
 
 impl Default for Switches {
@@ -147,6 +152,7 @@ impl Default for Switches {
             retry_delay: None,
             slow_reads: None,
             read_ends_after: None,
+            latency: None,
         }
     }
 }
@@ -645,6 +651,48 @@ impl Zonal {
             }
             state.landed(key, "delete", object.kept.generation, 0);
         }
+    }
+
+    /// Waits as long as the latency switch says, if it is on.
+    async fn held_back(&self) {
+        let latency = locked(&self.state).switches.latency;
+        if let Some(latency) = latency {
+            tokio::time::sleep(latency).await;
+        }
+    }
+
+    /// A stream's answers as its client gets them: each held back by the
+    /// latency switch as it was when the answer was made, in order.
+    fn late<T: Send + 'static>(
+        &self,
+        mut answers: mpsc::Receiver<Result<T, Status>>,
+    ) -> Answers<T> {
+        // Each answer is stamped as it comes, its due time fixed then, so
+        // that answers one after another are each held back once, not each
+        // behind the wait of the one before it.
+        let (stamped, mut due) = mpsc::unbounded_channel();
+        let zonal = self.clone();
+        tokio::spawn(async move {
+            while let Some(answer) = answers.recv().await {
+                let latency = locked(&zonal.state).switches.latency;
+                let at = latency.map(|latency| tokio::time::Instant::now() + latency);
+                if stamped.send((at, answer)).is_err() {
+                    return;
+                }
+            }
+        });
+        let (sent, late) = mpsc::channel(64);
+        tokio::spawn(async move {
+            while let Some((at, answer)) = due.recv().await {
+                if let Some(at) = at {
+                    tokio::time::sleep_until(at).await;
+                }
+                if sent.send(answer).await.is_err() {
+                    return;
+                }
+            }
+        });
+        Box::pin(ReceiverStream::new(late))
     }
 
     /// How many read streams were asked of `key`, found or not.
@@ -1186,7 +1234,7 @@ impl Storage for Zonal {
                 }
             }
         });
-        Ok(Response::new(Box::pin(ReceiverStream::new(answers))))
+        Ok(Response::new(self.late(answers)))
     }
 
     async fn bidi_read_object(
@@ -1279,148 +1327,169 @@ impl Storage for Zonal {
             }
             drop(sent);
         });
-        Ok(Response::new(Box::pin(ReceiverStream::new(answers))))
+        Ok(Response::new(self.late(answers)))
     }
 
     async fn delete_object(
         &self,
         request: Request<storage::DeleteObjectRequest>,
     ) -> Result<Response<()>, Status> {
-        let mut state = locked(&self.state);
-        state.admit(request.metadata(), true)?;
-        let asked = request.get_ref();
-        let key = key_in(&asked.bucket, &asked.object)?;
-        let generation = state
-            .objects
-            .get(&key)
-            .map(|object| object.kept.generation)
-            .ok_or_else(|| no_such(&key))?;
-        if asked.generation != 0 && asked.generation != generation {
-            return Err(no_such(&key));
-        }
-        if asked
-            .if_generation_match
-            .is_some_and(|wanted| wanted != generation)
-        {
-            return Err(preconditions());
-        }
-        state.mutate(Counted::Delete(key.clone()))?;
-        state.objects.remove(&key);
-        state.landed(&key, "delete", generation, 0);
-        Ok(Response::new(()))
+        let answered = (|| -> Result<Response<()>, Status> {
+            let mut state = locked(&self.state);
+            state.admit(request.metadata(), true)?;
+            let asked = request.get_ref();
+            let key = key_in(&asked.bucket, &asked.object)?;
+            let generation = state
+                .objects
+                .get(&key)
+                .map(|object| object.kept.generation)
+                .ok_or_else(|| no_such(&key))?;
+            if asked.generation != 0 && asked.generation != generation {
+                return Err(no_such(&key));
+            }
+            if asked
+                .if_generation_match
+                .is_some_and(|wanted| wanted != generation)
+            {
+                return Err(preconditions());
+            }
+            state.mutate(Counted::Delete(key.clone()))?;
+            state.objects.remove(&key);
+            state.landed(&key, "delete", generation, 0);
+            Ok(Response::new(()))
+        })();
+        self.held_back().await;
+        answered
     }
 
     async fn list_objects(
         &self,
         request: Request<storage::ListObjectsRequest>,
     ) -> Result<Response<storage::ListObjectsResponse>, Status> {
-        let mut state = locked(&self.state);
-        state.admit(request.metadata(), true)?;
-        let asked = request.get_ref();
-        key_in(&asked.parent, "")?;
-        let most = match asked.page_size {
-            1.. => asked.page_size as usize,
-            _ => 1000,
-        };
-        let mut objects: Vec<storage::Object> = state
-            .objects
-            .iter()
-            .filter(|(key, _)| key.starts_with(&asked.prefix))
-            // A glob as the sweep asks one, `start**end`: what the stand-in
-            // answers of the store's own.
-            .filter(|(key, _)| match asked.match_glob.split_once("**") {
-                Some((start, end)) => key.starts_with(start) && key.ends_with(end),
-                None => asked.match_glob.is_empty() || **key == asked.match_glob,
-            })
-            .filter(|(key, _)| asked.page_token.is_empty() || **key > asked.page_token)
-            .take(most + 1)
-            .map(|(key, object)| {
-                // As seen through its listings: an object not finalized lists
-                // as empty.
-                let mut listed = resource(key, &object.kept);
-                listed.update_time = Some(prost_types::Timestamp::from(object.updated));
-                if !object.kept.finalized {
-                    listed.size = 0;
+        let answered = (|| -> Result<Response<storage::ListObjectsResponse>, Status> {
+            let mut state = locked(&self.state);
+            state.admit(request.metadata(), true)?;
+            let asked = request.get_ref();
+            key_in(&asked.parent, "")?;
+            let most = match asked.page_size {
+                1.. => asked.page_size as usize,
+                _ => 1000,
+            };
+            let mut objects: Vec<storage::Object> = state
+                .objects
+                .iter()
+                .filter(|(key, _)| key.starts_with(&asked.prefix))
+                // A glob as the sweep asks one, `start**end`: what the stand-in
+                // answers of the store's own.
+                .filter(|(key, _)| match asked.match_glob.split_once("**") {
+                    Some((start, end)) => key.starts_with(start) && key.ends_with(end),
+                    None => asked.match_glob.is_empty() || **key == asked.match_glob,
+                })
+                .filter(|(key, _)| asked.page_token.is_empty() || **key > asked.page_token)
+                .take(most + 1)
+                .map(|(key, object)| {
+                    // As seen through its listings: an object not finalized lists
+                    // as empty.
+                    let mut listed = resource(key, &object.kept);
+                    listed.update_time = Some(prost_types::Timestamp::from(object.updated));
+                    if !object.kept.finalized {
+                        listed.size = 0;
+                    }
+                    listed
+                })
+                .collect();
+            let next_page_token = match objects.len() > most {
+                true => {
+                    objects.truncate(most);
+                    objects
+                        .last()
+                        .map(|last| last.name.clone())
+                        .unwrap_or_default()
                 }
-                listed
-            })
-            .collect();
-        let next_page_token = match objects.len() > most {
-            true => {
-                objects.truncate(most);
-                objects
-                    .last()
-                    .map(|last| last.name.clone())
-                    .unwrap_or_default()
-            }
-            false => String::new(),
-        };
-        Ok(Response::new(storage::ListObjectsResponse {
-            objects,
-            prefixes: Vec::new(),
-            next_page_token,
-        }))
+                false => String::new(),
+            };
+            Ok(Response::new(storage::ListObjectsResponse {
+                objects,
+                prefixes: Vec::new(),
+                next_page_token,
+            }))
+        })();
+        self.held_back().await;
+        answered
     }
 
     async fn get_object(
         &self,
         request: Request<storage::GetObjectRequest>,
     ) -> Result<Response<storage::Object>, Status> {
-        let mut state = locked(&self.state);
-        state.admit(request.metadata(), true)?;
-        let asked = request.get_ref();
-        let key = key_in(&asked.bucket, &asked.object)?;
-        let object = state
-            .objects
-            .get(&key)
-            .filter(|object| asked.generation == 0 || object.kept.generation == asked.generation)
-            .ok_or_else(|| no_such(&key))?;
-        let mut answer = resource(&key, &object.kept);
-        // As measured: stale while the object is not finalized, its size as
-        // of its writer's last close, or 0.
-        if !object.kept.finalized {
-            answer.size = object.closed.unwrap_or(0) as i64;
-            answer.checksums = Some(storage::ObjectChecksums {
-                crc32c: Some(0),
-                md5_hash: Vec::new(),
-            });
-        }
-        Ok(Response::new(answer))
+        let answered = (|| -> Result<Response<storage::Object>, Status> {
+            let mut state = locked(&self.state);
+            state.admit(request.metadata(), true)?;
+            let asked = request.get_ref();
+            let key = key_in(&asked.bucket, &asked.object)?;
+            let object = state
+                .objects
+                .get(&key)
+                .filter(|object| {
+                    asked.generation == 0 || object.kept.generation == asked.generation
+                })
+                .ok_or_else(|| no_such(&key))?;
+            let mut answer = resource(&key, &object.kept);
+            // As measured: stale while the object is not finalized, its size as
+            // of its writer's last close, or 0.
+            if !object.kept.finalized {
+                answer.size = object.closed.unwrap_or(0) as i64;
+                answer.checksums = Some(storage::ObjectChecksums {
+                    crc32c: Some(0),
+                    md5_hash: Vec::new(),
+                });
+            }
+            Ok(Response::new(answer))
+        })();
+        self.held_back().await;
+        answered
     }
 
     async fn move_object(
         &self,
         request: Request<storage::MoveObjectRequest>,
     ) -> Result<Response<storage::Object>, Status> {
-        let (answer, late) = self.moved(&request)?;
-        if let Some(late) = late {
-            tokio::time::sleep(late).await;
+        let moved = self.moved(&request);
+        if let Ok((_, Some(late))) = &moved {
+            tokio::time::sleep(*late).await;
         }
-        Ok(Response::new(answer))
+        self.held_back().await;
+        moved.map(|(answer, _)| Response::new(answer))
     }
 
     async fn get_bucket(
         &self,
         request: Request<storage::GetBucketRequest>,
     ) -> Result<Response<storage::Bucket>, Status> {
-        let mut state = locked(&self.state);
-        state.admit(request.metadata(), true)?;
-        key_in(&request.get_ref().name, "")?;
-        Ok(Response::new(storage::Bucket {
-            name: BUCKET.to_owned(),
-            bucket_id: String::from("bucket"),
-            location: String::from("US-EAST4"),
-            location_type: state.switches.location_type.clone(),
-            storage_class: String::from("RAPID"),
-            hierarchical_namespace: Some(storage::bucket::HierarchicalNamespace { enabled: true }),
-            soft_delete_policy: Some(storage::bucket::SoftDeletePolicy {
-                retention_duration: Some(prost_types::Duration {
-                    seconds: 0,
-                    nanos: 0,
+        let answered = (|| -> Result<Response<storage::Bucket>, Status> {
+            let mut state = locked(&self.state);
+            state.admit(request.metadata(), true)?;
+            key_in(&request.get_ref().name, "")?;
+            Ok(Response::new(storage::Bucket {
+                name: BUCKET.to_owned(),
+                bucket_id: String::from("bucket"),
+                location: String::from("US-EAST4"),
+                location_type: state.switches.location_type.clone(),
+                storage_class: String::from("RAPID"),
+                hierarchical_namespace: Some(storage::bucket::HierarchicalNamespace {
+                    enabled: true,
                 }),
-                effective_time: None,
-            }),
-            ..storage::Bucket::default()
-        }))
+                soft_delete_policy: Some(storage::bucket::SoftDeletePolicy {
+                    retention_duration: Some(prost_types::Duration {
+                        seconds: 0,
+                        nanos: 0,
+                    }),
+                    effective_time: None,
+                }),
+                ..storage::Bucket::default()
+            }))
+        })();
+        self.held_back().await;
+        answered
     }
 }

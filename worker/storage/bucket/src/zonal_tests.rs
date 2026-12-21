@@ -2144,3 +2144,53 @@ fn a_whole_writes_first_try_reads_no_scratch() {
     .expect("written over");
     assert_eq!(rig.stand_in.read_streams("p/a.scratch"), 0);
 }
+
+/// The stand-in's latency switch, set while a test runs: each answer (a
+/// write, a read, a HEAD, a delete) comes that late, its effect landed at
+/// once; switched off, answers are quick again.
+#[test]
+fn the_stand_ins_latency_holds_back_every_answer_not_its_effect() {
+    let rig = rig();
+    let zonal = client(&rig);
+    let latency = Duration::from_millis(300);
+    rig.stand_in
+        .switch(|switches| switches.latency = Some(latency));
+    let asked = Instant::now();
+    let tag = first(&zonal, "p/a", &pattern(1, 4096), Shape::Whole, Tried::First).expect("written");
+    let answered = asked.elapsed();
+    assert!(answered >= latency, "written in {answered:?}");
+    // The write's last landing (its bytes in the object) came a whole
+    // latency before its answer.
+    let landed = rig
+        .stand_in
+        .landings()
+        .iter()
+        .filter(|landing| landing.key == "p/a")
+        .map(|landing| landing.at)
+        .max()
+        .expect("landed");
+    assert!(
+        landed + latency <= asked + answered,
+        "landed {:?} after the ask, answered {answered:?}",
+        landed - asked
+    );
+    let asked = Instant::now();
+    let (_, found) = wait(|done| zonal.read("p/a", 0, vec![0; 8192], soon(), done)).expect("read");
+    assert_eq!(found, Read::Bytes(4096));
+    assert!(asked.elapsed() >= latency, "read in {:?}", asked.elapsed());
+    let asked = Instant::now();
+    wait(|done| zonal.delete("p/a", Some(tag), soon(), done)).expect("deleted");
+    assert!(
+        asked.elapsed() >= latency,
+        "deleted in {:?}",
+        asked.elapsed()
+    );
+    rig.stand_in.switch(|switches| switches.latency = None);
+    let asked = Instant::now();
+    assert_eq!(wait(|done| zonal.head("p/a", soon(), done)), Ok(None));
+    assert!(
+        asked.elapsed() < latency,
+        "quick again: {:?}",
+        asked.elapsed()
+    );
+}
