@@ -546,3 +546,16 @@ async fn a_machine_whose_disks_the_other_worker_cannot_open_is_asked_back_at_onc
         "its disk is taken back as it was let go"
     );
 }
+
+/// A switch undone at the ninth rules, while a pass of the worker the machine
+/// is brought back to decides from a view from before the bring-back: the
+/// record has the volume and its live layer's places here again (one granted
+/// to the layer since this worker's switch), the view still has them on
+/// worker-1. This worker writes the layer again: nothing of it is given back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_undone_gives_back_no_place_of_the_live_layer_it_writes_again() {
+    let name = "prepared-never-runs-back-called-off-held-after-switch";
+    let handed = hand_over_ending(name, Some(built()), "worker-0").await;
+    assert_eq!(asked_back(name), 1, "the machine is brought back");
+    assert!(!handed.gave_back, "a place of the live layer is given back");
+}
