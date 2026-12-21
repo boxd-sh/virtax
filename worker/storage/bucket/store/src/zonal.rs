@@ -389,6 +389,8 @@ impl State {
                 (*left + (now.saturating_sub(*since)).as_secs_f64() * rate).min(f64::from(burst));
             *since = now;
             if *left < 1.0 {
+                let key = key.clone();
+                self.landed(&key, "refused", 0, 0);
                 return Err(refused(
                     Code::ResourceExhausted,
                     format!(
@@ -411,6 +413,7 @@ impl State {
             *entry = (now, 0);
         }
         if entry.1 >= most {
+            self.landed(&key, "refused", 0, 0);
             return Err(self.exhausted(format!(
                 "The object bucket/{key} exceeded the rate limit for object mutation operations (create, update, and delete). Please reduce your request rate."
             )));

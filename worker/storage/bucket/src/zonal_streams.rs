@@ -11,7 +11,8 @@
 //!   reader may see a message's bytes once it is flushed (the store shows
 //!   them 512 KiB at a time), before the write is answered; the write is
 //!   answered at a persisted size at its end.
-//! - A refusal of any kind on (key, G) marks it lost: no open of G after,
+//! - A refusal on (key, G) (FAILED_PRECONDITION, OUT_OF_RANGE or NOT_FOUND:
+//!   [`refused_by`]) marks it lost: no open of G after,
 //!   unless asked as held (R3).
 //! - A try cut, or asked again, is settled by reading back: what the store
 //!   holds past where it began is ours only if it is the start of these bytes,
@@ -177,9 +178,16 @@ impl Writes {
         keep_route(&self.read_route, key, token);
     }
 
-    /// Takes one of `key`'s moves, in one step: when it may go, none if now.
-    /// Moves asked at once each take their own, the later ones later.
-    pub(super) fn reserve_move(&self, key: &str) -> Option<Instant> {
+    /// Takes one of `key`'s moves, in one step, if it can go by `until`:
+    /// when it may go (none if now), and the move taken, given back if it is
+    /// dropped unsent (its try cut while it waited). Moves asked at once each
+    /// take their own, the later ones later. None taken when the key's moves
+    /// are spent past `until`: when the next would go.
+    pub(super) fn reserve_move(
+        &self,
+        key: &str,
+        until: Instant,
+    ) -> Result<(Option<Instant>, MoveTaken<'_>), Instant> {
         let mut moves = locked(&self.moves);
         let now = Instant::now();
         moves.retain(|_, (left, since)| {
@@ -188,10 +196,51 @@ impl Writes {
         });
         let (left, since) = moves.entry(key.to_owned()).or_insert((MOVES_AT_ONCE, now));
         *left = (*left + now.saturating_duration_since(*since).as_secs_f64() * MOVES_A_SECOND)
-            .min(MOVES_AT_ONCE)
-            - 1.0;
+            .min(MOVES_AT_ONCE);
         *since = now;
-        (*left < 0.0).then(|| now + Duration::from_secs_f64(-*left / MOVES_A_SECOND))
+        let at =
+            (*left < 1.0).then(|| now + Duration::from_secs_f64((1.0 - *left) / MOVES_A_SECOND));
+        if at.is_some_and(|at| at > until) {
+            return Err(at.unwrap_or(now));
+        }
+        *left -= 1.0;
+        Ok((
+            at,
+            MoveTaken {
+                writes: self,
+                key: key.to_owned(),
+                sent: false,
+            },
+        ))
+    }
+
+    /// Gives `key`'s move back: it was taken and never sent.
+    fn give_back_move(&self, key: &str) {
+        if let Some((left, _)) = locked(&self.moves).get_mut(key) {
+            *left = (*left + 1.0).min(MOVES_AT_ONCE);
+        }
+    }
+}
+
+/// A move of a key taken, given back if dropped before it is sent.
+pub(super) struct MoveTaken<'a> {
+    writes: &'a Writes,
+    key: String,
+    sent: bool,
+}
+
+impl MoveTaken<'_> {
+    /// The move is asked of the store: it stays taken.
+    pub(super) fn sent(mut self) {
+        self.sent = true;
+    }
+}
+
+impl Drop for MoveTaken<'_> {
+    fn drop(&mut self) {
+        if !self.sent {
+            self.writes.give_back_move(&self.key);
+        }
     }
 }
 
@@ -202,6 +251,9 @@ pub(super) struct Progress {
     pub(super) generation: Option<i64>,
     /// A try sent something whose answer did not come.
     pub(super) unsure: bool,
+    /// By when the try under way must end: a move that cannot go by then is
+    /// not taken.
+    pub(super) ends: Option<Instant>,
 }
 
 impl Writes {
@@ -759,6 +811,7 @@ impl super::Zonal {
             let mut progress = Progress {
                 generation: Some(tag.generation),
                 unsure: false,
+                ends: None,
             };
             let written = async {
                 let mut tries = Tries::of_key(&inner, by, &key);
