@@ -2399,3 +2399,21 @@ fn an_append_that_sent_nothing_is_asked_next_as_a_first_one() {
         );
     }
 }
+
+/// An S3 pool volume's keys begin with its prefix exactly as written, a
+/// trailing slash included (`p/` gives `p//…`): its layout is released, and
+/// only a zonal volume's prefix drops its trailing slashes.
+#[test]
+fn an_s3_pools_keys_keep_its_prefix_as_written() {
+    let objects = Arc::new(MemoryObjects::default());
+    let pool = BucketPool::new(
+        Arc::new(Arc::clone(&objects)),
+        Settings::new("cluster/b/", 4 * SEGMENT, SEGMENT),
+    );
+    assert_eq!(pool.key(0), "cluster/b//00000000/00");
+    let pool = BucketPool::new(
+        Arc::new(Arc::clone(&objects)),
+        Settings::new("cluster/b", 4 * SEGMENT, SEGMENT),
+    );
+    assert_eq!(pool.key(0), "cluster/b/00000000/00");
+}

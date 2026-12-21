@@ -196,3 +196,52 @@ fn scratch_objects_left_under_the_prefix_are_swept_at_the_open() {
         "another prefix's: {keys:?}"
     );
 }
+
+/// A pool volume whose prefix is given as `cluster/g/` is the pool under
+/// `cluster/g`: the same keys, its marker found, its bytes read back, and no
+/// key with an empty-named folder (`cluster/g//…`).
+#[test]
+fn a_prefix_given_with_a_trailing_slash_is_the_same_prefix() {
+    let rig = rig();
+    let written = vec![7; 64 << 10];
+    {
+        let pool = open_gcs_at(&rig.source(), SEGMENT, &rig.reach()).expect("opened");
+        pool.fresh(0, SEGMENT);
+        pool.shaped(0, SEGMENT, Shape::Grows);
+        pool.write(0, &written).expect("written");
+        pool.flush().expect("put");
+    }
+    let before = rig.stand_in.keys();
+    // Each open asks the metadata server a token of its own, which the
+    // stand-in, holding to the first, would refuse: the token is not what
+    // this asks.
+    rig.stand_in.switch(|switches| switches.token = None);
+    for slashed in ["cluster/g/", "cluster/g//"] {
+        let source = GcsSource {
+            prefix: String::from(slashed),
+            ..rig.source()
+        };
+        let pool = open_gcs_at(&source, SEGMENT, &rig.reach()).expect("opened");
+        let mut read = vec![0; written.len()];
+        pool.read(0, &mut read).expect("read");
+        assert!(read == written, "{slashed:?} reads what cluster/g wrote");
+        assert_eq!(pool.key(0), "cluster/g/00000000/00");
+    }
+    let keys = rig.stand_in.keys();
+    assert!(
+        keys.iter().all(|key| !key.contains("//")),
+        "no empty-named folder: {keys:?}"
+    );
+    assert_eq!(keys, before, "no key made under another prefix");
+    for none in ["/", ""] {
+        let source = GcsSource {
+            prefix: String::from(none),
+            ..rig.source()
+        };
+        let refused = open_gcs_at(&source, SEGMENT, &rig.reach()).map(drop);
+        assert!(
+            refused.is_err_and(|why| why.contains("needs a prefix of its own")),
+            "{none:?}"
+        );
+    }
+}

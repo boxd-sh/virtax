@@ -311,6 +311,10 @@ impl Config {
                         prefix,
                         size,
                     } => {
+                        // Its trailing slashes are not part of it (`a/` is
+                        // `a`); for a zonal bucket alone, whose layout is not
+                        // released: an S3 volume's prefix stays as written.
+                        let prefix = virtax_bucket::gcs_prefix(&prefix).unwrap_or_default();
                         if bucket.is_empty() || prefix.is_empty() || size == 0 {
                             return Err(ConfigError::Bucket(
                                 name.clone(),
@@ -319,7 +323,7 @@ impl Config {
                         }
                         PoolSource::Gcs(virtax_bucket::GcsSource {
                             bucket,
-                            prefix,
+                            prefix: prefix.to_owned(),
                             size,
                         })
                     }
@@ -556,6 +560,40 @@ mod tests {
         ] {
             assert!(Config::parse(&text(unread)).is_err(), "{unread}");
         }
+    }
+
+    /// A zonal pool volume's prefix is read without its trailing slashes
+    /// (`cluster/g/` is `cluster/g`), and one of slashes alone names none;
+    /// an S3 volume's prefix stays exactly as written, its slash too.
+    #[test]
+    fn a_zonal_prefix_drops_its_trailing_slashes_and_an_s3_one_keeps_them() {
+        let text = |pool: &str| format!("node = \"w\"\nlocal = \"/l\"\n\n[pools.g]\n{pool}");
+        let gcs = |prefix: &str| {
+            Config::parse(&text(&format!(
+                "store = \"gcs\"\nbucket = \"pool-a\"\nprefix = \"{prefix}\"\nsize = 1099511627776\n"
+            )))
+        };
+        for given in ["cluster/g", "cluster/g/", "cluster/g//"] {
+            let read = gcs(given).unwrap_or_else(|_| panic!("valid"));
+            let PoolSource::Gcs(source) = &read.pools["g"] else {
+                panic!("a zonal volume");
+            };
+            assert_eq!(source.prefix, "cluster/g", "{given:?}");
+        }
+        for none in ["/", "//", ""] {
+            assert!(
+                matches!(gcs(none), Err(Parsed::Config(ConfigError::Bucket(..)))),
+                "{none:?}"
+            );
+        }
+        let read = Config::parse(&text(
+            "endpoint = \"https://s3.eu-central-1.amazonaws.com\"\nbucket = \"bk\"\nprefix = \"cluster/b/\"\nregion = \"eu-central-1\"\nsize = 1099511627776\n",
+        ))
+        .unwrap_or_else(|_| panic!("valid"));
+        let PoolSource::Bucket(source) = &read.pools["g"] else {
+            panic!("an S3 volume");
+        };
+        assert_eq!(source.prefix, "cluster/b/", "an S3 prefix as written");
     }
 
     /// Two zonal pool volumes on one bucket whose prefixes meet are refused;
