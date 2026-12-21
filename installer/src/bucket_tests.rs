@@ -593,3 +593,42 @@ fn an_s3_volume_naming_its_store_and_lacking_its_endpoint_or_region_is_told_what
         "worker 'worker-0' storage.pools.data is a bucket of an S3-compatible store (store = \"s3\") and gives no endpoint: an S3 volume names its endpoint, bucket, prefix, region and size"
     );
 }
+
+/// A gcs volume's prefix that begins with a slash or has two together is refused, naming the prefix and what it may
+/// be, in the worker's part and in the cluster part alike; its trailing slashes are dropped, not refused, and an S3
+/// volume's prefix is left as written.
+#[test]
+fn a_gcs_prefix_with_an_empty_part_is_refused_and_an_s3_one_is_not() {
+    let may = "which would make a folder with an empty name: a zonal bucket's prefix (store = \"gcs\") is one or more names joined by single slashes, as \"cluster/data\", with no slash before it";
+    let on_worker = |pools: String| parsed(&format!("{CONTROL}{}", worker("worker-0", 2, &pools)));
+    for (prefix, what) in [
+        ("/cluster/data", "begins with a slash"),
+        ("//cluster/data/", "begins with a slash"),
+        ("cluster//data", "has two slashes together"),
+        ("cluster/data//more/", "has two slashes together"),
+    ] {
+        assert_eq!(
+            on_worker(gcs("data", "b", prefix))
+                .expect_err("an empty part")
+                .to_string(),
+            format!("worker 'worker-0' storage.pools.data.prefix {prefix:?} {what}, {may}")
+        );
+    }
+    for kept in ["cluster/data", "cluster/data/", "cluster/data//"] {
+        on_worker(gcs("data", "b", kept)).unwrap_or_else(|_| panic!("{kept:?} is taken"));
+    }
+    let shared = format!(
+        "[cluster]\n[cluster.worker.storage.pools.data]\nstore = \"gcs\"\nbucket = \"b\"\nprefix = \"a//b\"\nsize = \"1TiB\"\n{CONTROL}{}",
+        worker("worker-0", 2, "")
+    );
+    assert!(
+        parsed(&shared)
+            .expect_err("an empty part in the cluster part")
+            .to_string()
+            .contains("\"a//b\" has two slashes together"),
+    );
+    for written in ["/cluster/data", "cluster//data"] {
+        on_worker(bucket("data", "b", written, true))
+            .unwrap_or_else(|_| panic!("an S3 prefix {written:?} is as released"));
+    }
+}

@@ -312,15 +312,17 @@ impl Config {
                         size,
                     } => {
                         // Its trailing slashes are not part of it (`a/` is
-                        // `a`); for a zonal bucket alone, whose layout is not
-                        // released: an S3 volume's prefix stays as written.
-                        let prefix = virtax_bucket::gcs_prefix(&prefix).unwrap_or_default();
-                        if bucket.is_empty() || prefix.is_empty() || size == 0 {
+                        // `a`), and no part of it may be empty (`/a`,
+                        // `a//b`); for a zonal bucket alone, whose layout is
+                        // not released: an S3 volume's prefix stays as written.
+                        if bucket.is_empty() || size == 0 {
                             return Err(ConfigError::Bucket(
                                 name.clone(),
                                 String::from("it needs a bucket, a prefix of its own and a size"),
                             ));
                         }
+                        let prefix = virtax_bucket::gcs_prefix(&prefix)
+                            .map_err(|refused| ConfigError::Bucket(name.clone(), refused))?;
                         PoolSource::Gcs(virtax_bucket::GcsSource {
                             bucket,
                             prefix: prefix.to_owned(),
@@ -563,8 +565,9 @@ mod tests {
     }
 
     /// A zonal pool volume's prefix is read without its trailing slashes
-    /// (`cluster/g/` is `cluster/g`), and one of slashes alone names none;
-    /// an S3 volume's prefix stays exactly as written, its slash too.
+    /// (`cluster/g/` is `cluster/g`), one of slashes alone names none, and
+    /// one that begins with a slash or has two together is refused; an S3
+    /// volume's prefix stays exactly as written, its slashes too.
     #[test]
     fn a_zonal_prefix_drops_its_trailing_slashes_and_an_s3_one_keeps_them() {
         let text = |pool: &str| format!("node = \"w\"\nlocal = \"/l\"\n\n[pools.g]\n{pool}");
@@ -585,6 +588,33 @@ mod tests {
                 matches!(gcs(none), Err(Parsed::Config(ConfigError::Bucket(..)))),
                 "{none:?}"
             );
+        }
+        for (empty, what) in [
+            ("/cluster/g", "begins with a slash"),
+            ("cluster//g", "has two slashes together"),
+            ("cluster//g/", "has two slashes together"),
+        ] {
+            let Err(Parsed::Config(ConfigError::Bucket(pool, refused))) = gcs(empty) else {
+                panic!("{empty:?} is refused");
+            };
+            assert_eq!(pool, "g");
+            assert!(
+                refused.starts_with(&format!("the prefix {empty:?} {what}"))
+                    && refused.ends_with(
+                        "joined by single slashes, as cluster/data, with no slash before it"
+                    ),
+                "{refused}"
+            );
+        }
+        for kept in ["/cluster/b", "cluster//b"] {
+            let read = Config::parse(&text(&format!(
+                "endpoint = \"https://store.example\"\nbucket = \"bk\"\nprefix = \"{kept}\"\nregion = \"r\"\nsize = 1099511627776\n"
+            )))
+            .unwrap_or_else(|_| panic!("an S3 prefix {kept:?} is as released"));
+            let PoolSource::Bucket(source) = &read.pools["g"] else {
+                panic!("an S3 volume");
+            };
+            assert_eq!(source.prefix, kept);
         }
         let read = Config::parse(&text(
             "endpoint = \"https://s3.eu-central-1.amazonaws.com\"\nbucket = \"bk\"\nprefix = \"cluster/b/\"\nregion = \"eu-central-1\"\nsize = 1099511627776\n",

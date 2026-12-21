@@ -233,15 +233,21 @@ fn a_prefix_given_with_a_trailing_slash_is_the_same_prefix() {
         "no empty-named folder: {keys:?}"
     );
     assert_eq!(keys, before, "no key made under another prefix");
-    for none in ["/", ""] {
+    for (refused_prefix, why) in [
+        ("/", "needs a prefix of its own"),
+        ("", "needs a prefix of its own"),
+        ("/cluster/g", "begins with a slash"),
+        ("cluster//g", "has two slashes together"),
+    ] {
         let source = GcsSource {
-            prefix: String::from(none),
+            prefix: String::from(refused_prefix),
             ..rig.source()
         };
         let refused = open_gcs_at(&source, SEGMENT, &rig.reach()).map(drop);
         assert!(
-            refused.is_err_and(|why| why.contains("needs a prefix of its own")),
-            "{none:?}"
+            refused.is_err_and(|said| said.contains(why)),
+            "{refused_prefix:?}"
         );
     }
+    assert_eq!(rig.stand_in.keys(), before, "a refused prefix makes no key");
 }
