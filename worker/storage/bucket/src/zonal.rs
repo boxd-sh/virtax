@@ -8,24 +8,21 @@
 //! an object's metadata by a unary read is stale while it is written, so it
 //! is never asked.
 //!
-//! Writes and appends go by write streams, not served yet: they are answered
-//! `Denied`. So is a delete on a tag not finalized, which is the write
-//! stream's to settle first.
+//! A first writing and appends go by write streams ([`streams`]). A whole
+//! write on a tag, and a delete on a tag not finalized, are not served yet:
+//! they are answered `Denied`.
 
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use hyper_util::rt::TokioIo;
-use rustls::pki_types::ServerName;
 use tokio::runtime::{Handle, Runtime};
-use tonic::transport::{Channel, Endpoint};
 use tonic::{Code, Status};
 
 use crate::google::storage::v2::{
     self as storage, BidiReadObjectRequest, BidiReadObjectSpec, ReadRange,
-    storage_client::StorageClient,
 };
 use crate::objects::{
     Condition, DeleteAnswer, ETag, Failure, HeadAnswer, ListAnswer, Objects, Read, ReadAnswer,
@@ -136,6 +133,11 @@ pub struct Settings {
     pub try_for: Duration,
     pub first_back_off: Duration,
     pub most_back_off: Duration,
+    /// A write stream with no write this long is closed: the store drops
+    /// one idle much longer.
+    pub stream_idle: Duration,
+    /// How long after a write was cut what it sent may still land.
+    pub lands_within: Duration,
 }
 
 impl Default for Settings {
@@ -144,6 +146,8 @@ impl Default for Settings {
             try_for: Duration::from_secs(10),
             first_back_off: Duration::from_millis(50),
             most_back_off: Duration::from_secs(1),
+            stream_idle: Duration::from_secs(30),
+            lands_within: Duration::from_secs(5),
         }
     }
 }
@@ -183,12 +187,51 @@ impl Ended {
     }
 }
 
+/// What the client sent and received, and the tries it asked again, by why.
+#[derive(Default)]
+struct Counted {
+    requests: AtomicU64,
+    sent: AtomicU64,
+    received: AtomicU64,
+    opened: Arc<AtomicU64>,
+    connection: AtomicU64,
+    timeout: AtomicU64,
+    slowed: AtomicU64,
+    server: AtomicU64,
+    other: AtomicU64,
+}
+
+impl Counted {
+    fn add(counter: &AtomicU64, by: u64) {
+        counter.fetch_add(by, Ordering::Relaxed);
+    }
+
+    /// A try asked again after it ended so.
+    fn again(&self, status: Option<&Status>) {
+        let counter = match status.map(Status::code) {
+            None | Some(Code::DeadlineExceeded) => &self.timeout,
+            Some(Code::ResourceExhausted) => &self.slowed,
+            Some(Code::Internal | Code::DataLoss) => &self.server,
+            Some(Code::Unavailable | Code::Aborted | Code::Unknown | Code::Cancelled) => {
+                &self.connection
+            }
+            Some(_) => &self.other,
+        };
+        Self::add(counter, 1);
+    }
+}
+
 struct Inner {
-    client: StorageClient<Channel>,
+    /// Connections for reads, HEADs and unary calls.
+    reads: lanes::Lanes,
+    /// Connections for write streams.
+    write_lanes: lanes::Lanes,
+    counted: Counted,
     /// `projects/_/buckets/NAME`.
     bucket: String,
     bearer: Arc<dyn Bearer>,
     settings: Settings,
+    writes: streams::Writes,
 }
 
 /// The zonal bucket's client.
@@ -263,17 +306,20 @@ impl<'a> Tries<'a> {
         asked: impl Future<Output = Result<T, Status>>,
     ) -> Option<Result<T, Ended>> {
         let until = self.by.min(Instant::now() + self.inner.settings.try_for);
+        Counted::add(&self.inner.counted.requests, 1);
         let status =
             match tokio::time::timeout_at(tokio::time::Instant::from_std(until), asked).await {
                 Ok(Ok(answered)) => return Some(Ok(answered)),
                 Ok(Err(status)) => status,
                 Err(_) => {
                     self.last = Failure::Late;
+                    self.inner.counted.again(None);
                     return None;
                 }
             };
         if status.code() == Code::Unauthenticated && !self.renewed {
             self.renewed = true;
+            self.inner.counted.again(Some(&status));
             if let Some(token) = &self.token {
                 self.inner.bearer.refused(token);
             }
@@ -282,6 +328,7 @@ impl<'a> Tries<'a> {
         let Some(failure) = again(&status) else {
             return Some(Err(Ended::Said(status)));
         };
+        self.inner.counted.again(Some(&status));
         self.last = failure;
         let wake = Instant::now() + self.back_off;
         if wake >= self.by {
@@ -293,12 +340,26 @@ impl<'a> Tries<'a> {
     }
 }
 
+/// `value` percent-encoded as a routing parameter's value, as Google's own
+/// clients send it: all but letters, digits and `-._~`.
+fn encoded(value: &str) -> String {
+    value
+        .bytes()
+        .map(|byte| match byte {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                char::from(byte).to_string()
+            }
+            other => format!("%{other:02X}"),
+        })
+        .collect()
+}
+
 impl Inner {
     /// `message` with the token and the bucket's routing parameter.
     fn sendable<T>(&self, message: T, token: Option<&str>) -> Result<tonic::Request<T>, Status> {
         let mut request = tonic::Request::new(message);
         let metadata = request.metadata_mut();
-        let params = format!("bucket={}", self.bucket);
+        let params = format!("bucket={}", encoded(&self.bucket));
         metadata.insert(
             "x-goog-request-params",
             params
@@ -349,12 +410,8 @@ impl Inner {
             read_ranges: ranges,
         };
         let request = self.sendable(futures_util::stream::iter([first]), token.as_deref())?;
-        let mut answers = self
-            .client
-            .clone()
-            .bidi_read_object(request)
-            .await?
-            .into_inner();
+        let (mut client, _busy) = self.reads.take();
+        let mut answers = client.bidi_read_object(request).await?.into_inner();
         let mut described = None;
         let mut got = 0usize;
         // A read of no range ends with the description.
@@ -385,6 +442,7 @@ impl Inner {
                     return Err(Status::data_loss("a range's bytes past what was asked"));
                 };
                 place.copy_from_slice(&data.content);
+                Counted::add(&self.counted.received, data.content.len() as u64);
                 got = got.max(end);
                 ended |= range.range_end;
             }
@@ -407,19 +465,31 @@ impl Zonal {
             .thread_name("zonal")
             .enable_all()
             .build()?;
-        let channel = {
-            let _entered = runtime.enter();
-            channel(&config)?
-        };
+        let connect = Arc::new(lanes::Connect::new(&config)?);
+        let counted = Counted::default();
+        let inner = Arc::new(Inner {
+            reads: lanes::Lanes::new(Arc::clone(&connect), Arc::clone(&counted.opened)),
+            write_lanes: lanes::Lanes::new(connect, Arc::clone(&counted.opened)),
+            counted,
+            bucket: format!("projects/_/buckets/{}", config.bucket),
+            bearer: config.bearer,
+            settings: config.settings,
+            writes: streams::Writes::default(),
+        });
+        // Idle write streams are closed, until the client is gone.
+        let swept = Arc::downgrade(&inner);
+        let idle = inner.settings.stream_idle;
+        runtime.spawn(async move {
+            loop {
+                tokio::time::sleep(idle / 2).await;
+                let Some(inner) = swept.upgrade() else {
+                    return;
+                };
+                inner.writes.sweep(idle);
+            }
+        });
         Ok(Self {
-            inner: Arc::new(Inner {
-                client: StorageClient::new(channel)
-                    .max_decoding_message_size(usize::MAX)
-                    .max_encoding_message_size(usize::MAX),
-                bucket: format!("projects/_/buckets/{}", config.bucket),
-                bearer: config.bearer,
-                settings: config.settings,
-            }),
+            inner,
             handle: runtime.handle().clone(),
             runtime: Some(runtime),
         })
@@ -433,53 +503,6 @@ impl Zonal {
         self.handle.spawn(work(Arc::clone(&self.inner)));
     }
 }
-
-/// HTTP/2 to the endpoint, kept alive by pings so that a dead path is found
-/// before a call is; over TLS, ours.
-fn channel(config: &Config) -> Result<Channel, std::io::Error> {
-    let scheme = match config.wire {
-        Wire::Plain => "http",
-        Wire::Tls(_) => "https",
-    };
-    let endpoint = Endpoint::from_shared(format!("{scheme}://{}:{}", config.host, config.port))
-        .map_err(std::io::Error::other)?
-        .http2_keep_alive_interval(Duration::from_secs(30))
-        .keep_alive_timeout(Duration::from_secs(10))
-        .keep_alive_while_idle(true)
-        .tcp_nodelay(true)
-        .connect_timeout(Duration::from_secs(5));
-    let (host, port, address) = (config.host.clone(), config.port, config.address);
-    let tls = match &config.wire {
-        Wire::Plain => None,
-        Wire::Tls(tls) => {
-            let mut tls = (**tls).clone();
-            tls.alpn_protocols = vec![b"h2".to_vec()];
-            Some(tokio_rustls::TlsConnector::from(Arc::new(tls)))
-        }
-    };
-    let name = ServerName::try_from(host.clone()).map_err(std::io::Error::other)?;
-    Ok(
-        endpoint.connect_with_connector_lazy(tower::service_fn(move |_: http::Uri| {
-            let (host, tls, name) = (host.clone(), tls.clone(), name.clone());
-            async move {
-                let tcp = match address {
-                    Some(address) => tokio::net::TcpStream::connect(address).await?,
-                    None => tokio::net::TcpStream::connect((host.as_str(), port)).await?,
-                };
-                tcp.set_nodelay(true)?;
-                let io: Box<dyn Io> = match tls {
-                    None => Box::new(tcp),
-                    Some(tls) => Box::new(tls.connect(name, tcp).await?),
-                };
-                Ok::<_, std::io::Error>(TokioIo::new(io))
-            }
-        })),
-    )
-}
-
-trait Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin {}
-
-impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin> Io for T {}
 
 fn not_yet(what: &str) -> Failure {
     Failure::Denied(format!("this client does not {what} yet"))
@@ -558,7 +581,14 @@ impl Objects for Zonal {
             }
             .await;
             done(match read {
-                Ok((object, got)) if Tag::described(&object) == Some(tag) => {
+                // The same bytes finalized since are the same writing to a
+                // read.
+                Ok((object, got))
+                    if Tag::described(&object).is_some_and(|there| {
+                        (there.generation, there.size, there.crc32c)
+                            == (tag.generation, tag.size, tag.crc32c)
+                    }) =>
+                {
                     Ok((into, Read::Bytes(got)))
                 }
                 Ok(_) => Err(Failure::Refused),
@@ -573,30 +603,81 @@ impl Objects for Zonal {
         });
     }
 
+    /// A first writing (IfAbsent) by a create; a whole write on a tag is
+    /// not served yet.
     fn write(
         &self,
-        _key: &str,
-        _data: bytes::Bytes,
-        _condition: Condition,
-        _tried: Tried,
-        _shape: Shape,
-        _by: Instant,
+        key: &str,
+        data: bytes::Bytes,
+        condition: Condition,
+        tried: Tried,
+        shape: Shape,
+        by: Instant,
         done: WriteAnswer,
     ) {
-        done(Err(not_yet("write")));
+        match condition {
+            Condition::IfAbsent => self.write_first(key, data, shape, tried, by, done),
+            Condition::IfMatch(_) => done(Err(not_yet("write whole over a writing"))),
+            Condition::Always => done(Err(Failure::Denied(String::from(
+                "a zonal bucket is written on a condition",
+            )))),
+        }
     }
 
+    /// On this client's own stream of the tag's writing, or one opened on it
+    /// once a read stream gave exactly the tag.
     fn append(
         &self,
-        _key: &str,
-        _offset: u64,
-        _data: bytes::Bytes,
-        _condition: Condition,
-        _tried: Tried,
-        _by: Instant,
+        key: &str,
+        offset: u64,
+        data: bytes::Bytes,
+        condition: Condition,
+        tried: Tried,
+        by: Instant,
         done: WriteAnswer,
     ) {
-        done(Err(not_yet("append")));
+        let tag = match condition {
+            Condition::IfMatch(tag) => Tag::of(&tag),
+            Condition::IfAbsent | Condition::Always => {
+                return done(Err(Failure::Denied(String::from(
+                    "an append goes on a writing's tag",
+                ))));
+            }
+        };
+        match tag {
+            Some(tag) if tag.size == offset && !tag.finalized => {
+                self.append_at(key, tag, data, tried, by, done);
+            }
+            _ => done(Err(Failure::Refused)),
+        }
+    }
+
+    fn traffic(&self) -> Option<crate::client::Traffic> {
+        let counted = &self.inner.counted;
+        Some(crate::client::Traffic {
+            requests: counted.requests.load(Ordering::Relaxed),
+            sent: counted.sent.load(Ordering::Relaxed),
+            received: counted.received.load(Ordering::Relaxed),
+            opened: counted.opened.load(Ordering::Relaxed),
+        })
+    }
+
+    fn retried(&self) -> Option<crate::fetch::Retried> {
+        let counted = &self.inner.counted;
+        Some(crate::fetch::Retried {
+            connection: counted.connection.load(Ordering::Relaxed),
+            timeout: counted.timeout.load(Ordering::Relaxed),
+            slowed: counted.slowed.load(Ordering::Relaxed),
+            conflict: 0,
+            server: counted.server.load(Ordering::Relaxed),
+            other: counted.other.load(Ordering::Relaxed),
+        })
+    }
+
+    fn settled_by(&self, key: &str) -> Option<Instant> {
+        self.inner
+            .writes
+            .settled_by(key, self.inner.settings.lands_within)
     }
 
     /// On a finalized tag, a delete of that generation alone; on none, of
@@ -625,7 +706,7 @@ impl Objects for Zonal {
                                 },
                                 token.as_deref(),
                             )?;
-                            inner.client.clone().delete_object(request).await
+                            inner.reads.take().0.delete_object(request).await
                         })
                         .await
                     {
@@ -702,7 +783,7 @@ impl Objects for Zonal {
                                 },
                                 token.as_deref(),
                             )?;
-                            inner.client.clone().list_objects(request).await
+                            inner.reads.take().0.list_objects(request).await
                         })
                         .await
                     {
@@ -723,6 +804,11 @@ impl Objects for Zonal {
         });
     }
 }
+
+#[path = "zonal_lanes.rs"]
+mod lanes;
+#[path = "zonal_streams.rs"]
+mod streams;
 
 #[cfg(test)]
 #[path = "zonal_tests.rs"]

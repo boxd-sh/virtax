@@ -1,0 +1,662 @@
+//! Write streams: a first writing created, a tail appended to, each answered
+//! only once the store says it holds the bytes.
+//!
+//! - A first writing (IfAbsent) is a create on generation 0. A Slot or a Whole
+//!   is finalized in its last message with its whole crc32c; a Grows is left
+//!   open, its stream kept for the appends that follow.
+//! - An append on `G.s` goes on this client's own stream of G at s (R1).
+//!   Otherwise a read stream must give exactly the tag first (R5), then an open
+//!   by G, its size and crc compared, and the write at s.
+//! - No more than 512 KiB goes unflushed: each message is flushed (R6). A
+//!   write is answered at a persisted size at least its end.
+//! - A refusal of any kind on (key, G) marks it lost: no open of G after,
+//!   unless asked as held (R3).
+//! - A try cut, or asked again, is settled by reading back: what the store
+//!   holds past where it began is ours only if it is the start of these bytes,
+//!   and the rest is written from where it ends (R4).
+//! - A stream is closed when its writing is finalized, after `stream_idle`
+//!   with no write, and beyond `MOST_STREAMS`, the longest idle first.
+//! - A first open the store redirects is asked again once with its routing
+//!   token, the token kept for every open after.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use prost::Message;
+use tokio::sync::mpsc;
+use tonic::Streaming;
+
+use super::lanes::Busy;
+use super::{Inner, Tag, Tries};
+use crate::google::rpc::Status as Detailed;
+use crate::google::storage::v2::{
+    self as storage, AppendObjectSpec, BidiWriteObjectRedirectedError, BidiWriteObjectRequest,
+    BidiWriteObjectResponse, ChecksummedData, ObjectChecksums, WriteObjectSpec,
+    bidi_write_object_request::{Data, FirstMessage},
+    bidi_write_object_response::WriteStatus,
+};
+use crate::objects::{ETag, Failure, Shape, Tried};
+
+use std::time::{Duration, Instant};
+use tonic::{Code, Status};
+
+/// The most bytes in one message, each flushed: under a MiB unflushed, as a
+/// reader past the answered end sees only what was flushed.
+pub(super) const MESSAGE: usize = 512 << 10;
+/// The most write streams kept at once.
+pub(super) const MOST_STREAMS: usize = 512;
+const REDIRECTED: &str = "type.googleapis.com/google.storage.v2.BidiWriteObjectRedirectedError";
+
+/// One write stream of this client's: on which writing, how far the store
+/// holds it, and that length's crc32c.
+pub(super) struct Stream {
+    generation: i64,
+    size: u64,
+    crc32c: u32,
+    sent: mpsc::Sender<BidiWriteObjectRequest>,
+    answers: Streaming<BidiWriteObjectResponse>,
+    last: Instant,
+    /// Its place on its connection.
+    _busy: Busy,
+}
+
+/// What the client keeps of its writes beyond one call.
+#[derive(Default)]
+pub(super) struct Writes {
+    streams: Mutex<HashMap<String, Stream>>,
+    /// Writings refused to this client: no open of them after, unless held.
+    lost: Mutex<HashSet<(String, i64)>>,
+    /// The routing token a redirect gave.
+    route: Mutex<Option<String>>,
+    /// Keys whose last write was cut, and when.
+    cut: Mutex<HashMap<String, Instant>>,
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A refusal on the writing's condition, as this client words it to itself.
+fn refusal(why: &str) -> Status {
+    Status::failed_precondition(why.to_owned())
+}
+
+/// Whether the store refused the write itself, not the try: another writing
+/// there, another writer of it, a wrong offset, a finalized object.
+fn refused_by(status: &Status) -> bool {
+    matches!(
+        status.code(),
+        Code::FailedPrecondition | Code::OutOfRange | Code::NotFound
+    )
+}
+
+/// The redirect a refused open carries, if it carries one.
+fn redirect_of(status: &Status) -> Option<BidiWriteObjectRedirectedError> {
+    if status.code() != Code::Aborted {
+        return None;
+    }
+    Detailed::decode(status.details())
+        .ok()?
+        .details
+        .into_iter()
+        .find(|detail| detail.type_url == REDIRECTED)
+        .and_then(|detail| BidiWriteObjectRedirectedError::decode(detail.value.as_slice()).ok())
+}
+
+/// How a write began, so that a try after a cut knows what may be its own.
+#[derive(Default)]
+struct Progress {
+    /// The generation this call created or opened.
+    generation: Option<i64>,
+    /// A try sent something whose answer did not come.
+    unsure: bool,
+}
+
+impl Writes {
+    fn take(&self, key: &str, idle: Duration) -> Option<Stream> {
+        let stream = locked(&self.streams).remove(key)?;
+        (stream.last.elapsed() < idle).then_some(stream)
+    }
+
+    fn keep(&self, key: &str, mut stream: Stream) {
+        stream.last = Instant::now();
+        let mut streams = locked(&self.streams);
+        streams.insert(key.to_owned(), stream);
+        while streams.len() > MOST_STREAMS {
+            let Some(oldest) = streams
+                .iter()
+                .min_by_key(|(_, stream)| stream.last)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            streams.remove(&oldest);
+        }
+    }
+
+    /// Closes the streams idle longer than `idle`.
+    pub(super) fn sweep(&self, idle: Duration) {
+        locked(&self.streams).retain(|_, stream| stream.last.elapsed() < idle);
+    }
+
+    fn drop_stream(&self, key: &str) {
+        locked(&self.streams).remove(key);
+    }
+
+    fn lose(&self, key: &str, generation: i64) {
+        locked(&self.lost).insert((key.to_owned(), generation));
+    }
+
+    fn is_lost(&self, key: &str, generation: i64) -> bool {
+        locked(&self.lost).contains(&(key.to_owned(), generation))
+    }
+
+    /// Until when a write of `key` that was cut may still land.
+    pub(super) fn settled_by(&self, key: &str, within: Duration) -> Option<Instant> {
+        locked(&self.cut)
+            .get(key)
+            .map(|at| *at + within)
+            .filter(|by| *by > Instant::now())
+    }
+
+    fn ended(&self, key: &str, cut: bool) {
+        let mut cuts = locked(&self.cut);
+        match cut {
+            true => {
+                cuts.insert(key.to_owned(), Instant::now());
+            }
+            false => {
+                cuts.remove(key);
+            }
+        }
+    }
+}
+
+fn message(offset: u64, content: &[u8]) -> BidiWriteObjectRequest {
+    BidiWriteObjectRequest {
+        write_offset: i64::try_from(offset).unwrap_or(i64::MAX),
+        data: Some(Data::ChecksummedData(ChecksummedData {
+            content: content.to_vec(),
+            crc32c: Some(crc32c::crc32c(content)),
+        })),
+        flush: true,
+        ..BidiWriteObjectRequest::default()
+    }
+}
+
+impl Inner {
+    /// Opens a write stream by `first`: the store's description of the
+    /// object, and the stream. A redirect is followed once.
+    async fn open_stream(
+        &self,
+        first: FirstMessage,
+        token: Option<&str>,
+    ) -> Result<
+        (
+            storage::Object,
+            mpsc::Sender<BidiWriteObjectRequest>,
+            Streaming<BidiWriteObjectResponse>,
+            Busy,
+        ),
+        Status,
+    > {
+        let mut first = first;
+        for asked in 0..2 {
+            let route = locked(&self.writes.route).clone();
+            if let (FirstMessage::AppendObjectSpec(spec), Some(route)) = (&mut first, &route) {
+                spec.routing_token = Some(route.clone());
+            }
+            let (sent, asking) = mpsc::channel(4);
+            sent.send(BidiWriteObjectRequest {
+                first_message: Some(first.clone()),
+                ..BidiWriteObjectRequest::default()
+            })
+            .await
+            .map_err(|_| Status::unavailable("the stream would not take its first message"))?;
+            let outgoing = futures_util::stream::unfold(asking, |mut asking| async move {
+                asking.recv().await.map(|message| (message, asking))
+            });
+            let mut request = self.sendable(outgoing, token)?;
+            if let Some(route) = &route {
+                let params = format!(
+                    "bucket={}&routing_token={}",
+                    super::encoded(&self.bucket),
+                    super::encoded(route)
+                );
+                request.metadata_mut().insert(
+                    "x-goog-request-params",
+                    params
+                        .parse()
+                        .map_err(|_| Status::invalid_argument("a routing token unsendable"))?,
+                );
+            }
+            let (mut client, busy) = self.write_lanes.take();
+            let opened = async {
+                let mut answers = client.bidi_write_object(request).await?.into_inner();
+                match answers
+                    .message()
+                    .await?
+                    .and_then(|answer| answer.write_status)
+                {
+                    Some(WriteStatus::Resource(object)) => Ok((object, answers)),
+                    _ => Err(Status::unavailable("an open answered without its object")),
+                }
+            }
+            .await;
+            match opened {
+                Ok((object, answers)) => return Ok((object, sent, answers, busy)),
+                Err(status) if asked == 0 => match redirect_of(&status) {
+                    Some(redirect) => {
+                        *locked(&self.writes.route) = redirect.routing_token;
+                    }
+                    None => return Err(status),
+                },
+                Err(status) => return Err(status),
+            }
+        }
+        Err(Status::unavailable("redirected again"))
+    }
+
+    /// Sends `content` at `stream`'s end, each message flushed, the last
+    /// asking what the store holds; finalized with the whole object's crc32c
+    /// where `finish`. Answers once the store holds it all.
+    async fn send(
+        &self,
+        stream: &mut Stream,
+        content: &[u8],
+        finish: bool,
+    ) -> Result<Option<storage::Object>, Status> {
+        let crc = crc32c::crc32c_append(stream.crc32c, content);
+        let end = stream.size + content.len() as u64;
+        let mut offset = stream.size;
+        let mut parts: Vec<&[u8]> = content.chunks(MESSAGE).collect();
+        if parts.is_empty() {
+            parts.push(&[]);
+        }
+        let last = parts.len() - 1;
+        for (at, part) in parts.into_iter().enumerate() {
+            let mut asked = match part.is_empty() {
+                true => BidiWriteObjectRequest {
+                    write_offset: i64::try_from(offset).unwrap_or(i64::MAX),
+                    flush: true,
+                    ..BidiWriteObjectRequest::default()
+                },
+                false => message(offset, part),
+            };
+            if at == last {
+                asked.state_lookup = true;
+                if finish {
+                    asked.finish_write = true;
+                    asked.object_checksums = Some(ObjectChecksums {
+                        crc32c: Some(crc),
+                        ..ObjectChecksums::default()
+                    });
+                }
+            }
+            offset += part.len() as u64;
+            super::Counted::add(&self.counted.sent, part.len() as u64);
+            if stream.sent.send(asked).await.is_err() {
+                break;
+            }
+        }
+        loop {
+            let answer = stream
+                .answers
+                .message()
+                .await?
+                .ok_or_else(|| Status::unavailable("the write stream ended unanswered"))?;
+            match answer.write_status {
+                Some(WriteStatus::PersistedSize(size)) if u64::try_from(size).ok() == Some(end) => {
+                    stream.size = end;
+                    stream.crc32c = crc;
+                    return Ok(None);
+                }
+                Some(WriteStatus::PersistedSize(_)) => {
+                    return Err(Status::unavailable("the store holds less than was flushed"));
+                }
+                Some(WriteStatus::Resource(object)) if object.finalize_time.is_some() => {
+                    stream.size = end;
+                    stream.crc32c = crc;
+                    return Ok(Some(object));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// `key`'s writing `generation` as a read stream gives it, and its bytes
+    /// `[from, from + len)`; none where there is no such writing.
+    async fn described(
+        &self,
+        key: &str,
+        generation: i64,
+        from: u64,
+        len: usize,
+        token: Option<String>,
+    ) -> Result<Option<(Tag, Vec<u8>)>, Status> {
+        let mut bytes = vec![0; len];
+        match self
+            .read_stream(key, generation, from, &mut bytes, token)
+            .await
+        {
+            Ok((object, got)) => {
+                let tag = Tag::described(&object)
+                    .ok_or_else(|| Status::unavailable("a description with no crc32c"))?;
+                bytes.truncate(got);
+                Ok(Some((tag, bytes)))
+            }
+            Err(status) if status.code() == Code::NotFound => Ok(None),
+            Err(status) => Err(status),
+        }
+    }
+
+    /// Goes on with `content`, to be `key`'s writing `generation` from
+    /// `base`: what the store holds of it past `base` must be the start of
+    /// `content`, and the rest is written from where it ends, on a stream
+    /// opened by the generation once a read stream gave its tag (R4, R5).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a writing is its key, generation, base and bytes, with how it ends and its token"
+    )]
+    async fn resume(
+        &self,
+        key: &str,
+        generation: i64,
+        base: u64,
+        content: &[u8],
+        finish: bool,
+        token: Option<String>,
+        progress: &mut Progress,
+    ) -> Result<Tag, Status> {
+        let len = content.len();
+        let there = self
+            .described(key, generation, base, len, token.clone())
+            .await?;
+        let Some((tag, held)) = there else {
+            return Err(refusal("the writing is gone"));
+        };
+        let within = tag
+            .size
+            .checked_sub(base)
+            .and_then(|past| usize::try_from(past).ok());
+        let Some(within) = within.filter(|within| *within <= len) else {
+            return Err(refusal("the writing holds what is not these bytes"));
+        };
+        if held[..within] != content[..within] {
+            return Err(refusal("the writing holds other bytes"));
+        }
+        if tag.finalized {
+            return match within == len && finish {
+                true => Ok(tag),
+                false => Err(refusal("the writing is finalized")),
+            };
+        }
+        if within == len && !finish {
+            return Ok(tag);
+        }
+        let spec = AppendObjectSpec {
+            bucket: self.bucket.clone(),
+            object: key.to_owned(),
+            generation,
+            ..AppendObjectSpec::default()
+        };
+        progress.unsure = true;
+        let (opened, sent, answers, busy) = self
+            .open_stream(FirstMessage::AppendObjectSpec(spec), token.as_deref())
+            .await?;
+        let opened_tag = Tag::described(&opened);
+        if opened_tag != Some(tag) {
+            // The writing changed between the read and the open: the open
+            // took its stream all the same.
+            return Err(refusal("the writing changed before its open"));
+        }
+        let mut stream = Stream {
+            generation,
+            size: tag.size,
+            crc32c: tag.crc32c,
+            sent,
+            answers,
+            last: Instant::now(),
+            _busy: busy,
+        };
+        let finished = self.send(&mut stream, &content[within..], finish).await?;
+        progress.unsure = false;
+        let written = Tag {
+            generation,
+            size: stream.size,
+            crc32c: stream.crc32c,
+            finalized: finished.is_some(),
+        };
+        if finished.is_none() {
+            self.writes.keep(key, stream);
+        }
+        Ok(written)
+    }
+
+    /// One try of a first writing of `key`.
+    async fn create_try(
+        &self,
+        key: &str,
+        content: &[u8],
+        shape: Shape,
+        tried: Tried,
+        token: Option<String>,
+        progress: &mut Progress,
+    ) -> Result<Tag, Status> {
+        let finish = shape != Shape::Grows;
+        if let Some(generation) = progress.generation {
+            return self
+                .resume(key, generation, 0, content, finish, token, progress)
+                .await;
+        }
+        let spec = WriteObjectSpec {
+            resource: Some(storage::Object {
+                name: key.to_owned(),
+                bucket: self.bucket.clone(),
+                ..storage::Object::default()
+            }),
+            if_generation_match: Some(0),
+            appendable: Some(true),
+            ..WriteObjectSpec::default()
+        };
+        progress.unsure |= tried == Tried::Again;
+        let settle = progress.unsure;
+        progress.unsure = true;
+        let opened = self
+            .open_stream(FirstMessage::WriteObjectSpec(spec), token.as_deref())
+            .await;
+        let (object, sent, answers, busy) = match opened {
+            Ok(opened) => opened,
+            Err(status) if status.code() == Code::FailedPrecondition && settle => {
+                // A create of these bytes may have been taken before: the
+                // object there is ours if it holds their start.
+                let there = self.described(key, 0, 0, 0, token.clone()).await?;
+                let Some((tag, _)) = there else {
+                    return Err(Status::unavailable("gone between the create and its read"));
+                };
+                progress.generation = Some(tag.generation);
+                return self
+                    .resume(key, tag.generation, 0, content, finish, token, progress)
+                    .await;
+            }
+            Err(status) => {
+                progress.unsure = settle;
+                return Err(status);
+            }
+        };
+        progress.generation = Some(object.generation);
+        let mut stream = Stream {
+            generation: object.generation,
+            size: 0,
+            crc32c: 0,
+            sent,
+            answers,
+            last: Instant::now(),
+            _busy: busy,
+        };
+        let finished = self.send(&mut stream, content, finish).await?;
+        progress.unsure = false;
+        let tag = Tag {
+            generation: stream.generation,
+            size: stream.size,
+            crc32c: stream.crc32c,
+            finalized: finished.is_some(),
+        };
+        if finished.is_none() {
+            self.writes.keep(key, stream);
+        }
+        Ok(tag)
+    }
+
+    /// One try of an append of `content` to `key` at `tag`.
+    async fn append_try(
+        &self,
+        key: &str,
+        tag: Tag,
+        content: &[u8],
+        tried: Tried,
+        token: Option<String>,
+        progress: &mut Progress,
+    ) -> Result<Tag, Status> {
+        // A stream of ours on another length of the writing is stale: taken
+        // and dropped.
+        if !progress.unsure
+            && let Some(mut stream) = self.writes.take(key, self.settings.stream_idle)
+            && stream.generation == tag.generation
+            && stream.size == tag.size
+            && stream.crc32c == tag.crc32c
+        {
+            progress.unsure = true;
+            self.send(&mut stream, content, false).await?;
+            progress.unsure = false;
+            let written = Tag {
+                generation: stream.generation,
+                size: stream.size,
+                crc32c: stream.crc32c,
+                finalized: false,
+            };
+            self.writes.keep(key, stream);
+            return Ok(written);
+        }
+        if tried == Tried::Again {
+            progress.unsure = true;
+        }
+        if !progress.unsure {
+            // Nothing of these bytes can be there: the writing must be
+            // exactly the tag before an open (R5).
+            match self
+                .described(key, tag.generation, 0, 0, token.clone())
+                .await?
+            {
+                Some((there, _)) if there == tag => {}
+                _ => return Err(refusal("the writing is not the tag")),
+            }
+        }
+        self.resume(
+            key,
+            tag.generation,
+            tag.size,
+            content,
+            false,
+            token,
+            progress,
+        )
+        .await
+    }
+}
+
+impl super::Zonal {
+    pub(super) fn write_first(
+        &self,
+        key: &str,
+        data: bytes::Bytes,
+        shape: Shape,
+        tried: Tried,
+        by: Instant,
+        done: crate::objects::WriteAnswer,
+    ) {
+        let key = key.to_owned();
+        self.spawn(move |inner| async move {
+            let mut progress = Progress::default();
+            let written = async {
+                let mut tries = Tries::new(&inner, by);
+                loop {
+                    let token = tries.token()?;
+                    let asked = inner.create_try(&key, &data, shape, tried, token, &mut progress);
+                    if let Some(answer) = tries.ask(asked).await {
+                        return answer;
+                    }
+                    progress.unsure = true;
+                }
+            }
+            .await;
+            done(inner.answered(&key, None, written, &progress));
+        });
+    }
+
+    pub(super) fn append_at(
+        &self,
+        key: &str,
+        tag: Tag,
+        data: bytes::Bytes,
+        tried: Tried,
+        by: Instant,
+        done: crate::objects::WriteAnswer,
+    ) {
+        if tried != Tried::Held && self.inner.writes.is_lost(key, tag.generation) {
+            return done(Err(Failure::Refused));
+        }
+        let key = key.to_owned();
+        self.spawn(move |inner| async move {
+            let mut progress = Progress {
+                generation: Some(tag.generation),
+                unsure: false,
+            };
+            let written = async {
+                let mut tries = Tries::new(&inner, by);
+                loop {
+                    let token = tries.token()?;
+                    let asked = inner.append_try(&key, tag, &data, tried, token, &mut progress);
+                    if let Some(answer) = tries.ask(asked).await {
+                        return answer;
+                    }
+                    progress.unsure = true;
+                }
+            }
+            .await;
+            done(inner.answered(&key, Some(tag.generation), written, &progress));
+        });
+    }
+}
+
+impl Inner {
+    /// A write's answer: a refusal marks its writing lost; a cut one marks
+    /// its key unsettled a while.
+    fn answered(
+        &self,
+        key: &str,
+        generation: Option<i64>,
+        written: Result<Tag, super::Ended>,
+        progress: &Progress,
+    ) -> Result<ETag, Failure> {
+        match written {
+            Ok(tag) => {
+                self.writes.ended(key, false);
+                Ok(tag.etag())
+            }
+            Err(super::Ended::Said(status)) if refused_by(&status) => {
+                self.writes.drop_stream(key);
+                self.writes.ended(key, false);
+                if let Some(generation) = progress.generation.or(generation) {
+                    self.writes.lose(key, generation);
+                }
+                Err(Failure::Refused)
+            }
+            Err(ended) => {
+                self.writes.drop_stream(key);
+                self.writes.ended(key, progress.unsure);
+                Err(ended.failure())
+            }
+        }
+    }
+}
