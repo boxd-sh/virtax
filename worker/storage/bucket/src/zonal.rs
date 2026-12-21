@@ -138,6 +138,12 @@ pub struct Settings {
     pub stream_idle: Duration,
     /// How long after a write was cut what it sent may still land.
     pub lands_within: Duration,
+    /// The most tries on their way at once, the client's all together.
+    pub in_flight: usize,
+    /// How long a read stream may take to give its first answer.
+    pub first_byte: Duration,
+    /// How long a read stream may go between two answers.
+    pub stall: Duration,
 }
 
 impl Default for Settings {
@@ -148,6 +154,9 @@ impl Default for Settings {
             most_back_off: Duration::from_secs(1),
             stream_idle: Duration::from_secs(30),
             lands_within: Duration::from_secs(5),
+            in_flight: 256,
+            first_byte: Duration::from_secs(5),
+            stall: Duration::from_secs(2),
         }
     }
 }
@@ -232,6 +241,10 @@ struct Inner {
     bearer: Arc<dyn Bearer>,
     settings: Settings,
     writes: streams::Writes,
+    /// Places for the tries on their way.
+    in_flight: tokio::sync::Semaphore,
+    /// Until when every try waits, where the store asked to slow down.
+    slowed: std::sync::Mutex<Option<Instant>>,
 }
 
 impl Inner {
@@ -334,18 +347,35 @@ impl<'a> Tries<'a> {
         &mut self,
         asked: impl Future<Output = Result<T, Status>>,
     ) -> Option<Result<T, Ended>> {
+        // A slow-down the store asked of any try holds every try.
+        let slowed = *self
+            .inner
+            .slowed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(slowed) = slowed.filter(|slowed| *slowed > Instant::now()) {
+            if slowed >= self.by {
+                return Some(Err(Ended::Failed(Failure::Throttled)));
+            }
+            tokio::time::sleep_until(tokio::time::Instant::from_std(slowed)).await;
+        }
         let until = self.by.min(Instant::now() + self.inner.settings.try_for);
+        let until = tokio::time::Instant::from_std(until);
+        let Ok(Ok(_place)) = tokio::time::timeout_at(until, self.inner.in_flight.acquire()).await
+        else {
+            self.last = Failure::Late;
+            return None;
+        };
         Counted::add(&self.inner.counted.requests, 1);
-        let status =
-            match tokio::time::timeout_at(tokio::time::Instant::from_std(until), asked).await {
-                Ok(Ok(answered)) => return Some(Ok(answered)),
-                Ok(Err(status)) => status,
-                Err(_) => {
-                    self.last = Failure::Late;
-                    self.inner.counted.again(None);
-                    return None;
-                }
-            };
+        let status = match tokio::time::timeout_at(until, asked).await {
+            Ok(Ok(answered)) => return Some(Ok(answered)),
+            Ok(Err(status)) => status,
+            Err(_) => {
+                self.last = Failure::Late;
+                self.inner.counted.again(None);
+                return None;
+            }
+        };
         if status.code() == Code::Unauthenticated && !self.renewed {
             self.renewed = true;
             self.inner.counted.again(Some(&status));
@@ -359,7 +389,17 @@ impl<'a> Tries<'a> {
         };
         self.inner.counted.again(Some(&status));
         self.last = failure;
-        let wake = Instant::now() + self.back_off;
+        // The delay the store asks for, where it says one.
+        let delay = retry_delay(&status).unwrap_or(self.back_off);
+        let wake = Instant::now() + delay;
+        if status.code() == Code::ResourceExhausted {
+            let mut slowed = self
+                .inner
+                .slowed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *slowed = Some(slowed.map_or(wake, |slowed| slowed.max(wake)));
+        }
         if wake >= self.by {
             return Some(Err(Ended::Failed(self.last.clone())));
         }
@@ -367,6 +407,23 @@ impl<'a> Tries<'a> {
         self.back_off = (self.back_off * 2).min(self.inner.settings.most_back_off);
         None
     }
+}
+
+/// The delay a status's RetryInfo asks for, if it carries one.
+fn retry_delay(status: &Status) -> Option<Duration> {
+    use prost::Message;
+    let detailed = crate::google::rpc::Status::decode(status.details()).ok()?;
+    let info = detailed
+        .details
+        .iter()
+        .find(|detail| detail.type_url.ends_with("google.rpc.RetryInfo"))?;
+    let delay = crate::google::rpc::RetryInfo::decode(info.value.as_slice())
+        .ok()?
+        .retry_delay?;
+    Some(
+        Duration::from_secs(u64::try_from(delay.seconds).ok()?)
+            + Duration::from_nanos(u64::try_from(delay.nanos).ok()?),
+    )
 }
 
 /// `value` percent-encoded as a routing parameter's value, as Google's own
@@ -440,13 +497,22 @@ impl Inner {
         };
         let request = self.sendable(futures_util::stream::iter([first]), token.as_deref())?;
         let (mut client, _busy) = self.reads.take();
-        let mut answers = client.bidi_read_object(request).await?.into_inner();
+        // The first answer within first_byte, each after within stall.
+        let mut wait = self.settings.first_byte;
+        let mut answers = tokio::time::timeout(wait, client.bidi_read_object(request))
+            .await
+            .map_err(|_| Status::deadline_exceeded("no first answer in time"))??
+            .into_inner();
         let mut described = None;
         let mut got = 0usize;
         // A read of no range ends with the description.
         let mut ended = ranges_asked_none;
         while !(ended && described.is_some()) {
-            let Some(answer) = answers.message().await? else {
+            let answer = tokio::time::timeout(wait, answers.message())
+                .await
+                .map_err(|_| Status::deadline_exceeded("the read stream stalled"))??;
+            wait = self.settings.stall;
+            let Some(answer) = answer else {
                 return Err(Status::unavailable(
                     "the read stream ended before its range",
                 ));
@@ -502,8 +568,10 @@ impl Zonal {
             counted,
             bucket: format!("projects/_/buckets/{}", config.bucket),
             bearer: config.bearer,
+            in_flight: tokio::sync::Semaphore::new(config.settings.in_flight.max(1)),
             settings: config.settings,
             writes: streams::Writes::default(),
+            slowed: std::sync::Mutex::new(None),
         });
         // Idle write streams are closed, until the client is gone.
         let swept = Arc::downgrade(&inner);
