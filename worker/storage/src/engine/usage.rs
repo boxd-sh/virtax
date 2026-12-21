@@ -5,6 +5,7 @@ use std::path::Path;
 
 use super::cluster::DiskUsage;
 use super::engine::Engine;
+use super::store::escaped;
 
 struct FileSystem {
     size: u64,
@@ -53,11 +54,19 @@ impl Engine {
             .map(|layer| layer.unpushed())
             .sum();
         let here = allocated(&shared.layers_root) + allocated(&shared.memory_root);
+        let pushing = self.left_to_push();
+        let pinned: u64 = self
+            .pins
+            .pinned()
+            .iter()
+            .filter(|name| !pushing.contains(name))
+            .map(|name| allocated(&shared.layers_root.join(escaped(name.as_str()))))
+            .sum();
         DiskUsage {
             size: disk.size,
             used: disk.used,
             unpushed,
-            cached: here.saturating_sub(unpushed),
+            cached: here.saturating_sub(unpushed).saturating_sub(pinned) + self.unclaimed_bytes(),
         }
     }
 }

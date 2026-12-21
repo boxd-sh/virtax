@@ -3,6 +3,7 @@ import { noSuchCredential } from "./registry";
 import type { Api } from "../api";
 import type { Disk, DiskFrozen, DiskId, NoSuchDisk, NoSuchSecret, SecretRef } from "../types/model";
 import { read, until, write, type Ctx } from "./answer";
+import { pinning, spread } from "./pin";
 import { says } from "./seed";
 import { changed, describe, described, emit, id, later, matches, now, type World } from "./state";
 
@@ -118,6 +119,29 @@ export function diskArea(ctx: Ctx): Api["disk"] {
           if (!disk) return noSuchDisk(request.disk);
           return disk.ready || disk.failed ? disk : undefined;
         });
+      }),
+    pin: (request) =>
+      write(ctx, (world) => {
+        const disk = world.disks.find((each) => each.id === request.disk);
+        if (!disk) return noSuchDisk(request.disk);
+        if (!disk.ready) return { failure: "conflict" as const, reason: "it is still being made" as const, disk: disk.id };
+        const architecture = disk.architecture;
+        const pinned = pinning(world, architecture, disk.size, request.on, disk.pinned);
+        if ("failure" in pinned) return pinned;
+        disk.pinned = pinned;
+        changed(world, "disk", disk.id);
+        spread(world, architecture, () => world.disks.find((each) => each.id === disk.id)?.pinned, () => changed(world, "disk", disk.id));
+        return disk;
+      }),
+    unpin: (request) =>
+      write(ctx, (world) => {
+        const disk = world.disks.find((each) => each.id === request.disk);
+        if (!disk) return noSuchDisk(request.disk);
+        if (disk.pinned) {
+          delete disk.pinned;
+          changed(world, "disk", disk.id);
+        }
+        return disk;
       }),
     remove: (request) =>
       write(ctx, (world) => {

@@ -146,6 +146,8 @@ fn sizes(fresh: bool) -> wire::talk_answer::Said {
         store: "store-new".into(),
         fresh,
         answers_known_store: true,
+        keeps_pins: false,
+        lets_go: false,
     }))
 }
 

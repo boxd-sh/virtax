@@ -10,6 +10,8 @@ service Point {
   rpc Update(UpdateRequest) returns (virtax.machine.Point);
   rpc Ready(ReadyRequest) returns (virtax.machine.Point);
   rpc Remove(RemoveRequest) returns (RemoveAnswer);
+  rpc Pin(PinRequest) returns (virtax.machine.Point);
+  rpc Unpin(UnpinRequest) returns (virtax.machine.Point);
 }
 
 message GetRequest {
@@ -40,4 +42,15 @@ message RemoveRequest {
 
 message RemoveAnswer {
   string removed = 1;
+}
+
+message PinRequest {
+  string point = 1;
+  // The workers to keep it on; every worker of its architecture when none
+  // is given.
+  repeated string on = 2;
+}
+
+message UnpinRequest {
+  string point = 1;
 }

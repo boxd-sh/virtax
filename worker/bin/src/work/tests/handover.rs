@@ -26,7 +26,21 @@ pub(super) static CALLED_OFF: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// and the view each keeps while the cluster goes on without it.
 static HELD: Mutex<BTreeMap<PathBuf, (String, Arc<State>)>> = Mutex::new(BTreeMap::new());
 
+/// The views a test has lag behind the record, by peer path, without the
+/// worker being held up: each pass decides from it while the record, its
+/// places included, goes on.
+static LAGGING: Mutex<BTreeMap<PathBuf, Arc<State>>> = Mutex::new(BTreeMap::new());
+
 impl Peered {
+    /// Has worker-0's passes decide from the record as it is now, while the
+    /// record goes on: a pass that began before a change landed.
+    fn lag(&self) {
+        LAGGING
+            .lock()
+            .unwrap()
+            .insert(self.peer.clone(), self.local.state());
+    }
+
     /// Holds worker-0 up as a node whose build cannot follow: its view stays
     /// as it is now, while what it decides is still applied to the cluster.
     fn hold(&self, why: &str) {
@@ -45,7 +59,26 @@ impl Cluster for Peered {
         self.local.node()
     }
 
+    fn rules(&self) -> u32 {
+        self.local.rules()
+    }
+
+    fn held_here(
+        &self,
+        layer: &crate::state::AnyLayer,
+    ) -> Vec<(crate::names::PoolVolumeName, u64)> {
+        self.local.held_here(layer)
+    }
+
+    fn granted_to(&self, layer: &crate::state::AnyLayer) -> Vec<crate::state::Placed> {
+        self.local.granted_to(layer)
+    }
+
     fn state(&self) -> Arc<State> {
+        let lagging = LAGGING.lock().unwrap().get(&self.peer).cloned();
+        if let Some(view) = lagging {
+            return view;
+        }
         match self.held_view() {
             Some((_, view)) => view,
             None => self.local.state(),
@@ -249,6 +282,9 @@ pub(super) static LATE_COPIES: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new(
 
 /// What worker-1 was asked while machine `m` moved to it from worker-0.
 pub(super) struct Handed {
+    /// Whether worker-0 gave back a place after the switch (see the
+    /// "held-after-switch" machines).
+    pub(super) gave_back: bool,
     pub(super) comings: Vec<crate::proto::Coming>,
     /// How each expect said the machine is built.
     pub(super) expected: Vec<Option<vmm::AsBuilt>>,
@@ -528,11 +564,12 @@ pub(super) async fn hand_over_shaped(
         },
     )
     .await;
+    let peered = Arc::new(Peered {
+        local: local.clone(),
+        peer: peer_at,
+    });
     let worker = Worker::new(Parts {
-        cluster: Arc::new(Peered {
-            local: local.clone(),
-            peer: peer_at,
-        }),
+        cluster: peered.clone(),
         link: Link::open(link_at, local.clone()),
         memory: Arc::new(memory.clone()),
         processes: processes.clone(),
@@ -790,6 +827,71 @@ pub(super) async fn hand_over_shaped(
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
+    // Switched away at the ninth rules, then switched back here while a
+    // pass of this worker decides from a view from before: the record has
+    // the volume and its live layer's places here again (one granted to the
+    // layer since this worker's own switch), the view still has them on
+    // worker-1. This worker writes the layer: nothing of it is given back.
+    let gave_back = match name.contains("held-after-switch") {
+        false => false,
+        true => {
+            local.at_the_ninth_rules();
+            let volume = VolumeName::from(format!("{name}.root").as_str());
+            let live = local.state().volumes[&volume]
+                .live
+                .clone()
+                .expect("a live layer");
+            let placed = |at: u64, by: &str| crate::state::Placed {
+                on: "pool".into(),
+                at,
+                by: by.into(),
+            };
+            local
+                .change(|state| {
+                    let moved = state.volumes.get_mut(&volume).expect("the volume");
+                    moved.open = Some("worker-1".into());
+                    moved.held = Some("worker-1".into());
+                    state
+                        .layers
+                        .get_mut(&live)
+                        .expect("the live layer")
+                        .segments = vec![placed(14 * 64 * MIB, "worker-1")];
+                })
+                .unwrap();
+            peered.lag();
+            local
+                .change(|state| {
+                    let back = state.volumes.get_mut(&volume).expect("the volume");
+                    back.open = Some("worker-0".into());
+                    back.held = Some("worker-0".into());
+                    state
+                        .layers
+                        .get_mut(&live)
+                        .expect("the live layer")
+                        .segments = vec![
+                        placed(14 * 64 * MIB, "worker-0"),
+                        placed(15 * 64 * MIB, "worker-0"),
+                    ];
+                })
+                .unwrap();
+            for n in 0..20 {
+                want(
+                    &local,
+                    Want::Volume {
+                        volume: format!("{name}-look-{n}").as_str().into(),
+                        size: 64 * MIB,
+                        over: Vec::new(),
+                    },
+                )
+                .await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            LAGGING.lock().unwrap().clear();
+            local.registered().iter().any(|change| {
+                matches!(change, Change::GivenBack { layer: crate::state::AnyLayer::Disk(of), .. } if *of == live)
+            })
+        }
+    };
     let phases = processes
         .running
         .lock()
@@ -858,6 +960,7 @@ pub(super) async fn hand_over_shaped(
         steps,
         held: directory.path().join("held.json"),
         pauses,
+        gave_back,
     }
 }
 

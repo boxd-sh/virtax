@@ -36,7 +36,7 @@ fn writes_from_many_threads_at_once_are_appended_together_and_each_reads_back() 
     disk.read(0, &mut read).expect("a read");
     assert!(read == whole, "what many threads wrote at once reads back");
     settle(&engine);
-    engine.stop();
+    let _ = engine.stop();
     drop(disk);
     place
         .record

@@ -173,6 +173,23 @@ impl DiskState {
     }
 }
 
+fn pinned_on(pinned: Option<&virtax::Pinned>) -> Option<String> {
+    let pinned = pinned?;
+    if pinned.workers == 0 {
+        return Some(String::from("no worker of its architecture yet"));
+    }
+    let on = pinned.on.len();
+    let workers = pinned.workers;
+    let place = match u32::try_from(on) {
+        Ok(on) if on == workers && pinned.to.is_none() => String::from("on every worker"),
+        _ => format!("on {on} of {workers} workers"),
+    };
+    Some(match &pinned.waiting {
+        Some(waiting) => format!("{place}: {waiting}"),
+        None => place,
+    })
+}
+
 fn disk_item(disk: &virtax::Disk) -> View {
     let says = disk.says.as_ref();
     let command = says
@@ -201,6 +218,7 @@ fn disk_item(disk: &virtax::Disk) -> View {
         ("Failed", failed.into()),
         ("Doubtful", disk.doubtful.clone().into()),
         ("Waiting for", waiting.into()),
+        ("Pinned", pinned_on(disk.pinned.as_ref()).into()),
         ("Image", says.map(|says| says.image.clone()).into()),
         (
             "Architecture",
@@ -252,6 +270,7 @@ pub fn point_item(point: &virtax::Point) -> View {
         ("Ready", shown::yes(ready(point)).into()),
         ("Failed", failed.into()),
         ("Doubtful", point.doubtful.clone().into()),
+        ("Pinned", pinned_on(point.pinned.as_ref()).into()),
         ("Kind", point.shape.kind.as_str().into()),
         ("Architecture", point.needs.architecture.to_string().into()),
         (
@@ -538,6 +557,25 @@ pub struct DiskList {
 }
 
 #[derive(Args)]
+pub struct PinTo {
+    #[arg(
+        long,
+        value_name = "WORKER",
+        help = "a worker to keep it on; give it once for each. Every worker of its architecture when not given",
+        add = completion::thing(Thing::Node)
+    )]
+    on: Vec<String>,
+}
+
+#[derive(Args)]
+pub struct DiskPin {
+    #[arg(help = "the disk", add = completion::thing(Thing::Disk))]
+    id: String,
+    #[command(flatten)]
+    to: PinTo,
+}
+
+#[derive(Args)]
 pub struct DiskUpdate {
     #[arg(help = "the disk", add = completion::thing(Thing::Disk))]
     id: String,
@@ -563,6 +601,12 @@ pub enum Disk {
     List(DiskList),
     #[command(about = "Change a disk's name, labels or tags")]
     Update(DiskUpdate),
+    #[command(
+        about = "Keep all of a disk on every worker of its architecture, or on the workers named"
+    )]
+    Pin(DiskPin),
+    #[command(about = "Stop keeping a disk on every worker")]
+    Unpin(DiskId),
     #[command(about = "Wait until a disk is ready")]
     Wait(DiskId),
     #[command(about = "Remove a disk that no machine and no point has")]
@@ -624,6 +668,15 @@ impl Disk {
                 (disk, grown)
             }
             Self::Get(command) => (disks.get(command.id).await?, disk_item),
+            Self::Pin(command) => {
+                let pin = command
+                    .to
+                    .on
+                    .into_iter()
+                    .fold(client.disk(command.id).pin(), |pin, worker| pin.on(worker));
+                (pin.await?, disk_item)
+            }
+            Self::Unpin(command) => (client.disk(command.id).unpin().await?, disk_item),
             Self::Update(command) => {
                 let update = client.disk(command.id).update();
                 (redescribe!(update, &command.redescribe).await?, disk_item)
@@ -698,6 +751,14 @@ pub struct PointList {
 }
 
 #[derive(Args)]
+pub struct PointPin {
+    #[arg(help = "the point", add = completion::thing(Thing::Point))]
+    id: String,
+    #[command(flatten)]
+    to: PinTo,
+}
+
+#[derive(Args)]
 pub struct PointUpdate {
     #[arg(help = "the point", add = completion::thing(Thing::Point))]
     id: String,
@@ -713,6 +774,12 @@ pub enum Point {
     List(PointList),
     #[command(about = "Change a point's name, labels or tags")]
     Update(PointUpdate),
+    #[command(
+        about = "Keep all of a point on every worker of its architecture, or on the workers named"
+    )]
+    Pin(PointPin),
+    #[command(about = "Stop keeping a point on every worker")]
+    Unpin(PointId),
     #[command(
         about = "Wait until a point is ready, so that any worker can start a machine from it"
     )]
@@ -744,6 +811,19 @@ impl Point {
             Self::Update(command) => {
                 let update = client.point(command.id).update();
                 let point = redescribe!(update, &command.redescribe).await?;
+                out.answer(answer(&point), point_item(&point));
+            }
+            Self::Pin(command) => {
+                let point = command
+                    .to
+                    .on
+                    .into_iter()
+                    .fold(client.point(command.id).pin(), |pin, worker| pin.on(worker))
+                    .await?;
+                out.answer(answer(&point), point_item(&point));
+            }
+            Self::Unpin(command) => {
+                let point = client.point(command.id).unpin().await?;
                 out.answer(answer(&point), point_item(&point));
             }
             Self::Wait(command) => {

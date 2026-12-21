@@ -1060,6 +1060,11 @@ const FROM_THE_FIFTH_RULES: &[&str] = &[
     "disks_taken",
 ];
 
+/// Kinds written only from the ninth rules, which neither this test's
+/// cluster nor the raise to the fifth reaches: apply's pin tests and the
+/// keeper's tests write their rows.
+const FROM_THE_NINTH_RULES: &[&str] = &["pins_held"];
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_every_held_kind() {
     tokio::time::timeout(std::time::Duration::from_secs(120), async {
@@ -1179,6 +1184,9 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
         virtax_cluster::rules::fifth::raised(&mut raised);
         let written_raised = raised.encode();
         for held in virtax_cluster::proto::HELD_FIELDS {
+            if FROM_THE_NINTH_RULES.contains(held) {
+                continue;
+            }
             let number = virtax_cluster::proto::STATE_FIELDS
                 .iter()
                 .find(|(name, _)| name == held)

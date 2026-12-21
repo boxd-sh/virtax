@@ -1,6 +1,8 @@
 #!/bin/bash
 # Tests installer/try/hosts-proof on this computer, against no host: the scripts it sends a host (the take-down, the
-# pool, the looks) are valid shell; the looks run here (they only read) and two looks in a row are judged the same;
+# pool, the looks) are valid shell; the take-down leaves a runner's own units and those there before; a look that
+# cannot be taken fails in words and is not judged; a plugged net's tap is looked for where its machine is now, and
+# its pages fetched in to its address and out from it; the looks run here (they only read) and two looks in a row are judged the same;
 # a refusal is told from an answer and from other words; the polls' count and longest gap; move-judge's counts and
 # held figures read from its lines. Needs a release's directory for the tool to start (its virtax-install and vx).
 #
@@ -29,6 +31,12 @@ HOSTS_PROOF_LIBRARY=1 . "$(dirname "$0")/hosts-proof" single "$here/proof.env" >
 down_script 0 192.0.2.41 eth0 >"$here/down.sh"
 check "the take-down is valid shell" "bash -n '$here/down.sh'"
 check "the take-down puts forwarding back when it was off" "grep -q 'forward_before=0' '$here/down.sh'"
+down_script 0 '' eth0 "virtax-nightly-other.service virtax-old.service" >"$here/down-kept.sh"
+check "the take-down that keeps units is valid shell" "bash -n '$here/down-kept.sh'"
+ours_line=$(grep '^ours()' "$here/down-kept.sh")
+kept_line=$(grep '^forward_before=' "$here/down-kept.sh")
+check "the take-down leaves a runner's own units (virtax-nightly-*) and those there before, and takes virtax-install's" "bash -c \"\$kept_line; \$ours_line; ! ours virtax-nightly-end.timer && ! ours virtax-nightly-end.service && ! ours virtax-old.service && ours virtax-worker.service && ours virtax-proof-release.service\""
+check "the take-down removes unit files one by one, only its own" "grep -qF 'ours \"\${f%.d}\" && sudo rm -rf \"\$f\"' '$here/down-kept.sh' && ! grep -q 'rm -rf virtax\*.service' '$here/down-kept.sh'"
 on_script() { cat >"$here/pool.sh"; }
 pool_up ARM_B /dev/nvme9n9 00000000-0000-4000-8000-000000000001
 check "the pool's setup is valid shell" "bash -n '$here/pool.sh'"
@@ -86,20 +94,29 @@ check "and the take-down reads them so" "down_script 0 '' eth0 | grep -qF \"awk 
 check "the x86-64 parts make x1 alone, using mixed's own a1" "[ \$(declare -f cross_architecture | grep -c 'new_machine') = 1 ] && ! declare -f cross_architecture | grep -q 'a1=\\\$(new_machine'"
 # A net plugged into a running machine: the worker's tap for its address must be a tap more on the host. The
 # stand-ins keep their state in files: the tool asks them inside $(...).
+# PLUG_ON is the worker m1 is on when it is plugged; PLUG_OUT says whether m1's fetch out from eth1's address answers
+# (what is sent unbound leaves through eth0 and never does).
 plug_net_with() {
     echo "$1" >"$here/taps"
     echo "$2" >"$here/taps-plugged"
     touch "$here/tap-there"
-    vxq() { [ "$2" = unplug ] && rm -f "$here/tap-there"; return 0; }
+    : >"$here/asked"
+    vxq() {
+        [ "$2" = unplug ] && rm -f "$here/tap-there"
+        [ "$1 $2 $3" = "--json machine get" ] && echo "{\"on\": \"${PLUG_ON:-}\", \"name\": \"$4\"}"
+        return 0
+    }
     until_in() { return 0; }
     address_of() { [ "$2" = eth1 ] && echo 10.64.0.9 || echo 10.64.0.4; }
     in_m() {
         case "$2" in
-        *wget*) echo "page of " ;;
+        *"nc -s 10.64.0.9"*) [ "${PLUG_OUT:-yes}" = yes ] && echo "page of $1" | sed 's/m1$/m3/' ;;
+        *wget*) echo "page of m1" ;;
         *ping*) [ -e "$here/tap-there" ] ;;
         esac
     }
     on() {
+        echo "$1" >>"$here/asked"
         case "$2" in
         *"grep -c virtax-x"*) cat "$here/taps"; cp "$here/taps-plugged" "$here/taps" ;;
         *journalctl*) echo virtax-x0000a ;;
@@ -113,7 +130,29 @@ plug_net_with 2 3
 check "a plug that raises a tap passes" "[ \$failures = 0 ]"
 plug_net_with 2 2
 check "a plug that raises no tap fails" "[ \$failures = 1 ]"
+PLUG_ON=worker-arm-b plug_net_with 2 3
+check "the plugged net's tap is looked for on the worker m1 is on now (a wake may have carried it)" "[ \$failures = 0 ] && [ \"\$(sort -u '$here/asked')\" = ARM_B ]"
+PLUG_ON=worker-elsewhere plug_net_with 2 3
+check "a worker of no host given falls back to the host the stage names" "[ \"\$(sort -u '$here/asked')\" = SINGLE ]"
+PLUG_OUT=no plug_net_with 2 3
+check "a page not fetched out from the plugged net's address fails" "[ \$failures = 1 ]"
+check "the fetch out is sent from eth1's address, not unbound" "declare -f prove_plug_net | grep -q 'nc -s \$e1' && ! declare -f prove_plug_net | grep -q 'in_m \"\$m1\" \"wget'"
 unset -f vxq until_in address_of in_m on
+
+# A host that cannot be looked at: the look waits PROOF_SSH_WAIT, then fails in words, and leaves no look to judge;
+# the take-down then leaves forwarding as it is.
+on_script() { cat >/dev/null; echo "ssh: connect to host: Connection refused" >&2; return 255; }
+failures=0
+PROOF_SSH_WAIT=0 look ARM_B before >/dev/null 2>&1
+check "a before-look that cannot be taken fails, in words" "[ \$failures = 1 ] && grep -q 'ARM_B cannot be looked at (before-look) in 0 s: ssh: connect to host: Connection refused' '$run/failed'"
+judge_look ARM_B >/dev/null 2>&1
+check "and with no before-look the after-look is not judged against nothing" "[ \$failures = 2 ] && grep -q 'ARM_B has no before-look to be judged against' '$run/failed'"
+on_script() { cat >"$here/down-nolook.sh"; }
+second() { :; }
+card() { echo eth0; }
+take_down ARM_B >/dev/null
+check "and the take-down leaves forwarding as it is" "grep -q '^forward_before= ' '$here/down-nolook.sh'"
+unset -f on_script second card
 failures=0
 refused "worker-a is arm64" sh -c 'echo "error: no worker has room"; echo "  why: worker-a is arm64 and the machine is x86-64"; exit 5' >/dev/null
 check "a refusal in the words asked passes" "[ \$failures = 0 ]"

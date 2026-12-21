@@ -495,7 +495,7 @@ fn write_a_golden_pool() {
         .keep_state(&PointId::from(POINT), &state())
         .expect("the state is kept");
     assert!(engine.settle(Duration::from_secs(60)), "the engine settles");
-    engine.stop();
+    let _ = engine.stop();
     drop(disk);
     drop(engine);
     std::fs::create_dir_all(&out).expect("the golden directory");
@@ -597,5 +597,5 @@ fn reads_back(golden: &Path) {
         kept == state(),
         "{named}: the point's state comes back other bytes"
     );
-    engine.stop();
+    let _ = engine.stop();
 }

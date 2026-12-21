@@ -698,8 +698,7 @@ impl Engine {
             drop(opening);
             tracing::info!(%volume, "a volume to be given up is not warm here: it is given up already");
             self.forget_held_strays_of(volume);
-            self.shared
-                .tell(super::super::cluster::Told::Dropped(volume.clone()));
+            self.tell_dropped(volume)?;
             return Ok(());
         };
         self.forget_held_strays_of(volume);
@@ -731,8 +730,9 @@ impl Engine {
         self.give_up_unused(&frozen)?;
         self.whole_again_before_letting_go(volume, &frozen);
         tracing::info!(%volume, "a volume another worker has now is let go here, its live layer still live");
-        self.shared
-            .tell(super::super::cluster::Told::Dropped(volume.clone()));
+        // As a drop: told only once none of its layers' give-backs is kept
+        // for a put on its way (see `Engine::tell_dropped`).
+        self.tell_dropped(volume)?;
         Ok(())
     }
 

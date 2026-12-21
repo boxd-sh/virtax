@@ -352,7 +352,9 @@ fn whole(value: &Value) -> Option<u64> {
 fn detail(name: &str, value: &Value) -> Option<String> {
     match (name, value) {
         (_, Value::Null) => None,
-        ("size" | "memory", value) if whole(value).is_some() => whole(value).map(shown::bytes),
+        ("size" | "memory" | "lacks", value) if whole(value).is_some() => {
+            whole(value).map(shown::bytes)
+        }
         ("cpus", value) if whole(value).is_some() => whole(value).map(shown::processors),
         (_, Value::String(value)) => Some(value.clone()),
         (_, Value::Bool(value)) => Some(if *value { "yes" } else { "no" }.to_owned()),

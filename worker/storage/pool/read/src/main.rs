@@ -109,6 +109,15 @@ enum Command {
         #[command(flatten)]
         layer: LayerArgs,
     },
+    /// Replays the layer's log from where its map was taken, over the saved
+    /// segments: every batch by the layer's tag, the next sequence and each
+    /// data entry's checksum, as its storage server replays it. Says where it
+    /// ended and why; from a checkpoint slot, also whether it reached the
+    /// other slot's next batch.
+    Replay {
+        #[command(flatten)]
+        layer: LayerArgs,
+    },
     /// Says where each range of `len` bytes from `offset` of the layer's disk is:
     /// its log position and segment, zeros, or below the layer.
     Where {
@@ -493,6 +502,42 @@ fn list_segments(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+fn replay(args: &LayerArgs) -> Result<()> {
+    let read = args.open()?;
+    let replayed = read.replay()?;
+    println!(
+        "layer {}: replayed from log {} (batch {}): {} batches, to log {} (next batch {})",
+        read.name, replayed.from, replayed.from_seq, replayed.batches, replayed.at, replayed.seq,
+    );
+    for (at, why) in &replayed.stopped {
+        println!(
+            "  no batch {} of the layer at log {at} (segment {}, {} into it): {why:?}",
+            replayed.seq,
+            at / read.segment,
+            at % read.segment
+        );
+    }
+    let Some(slot) = args.checkpoint else {
+        return Ok(());
+    };
+    let other = 1 - slot;
+    match layer::Layer::open(&args.dir, &args.layer, layer::MapFrom::Checkpoint(other)) {
+        Ok(other_read) => {
+            let wanted = other_read.map.next_seq;
+            println!(
+                "  checkpoint slot {other} names log {} (next batch {wanted}): {}",
+                other_read.map.log_end,
+                match replayed.seq >= wanted {
+                    true => "reached",
+                    false => "NOT reached",
+                }
+            );
+        }
+        Err(error) => println!("  checkpoint slot {other} is not read: {error:#}"),
+    }
+    Ok(())
+}
+
 fn show_map(args: &LayerArgs) -> Result<()> {
     let read = args.open()?;
     let map = &read.map;
@@ -611,6 +656,7 @@ fn main() -> Result<()> {
         Command::Headers { out, segment } => headers(&cli, out, *segment),
         Command::Segments { dir } => list_segments(dir),
         Command::Map { layer } => show_map(layer),
+        Command::Replay { layer } => replay(layer),
         Command::Where { layer, offset, len } => show_where(layer, *offset, *len),
         Command::Read {
             layer,

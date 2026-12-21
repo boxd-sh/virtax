@@ -170,6 +170,8 @@ pub struct Extent {
 
 #[derive(Debug)]
 pub struct Map {
+    /// The layer's tag: every batch of its log carries it.
+    pub tag: u64,
     pub log_end: u64,
     pub next_seq: u64,
     pub extents: Vec<Extent>,
@@ -270,6 +272,7 @@ impl Layer {
         let mut head = vec![0u8; BLOCK as usize];
         stream(&parts, 0, &mut head)?;
         sealed(&head, b"VXMP").map_err(|why| anyhow::anyhow!("{name}'s map header: {why:?}"))?;
+        let tag = u64_at(&head, 8);
         let log_end = u64_at(&head, 16);
         let next_seq = u64_at(&head, 24);
         let count = usize::try_from(u64_at(&head, 32))?;
@@ -300,6 +303,7 @@ impl Layer {
         Ok(Self {
             name: name.to_owned(),
             map: Map {
+                tag,
                 log_end,
                 next_seq,
                 extents,
@@ -399,6 +403,161 @@ impl Layer {
             }
         }
         Ok((out, below))
+    }
+}
+
+/// Why a replay of a layer's log found no batch of the layer at a place.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NoBatch {
+    /// The segment of the log there is not saved.
+    NotSaved(u32),
+    /// The block there is no batch descriptor, and why.
+    NotADescriptor(String),
+    /// A descriptor of another layer (its tag).
+    OtherTag(u64),
+    /// A descriptor of this layer, of another batch (its sequence).
+    OtherSequence(u64),
+    /// A descriptor whose batch would run past the segment's end.
+    PastTheSegment,
+    /// A batch whose data entry `entry` does not match its checksum.
+    Torn { entry: usize },
+}
+
+/// Where a replay of a layer's log began and ended, and what stopped it.
+#[derive(Debug)]
+pub struct Replayed {
+    pub from: u64,
+    pub from_seq: u64,
+    pub at: u64,
+    pub seq: u64,
+    pub batches: u64,
+    /// Where it found no batch of the layer, and why: at its end, and at
+    /// the first batch of the next segment, as a writer goes on there when
+    /// a batch does not fit what is left of a segment.
+    pub stopped: Vec<(u64, NoBatch)>,
+}
+
+const DESCRIPTOR_ENTRIES_AT: usize = 32;
+const DESCRIPTOR_ENTRY_BYTES: usize = 24;
+
+impl Layer {
+    /// The batch of the layer's log at `at`, if it is batch `seq` and reads
+    /// back whole: its length in the log, or why it is none. As the storage
+    /// server's own replay reads it (`Replay::batch` in the engine).
+    fn batch_at(&self, at: u64, seq: u64) -> Result<std::result::Result<u64, NoBatch>> {
+        let ordinal = u32::try_from(at / self.segment)?;
+        if !self.logs.contains_key(&ordinal) {
+            return Ok(Err(NoBatch::NotSaved(ordinal)));
+        }
+        let mut block = vec![0u8; BLOCK as usize];
+        self.log_read(at, &mut block)?;
+        if let Err(why) = sealed(&block, b"VXLB") {
+            return Ok(Err(NoBatch::NotADescriptor(format!("{why:?}"))));
+        }
+        let count = usize::from(u16_at(&block, 6));
+        let tag = u64_at(&block, 8);
+        let found = u64_at(&block, 16);
+        let payload_blocks = u64::from(u32_at(&block, 24));
+        if DESCRIPTOR_ENTRIES_AT + count * DESCRIPTOR_ENTRY_BYTES > CRC_AT {
+            return Ok(Err(NoBatch::NotADescriptor(format!("{count} entries"))));
+        }
+        let mut entries = Vec::with_capacity(count);
+        let mut data_sectors = 0u64;
+        for index in 0..count {
+            let entry = DESCRIPTOR_ENTRIES_AT + index * DESCRIPTOR_ENTRY_BYTES;
+            let sectors = u64::from(u32_at(&block, entry + 8));
+            match block[entry + 12] {
+                1 => {
+                    data_sectors += sectors;
+                    entries.push(Some((sectors, u32_at(&block, entry + 16))));
+                }
+                2 => entries.push(None),
+                other => {
+                    return Ok(Err(NoBatch::NotADescriptor(format!(
+                        "an entry of unknown kind {other}"
+                    ))));
+                }
+            }
+        }
+        if (data_sectors * SECTOR).div_ceil(BLOCK) != payload_blocks {
+            return Ok(Err(NoBatch::NotADescriptor(
+                "its payload does not match its entries".to_owned(),
+            )));
+        }
+        if tag != self.map.tag {
+            return Ok(Err(NoBatch::OtherTag(tag)));
+        }
+        if found != seq {
+            return Ok(Err(NoBatch::OtherSequence(found)));
+        }
+        let bytes = BLOCK * (1 + payload_blocks);
+        if at % self.segment + bytes > self.segment {
+            return Ok(Err(NoBatch::PastTheSegment));
+        }
+        let mut payload = vec![0u8; usize::try_from(payload_blocks * BLOCK)?];
+        self.log_read(at + BLOCK, &mut payload)?;
+        let mut offset = 0usize;
+        for (index, entry) in entries.iter().enumerate() {
+            if let Some((sectors, crc)) = entry {
+                let len = usize::try_from(sectors * SECTOR)?;
+                if crc32c::crc32c(&payload[offset..offset + len]) != *crc {
+                    return Ok(Err(NoBatch::Torn { entry: index }));
+                }
+                offset += len;
+            }
+        }
+        Ok(Ok(bytes))
+    }
+
+    /// Replays the layer's log from where its map was taken (`log_end`,
+    /// batch `next_seq`) over the saved segments, every batch checked for
+    /// the layer's tag, the next sequence and every data entry's checksum,
+    /// up to where a writer stopped: a place with no batch of the layer
+    /// there and none at the next segment's first batch either. As the
+    /// storage server's own replay goes (`Replay::through_end`).
+    pub fn replay(&self) -> Result<Replayed> {
+        let segment = self.segment;
+        let (mut at, mut seq) = (self.map.log_end, self.map.next_seq);
+        let (from, from_seq) = (at, seq);
+        let mut batches = 0u64;
+        let mut ends: BTreeMap<u64, u64> = BTreeMap::new();
+        let mut stopped: Vec<(u64, NoBatch)> = Vec::new();
+        let mut turned = false;
+        loop {
+            match self.batch_at(at, seq)? {
+                Ok(bytes) => {
+                    at += bytes;
+                    seq += 1;
+                    batches += 1;
+                    if at.is_multiple_of(segment) {
+                        ends.insert((at - 1) / segment, at);
+                        at += BLOCK;
+                    }
+                    turned = false;
+                    stopped.clear();
+                }
+                Err(why) if turned => {
+                    stopped.push((at, why));
+                    at = ends.remove(&(at / segment - 1)).unwrap_or(at);
+                    break;
+                }
+                Err(why) => {
+                    stopped.push((at, why));
+                    let ordinal = at / segment;
+                    ends.insert(ordinal, at);
+                    at = (ordinal + 1) * segment + BLOCK;
+                    turned = true;
+                }
+            }
+        }
+        Ok(Replayed {
+            from,
+            from_seq,
+            at,
+            seq,
+            batches,
+            stopped,
+        })
     }
 }
 
@@ -550,5 +709,151 @@ mod tests {
             &map,
         );
         assert!(Layer::open(dir.path(), "lyr_test", MapFrom::Whole).is_err());
+    }
+
+    const TAG: u64 = 0x7a6;
+
+    /// A batch of the log as the storage server writes it: its descriptor
+    /// block, then its data, each data entry with its checksum.
+    fn batch(tag: u64, seq: u64, data: &[Vec<u8>]) -> Vec<u8> {
+        let mut block = vec![0u8; BLOCK as usize];
+        block[..4].copy_from_slice(b"VXLB");
+        block[4..6].copy_from_slice(&VERSION.to_le_bytes());
+        block[6..8].copy_from_slice(&(data.len() as u16).to_le_bytes());
+        block[8..16].copy_from_slice(&tag.to_le_bytes());
+        block[16..24].copy_from_slice(&seq.to_le_bytes());
+        let total: usize = data.iter().map(Vec::len).sum();
+        let blocks = (total as u64).div_ceil(BLOCK) as u32;
+        block[24..28].copy_from_slice(&blocks.to_le_bytes());
+        for (index, part) in data.iter().enumerate() {
+            let at = DESCRIPTOR_ENTRIES_AT + index * DESCRIPTOR_ENTRY_BYTES;
+            block[at..at + 8].copy_from_slice(&(index as u64 * 64).to_le_bytes());
+            block[at + 8..at + 12]
+                .copy_from_slice(&((part.len() as u64 / SECTOR) as u32).to_le_bytes());
+            block[at + 12] = 1;
+            block[at + 16..at + 20].copy_from_slice(&crc32c::crc32c(part).to_le_bytes());
+        }
+        let mut out = sealed_block(block);
+        for part in data {
+            out.extend_from_slice(part);
+        }
+        out.resize((BLOCK as usize) * (1 + blocks as usize), 0);
+        out
+    }
+
+    /// A saved segment of `layer`'s log, `ordinal`, holding `parts` at their
+    /// offsets within it.
+    fn log_segment(dir: &Path, name: &str, ordinal: u32, layer: &str, parts: &[(u64, Vec<u8>)]) {
+        let mut file = segment_header(1, ordinal, layer);
+        file.resize(SEG as usize, 0);
+        for (at, bytes) in parts {
+            file[*at as usize..*at as usize + bytes.len()].copy_from_slice(bytes);
+        }
+        fs::write(dir.join(name), file).expect("written");
+    }
+
+    /// Checkpoint slot 0 of `layer`: an empty map taken at `log_end`, its
+    /// next batch `next_seq`.
+    fn checkpoint(dir: &Path, layer: &str, log_end: u64, next_seq: u64) {
+        let mut head = vec![0u8; BLOCK as usize];
+        head[..4].copy_from_slice(b"VXMP");
+        head[4..6].copy_from_slice(&VERSION.to_le_bytes());
+        head[8..16].copy_from_slice(&TAG.to_le_bytes());
+        head[16..24].copy_from_slice(&log_end.to_le_bytes());
+        head[24..32].copy_from_slice(&next_seq.to_le_bytes());
+        head[40..44].copy_from_slice(&crc32c::crc32c(&[]).to_le_bytes());
+        let mut file = segment_header(5, 0, layer);
+        file.resize(SEG as usize, 0);
+        let stream = sealed_block(head);
+        file[BLOCK as usize..2 * BLOCK as usize].copy_from_slice(&stream);
+        fs::write(dir.join("storage-1-512"), file).expect("written");
+    }
+
+    /// Three batches from the checkpoint: two in segment 2, the third at the
+    /// first batch of segment 3 (as a batch goes on there when it does not
+    /// fit what is left of segment 2).
+    fn three_batches(dir: &Path, layer: &str, second: Vec<u8>) {
+        let one = batch(TAG, 9, &[vec![1u8; 4096]]);
+        let at_two = BLOCK + one.len() as u64;
+        log_segment(
+            dir,
+            "storage-1-0",
+            2,
+            layer,
+            &[(BLOCK, one), (at_two, second)],
+        );
+        log_segment(
+            dir,
+            "storage-2-0",
+            3,
+            layer,
+            &[(BLOCK, batch(TAG, 11, &[vec![3u8; 1024], vec![4u8; 512]]))],
+        );
+        checkpoint(dir, layer, 2 * SEG + BLOCK, 9);
+    }
+
+    #[test]
+    fn a_layer_s_log_replays_from_its_checkpoint_through_every_batch() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let layer = "lyr_test";
+        three_batches(dir.path(), layer, batch(TAG, 10, &[vec![2u8; 8192]]));
+        let read = Layer::open(dir.path(), layer, MapFrom::Checkpoint(0)).expect("opened");
+        let replayed = read.replay().expect("replayed");
+        assert_eq!((replayed.from, replayed.from_seq), (2 * SEG + BLOCK, 9));
+        assert_eq!(replayed.batches, 3, "{replayed:?}");
+        assert_eq!(replayed.seq, 12);
+        assert_eq!(
+            replayed.at,
+            3 * SEG + BLOCK + 2 * BLOCK,
+            "after the third batch"
+        );
+        assert_eq!(
+            replayed.stopped,
+            vec![
+                (
+                    3 * SEG + 3 * BLOCK,
+                    NoBatch::NotADescriptor("Checksum".to_owned())
+                ),
+                (4 * SEG + BLOCK, NoBatch::NotSaved(4)),
+            ],
+            "it ends where no batch follows in the segment nor at the next one's first"
+        );
+    }
+
+    #[test]
+    fn a_batch_of_another_layer_stops_the_replay_and_is_named() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let layer = "lyr_test";
+        three_batches(dir.path(), layer, batch(TAG + 1, 10, &[vec![2u8; 8192]]));
+        let replayed = Layer::open(dir.path(), layer, MapFrom::Checkpoint(0))
+            .expect("opened")
+            .replay()
+            .expect("replayed");
+        assert_eq!(replayed.batches, 1, "only the first batch is the layer's");
+        assert_eq!(replayed.seq, 10);
+        assert_eq!(
+            replayed.stopped.first(),
+            Some(&(2 * SEG + 3 * BLOCK, NoBatch::OtherTag(TAG + 1))),
+            "{replayed:?}"
+        );
+    }
+
+    #[test]
+    fn a_batch_whose_data_does_not_match_its_checksum_is_torn() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let layer = "lyr_test";
+        let mut second = batch(TAG, 10, &[vec![2u8; 8192]]);
+        second[BLOCK as usize + 100] ^= 1;
+        three_batches(dir.path(), layer, second);
+        let replayed = Layer::open(dir.path(), layer, MapFrom::Checkpoint(0))
+            .expect("opened")
+            .replay()
+            .expect("replayed");
+        assert_eq!(replayed.batches, 1);
+        assert_eq!(
+            replayed.stopped.first(),
+            Some(&(2 * SEG + 3 * BLOCK, NoBatch::Torn { entry: 0 })),
+            "{replayed:?}"
+        );
     }
 }

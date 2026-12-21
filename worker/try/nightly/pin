@@ -1,0 +1,1088 @@
+#!/usr/bin/env python3
+"""The nightly's pin stage: a disk and a point kept whole on workers' own disks, and what that buys.
+
+It runs two ways from this one script:
+  as a nightly stage against staging (vx on the control host, the workers reached by their names over ssh);
+  by hand against any cluster, when VIRTAX_API is set: vx here (VX, or vx on PATH) with VIRTAX_API and
+  VIRTAX_API_KEY from the environment. The workers' hosts are reached over ssh only when given: PIN_SSH, words
+  NODE=DEST (DEST as ssh takes it; PIN_SSH_KEY a key file for them), or the runner's file (--aws FILE, aws.py's
+  shape), a host taken for the member whose address is its private or public one. A worker not reached has its
+  counts said as not read.
+Nothing assumes staging's names, its two workers or one architecture: the workers, alive, serving and included,
+and their architectures (none said counts as x86-64) come from `vx node list`; the stage works on the
+architecture with the most of them (x86-64 on a tie), and uses another only for a refusal.
+
+Two proofs that a pin reads nothing from the pool, each standing alone:
+  the storage server's own counts, read from its log: a line per volume and layer ("chunks volume=V layer=L
+  fetched=N found=M pool_bytes=B", said every 10 s and when the volume is let go of), and a line per layer of
+  memory brought ("a layer of memory was brought ... from=" this worker's disk or the pool). A point's state is
+  said "brought from the pool" whether a pin kept it or not, so it is not counted;
+  by hand only, and only when PIN_SSH names the hosts (hosts the caller owns), the pool out of reach: for the
+  seconds of a start or a wake the worker's host rejects its own outgoing TCP to the pool's port (PIN_BLOCK_PORT,
+  443 for a bucket pool; iptables and ip6tables OUTPUT, REJECT with a reset, the cluster's own nodes' addresses let
+  through). A timer on the host that lifts it is armed first, at BLOCK_MOST (60) seconds; the stage lifts it
+  itself in a finally as soon as it is done. After each block, 16 MiB written and synced in the machine reads back
+  the same with its caches dropped, and the worker's log says no fence since the block began. It is never done
+  against staging, whose pool the owner's machines use.
+
+1. A pinned image disk. A disk of IMAGE_PINNED pinned with no worker named (every worker of its architecture);
+   pin_whole_seconds until every one says it whole (in pinned.on), and pin_whole_mib, the most any of them said its
+   used disk grew meanwhile (a worker says per layer whole or what it lacks, never bytes). A machine from a copy of
+   it started on one of them (start_pinned_seconds, the create until the guest answers), beside one from a copy of
+   a disk of IMAGE_UNPINNED, not pinned, on the same worker (start_unpinned_seconds); pinned must not be slower
+   (STARTS_SLACK, STARTS_GRACE). A checksum of the image's files is taken in the pinned machine. Once both stopped,
+   the pinned copy's layers fetched nothing from the pool (start_pinned_fetched_mib, start_unpinned_fetched_mib).
+1b. By hand with PIN_SSH: with the pool out of reach, a machine from a copy of the pinned disk starts on a worker
+   that has not run it, its checksum the one taken before (start_pool_out_of_reach_seconds); if it does not, what
+   the storage server said meanwhile is in the notes, a finding about the pin. The control: a machine from a copy
+   of the disk not pinned, on a worker that has not run it, does not answer within CONTROL_SECONDS (20) under the
+   same block, and answers once it is lifted (control_after_block_seconds).
+2. A pinned point. Two machines of IMAGE_UNPINNED on one worker each fill a tmpfs with PATTERN_MIB MiB of a known
+   pattern; a point of each is taken, and one of them is pinned with no worker named (point_pin_whole_seconds).
+   A machine from each point on another worker of the architecture (wake_pinned_seconds, wake_unpinned_seconds):
+   the pattern read back, no MiB wrong (pattern_mib_wrong); the pinned one's memory brought from this worker's
+   disk, none from the pool, and its copy's layers fetched nothing (wake_pinned_fetched_mib,
+   wake_unpinned_fetched_mib: memory from the pool and disk chunks). By hand with PIN_SSH, a third machine from the
+   pinned point wakes with the pool out of reach, its pattern right (wake_pool_out_of_reach_seconds). Needs two
+   workers of the architecture; else it is said and not run.
+3. Placement prefers the pin: the image disk pinned again, to one named worker (the one with the most memory
+   given, so that nothing but the pin would pick it), whole there, then a machine from a copy of it with no worker
+   named lands on that worker (placed_seconds). Needs two workers.
+4. The copies outlive a restart of the worker's program, only on a worker every machine on (or moving to) which is
+   the run's own, as the `last` stage judges it: none of anyone else, none labelled virtax.beside=yes; and only
+   where the worker's host is reached. The worker's program is restarted (virtax-worker-NAME on staging,
+   virtax-worker on an installed host); its storage server runs on. The pins are whole there again
+   (repin_seconds), and repin_fetched_mib counts the bytes of the copies of memory and states (pinned-memory/,
+   pinned-states/ beside the storage server's memory, on the worker's own disk) that are new or were written again
+   across it. Otherwise it is skipped, saying why.
+4b. By hand with PIN_SSH, on that worker with no machine on it: its storage server (virtax-storage) is restarted;
+   the pins are whole there again from what they kept (storage_repin_seconds, storage_repin_fetched_mib, as
+   above), then a machine from a copy of the pinned disk starts with the pool out of reach, its checksum right
+   (start_after_storage_restart_seconds).
+5. Unpin gives the room back: both unpinned; the workers that kept the point's memory say their used disk fell by
+   about the copy's size (unpin_freed_mib, the median fall; the copy's size from the storage server's "a pinned
+   layer of memory is whole on this worker" line where it is read); a disk layer unpinned stays as cache, as the
+   spec says. The disk and the point still work: a machine from a copy of each, the pattern right.
+6. The refusals, in the spec's words, each answered at once with the pin unchanged: a worker of no such name (no
+   such node), a node that is not a worker (the node is not a worker), and a worker of another architecture (the
+   worker is of another architecture than what is pinned) where the cluster has one. Not staged: a pin below the
+   agreed rules (vx shows no rules to judge from) and NoRoomToPin (only more than a worker's whole disk, written
+   to the pool first, asks it).
+
+Whatever it did, it lifts any block, unpins what it pinned, then removes what it made (by id, then by the run's
+label). It never pins, moves, stops or removes what it did not make.
+
+Figures: pin_whole_seconds, pin_whole_mib, start_pinned_seconds, start_unpinned_seconds, start_pinned_fetched_mib,
+start_unpinned_fetched_mib, point_pin_whole_seconds, wake_pinned_seconds, wake_unpinned_seconds,
+wake_pinned_fetched_mib, wake_unpinned_fetched_mib, pattern_mib_wrong, placed_seconds, repin_seconds,
+repin_fetched_mib, unpin_freed_mib; by hand with PIN_SSH, start_pool_out_of_reach_seconds,
+control_after_block_seconds, wake_pool_out_of_reach_seconds, storage_repin_seconds, storage_repin_fetched_mib,
+start_after_storage_restart_seconds, block_seconds_most.
+
+    pin --out DIR --budget SECONDS --run RUN [--aws FILE]
+    pin --cleanup --run RUN [--aws FILE]
+"""
+
+import hashlib
+import json
+import os
+import re
+import shlex
+import statistics
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import nightly  # noqa: E402
+
+IMAGE_PINNED = os.environ.get("PIN_IMAGE", "docker.io/library/alpine:3.19")
+IMAGE_UNPINNED = os.environ.get("PIN_IMAGE_UNPINNED", "docker.io/library/alpine:3.18")
+PATTERN_MIB = 256
+MIB = 1 << 20
+WAIT = 600
+WHOLE_WAIT = int(os.environ.get("PIN_WHOLE_WAIT", "600"))
+POLL = float(os.environ.get("PIN_POLL", "1"))
+SAID_EVERY = float(os.environ.get("PIN_SAID_EVERY", "12"))
+# Pinned is not slower: at most 20 % and half a second more than not pinned, for the noise of one start.
+STARTS_SLACK = 1.2
+STARTS_GRACE = 0.5
+IDLE = ["--", "sh", "-c", "while true; do sleep 3600; done"]
+HAND = bool(os.environ.get("VIRTAX_API"))
+VX = os.environ.get("VX", "vx")
+SSH_PROGRAM = os.environ.get("PIN_SSH_PROGRAM", "ssh")
+BLOCK_PORT = int(os.environ.get("PIN_BLOCK_PORT", "443"))
+# A block stands 60 s at most; a test may make that shorter, never longer.
+BLOCK_MOST = min(60, int(os.environ.get("PIN_BLOCK_MOST", "60")))
+CONTROL_SECONDS = int(os.environ.get("PIN_CONTROL_SECONDS", "20"))
+BLOCK_TAG = "virtax-pin-block"
+REFUSED = {
+    "NoSuchNode": "no such node",
+    "NotWorker": "the node is not a worker",
+    "WorkerOtherArchitecture": "the worker is of another architecture than what is pinned",
+}
+
+
+# Where vx runs: on the control host for the nightly, here by hand.
+def shell(stage, script, timeout):
+    """bash SCRIPT where vx runs, $V its vx: (status, stdout, stderr)."""
+    if not HAND:
+        return nightly.ssh(nightly.CONTROL, f"source ~/virtax-env; V={shlex.quote(stage.vx_path)}; {script}",
+                           timeout=timeout)
+    try:
+        done = subprocess.run(["bash", "-c", f"V={shlex.quote(VX)}; {script}"], capture_output=True, text=True,
+                              timeout=timeout, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return 124, "", "timed out"
+    return done.returncode, done.stdout, done.stderr
+
+
+def words(args):
+    return " ".join(shlex.quote(str(arg)) for arg in args)
+
+
+def hand_vx(self, *args, timeout=300, as_json=True):
+    began = time.monotonic()
+    status, out, err = shell(self, f"exec $V {'--json ' if as_json else ''}{words(args)}", timeout)
+    seconds = time.monotonic() - began
+    if status == 0 and as_json:
+        try:
+            return True, json.loads(out) if out.strip() else {}, seconds
+        except ValueError:
+            pass
+    return status == 0, " ".join((out + " " + err).split())[:600], seconds
+
+
+def hand_vx_out(self, *args, timeout=120):
+    began = time.monotonic()
+    status, out, err = shell(self, f"exec $V {words(args)}", timeout)
+    return status == 0, out, " ".join(err.split())[:600], time.monotonic() - began
+
+
+if HAND:
+    nightly.Stage.vx = hand_vx
+    nightly.Stage.vx_out = hand_vx_out
+
+
+# The workers' hosts.
+class Hosts:
+    """How the stage reaches a worker's host: by its name over staging's ssh, or as PIN_SSH or --aws say by hand."""
+
+    def __init__(self, stage, members):
+        self.dest = {}
+        self.options = []
+        if not HAND:
+            self.dest = {m["name"]: m["name"] for m in members}
+            return
+        for word in os.environ.get("PIN_SSH", "").split():
+            name, _, dest = word.partition("=")
+            if name and dest:
+                self.dest[name] = dest
+        if os.environ.get("PIN_SSH_KEY"):
+            self.options = ["-i", os.environ["PIN_SSH_KEY"]]
+        if stage.aws:
+            given = json.loads(Path(stage.aws).read_text())
+            user, key = (given.get("ssh") or {}).get("user"), (given.get("ssh") or {}).get("key")
+            if key and not self.options:
+                self.options = ["-i", key, "-o", "StrictHostKeyChecking=accept-new"]
+            for member in members:
+                at = address(member.get("at"))
+                for host in given.get("hosts") or []:
+                    if at and at in (host.get("private"), host.get("public"), host.get("second")):
+                        self.dest.setdefault(member["name"], f"{user}@{host['public']}" if user else host["public"])
+
+    def reached(self, worker):
+        return worker in self.dest
+
+    def run(self, worker, command, timeout=60):
+        """(status, stdout, stderr) of COMMAND on WORKER's host; 255 when it is not reached."""
+        if worker not in self.dest:
+            return 255, "", f"{worker}'s host is not given (PIN_SSH or --aws)"
+        if not HAND:
+            return nightly.ssh(worker, command, timeout=timeout)
+        try:
+            done = subprocess.run([SSH_PROGRAM, *nightly.SSH[1:], *self.options, "-n", self.dest[worker], command],
+                                  capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return 124, "", "timed out"
+        return done.returncode, done.stdout, done.stderr
+
+    def config(self, worker):
+        """The --config of staging's virtax-worker-NAME, None on an installed host."""
+        status, out, _ = self.run(worker, f"systemctl show -p ExecStart --value virtax-worker-{worker}.service")
+        found = re.search(r"--config[ =](\S+)", out) if status == 0 else None
+        return found.group(1) if found else None
+
+    def unit(self, worker):
+        """The worker's program's unit on its host: virtax-worker-NAME on staging, virtax-worker installed."""
+        return f"virtax-worker-{worker}" if self.config(worker) else "virtax-worker"
+
+    def log(self, worker, which):
+        """Where WHICH ("storage" or "worker") writes: ("file", path) on staging, ("journal", unit) installed."""
+        if not self.reached(worker):
+            return None
+        config = self.config(worker)
+        if config:
+            directory = os.path.dirname(config)
+            return "file", (f"{os.path.dirname(directory)}/storage.log" if which == "storage"
+                            else f"{directory}/worker.log")
+        return "journal", f"virtax-{which}"
+
+    def mark(self, worker, which="storage"):
+        """Where WHICH's log stands now, to read what it says after: a byte or a time."""
+        where = self.log(worker, which)
+        if not where:
+            return None
+        if where[0] == "file":
+            status, out, _ = self.run(worker, f"sudo -n stat -c %s {shlex.quote(where[1])}", timeout=30)
+            return (where, int(out.strip())) if status == 0 and out.strip().isdigit() else None
+        status, out, _ = self.run(worker, "date +%s", timeout=30)
+        return (where, out.strip()) if status == 0 and out.strip() else None
+
+    def said_since(self, worker, mark, needle, most=400):
+        """The lines of MARK's log holding NEEDLE (any case) since MARK, colours taken out; None when unread."""
+        if not mark:
+            return None
+        (kind, path), since = mark
+        if kind == "file":
+            read = f"sudo -n tail -c +{since + 1} {shlex.quote(path)} | head -c {16 << 20}"
+        else:
+            read = f"sudo -n journalctl -u {shlex.quote(path)} -o cat --no-pager --since @{since}"
+        status, out, _ = self.run(worker, f"{read} | grep -a -i -F -e {shlex.quote(needle)} | "
+                                          f"sed -E 's/\\x1b\\[[0-9;]*m//g' | tail -n {most}", timeout=60)
+        return out.splitlines() if status in (0, 1) else None
+
+    def copies(self, worker):
+        """{path: (inode, mtime, bytes)} of the pins' copies of memory and states on WORKER; None when unread."""
+        config = self.config(worker)
+        roots = ["/var/lib/virtax"] + ([os.path.dirname(os.path.dirname(config))] if config else [])
+        command = (f"for d in $(sudo -n find {' '.join(shlex.quote(r) for r in roots)} -maxdepth 4 -type d "
+                   f"\\( -name pinned-memory -o -name pinned-states \\) 2>/dev/null); do "
+                   f"sudo -n find \"$d\" -maxdepth 1 -type f ! -name '.*' -printf '%p %i %T@ %s\\n'; done; echo end")
+        status, out, _ = self.run(worker, command, timeout=60)
+        if status != 0 or "end" not in out:
+            return None
+        found = {}
+        for line in out.splitlines():
+            parts = line.rsplit(" ", 3)
+            if len(parts) == 4 and parts[1].isdigit():
+                found[parts[0]] = (parts[1], parts[2], int(float(parts[3])))
+        return found
+
+
+# The pool out of reach of one worker's host, by hand only.
+UNBLOCK = (f"for t in iptables ip6tables; do command -v $t >/dev/null || continue; "
+           f"while n=$($t -L OUTPUT -n --line-numbers | awk '/{BLOCK_TAG}/ {{print $1; exit}}'); [ -n \"$n\" ]; "
+           f"do $t -D OUTPUT \"$n\" || break; done; done")
+
+
+class Block:
+    """WORKER's host rejects its outgoing TCP to BLOCK_PORT, but to the cluster's own nodes, for at most
+    BLOCK_MOST seconds: a timer on the host that lifts it is armed before it is put in."""
+
+    count = 0
+
+    def __init__(self, run, worker):
+        Block.count += 1
+        self.run, self.worker = run, worker
+        self.unit = f"virtax-pin-unblock-{run.stage.run}-{Block.count}"
+        self.began = None
+        self.lifted = False
+
+    def left(self):
+        return BLOCK_MOST - 8 - (time.monotonic() - self.began)
+
+    def __enter__(self):
+        port, tag = BLOCK_PORT, BLOCK_TAG
+        rule = f"-p tcp --dport {port} -m comment --comment {tag}"
+        put = [f"iptables -I OUTPUT 1 {rule} -j REJECT --reject-with tcp-reset",
+               "if command -v ip6tables >/dev/null; then "
+               f"ip6tables -I OUTPUT 1 {rule} -j REJECT --reject-with tcp-reset; fi"]
+        put += [f"iptables -I OUTPUT 1 -d {shlex.quote(address)} {rule} -j ACCEPT" for address in self.run.nodes_at
+                if ":" not in address]
+        command = (f"sudo -n systemd-run --quiet --unit={self.unit} --on-active={BLOCK_MOST} /bin/sh -c "
+                   f"{shlex.quote(UNBLOCK)} && sudo -n sh -c {shlex.quote(' && '.join(put))}")
+        self.run.stage.say(f"the pool's port {port} out of reach of {self.worker}, for at most {BLOCK_MOST} s")
+        self.began = time.monotonic()
+        status, _, err = self.run.hosts.run(self.worker, command, timeout=30)
+        if status != 0:
+            self.lift()
+            raise nightly.Failed(f"the pool is not put out of reach of {self.worker}: {err.strip()[:300]}")
+        return self
+
+    def lift(self):
+        if self.lifted:
+            return
+        status, out, _ = self.run.hosts.run(
+            self.worker, f"sudo -n sh -c {shlex.quote(UNBLOCK)}; sudo -n systemctl stop {self.unit}.timer "
+                         f"{self.unit}.service 2>/dev/null; sudo -n iptables -S OUTPUT | grep -c {BLOCK_TAG}",
+            timeout=30)
+        stood = time.monotonic() - self.began
+        self.run.block_seconds.append(stood)
+        self.lifted = out.strip() == "0"
+        self.run.stage.check(f"the block on {self.worker} is lifted", self.lifted,
+                             f"after {stood:.1f} s" + ("" if self.lifted else f"; rules left: {out.strip()} "
+                                                       f"(the host's own timer lifts it by {BLOCK_MOST} s)"))
+
+    def __exit__(self, *_):
+        self.lift()
+        return False
+
+
+# What the cluster says.
+def members(stage):
+    ok, answer, _ = stage.vx("node", "list", timeout=60)
+    if not ok or not isinstance(answer, dict):
+        raise nightly.Failed(f"the nodes cannot be listed: {answer}")
+    return answer
+
+
+def architecture(member):
+    said = (member.get("has") or {}).get("architecture") or member.get("architecture") or ""
+    return "arm64" if "arm" in str(said).lower() else "x86-64"
+
+
+def workers_by_architecture(nodes):
+    """{architecture: [member]} of the workers alive, serving and included, in the order the cluster lists them."""
+    found = {}
+    for member in nodes.get("members") or []:
+        if member.get("kind") != "worker" or not member.get("name"):
+            continue
+        if (member.get("health"), member.get("membership"), member.get("placement")) != ("alive", "serving",
+                                                                                         "included"):
+            continue
+        found.setdefault(architecture(member), []).append(member)
+    return found
+
+
+def address(at):
+    """The address of a node's `at`, its port left out."""
+    at = (at or "").strip()
+    if at.startswith("["):
+        return at[1:].split("]", 1)[0]
+    return at.rsplit(":", 1)[0] if at.count(":") == 1 else at
+
+
+def disk_used(stage, worker):
+    """WORKER's used own disk as it last said, in bytes; None when it has not said."""
+    member = next((m for m in members(stage).get("members") or [] if m.get("name") == worker), {})
+    return int(member["diskUsed"]) if member.get("diskUsed") is not None else None
+
+
+def got(stage, kind, ident):
+    ok, answer, _ = stage.vx(kind, "get", ident, timeout=60)
+    return answer if ok and isinstance(answer, dict) else {}
+
+
+def pinned_on(stage, kind, ident):
+    return set((got(stage, kind, ident).get("pinned") or {}).get("on") or [])
+
+
+def wait_whole(stage, kind, ident, workers, patience=WHOLE_WAIT, only=False):
+    """Seconds until every one of WORKERS says KIND IDENT whole (its pinned.on), and with ONLY no other worker does;
+    None when not within PATIENCE."""
+    began = time.monotonic()
+    last = {}
+    while time.monotonic() - began < min(patience, max(30, stage.left() - 60)):
+        last = got(stage, kind, ident).get("pinned") or {}
+        on = set(last.get("on") or [])
+        if set(workers) <= on and (not only or on == set(workers)):
+            return time.monotonic() - began
+        time.sleep(POLL)
+    stage.say(f"the {kind} {ident} is not whole on {', '.join(workers)}: pinned is {json.dumps(last)}")
+    return None
+
+
+def mib(value):
+    return None if value is None else round(value / MIB, 1)
+
+
+# Making and timing.
+def made_disk(stage, *args):
+    ident = stage.make("disk", "disk", *args, timeout=WAIT)
+    ok, said, _ = stage.vx("disk", "wait", ident, timeout=WAIT, as_json=False)
+    if not ok:
+        raise nightly.Failed(f"the disk {ident} is not ready: {said}")
+    return ident
+
+
+def timed_machine(stage, *args, patience=WAIT):
+    """vx machine create ARGS, labelled and kept, then exec until the guest answers, within PATIENCE seconds, both
+    where vx runs: (id, seconds from the call until it answered, or None when it did not answer). Fails when no
+    machine is made."""
+    args = list(args)
+    at = args.index("--") if "--" in args else len(args)
+    call = ["machine", "create", *args[:at], "--label", stage.label, *args[at:]]
+    patience = max(1, int(patience))
+    script = (f"b=$(date +%s.%N); end=$((SECONDS + {patience})); out=$(timeout {patience} $V --json {words(call)}); "
+              f"rc=$?; printf '%s\\n' \"$out\"; [ $rc -eq 0 ] || exit $rc; "
+              f"id=$(printf '%s' \"$out\" | jq -r '.id // empty'); "
+              f"until timeout 5 $V machine exec \"$id\" --no-terminal -- true >/dev/null 2>&1; do "
+              f"[ $SECONDS -lt $end ] || {{ echo 'pin-clock timeout' >&2; exit 124; }}; sleep 0.05; done; "
+              f"echo \"pin-clock $b $(date +%s.%N)\" >&2")
+    status, out, err = shell(stage, script, patience + 120)
+    ident = None
+    try:
+        ident = json.loads(out[:out.rindex("}") + 1]).get("id")
+    except ValueError:
+        pass
+    if not ident:
+        name = args[args.index("--name") + 1] if "--name" in args else None
+        ident = next((m.get("id") for m in stage.listed("machine", "--label", stage.label)
+                      if name and m.get("name") == name), None)
+    if not ident:
+        raise nightly.Failed(f"no machine from vx machine create {' '.join(str(a) for a in args[:3])}: "
+                             f"{' '.join((out + ' ' + err).split())[:400]}")
+    stage.keep("machine", ident)
+    clock = [line.split() for line in err.splitlines() if line.startswith("pin-clock ")]
+    if status != 0 or not clock or len(clock[-1]) != 3:
+        return ident, None
+    return ident, float(clock[-1][2]) - float(clock[-1][1])
+
+
+def started(stage, *args, patience=WAIT):
+    """timed_machine that fails when the machine does not answer."""
+    machine, seconds = timed_machine(stage, *args, patience=patience)
+    if seconds is None:
+        raise nightly.Failed(f"the machine {machine} did not answer within {patience} s")
+    return machine, seconds
+
+
+def answers_within(stage, machine, seconds):
+    """Seconds until MACHINE's guest answers, at most SECONDS; None when it does not."""
+    script = (f"b=$(date +%s.%N); end=$((SECONDS + {max(1, int(seconds))})); "
+              f"until timeout 5 $V machine exec {shlex.quote(machine)} --no-terminal -- true >/dev/null 2>&1; do "
+              f"[ $SECONDS -lt $end ] || exit 124; sleep 0.2; done; echo \"pin-clock $b $(date +%s.%N)\"")
+    status, out, _ = shell(stage, script, seconds + 60)
+    clock = [line.split() for line in out.splitlines() if line.startswith("pin-clock ")]
+    return float(clock[-1][2]) - float(clock[-1][1]) if status == 0 and clock else None
+
+
+def where(stage, machine):
+    return got(stage, "machine", machine).get("on")
+
+
+def stop(stage, machine):
+    stage.vx("machine", "stop", machine, "--force", "--wait", timeout=180, as_json=False)
+
+
+# The storage server's own counts: a line per volume and layer, said every few seconds and when the volume is let
+# go of, and a line per layer of memory brought, saying from where.
+def chunks_fetched(hosts, worker, mark, volume):
+    """The bytes VOLUME's layers fetched from the pool, by the storage server's lines since MARK: (bytes, layers
+    with a line), (0, 0) when the log was read and says no line of it, or (None, why) when the log is not read.
+    The last line of each layer is its count."""
+    lines = hosts.said_since(worker, mark, f"chunks volume={volume} ")
+    if lines is None:
+        return None, f"the storage server's log on {worker} is not read"
+    last = {}
+    for line in lines:
+        found = re.search(r"layer=(\S+) fetched=(\d+) found=(\d+) pool_bytes=(\d+)", line)
+        if found:
+            last[found.group(1)] = (int(found.group(2)), int(found.group(3)), int(found.group(4)))
+    return sum(b for _, _, b in last.values()), len(last)
+
+
+def counted(hosts, worker, mark, volume):
+    """chunks_fetched once its machine has stopped and the storage server had time to say it. A volume the log
+    names no line of, after that time, read nothing of its disk: 0 bytes, not an unread log."""
+    began = time.monotonic()
+    while True:
+        fetched, said = chunks_fetched(hosts, worker, mark, volume)
+        if fetched is None or said or time.monotonic() - began > SAID_EVERY * 2:
+            return fetched, (said if fetched is None or said else "no chunk line: nothing of its disk was read")
+        time.sleep(min(2, SAID_EVERY))
+
+
+def memory_brought(hosts, worker, mark):
+    """The storage server's "a layer of memory was brought" lines on WORKER since MARK: (from this worker's disk,
+    from the pool, bytes from the pool), or None when unread."""
+    lines = hosts.said_since(worker, mark, "a layer of memory was brought")
+    if lines is None:
+        return None
+    here = sum(1 for line in lines if "this worker's disk" in line)
+    pool = [line for line in lines if "the pool" in line]
+    pool_bytes = sum(int(m.group(1)) for m in (re.search(r"bytes=(\d+)", line) for line in pool) if m)
+    return here, len(pool), pool_bytes
+
+
+# Inside a machine.
+# What the image gives and the guest's init does not write: not /etc, where init writes the machine's own name.
+FILES = ("find /bin /lib /sbin /usr -xdev -type f 2>/dev/null | sort | xargs cat 2>/dev/null | sha256sum | "
+         "cut -c1-64")
+LANDED = ("dd if=/dev/urandom of=/root/landed bs=1048576 count=16 2>/dev/null && sync && "
+          "a=$(sha256sum /root/landed | cut -c1-64) && echo 3 > /proc/sys/vm/drop_caches && "
+          "b=$(sha256sum /root/landed | cut -c1-64) && [ \"$a\" = \"$b\" ] && echo landed")
+# The pattern in a machine's memory: a tmpfs of PATTERN_MIB MiB, each MiB a line of its own number repeated. The
+# machine's own command mounts and fills it, in the machine's mount namespace, and then holds: each `vx machine
+# exec` runs in a mount namespace of its own made from the machine's, so a tmpfs one exec mounted ends with it,
+# while one the command mounted is seen by every later exec and is carried in a point. /pin/done says it is filled.
+FILL = [f"mkdir -p /pin && mount -t tmpfs -o size={PATTERN_MIB + 32}m tmpfs /pin && i=0 && "
+        f"while [ $i -lt {PATTERN_MIB} ]; do yes \"virtax pin pattern $i\" | head -c {MIB}; i=$((i + 1)); "
+        f"done > /pin/pattern && sync && echo filled > /pin/done; while true; do sleep 3600; done"]
+FILLED = "cat /pin/done 2>/dev/null"
+SUMS = (f"n=$(wc -c < /pin/pattern 2>/dev/null); [ \"${{n:-0}}\" -eq {PATTERN_MIB * MIB} ] || "
+        f"{{ echo \"no pattern of {PATTERN_MIB} MiB at /pin/pattern (${{n:-no file}})\" >&2; exit 3; }}; "
+        f"i=0; while [ $i -lt {PATTERN_MIB} ]; do dd if=/pin/pattern bs={MIB} skip=$i count=1 2>/dev/null | "
+        f"sha256sum | cut -c1-64; i=$((i + 1)); done")
+
+
+def expected_sums():
+    sums = []
+    for n in range(PATTERN_MIB):
+        line = f"virtax pin pattern {n}\n".encode()
+        sums.append(hashlib.sha256((line * (MIB // len(line) + 1))[:MIB]).hexdigest())
+    return sums
+
+
+def files_sum(stage, machine, timeout=120):
+    ok, out, _ = stage.inside(machine, FILES, timeout=max(5, int(timeout)))
+    said = out.strip()
+    return said if ok and re.fullmatch(r"[0-9a-f]{64}", said) else None
+
+
+def wrong(stage, machine, timeout=300):
+    """How many MiB of the pattern read back wrong in MACHINE: (count, None), or (None, why) when it is not read."""
+    ok, out, err = stage.inside(machine, SUMS, timeout=max(5, int(timeout)))
+    said = out.split()
+    if not ok or len(said) != PATTERN_MIB:
+        why = f"the pattern is not read: {(err or out)[:200]}"
+        stage.say(f"in {machine}, {why}")
+        return None, why
+    return sum(1 for a, b in zip(said, expected_sums(), strict=True) if a != b), None
+
+
+def pattern_said(bad, why):
+    return why or f"{bad} of {PATTERN_MIB} MiB wrong"
+
+
+def boot_of(stage, point):
+    answer = got(stage, "point", point)
+    boot = next((d.get("disk") for d in answer.get("disks") or [] if d.get("name") == "boot"), None)
+    if not boot:
+        raise nightly.Failed(f"the point {point} has no boot disk: {answer}")
+    return boot
+
+
+def refused(answer, said):
+    return said in str(answer).lower()
+
+
+def unpin_all(stage, pinned):
+    """Unpins every disk and point in PINNED ([(kind, id)]), and says what was not."""
+    for kind, ident in list(pinned):
+        ok, said, _ = stage.vx(kind, "unpin", ident, timeout=120, as_json=False)
+        if ok or "no such" in said.lower():
+            pinned.remove((kind, ident))
+        else:
+            stage.say(f"the {kind} {ident} is not unpinned: {said[:300]}")
+
+
+# The steps.
+class Run:
+    def __init__(self, stage):
+        self.stage = stage
+        self.pinned = []
+        self.block_seconds = []
+        self.ran = {}
+        nodes = members(stage)
+        self.nodes = nodes
+        groups = workers_by_architecture(nodes)
+        if not groups:
+            raise nightly.Failed("no worker is alive, serving and included")
+        self.arch = max(sorted(groups), key=lambda a: (len(groups[a]), a == "x86-64"))
+        self.workers = [m["name"] for m in groups[self.arch]]
+        self.others = {a: [m["name"] for m in ms] for a, ms in groups.items() if a != self.arch}
+        self.given = {m["name"]: int(m.get("memoryGiven") or 0) for m in groups[self.arch]}
+        self.nodes_at = sorted({address(n.get("at")) for n in (nodes.get("members") or []) +
+                                (nodes.get("controls") or []) if address(n.get("at"))})
+        self.hosts = Hosts(stage, [m for ms in groups.values() for m in ms])
+        self.block = HAND and bool(os.environ.get("PIN_SSH")) and all(self.hosts.reached(w) for w in self.workers)
+        stage.notes.append(f"{len(self.workers)} {self.arch} worker(s)"
+                           + (f"; other architectures: {', '.join(f'{a} {len(w)}' for a, w in self.others.items())}"
+                              if self.others else "")
+                           + ("; the pool put out of reach by hand" if self.block else
+                              "; the pool not put out of reach (only by hand, with PIN_SSH naming every worker)")
+                           + ".")
+        stage.say(f"pin: {self.arch} workers {self.workers}, by hand: {HAND}, the pool out of reach: {self.block}")
+
+    def machine(self, image, worker, name, *extra, patience=WAIT):
+        """A machine from a copy of IMAGE on WORKER: (id, copy, seconds until it answered, or None)."""
+        copy = made_disk(self.stage, "copy", image, "--name", f"{name}-boot")
+        machine, seconds = timed_machine(self.stage, copy, "--name", name, "--on", worker, *extra, patience=patience)
+        self.ran.setdefault(image, set()).add(worker)
+        return machine, copy, seconds
+
+    def image(self):
+        s = self.stage
+        a = self.arch
+        self.pinned_image = made_disk(s, "from-image", IMAGE_PINNED, "--architecture", a, "--name", "nightly-pin-image")
+        self.plain_image = made_disk(s, "from-image", IMAGE_UNPINNED, "--architecture", a,
+                                     "--name", "nightly-pin-plain")
+        before = {w: disk_used(s, w) for w in self.workers}
+        ok, answer, _ = s.vx("disk", "pin", self.pinned_image, timeout=120)
+        s.check("a disk is pinned with no worker named", ok and isinstance(answer, dict) and "pinned" in answer,
+                str(answer)[:300])
+        if not ok:
+            raise nightly.Failed(f"the image disk is not pinned: {answer}")
+        self.pinned.append(("disk", self.pinned_image))
+        workers = (answer.get("pinned") or {}).get("workers")
+        s.check("it is to be on every worker of its architecture", workers == len(self.workers),
+                f"pinned.workers {workers}, {len(self.workers)} {self.arch} workers")
+        seconds = wait_whole(s, "disk", self.pinned_image, self.workers)
+        s.check("every worker of its architecture says it whole", seconds is not None,
+                f"{seconds:.1f} s" if seconds is not None else "not within the wait")
+        s.figure("pin_whole_seconds", seconds, "s", "lower")
+        time.sleep(SAID_EVERY)
+        grew = [after - before[w] for w in self.workers
+                if (after := disk_used(s, w)) is not None and before[w] is not None]
+        s.figure("pin_whole_mib", mib(max(grew)) if grew else None, "MiB", "lower")
+        if seconds is None:
+            raise nightly.Failed("the pinned disk is not whole on every worker")
+
+        target = self.workers[-1]
+        mark = self.hosts.mark(target)
+        plain, plain_copy, unpinned_s = self.machine(self.plain_image, target, "nightly-pin-plain", *IDLE)
+        mark_pinned = self.hosts.mark(target)
+        pinned, pinned_copy, pinned_s = self.machine(self.pinned_image, target, "nightly-pin-pinned", *IDLE)
+        if unpinned_s is None or pinned_s is None:
+            raise nightly.Failed(f"a machine on {target} did not answer: pinned {pinned_s}, not pinned {unpinned_s}")
+        s.figure("start_unpinned_seconds", unpinned_s, "s", "lower")
+        s.figure("start_pinned_seconds", pinned_s, "s", "lower")
+        s.check("a machine from the pinned disk starts no slower than one from a disk not pinned",
+                pinned_s <= unpinned_s * STARTS_SLACK + STARTS_GRACE,
+                f"{pinned_s:.2f} s pinned, {unpinned_s:.2f} s not pinned, on {target}")
+        self.files = files_sum(s, pinned)
+        s.check("the pinned machine reads its image's files", self.files is not None, self.files or "no checksum")
+        for machine in (plain, pinned):
+            stop(s, machine)
+        fetched, said = counted(self.hosts, target, mark_pinned, pinned_copy)
+        plain_fetched, _ = counted(self.hosts, target, mark, plain_copy)
+        s.figure("start_pinned_fetched_mib", mib(fetched), "MiB", "lower")
+        s.figure("start_unpinned_fetched_mib", mib(plain_fetched), "MiB", "lower")
+        s.check("the pinned start read nothing of the disk's layers from the pool", fetched == 0,
+                (f"{mib(fetched)} MiB fetched over {said} layer(s)" if isinstance(said, int) else
+                 f"{mib(fetched)} MiB: {said}") if fetched is not None else said)
+        for machine in (plain, pinned):
+            s.remove("machine", machine)
+
+    def after_block(self, worker, machine, worker_mark):
+        """After a block on WORKER: a write and a flush land in MACHINE, and the worker's log says no fence."""
+        s = self.stage
+        ok, out, err = s.inside(machine, LANDED, timeout=120)
+        s.check(f"after the block a write and a flush land ({worker})", ok and "landed" in out, err or out[-200:])
+        fences = self.hosts.said_since(worker, worker_mark, "fence", most=20)
+        s.check(f"the worker's log says no fence since the block began ({worker})", fences == [],
+                "unread" if fences is None else " | ".join(fences)[:400])
+
+    def waits(self, worker, mark):
+        """What WORKER's storage server said since MARK, its last lines: what a start under the block waited for."""
+        lines = self.hosts.said_since(worker, mark, "", most=12) or []
+        return " | ".join(line.strip()[:200] for line in lines)[:900] or "nothing"
+
+    def unreached_start(self):
+        """1b: the pinned disk starts with the pool out of reach; the disk not pinned does not, until it is back."""
+        s = self.stage
+        fresh = [w for w in self.workers if w not in self.ran.get(self.pinned_image, set())]
+        worker = (fresh or self.workers)[0]
+        if not fresh:
+            s.notes.append(f"The start with the pool out of reach is on {worker}, which ran the pinned disk before: "
+                           f"one worker of the architecture.")
+        copy = made_disk(s, "copy", self.pinned_image, "--name", "nightly-pin-unreached-boot")
+        mark, worker_mark = self.hosts.mark(worker), self.hosts.mark(worker, "worker")
+        machine, seconds, files = None, None, None
+        with Block(self, worker) as block:
+            machine, seconds = timed_machine(s, copy, "--name", "nightly-pin-unreached", "--on", worker, *IDLE,
+                                             patience=block.left() - 12)
+            if seconds is not None:
+                files = files_sum(s, machine, timeout=block.left())
+        self.ran.setdefault(self.pinned_image, set()).add(worker)
+        s.figure("start_pool_out_of_reach_seconds", seconds, "s", "lower")
+        stood = seconds is not None and files == self.files
+        s.check("a machine from the pinned disk starts and reads its image's files with the pool out of reach",
+                stood, f"on {worker}: answered in {seconds and round(seconds, 2)} s, checksum "
+                       f"{'the same' if files == self.files else files or 'not read'}")
+        if not stood:
+            said = self.waits(worker, mark)
+            s.notes.append(f"With the pool out of reach the pinned start did not stand on {worker}; its storage "
+                           f"server said: {said}")
+        if answers_within(s, machine, WAIT) is not None:
+            self.after_block(worker, machine, worker_mark)
+        s.remove("machine", machine)
+
+        # The control: a disk not pinned, on a worker that has not run it.
+        fresh = [w for w in self.workers if w not in self.ran.get(self.plain_image, set())]
+        if not fresh:
+            s.notes.append("The control under the block is not run: every worker has run the disk not pinned.")
+            return
+        worker = fresh[0]
+        copy = made_disk(s, "copy", self.plain_image, "--name", "nightly-pin-control-boot")
+        worker_mark = self.hosts.mark(worker, "worker")
+        with Block(self, worker) as block:
+            machine, seconds = timed_machine(s, copy, "--name", "nightly-pin-control", "--on", worker, *IDLE,
+                                             patience=min(CONTROL_SECONDS, block.left()))
+        self.ran.setdefault(self.plain_image, set()).add(worker)
+        s.check(f"the control: a disk not pinned does not start within {CONTROL_SECONDS} s with the pool out of "
+                f"reach", seconds is None, f"on {worker}: " + (f"answered in {seconds:.2f} s" if seconds is not None
+                                                                 else "did not answer"))
+        after = answers_within(s, machine, WAIT) if seconds is None else 0.0
+        s.figure("control_after_block_seconds", after, "s", "lower")
+        s.check("the control starts once the pool is back", after is not None,
+                f"{after:.2f} s after the block" if after is not None else f"not within {WAIT} s")
+        if after is not None:
+            self.after_block(worker, machine, worker_mark)
+        s.remove("machine", machine)
+
+    def point(self):
+        s = self.stage
+        if len(self.workers) < 2:
+            s.notes.append(f"No point was woken on another worker: one {self.arch} worker.")
+            s.say("the pinned point is not proved: one worker of the architecture")
+            return
+        source, other = self.workers[0], self.workers[1]
+        points = []
+        for which in ("pinned", "plain"):
+            machine, _, _ = self.machine(self.plain_image, source, f"nightly-pin-{which}-filled", "--memory", "1G",
+                                         "--", "sh", "-c", *FILL)
+            began, out = time.monotonic(), ""
+            while "filled" not in out and time.monotonic() - began < 600:
+                _, out, _ = s.inside(machine, FILLED, timeout=30)
+                if "filled" not in out:
+                    time.sleep(POLL)
+            if "filled" not in out:
+                raise nightly.Failed(f"the pattern is not written in {machine} within 600 s by its own command")
+            ok, answer, _ = s.vx("machine", "capture", machine, "--name", f"nightly-pin-{which}-point",
+                                 "--label", s.label, timeout=300)
+            point = answer.get("id") if ok and isinstance(answer, dict) else None
+            if not point:
+                raise nightly.Failed(f"no point of {machine}: {answer}")
+            s.keep("point", point)
+            ok, said, _ = s.vx("point", "wait", point, timeout=WAIT, as_json=False)
+            if not ok:
+                raise nightly.Failed(f"the point {point} is not ready: {said}")
+            s.remove("machine", machine)
+            points.append(point)
+        self.pinned_point, self.plain_point = points
+        copied = self.hosts.mark(other)
+        ok, answer, _ = s.vx("point", "pin", self.pinned_point, timeout=120)
+        s.check("a point is pinned", ok, str(answer)[:300])
+        if not ok:
+            raise nightly.Failed(f"the point is not pinned: {answer}")
+        self.pinned.append(("point", self.pinned_point))
+        seconds = wait_whole(s, "point", self.pinned_point, self.workers)
+        s.check("every worker of its architecture says the point whole", seconds is not None,
+                f"{seconds:.1f} s" if seconds is not None else "not within the wait")
+        s.figure("point_pin_whole_seconds", seconds, "s", "lower")
+        if seconds is None:
+            raise nightly.Failed("the pinned point is not whole on every worker")
+        sizes = [int(m.group(1)) for m in (re.search(r"bytes=(\d+)", line) for line in
+                 self.hosts.said_since(other, copied, "a pinned layer of memory is whole on this worker") or []) if m]
+        self.copy_bytes = sizes[-1] if sizes else None
+
+        woken = {}
+        for which, point in (("pinned", self.pinned_point), ("plain", self.plain_point)):
+            copy = made_disk(s, "copy", boot_of(s, point), "--name", f"nightly-pin-{which}-woken-boot")
+            mark = self.hosts.mark(other)
+            machine, seconds = started(s, copy, "--point", point, "--name", f"nightly-pin-{which}-woken",
+                                       "--on", other)
+            brought = memory_brought(self.hosts, other, mark)
+            read = wrong(s, machine)
+            stop(s, machine)
+            disk_fetched, disk_said = counted(self.hosts, other, mark, copy)
+            woken[which] = (seconds, read, brought, disk_fetched, disk_said)
+            s.remove("machine", machine)
+        (pinned_s, bad, brought, disk_fetched, disk_said), (plain_s, plain_bad, plain_brought, plain_disk, _) = (
+            woken["pinned"], woken["plain"])
+        if brought is None or disk_fetched is None:
+            s.check("the pinned point's wake fetched nothing from the pool", False,
+                    "the storage server's log on " + other + " is not read" if brought is None
+                    else f"its disk's count: {disk_said}")
+        else:
+            here, pool, pool_bytes = brought
+            s.figure("wake_pinned_fetched_mib", mib(pool_bytes + disk_fetched), "MiB", "lower")
+            s.check("the pinned point's wake fetched nothing from the pool", here >= 1 and pool == 0
+                    and disk_fetched == 0, f"memory brought {here} time(s) from this worker's disk, {pool} from the "
+                                           f"pool; {mib(disk_fetched)} MiB of disk chunks fetched"
+                                           + (f" ({disk_said})" if isinstance(disk_said, str) else ""))
+        if plain_brought is not None and plain_disk is not None:
+            s.figure("wake_unpinned_fetched_mib", mib(plain_brought[2] + plain_disk), "MiB", "lower")
+        s.figure("wake_pinned_seconds", pinned_s, "s", "lower")
+        s.figure("wake_unpinned_seconds", plain_s, "s", "lower")
+        if bad[0] is not None and plain_bad[0] is not None:
+            s.figure("pattern_mib_wrong", bad[0] + plain_bad[0], "MiB", "lower")
+        s.check("the pattern reads back whole from the pinned point", bad[0] == 0, pattern_said(*bad))
+        s.check("the pattern reads back whole from the point not pinned", plain_bad[0] == 0, pattern_said(*plain_bad))
+        s.check("the pinned point woke no slower than one not pinned",
+                pinned_s <= plain_s * STARTS_SLACK + STARTS_GRACE,
+                f"{pinned_s:.2f} s pinned, {plain_s:.2f} s not pinned, on {other}")
+        if self.block:
+            self.unreached_wake(other)
+
+    def unreached_wake(self, worker):
+        """1b: the pinned point wakes with the pool out of reach, its pattern right."""
+        s = self.stage
+        copy = made_disk(s, "copy", boot_of(s, self.pinned_point), "--name", "nightly-pin-unreached-woken-boot")
+        mark, worker_mark = self.hosts.mark(worker), self.hosts.mark(worker, "worker")
+        bad = (None, "not woken")
+        with Block(self, worker) as block:
+            machine, seconds = timed_machine(s, copy, "--point", self.pinned_point, "--name",
+                                             "nightly-pin-unreached-woken", "--on", worker,
+                                             patience=block.left() - 15)
+            if seconds is not None:
+                bad = wrong(s, machine, timeout=block.left())
+        s.figure("wake_pool_out_of_reach_seconds", seconds, "s", "lower")
+        s.check("a machine from the pinned point wakes with the pool out of reach, its pattern right",
+                seconds is not None and bad[0] == 0,
+                f"on {worker}: answered in {seconds and round(seconds, 2)} s, {pattern_said(*bad)}")
+        if seconds is None:
+            s.notes.append(f"With the pool out of reach the pinned wake did not stand on {worker}; its storage "
+                           f"server said: {self.waits(worker, mark)}")
+        if answers_within(s, machine, WAIT) is not None:
+            self.after_block(worker, machine, worker_mark)
+        s.remove("machine", machine)
+
+    def placement(self):
+        s = self.stage
+        if len(self.workers) < 2:
+            s.notes.append("Placement by the pin is not proved: one worker of the architecture.")
+            return
+        chosen = max(self.workers, key=lambda w: (self.given.get(w, 0), self.workers.index(w)))
+        ok, answer, _ = s.vx("disk", "pin", self.pinned_image, "--on", chosen, timeout=120)
+        to = (answer.get("pinned") or {}).get("to") if ok and isinstance(answer, dict) else None
+        s.check("the disk is pinned again, to one named worker", to == [chosen], str(answer)[:300])
+        if wait_whole(s, "disk", self.pinned_image, [chosen], only=True) is None:
+            s.check("a machine with no worker named lands where the pin is whole", False,
+                    f"the record never had it whole on {chosen} alone")
+            return
+        copy = made_disk(s, "copy", self.pinned_image, "--name", "nightly-pin-placed-boot")
+        machine, seconds = started(s, copy, "--name", "nightly-pin-placed", *IDLE)
+        on = where(s, machine)
+        s.figure("placed_seconds", seconds, "s", "lower")
+        s.check("a machine with no worker named lands where the pin is whole", on == chosen,
+                f"on {on}, the pin whole on {chosen}")
+        s.remove("machine", machine)
+
+    def restart(self):
+        s = self.stage
+        eligible = []
+        for worker in self.workers:
+            if not self.hosts.reached(worker):
+                continue
+            theirs = [m.get("id") for m in s.listed("machine") if worker in (m.get("on"), m.get("moving"))
+                      and (m.get("labels") or {}).get("virtax.test") != f"nightly-{s.run}"]
+            if not theirs:
+                eligible.append(worker)
+        if not eligible:
+            reached = any(self.hosts.reached(w) for w in self.workers)
+            why = ("no worker's host is reached (PIN_SSH or --aws)" if not reached
+                   else "every worker holds a machine that is not the run's own")
+            s.notes.append(f"The copies were not proved across a restart: {why} (the last stage's rule).")
+            s.say(f"the restart is skipped: {why}")
+            return
+        worker = eligible[0]
+        ok, answer, _ = s.vx("disk", "pin", self.pinned_image, timeout=120)
+        if not ok or wait_whole(s, "disk", self.pinned_image, self.workers) is None:
+            s.check("the disk is whole everywhere before the restart", False, str(answer)[:300])
+            return
+        held = [("disk", self.pinned_image)] + ([("point", self.pinned_point)] if hasattr(self, "pinned_point")
+                                                else [])
+        before = self.hosts.copies(worker)
+        unit = self.hosts.unit(worker)
+        s.say(f"restarting {unit} on {worker} (its storage server and machines' vmms stay)")
+        began = time.monotonic()
+        status, _, err = self.hosts.run(worker, f"sudo -n systemctl restart {shlex.quote(unit)}", timeout=120)
+        s.check("the worker's program is started again", status == 0, err.strip()[:300])
+        if status != 0:
+            return
+        whole = None
+        time.sleep(SAID_EVERY)
+        while time.monotonic() - began < min(600, max(60, s.left() - 120)):
+            member = next((m for m in members(s).get("members") or [] if m.get("name") == worker), {})
+            if member.get("health") == "alive" and all(worker in pinned_on(s, k, i) for k, i in held):
+                whole = time.monotonic() - began
+                break
+            time.sleep(POLL)
+        s.figure("repin_seconds", whole, "s", "lower")
+        s.check("the pins are whole again after the restart", whole is not None,
+                f"{whole:.1f} s" if whole is not None else "not within the wait")
+        after = self.hosts.copies(worker)
+        if before is None or after is None:
+            s.check("the copies were kept across the restart", False, f"the copies on {worker} are not read")
+            return
+        again = sum(size for path, (inode, mtime, size) in after.items()
+                    if before.get(path, (None, None, 0))[:2] != (inode, mtime))
+        s.figure("repin_fetched_mib", mib(again), "MiB", "lower")
+        s.check("the copies were kept across the restart, almost nothing written again", again <= 4 * MIB,
+                f"{len(before)} copies before, {len(after)} after, {mib(again)} MiB written again")
+        if self.block:
+            self.storage_restart(worker, held)
+
+    def storage_restart(self, worker, held):
+        """4b, by hand only: WORKER's storage server started again with no machine on the worker; the pins whole
+        there again from what they kept, then a machine from the pinned disk starts with the pool out of reach."""
+        s = self.stage
+        on = [m.get("id") for m in s.listed("machine") if worker in (m.get("on"), m.get("moving"))]
+        status, out, _ = self.hosts.run(worker, "systemctl show -p LoadState --value virtax-storage.service")
+        why = (f"machines are on {worker}: {' '.join(on)}" if on else
+               None if status == 0 and out.strip() == "loaded" else f"{worker} has no virtax-storage unit")
+        if why:
+            s.notes.append(f"The storage server was not restarted: {why}.")
+            return
+        before = self.hosts.copies(worker)
+        s.say(f"restarting virtax-storage on {worker}, no machine on it")
+        began = time.monotonic()
+        status, _, err = self.hosts.run(worker, "sudo -n systemctl restart virtax-storage", timeout=120)
+        s.check("the worker's storage server is started again", status == 0, err.strip()[:300])
+        if status != 0:
+            return
+        whole = None
+        time.sleep(SAID_EVERY)
+        while time.monotonic() - began < min(600, max(60, s.left() - 180)):
+            member = next((m for m in members(s).get("members") or [] if m.get("name") == worker), {})
+            if member.get("health") == "alive" and all(worker in pinned_on(s, k, i) for k, i in held):
+                whole = time.monotonic() - began
+                break
+            time.sleep(POLL)
+        s.figure("storage_repin_seconds", whole, "s", "lower")
+        s.check("the pins are whole again after the storage server's restart", whole is not None,
+                f"{whole:.1f} s" if whole is not None else "not within the wait")
+        after = self.hosts.copies(worker)
+        if before is not None and after is not None:
+            again = sum(size for path, (inode, mtime, size) in after.items()
+                        if before.get(path, (None, None, 0))[:2] != (inode, mtime))
+            s.figure("storage_repin_fetched_mib", mib(again), "MiB", "lower")
+            s.check("the copies were kept across the storage server's restart", again <= 4 * MIB,
+                    f"{len(before)} copies before, {len(after)} after, {mib(again)} MiB written again")
+        if whole is None:
+            return
+        copy = made_disk(s, "copy", self.pinned_image, "--name", "nightly-pin-restarted-boot")
+        mark, worker_mark = self.hosts.mark(worker), self.hosts.mark(worker, "worker")
+        files = None
+        with Block(self, worker) as block:
+            machine, seconds = timed_machine(s, copy, "--name", "nightly-pin-restarted", "--on", worker, *IDLE,
+                                             patience=block.left() - 12)
+            if seconds is not None:
+                files = files_sum(s, machine, timeout=block.left())
+        s.figure("start_after_storage_restart_seconds", seconds, "s", "lower")
+        stood = seconds is not None and files == self.files
+        s.check("after the storage server's restart the pinned disk starts with the pool out of reach", stood,
+                f"on {worker}: answered in {seconds and round(seconds, 2)} s, checksum "
+                f"{'the same' if files == self.files else files or 'not read'}")
+        if not stood:
+            s.notes.append(f"After its storage server's restart, with the pool out of reach, the pinned start did "
+                           f"not stand on {worker}; its storage server said: {self.waits(worker, mark)}")
+        if answers_within(s, machine, WAIT) is not None:
+            self.after_block(worker, machine, worker_mark)
+        s.remove("machine", machine)
+
+    def unpin(self):
+        s = self.stage
+        if not hasattr(self, "pinned_point"):
+            return
+        before = {w: disk_used(s, w) for w in self.workers}
+        for kind, ident in (("point", self.pinned_point), ("disk", self.pinned_image)):
+            ok, answer, _ = s.vx(kind, "unpin", ident, timeout=120)
+            s.check(f"the {kind} is unpinned", ok and isinstance(answer, dict) and not answer.get("pinned"),
+                    str(answer)[:300])
+            if ok and (kind, ident) in self.pinned:
+                self.pinned.remove((kind, ident))
+        time.sleep(SAID_EVERY * 2)
+        fell = [before[w] - after for w in self.workers
+                if (after := disk_used(s, w)) is not None and before[w] is not None]
+        freed = statistics.median(fell) if fell else None
+        s.figure("unpin_freed_mib", mib(freed), "MiB", "higher")
+        size = getattr(self, "copy_bytes", None)
+        s.check("unpin gives the room of the point's memory back", freed is not None and (
+            freed >= size * 0.5 if size else freed > 0),
+            f"the used disk fell by {mib(freed)} MiB (median of {len(fell)}), the copy {mib(size)} MiB")
+        machine, _ = started(s, made_disk(s, "copy", self.pinned_image, "--name", "nightly-pin-after-boot"),
+                             "--name", "nightly-pin-after", "--on", self.workers[0], *IDLE)
+        s.check("the disk still starts a machine once unpinned", True, f"{machine} on {self.workers[0]}")
+        s.remove("machine", machine)
+        copy = made_disk(s, "copy", boot_of(s, self.pinned_point), "--name", "nightly-pin-after-woken-boot")
+        woken, _ = started(s, copy, "--point", self.pinned_point, "--name", "nightly-pin-after-woken",
+                           "--on", self.workers[-1])
+        bad = wrong(s, woken)
+        s.check("the point still wakes once unpinned, the pattern right", bad[0] == 0, pattern_said(*bad))
+        s.remove("machine", woken)
+
+    def refusals(self):
+        s = self.stage
+        before = got(s, "disk", self.pinned_image).get("pinned")
+        asked = [("NoSuchNode", f"nightly-pin-no-node-{s.run}")]
+        not_worker = next((m["name"] for m in self.nodes.get("members") or [] if m.get("kind") == "ingress"), None) \
+            or next((c.get("name") for c in self.nodes.get("controls") or [] if c.get("name")), None)
+        if not_worker:
+            asked.append(("NotWorker", not_worker))
+        other = next((w for ws in self.others.values() for w in ws), None)
+        if other:
+            asked.append(("WorkerOtherArchitecture", other))
+        else:
+            s.notes.append("WorkerOtherArchitecture is not asked: the cluster has workers of one architecture.")
+        for failure, node in asked:
+            ok, answer, _ = s.vx("disk", "pin", self.pinned_image, "--on", node, timeout=60)
+            s.check(f"a pin to {node} is refused: {REFUSED[failure]}", not ok and refused(answer, REFUSED[failure]),
+                    str(answer)[:300])
+        s.check("a refused pin leaves the pin as it was", got(s, "disk", self.pinned_image).get("pinned") == before,
+                json.dumps(before)[:300])
+        s.notes.append("Not staged: a pin below the agreed rules (vx shows no rules to judge from) and NoRoomToPin "
+                       "(only more than a worker's whole disk, written to the pool first, asks it).")
+
+
+def body(stage):
+    run = Run(stage)
+    try:
+        run.image()
+        run.refusals()
+        if run.block:
+            run.unreached_start()
+        run.point()
+        run.placement()
+        run.restart()
+        run.unpin()
+    finally:
+        if run.block_seconds:
+            stage.figure("block_seconds_most", max(run.block_seconds), "s", "lower")
+        unpin_all(stage, run.pinned)
+        if run.pinned:
+            stage.check("everything it pinned is unpinned", False, " ".join(i for _, i in run.pinned))
+
+
+def unpin_labelled(stage):
+    """Unpins every disk and point the run's label names, before they are removed."""
+    for kind in ("point", "disk"):
+        try:
+            things = stage.listed(kind, "--label", stage.label)
+        except nightly.Failed as error:
+            stage.say(str(error))
+            continue
+        for thing in things:
+            if (thing.get("labels") or {}).get("virtax.test") == f"nightly-{stage.run}" and thing.get("pinned"):
+                stage.vx(kind, "unpin", thing["id"], timeout=120, as_json=False)
+
+
+def cleanup(stage):
+    """By hand there is no staging cleanup: any block lifted, the run's pins, then what its label names."""
+    if HAND:
+        hosts = Hosts(stage, [])
+        for name in hosts.dest:
+            hosts.run(name, f"sudo -n sh -c {shlex.quote(UNBLOCK)}", timeout=30)
+    unpin_labelled(stage)
+    return stage.sweep_label(stage.label)
+
+
+SWEEP = nightly.cleanup_main
+
+
+def cleanup_main(stage):
+    unpin_labelled(stage)
+    return SWEEP(stage)
+
+
+nightly.cleanup_main = cleanup_main
+if HAND:
+    nightly.main("pin", 300, body, cleanup, staging=False)
+else:
+    nightly.main("pin", 300, body)

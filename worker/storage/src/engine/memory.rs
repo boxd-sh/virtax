@@ -14,7 +14,9 @@ use super::format::{
     BLOCK, BLOCK_U64, MemoryHeader, MemoryIndex, PIECE, Saving, SavingPlace, SegmentKind, data_crc,
     tag,
 };
+use super::pin::Said;
 use super::place::{PoolPlace, Stream, flush_all};
+use super::pool::{FilePool, PoolIo};
 use super::store::escaped;
 use super::{EngineError, PageSink, PageSource};
 
@@ -394,6 +396,11 @@ impl Engine {
         Ok((header, index))
     }
 
+    /// One try of a save. Whatever way it ends, every write it issued has
+    /// answered first: the layer's places are given back only after it (by
+    /// the cluster once this storage server no longer tells the layer kept,
+    /// or by the worker for a point no one finishes), and nothing of the try
+    /// reaches the pool then.
     fn save_memory_once(
         &self,
         layer: &MemoryLayerName,
@@ -496,18 +503,19 @@ impl Engine {
         };
         self.shared.tell(saving(resumed * PIECE));
         let mut told_at = Instant::now();
-        for piece in resumed..pieces {
-            let len = runs.piece_len(piece);
-            let waited = Instant::now();
-            let mut data = pieces_held
-                .take(len as usize, &stopped)
-                .ok_or(EngineError::Stopped)?;
-            buffers += waited.elapsed();
-            let reading = Instant::now();
-            let read =
-                runs.parts(piece * PIECE, len)
-                    .into_iter()
-                    .try_for_each(|(from, offset, part)| {
+        // Every write issued is answered before the try returns, whatever
+        // way it ends: nothing of it is on its way once it has.
+        let mut written = || -> Result<(), EngineError> {
+            for piece in resumed..pieces {
+                let len = runs.piece_len(piece);
+                let waited = Instant::now();
+                let mut data = pieces_held
+                    .take(len as usize, &stopped)
+                    .ok_or(EngineError::Stopped)?;
+                buffers += waited.elapsed();
+                let reading = Instant::now();
+                let read = runs.parts(piece * PIECE, len).into_iter().try_for_each(
+                    |(from, offset, part)| {
                         source
                             .read(from, &mut data[offset..offset + part])
                             .map_err(|source| EngineError::Io {
@@ -516,72 +524,76 @@ impl Engine {
                                 ),
                                 source,
                             })
-                    });
-            module += reading.elapsed();
-            if let Err(error) = read {
-                pieces_held.give(data);
-                return Err(error);
-            }
-            crcs[piece as usize] = data_crc(&data);
-            let data = bytes::Bytes::from(data);
-            let mut offset = 0usize;
-            let mut issued = Ok(());
-            for (ordinal, within, span) in layout.spans(data_at + piece * PIECE, len) {
-                let Some(place) = places.get(&ordinal) else {
-                    issued = Err(EngineError::Invalid(format!(
-                        "no segment {ordinal} for {any}"
-                    )));
-                    break;
-                };
-                let (sender, shared) = (sender.clone(), Arc::clone(&self.shared));
-                place.pool.write_bytes_then(
-                    place.at + within,
-                    data.slice(offset..offset + span as usize),
-                    Box::new(move |written| {
-                        let _ = sender.send(written);
-                        shared.pieces.nudge();
-                    }),
+                    },
                 );
-                offset += span as usize;
-                in_flight += 1;
-            }
-            pieces_held.lend(data);
-            issued?;
-            let waited = Instant::now();
-            while in_flight >= in_flight_most {
-                receiver.recv().map_err(|_| EngineError::Stopped)??;
-                in_flight -= 1;
-            }
-            pool += waited.elapsed();
-            if told_at.elapsed() >= SAVING_EVERY {
-                told_at = Instant::now();
-                self.shared
-                    .tell(saving((piece + 1).saturating_sub(in_flight as u64) * PIECE));
-            }
-            since_flush += len;
-            if since_flush >= flush_every {
-                let waited = Instant::now();
-                while in_flight > 0 {
-                    receiver.recv().map_err(|_| EngineError::Stopped)??;
-                    in_flight -= 1;
+                module += reading.elapsed();
+                if let Err(error) = read {
+                    pieces_held.give(data);
+                    return Err(error);
                 }
-                flush_all(&places.values().collect::<Vec<_>>(), mark)?;
+                crcs[piece as usize] = data_crc(&data);
+                let data = bytes::Bytes::from(data);
+                let mut offset = 0usize;
+                let mut issued = Ok(());
+                for (ordinal, within, span) in layout.spans(data_at + piece * PIECE, len) {
+                    let Some(place) = places.get(&ordinal) else {
+                        issued = Err(EngineError::Invalid(format!(
+                            "no segment {ordinal} for {any}"
+                        )));
+                        break;
+                    };
+                    let (sender, shared) = (sender.clone(), Arc::clone(&self.shared));
+                    place.pool.write_bytes_then(
+                        place.at + within,
+                        data.slice(offset..offset + span as usize),
+                        Box::new(move |written| {
+                            let _ = sender.send(written);
+                            shared.pieces.nudge();
+                        }),
+                    );
+                    offset += span as usize;
+                    in_flight += 1;
+                }
+                pieces_held.lend(data);
+                issued?;
+                let waited = Instant::now();
+                while in_flight >= in_flight_most {
+                    one_answer(&receiver, &mut in_flight)?;
+                }
                 pool += waited.elapsed();
-                mark = self.shared.pools.mark();
-                since_flush = 0;
-                self.save_saving(layer, sum, (piece + 1) * PIECE, &places)?;
+                if told_at.elapsed() >= SAVING_EVERY {
+                    told_at = Instant::now();
+                    self.shared
+                        .tell(saving((piece + 1).saturating_sub(in_flight as u64) * PIECE));
+                }
+                since_flush += len;
+                if since_flush >= flush_every {
+                    let waited = Instant::now();
+                    while in_flight > 0 {
+                        one_answer(&receiver, &mut in_flight)?;
+                    }
+                    flush_all(&places.values().collect::<Vec<_>>(), mark)?;
+                    pool += waited.elapsed();
+                    mark = self.shared.pools.mark();
+                    since_flush = 0;
+                    self.save_saving(layer, sum, (piece + 1) * PIECE, &places)?;
+                }
+                if self.shared.is_stopped() {
+                    return Err(EngineError::Stopped);
+                }
             }
-            if self.shared.is_stopped() {
-                return Err(EngineError::Stopped);
+            let waited = Instant::now();
+            while in_flight > 0 {
+                one_answer(&receiver, &mut in_flight)?;
             }
+            flush_all(&places.values().collect::<Vec<_>>(), mark)?;
+            pool += waited.elapsed();
+            Ok(())
+        };
+        if let Err(error) = written() {
+            let _ = super::place::every_answer(&receiver, in_flight);
+            return Err(error);
         }
-        let waited = Instant::now();
-        while in_flight > 0 {
-            receiver.recv().map_err(|_| EngineError::Stopped)??;
-            in_flight -= 1;
-        }
-        flush_all(&places.values().collect::<Vec<_>>(), mark)?;
-        pool += waited.elapsed();
         let mark = self.shared.pools.mark();
         let index = MemoryIndex {
             tag: tag(layer.as_str()),
@@ -629,19 +641,59 @@ impl Engine {
     ) -> Result<(), EngineError> {
         let _bringing = self.working_on(layer, InUse::Brought)?;
         let started = Instant::now();
-        let segments = self.shared.cluster.layer(layer)?;
+        if let Some((places, (header, index))) = self.local_memory(layer) {
+            match self.bring_from(
+                layer,
+                sink,
+                &places,
+                header,
+                index,
+                "this worker's disk",
+                started,
+            ) {
+                Ok(()) => return Ok(()),
+                // What the copy reads wrong, the pool may read right: a wake
+                // the pool can serve never fails for the copy. What the
+                // module refuses (an Io) it would refuse from the pool too.
+                Err(
+                    error @ (EngineError::Corrupt(..)
+                    | EngineError::Pool(_)
+                    | EngineError::NotWhole(_)),
+                ) => {
+                    tracing::warn!(%layer, %error, "a pinned layer of memory's copy here does not read right: it is let go of and fetched again, and the layer is brought from the pool");
+                    self.copy_failed(layer);
+                }
+                Err(error) => return Err(error),
+            }
+        }
         let any = AnyLayer::Memory(layer.clone());
-        let found = self.shared.pools.find(&any, &segments)?;
-        let places = found.memory;
+        let segments = self.shared.cluster.layer(layer)?;
+        let places = self.shared.pools.find(&any, &segments)?.memory;
+        let (header, index) = self.whole_index(layer, &places)?;
+        self.bring_from(layer, sink, &places, header, index, "the pool", started)
+    }
+
+    /// Brings `layer`, read from `places` with its `header` and `index`, into
+    /// `sink`: from the pool, or from the copy a pin keeps here.
+    #[allow(clippy::too_many_arguments)]
+    fn bring_from(
+        &self,
+        layer: &MemoryLayerName,
+        sink: &dyn PageSink,
+        places: &BTreeMap<u32, PoolPlace>,
+        header: MemoryHeader,
+        index: MemoryIndex,
+        from: &str,
+        started: Instant,
+    ) -> Result<(), EngineError> {
+        let any = AnyLayer::Memory(layer.clone());
         let layout = Stream {
             segment: self.shared.segment,
         };
-        let (header, index) = self.whole_index(layer, &places)?;
         let runs = Runs::new(index.pages);
         let pieces = runs.total.div_ceil(PIECE);
         let crcs = &index.crcs;
         let runs = &runs;
-        let places = &places;
         let any = &any;
         let shared = &self.shared;
         let stopped = || shared.is_stopped();
@@ -850,8 +902,183 @@ impl Engine {
             module_write_ms = module.ms(BRING_WRITERS),
             buffers_wait_ms = buffers.ms(1),
             finish_ms = ms(finishing.elapsed()),
-            "a layer of memory was brought from the pool"
+            from,
+            "a layer of memory was brought"
         );
         Ok(())
+    }
+}
+
+/// How much of a pinned layer of memory is read from the pool at once.
+const COPIED_AT_ONCE: u64 = 16 << 20;
+
+impl Engine {
+    pub(super) fn pinned_memory_file(&self, layer: &MemoryLayerName) -> std::path::PathBuf {
+        self.pinned_memory_dir().join(escaped(layer.as_str()))
+    }
+
+    /// The copy of pinned `layer` read wrong: it is let go of, and the pin
+    /// fetches it again.
+    fn copy_failed(&self, layer: &MemoryLayerName) {
+        self.unpin_memory(layer);
+        self.pins.again(&AnyLayer::Memory(layer.clone()));
+    }
+
+    /// The copy a pin keeps on this worker of `layer`, when it is pinned and
+    /// the copy is whole: its places, each segment of the pool whole in the
+    /// copy at its ordinal's place, and its index. A copy is only ever there whole: it is written
+    /// aside and renamed into place.
+    fn local_memory(
+        &self,
+        layer: &MemoryLayerName,
+    ) -> Option<(BTreeMap<u32, PoolPlace>, (MemoryHeader, MemoryIndex))> {
+        if !self.pins.holds(&AnyLayer::Memory(layer.clone())) {
+            return None;
+        }
+        // Opened as it is, for reading only: a copy removed meanwhile is not
+        // made again, empty, in its place.
+        let opened = FilePool::open_to_read(&self.pinned_memory_file(layer), 512).ok()?;
+        let len = opened.size();
+        let pool: Arc<dyn PoolIo> = Arc::new(opened);
+        let name = PoolName::from("pinned");
+        let segment = self.shared.segment;
+        let places: BTreeMap<u32, PoolPlace> = (0..len.div_ceil(segment))
+            .filter_map(|ordinal| {
+                Some((
+                    u32::try_from(ordinal).ok()?,
+                    PoolPlace::local(Arc::clone(&pool), name.clone(), ordinal * segment),
+                ))
+            })
+            .collect();
+        match self.whole_index(layer, &places) {
+            Ok(index) => Some((places, index)),
+            Err(error) => {
+                tracing::warn!(%layer, %error, "a pinned layer of memory's copy here does not read whole: it is read from the pool");
+                None
+            }
+        }
+    }
+
+    /// Whether pinned `layer` is whole on this worker.
+    pub(super) fn pinned_memory_here(&self, layer: &MemoryLayerName) -> bool {
+        self.local_memory(layer).is_some()
+    }
+
+    /// Brings pinned `layer` from the pool to this worker's disk, unless the
+    /// disk is tight; answers how far it is.
+    pub(super) fn bring_pinned_memory(&self, layer: &MemoryLayerName) -> Said {
+        if self.pinned_memory_here(layer) {
+            return Said::WHOLE;
+        }
+        match self.copy_pinned_memory(layer) {
+            Ok(said) => said,
+            Err(error) => {
+                tracing::info!(%layer, %error, "a pinned layer of memory did not come");
+                Said::COMING
+            }
+        }
+    }
+
+    fn copy_pinned_memory(&self, layer: &MemoryLayerName) -> Result<Said, EngineError> {
+        let any = AnyLayer::Memory(layer.clone());
+        let segments = self.shared.cluster.layer(layer)?;
+        let places = self.shared.pools.find(&any, &segments)?.memory;
+        self.whole_index(layer, &places)?;
+        let segment = self.shared.segment;
+        let len = places
+            .keys()
+            .next_back()
+            .map_or(0, |last| (u64::from(*last) + 1) * segment);
+        if !self.room_for(COPIED_AT_ONCE.min(len)) {
+            return Ok(Said {
+                whole: false,
+                lacks: len,
+            });
+        }
+        let file = self.pinned_memory_file(layer);
+        let io = |what: &str| {
+            let what = format!("{what} the pinned copy of {any} at {}", file.display());
+            move |source| EngineError::Io { what, source }
+        };
+        let directory = file.parent().unwrap_or(&file).to_owned();
+        std::fs::create_dir_all(&directory).map_err(io("making the directory of"))?;
+        let making = directory.join(format!(".{}.making", escaped(layer.as_str())));
+        let copied = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&making)
+            .map_err(io("starting"))?;
+        let written = (|| {
+            let mut buffer = Vec::new();
+            for (ordinal, place) in &places {
+                let mut within = 0;
+                while within < segment {
+                    let step = COPIED_AT_ONCE.min(segment - within);
+                    if self.shared.is_stopped() || !self.pins.holds(&any) || !self.room_for(step) {
+                        return Ok(false);
+                    }
+                    buffer.resize(usize::try_from(step).unwrap_or(0), 0);
+                    virtax_pool::in_background(|| place.pool.read(place.at + within, &mut buffer))?;
+                    std::os::unix::fs::FileExt::write_all_at(
+                        &copied,
+                        &buffer,
+                        u64::from(*ordinal) * segment + within,
+                    )
+                    .map_err(io("writing"))?;
+                    within += step;
+                }
+            }
+            copied.set_len(len).map_err(io("sizing"))?;
+            copied.sync_all().map_err(io("syncing"))?;
+            std::fs::rename(&making, &file).map_err(io("putting in place"))?;
+            Ok::<bool, EngineError>(true)
+        })();
+        if !matches!(written, Ok(true)) {
+            let _ = std::fs::remove_file(&making);
+        }
+        if !written? {
+            return Ok(Said::COMING);
+        }
+        if !self.pins.holds(&any) {
+            self.unpin_memory(layer);
+            return Ok(Said::COMING);
+        }
+        if !self.pinned_memory_here(layer) {
+            self.unpin_memory(layer);
+            return Ok(Said::COMING);
+        }
+        tracing::info!(%layer, bytes = len, "a pinned layer of memory is whole on this worker");
+        Ok(Said::WHOLE)
+    }
+
+    /// Lets go of the copy a pin kept here of `layer`. A bring reading it
+    /// goes on: its file is gone only once the bring closes it.
+    pub(super) fn unpin_memory(&self, layer: &MemoryLayerName) {
+        let file = self.pinned_memory_file(layer);
+        match std::fs::remove_file(&file) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::warn!(%layer, file = %file.display(), %error, "an unpinned layer of memory's copy was not removed")
+            }
+        }
+    }
+}
+
+/// Takes the answer of one write of a save on its way: counted as answered
+/// before its failure is said, so that what is left to drain is right.
+fn one_answer(
+    receiver: &mpsc::Receiver<Result<(), super::pool::PoolFailure>>,
+    in_flight: &mut usize,
+) -> Result<(), EngineError> {
+    let answer = receiver.recv();
+    *in_flight -= 1;
+    match answer {
+        Ok(answered) => answered.map_err(EngineError::from),
+        Err(_) => {
+            *in_flight = 0;
+            Err(EngineError::Stopped)
+        }
     }
 }

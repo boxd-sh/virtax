@@ -1231,3 +1231,19 @@ async fn a_page_written_while_the_switch_is_readied_arrives_whole() {
             .collect::<Vec<_>>()
     );
 }
+
+/// Switched away at the ninth rules, worker-0 still holds a place of the
+/// volume's live layer the switch did not name: one granted to the layer
+/// since, as its view catches up with the switch that made it the holder.
+/// The layer's writer may write there: nothing of it is given back.
+#[tokio::test]
+async fn a_place_of_a_live_layer_switched_away_is_never_given_back_by_the_worker_it_left() {
+    let Handed {
+        gave_back, state, ..
+    } = hand_over_named("prepared-held-after-switch", Some(built())).await;
+    assert_eq!(
+        state.machines[&MachineId::from("prepared-held-after-switch")].on,
+        Some("worker-1".into())
+    );
+    assert!(!gave_back, "a place of the live layer is given back");
+}

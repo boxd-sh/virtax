@@ -214,6 +214,8 @@ message Change {
     SetLicense set_license = 119;
     EndpointSaid endpoint_said = 120;
     HasSaid has_said = 121;
+    Pin pin = 122;
+    PinnedSaid pinned_said = 123;
   }
 }
 
@@ -401,6 +403,9 @@ message State {
   // From rules 6: the license installed in the cluster, as the text it was
   // installed from; empty when no license is installed.
   string license = 67;
+  // From rules 9: what each worker last said it has of what is pinned to
+  // it, by worker, in the order they first said it.
+  repeated PinnedSaid pins_held = 68;
 }
 
 // A thing of an ordered kind and the number it was taken in under, counted

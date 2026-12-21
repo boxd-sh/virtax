@@ -15,7 +15,7 @@
 // compares them with what the package's own declarations offer. Nothing is printed of a secret: only names, ids
 // and the checks' words.
 import { readFileSync, writeFileSync } from "node:fs";
-import { GiB, VirtaxError, connect, type Client, type LicenseSeen, type Machine, type OciMachine } from "virtax";
+import { GiB, MiB, VirtaxError, connect, type Client, type LicenseSeen, type Machine, type OciMachine } from "virtax";
 
 type Check = { name: string; ok: boolean; detail: string; seconds: number };
 
@@ -383,6 +383,93 @@ await section("networks and disks", async () => {
   if (fromImage) await step("disk.remove (from an image)", () => c.disk.remove(fromImage.id));
 });
 
+// Pinning: a small disk of its own and a point of a small machine of its own, each pinned to every worker (and
+// waited for until `pinned` says it is on all of them), then to one worker named, then unpinned; and the refusals of
+// a pin to a node that is no worker and to one that does not exist. Beside the rest, as the EFI path is; whatever
+// fails, what it made is unpinned and removed at its end.
+type PinnedSeen = { readonly pinned?: { readonly on: readonly string[]; readonly to?: readonly string[]; readonly workers: number; readonly waiting?: string } };
+const pinnedSaid = (thing: PinnedSeen) => JSON.stringify(thing.pinned ?? null);
+
+/** GET until its `pinned` says it is on every worker it is to be on (or THERE says so), within SECONDS: the last answer. */
+async function whole<T extends PinnedSeen>(get: () => Promise<T>, seconds: number, there = (p: NonNullable<PinnedSeen["pinned"]>) => p.workers > 0 && p.on.length >= p.workers): Promise<T> {
+  const until = Date.now() + seconds * 1000;
+  for (;;) {
+    const now = await get();
+    const pinned = now.pinned;
+    if (pinned && there(pinned)) return now;
+    if (Date.now() > until) throw new Error(`not on every worker within ${seconds} s: ${pinnedSaid(now)}`);
+    await new Promise((done) => setTimeout(done, 3000));
+  }
+}
+
+/** The pins of one disk or point: to every worker, to WORKERS[0] alone, the refusals, and the unpin. */
+async function pins<T extends PinnedSeen>(
+  what: "disk" | "point",
+  calls: { pin: (on?: string[]) => Promise<T>; unpin: () => Promise<T>; get: () => Promise<T> },
+  workers: readonly string[],
+  notWorker: string | undefined,
+) {
+  const known = (pinned: NonNullable<PinnedSeen["pinned"]>) => pinned.on.every((one) => workers.includes(one));
+  await step(`${what}.pin (every worker)`, () => calls.pin(), (t) =>
+    t.pinned && t.pinned.to === undefined && t.pinned.workers >= 1 && t.pinned.workers <= workers.length && known(t.pinned) ? undefined : pinnedSaid(t));
+  await step(`${what}.pin: on every worker it is to be on`, () => whole(calls.get, 240), (t) =>
+    t.pinned && t.pinned.on.length === t.pinned.workers && known(t.pinned) ? undefined : pinnedSaid(t), 270);
+  const one = workers[0]!;
+  await step(`${what}.pin (one worker named)`, () => calls.pin([one]), (t) =>
+    t.pinned && t.pinned.workers === 1 && t.pinned.to?.length === 1 && t.pinned.to[0] === one ? undefined : pinnedSaid(t));
+  await step(`${what}.pin: on the worker named`, () => whole(calls.get, 120, (p) => p.workers === 1 && p.on.includes(one)), (t) =>
+    t.pinned && t.pinned.workers === 1 && t.pinned.to?.[0] === one && t.pinned.on.includes(one) ? undefined : pinnedSaid(t), 150);
+  if (notWorker) await refused(`${what}.pin (to a node that is no worker)`, () => calls.pin([notWorker]), ["not-a-worker"]);
+  await refused(`${what}.pin (to a node that does not exist)`, () => calls.pin([`nightly-sdk-${slug}-nonode`]), ["no-such-node"]);
+  await step(`${what}.unpin`, () => calls.unpin(), (t) => (t.pinned === undefined ? undefined : pinnedSaid(t)));
+}
+
+const pinWork = (async () => {
+  await section("pinning", async () => {
+    const nodes = await c.node.list();
+    const workers = nodes.filter((one) => one.kind === "worker").map((one) => one.name);
+    const leader = await c.cluster.leader().catch(() => undefined);
+    const notWorker = leader?.kind === "control" ? leader.name : nodes.find((one) => one.kind !== "worker")?.name;
+    if (workers.length === 0) throw new Error("the cluster has no worker");
+    let disk: Awaited<ReturnType<Client["disk"]["create"]>> | undefined;
+    let pinMachine: Machine | undefined;
+    let point: Awaited<ReturnType<Client["point"]["get"]>> | undefined;
+    try {
+      disk = await step("disk.fromImage (to pin)", () => c.disk.fromImage(imageRef, named("pin"), { wait: true }), (d) => (d.ready ? undefined : "not ready"), 300);
+      if (disk) {
+        const id = disk.id;
+        await pins("disk", { pin: (on) => c.disk.pin(id, on ? { on } : undefined), unpin: () => c.disk.unpin(id), get: () => c.disk.get(id) }, workers, notWorker);
+      }
+      const image = await step("image.oci (a machine to pin a point of)", () => c.image.oci(imageRef, named("pin-boot")), (i) => (i.kind === "oci" ? undefined : i.kind), 300);
+      if (!image) return;
+      pinMachine = await step("machine.create (a point to pin)", () => c.machine.create({ ...named("pin-machine"), from: image, cpus: 1, memory: MiB(512), command: ["sh", "-c", "exec sleep 1000000"] }), (m) => (m.kind === "oci" ? undefined : m.kind), 120);
+      if (!pinMachine) return;
+      const machineId = pinMachine.id;
+      await step("machine.until (a point to pin)", () => c.machine.until(machineId, "running"), (m) => (m.phase === "running" ? undefined : m.phase), 180);
+      point = await step("machine.capture (a point to pin)", () => c.machine.capture(machineId, named("pin-point"), { wait: true }), (p) => (p.ready ? undefined : "not ready"), 240);
+      if (point) {
+        const id = point.id;
+        await pins("point", { pin: (on) => c.point.pin(id, on ? { on } : undefined), unpin: () => c.point.unpin(id), get: () => c.point.get(id) }, workers, notWorker);
+      }
+    } finally {
+      if (point) {
+        const id = point.id;
+        await c.point.unpin(id).catch(() => undefined);
+        await step("point.remove (pinned)", () => c.point.remove(id), undefined, 120);
+      }
+      if (pinMachine) {
+        const id = pinMachine.id;
+        await step("machine.remove (a point to pin, with its disks)", () => c.machine.stop(id, { force: true, wait: true }).then(() => c.machine.remove(id, { disks: "all" })), (r) => (r.removed === id ? undefined : r.removed), 120);
+      }
+      if (disk) {
+        const id = disk.id;
+        await c.disk.unpin(id).catch(() => undefined);
+        await step("disk.remove (pinned)", () => c.disk.remove(id), undefined, 120);
+      }
+    }
+  });
+})();
+
 let efiMachine: Machine | undefined;
 const efiWork = (async () => {
   // The EFI path: a disk from a URL, an EFI image, a machine the firmware boots, its serial console.
@@ -682,6 +769,7 @@ await section("ingress: ports, gateways, zones, certificates, hosts", async () =
 });
 
 await efiWork;
+await pinWork;
 
 await section("removal", async () => {
   if (machine) {

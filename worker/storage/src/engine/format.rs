@@ -673,6 +673,141 @@ impl LayerState {
     }
 }
 
+/// What the open of a whole disk layer pinned here read from the pool: the
+/// places of its log, map and checkpoint by ordinal, as their headers named
+/// them, the node that wrote each segment of its log, and its map's head and
+/// body. Kept in the layer's dir once the pin has it
+/// whole, so that a later open reads nothing from the pool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedOpen {
+    pub layer: String,
+    pub segment: u64,
+    pub chunk: u64,
+    pub log: Vec<(u32, String, u64)>,
+    pub map: Vec<(u32, String, u64)>,
+    pub checkpoint: Vec<(u32, String, u64)>,
+    pub log_writers: Vec<(u32, String)>,
+    pub head: Vec<u8>,
+    pub body: Vec<u8>,
+}
+
+impl PinnedOpen {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(b"VXPO");
+        body.extend_from_slice(&VERSION.to_le_bytes());
+        body.extend_from_slice(&(self.layer.len() as u16).to_le_bytes());
+        body.extend_from_slice(&self.segment.to_le_bytes());
+        body.extend_from_slice(&self.chunk.to_le_bytes());
+        body.extend_from_slice(self.layer.as_bytes());
+        for places in [&self.log, &self.map, &self.checkpoint] {
+            body.extend_from_slice(&(places.len() as u32).to_le_bytes());
+            for (ordinal, pool, at) in places {
+                body.extend_from_slice(&ordinal.to_le_bytes());
+                body.extend_from_slice(&at.to_le_bytes());
+                body.extend_from_slice(&(pool.len() as u16).to_le_bytes());
+                body.extend_from_slice(pool.as_bytes());
+            }
+        }
+        body.extend_from_slice(&(self.log_writers.len() as u32).to_le_bytes());
+        for (ordinal, writer) in &self.log_writers {
+            body.extend_from_slice(&ordinal.to_le_bytes());
+            body.extend_from_slice(&(writer.len() as u16).to_le_bytes());
+            body.extend_from_slice(writer.as_bytes());
+        }
+        for bytes in [&self.head, &self.body] {
+            body.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            body.extend_from_slice(bytes);
+        }
+        sealed_record(body)
+    }
+
+    pub fn decode(record: &[u8]) -> Result<Self, FormatError> {
+        opened_record(record, b"VXPO")?;
+        let end = record.len() - 4;
+        let get = Get {
+            bytes: &record[..end],
+        };
+        let len = usize::from(get.u16(6)?);
+        if len > MAX_LAYER_NAME {
+            return Err(FormatError::Invalid("a pinned layer's name is too long"));
+        }
+        let segment = get.u64(8)?;
+        let chunk = get.u64(16)?;
+        let layer = get.text(24, len)?;
+        let mut at = 24 + len;
+        let log = pinned_places(&get, &mut at)?;
+        let map = pinned_places(&get, &mut at)?;
+        let checkpoint = pinned_places(&get, &mut at)?;
+        let log_writers = pinned_writers(&get, &mut at)?;
+        let head = pinned_bytes(&get, &mut at)?;
+        let body = pinned_bytes(&get, &mut at)?;
+        if at != end {
+            return Err(FormatError::Invalid(
+                "a pinned layer's record has the wrong length",
+            ));
+        }
+        Ok(Self {
+            layer,
+            segment,
+            chunk,
+            log,
+            map,
+            checkpoint,
+            log_writers,
+            head,
+            body,
+        })
+    }
+}
+
+fn pinned_places(get: &Get<'_>, at: &mut usize) -> Result<Vec<(u32, String, u64)>, FormatError> {
+    let count = get.u32(*at)? as usize;
+    *at += 4;
+    let mut places = Vec::with_capacity(count.min(1 << 16));
+    for _ in 0..count {
+        let ordinal = get.u32(*at)?;
+        let place = get.u64(*at + 4)?;
+        let name = usize::from(get.u16(*at + 12)?);
+        if name > MAX_NODE_NAME {
+            return Err(FormatError::Invalid("a pool's name is too long"));
+        }
+        places.push((ordinal, get.text(*at + 14, name)?, place));
+        *at += 14 + name;
+    }
+    Ok(places)
+}
+
+fn pinned_writers(get: &Get<'_>, at: &mut usize) -> Result<Vec<(u32, String)>, FormatError> {
+    let count = get.u32(*at)? as usize;
+    *at += 4;
+    let mut writers = Vec::with_capacity(count.min(1 << 16));
+    for _ in 0..count {
+        let ordinal = get.u32(*at)?;
+        let name = usize::from(get.u16(*at + 4)?);
+        if name > MAX_NODE_NAME {
+            return Err(FormatError::Invalid("a node's name is too long"));
+        }
+        writers.push((ordinal, get.text(*at + 6, name)?));
+        *at += 6 + name;
+    }
+    Ok(writers)
+}
+
+fn pinned_bytes(get: &Get<'_>, at: &mut usize) -> Result<Vec<u8>, FormatError> {
+    let count = usize::try_from(get.u64(*at)?)
+        .map_err(|_| FormatError::Invalid("a pinned layer's map is too long"))?;
+    *at += 8;
+    let end = at.checked_add(count).ok_or(FormatError::Truncated)?;
+    let read = get
+        .bytes
+        .get(*at..end)
+        .ok_or(FormatError::Truncated)?
+        .to_vec();
+    *at = end;
+    Ok(read)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pushed {
     pub tag: u64,
@@ -917,6 +1052,25 @@ mod tests {
         let encoded = state.encode();
         flips_are_caught(&encoded, encoded.len(), |bad| {
             LayerState::decode(bad).is_ok()
+        });
+        let pinned = PinnedOpen {
+            layer: "v-0".to_owned(),
+            segment: 1 << 26,
+            chunk: 1 << 24,
+            log: vec![
+                (0, "pool-a".to_owned(), 1 << 26),
+                (3, "pool-b".to_owned(), 0),
+            ],
+            map: vec![(0, "pool-a".to_owned(), 2 << 26)],
+            checkpoint: vec![(1, "pool-b".to_owned(), 1 << 26)],
+            log_writers: vec![(0, "worker-0".to_owned()), (3, "worker-1".to_owned())],
+            head: vec![7; 4096],
+            body: vec![9; 100],
+        };
+        assert_eq!(PinnedOpen::decode(&pinned.encode()), Ok(pinned.clone()));
+        let encoded = pinned.encode();
+        flips_are_caught(&encoded, encoded.len(), |bad| {
+            PinnedOpen::decode(bad).is_ok()
         });
         let pushed = Pushed {
             tag: 3,

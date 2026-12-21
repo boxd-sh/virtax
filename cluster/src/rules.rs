@@ -89,6 +89,21 @@ pub fn eighth_number(rules: u32) -> bool {
     rules >= EIGHTH
 }
 
+/// The number of the ninth rules: a disk or a point pinned, kept whole on
+/// every worker of its architecture.
+pub const NINTH: u32 = 9;
+
+/// Whether `state` applies changes by the ninth rules or newer: only then
+/// can a disk or a point be pinned.
+pub fn ninth(state: &crate::state::State) -> bool {
+    ninth_number(crate::rules_of(state))
+}
+
+/// [`ninth`] for a number of rules that no state holds yet.
+pub fn ninth_number(rules: u32) -> bool {
+    rules >= NINTH
+}
+
 /// Whether a node whose build said `applies` can apply `rules`: one that
 /// said nothing cannot.
 pub fn can(applies: Option<Applies>, rules: u32) -> bool {

@@ -11,7 +11,9 @@ use super::cluster::{
 };
 use super::disk::{Chain, Disk};
 use super::extents::ExtentMap;
-use super::format::{BLOCK, BLOCK_U64, LayerState, MapHeader, Pushed, decode_extents, tag};
+use super::format::{
+    BLOCK, BLOCK_U64, LayerState, MapHeader, PinnedOpen, Pushed, decode_extents, tag,
+};
 use super::layer::{
     KEPT_FOR_FOLLOWER, Layer, Log, LogStats, Phase, keep_clean, newest_checkpoint, push,
     referenced, replay,
@@ -23,6 +25,8 @@ use super::{EngineConfig, EngineError};
 
 #[path = "follow.rs"]
 mod follow;
+#[path = "let_go.rs"]
+mod let_go;
 
 pub use follow::{Followed, Released, Tail};
 
@@ -39,6 +43,12 @@ struct Read {
 
 /// A frozen layer's map as read from the pool: its head, and its body when
 /// the head is the layer's.
+/// The file in a pinned disk layer's dir that keeps what its open reads
+/// from the pool (see [`Engine::keep_pinned_open`]). It carries the store's
+/// format version: a change of that format drops every pin record, which
+/// is then read again from the pool and kept anew.
+pub(super) const PIN_RECORD: &str = "pinned";
+
 struct MapRead {
     head: Result<Vec<u8>, EngineError>,
     body: Option<Result<Vec<u8>, EngineError>>,
@@ -108,6 +118,7 @@ impl Drop for Ahead {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InUse {
     Served,
+    Pinned,
     Pushed,
     Saved,
     Brought,
@@ -117,6 +128,7 @@ impl fmt::Display for InUse {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             InUse::Served => "served here",
+            InUse::Pinned => "pinned here",
             InUse::Pushed => "being pushed to the pool",
             InUse::Saved => "being saved to the pool",
             InUse::Brought => "being brought from the pool",
@@ -155,17 +167,25 @@ pub struct Engine {
     /// The worker's room as last answered: free, kept, the band then, and
     /// when.
     last_room: Mutex<Option<(u64, u64, u64, Instant)>>,
+    /// What the last look at the worker's room gave a live layer that does
+    /// not write: whether the pool is short, and how many segments with no
+    /// place it may begin. None while the worker does not say its room.
+    last_look: Mutex<Option<(bool, u64)>>,
     /// The places granted to a held live layer that hold no header of it, by
     /// volume: given back once it is resumed, as the worker it came from may
     /// still write them until then.
     held_strays: Mutex<HashMap<VolumeName, HeldStrays>>,
-    forgetting: RwLock<()>,
+    pub(super) forgetting: RwLock<()>,
     /// How many times `forgetting` was held for writing: an open that asked
     /// the worker for its volume before it took the lock for reading asks
     /// again when this moved meanwhile.
     forgot: std::sync::atomic::AtomicU64,
     pub(super) memory_work: Mutex<HashMap<MemoryLayerName, InUse>>,
     pub(super) keeping: Mutex<BTreeSet<PointId>>,
+    /// The keeps of points' states ordered and not ended yet, each counted:
+    /// told kept with those under way, as a keep waiting its turn may still
+    /// write the state.
+    keeps_ordered: Mutex<BTreeMap<PointId, usize>>,
     /// The layers this engine imports now, before they are its layers.
     pub(super) importing: Mutex<BTreeSet<LayerName>>,
     pub(super) saves: Mutex<HashMap<MemoryLayerName, Arc<super::memory::OneSave>>>,
@@ -175,6 +195,10 @@ pub struct Engine {
     /// The leave to read frozen layers ahead of opening them, shared by every
     /// warm of this engine.
     reading_ahead: Arc<ReadingAhead>,
+    /// The layers pinned here.
+    pub(super) pins: Arc<super::pin::Pins>,
+    /// The pins' copies found at start that no pin has claimed yet.
+    pub(super) copies: super::copies::Copies,
     /// [`ASKED_AGAIN_MOST`], but for a test.
     asked_again_most: Mutex<Duration>,
 }
@@ -244,17 +268,21 @@ impl Engine {
             doors: Mutex::new(HashMap::new()),
             pushing: Mutex::new(Vec::new()),
             last_room: Mutex::new(None),
+            last_look: Mutex::new(None),
             held_strays: Mutex::default(),
             forgetting: RwLock::new(()),
             forgot: std::sync::atomic::AtomicU64::new(0),
             memory_work: Mutex::new(HashMap::new()),
             keeping: Mutex::new(BTreeSet::new()),
+            keeps_ordered: Mutex::default(),
             importing: Mutex::new(BTreeSet::new()),
             saves: Mutex::new(HashMap::new()),
             tight,
             wanted: Arc::new((Mutex::new(0), std::sync::Condvar::new())),
             kept_room: Arc::default(),
             reading_ahead: ReadingAhead::new(READ_AHEAD),
+            pins: Arc::default(),
+            copies: super::copies::Copies::default(),
             asked_again_most: Mutex::new(ASKED_AGAIN_MOST),
         });
         for (name, pool) in engine.shared.pools.each() {
@@ -290,6 +318,8 @@ impl Engine {
         engine.clear_dropped();
         engine.put_back_held()?;
         Engine::keep_room(&engine);
+        engine.find_copies();
+        Engine::keep_pins(&engine);
         let weak = Arc::downgrade(&engine);
         engine
             .shared
@@ -312,10 +342,20 @@ impl Engine {
             .lock()
             .map(|pushing| pushing.clone())
             .unwrap_or_default();
+        // With no live layer here the room is not looked at, and the last
+        // look is no longer the room's: a layer opened later is not seeded
+        // from a look of any age (a short spell long over), but starts as on
+        // a first look.
         if layers.is_empty() {
+            if let Ok(mut look) = self.last_look.lock() {
+                *look = None;
+            }
             return;
         }
         let Some((free, kept)) = self.shared.cluster.room() else {
+            if let Ok(mut look) = self.last_look.lock() {
+                *look = None;
+            }
             for layer in &layers {
                 layer
                     .pool_short
@@ -377,6 +417,9 @@ impl Engine {
         // that a write after a quiet while does not wait for a look.
         let room = free.saturating_sub(kept + band);
         let idle_share = u64::from(room > writing + idle);
+        if let Ok(mut look) = self.last_look.lock() {
+            *look = Some((short, idle_share));
+        }
         // With any room above the band each writer may begin at least one:
         // what that takes past the room is at most a segment a writer, which
         // the band keeps for each. With none, the pool is short, and a
@@ -848,12 +891,33 @@ impl Engine {
             .unwrap_or_default()
     }
 
+    /// Layer `name`, open here, as it was opened: its log's places by
+    /// ordinal, its whole places and its map, said: for a test that opens a
+    /// layer two ways and compares them.
+    #[cfg(feature = "testing")]
+    pub fn opened_as(&self, name: &LayerName) -> Option<String> {
+        let layer = self.known(name)?;
+        Some(format!(
+            "log {:?} whole {:?} map {:?}",
+            self.log_places(name),
+            layer.whole_places(),
+            layer.map_extents()
+        ))
+    }
+
+    /// Whether disk layer `name` keeps what its pin read of its open: for a
+    /// test.
+    #[cfg(feature = "testing")]
+    pub fn keeps_pinned_open(&self, name: &LayerName) -> bool {
+        self.pin_record_path(name).exists()
+    }
+
     /// What the log of `name` holds, while this engine has the layer.
     pub fn log_stats(&self, name: &LayerName) -> Option<LogStats> {
         self.known(name).map(|layer| layer.stats())
     }
 
-    fn known(&self, name: &LayerName) -> Option<Arc<Layer>> {
+    pub(super) fn known(&self, name: &LayerName) -> Option<Arc<Layer>> {
         self.layers.lock().ok()?.get(name).cloned()
     }
 
@@ -864,6 +928,38 @@ impl Engine {
         // A layer opened here may already be whole in the pool, or pushed
         // in part, with its local copy here: the room keeper may let it go.
         self.shared.may_drop();
+    }
+
+    /// A live layer opened between two looks at the worker's room starts
+    /// from what the last look gave one that does not write, rather than
+    /// with no bound until the next look. Looks held for a test leave it as
+    /// one whose look is late.
+    fn seed_from_the_last_look(&self, layer: &Arc<Layer>) {
+        if layer.phase() != Phase::Live
+            || self
+                .shared
+                .looks_held
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
+        let Some((short, share)) = self.last_look.lock().ok().and_then(|look| *look) else {
+            return;
+        };
+        layer
+            .may_begin
+            .store(share, std::sync::atomic::Ordering::Release);
+        layer
+            .pool_short
+            .store(short, std::sync::atomic::Ordering::Release);
+        if short {
+            layer
+                .short_spells
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        layer.trace(|| {
+            format!("opened between looks: the pool is short: {short}, may begin {share}")
+        });
     }
 
     fn start_pushing(&self, layer: &Arc<Layer>) {
@@ -881,6 +977,7 @@ impl Engine {
             .filter(|held| held.phase() == Phase::Whole)
             .map(Arc::as_ptr)
             .collect();
+        self.seed_from_the_last_look(layer);
         if let Ok(mut pushing) = self.pushing.lock() {
             pushing.retain(|held| !whole.contains(&Arc::as_ptr(held)));
             pushing.push(Arc::clone(layer));
@@ -890,10 +987,15 @@ impl Engine {
         }
         let shared = Arc::clone(&self.shared);
         let pushed = Arc::clone(layer);
-        self.shared
+        layer.push_began();
+        let started = self
+            .shared
             .spawn(format!("virtax-push-{}", layer.name), move || {
                 virtax_pool::in_background(|| push(&shared, &pushed));
             });
+        if !started {
+            layer.push_never_began();
+        }
         if layer.phase() == Phase::Live {
             let shared = Arc::clone(&self.shared);
             let cleaned = Arc::clone(layer);
@@ -1248,8 +1350,31 @@ impl Engine {
     /// Lets go of the bytes of `segments`, given back by this worker and read
     /// by no worker any more, in the pools that do; see [`Pools::delete`].
     /// Waits on the pools: never on the engine's thread.
-    pub fn delete_given_back(&self, segments: &[(PoolName, u64)]) {
-        self.shared.pools.delete(segments);
+    pub fn delete_given_back(&self, segments: &[(PoolName, u64, Option<AnyLayer>)]) {
+        // A place, given back or freed of a layer, is deleted only while
+        // the record names no one at it: granted since (to another writer of
+        // this worker, by a program that started again, or around a
+        // give-back told late), it is someone's again, and the delete would
+        // take its new writing. Asked of each segment just before its own
+        // delete. The worker holds a place from its queueing until its delete
+        // is told ended, and is told what is still being deleted at every new
+        // conversation; this is the belt.
+        let unclaimed = |on: &PoolName, at: u64, freed: Option<&AnyLayer>| match self
+            .shared
+            .cluster
+            .place(on, at)
+        {
+            Ok(held) if held.iter().all(|segment| segment.usage == Use::Free) => true,
+            Ok(held) => {
+                tracing::info!(%on, at, ?freed, usage = ?held.first().map(|segment| &segment.usage), "a place to delete is someone's again: not deleted");
+                false
+            }
+            Err(why) => {
+                tracing::warn!(%on, at, ?freed, %why, "whether a place to delete is someone's again is not known: not deleted, its bytes stay until written again");
+                false
+            }
+        };
+        self.shared.pools.delete(segments, &unclaimed);
     }
 
     /// The worker's room as last answered: free, kept, the band then, and
@@ -1337,6 +1462,16 @@ impl Engine {
             .store(held, std::sync::atomic::Ordering::Release);
     }
 
+    /// Frozen layer `name`, open here from `segments`, the places the
+    /// cluster has for it.
+    pub(super) fn open_frozen(
+        &self,
+        name: &LayerName,
+        segments: &[Segment],
+    ) -> Result<Arc<Layer>, EngineError> {
+        self.frozen_layer(name, segments, None)
+    }
+
     /// Learns, for a layer already open here whole that lacks places its
     /// map reaches, those places from `segments`, the places the cluster
     /// has: the headers of the layer's places its store does not have are
@@ -1417,6 +1552,11 @@ impl Engine {
             return Ok(layer);
         }
         let any = AnyLayer::Disk(name.clone());
+        if read.is_none()
+            && let Some(layer) = self.open_as_pinned(name, segments)
+        {
+            return Ok(layer);
+        }
         // The leave a layer read ahead holds goes back once it is opened.
         let (found, map, _ahead) = match read {
             Some(read) => {
@@ -1458,6 +1598,190 @@ impl Engine {
             return Ok(layer);
         }
         Err(EngineError::NotWhole(any))
+    }
+
+    /// Opens disk layer `name`, pinned here and not known here yet, from what
+    /// its pin kept of its open ([`PIN_RECORD`]): nothing is read from the
+    /// pool. Only while it is pinned, and only if the cluster's answer,
+    /// `segments`, names every place the record keeps sealed for this layer:
+    /// a whole layer's sealed places are no one else's until they are given
+    /// back, which the answer would show; a view behind would not, so it is
+    /// also used only for a layer whole here, every chunk kept and every
+    /// segment its map reaches placed: one that reads nothing from the pool.
+    /// Otherwise, or if the record does not decode, names another layer or
+    /// sizes, or does not open whole, it is removed and the layer is opened
+    /// from the pool as if it never was: none, and nothing of it is used.
+    fn open_as_pinned(&self, name: &LayerName, segments: &[Segment]) -> Option<Arc<Layer>> {
+        if !self.is_pinned(name) {
+            return None;
+        }
+        let path = self.pin_record_path(name);
+        let record = fs::read(&path).ok()?;
+        let why = match self.pinned_found(name, &record, segments) {
+            Ok((found, map)) => {
+                let end = found
+                    .log
+                    .keys()
+                    .next_back()
+                    .map_or(0, |last| (u64::from(*last) + 1) * self.shared.segment);
+                // Only a layer whole here, its chunks all kept: a chunk read
+                // from a recorded place whose header was not read could be
+                // another layer's, were this worker's view behind. Nothing is
+                // set aside on the record's account.
+                let fits = match LayerStore::exists(&self.shared.layers_root, name.as_str()) {
+                    true => self.local_store_fits(name, &found, false),
+                    false => Err("this worker keeps no copy of it".to_owned()),
+                };
+                match fits.map(|()| self.whole_layer(name, &found, end, map)) {
+                    Err(why) => why,
+                    Ok(Ok(Some(layer)))
+                        if layer.store.chunks_lacking().is_empty()
+                            && layer.reached_unplaced().is_empty() =>
+                    {
+                        tracing::info!(layer = %name, "a pinned layer is opened from what its pin kept: nothing is read from the pool");
+                        self.remember(&layer);
+                        self.tell_whole_unless_agreed(&layer, segments);
+                        return Some(layer);
+                    }
+                    Ok(Ok(Some(_))) => {
+                        "this worker's copy lacks chunks of it, which would be read from the pool"
+                            .to_owned()
+                    }
+                    Ok(Ok(None)) => "it does not open whole".to_owned(),
+                    Ok(Err(error)) => error.to_string(),
+                }
+            }
+            Err(why) => why,
+        };
+        tracing::info!(layer = %name, why, "what a pin kept of its layer's open is not used: the layer is opened from the pool");
+        let _ = fs::remove_file(&path);
+        None
+    }
+
+    /// What `record` keeps of pinned layer `name`'s open, as a find in the
+    /// pool would have found it, checked against the cluster's `segments`.
+    fn pinned_found(
+        &self,
+        name: &LayerName,
+        record: &[u8],
+        segments: &[Segment],
+    ) -> Result<(Found, MapRead), String> {
+        let kept = PinnedOpen::decode(record).map_err(|error| error.to_string())?;
+        if kept.layer != name.as_str()
+            || kept.segment != self.shared.segment
+            || kept.chunk != self.shared.chunk
+        {
+            return Err("it names another layer, or other sizes".to_owned());
+        }
+        let any = AnyLayer::Disk(name.clone());
+        let place = |(ordinal, pool, at): &(u32, String, u64)| {
+            let sealed = segments.iter().find(|segment| {
+                segment.on.as_str() == pool
+                    && segment.at == *at
+                    && matches!(&segment.usage, Use::Sealed { layer } if *layer == any)
+            });
+            match sealed {
+                Some(segment) => self
+                    .shared
+                    .pools
+                    .place(segment)
+                    .map(|place| (*ordinal, place))
+                    .map_err(|error| error.to_string()),
+                None => Err(format!(
+                    "its place {pool}:{at} is not sealed for it in the cluster's answer"
+                )),
+            }
+        };
+        let mut found = Found::default();
+        for (kept, into) in [
+            (&kept.log, &mut found.log),
+            (&kept.map, &mut found.map),
+            (&kept.checkpoint, &mut found.checkpoint),
+        ] {
+            for entry in kept {
+                let (ordinal, place) = place(entry)?;
+                found.read.insert((place.name.clone(), place.at));
+                into.insert(ordinal, place);
+            }
+        }
+        found.log_writers = kept.log_writers.into_iter().collect();
+        let map = MapRead {
+            head: Ok(kept.head),
+            body: Some(Ok(kept.body)),
+        };
+        Ok((found, map))
+    }
+
+    /// Keeps, for disk layer `name`, pinned and whole here as `layer`, what
+    /// its open reads from the pool ([`PIN_RECORD`]), once: read again from
+    /// the pool now, as an open would read it. Nothing is kept for a layer
+    /// with a place sealed for it that holds another, or one granted that
+    /// holds no header of it: such a layer is opened from the pool.
+    pub(super) fn keep_pinned_open(&self, name: &LayerName, layer: &Layer) {
+        let path = self.pin_record_path(name);
+        if path.exists() || layer.phase() != Phase::Whole {
+            return;
+        }
+        let Ok(segments) = self.shared.cluster.disk_layer(name) else {
+            return;
+        };
+        let any = AnyLayer::Disk(name.clone());
+        let found = match self.shared.pools.find_all(&any, &segments) {
+            Ok(found) if found.overwritten.is_empty() && found.strays.is_empty() => found,
+            Ok(_) | Err(_) => return,
+        };
+        let MapRead {
+            head: Ok(head),
+            body: Some(Ok(body)),
+        } = self.read_map(name, &found, u64::MAX)
+        else {
+            return;
+        };
+        let places = |places: &BTreeMap<u32, PoolPlace>| {
+            places
+                .iter()
+                .map(|(ordinal, place)| (*ordinal, place.name.to_string(), place.at))
+                .collect()
+        };
+        let kept = PinnedOpen {
+            layer: name.to_string(),
+            segment: self.shared.segment,
+            chunk: self.shared.chunk,
+            log: places(&found.log),
+            map: places(&found.map),
+            checkpoint: places(&found.checkpoint),
+            log_writers: found
+                .log_writers
+                .iter()
+                .map(|(ordinal, writer)| (*ordinal, writer.clone()))
+                .collect(),
+            head,
+            body,
+        };
+        let temporary = path.with_extension("new");
+        let written = fs::write(&temporary, kept.encode())
+            .and_then(|()| fs::File::open(&temporary).and_then(|file| file.sync_all()))
+            .and_then(|()| fs::rename(&temporary, &path));
+        match written {
+            // Unpinned meanwhile: what was kept goes, as an unpin removes it.
+            Ok(()) if !self.is_pinned(name) => {
+                let _ = fs::remove_file(&path);
+            }
+            Ok(()) => {
+                tracing::info!(layer = %name, "a pinned layer keeps what its open reads from the pool")
+            }
+            Err(error) => {
+                let _ = fs::remove_file(&temporary);
+                tracing::warn!(layer = %name, %error, "what a pinned layer's open reads was not kept");
+            }
+        }
+    }
+
+    pub(super) fn pin_record_path(&self, name: &LayerName) -> std::path::PathBuf {
+        self.shared
+            .layers_root
+            .join(escaped(name.as_str()))
+            .join(PIN_RECORD)
     }
 
     /// Tells that `layer`, whole in the pool, is whole when this storage
@@ -2199,14 +2523,14 @@ impl Engine {
     ) -> Result<(), EngineError> {
         if self.disk(volume).is_none() && self.is_followed(volume) {
             tracing::info!(%volume, "a volume this worker only follows is let go as it is: it is not opened here and nothing of it is frozen here; its follow is left to the worker");
-            self.shared.tell(Told::Dropped(volume.clone()));
+            self.tell_dropped(volume)?;
             return Ok(());
         }
         if self.disk(volume).is_none() {
             let (record, segments) = match self.shared.cluster.volume(volume) {
                 Ok(found) => found,
                 Err(Asking::No(_)) => {
-                    self.shared.tell(Told::Dropped(volume.clone()));
+                    self.tell_dropped(volume)?;
                     return Ok(());
                 }
                 Err(Asking::Unanswered(why)) => return Err(EngineError::Unanswered(why)),
@@ -2220,7 +2544,7 @@ impl Engine {
                     volume: volume.clone(),
                     live: fresh,
                 });
-                self.shared.tell(Told::Dropped(volume.clone()));
+                self.tell_dropped(volume)?;
                 return Ok(());
             }
             if let Some(identity) = self.shared.identity.get() {
@@ -2251,7 +2575,7 @@ impl Engine {
                 match (dropping, not_served) {
                     (DropFor::Removal, Some(live)) => {
                         tracing::info!(%volume, layer = %live, "a volume not served here, its live layer not in this store, is dropped without opening it: its machine is removed");
-                        self.shared.tell(Told::Dropped(volume.clone()));
+                        self.tell_dropped(volume)?;
                         return Ok(());
                     }
                     (DropFor::Stop, Some(live)) => {
@@ -2279,7 +2603,7 @@ impl Engine {
                 if left_here {
                     tracing::info!(%volume, open = ?record.open, "a volume that is not open here is let go without opening it again");
                 }
-                self.shared.tell(Told::Dropped(volume.clone()));
+                self.tell_dropped(volume)?;
                 return Ok(());
             }
             self.warm(volume)?;
@@ -2319,10 +2643,79 @@ impl Engine {
             self.whole_again_before_letting_go(volume, &layers);
         }
         tracing::info!(%volume, "a volume is dropped from this worker");
-        self.shared.tell(Told::Dropped(volume.clone()));
+        self.tell_dropped(volume)?;
         // Its layers are no longer used here: their directories may go.
         self.shared.may_drop();
         Ok(())
+    }
+
+    /// Waits until no segment of `layers` given back is kept for a put
+    /// still on its way (see `Shared::keep_for_later`), handing each back to
+    /// the cluster as its put lands, every 20 ms until `until`; past it,
+    /// fails, and the caller tells nothing. A volume told dropped or let go
+    /// has its places let go of by the cluster: a place whose put, or whose
+    /// give-back's delete, could still land would be let go of under it,
+    /// and granted to another holder that put or delete could then write
+    /// over. So they are told only after this.
+    pub(super) fn kept_handed_back(
+        &self,
+        volume: &VolumeName,
+        layers: &[AnyLayer],
+        until: Instant,
+    ) -> Result<(), EngineError> {
+        loop {
+            let _ = self.shared.give_back_later();
+            if !self.shared.keeps_any_of(layers) {
+                return Ok(());
+            }
+            // Stopped: nothing is told, and the wait does not hold the stop.
+            if self.shared.is_stopped() {
+                return Err(EngineError::Stopped);
+            }
+            if Instant::now() >= until {
+                return Err(EngineError::Invalid(format!(
+                    "volume {volume}: a segment of its layers given back is still kept for a put on its way; it is not told let go of"
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Tells `volume` dropped once none of its layers' give-backs is kept
+    /// for a put still on its way (see [`Self::kept_handed_back`]), within
+    /// the shared bound: its layers are those of its record, the places the
+    /// cluster lets go of.
+    fn tell_dropped(&self, volume: &VolumeName) -> Result<(), EngineError> {
+        let layers: Vec<AnyLayer> = match self.shared.cluster.volume(volume) {
+            Ok((record, _)) => record
+                .chain
+                .frozen
+                .iter()
+                .chain(&record.chain.live)
+                .cloned()
+                .map(AnyLayer::Disk)
+                .collect(),
+            Err(Asking::No(_)) => Vec::new(),
+            Err(Asking::Unanswered(why)) => return Err(EngineError::Unanswered(why)),
+        };
+        let within = Duration::from_millis(
+            self.shared
+                .kept_waits_most_ms
+                .load(std::sync::atomic::Ordering::Acquire),
+        );
+        self.kept_handed_back(volume, &layers, Instant::now() + within)?;
+        self.shared.tell(Told::Dropped(volume.clone()));
+        Ok(())
+    }
+
+    /// Shortens, for a test, how long a drop waits for its layers' kept
+    /// give-backs (see [`Self::tell_dropped`]).
+    #[cfg(feature = "testing")]
+    pub fn kept_waits_most(&self, within: Duration) {
+        self.shared.kept_waits_most_ms.store(
+            within.as_millis() as u64,
+            std::sync::atomic::Ordering::Release,
+        );
     }
 
     pub(super) fn forgetting(&self) -> std::sync::RwLockWriteGuard<'_, ()> {
@@ -2393,6 +2786,7 @@ impl Engine {
             })
             .collect();
         used.extend(self.followed_layers());
+        used.extend(self.pins.pinned());
         used
     }
 
@@ -2456,11 +2850,44 @@ impl Engine {
     /// Hands [`Engine::in_hand`] to `tell` while no save or keep can begin,
     /// so that a layer missing from it asks for its first place only after
     /// `tell` has returned.
+    /// A keep of `point`'s state is ordered: until [`Self::keep_ended`], the
+    /// state is told kept here.
+    pub fn keep_ordered(&self, point: &PointId) {
+        *self
+            .keeps_ordered
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(point.clone())
+            .or_default() += 1;
+    }
+
+    /// A keep of `point`'s state ordered before has ended, kept or failed.
+    pub fn keep_ended(&self, point: &PointId) {
+        let mut ordered = self
+            .keeps_ordered
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = ordered.get_mut(point) {
+            *count -= 1;
+            if *count == 0 {
+                ordered.remove(point);
+            }
+        }
+    }
+
     pub fn tell_in_hand<T>(&self, tell: impl FnOnce(Vec<AnyLayer>) -> T) -> Result<T, EngineError> {
         let work = self.memory_work.lock().map_err(|_| EngineError::Stopped)?;
         let keeping = self.keeping.lock().map_err(|_| EngineError::Stopped)?;
         let mut layers: Vec<AnyLayer> = work.keys().cloned().map(AnyLayer::Memory).collect();
         layers.extend(keeping.iter().cloned().map(AnyLayer::State));
+        layers.extend(
+            self.keeps_ordered
+                .lock()
+                .map_err(|_| EngineError::Stopped)?
+                .keys()
+                .cloned()
+                .map(AnyLayer::State),
+        );
         layers.extend(self.local_layers()?.into_iter().map(AnyLayer::from));
         let mut seen = HashSet::new();
         layers.retain(|layer| seen.insert(layer.clone()));
@@ -2490,6 +2917,7 @@ impl Engine {
         let mut refused = Vec::new();
         for layer in layers {
             let by = match layer {
+                LocalLayer::Disk(name) if self.is_pinned(name) => Some(InUse::Pinned),
                 LocalLayer::Disk(name) if served.contains(name) => Some(InUse::Served),
                 LocalLayer::Disk(name) if pushed.contains(name) => Some(InUse::Pushed),
                 LocalLayer::Disk(name) => {
@@ -2618,7 +3046,8 @@ impl Engine {
                 "the engine stops with what was written when the stop was told not all in the pool; it is on this worker's disk and is pushed when opened here again"
             ),
         }
-        self.stop();
+        // A thread left running is said by `Shared::join`, by name.
+        let _ = self.stop();
         pushed
     }
 
@@ -2661,19 +3090,26 @@ impl Engine {
                 );
             }
         }
-        self.stop();
+        // A thread left running is said by `Shared::join`, by name.
+        let _ = self.stop();
         pushed
     }
 
     /// Stops the engine: see [`Self::stop_within`], with [`STOP_WAITS_MOST`].
-    pub fn stop(&self) {
-        self.stop_within(STOP_WAITS_MOST);
+    /// Stops the engine; whether every thread of it ended (see
+    /// [`Engine::stop_within`]).
+    #[must_use = "a thread left running may still write to the pool"]
+    pub fn stop(&self) -> bool {
+        self.stop_within(STOP_WAITS_MOST)
     }
 
     /// Stops the engine, waiting at most `within` for its threads: one held
     /// in a pool write that never answers is left to end with the program.
-    pub fn stop_within(&self, within: Duration) {
+    /// Whether every thread ended: nothing of the engine still writes.
+    #[must_use = "a thread left running may still write to the pool"]
+    pub fn stop_within(&self, within: Duration) -> bool {
         self.shared.halt();
+        self.pins.wake();
         let pushing = self
             .pushing
             .lock()
@@ -2682,7 +3118,7 @@ impl Engine {
         for layer in &pushing {
             layer.wake();
         }
-        self.shared.join(within);
+        self.shared.join(within)
     }
 }
 
@@ -2815,7 +3251,8 @@ fn remove_layer_dir(layer: &Layer) -> Result<(), EngineError> {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        self.stop();
+        // A thread left running is said by `Shared::join`, by name.
+        let _ = self.stop();
     }
 }
 

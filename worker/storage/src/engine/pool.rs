@@ -121,9 +121,11 @@ pub trait PoolIo: Send + Sync {
     /// been written to here since. Nothing, for a pool that keeps its bytes
     /// in place. It may wait on the pool for long: never on the engine's
     /// thread.
-    fn delete(&self, _at: u64, _len: u64) -> Result<bool, PoolFailure> {
+    fn delete(&self, _at: u64, _len: u64, _freed: Option<&str>) -> Result<bool, PoolFailure> {
         Ok(false)
     }
+    /// Notes `[at, at + len)` as made the place of `owner` here.
+    fn owned_by(&self, _at: u64, _len: u64, _owner: &str) {}
     fn read_then(&self, at: u64, len: usize, done: ReadDone);
     fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone);
 
@@ -260,6 +262,14 @@ impl FilePool {
         if file.metadata()?.len() < size {
             file.set_len(size)?;
         }
+        Ok(Self::with(file, size, block, 8))
+    }
+
+    /// The file at `path` as it is, opened for reading only: nothing is
+    /// made, sized or written.
+    pub fn open_to_read(path: &Path, block: u32) -> std::io::Result<Self> {
+        let file = File::open(path)?;
+        let size = file.metadata()?.len();
         Ok(Self::with(file, size, block, 8))
     }
 
@@ -527,8 +537,12 @@ impl PoolIo for virtax_bucket::BucketPool {
         Some(virtax_bucket::BucketPool::counts(self))
     }
 
-    fn delete(&self, at: u64, len: u64) -> Result<bool, PoolFailure> {
-        virtax_bucket::BucketPool::delete(self, at, len).map_err(bucket_failure)
+    fn delete(&self, at: u64, len: u64, freed: Option<&str>) -> Result<bool, PoolFailure> {
+        virtax_bucket::BucketPool::delete(self, at, len, freed).map_err(bucket_failure)
+    }
+
+    fn owned_by(&self, at: u64, len: u64, owner: &str) {
+        virtax_bucket::BucketPool::owned_by(self, at, len, owner);
     }
 
     fn reads_given_back_empty(&self) -> bool {
