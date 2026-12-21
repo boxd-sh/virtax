@@ -2037,3 +2037,32 @@ fn a_refusal_where_the_tag_there_is_ours_is_asked_again_held_not_put_whole() {
     );
     assert_eq!(pool.counts().failed.refused, 1, "the one refusal");
 }
+
+/// A piece this worker let go, whose tag it kept, found missing as it fills
+/// it to write into it, is filled once it is there again, not taken as
+/// empty: what the bucket had of it is kept.
+#[test]
+fn a_fill_under_a_known_tag_waits_for_the_object_not_empty() {
+    let objects = Arc::new(MemoryObjects::appending());
+    let pool = BucketPool::new(
+        Arc::new(Arc::clone(&objects)),
+        Settings {
+            request: Duration::from_millis(300),
+            patience: Duration::from_secs(3),
+            tails_kept: 0,
+            ..Settings::new("cluster/pool-a", 4 * SEGMENT, SEGMENT)
+        },
+    );
+    pool.write(0, &pattern(1, 8192)).expect("written");
+    pool.flush().expect("put and let go");
+    objects.missing_next(1);
+    pool.write(4096, &pattern(2, 4096))
+        .expect("filled, then written");
+    pool.flush().expect("put");
+    let mut expected = pattern(1, 8192);
+    expected[4096..].copy_from_slice(&pattern(2, 4096));
+    assert_eq!(
+        differs(&objects.piece(TAIL).expect("the tail"), &expected),
+        None
+    );
+}

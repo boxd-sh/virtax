@@ -333,6 +333,31 @@ fn a_refusal_on_the_tag_still_there_is_appended_again_not_put_whole() {
     assert!(grown[virtax_bucket::HEADER..][8192..] == pattern(2, 8192)[..]);
 }
 
+/// A piece let go whose tag the worker kept, which the directory bucket
+/// answers 404 a while as while an object is moved onto its key, is filled
+/// once it is there again: what the bucket had is kept, not put over from
+/// zeroes.
+#[test]
+fn a_fill_under_a_known_tag_answered_missing_waits_through_the_store() {
+    let rig = rig(true);
+    let key = "p/00000000/00";
+    let mut settings = Settings::new("p", 4 * SEGMENT, SEGMENT);
+    settings.patience = Duration::from_secs(3);
+    settings.tails_kept = 0;
+    let pool = BucketPool::new(Arc::clone(&rig.objects) as Arc<dyn Objects>, settings);
+    pool.held_by(Arc::new(|_| Holding::Holds));
+    pool.fresh(0, SEGMENT);
+    pool.write(0, &pattern(1, 8192)).expect("written");
+    pool.flush().expect("put and let go");
+    rig.store.missing_next(1);
+    pool.write(8192, &pattern(2, 8192))
+        .expect("filled, then written");
+    pool.flush().expect("put");
+    let grown = rig.store.object(key).expect("the tail");
+    assert!(grown[virtax_bucket::HEADER..][..8192] == pattern(1, 8192)[..]);
+    assert!(grown[virtax_bucket::HEADER..][8192..16384] == pattern(2, 8192)[..]);
+}
+
 /// The probe serves both kinds of store, and says the kind of tags each
 /// gives.
 #[test]

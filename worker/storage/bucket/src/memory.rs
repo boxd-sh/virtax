@@ -59,6 +59,9 @@ pub struct MemoryObjects {
     /// How many writes and appends to come are refused though their
     /// condition holds, as a store that refuses a condition wrongly.
     refusing: AtomicU64,
+    /// How many reads and HEADs to come find no object, though it is there,
+    /// as a store does while an object is moved onto its key.
+    missing: AtomicU64,
     /// How far apart it would have two writings of one name, as a store
     /// that holds a name to a count of writings in a window says it.
     rewrites_apart: Mutex<Option<Duration>>,
@@ -221,6 +224,20 @@ impl MemoryObjects {
             .rewrites_apart
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = apart;
+    }
+
+    /// Answers the next `count` reads and HEADs as of no object, as while
+    /// an object is moved onto its key.
+    pub fn missing_next(&self, count: u64) {
+        self.missing.store(count, Ordering::SeqCst);
+    }
+
+    fn missing_now(&self) -> bool {
+        self.missing
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
     }
 
     /// Refuses the next `count` writes and appends though their condition
@@ -444,7 +461,7 @@ impl Objects for MemoryObjects {
         if self.broken.load(Ordering::Relaxed) {
             return done(Err(Failure::Gone(String::from("broken on purpose"))));
         }
-        let found = self.get(key);
+        let found = self.get(key).filter(|_| !self.missing_now());
         if let Some(data) = &found {
             let from = usize::try_from(from).unwrap_or(usize::MAX).min(data.len());
             let got = (data.len() - from).min(into.len()) as u64;
@@ -646,6 +663,14 @@ impl Objects for MemoryObjects {
     fn head(&self, key: &str, by: Instant, done: HeadAnswer) {
         if self.broken.load(Ordering::Relaxed) {
             return done(Err(Failure::Gone(String::from("broken on purpose"))));
+        }
+        if self.missing_now() {
+            return self.later(by, move |in_time| {
+                done(match in_time {
+                    true => Ok(None),
+                    false => Err(Failure::Late),
+                });
+            });
         }
         if self
             .heads_failing
