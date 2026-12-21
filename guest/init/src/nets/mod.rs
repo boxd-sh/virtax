@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::net::Ipv4Addr;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use virtax_init_proto::init::NetSettings;
 
@@ -22,6 +23,29 @@ const RULES: u32 = 1000;
 
 fn table_of(index: u32) -> u32 {
     TABLES.saturating_add(index)
+}
+
+impl Known {
+    /// A `Known` that takes the interfaces of `drivers` as the machine's own
+    /// nets and waits `patience` for one to come: for tests, where the nets
+    /// are veths or taps.
+    #[cfg(test)]
+    fn taking(drivers: &'static [&'static str], patience: Duration) -> Self {
+        Self {
+            drivers,
+            patience,
+            ..Self::default()
+        }
+    }
+
+    /// Whether `error`, from [`Known::set`], is a net with no interface in
+    /// the machine: its device has not come within the patience.
+    pub fn no_interface(error: &Unset) -> Option<&str> {
+        match error {
+            Unset::NoInterface(net) => Some(net),
+            _ => None,
+        }
+    }
 }
 
 pub fn mac(address: Ipv4Addr) -> Mac {
@@ -113,13 +137,39 @@ impl TryFrom<&NetSettings> for Wanted {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+/// The drivers of the machine's own nets: the vmm's are virtio nets. Init
+/// sets a net only on one of these, never on an interface the kernel made by
+/// itself (bond0, ifb0, tunl0, sit0, dummy0) or the machine made.
+const OURS: &[&str] = &["virtio_net"];
+
+/// How long a net with no interface waits for its device: a net plugged into
+/// a running machine is told to init as soon as the vmm has it, and the
+/// machine's kernel may find the device later, slowly where hot-plug is slow
+/// (a host itself in a virtual machine).
+const PATIENCE: Duration = Duration::from_secs(10);
+const LOOK_AGAIN: Duration = Duration::from_millis(50);
+
+#[derive(Debug, Clone)]
 pub struct Known {
     interfaces: BTreeMap<String, u32>,
     set: BTreeMap<String, Wanted>,
     /// The machine's first net: everything goes through it that no later net
     /// is the way to. It stays the first while the machine has it.
     first: Option<String>,
+    drivers: &'static [&'static str],
+    patience: Duration,
+}
+
+impl Default for Known {
+    fn default() -> Self {
+        Self {
+            interfaces: BTreeMap::new(),
+            set: BTreeMap::new(),
+            first: None,
+            drivers: OURS,
+            patience: PATIENCE,
+        }
+    }
 }
 
 /// Where a net's routes go: the first net's in the main table; a later net's
@@ -136,39 +186,50 @@ struct Interface {
     index: u32,
     name: String,
     mac: Mac,
+    /// Whether it is one of the machine's own nets, by its driver.
+    ours: bool,
 }
 
+/// The interface of each net: the one it was set on before, else the one
+/// whose hardware address follows from its address, and, once `late`, the
+/// first not taken by order: for a net whose address changed (a machine
+/// carried on from a point) under an init that did not set it before. Only
+/// the machine's own nets are ever taken; a net none of them is for yet has
+/// no interface.
 fn choose(
     known: &BTreeMap<String, u32>,
     wanted: &[Wanted],
     interfaces: &[Interface],
+    late: bool,
 ) -> Result<Vec<(Wanted, Interface)>, Unset> {
+    let ours: Vec<&Interface> = interfaces
+        .iter()
+        .filter(|interface| interface.ours)
+        .collect();
     let mut claimed: Vec<u32> = Vec::new();
     let mut chosen: Vec<(usize, Interface)> = Vec::new();
     for (at, net) in wanted.iter().enumerate() {
-        let remembered = known.get(&net.net).and_then(|index| {
-            interfaces
-                .iter()
-                .find(|interface| interface.index == *index)
-        });
-        let matching = interfaces.iter().find(|interface| {
+        let remembered = known
+            .get(&net.net)
+            .and_then(|index| ours.iter().find(|interface| interface.index == *index));
+        let matching = ours.iter().find(|interface| {
             interface.mac == mac(net.address) && !claimed.contains(&interface.index)
         });
         if let Some(interface) = remembered.or(matching) {
             claimed.push(interface.index);
-            chosen.push((at, interface.clone()));
+            chosen.push((at, (*interface).clone()));
         }
     }
     for (at, net) in wanted.iter().enumerate() {
         if chosen.iter().any(|(chosen, _)| *chosen == at) {
             continue;
         }
-        let interface = interfaces
+        let interface = ours
             .iter()
-            .find(|interface| !claimed.contains(&interface.index))
+            .find(|interface| late && !claimed.contains(&interface.index))
             .ok_or_else(|| Unset::NoInterface(net.net.clone()))?;
         claimed.push(interface.index);
-        chosen.push((at, interface.clone()));
+        chosen.push((at, (*interface).clone()));
     }
     chosen.sort_by_key(|(at, _)| *at);
     Ok(chosen
@@ -177,15 +238,22 @@ fn choose(
         .collect())
 }
 
-fn interfaces() -> io::Result<Vec<Interface>> {
+fn interfaces(drivers: &[&str]) -> io::Result<Vec<Interface>> {
     let mut found: Vec<Interface> = interfaces::nets()?
         .into_iter()
         .map(|net: Net| {
-            let mac = interfaces::hardware(&net)?;
+            let ours =
+                interfaces::driver(&net).is_ok_and(|driver| drivers.contains(&driver.as_str()));
+            let mac = match interfaces::hardware(&net) {
+                Ok(mac) => mac,
+                Err(_) if !ours => [0; 6],
+                Err(error) => return Err(error),
+            };
             Ok(Interface {
                 index: net.index,
                 name: net.name,
                 mac,
+                ours,
             })
         })
         .collect::<io::Result<_>>()?;
@@ -251,6 +319,42 @@ fn free(present: &[Present], to: (Ipv4Addr, u8), net: &str) -> bool {
         tracing::warn!(%net, to = %format!("{address}/{prefix}"), "the machine has a route of its own there; init leaves it");
     }
     !theirs
+}
+
+/// Takes back what an init before this one set on an interface that is not
+/// one of the machine's nets (0.1.16 could give a plugged net to bond0 when
+/// its device came late): the addresses of the wanted nets leave it, and one
+/// that has a net's hardware address, which init gave it, is taken down.
+fn heal(netlink: &mut Netlink, found: &[Interface], wanted: &[Wanted]) -> Result<(), Unset> {
+    for interface in found.iter().filter(|interface| !interface.ours) {
+        let given = wanted.iter().find(|net| interface.mac == mac(net.address));
+        let healed = (|| {
+            let mut taken = Vec::new();
+            for (address, prefix) in netlink.addresses(interface.index)? {
+                if wanted.iter().any(|net| net.address == address) {
+                    netlink.forget(interface.index, address, prefix)?;
+                    taken.push(address);
+                }
+            }
+            if given.is_some() {
+                netlink.link(interface.index, false)?;
+            }
+            Ok::<_, io::Error>(taken)
+        })();
+        match healed {
+            Ok(taken) if !taken.is_empty() || given.is_some() => {
+                tracing::warn!(interface = %interface.name, ?taken, "an interface that is not one of the machine's nets had a net's address or hardware address; init takes them back");
+            }
+            Ok(_) => {}
+            Err(error) => {
+                return Err(Unset::Io {
+                    net: given.map_or_else(|| interface.name.clone(), |net| net.net.clone()),
+                    error,
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Leaves init's rules as `wanted`: every rule init made, known by its mark,
@@ -331,8 +435,23 @@ impl Known {
             .iter()
             .map(Wanted::try_from)
             .collect::<Result<Vec<_>, _>>()?;
-        let found = interfaces().map_err(Unset::Listing)?;
-        let chosen = choose(&self.interfaces, &wanted, &found)?;
+        let started = Instant::now();
+        let mut waited = false;
+        let (found, chosen) = loop {
+            let found = interfaces(self.drivers).map_err(Unset::Listing)?;
+            let late = started.elapsed() >= self.patience;
+            match choose(&self.interfaces, &wanted, &found, late) {
+                Ok(chosen) => break (found, chosen),
+                Err(Unset::NoInterface(net)) if !late => {
+                    if !waited {
+                        tracing::info!(%net, "the net has no interface in the machine yet; waiting for its device");
+                        waited = true;
+                    }
+                    std::thread::sleep(LOOK_AGAIN);
+                }
+                Err(unset) => return Err(unset),
+            }
+        };
         let Some(first) = self
             .first
             .clone()
@@ -342,6 +461,7 @@ impl Known {
             return Ok(());
         };
         let mut netlink = Netlink::open().map_err(Unset::Listing)?;
+        heal(&mut netlink, &found, &wanted)?;
         let mut rules = Vec::new();
         for (net, interface) in chosen {
             let way = if net.net == first {
@@ -412,7 +532,14 @@ mod tests {
             index,
             name: name.into(),
             mac,
+            ours: true,
         }
+    }
+
+    /// The veth pairs of the tests that set nets by order are the machine's
+    /// nets, taken at once.
+    fn known() -> Known {
+        Known::taking(&["veth"], Duration::ZERO)
     }
 
     fn passes_inside_a_namespace_of_its_own(test: &str) -> bool {
@@ -467,6 +594,7 @@ mod tests {
             &BTreeMap::new(),
             &[wanted("a", "10.64.0.2"), wanted("b", "10.64.0.9")],
             &interfaces,
+            true,
         )
         .unwrap();
         assert_eq!(chosen[0].1.name, "eth0");
@@ -480,7 +608,7 @@ mod tests {
             interface(3, "eth1", [2, 0, 9, 9, 9, 9]),
         ];
         let known = BTreeMap::from([("a".to_owned(), 2)]);
-        let chosen = choose(&known, &[wanted("a", "10.64.0.2")], &interfaces).unwrap();
+        let chosen = choose(&known, &[wanted("a", "10.64.0.2")], &interfaces, false).unwrap();
         assert_eq!(chosen[0].1.name, "eth0");
     }
 
@@ -491,14 +619,66 @@ mod tests {
             &BTreeMap::new(),
             &[wanted("a", "10.64.0.2"), wanted("b", "10.64.0.3")],
             &interfaces,
+            true,
         );
         assert!(matches!(refused, Err(Unset::NoInterface(net)) if net == "b"));
+    }
+
+    /// 0.1.16: a net plugged into a running machine before its device came
+    /// took bond0, the first interface not taken. bond0 is not one of the
+    /// machine's nets, whatever its hardware address, and a net whose device
+    /// has not come has no interface: before the patience runs out, not even
+    /// one of the machine's own by order.
+    #[test]
+    fn a_net_is_never_given_an_interface_that_is_not_one_of_the_machine_s_nets() {
+        let side = "10.64.1.2".parse().unwrap();
+        let bond = Interface {
+            ours: false,
+            ..interface(2, "bond0", mac(side))
+        };
+        let nets = [wanted("main", "10.64.0.2"), wanted("side", "10.64.1.2")];
+        for late in [false, true] {
+            let refused = choose(
+                &BTreeMap::new(),
+                &nets,
+                &[
+                    bond.clone(),
+                    interface(3, "eth0", mac("10.64.0.2".parse().unwrap())),
+                ],
+                late,
+            );
+            assert!(matches!(refused, Err(Unset::NoInterface(net)) if net == "side"));
+        }
+        let remembered = BTreeMap::from([("side".to_owned(), 2)]);
+        let refused = choose(&remembered, &nets[1..], std::slice::from_ref(&bond), true);
+        assert!(
+            matches!(refused, Err(Unset::NoInterface(_))),
+            "remembered on bond0"
+        );
+
+        let unmatched = [
+            bond.clone(),
+            interface(3, "eth0", mac("10.64.0.2".parse().unwrap())),
+            interface(4, "eth1", [2, 0, 9, 9, 9, 9]),
+        ];
+        assert!(choose(&BTreeMap::new(), &nets, &unmatched, false).is_err());
+        let chosen = choose(&BTreeMap::new(), &nets, &unmatched, true).unwrap();
+        assert_eq!(
+            chosen[1].1.name, "eth1",
+            "by order, once late, and only among its nets"
+        );
+        let both = [bond, interface(4, "eth1", mac(side))];
+        let chosen = choose(&BTreeMap::new(), &nets[1..], &both, false).unwrap();
+        assert_eq!(
+            chosen[0].1.name, "eth1",
+            "bond0 with the same hardware address is not it"
+        );
     }
 
     #[test]
     fn the_name_servers_of_every_net_are_written_once() {
         let root = tempfile::tempdir().unwrap();
-        let mut known = Known::default();
+        let mut known = known();
         known.set.insert("a".into(), wanted("a", "10.64.0.2"));
         let mut b = wanted("b", "10.64.0.3");
         b.servers = vec!["1.1.1.1".into(), "9.9.9.9".into()];
@@ -544,7 +724,7 @@ mod tests {
                 .map(str::to_owned)
                 .unwrap_or_else(|| panic!("no interface has {mac}"))
         };
-        let mut known = Known::default();
+        let mut known = known();
         known.set(&[settings("10.64.0.3")]).expect("the net is set");
         let first = line("02:00:0a:40:00:03");
         assert!(
@@ -721,7 +901,7 @@ mod tests {
     #[ignore = "run inside a net namespace of its own by two_nets_from_the_start_send_through_the_first_in_a_namespace_of_its_own"]
     fn inside_two_nets_from_the_start_send_through_the_first() {
         two_interfaces();
-        let mut known = Known::default();
+        let mut known = known();
         known
             .set(&[main_net(), side_net()])
             .expect("the nets are set");
@@ -760,7 +940,7 @@ mod tests {
     #[ignore = "run inside a net namespace of its own by a_net_given_to_a_running_machine_never_takes_the_first_place_in_a_namespace_of_its_own"]
     fn inside_a_net_given_to_a_running_machine_never_takes_the_first_place() {
         two_interfaces();
-        let mut known = Known::default();
+        let mut known = known();
         known.set(&[main_net()]).expect("the first net is set");
         let main = interface_of("10.64.0.2");
         known
@@ -796,7 +976,7 @@ mod tests {
     #[ignore = "run inside a net namespace of its own by when_the_first_net_is_taken_away_the_next_is_the_first_in_a_namespace_of_its_own"]
     fn inside_when_the_first_net_is_taken_away_the_next_is_the_first() {
         two_interfaces();
-        let mut known = Known::default();
+        let mut known = known();
         known
             .set(&[main_net(), side_net()])
             .expect("the nets are set");
@@ -836,7 +1016,7 @@ mod tests {
     #[ignore = "run inside a net namespace of its own by an_answer_leaves_by_the_net_it_came_in_on_in_a_namespace_of_its_own"]
     fn inside_an_answer_leaves_by_the_net_it_came_in_on() {
         two_interfaces();
-        let mut known = Known::default();
+        let mut known = known();
         known
             .set(&[main_net(), side_net()])
             .expect("the nets are set");
@@ -886,7 +1066,7 @@ mod tests {
         two_interfaces();
         let rules = shown(&["rule"]);
         let tables = other_tables();
-        let mut known = Known::default();
+        let mut known = known();
         known.set(&[main_net()]).expect("the net is set");
         let main = interface_of("10.64.0.2");
         assert_eq!(ip_routes(&[]), through(&main));
@@ -912,7 +1092,7 @@ mod tests {
         let theirs = shown(&["rule"]);
         let their_tables = other_tables();
 
-        let mut known = Known::default();
+        let mut known = known();
         known.set(&[main_net()]).expect("one net is set");
         assert_eq!(shown(&["rule"]), theirs, "one net makes and drops no rule");
         assert_eq!(
@@ -986,7 +1166,7 @@ mod tests {
     fn inside_a_connected_net_alone_is_the_way_to_everything() {
         two_interfaces();
         let rules = shown(&["rule"]);
-        let mut known = Known::default();
+        let mut known = known();
         known
             .set(&[net("connected", "10.200.0.5", &["10.200.0.0/16"])])
             .expect("the net is set");
@@ -1017,5 +1197,155 @@ mod tests {
         );
         assert_eq!(block("10.200.0.0/33"), None);
         assert_eq!(block("fd00::/8"), None);
+    }
+
+    /// A tap, as the stand-in for one of the machine's virtio nets, with the
+    /// hardware address the vmm gives the net with `address`.
+    fn tap(name: &str, address: &str) {
+        let mac = mac(address.parse().unwrap())
+            .map(|byte| format!("{byte:02x}"))
+            .join(":");
+        ip(&format!("tuntap add {name} mode tap"));
+        ip(&format!("link set {name} address {mac}"));
+    }
+
+    /// bond0 as a bonding driver built into the kernel makes it, down and
+    /// with no address; a bridge stands in for it where the test runs.
+    fn bond0() -> String {
+        ip("link add bond0 type bridge");
+        link_of("bond0")
+    }
+
+    fn link_of(name: &str) -> String {
+        shown(&["-o", "link", "show", name])
+    }
+
+    fn addresses_of(name: &str) -> String {
+        shown(&["-o", "-4", "addr", "show", name])
+    }
+
+    fn the_machine_s_nets(patience: Duration) -> Known {
+        Known::taking(&["tun"], patience)
+    }
+
+    #[test]
+    #[ignore = "run inside a net namespace of its own by a_net_whose_device_comes_late_waits_for_it_and_bond0_is_left_in_a_namespace_of_its_own"]
+    fn inside_a_net_whose_device_comes_late_waits_for_it_and_bond0_is_left() {
+        let bond = bond0();
+        tap("vxm", "10.64.0.2");
+        let mut known = the_machine_s_nets(Duration::from_secs(10));
+        known.set(&[main_net()]).expect("the first net is set");
+        let coming = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(1));
+            tap("vxs", "10.64.1.2");
+        });
+        let started = Instant::now();
+        known
+            .set(&[main_net(), side_net()])
+            .expect("the plugged net is set once its device comes");
+        let took = started.elapsed();
+        coming.join().unwrap();
+        assert!(
+            took >= Duration::from_millis(900),
+            "it did not wait: {took:?}"
+        );
+        assert_eq!(interface_of("10.64.1.2"), "vxs");
+        assert!(
+            addresses_of("vxs").contains("10.64.1.2/32"),
+            "{}",
+            addresses_of("vxs")
+        );
+        assert_eq!(link_of("bond0"), bond, "bond0 is untouched");
+        assert_eq!(addresses_of("bond0"), "");
+    }
+
+    #[test]
+    fn a_net_whose_device_comes_late_waits_for_it_and_bond0_is_left_in_a_namespace_of_its_own() {
+        assert!(
+            passes_inside_a_namespace_of_its_own(
+                "nets::tests::inside_a_net_whose_device_comes_late_waits_for_it_and_bond0_is_left"
+            ),
+            "the test failed inside a namespace of its own"
+        );
+    }
+
+    #[test]
+    #[ignore = "run inside a net namespace of its own by a_net_whose_device_never_comes_is_refused_for_now_in_a_namespace_of_its_own"]
+    fn inside_a_net_whose_device_never_comes_is_refused_for_now() {
+        let bond = bond0();
+        tap("vxm", "10.64.0.2");
+        let mut known = the_machine_s_nets(Duration::from_millis(500));
+        known.set(&[main_net()]).expect("the first net is set");
+        let refused = known.set(&[main_net(), side_net()]);
+        assert!(
+            matches!(&refused, Err(unset) if Known::no_interface(unset) == Some("side")),
+            "{refused:?}"
+        );
+        assert_eq!(link_of("bond0"), bond, "bond0 is untouched");
+        assert_eq!(addresses_of("bond0"), "");
+        tap("vxs", "10.64.1.2");
+        known
+            .set(&[main_net(), side_net()])
+            .expect("asked again once the device came, the net is set");
+        assert!(addresses_of("vxs").contains("10.64.1.2/32"));
+    }
+
+    #[test]
+    fn a_net_whose_device_never_comes_is_refused_for_now_in_a_namespace_of_its_own() {
+        assert!(
+            passes_inside_a_namespace_of_its_own(
+                "nets::tests::inside_a_net_whose_device_never_comes_is_refused_for_now"
+            ),
+            "the test failed inside a namespace of its own"
+        );
+    }
+
+    /// What 0.1.16 left in a machine whose plugged net came late: bond0 with
+    /// the net's hardware address and address, up, and the net's own device
+    /// down with nothing. A new init, which knows nothing of it, heals it.
+    #[test]
+    #[ignore = "run inside a net namespace of its own by a_net_0_1_16_gave_to_bond0_moves_to_its_device_in_a_namespace_of_its_own"]
+    fn inside_a_net_0_1_16_gave_to_bond0_moves_to_its_device() {
+        bond0();
+        tap("vxm", "10.64.0.2");
+        tap("vxs", "10.64.1.2");
+        ip("link set bond0 address 02:00:0a:40:01:02");
+        ip("addr add 10.64.1.2/32 dev bond0");
+        ip("link set bond0 up");
+        ip("link set vxm up");
+        ip("addr add 10.64.0.2/32 dev vxm");
+
+        let mut known = the_machine_s_nets(Duration::from_secs(10));
+        known
+            .set(&[main_net(), side_net()])
+            .expect("the nets are set");
+        assert!(
+            addresses_of("vxs").contains("10.64.1.2/32"),
+            "{}",
+            addresses_of("vxs")
+        );
+        let vxs = link_of("vxs");
+        assert!(vxs.contains(",UP") || vxs.contains("<UP"), "{vxs}");
+        assert_eq!(addresses_of("bond0"), "", "the address left bond0");
+        let bond = link_of("bond0");
+        assert!(
+            !bond.contains(",UP") && !bond.contains("<UP"),
+            "bond0 is down: {bond}"
+        );
+        let table = table_of_interface("vxs");
+        assert_eq!(
+            rules_from("10.64.1.2"),
+            vec![format!("1000:\tfrom 10.64.1.2 lookup {table} proto 118")]
+        );
+    }
+
+    #[test]
+    fn a_net_0_1_16_gave_to_bond0_moves_to_its_device_in_a_namespace_of_its_own() {
+        assert!(
+            passes_inside_a_namespace_of_its_own(
+                "nets::tests::inside_a_net_0_1_16_gave_to_bond0_moves_to_its_device"
+            ),
+            "the test failed inside a namespace of its own"
+        );
     }
 }

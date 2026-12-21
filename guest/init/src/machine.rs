@@ -75,6 +75,8 @@ struct Changed {
 enum Unmade {
     #[error("the disk {block} at {at} is in use inside the machine")]
     Busy { block: String, at: String },
+    #[error("the machine has no interface for the net {0} yet")]
+    NoInterface(String),
     #[error(transparent)]
     Io(#[from] io::Error),
 }
@@ -151,7 +153,12 @@ impl Changed {
         before: Option<&str>,
     ) -> Result<(), Unmade> {
         crate::hostname::set(host)?;
-        self.known.set(nets).map_err(io::Error::other)?;
+        self.known
+            .set(nets)
+            .map_err(|unset| match crate::nets::Known::no_interface(&unset) {
+                Some(net) => Unmade::NoInterface(net.to_owned()),
+                None => Unmade::Io(io::Error::other(unset)),
+            })?;
         let devices = Devices::open()?;
         if !self.dropped {
             disks::drop_into_image(&devices)?;
@@ -879,6 +886,9 @@ impl Machine {
                     "virtax.init.DiskBusy",
                     &virtax_init_proto::init::DiskBusy { block, at },
                 ),
+                Unmade::NoInterface(net) => Status::failed_precondition(format!(
+                    "the machine has no interface for the net {net} yet"
+                )),
                 Unmade::Io(error) => internal(error),
             })?;
             state.begun = Some(request.clone());
