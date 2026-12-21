@@ -2002,3 +2002,47 @@ fn a_move_not_taken_holds_back_no_other_call_of_its_key() {
         asked.elapsed()
     );
 }
+
+/// A slow-down asked of a stream after it sent its bytes (none seen yet,
+/// but the store might) may follow some that landed: the call ends Late,
+/// its key unsettled, never Throttled. One asked of a call's first message
+/// refused it whole: Throttled, as before.
+#[test]
+fn a_slow_down_after_bytes_were_sent_is_a_cut_and_one_at_the_first_message_is_not() {
+    let rig = rig();
+    let zonal = client(&rig);
+    let tag = first_written(&zonal, "p/a", 1, Shape::Grows);
+    rig.stand_in
+        .switch(|switches| switches.exhausted_at = Some(1));
+    let appended = grow_by(
+        &zonal,
+        "p/a",
+        &tag,
+        &pattern(2, 4096),
+        Tried::First,
+        Instant::now() + Duration::from_millis(800),
+    );
+    assert_eq!(appended, Err(Failure::Late), "after its bytes: a cut");
+    assert!(zonal.settled_by("p/a").is_some(), "unsettled a while");
+    rig.stand_in.switch(|switches| {
+        switches.exhausted_at = None;
+        switches.mutations = Some((0, Duration::from_secs(60)));
+    });
+    let data = bytes::Bytes::from(pattern(3, 4096));
+    let created = wait(|done| {
+        zonal.write(
+            "p/b",
+            data,
+            Condition::IfAbsent,
+            Tried::First,
+            Shape::Grows,
+            Instant::now() + Duration::from_millis(800),
+            done,
+        )
+    });
+    assert_eq!(
+        created,
+        Err(Failure::Throttled),
+        "its first message refused"
+    );
+}

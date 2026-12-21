@@ -507,7 +507,9 @@ impl<'a> Tries<'a> {
             return Some(Err(Ended::Said(status)));
         };
         self.inner.counted.again(Some(&status));
-        self.cut |= status.code() != Code::ResourceExhausted;
+        // A slow-down asked of a call's first message refused it whole; one
+        // asked after bytes were sent may follow some that landed.
+        self.cut |= status.code() != Code::ResourceExhausted || sent_data(&status);
         self.last = failure;
         // The delay the store asks for, where it says one.
         let delay = retry_delay(&status).unwrap_or(self.back_off);
@@ -581,6 +583,26 @@ fn moves_spent_until(status: &Status) -> Option<Instant> {
         .parse()
         .ok()?;
     Some(Instant::now() + Duration::from_millis(ms))
+}
+
+/// The metadata a status carries where it came after a stream had sent its
+/// bytes.
+const AFTER_DATA: &str = "x-virtax-after-data";
+
+/// `status` marked as come after a stream's bytes were sent, where it is a
+/// RESOURCE_EXHAUSTED: the tries then take it as a cut.
+fn after_data(mut status: Status) -> Status {
+    if status.code() == Code::ResourceExhausted {
+        status
+            .metadata_mut()
+            .insert(AFTER_DATA, tonic::metadata::MetadataValue::from_static("1"));
+    }
+    status
+}
+
+/// Whether `status` came after a stream's bytes were sent.
+fn sent_data(status: &Status) -> bool {
+    status.metadata().get(AFTER_DATA).is_some()
 }
 
 /// A random share of `most`.

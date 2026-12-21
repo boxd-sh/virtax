@@ -433,7 +433,21 @@ impl Inner {
     /// Sends `content` at `stream`'s end, each message flushed, the last
     /// asking what the store holds; finalized with the whole object's crc32c
     /// where `finish`. Answers once the store holds it all.
+    /// A stream that sent its bytes may have landed some of them, whatever
+    /// it is answered: a RESOURCE_EXHAUSTED among its answers is marked so,
+    /// and the tries take it as a cut, not a refusal of the whole.
     pub(super) async fn send(
+        &self,
+        stream: &mut Stream,
+        content: &[u8],
+        finish: bool,
+    ) -> Result<Option<storage::Object>, Status> {
+        self.send_on(stream, content, finish)
+            .await
+            .map_err(super::after_data)
+    }
+
+    async fn send_on(
         &self,
         stream: &mut Stream,
         content: &[u8],
