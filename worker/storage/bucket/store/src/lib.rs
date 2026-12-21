@@ -115,6 +115,9 @@ struct State {
     /// How many puts (or appends) to come are refused on their condition
     /// though it holds, as a store that refuses a condition wrongly.
     refusing: AtomicU64,
+    /// How many GETs and HEADs to come find no object though it is there, as
+    /// a store does while an object is moved onto its key.
+    missing: AtomicU64,
 }
 
 /// A write or a delete as the store applied or refused it: when, to which
@@ -274,6 +277,21 @@ impl Store {
         self.state
             .tags_by_content
             .store(by_content, Ordering::Relaxed);
+    }
+
+    /// Answers the next `count` GETs and HEADs 404 though the object is
+    /// there, as while an object is moved onto its key.
+    pub fn missing_next(&self, count: u64) {
+        self.state.missing.store(count, Ordering::SeqCst);
+    }
+
+    fn missing_now(&self) -> bool {
+        self.state
+            .missing
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
     }
 
     /// Refuses the next `count` puts and appends on their condition (412)
@@ -444,6 +462,9 @@ impl S3 for Store {
     ) -> S3Result<S3Response<GetObjectOutput>> {
         self.counted();
         self.allowed(&req)?;
+        if self.missing_now() {
+            return Err(s3_error!(NoSuchKey, "missing on purpose"));
+        }
         let input = req.input;
         let kept = {
             let mut objects = locked(&self.state.objects);
@@ -496,6 +517,9 @@ impl S3 for Store {
     ) -> S3Result<S3Response<HeadObjectOutput>> {
         self.counted();
         self.allowed(&req)?;
+        if self.missing_now() {
+            return Err(s3_error!(NoSuchKey, "missing on purpose"));
+        }
         let kept = locked(&self.state.objects)
             .get(&req.input.key)
             .cloned()

@@ -1032,12 +1032,33 @@ impl Inner {
     /// of: the tag by a HEAD, then the bytes by a GET on it, so that a put on
     /// the tag writes over exactly what was read. Where the object changed
     /// between the two it is asked again, a few times.
-    fn filled(self: &Arc<Self>, id: u64) -> Result<(Vec<u8>, usize, Option<ETag>), BucketError> {
-        for _ in 0..FILL_ROUNDS {
+    /// Where this worker knows a writing of it (`known`), an object found
+    /// missing is not yet there (moved, or the store between two writings of
+    /// it): asked again within the volume's patience, then a failure, never
+    /// taken as empty.
+    fn filled(
+        self: &Arc<Self>,
+        id: u64,
+        known: bool,
+    ) -> Result<(Vec<u8>, usize, Option<ETag>), BucketError> {
+        let first = Instant::now();
+        let mut rounds = 0;
+        while rounds < FILL_ROUNDS {
             let etag = match self.head(id)? {
+                None if known && first.elapsed() < self.settings.patience => {
+                    std::thread::sleep(AGAIN_AFTER);
+                    continue;
+                }
+                None if known => {
+                    return Err(BucketError(format!(
+                        "{} is missing though this worker knows a writing of it, and did not come back within the patience",
+                        self.key(id)
+                    )));
+                }
                 None => return Ok((vec![0; HEADER + self.piece()], 0, None)),
                 Some((_, etag)) => etag,
             };
+            rounds += 1;
             let (sent, came) = mpsc::channel();
             Inner::fetch_on(
                 self,
@@ -1090,7 +1111,7 @@ impl Inner {
             // Written whole over an object the store appends to: read first,
             // so that bytes the bucket already has are told from new ones and
             // not put whole again.
-            (false, true) if self.objects.appends() => self.filled(id)?,
+            (false, true) if self.objects.appends() => self.filled(id, kept.is_some())?,
             // Written whole: on the tag it had when let go, or one HEAD's.
             (false, true) => (
                 vec![0; HEADER + self.piece()],
@@ -1100,7 +1121,7 @@ impl Inner {
                     None => self.head(id)?.and_then(|(_, etag)| etag),
                 },
             ),
-            (false, false) => self.filled(id)?,
+            (false, false) => self.filled(id, kept.is_some())?,
         };
         // What the bucket has of it, and as which writing: its first put is
         // on that writing, and goes on from its end where the store appends.
