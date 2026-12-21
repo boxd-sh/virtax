@@ -1961,7 +1961,7 @@ fn a_move_not_taken_holds_back_no_other_call_of_its_key() {
         .enable_all()
         .build()
         .expect("a runtime");
-    let spent = |at| async move { Err::<(), Status>(super::moves_spent("p/a", at)) };
+    let spent = |at| async move { Err::<(), super::TryError>(super::TryError::MovesSpent(at)) };
     runtime.block_on(async {
         let asked = Instant::now();
         let mut tries = Tries::of_key(&zonal.inner, asked + Duration::from_millis(300), "p/a");

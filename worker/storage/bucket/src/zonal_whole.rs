@@ -24,7 +24,7 @@ use std::time::Instant;
 use tonic::{Code, Status};
 
 use super::streams::{Progress, Stream, refusal};
-use super::{Inner, Tag, Tries};
+use super::{Inner, Tag, Tries, TryError};
 use crate::google::storage::v2::{
     self as storage, AppendObjectSpec, BidiWriteObjectRequest, ObjectChecksums, WriteObjectSpec,
     bidi_write_object_request::FirstMessage, bidi_write_object_response::WriteStatus,
@@ -57,7 +57,7 @@ impl Inner {
         tag: Tag,
         read: Option<Tag>,
         token: Option<String>,
-    ) -> Result<(), Status> {
+    ) -> Result<(), TryError> {
         // A description just read is not asked again.
         let there = match read {
             Some(read) => Some((read, Vec::new())),
@@ -112,7 +112,7 @@ impl Inner {
                     // A finish whose crc32c is not the object's: the writing
                     // is not the tag.
                     Code::InvalidArgument => refusal("the writing's crc32c is not the tag's"),
-                    _ => status,
+                    _ => status.into(),
                 })?
                 .ok_or_else(|| Status::unavailable("the finish was not answered"))?;
             if let Some(WriteStatus::Resource(object)) = answer.write_status
@@ -132,7 +132,7 @@ impl Inner {
         content: &[u8],
         shape: Shape,
         token: Option<&str>,
-    ) -> Result<Tag, Status> {
+    ) -> Result<Tag, TryError> {
         let spec = WriteObjectSpec {
             resource: Some(storage::Object {
                 name: key.to_owned(),
@@ -178,7 +178,7 @@ impl Inner {
         on: i64,
         token: Option<&str>,
         ends: Instant,
-    ) -> Result<Tag, Status> {
+    ) -> Result<Tag, TryError> {
         // The store holds a key to so many moves (ten at once, then about two
         // and a half a second): a key's moves are held to ten, then two. One
         // that cannot go before the try ends is not taken: the key is said
@@ -186,7 +186,7 @@ impl Inner {
         let (at, taken) = self
             .writes
             .reserve_move(key, ends)
-            .map_err(|at| super::moves_spent(key, at))?;
+            .map_err(TryError::MovesSpent)?;
         if let Some(at) = at {
             tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await;
         }
@@ -203,7 +203,8 @@ impl Inner {
         )?;
         taken.sent();
         let moved = self.reads.take().0.move_object(request).await?.into_inner();
-        Tag::described(&moved).ok_or_else(|| Status::unavailable("a move answered with no crc32c"))
+        Tag::described(&moved)
+            .ok_or_else(|| Status::unavailable("a move answered with no crc32c").into())
     }
 
     /// One try of a whole write of `content` over `key`'s writing `tag`, or
@@ -221,7 +222,7 @@ impl Inner {
         tried: Tried,
         token: Option<String>,
         progress: &mut Progress,
-    ) -> Result<Tag, Status> {
+    ) -> Result<Tag, TryError> {
         // This try began now, past the gates: its end is the earlier of its
         // own time and the call's deadline, as the tries hold it to.
         let ends = progress
@@ -270,9 +271,9 @@ impl Inner {
                         "a piece that grows was asked written whole over a writing without the record's word: the engine's bug; refused"
                     );
                 }
-                return Err(Status::permission_denied(format!(
+                return Err(TryError::Store(Status::permission_denied(format!(
                     "{key}: a piece that grows written whole over a writing without the record's word: the engine's bug"
-                )));
+                ))));
             }
         };
         progress.unsure = true;
@@ -325,7 +326,7 @@ impl Inner {
                 match self.reads.take().0.delete_object(request).await {
                     Ok(_) => {}
                     Err(status) if status.code() == Code::NotFound => {}
-                    Err(status) => return Err(status),
+                    Err(status) => return Err(status.into()),
                 }
                 if self.writes.take_scratch(key) {
                     self.forget_scratch(key, Instant::now() + self.settings.try_for)
@@ -351,7 +352,7 @@ impl Inner {
                 self.writes.scratched(key, false);
                 moved
             }
-            _ => return Err(Status::internal("a whole write with nothing to write")),
+            _ => return Err(Status::internal("a whole write with nothing to write").into()),
         };
         progress.unsure = false;
         Ok(done)
