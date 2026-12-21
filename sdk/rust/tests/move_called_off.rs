@@ -487,3 +487,36 @@ async fn the_call_off_of_the_move_before_ends_nothing_until_this_moves_is_told()
         "{arrival:?}"
     );
 }
+
+/// A wait asks for the move only once its stream of events has started: here the stream starts late, and the move is
+/// called off before the wait can read the machine, so the read shows a call-off it cannot tell from the one before
+/// it. Only the call-off's event, told on the stream, ends the wait; asked before the stream started, it was told to
+/// no one and the wait went on for ever.
+#[tokio::test]
+async fn a_move_called_off_before_its_first_read_ends_the_wait_though_its_stream_started_late() {
+    let (fake, client) = Fake::start().await;
+    let mut placed = fake::placed("mch_1", model::Phase::Running);
+    placed.on = Some("worker-0".into());
+    fake.state.put(placed);
+    fake.behave(Behaviour {
+        call_off: Some(WHY.into()),
+        at_once: true,
+        events_late: Some(Duration::from_millis(600)),
+        ..Behaviour::default()
+    });
+    let arrival = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.machine("mch_1").move_().to("worker-1").wait(),
+    )
+    .await
+    .expect("the wait ends")
+    .unwrap();
+    assert!(
+        matches!(&arrival, Arrival::CalledOff { doing: Doing::Move, why, .. } if why == WHY),
+        "{arrival:?}"
+    );
+    let order = fake.methods();
+    let events = order.iter().position(|method| method == "Cluster.Events");
+    let moved = order.iter().position(|method| method == "Machine.Move");
+    assert!(events < moved, "{order:?}");
+}

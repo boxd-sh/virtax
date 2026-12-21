@@ -1722,8 +1722,10 @@ async fn create_waits_until_the_machine_it_made_runs() {
     assert!(events.is_some() && events < asked, "{order:?}");
 }
 
+/// A wait asks for its operation only once its stream of events has started, however late: what the operation does
+/// before the stream starts would be told to no one.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_wait_whose_stream_starts_late_asks_at_once_and_still_arrives() {
+async fn a_wait_whose_stream_starts_late_asks_once_it_has_started_and_arrives() {
     let api = serve(57).await;
     let output = vx(api, &["machine", "hibernate", "m-late", "--wait"], b"").await;
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
@@ -1734,7 +1736,7 @@ async fn a_wait_whose_stream_starts_late_asks_at_once_and_still_arrives() {
         .clone();
     let asked = order.iter().position(|one| one == "hibernate m-late");
     let started = order.iter().position(|one| one == "events started m-late");
-    assert!(asked.is_some() && asked < started, "{order:?}");
+    assert!(started.is_some() && started < asked, "{order:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

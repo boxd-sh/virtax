@@ -644,8 +644,10 @@ export class Wire {
     call.on("error", () => {});
     if (signal?.aborted) call.cancel();
     else signal?.addEventListener("abort", () => call.cancel(), { once: true });
-    // The operation waits at most 250 ms for the stream to have started; a stream that starts later is followed all
-    // the same, and the caller reads the machine again once it has.
+    // The operation is asked for only once the stream has started: control fixes where a stream begins when it starts
+    // it, so everything from then on is in it, the call-off of what is asked included; asked for before, what is done
+    // before the stream starts would be told to no one, and a read cannot tell a call-off from the one before it. A
+    // stream that has not started within 10 s fails the wait, nothing asked.
     await new Promise<void>((resolve, reject) => {
       const done = () => {
         clearTimeout(timer);
@@ -662,8 +664,9 @@ export class Wire {
       };
       const timer = setTimeout(() => {
         done();
-        resolve();
-      }, 250);
+        call.cancel();
+        reject(new VirtaxError({ class: "unavailable", code: "timed-out", message: "the cluster's events did not start within 10 s, so nothing was asked; ask again, or ask without waiting" }));
+      }, 10_000);
       call.once("metadata", started);
       call.once("error", failed);
     });
