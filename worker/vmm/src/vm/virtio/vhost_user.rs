@@ -1351,7 +1351,19 @@ mod tests {
     /// A storage server's backend that keeps its requests in flight in a
     /// region it gives (a new memfd for each GET_INFLIGHT_FD), and refuses
     /// every SET_INFLIGHT_FD when `refusing`.
-    fn serve_inflight_refusing(mut stream: UnixStream, asked: Asked, refusing: bool) {
+    fn serve_inflight_refusing(stream: UnixStream, asked: Asked, refusing: bool) {
+        serve_inflight_settling(stream, asked, refusing, Duration::ZERO);
+    }
+
+    /// As [`serve_inflight_refusing`], answering a ring's stop only once
+    /// `settle` has passed, as ours answers it once every request it took
+    /// is answered.
+    fn serve_inflight_settling(
+        mut stream: UnixStream,
+        asked: Asked,
+        refusing: bool,
+        settle: Duration,
+    ) {
         let offered = PROTOCOL_FEATURES | VERSION_1;
         let protocol = (VhostUserProtocolFeatures::CONFIG
             | VhostUserProtocolFeatures::REPLY_ACK
@@ -1380,6 +1392,7 @@ mod tests {
                     reply(&mut stream, request, &config);
                 }
                 GET_VRING_BASE => {
+                    std::thread::sleep(settle);
                     let mut state = body[..4].to_vec();
                     state.extend_from_slice(&0u32.to_le_bytes());
                     reply(&mut stream, request, &state);
@@ -1561,5 +1574,178 @@ mod tests {
             at(&refusing, SET_INFLIGHT_FD) < at(&refusing, SET_VRING_NUM),
             "the rings are set after the refused region: {refusing:?}"
         );
+    }
+
+    const SET_VRING_KICK: u32 = 12;
+
+    /// Waits until a session was asked `request` `times` times, as a
+    /// request answered nothing may be read after its write returned.
+    fn asked_times(asked: &Asked, request: u32, times: usize) -> bool {
+        let since = Instant::now();
+        while count(asked, request) < times {
+            if since.elapsed() > Duration::from_secs(5) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        true
+    }
+
+    /// How many times a session was asked `request`.
+    fn count(asked: &Asked, request: u32) -> usize {
+        asked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(asked, _)| *asked == request)
+            .count()
+    }
+
+    /// A driver that sets DRIVER_OK again without a reset (0x0B, then 0x0F)
+    /// starts nothing: the device says it needs a reset, and its storage
+    /// server, which answers a ring's stop only once it settled (300 ms
+    /// here), is asked to stop it once the PCI root's lock is let go, the
+    /// root free meanwhile. The device then goes quiet for a pause, and a
+    /// reset and a start serve its ring again.
+    #[test]
+    #[ignore = "needs /dev/kvm"]
+    fn a_driver_s_start_without_a_reset_starts_nothing_and_the_device_needs_one() {
+        use crate::vm::bus::Device as _;
+        use crate::vm::pci::Function as _;
+        let vm = crate::vm::arch::machine_for_tests();
+        let routes = Arc::new(
+            crate::vm::interrupts::Routes::new(Arc::new(vm), Default::default()).expect("routes"),
+        );
+        let backing = vmm_sys_util::tempfile::TempFile::new().unwrap().into_file();
+        backing.set_len(0x10000).unwrap();
+        let memory = GuestMemoryMmap::from_ranges_with_files([(
+            GuestAddress(0),
+            0x10000,
+            Some(vm_memory::FileOffset::new(backing, 0)),
+        )])
+        .unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut block = VhostUserBlock::pending(
+            crate::storage::Storage::new(
+                std::path::Path::new("/nowhere/blocks.sock"),
+                runtime.handle().clone(),
+            ),
+            VolumeName::from("kept"),
+            virtax_machine::BlockName::from("root"),
+            1,
+            1,
+        );
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let asked = Asked::default();
+        let serving = std::thread::spawn({
+            let asked = asked.clone();
+            move || serve_inflight_settling(theirs, asked, false, Duration::from_millis(300))
+        });
+        block.link = Some(Link::open(ours, VolumeName::from("kept"), 1).unwrap());
+        let base = 0xe000_0000;
+        let mut device = super::super::Transport::new(
+            super::super::Label {
+                kind: crate::proto::saved::Kind::Block,
+                name: String::from("root"),
+            },
+            Box::new(block),
+            routes,
+            Arc::new(super::super::Windows(vec![(base, 0x1000_0000)])),
+            memory,
+            base,
+            0,
+        )
+        .expect("a transport");
+        device.config_write(
+            crate::vm::pci::COMMAND,
+            &crate::vm::pci::COMMAND_MEMORY.to_le_bytes(),
+        );
+        let root = Arc::new(Mutex::new(crate::vm::pci::Root::new()));
+        assert!(crate::vm::bus::lock(&root).place(1, Box::new(device)));
+        let mut window = crate::vm::pci::Window {
+            root: root.clone(),
+            base: 0,
+        };
+        let status = |window: &mut crate::vm::pci::Window| {
+            let mut status = [0u8];
+            window.read(base + 0x14, &mut status);
+            status[0]
+        };
+        let start = |window: &mut crate::vm::pci::Window| {
+            window.write(base + 0x14, &[1 | 2]);
+            window.write(base + 0x14, &[1 | 2 | 8]);
+            window.write(base + 0x16, &0u16.to_le_bytes());
+            window.write(base + 0x18, &16u16.to_le_bytes());
+            window.write(base + 0x20, &0x1000u32.to_le_bytes());
+            window.write(base + 0x24, &0u32.to_le_bytes());
+            window.write(base + 0x28, &0x2000u32.to_le_bytes());
+            window.write(base + 0x2c, &0u32.to_le_bytes());
+            window.write(base + 0x30, &0x3000u32.to_le_bytes());
+            window.write(base + 0x34, &0u32.to_le_bytes());
+            window.write(base + 0x1c, &1u16.to_le_bytes());
+            window.write(base + 0x14, &[1 | 2 | 8 | 4]);
+        };
+        start(&mut window);
+        assert!(
+            asked_times(&asked, SET_VRING_KICK, 1),
+            "the driver's start starts the ring"
+        );
+
+        let writing = std::thread::spawn({
+            let root = root.clone();
+            move || {
+                let mut window = crate::vm::pci::Window { root, base: 0 };
+                window.write(base + 0x14, &[1 | 2 | 8]);
+                window.write(base + 0x14, &[1 | 2 | 8 | 4]);
+            }
+        });
+        let since = Instant::now();
+        while count(&asked, GET_VRING_BASE) == 0 {
+            assert!(
+                since.elapsed() < Duration::from_secs(5),
+                "the ring is asked to stop"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let free = (0..1000).any(|_| {
+            let free = root.try_lock().is_ok();
+            if !free {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            free
+        });
+        let written_meanwhile = writing.is_finished();
+        writing.join().unwrap();
+        assert!(free, "the root is free while the storage server settles");
+        assert!(
+            !written_meanwhile,
+            "the write returns once the ring has stopped"
+        );
+        assert_ne!(
+            status(&mut window) & 0x40,
+            0,
+            "the device says it needs a reset"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(count(&asked, SET_VRING_KICK), 1, "nothing is started");
+        assert_eq!(count(&asked, GET_VRING_BASE), 1, "the ring is stopped once");
+        crate::vm::bus::lock(&root)
+            .quiesce()
+            .expect("the device goes quiet for a pause");
+        crate::vm::bus::lock(&root).thaw();
+
+        window.write(base + 0x14, &[0]);
+        start(&mut window);
+        assert_eq!(status(&mut window) & 0x40, 0, "reset, it needs nothing");
+        assert!(
+            asked_times(&asked, SET_VRING_KICK, 2),
+            "a reset and a start serve the ring again: {:?}",
+            asked.lock().unwrap()
+        );
+        drop(window);
+        drop(root);
+        serving.join().unwrap();
     }
 }

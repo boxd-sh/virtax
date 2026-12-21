@@ -3,7 +3,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use vm_memory::{Bytes, GuestAddress};
+use vm_memory::{Address, Bytes, GuestAddress};
 
 use super::*;
 
@@ -188,6 +188,74 @@ fn a_queue_address_written_once_the_driver_is_ok_changes_nothing_a_pause_or_a_re
     let mut restored = transport(&activated);
     restored.restore(&saved).expect("restored");
     assert!(restored.running(), "it runs on from the state");
+}
+
+/// A driver's start, a pause and its resume, and a restore each start the
+/// device as they did, its status as its driver set it; a reset after any of
+/// them lets its driver start it again, and a restored device is one its
+/// driver started, so a start of it again without a reset starts nothing.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_start_a_resume_and_a_restore_start_the_device_and_a_reset_lets_its_driver_start_it_again() {
+    let ok = u64::from(ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK);
+    let activated = Arc::new(AtomicUsize::new(0));
+    let mut device = transport(&activated);
+    started(&mut device, 0x1000);
+    assert_eq!(activated.load(Ordering::SeqCst), 1, "started by its driver");
+    assert_eq!(
+        device.read_common(0x14),
+        ok,
+        "its status as its driver set it"
+    );
+    device.quiesce().expect("paused");
+    device.thaw();
+    assert_eq!(
+        activated.load(Ordering::SeqCst),
+        2,
+        "started again after the pause"
+    );
+    assert!(device.running(), "it runs after the pause");
+    assert_eq!(
+        device.read_common(0x14),
+        ok,
+        "its status unchanged by the pause"
+    );
+    device.write_common(0x14, 0);
+    started(&mut device, 0x1000);
+    assert_eq!(
+        activated.load(Ordering::SeqCst),
+        3,
+        "a reset lets its driver start it again"
+    );
+    assert_eq!(device.read_common(0x14), ok);
+    let saved = device.save().expect("saved");
+    device.thaw();
+    let restored_activated = Arc::new(AtomicUsize::new(0));
+    let mut restored = transport(&restored_activated);
+    restored.restore(&saved).expect("restored");
+    assert_eq!(
+        restored_activated.load(Ordering::SeqCst),
+        1,
+        "started from the state"
+    );
+    assert!(restored.running(), "it runs on from the state");
+    assert_eq!(restored.read_common(0x14), ok, "its status as saved");
+    restored.write_common(0x14, u64::from(ACKNOWLEDGE | DRIVER | FEATURES_OK));
+    restored.write_common(0x14, ok);
+    assert_eq!(
+        restored_activated.load(Ordering::SeqCst),
+        1,
+        "a start without a reset starts nothing"
+    );
+    assert_eq!(restored.read_common(0x14), ok | u64::from(NEEDS_RESET));
+    restored.write_common(0x14, 0);
+    started(&mut restored, 0x1000);
+    assert_eq!(
+        restored_activated.load(Ordering::SeqCst),
+        2,
+        "a reset lets its driver start it again"
+    );
+    assert_eq!(restored.read_common(0x14), ok);
 }
 
 /// Queues that cannot be taken up again, as a state an earlier build saved
@@ -529,6 +597,7 @@ struct Restarting {
     running: bool,
     gate: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
     began: Arc<AtomicBool>,
+    activated: Arc<AtomicUsize>,
 }
 
 impl Backend for Restarting {
@@ -553,6 +622,7 @@ impl Backend for Restarting {
     fn activate(&mut self, _activation: Activation) -> anyhow::Result<()> {
         self.reset().end();
         self.running = true;
+        self.activated.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
     fn quiesce(&mut self) -> anyhow::Result<Positions> {
@@ -575,17 +645,18 @@ impl Backend for Restarting {
     }
 }
 
-/// A driver clears DRIVER_OK without a reset and sets it again: the start
-/// ends what served the device before once the PCI root's lock is let go,
-/// and before the write returns. Meanwhile another device's registers are
-/// read.
+/// A driver clears DRIVER_OK without a reset and sets it again: nothing is
+/// started, the device says it needs a reset, and what served it ends once
+/// the PCI root's lock is let go, before the write returns. Meanwhile
+/// another device's registers are read. A reset and a start then start it.
 #[test]
 #[ignore = "needs /dev/kvm"]
-fn a_driver_s_start_over_a_running_device_ends_it_with_the_root_free() {
+fn a_driver_s_start_over_a_running_device_starts_nothing_and_ends_it_with_the_root_free() {
     let vm = Arc::new(crate::vm::arch::machine_for_tests());
     let routes = Arc::new(Routes::new(vm, Default::default()).expect("routes"));
     let gate: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)> = Arc::default();
     let began = Arc::new(AtomicBool::new(false));
+    let restarted = Arc::new(AtomicUsize::new(0));
     let (base, other) = (0xe000_0000, 0xe001_0000);
     let windows = Arc::new(Windows(vec![(base, 0x1000_0000)]));
     let made = |backend: Box<dyn Backend>, at| {
@@ -614,6 +685,7 @@ fn a_driver_s_start_over_a_running_device_ends_it_with_the_root_free() {
             running: false,
             gate: gate.clone(),
             began: began.clone(),
+            activated: restarted.clone(),
         }),
         base,
     );
@@ -677,4 +749,206 @@ fn a_driver_s_start_over_a_running_device_ends_it_with_the_root_free() {
         !written_meanwhile,
         "the write returns once what ran has ended"
     );
+    assert_eq!(restarted.load(Ordering::SeqCst), 1, "nothing is started");
+    let mut window = crate::vm::pci::Window { root, base: 0 };
+    let mut status = [0u8];
+    window.read(base + COMMON + 0x14, &mut status);
+    assert_eq!(
+        status[0],
+        ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK | NEEDS_RESET,
+        "the device says it needs a reset"
+    );
+    began.store(false, Ordering::SeqCst);
+    window.write(base + COMMON + 0x14, &[0]);
+    window.write(base + COMMON + 0x14, &[ACKNOWLEDGE | DRIVER]);
+    window.write(base + COMMON + 0x14, &[ACKNOWLEDGE | DRIVER | FEATURES_OK]);
+    for (at, value) in [(0x20, 0x1000u32), (0x28, 0x2000), (0x30, 0x3000)] {
+        window.write(base + COMMON + at, &value.to_le_bytes());
+    }
+    window.write(base + COMMON + 0x16, &0u16.to_le_bytes());
+    window.write(base + COMMON + 0x18, &16u16.to_le_bytes());
+    window.write(base + COMMON + 0x1c, &1u16.to_le_bytes());
+    window.write(
+        base + COMMON + 0x14,
+        &[ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK],
+    );
+    window.read(base + COMMON + 0x14, &mut status);
+    assert_eq!(status[0], ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK);
+    assert_eq!(
+        restarted.load(Ordering::SeqCst),
+        2,
+        "a reset and a start start the device"
+    );
+    assert!(
+        !began.load(Ordering::SeqCst),
+        "nothing ran beside it to end"
+    );
+}
+
+/// A driver clears DRIVER_OK of a device of the vmm's own, its ring kept
+/// full, and sets it again without a reset: the thread that served the ring
+/// has ended once the write returns, and no other serves it, the device
+/// saying it needs a reset. A reset and a start then serve each request
+/// once.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_driver_s_start_over_a_running_device_leaves_no_thread_on_its_ring() {
+    use crate::vm::bus::Device as _;
+    const SIZE: u16 = 16;
+    const CHAINS: u16 = 8;
+    const REQUESTS: u64 = 0x8000;
+    let vm = Arc::new(crate::vm::arch::machine_for_tests());
+    let routes = Arc::new(Routes::new(vm, Default::default()).expect("routes"));
+    let memory = memory();
+    for chain in 0..CHAINS {
+        let (first, second) = (u64::from(chain) * 2, u64::from(chain) * 2 + 1);
+        let request = REQUESTS + u64::from(chain) * 8;
+        let at = |index: u64| GuestAddress(0x1000 + index * 16);
+        memory.write_obj(request, at(first)).unwrap();
+        memory.write_obj(4u32, at(first).unchecked_add(8)).unwrap();
+        memory.write_obj(1u16, at(first).unchecked_add(12)).unwrap();
+        memory
+            .write_obj(u16::try_from(second).unwrap(), at(first).unchecked_add(14))
+            .unwrap();
+        memory.write_obj(request + 4, at(second)).unwrap();
+        memory.write_obj(4u32, at(second).unchecked_add(8)).unwrap();
+        memory
+            .write_obj(2u16, at(second).unchecked_add(12))
+            .unwrap();
+        memory.write_obj(0u32, GuestAddress(request)).unwrap();
+    }
+    let base = 0xe000_0000;
+    let mut device = Transport::new(
+        Label {
+            kind: saved::Kind::Assets,
+            name: String::from("kept-full"),
+        },
+        Box::new(super::pmem::Pmem::new(0, 0)),
+        routes,
+        Arc::new(Windows(vec![(base, 0x1000_0000)])),
+        memory.clone(),
+        base,
+        0,
+    )
+    .expect("a transport");
+    device.config_write(
+        crate::vm::pci::COMMAND,
+        &crate::vm::pci::COMMAND_MEMORY.to_le_bytes(),
+    );
+    started(&mut device, 0x1000);
+    let root = Arc::new(std::sync::Mutex::new(crate::vm::pci::Root::new()));
+    assert!(crate::vm::bus::lock(&root).place(1, Box::new(device)));
+    let used = || memory.read_obj::<u16>(GuestAddress(0x3002)).unwrap();
+    let offer = |given: u16, count: u16| {
+        for index in 0..count {
+            let given = given.wrapping_add(index);
+            memory
+                .write_obj(
+                    (given % CHAINS) * 2,
+                    GuestAddress(0x2004 + u64::from(given % SIZE) * 2),
+                )
+                .unwrap();
+        }
+        memory
+            .write_obj(given.wrapping_add(count), GuestAddress(0x2002))
+            .unwrap();
+    };
+    let kick = |root: &Arc<std::sync::Mutex<crate::vm::pci::Root>>| {
+        crate::vm::pci::Window {
+            root: root.clone(),
+            base: 0,
+        }
+        .write(base + NOTIFY, &0u16.to_le_bytes());
+    };
+    let feeding = Arc::new(AtomicBool::new(true));
+    let feeder = std::thread::spawn({
+        let (memory, root, feeding) = (memory.clone(), root.clone(), feeding.clone());
+        move || {
+            let mut given = 0u16;
+            while feeding.load(Ordering::SeqCst) {
+                let used: u16 = memory.read_obj(GuestAddress(0x3002)).unwrap();
+                while given.wrapping_sub(used) < CHAINS {
+                    memory
+                        .write_obj(
+                            (given % CHAINS) * 2,
+                            GuestAddress(0x2004 + u64::from(given % SIZE) * 2),
+                        )
+                        .unwrap();
+                    given = given.wrapping_add(1);
+                }
+                memory.write_obj(given, GuestAddress(0x2002)).unwrap();
+                crate::vm::pci::Window {
+                    root: root.clone(),
+                    base: 0,
+                }
+                .write(base + NOTIFY, &0u16.to_le_bytes());
+                std::thread::yield_now();
+            }
+            given
+        }
+    });
+    let since = std::time::Instant::now();
+    while used() < SIZE * 4 {
+        assert!(
+            since.elapsed() < std::time::Duration::from_secs(5),
+            "the device serves its ring"
+        );
+        std::thread::yield_now();
+    }
+    let mut window = crate::vm::pci::Window {
+        root: root.clone(),
+        base: 0,
+    };
+    window.write(base + COMMON + 0x14, &[ACKNOWLEDGE | DRIVER | FEATURES_OK]);
+    window.write(
+        base + COMMON + 0x14,
+        &[ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK],
+    );
+    let served = used();
+    feeding.store(false, Ordering::SeqCst);
+    let given = feeder.join().unwrap();
+    let mut status = [0u8];
+    window.read(base + COMMON + 0x14, &mut status);
+    assert_ne!(
+        status[0] & NEEDS_RESET,
+        0,
+        "the device says it needs a reset"
+    );
+    offer(given, CHAINS.min(SIZE - given.wrapping_sub(served)));
+    kick(&root);
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert_eq!(
+        used(),
+        served,
+        "no thread serves the ring once the write returns"
+    );
+
+    window.write(base + COMMON + 0x14, &[0]);
+    memory.write_obj(0u16, GuestAddress(0x2002)).unwrap();
+    memory.write_obj(0u16, GuestAddress(0x3002)).unwrap();
+    window.write(base + COMMON + 0x14, &[ACKNOWLEDGE | DRIVER]);
+    window.write(base + COMMON + 0x14, &[ACKNOWLEDGE | DRIVER | FEATURES_OK]);
+    window.write(base + COMMON + 0x16, &0u16.to_le_bytes());
+    window.write(base + COMMON + 0x18, &SIZE.to_le_bytes());
+    for (at, value) in [(0x20, 0x1000u32), (0x28, 0x2000), (0x30, 0x3000)] {
+        window.write(base + COMMON + at, &value.to_le_bytes());
+    }
+    window.write(base + COMMON + 0x1c, &1u16.to_le_bytes());
+    window.write(
+        base + COMMON + 0x14,
+        &[ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK],
+    );
+    offer(0, CHAINS);
+    kick(&root);
+    let since = std::time::Instant::now();
+    while used() != CHAINS {
+        assert!(
+            since.elapsed() < std::time::Duration::from_secs(5),
+            "a reset and a start serve the ring: {} of {CHAINS}",
+            used()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    assert_eq!(used(), CHAINS, "each request is served once");
 }
