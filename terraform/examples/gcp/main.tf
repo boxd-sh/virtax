@@ -1,8 +1,9 @@
 # A Virtax cluster on Google Cloud: control nodes, workers with nested
 # virtualization (they need /dev/kvm), one ingress node with a static external
-# address, and a Cloud Storage bucket for the workers' pool, reached through its
-# S3-compatible XML API with an HMAC key. The stack renders the cluster file;
-# virtax-install installs it.
+# address, and a zonal Cloud Storage bucket in the workers' own zone for their
+# pool (store = "gcs"). The workers reach the bucket under a service account of
+# their own, so the cluster file holds no key. The stack renders the cluster
+# file; virtax-install installs it.
 #
 #   terraform apply
 #   terraform output -raw cluster > cluster.toml
@@ -114,6 +115,12 @@ resource "google_compute_instance" "worker" {
     subnetwork = google_compute_subnetwork.cluster.id
     access_config {}
   }
+  # The pool is reached under this account, with scopes that let it write to
+  # storage.
+  service_account {
+    email  = google_service_account.pool.email
+    scopes = ["cloud-platform"]
+  }
   metadata = { ssh-keys = local.ssh_keys }
 }
 
@@ -143,27 +150,31 @@ resource "google_compute_instance" "ingress" {
   metadata = { ssh-keys = local.ssh_keys }
 }
 
+# A zonal bucket, in the workers' own zone.
 resource "google_storage_bucket" "pool" {
   name                        = "${var.name}-pool-${var.project}"
   location                    = upper(var.region)
+  storage_class               = "RAPID"
   uniform_bucket_level_access = true
   public_access_prevention    = "enforced"
   force_destroy               = var.destroy_pool_with_stack
+  custom_placement_config {
+    data_locations = [upper(var.zone)]
+  }
+  hierarchical_namespace {
+    enabled = true
+  }
 }
 
 resource "google_service_account" "pool" {
   account_id   = "${var.name}-pool"
-  display_name = "Virtax pool"
+  display_name = "Virtax workers"
 }
 
 resource "google_storage_bucket_iam_member" "pool" {
   bucket = google_storage_bucket.pool.name
-  role   = "roles/storage.objectAdmin"
+  role   = "roles/storage.objectUser"
   member = "serviceAccount:${google_service_account.pool.email}"
-}
-
-resource "google_storage_hmac_key" "pool" {
-  service_account_email = google_service_account.pool.email
 }
 
 data "virtax_cluster_config" "this" {
@@ -183,16 +194,10 @@ data "virtax_cluster_config" "this" {
       storage = {
         pools = {
           data = {
-            store    = "s3"
-            endpoint = "https://storage.googleapis.com"
-            bucket   = google_storage_bucket.pool.name
-            region   = lower(google_storage_bucket.pool.location)
-            prefix   = "cluster/data"
-            size     = var.pool_size
-            key = {
-              id     = google_storage_hmac_key.pool.access_id
-              secret = google_storage_hmac_key.pool.secret
-            }
+            store  = "gcs"
+            bucket = google_storage_bucket.pool.name
+            prefix = "cluster/data"
+            size   = var.pool_size
           }
         }
       }

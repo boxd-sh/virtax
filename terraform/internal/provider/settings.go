@@ -133,23 +133,24 @@ func putAway() *setting {
 }
 
 func pools() *setting {
-	return tablesByName("pools", "The storage pools by name: each an NVMe namespace (nguid), a file (file and size) or a bucket of an S3-compatible store.",
+	return tablesByName("pools", "The storage pools by name: each an NVMe namespace (nguid), a file (file and size), a bucket of an S3-compatible store, or a zonal bucket of Google Cloud Storage.",
 		text("nguid", "The NVMe namespace's NGUID, 32 hex digits."),
 		text("file", "A file-backed pool's file."),
-		word("store", []string{"s3"}, "A bucket's store: \"s3\", an S3-compatible one."),
-		text("endpoint", "A bucket's endpoint, an https:// address."),
+		word("store", []string{"s3", "gcs"}, "A bucket's store: \"s3\", an S3-compatible one (left out, the same), or \"gcs\", a zonal bucket of Google Cloud Storage in the workers' own zone."),
+		text("endpoint", "An S3-compatible bucket's endpoint, an https:// address."),
 		text("bucket", "The bucket's name."),
-		text("region", "The bucket's region."),
+		text("region", "An S3-compatible bucket's region."),
 		text("prefix", "The part of the bucket the pool is kept under."),
 		size("size", "A file's or a bucket's size, such as 64GiB or 1TiB."),
-		table("key", "A bucket's key, where the hosts have no credentials of their own from the store.",
+		table("key", "An S3-compatible bucket's key, where the hosts have no credentials of their own from the store.",
 			text("id", "The key's id.").secret(),
 			text("secret", "The key's secret.").secret(),
 		).inlined(),
-	).shapes("",
+	).shapes("store",
 		form{called: "a pool on an NVMe namespace", names: []string{"nguid", "store"}},
 		form{called: "a pool in a file", names: []string{"file", "size", "store"}},
-		form{called: "a pool in a bucket", names: []string{"store", "endpoint", "bucket", "region", "prefix", "size", "key"}},
+		form{called: "a pool in a bucket of an S3-compatible store", word: "s3", names: []string{"store", "endpoint", "bucket", "region", "prefix", "size", "key"}},
+		form{called: "a pool in a zonal bucket of Google Cloud Storage", word: "gcs", names: []string{"store", "bucket", "prefix", "size"}},
 	)
 }
 

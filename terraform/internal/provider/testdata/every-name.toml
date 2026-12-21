@@ -133,6 +133,12 @@ prefix = "cluster/data"
 size = "1TiB"
 key = { id = "not-a-real-key-id", secret = "not-a-real-secret" }
 
+[cluster.worker.storage.pools.zonal]
+store = "gcs"
+bucket = "virtax-pool-zone-a"
+prefix = "cluster/zonal"
+size = "2TiB"
+
 [[control]]
 name = "ctl-0"
 ssh = "ubuntu@192.0.2.10"
@@ -189,6 +195,12 @@ region = "eu-central-1"
 prefix = "cluster/data"
 size = "1TiB"
 key = { id = "not-a-real-key-id", secret = "not-a-real-secret" }
+
+[worker.storage.pools.zonal]
+store = "gcs"
+bucket = "virtax-pool-zone-a"
+prefix = "cluster/zonal"
+size = "2TiB"
 
 [[ingress]]
 name = "ingress-0"
