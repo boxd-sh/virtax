@@ -251,9 +251,9 @@ pub(super) struct Progress {
     pub(super) generation: Option<i64>,
     /// A try sent something whose answer did not come.
     pub(super) unsure: bool,
-    /// By when the try under way must end: a move that cannot go by then is
-    /// not taken.
-    pub(super) ends: Option<Instant>,
+    /// The call's deadline: a try's end is the earlier of it and the try's
+    /// own time, counted from when the try begins (after the gates).
+    pub(super) by: Option<Instant>,
 }
 
 impl Writes {
@@ -811,7 +811,7 @@ impl super::Zonal {
             let mut progress = Progress {
                 generation: Some(tag.generation),
                 unsure: false,
-                ends: None,
+                by: None,
             };
             let written = async {
                 let mut tries = Tries::of_key(&inner, by, &key);
