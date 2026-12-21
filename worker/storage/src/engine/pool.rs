@@ -77,7 +77,8 @@ pub trait PoolIo: Send + Sync {
     /// bucket's pieces) lying wholly within it as holding nothing of this
     /// layer's life: past a released layer's end, taken back by the worker
     /// it came from. A unit with writes the pool has not put yet is kept.
-    /// Nothing, for a pool that keeps nothing apart from the bytes in place.
+    /// Nothing, for a pool that keeps nothing apart from the bytes in place,
+    /// nor for a bucket whose store does not append.
     fn unwritten(&self, _at: u64, _len: u64) {}
 
     /// Takes `[at, at + len)`, a segment this worker holds, as one whose
