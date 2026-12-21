@@ -273,6 +273,15 @@ impl Shared {
             .len()
     }
 
+    /// Whether any segment given back is kept for a put still on its way.
+    pub(super) fn keeps_any(&self) -> bool {
+        !self
+            .given_back_later
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    }
+
     /// Whether a segment of any of `layers`, given back, is kept for a put
     /// still on its way (see [`Self::keep_for_later`]).
     pub(super) fn keeps_any_of(&self, layers: &[AnyLayer]) -> bool {

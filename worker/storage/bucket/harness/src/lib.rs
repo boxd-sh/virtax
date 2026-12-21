@@ -3,15 +3,20 @@
 //! bandwidth per connection and in all, and answers SlowDown or resets a
 //! connection on purpose, behind plain TCP or TLS.
 
+mod goaway;
+mod google_metadata;
 mod metadata;
 pub mod nightly;
 mod proxy;
 pub mod real;
 mod shape;
 mod tls;
+pub mod zonal_trials;
 
 use std::time::Duration;
 
+pub use goaway::GoAwayFront;
+pub use google_metadata::{GoogleMetadata, WRITING, google_token};
 pub use metadata::{Metadata, ROLE, key_of};
 pub use proxy::{Counts, Faults, Front, Proxy, Upstream};
 pub use shape::Rate;

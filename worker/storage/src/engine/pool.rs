@@ -73,6 +73,30 @@ pub trait PoolIo: Send + Sync {
     /// the others.
     fn fresh(&self, _at: u64, _len: u64) {}
 
+    /// Takes the parts of `[at, at + len)` a pool keeps as whole units (a
+    /// bucket's pieces) lying wholly within it as holding nothing of this
+    /// layer's life: past a released layer's end, taken back by the worker
+    /// it came from. A unit with writes the pool has not put yet is kept.
+    /// Nothing, for a pool that keeps nothing apart from the bytes in place,
+    /// nor for a bucket whose store does not append.
+    fn unwritten(&self, _at: u64, _len: u64) {}
+
+    /// Takes `[at, at + len)`, a segment this worker holds, as one whose
+    /// objects are of `shape` for the place's life here: a log's grow, a
+    /// checkpoint slot's is written whole again in place, a map's, memory's
+    /// or state's is written whole once. A pool whose store appends (a
+    /// bucket) tells its store so. Nothing for the others.
+    fn shaped(&self, _at: u64, _len: u64, _shape: virtax_bucket::Shape) {}
+
+    /// The least time apart a layer's checkpoints should be, where the
+    /// pool's store holds each object's name to a count of writings in a
+    /// window and a checkpoint slot is written again in place each time
+    /// (a zonal bucket of Google Cloud Storage): a checkpoint due sooner is
+    /// taken at the first look after. None for the others.
+    fn checkpoints_apart(&self) -> Option<std::time::Duration> {
+        None
+    }
+
     /// Lets go of the segment `[at, at + len)`, given back to the cluster:
     /// done before the cluster is told, so that nothing of it is let go of
     /// once another worker may write there. Nothing, for a pool that keeps
@@ -571,6 +595,18 @@ impl PoolIo for virtax_bucket::BucketPool {
 
     fn fresh(&self, at: u64, len: u64) {
         virtax_bucket::BucketPool::fresh(self, at, len);
+    }
+
+    fn unwritten(&self, at: u64, len: u64) {
+        virtax_bucket::BucketPool::unwritten(self, at, len);
+    }
+
+    fn checkpoints_apart(&self) -> Option<std::time::Duration> {
+        virtax_bucket::BucketPool::checkpoints_apart(self)
+    }
+
+    fn shaped(&self, at: u64, len: u64, shape: virtax_bucket::Shape) {
+        virtax_bucket::BucketPool::shaped(self, at, len, shape);
     }
 
     fn read_then(&self, at: u64, len: usize, done: ReadDone) {

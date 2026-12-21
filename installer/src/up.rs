@@ -2951,11 +2951,16 @@ pub(crate) fn dry_run_buckets(spec: &ClusterSpec) -> Vec<String> {
     let mut said = BTreeMap::new();
     for node in &spec.worker {
         for (name, pool) in &node.storage.pools {
-            if let crate::spec::StoragePoolSpec::Bucket { bucket, prefix, .. } = pool {
+            if let (
+                Some(bucket),
+                crate::spec::StoragePoolSpec::Bucket { prefix, .. }
+                | crate::spec::StoragePoolSpec::GcsBucket { prefix, .. },
+            ) = (pool.bucket_said(), pool)
+            {
                 said.entry(name.clone()).or_insert_with(|| {
                     format!(
-                        "  pool {name}: store = \"{}\", bucket {bucket}, prefix {prefix}",
-                        crate::spec::BUCKET_STORE
+                        "  pool {name}: store = \"{}\", bucket {}, prefix {prefix}",
+                        bucket.store, bucket.bucket
                     )
                 });
             }

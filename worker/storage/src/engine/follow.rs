@@ -682,6 +682,9 @@ impl Engine {
             return Ok(());
         };
         if let Some(live) = disk.chain().live.clone() {
+            // Taken back by the worker it came from, with no one having
+            // written it since: what lies past its end is no one's.
+            live.unwritten_past_end();
             live.resume();
             tracing::info!(%volume, live = %live.name, "a released volume is taken back and goes on here");
         }

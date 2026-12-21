@@ -31,6 +31,7 @@ pub struct MemoryObjects {
     deletes_on_any_tag: bool,
     /// Whether it appends, as a directory bucket does.
     appending: bool,
+    whole_over_grows_needs_held: bool,
     /// Whether a writing's tag is drawn from its bytes alone.
     tags_by_content: bool,
     /// While set, every request fails as a store that cannot be reached.
@@ -58,6 +59,15 @@ pub struct MemoryObjects {
     after_head: Mutex<Vec<(String, bytes::Bytes)>>,
     /// How many HEADs to come fail, as a store out of reach for them.
     heads_failing: AtomicU64,
+    /// How many writes and appends to come are refused though their
+    /// condition holds, as a store that refuses a condition wrongly.
+    refusing: AtomicU64,
+    /// How many reads and HEADs to come find no object, though it is there,
+    /// as a store does while an object is moved onto its key.
+    missing: AtomicU64,
+    /// How far apart it would have two writings of one name, as a store
+    /// that holds a name to a count of writings in a window says it.
+    rewrites_apart: Mutex<Option<Duration>>,
 }
 
 /// The tag of a new writing of `data`: its own, or one drawn from its bytes
@@ -178,6 +188,16 @@ impl MemoryObjects {
         }
     }
 
+    /// A store that appends and writes a growing object whole again only on
+    /// its writer's word, as a zonal bucket does.
+    pub fn appending_held() -> Self {
+        Self {
+            appending: true,
+            whole_over_grows_needs_held: true,
+            ..Self::default()
+        }
+    }
+
     pub fn with_latency(latency: Duration) -> Self {
         let objects = Self::default();
         objects.set_latency(latency);
@@ -222,6 +242,43 @@ impl MemoryObjects {
             .unwrap_or_else(PoisonError::into_inner)
             .insert(key.to_owned(), at);
         Some(at)
+    }
+
+    /// Says that two writings of one name should be at least `apart`, as a
+    /// store that holds each name to a count of writings in a window would.
+    pub fn set_rewrites_apart(&self, apart: Option<Duration>) {
+        *self
+            .rewrites_apart
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = apart;
+    }
+
+    /// Answers the next `count` reads and HEADs as of no object, as while
+    /// an object is moved onto its key.
+    pub fn missing_next(&self, count: u64) {
+        self.missing.store(count, Ordering::SeqCst);
+    }
+
+    fn missing_now(&self) -> bool {
+        self.missing
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+    }
+
+    /// Refuses the next `count` writes and appends though their condition
+    /// holds, applying nothing.
+    pub fn refuse_next(&self, count: u64) {
+        self.refusing.store(count, Ordering::SeqCst);
+    }
+
+    fn refused_wrongly(&self) -> bool {
+        self.refusing
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
     }
 
     pub fn set_latency(&self, latency: Duration) {
@@ -431,7 +488,7 @@ impl Objects for MemoryObjects {
         if self.broken.load(Ordering::Relaxed) {
             return done(Err(Failure::Gone(String::from("broken on purpose"))));
         }
-        let found = self.get(key);
+        let found = self.get(key).filter(|_| !self.missing_now());
         if let Some(data) = &found {
             let from = usize::try_from(from).unwrap_or(usize::MAX).min(data.len());
             let got = (data.len() - from).min(into.len()) as u64;
@@ -457,11 +514,15 @@ impl Objects for MemoryObjects {
         data: bytes::Bytes,
         condition: Condition,
         tried: Tried,
+        _shape: crate::objects::Shape,
         by: Instant,
         done: WriteAnswer,
     ) {
         if self.broken.load(Ordering::Relaxed) {
             return done(Err(Failure::Gone(String::from("broken on purpose"))));
+        }
+        if self.refused_wrongly() {
+            return done(Err(Failure::Refused));
         }
         if let Some(at) = self.lands_later(key) {
             let (kept, writings, key) = (
@@ -506,6 +567,17 @@ impl Objects for MemoryObjects {
         self.appending
     }
 
+    fn whole_over_grows_needs_held(&self) -> bool {
+        self.whole_over_grows_needs_held
+    }
+
+    fn rewrites_apart(&self) -> Option<Duration> {
+        *self
+            .rewrites_apart
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn settled_by(&self, key: &str) -> Option<Instant> {
         self.landing
             .lock()
@@ -533,6 +605,9 @@ impl Objects for MemoryObjects {
         if self.broken.load(Ordering::Relaxed) {
             return done(Err(Failure::Gone(String::from("broken on purpose"))));
         }
+        if self.refused_wrongly() {
+            return done(Err(Failure::Refused));
+        }
         let written = {
             let mut kept = self.lock();
             let held = kept.get(key).cloned();
@@ -553,6 +628,39 @@ impl Objects for MemoryObjects {
                 }
                 _ => None,
             };
+            // Asked again, an object that ends within this append, its bytes
+            // from `offset` the first of these: an earlier try of it landed
+            // in part, or a shorter one landed whole. The rest goes on from
+            // where the object ends.
+            let rest = match (tried, &held) {
+                (Tried::Again, Some((there, _)))
+                    if taken_before.is_none()
+                        && size > offset
+                        && size < offset + data.len() as u64
+                        && there[usize::try_from(offset).unwrap_or(usize::MAX)..]
+                            == data[..usize::try_from(size - offset).unwrap_or(usize::MAX)] =>
+                {
+                    Some(data.slice(usize::try_from(size - offset).unwrap_or(usize::MAX)..))
+                }
+                _ => None,
+            };
+            if let Some(rest) = rest {
+                let mut joined = held.map(|(bytes, _)| bytes.to_vec()).unwrap_or_default();
+                joined.extend_from_slice(&rest);
+                let etag = ETag(format!(
+                    "\"{}\"",
+                    self.writings.fetch_add(1, Ordering::Relaxed)
+                ));
+                kept.insert(key.to_owned(), (bytes::Bytes::from(joined), etag.clone()));
+                self.appended.fetch_add(1, Ordering::Relaxed);
+                drop(kept);
+                return self.later(by, move |in_time| {
+                    done(match in_time {
+                        true => Ok(etag),
+                        false => Err(Failure::Late),
+                    });
+                });
+            }
             if !(allowed && size == offset) {
                 let answer = taken_before.ok_or(Failure::Refused);
                 drop(kept);
@@ -588,6 +696,14 @@ impl Objects for MemoryObjects {
     fn head(&self, key: &str, by: Instant, done: HeadAnswer) {
         if self.broken.load(Ordering::Relaxed) {
             return done(Err(Failure::Gone(String::from("broken on purpose"))));
+        }
+        if self.missing_now() {
+            return self.later(by, move |in_time| {
+                done(match in_time {
+                    true => Ok(None),
+                    false => Err(Failure::Late),
+                });
+            });
         }
         if self
             .heads_failing
@@ -678,14 +794,23 @@ impl Objects for Arc<MemoryObjects> {
         data: bytes::Bytes,
         condition: Condition,
         tried: Tried,
+        shape: crate::objects::Shape,
         by: Instant,
         done: WriteAnswer,
     ) {
-        (**self).write(key, data, condition, tried, by, done);
+        (**self).write(key, data, condition, tried, shape, by, done);
     }
 
     fn appends(&self) -> bool {
         (**self).appends()
+    }
+
+    fn whole_over_grows_needs_held(&self) -> bool {
+        (**self).whole_over_grows_needs_held()
+    }
+
+    fn rewrites_apart(&self) -> Option<Duration> {
+        (**self).rewrites_apart()
     }
 
     fn settled_by(&self, key: &str) -> Option<Instant> {
