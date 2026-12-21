@@ -9600,6 +9600,38 @@ fn with_a_give_back_kept() -> (Place, Arc<Engine>, Arc<WritesHeld>, VolumeName) 
     (place, engine, gated, volume)
 }
 
+/// A live layer that writes nothing more once a segment it gave back is kept
+/// for a put on its way: once the put lands (the double lets the pool's
+/// give-back go), the segment goes back to the cluster by itself, told and
+/// free again, with nothing else told by the layer and no write of the
+/// guest's waiting. A store's latency cannot hold such a put past the
+/// give-back (the checkpoint before it lands after every put issued before
+/// it): only a put asked again later can, so the double holds it.
+#[test]
+fn a_quiet_layers_give_back_kept_for_a_put_goes_back_once_the_put_lands() {
+    let (place, engine, gated, _volume) = with_a_give_back_kept();
+    let free = || place.record.state.lock().expect("record").free();
+    let kept = engine.kept_back();
+    assert!(kept > 0, "a give-back is kept");
+    let before = free();
+    let told = place.record.told().len();
+    // Quiet: nothing more is written, so nothing more is told.
+    thread::sleep(Duration::from_millis(1500));
+    assert_eq!(engine.kept_back(), kept, "kept while its put is on its way");
+    gated.let_held_give_backs_go();
+    let until = Instant::now() + Duration::from_secs(5);
+    while engine.kept_back() > 0 {
+        assert!(
+            Instant::now() < until,
+            "a quiet layer's kept give-back goes back once its put has landed: {} still kept, {} told since",
+            engine.kept_back(),
+            place.record.told().len() - told
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(free() >= before + kept, "the segments are free again");
+}
+
 /// The same for a volume given up once another worker has it: released for
 /// a switch, its live layer's give-back still kept for a put on its way, it
 /// is told dropped only once that put has landed and it has gone back.

@@ -3134,6 +3134,14 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
                         .map(|(apart, begun)| apart.saturating_sub(begun.elapsed()));
                     (held.held_back, left)
                 };
+                // A segment given back while a put of it was on its way goes
+                // back once that put has landed, at the first idle look after:
+                // a quiet layer tells nothing more that would hand it back.
+                if shared.keeps_any() {
+                    drop(log);
+                    hand_back_kept(shared, layer);
+                    log = layer.log();
+                }
                 if (throttled || short || held_back) && !log.released {
                     let pushed = log.pushed;
                     drop(log);
@@ -4231,6 +4239,21 @@ fn borrow(shared: &Shared, layer: &Layer, ordinal: u32) -> Result<Option<PoolPla
     Ok(layer.store.place(ordinal))
 }
 
+/// Hands back what was kept for a put on its way, now landed. A place so
+/// given back is room in the pool: a write of this layer's that waits for
+/// room asks for it at once, not after the backoff the pool's refusals ran
+/// up.
+fn hand_back_kept(shared: &Shared, layer: &Layer) {
+    if shared.give_back_later() && layer.room_wanted.load(std::sync::atomic::Ordering::Acquire) != 0
+    {
+        *layer
+            .room_asked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            (Instant::now(), ROOM_ASKED_FIRST);
+    }
+}
+
 /// Asks again, without waiting, for room a guest's write waits for at a
 /// short pool: a place for each segment it needs, from the one the log ends
 /// in. What the layer gave back meanwhile is among what the pool has.
@@ -4239,16 +4262,7 @@ fn room_for_waiting(shared: &Shared, layer: &Layer) {
     if wanted == 0 {
         return;
     }
-    // A place kept back for a put on its way, given back now that it has
-    // landed, is room in the pool: asked for at once, not after the backoff
-    // the pool's refusals ran up.
-    if shared.give_back_later() {
-        *layer
-            .room_asked
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            (Instant::now(), ROOM_ASKED_FIRST);
-    }
+    hand_back_kept(shared, layer);
     let first = {
         let log = layer.log();
         if log.phase != Phase::Live || log.released || log.dropped {
