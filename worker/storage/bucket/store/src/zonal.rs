@@ -91,6 +91,9 @@ pub struct Switches {
     /// What the bucket says its location's type is: "zone" for a zonal
     /// bucket, "region" for a regional one.
     pub location_type: String,
+    /// The streams one connection carries at once, the rest waiting without
+    /// a word, as about 100 were seen to [T6]; taken when it is served.
+    pub streams: Option<u32>,
 }
 
 impl Default for Switches {
@@ -105,6 +108,7 @@ impl Default for Switches {
             token: None,
             location_type: String::from("zone"),
             moves: 8,
+            streams: None,
         }
     }
 }
@@ -483,11 +487,13 @@ impl Zonal {
     pub async fn serve(&self) -> std::io::Result<(SocketAddr, JoinHandle<()>)> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let at = listener.local_addr()?;
+        let streams = locked(&self.state).switches.streams;
         let service = StorageServer::new(self.clone())
             .max_decoding_message_size(8 << 20)
             .max_encoding_message_size(8 << 20);
         let task = tokio::spawn(async move {
             let _ = tonic::transport::Server::builder()
+                .max_concurrent_streams(streams)
                 .add_service(service)
                 .serve_with_incoming(TcpListenerStream::new(listener))
                 .await;
