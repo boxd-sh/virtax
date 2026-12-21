@@ -1,6 +1,6 @@
 #!/bin/bash
 # Tests installer/try/hosts-proof on this computer, against no host: the scripts it sends a host (the take-down, the
-# pool, the looks) are valid shell; the gcs stage's cluster file and its refusal by a release without the store; the
+# pool, the looks) are valid shell; the writer's count written whole and read patiently after a kill; the gcs stage's cluster file and its refusal by a release without the store; the
 # take-down leaves a runner's own units and those there before; a look that
 # cannot be taken fails in words and is not judged; a plugged net's tap is looked for where its machine is now, and
 # its pages fetched in to its address and out from it; the looks run here (they only read) and two looks in a row are judged the same;
@@ -229,4 +229,33 @@ check "its counts are figures" "grep -q 'judge_judge-disk 20_moves,_moved_19,_ca
 check "its held times are figures" "grep -q 'judge_judge-idle_held_us min_29000_median_33000_max_65000' '$run/figures'"
 check "from its record: three moves, one called off" "grep -qx 'figure: moves 3' '$run/figures' && grep -qx 'figure: moves_called_off 1' '$run/figures'"
 check "from its record: held 33 ms the median, 65 ms the worst" "grep -qx 'figure: held_ms_median 33' '$run/figures' && grep -qx 'figure: held_ms_worst 65' '$run/figures'"
+# The writer's count after a kill: written whole by a rename; read again past an empty answer (one read in fifty
+# met the truncated file); a kill judged by the count growing within a bound, and a failure saying what was empty.
+check "the writer writes its count by a rename, never truncating it in place" "declare -f start_writer | grep -q 'acked.new && mv /data/acked.new /data/acked' && ! declare -f start_writer | grep -q 'echo \\\\\$i > /data/acked;'"
+reads() { printf '%s\n' "$@" >"$here/reads"; }
+next_read() { local first; first=$(head -1 "$here/reads"); sed -i 1d "$here/reads"; [ "$first" = FAIL ] && return 255; printf '%s' "$first"; }
+(
+    sleep() { :; }
+    in_m() { next_read; }
+    reads "" "" 1234
+    acked_of m1 >"$here/acked.out"
+    reads "" "" ""
+    PROOF_READ_TRIES=3 acked_of m1 >"$here/acked-empty.out"
+)
+check "an empty read of the count is read again, and the number comes" "[ \"\$(cat '$here/acked.out')\" = 1234 ]"
+check "a count still empty after its tries says so" "[ \"\$(cat '$here/acked-empty.out')\" = 'empty: the exec answered with nothing, 3 times' ]"
+(
+    sleep() { :; }
+    on() { case "$2" in *"is-active --quiet"*) return 0 ;; *"is-active"*) echo active ;; esac; }
+    in_m() { next_read; }
+    SECONDS=100
+    reads 500 "" 500 600
+    failures=0
+    kill_under_writer W1 m1 3 >"$here/kill-ok.out" 2>&1 && echo yes >"$here/kill-ok.rc"
+    reads 500 "" "" "" "" "" ""
+    PROOF_READ_TRIES=2 PROOF_WRITER_BACK=1 kill_under_writer W1 m1 3 >"$here/kill-empty.out" 2>&1 || echo no >"$here/kill-empty.rc"
+)
+check "a kill passes when the count grows on a later read, past an empty one" "[ -e '$here/kill-ok.rc' ] && grep -q 'ok: storage server killed under the writer (3 of 3) on W1: back in .* the writer went on .* (500 -> 600)' '$here/kill-ok.out'"
+check "a kill whose count stays empty fails, saying the read was empty" "[ -e '$here/kill-empty.rc' ] && grep -q \"FAILED: storage server killed (3 of 3) on W1: the unit active after .*; the writer's count before: 500; after .*: empty: the exec answered with nothing, 2 times\" '$here/kill-empty.out'"
+
 if [ $bad -eq 0 ]; then echo PASS; else echo "FAIL ($bad)"; exit 1; fi
