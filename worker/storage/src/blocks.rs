@@ -646,8 +646,15 @@ impl crate::storage_server::Storage for Blocks {
             .cloned()
             .collect();
         attached.sort();
+        // Off the runtime's threads: a slot whose open is under way is waited
+        // for (Engine::warm_volumes).
+        let engine = self.inner.engine.clone();
+        let warm = tokio::task::spawn_blocking(move || engine.warm_volumes())
+            .await
+            .map_err(|error| Status::internal(format!("the warm volumes were not read: {error}")))?
+            .map_err(poisoned)?;
         Ok(Response::new(crate::ServingAnswer {
-            warm: names(self.inner.engine.warm_volumes().map_err(poisoned)?),
+            warm: names(warm),
             followed: names(self.inner.engine.followed_volumes().map_err(poisoned)?),
             attached: names(attached),
         }))
