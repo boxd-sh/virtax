@@ -1673,8 +1673,9 @@ fn calls_held_on_a_key_come_back_apart() {
         .map(|landing| landing.at)
         .collect();
     // Past the first five, asked together: how many come back within a
-    // millisecond of another. Held to the key's one instant, most do (12 to
-    // 16 of 20 measured); each its own part, few (0 to 2).
+    // millisecond of another. Held to the key's one instant, nearly all do
+    // (24 to 25 of 25 measured); each its own part, fewer (0 to 9 of 22 to
+    // 24, the stand-in answering without Nagle's wait).
     let later = &refused[5.min(refused.len())..];
     assert!(later.len() >= 8, "{}", later.len());
     let close = later
@@ -1686,7 +1687,7 @@ fn calls_held_on_a_key_come_back_apart() {
         })
         .count();
     assert!(
-        close * 10 <= later.len() * 3,
+        close * 10 <= later.len() * 6,
         "calls come back together: {close} of {}",
         later.len()
     );
@@ -2191,6 +2192,36 @@ fn the_stand_ins_latency_holds_back_every_answer_not_its_effect() {
     assert!(
         asked.elapsed() < latency,
         "quick again: {:?}",
+        asked.elapsed()
+    );
+}
+
+/// The stand-in answers without Nagle's wait on its accepted sockets: ten
+/// first writes and ten reads, one after another, take nothing like the
+/// delayed ACKs (some 40 ms each) they waited on before: about 1.2 s then,
+/// some 40 ms now.
+#[test]
+fn the_stand_in_answers_without_nagles_wait() {
+    let rig = rig();
+    let zonal = client(&rig);
+    let asked = Instant::now();
+    for round in 0..10u8 {
+        first(
+            &zonal,
+            &format!("p/{round}"),
+            &pattern(round, 4096),
+            Shape::Slot,
+            Tried::First,
+        )
+        .expect("written");
+    }
+    for round in 0..10u8 {
+        wait(|done| zonal.read(&format!("p/{round}"), 0, vec![0; 4096], soon(), done))
+            .expect("read");
+    }
+    assert!(
+        asked.elapsed() < Duration::from_millis(400),
+        "ten writes and ten reads in {:?}",
         asked.elapsed()
     );
 }
