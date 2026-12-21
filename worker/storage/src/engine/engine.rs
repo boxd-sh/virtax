@@ -518,14 +518,24 @@ impl Engine {
     /// The volumes warm here, in order; none answered from a poisoned lock.
     pub fn warm_volumes(&self) -> Result<Vec<VolumeName>, crate::engine::Poisoned> {
         // A slot made for a warm or a take-over that did not open holds no
-        // disk: the volume is not warm here.
-        let mut warm: Vec<VolumeName> = self
+        // disk: the volume is not warm here. The slots are taken under the
+        // map's lock and looked into after it is let go: a slot's own lock is
+        // held for a whole open, and the map's must not wait on it, as every
+        // other volume's warm, drop and take-over asks the map. A slot whose
+        // open is under way is waited for: it says what it is once that open
+        // ends (a slot that holds a disk is also locked a moment by each
+        // look at it, so a slot not free at once is no proof it is empty).
+        let slots: Vec<(VolumeName, Slot)> = self
             .volumes
             .lock()
             .map_err(|_| crate::engine::Poisoned("warm volumes"))?
             .iter()
+            .map(|(volume, slot)| (volume.clone(), Arc::clone(slot)))
+            .collect();
+        let mut warm: Vec<VolumeName> = slots
+            .into_iter()
             .filter(|(_, slot)| slot.lock().ok().is_some_and(|disk| disk.is_some()))
-            .map(|(volume, _)| volume.clone())
+            .map(|(volume, _)| volume)
             .collect();
         warm.sort();
         Ok(warm)
