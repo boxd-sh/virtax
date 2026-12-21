@@ -255,6 +255,11 @@ impl Counted {
         };
         Self::add(counter, 1);
     }
+
+    /// A try cut by its connection's end.
+    fn cut_by_connection(&self) {
+        Self::add(&self.connection, 1);
+    }
 }
 
 struct Inner {
@@ -319,6 +324,57 @@ impl Drop for Zonal {
             runtime.shutdown_background();
         }
     }
+}
+
+/// The most a connection's end is said in: its reason, who ended it and
+/// the debug data it carried come first.
+const CONNECTION_SAID_AT_MOST: usize = 400;
+
+/// Where `status` is the end of its connection or stream, made here from the
+/// transport's error (tonic keeps that error as its source; a status the
+/// store said, read from its trailers, has none): what ended it, in words.
+/// The HTTP/2 error's reason by name, whether a GOAWAY or a RST_STREAM, sent
+/// by the store or by this client, and the debug data it carried.
+#[must_use]
+pub fn connection_end(status: &Status) -> Option<String> {
+    let source = std::error::Error::source(status)?;
+    let mut link = Some(source);
+    let mut deepest = source;
+    let mut h2 = None;
+    while let Some(error) = link {
+        if let Some(found) = error.downcast_ref::<h2::Error>() {
+            h2 = Some(found);
+        }
+        deepest = error;
+        link = error.source();
+    }
+    let words = match h2 {
+        Some(h2) => {
+            let what = match (h2.is_go_away(), h2.is_reset(), h2.is_remote()) {
+                (true, _, true) => "a GOAWAY the store sent",
+                (true, _, false) => "a GOAWAY this client sent",
+                (false, true, true) => "a RST_STREAM the store sent",
+                (false, true, false) => "a RST_STREAM this client sent",
+                (false, false, _) => "the HTTP/2 connection",
+            };
+            let reason = h2
+                .reason()
+                .map_or_else(|| String::from("no reason"), |reason| format!("{reason:?}"));
+            format!(
+                "{:?} from the connection: {reason}, {what}: {h2}",
+                status.code()
+            )
+        }
+        None => format!(
+            "{:?} from the connection: {}: {deepest}",
+            status.code(),
+            status.message()
+        ),
+    };
+    Some(match words.char_indices().nth(CONNECTION_SAID_AT_MOST) {
+        None => words,
+        Some((cut, _)) => format!("{}…", &words[..cut]),
+    })
 }
 
 /// Whether a try that ended so is worth asking again, and what it says if
@@ -470,6 +526,21 @@ impl<'a> Tries<'a> {
                 return None;
             }
         };
+        // The connection's end, not the store's word: whatever its code
+        // (RESOURCE_EXHAUSTED for a GOAWAY of ENHANCE_YOUR_CALM), what this
+        // try asked may have landed, and nothing is said of its key.
+        if let Some(words) = connection_end(&status) {
+            self.cut = true;
+            self.last = Failure::Gone(words);
+            self.inner.counted.cut_by_connection();
+            let wake = Instant::now() + self.back_off;
+            if wake >= self.by {
+                return Some(Err(Ended::Failed(self.ending())));
+            }
+            tokio::time::sleep_until(tokio::time::Instant::from_std(wake)).await;
+            self.back_off = (self.back_off * 2).min(self.inner.settings.most_back_off);
+            return None;
+        }
         if status.code() == Code::Unauthenticated && !self.renewed {
             self.renewed = true;
             self.inner.counted.again(Some(&status));
@@ -790,7 +861,7 @@ impl Inner {
             token.as_deref(),
             route.as_deref(),
         )?;
-        let (mut client, _busy) = self.reads.take();
+        let (mut client, busy) = self.reads.take();
         // The first answer within first_byte, each after within stall.
         let mut wait = self.settings.first_byte;
         let mut answers = tokio::time::timeout(wait, client.bidi_read_object(request))
@@ -837,6 +908,18 @@ impl Inner {
             }
         }
         let described = described.ok_or_else(|| Status::unavailable("no description"))?;
+        // The stream is left to end as the store ends it (its trailers come
+        // just after), not dropped: a stream dropped open is reset, and a
+        // connection whose resets come faster than HTTP/2 keeps them in mind
+        // is ended with ENHANCE_YOUR_CALM, taking every call on it.
+        let stall = self.settings.stall;
+        tokio::spawn(async move {
+            let _busy = busy;
+            let _ = tokio::time::timeout(stall, async {
+                while let Ok(Some(_)) = answers.message().await {}
+            })
+            .await;
+        });
         Ok((described, got))
     }
 }

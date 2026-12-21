@@ -79,6 +79,7 @@ fn asked(taken: &str, questions: &[&str]) -> (String, Vec<String>) {
         token: Some(SECRET.to_owned()),
         moving: Duration::from_secs(2),
         questions: questions.iter().map(|q| (*q).to_owned()).collect(),
+        reads_dropped: false,
     });
     let lines = Lines::default();
     let log = Arc::new(Log::new(Box::new(lines.clone())));

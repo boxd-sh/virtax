@@ -9,7 +9,13 @@
 //!   anywhere;
 //! - `VIRTAX_ZONAL_ENDPOINT`: `host:port`, `storage.googleapis.com:443` if
 //!   not set, by TLS;
-//! - `VIRTAX_ZONAL_MOVING`: how many seconds Q2's loops run, 60 if not set.
+//! - `VIRTAX_ZONAL_MOVING`: how many seconds Q2's loops run, 60 if not set;
+//! - `VIRTAX_ZONAL_READS`: `dropped` to drop each read stream once it gave
+//!   what was asked (reset by the client, as the program did before 21
+//!   December 2026); left to end as the store ends it if not set.
+//!
+//! A call ended by its connection rather than by the store says so, with
+//! the HTTP/2 reason, who sent it and its debug data (`ended_by=`).
 //!
 //! `bucket-zonal-trials dry [q0 …]` asks the zonal stand-in instead, on the
 //! loopback, with a token it requires, every new stream redirected once as
@@ -135,12 +141,22 @@ fn trials() -> Result<(), String> {
         let _entered = runtime.enter();
         channel(&config(Arc::new(NoToken))).map_err(|error| format!("no connection: {error}"))?
     };
+    let reads_dropped = match std::env::var("VIRTAX_ZONAL_READS").as_deref() {
+        Err(_) | Ok("ended") => false,
+        Ok("dropped") => true,
+        Ok(other) => {
+            return Err(format!(
+                "VIRTAX_ZONAL_READS {other:?} is neither \"dropped\" nor \"ended\""
+            ));
+        }
+    };
     let trials = Arc::new(Trials {
         bucket,
         prefix,
         token: Some(token),
         moving,
         questions,
+        reads_dropped,
     });
     let log = Arc::new(Log::new(Box::new(std::io::stdout())));
     let asker = Arc::new(Asker::new(channel, &trials, log)?);

@@ -2046,3 +2046,127 @@ fn a_slow_down_after_bytes_were_sent_is_a_cut_and_one_at_the_first_message_is_no
         "its first message refused"
     );
 }
+
+/// A connection ended under its calls by a GOAWAY of ENHANCE_YOUR_CALM, as
+/// the store's inside its zone was (a move landed, and it and a read in
+/// flight answered RESOURCE_EXHAUSTED "h2 protocol error"): not the store's
+/// slow-down, but a cut of every call on it. The move is found landed by its
+/// read-back and moved no second time, the read is asked again on a new
+/// connection, and neither holds back anything else.
+#[test]
+fn a_connection_ended_under_its_calls_is_a_cut_and_a_move_landed_is_found() {
+    let rig = rig_with(|switches| switches.relayed = true);
+    let zonal = Arc::new(client(&rig));
+    rig.put("p/a", &pattern(1, 4096), false);
+    let tag = first_written(&zonal, "p/w", 1, Shape::Whole);
+    rig.stand_in.switch(|switches| {
+        switches.slow_reads = Some((1, Duration::from_secs(1)));
+        switches.goaway_after_move = true;
+    });
+    let reading = {
+        let zonal = Arc::clone(&zonal);
+        std::thread::spawn(move || wait(|done| zonal.read("p/a", 0, vec![0; 4096], soon(), done)))
+    };
+    std::thread::sleep(Duration::from_millis(200));
+    let content = pattern(2, 8192);
+    whole(&zonal, "p/w", &tag, &content, Shape::Whole, Tried::First)
+        .expect("written: its move found landed");
+    let (read, found) = reading.join().expect("the read").expect("read again");
+    assert_eq!(found, Read::Bytes(4096));
+    assert!(read == pattern(1, 4096));
+    assert!(rig.data("p/w") == content);
+    let moves = rig
+        .stand_in
+        .landings()
+        .iter()
+        .filter(|landing| landing.key == "p/w" && landing.what == "move")
+        .count();
+    assert_eq!(moves, 1, "moved once, found landed");
+    let retried = zonal.retried().expect("counted");
+    assert_eq!(retried.slowed, 0, "no slow-down counted");
+    assert!(retried.connection >= 2, "both cut: {retried:?}");
+}
+
+/// A call whose last try was cut by its connection's end ends as one that
+/// may have landed (Gone), never Throttled, its words carrying the HTTP/2
+/// reason and debug data the connection ended with.
+#[test]
+fn a_call_cut_by_its_connection_s_end_ends_gone_saying_why() {
+    let rig = rig_with(|switches| switches.relayed = true);
+    let zonal = Arc::new(client_with(
+        &rig,
+        Settings {
+            first_back_off: Duration::from_secs(3),
+            ..Settings::default()
+        },
+    ));
+    rig.put("p/a", &pattern(1, 4096), false);
+    let tag = first_written(&zonal, "p/w", 1, Shape::Whole);
+    rig.stand_in.switch(|switches| {
+        switches.slow_reads = Some((1, Duration::from_secs(2)));
+        switches.goaway_after_move = true;
+    });
+    let reading = {
+        let zonal = Arc::clone(&zonal);
+        std::thread::spawn(move || {
+            let by = Instant::now() + Duration::from_secs(1);
+            wait(|done| zonal.read("p/a", 0, vec![0; 4096], by, done))
+        })
+    };
+    std::thread::sleep(Duration::from_millis(200));
+    let content = pattern(2, 8192);
+    let written = std::thread::spawn({
+        let zonal = Arc::clone(&zonal);
+        move || {
+            let by = Instant::now() + Duration::from_secs(10);
+            wait(|done| {
+                zonal.write(
+                    "p/w",
+                    bytes::Bytes::from(content),
+                    Condition::IfMatch(tag),
+                    Tried::First,
+                    Shape::Whole,
+                    by,
+                    done,
+                )
+            })
+        }
+    });
+    let read = reading.join().expect("the read");
+    assert!(
+        matches!(&read, Err(Failure::Gone(why))
+            if why.contains("ENHANCE_YOUR_CALM, a GOAWAY the store sent")
+                && why.contains("stand_in_calm")),
+        "{read:?}"
+    );
+    written.join().expect("the write").expect("found landed");
+}
+
+/// A read stream is left to end as the store ends it, not dropped once it
+/// gave its range: reads one after another reset no stream, as a client
+/// whose resets outrun what HTTP/2 keeps in mind has its connection ended
+/// with ENHANCE_YOUR_CALM.
+#[test]
+fn reads_end_as_the_store_ends_them_and_reset_no_stream() {
+    let rig = rig_with(|switches| {
+        switches.relayed = true;
+        switches.read_ends_after = Some(Duration::from_millis(50));
+    });
+    let zonal = client(&rig);
+    rig.put("p/a", &pattern(1, 4096), false);
+    std::thread::sleep(Duration::from_millis(200));
+    let before = rig.stand_in.client_resets();
+    for _ in 0..50 {
+        let (read, found) =
+            wait(|done| zonal.read("p/a", 0, vec![0; 4096], soon(), done)).expect("read");
+        assert_eq!(found, Read::Bytes(4096));
+        assert!(read == pattern(1, 4096));
+        assert!(
+            wait(|done| zonal.head("p/a", soon(), done))
+                .expect("a head")
+                .is_some()
+        );
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(rig.stand_in.client_resets() - before, 0);
+}

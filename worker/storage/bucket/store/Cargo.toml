@@ -17,7 +17,7 @@ tonic-prost.workspace = true
 virtax-bucket = { path = ".." }
 hyper-util = { workspace = true, features = ["server-auto", "tokio"] }
 s3s = "0.17"
-tokio = { workspace = true, features = ["net", "rt", "macros", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "net", "rt", "macros", "sync", "time"] }
 tracing.workspace = true
 
 [dev-dependencies]

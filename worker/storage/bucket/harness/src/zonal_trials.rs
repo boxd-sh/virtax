@@ -64,6 +64,10 @@ pub struct Trials {
     pub moving: Duration,
     /// Which questions, of "q0" to "q5".
     pub questions: Vec<String>,
+    /// Whether a read stream is dropped once it gave what was asked, its
+    /// trailers not waited for (reset by the client, as before 21 December
+    /// 2026), rather than left to end as the store ends it.
+    pub reads_dropped: bool,
 }
 
 /// How the routing header goes with a request.
@@ -116,6 +120,11 @@ impl Log {
 #[must_use]
 pub fn said(status: &Status) -> String {
     let mut text = format!("status={:?} message={:?}", status.code(), status.message());
+    // Not the store's word: what ended the connection or stream, as HTTP/2
+    // said it (its reason, who sent it, its debug data).
+    if let Some(ended) = virtax_bucket::zonal::connection_end(status) {
+        text.push_str(&format!(" ended_by={ended:?}"));
+    }
     if let Ok(detailed) = Detailed::decode(status.details()) {
         for detail in detailed.details {
             let kind = detail
@@ -295,6 +304,7 @@ pub struct Asker {
     /// Routing tokens write and read redirects gave, by key.
     routes: Mutex<std::collections::HashMap<String, String>>,
     read_routes: Mutex<std::collections::HashMap<String, String>>,
+    reads_dropped: bool,
 }
 
 impl Asker {
@@ -320,6 +330,7 @@ impl Asker {
             made: Mutex::new(BTreeSet::new()),
             routes: Mutex::new(std::collections::HashMap::new()),
             read_routes: Mutex::new(std::collections::HashMap::new()),
+            reads_dropped: trials.reads_dropped,
         })
     }
 
@@ -670,6 +681,16 @@ impl Asker {
                 Next::Ended => break,
                 Next::Silent => return (format!("silent for {SILENT:?}"), false, described, None),
             }
+        }
+        // Left to end as the store ends it, off this read's way: a stream
+        // dropped open is reset.
+        if !self.reads_dropped {
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(SILENT, async {
+                    while let Ok(Some(_)) = answers.message().await {}
+                })
+                .await;
+            });
         }
         let text = format!(
             "{} bytes={got}",

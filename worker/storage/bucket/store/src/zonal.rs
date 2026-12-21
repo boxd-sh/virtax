@@ -117,6 +117,18 @@ pub struct Switches {
     pub retry_delay: Option<Duration>,
     /// The next read streams, so many, give their first answer this late.
     pub slow_reads: Option<(u32, Duration)>,
+    /// Connections are served through a relay of the stand-in's, which can
+    /// end one with an HTTP/2 GOAWAY of its own; read when it is served.
+    pub relayed: bool,
+    /// The next move is done, and the connection it came on is then ended
+    /// by a GOAWAY of ENHANCE_YOUR_CALM before its answer goes, every stream
+    /// on it ended so, as the store's inside its zone was on 21 December
+    /// 2026 (a move landed, it and a read answered RESOURCE_EXHAUSTED "h2
+    /// protocol error"). Needs `relayed`.
+    pub goaway_after_move: bool,
+    /// A read stream ends (its trailers) this long after the client is done
+    /// with it, not at once: a client that drops it before resets it.
+    pub read_ends_after: Option<Duration>,
 }
 
 impl Default for Switches {
@@ -139,6 +151,9 @@ impl Default for Switches {
             answers_flushes: false,
             retry_delay: None,
             slow_reads: None,
+            relayed: false,
+            goaway_after_move: false,
+            read_ends_after: None,
         }
     }
 }
@@ -212,6 +227,11 @@ struct State {
     switches: Switches,
     skew: Duration,
     epoch: Option<Instant>,
+    /// For each relayed connection, by the address the server sees it from,
+    /// what ends it with a GOAWAY.
+    relays: HashMap<SocketAddr, Arc<tokio::sync::Notify>>,
+    /// RST_STREAM frames clients sent through the relay.
+    client_resets: u64,
 }
 
 /// The store, shared by its server and the test that looks into it.
@@ -222,6 +242,100 @@ pub struct Zonal {
 
 fn locked(state: &Mutex<State>) -> MutexGuard<'_, State> {
     state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A move's answer, or what ends its connection instead.
+type Moved = Result<Response<storage::Object>, Option<Arc<tokio::sync::Notify>>>;
+
+/// Relays each connection to `listener` to the server at `behind`, whole
+/// HTTP/2 frames at a time towards the client, until the store ends it:
+/// then a GOAWAY of ENHANCE_YOUR_CALM, no stream processed, and the end.
+async fn relay(listener: TcpListener, behind: SocketAddr, store: Zonal) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    while let Ok((client, _)) = listener.accept().await {
+        let Ok(server) = tokio::net::TcpStream::connect(behind).await else {
+            continue;
+        };
+        let Ok(from) = server.local_addr() else {
+            continue;
+        };
+        let _ = (client.set_nodelay(true), server.set_nodelay(true));
+        let ends = Arc::new(tokio::sync::Notify::new());
+        locked(&store.state).relays.insert(from, Arc::clone(&ends));
+        let (mut client_in, mut client_out) = client.into_split();
+        let (mut server_in, mut server_out) = server.into_split();
+        let counting = store.clone();
+        let asking = tokio::spawn(async move {
+            // The client's preface, then frames: its RST_STREAMs counted.
+            let mut held = bytes::BytesMut::new();
+            let mut preface = 24;
+            while matches!(client_in.read_buf(&mut held).await, Ok(n) if n > 0) {
+                let skipped = preface.min(held.len());
+                preface -= skipped;
+                let mut at = skipped;
+                while held.len() >= at + 9 {
+                    let len = usize::from(held[at]) << 16
+                        | usize::from(held[at + 1]) << 8
+                        | usize::from(held[at + 2]);
+                    if held.len() < at + 9 + len {
+                        break;
+                    }
+                    if held[at + 3] == 0x3 {
+                        locked(&counting.state).client_resets += 1;
+                    }
+                    at += 9 + len;
+                }
+                let frames = held.split_to(at);
+                if server_out.write_all(&frames).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let store = store.clone();
+        tokio::spawn(async move {
+            let mut held = bytes::BytesMut::new();
+            loop {
+                tokio::select! {
+                    () = ends.notified() => {
+                        let debug = b"stand_in_calm";
+                        let mut frame = Vec::with_capacity(17 + debug.len());
+                        frame.extend_from_slice(&(8 + debug.len() as u32).to_be_bytes()[1..]);
+                        frame.extend_from_slice(&[0x7, 0, 0, 0, 0, 0]);
+                        frame.extend_from_slice(&0u32.to_be_bytes());
+                        frame.extend_from_slice(&0xbu32.to_be_bytes());
+                        frame.extend_from_slice(debug);
+                        let _ = client_out.write_all(&frame).await;
+                        let _ = client_out.shutdown().await;
+                        break;
+                    }
+                    read = server_in.read_buf(&mut held) => {
+                        if !matches!(read, Ok(n) if n > 0) {
+                            let _ = client_out.shutdown().await;
+                            break;
+                        }
+                        // Only whole frames go on, so that a GOAWAY falls
+                        // between two.
+                        let mut whole = 0;
+                        while held.len() >= whole + 9 {
+                            let len = usize::from(held[whole]) << 16
+                                | usize::from(held[whole + 1]) << 8
+                                | usize::from(held[whole + 2]);
+                            if held.len() < whole + 9 + len {
+                                break;
+                            }
+                            whole += 9 + len;
+                        }
+                        let frames = held.split_to(whole);
+                        if client_out.write_all(&frames).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            asking.abort();
+            locked(&store.state).relays.remove(&from);
+        });
+    }
 }
 
 /// A refusal as the store words it, with its reason where it gives one.
@@ -609,6 +723,13 @@ impl Zonal {
         locked(&self.state).violations.clone()
     }
 
+    /// How many RST_STREAM frames clients sent, where served through the
+    /// relay ([`Switches::relayed`]).
+    #[must_use]
+    pub fn client_resets(&self) -> u64 {
+        locked(&self.state).client_resets
+    }
+
     /// Serves the store on a port of its own on the loopback.
     ///
     /// # Errors
@@ -616,8 +737,24 @@ impl Zonal {
     /// When no port can be bound.
     pub async fn serve(&self) -> std::io::Result<(SocketAddr, JoinHandle<()>)> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let at = listener.local_addr()?;
-        let streams = locked(&self.state).switches.streams;
+        let (streams, relayed) = {
+            let state = locked(&self.state);
+            (state.switches.streams, state.switches.relayed)
+        };
+        // Relayed, the server listens behind the relay, which takes the
+        // address handed out.
+        let (listener, at) = match relayed {
+            false => {
+                let at = listener.local_addr()?;
+                (listener, at)
+            }
+            true => {
+                let behind = TcpListener::bind("127.0.0.1:0").await?;
+                let at = listener.local_addr()?;
+                tokio::spawn(relay(listener, behind.local_addr()?, self.clone()));
+                (behind, at)
+            }
+        };
         let service = StorageServer::new(self.clone())
             .max_decoding_message_size(8 << 20)
             .max_encoding_message_size(8 << 20);
@@ -1119,6 +1256,7 @@ impl Storage for Zonal {
                 _ => None,
             }
         };
+        let ends_after = locked(&self.state).switches.read_ends_after;
         let (sent, answers) = mpsc::channel(64);
         let zonal = self.clone();
         tokio::spawn(async move {
@@ -1146,6 +1284,10 @@ impl Storage for Zonal {
                     return;
                 }
             }
+            if let Some(after) = ends_after {
+                tokio::time::sleep(after).await;
+            }
+            drop(sent);
         });
         Ok(Response::new(Box::pin(ReceiverStream::new(answers))))
     }
@@ -1253,54 +1395,77 @@ impl Storage for Zonal {
         &self,
         request: Request<storage::MoveObjectRequest>,
     ) -> Result<Response<storage::Object>, Status> {
-        let mut state = locked(&self.state);
-        state.admit(request.metadata(), true)?;
-        let asked = request.get_ref();
-        let from = key_in(&asked.bucket, &asked.source_object)?;
-        let to = key_in(&asked.bucket, &asked.destination_object)?;
-        let (source_generation, source_owner) = state
-            .objects
-            .get(&from)
-            .map(|object| (object.kept.generation, object.owner))
-            .ok_or_else(|| no_such(&from))?;
-        if asked
-            .if_source_generation_match
-            .is_some_and(|wanted| wanted != source_generation)
-        {
-            return Err(preconditions());
-        }
-        let there = state.objects.get(&to).map(|object| object.kept.generation);
-        let holds = match (asked.if_generation_match, there) {
-            (None, _) | (Some(0), None) => true,
-            (Some(wanted), Some(generation)) => wanted == generation,
-            (Some(_), None) => false,
-        };
-        if !holds {
-            // As measured: a move refused on the key's condition breaks the
-            // source's own open stream all the same.
-            if let Some(owner) = source_owner {
-                state.orphaned.insert(owner);
+        // Done at once, under the lock; its answer, or what ends its
+        // connection instead.
+        let moved = (|| -> Result<Moved, Status> {
+            let mut state = locked(&self.state);
+            state.admit(request.metadata(), true)?;
+            let asked = request.get_ref();
+            let from = key_in(&asked.bucket, &asked.source_object)?;
+            let to = key_in(&asked.bucket, &asked.destination_object)?;
+            let (source_generation, source_owner) = state
+                .objects
+                .get(&from)
+                .map(|object| (object.kept.generation, object.owner))
+                .ok_or_else(|| no_such(&from))?;
+            if asked
+                .if_source_generation_match
+                .is_some_and(|wanted| wanted != source_generation)
+            {
+                return Err(preconditions());
             }
-            return Err(preconditions());
+            let there = state.objects.get(&to).map(|object| object.kept.generation);
+            let holds = match (asked.if_generation_match, there) {
+                (None, _) | (Some(0), None) => true,
+                (Some(wanted), Some(generation)) => wanted == generation,
+                (Some(_), None) => false,
+            };
+            if !holds {
+                // As measured: a move refused on the key's condition breaks the
+                // source's own open stream all the same.
+                if let Some(owner) = source_owner {
+                    state.orphaned.insert(owner);
+                }
+                return Err(preconditions());
+            }
+            let cut = state.switches.move_cut.take();
+            if cut == Some(false) {
+                return Err(Status::unavailable("The stand-in cut the move before it."));
+            }
+            state.mutate(Counted::Move(to.clone()))?;
+            let mut moved = state.objects.remove(&from).ok_or_else(|| no_such(&from))?;
+            state.generation += 1;
+            moved.kept.generation = 1_797_776_800_000_000 + state.generation;
+            moved.owner = None;
+            moved.closed = Some(moved.kept.data.len());
+            let answer = resource(&to, &moved.kept);
+            let (generation, size) = (moved.kept.generation, moved.kept.data.len());
+            state.objects.insert(to.clone(), moved);
+            state.landed(&to, "move", generation, size);
+            if std::mem::take(&mut state.switches.goaway_after_move) {
+                let ends = request
+                    .remote_addr()
+                    .and_then(|from| state.relays.get(&from).cloned());
+                return Ok(Err(ends));
+            }
+            if cut == Some(true) {
+                return Err(Status::unavailable("The stand-in cut the move's answer."));
+            }
+            Ok(Ok(Response::new(answer)))
+        })()?;
+        match moved {
+            Ok(answer) => Ok(answer),
+            Err(ends) => {
+                if let Some(ends) = ends {
+                    ends.notify_one();
+                    // Its answer never goes: the connection ends first.
+                    std::future::pending::<()>().await;
+                }
+                Err(Status::internal(
+                    "The stand-in's connection was not relayed.",
+                ))
+            }
         }
-        let cut = state.switches.move_cut.take();
-        if cut == Some(false) {
-            return Err(Status::unavailable("The stand-in cut the move before it."));
-        }
-        state.mutate(Counted::Move(to.clone()))?;
-        let mut moved = state.objects.remove(&from).ok_or_else(|| no_such(&from))?;
-        state.generation += 1;
-        moved.kept.generation = 1_797_776_800_000_000 + state.generation;
-        moved.owner = None;
-        moved.closed = Some(moved.kept.data.len());
-        let answer = resource(&to, &moved.kept);
-        let (generation, size) = (moved.kept.generation, moved.kept.data.len());
-        state.objects.insert(to.clone(), moved);
-        state.landed(&to, "move", generation, size);
-        if cut == Some(true) {
-            return Err(Status::unavailable("The stand-in cut the move's answer."));
-        }
-        Ok(Response::new(answer))
     }
 
     async fn get_bucket(

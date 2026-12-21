@@ -10,6 +10,7 @@ base64.workspace = true
 bytes.workspace = true
 crc32c.workspace = true
 getrandom.workspace = true
+h2 = "0.4"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 http.workspace = true
 prost.workspace = true

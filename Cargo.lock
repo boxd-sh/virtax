@@ -5432,6 +5432,7 @@ dependencies = [
  "crc32c",
  "futures-util",
  "getrandom 0.4.3",
+ "h2",
  "http",
  "http-body-util",
  "hyper",
