@@ -2318,8 +2318,9 @@ impl Layer {
     fn unwritten_past(&self, boundary: u64) {
         let segment = self.store.segment_size();
         let tail = self.store.ordinal(boundary);
-        let mut ordinal = tail;
-        while let Some(place) = self.store.place(ordinal) {
+        // Every place past it, a segment not placed between them passed
+        // over: room placed ahead of one the log has not reached yet.
+        for (ordinal, place) in self.store.placed_from(tail) {
             // A segment's first block is its header, written once at the
             // grant and never by the push: it is this life's, and kept.
             let from = match ordinal == tail {
@@ -2329,7 +2330,6 @@ impl Layer {
             if from < segment {
                 place.pool.unwritten(place.at + from, segment - from);
             }
-            ordinal += 1;
         }
     }
 
