@@ -73,7 +73,7 @@ async fn start(
     match tokio::time::timeout(STARTED_WITHIN, cluster.events(request)).await {
         Ok(opened) => Ok(Box::new(opened?.into_inner())),
         Err(_) => Err(Failure::unavailable(
-            "the cluster's events did not start within 10 s, so nothing was asked",
+            "the cluster's events did not start within 10 s, so nothing was asked; ask again, or ask without waiting",
         )),
     }
 }

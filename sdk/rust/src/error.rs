@@ -1794,7 +1794,8 @@ pub enum Transport {
     },
     /// No control node answered, the connection broke before the answer came, or the answer held what the API
     /// never sends, such as a port past 65535. Whether a change was made is not known: read the thing before asking
-    /// for it again.
+    /// for it again. The one exception says so in its words: a wait whose stream of the cluster's events did not start
+    /// in time ends here before it asks for anything, so nothing was asked, and it can be asked again at once.
     Broken {
         /// What went wrong underneath.
         source: Box<dyn std::error::Error + Send + Sync>,

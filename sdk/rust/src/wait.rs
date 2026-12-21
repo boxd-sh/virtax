@@ -294,7 +294,7 @@ struct NotStarted;
 
 impl std::fmt::Display for NotStarted {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the cluster's events did not start within 10 s, so nothing was asked")
+        f.write_str("the cluster's events did not start within 10 s, so nothing was asked; ask again, or ask without waiting")
     }
 }
 

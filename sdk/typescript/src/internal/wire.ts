@@ -665,7 +665,7 @@ export class Wire {
       const timer = setTimeout(() => {
         done();
         call.cancel();
-        reject(new VirtaxError({ class: "unavailable", code: "timed-out", message: "the cluster's events did not start within 10 s, so nothing was asked" }));
+        reject(new VirtaxError({ class: "unavailable", code: "timed-out", message: "the cluster's events did not start within 10 s, so nothing was asked; ask again, or ask without waiting" }));
       }, 10_000);
       call.once("metadata", started);
       call.once("error", failed);
