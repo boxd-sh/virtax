@@ -175,6 +175,12 @@ impl Inner {
         on: i64,
         token: Option<&str>,
     ) -> Result<Tag, Status> {
+        // The store holds a key to so many moves a second (about two and a
+        // half, after ten at once): a key's moves go a second apart.
+        if let Some(at) = self.writes.next_move(key, super::REWRITES_APART) {
+            tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await;
+        }
+        self.writes.moving(key);
         let request = self.sendable(
             storage::MoveObjectRequest {
                 bucket: self.bucket.clone(),
@@ -258,9 +264,28 @@ impl Inner {
         let scratched = match (after, content) {
             (After::Move, Some(content)) => {
                 let path = scratch(key);
-                let made = self
-                    .create_on(&path, None, content, shape, token.as_deref())
-                    .await?;
+                // Asked again (its move refused or cut): a scratch of these
+                // very bytes, not finalized, is taken as it is, not created
+                // again: one create of the scratch's name per rewrite.
+                let kept = match progress.unsure {
+                    true => self
+                        .described(&path, 0, 0, 0, token.clone())
+                        .await?
+                        .map(|(there, _)| there)
+                        .filter(|there| {
+                            !there.finalized
+                                && there.size == content.len() as u64
+                                && there.crc32c == crc32c::crc32c(content)
+                        }),
+                    false => None,
+                };
+                let made = match kept {
+                    Some(kept) => kept,
+                    None => {
+                        self.create_on(&path, None, content, shape, token.as_deref())
+                            .await?
+                    }
+                };
                 self.writes.drop_stream(&path);
                 self.writes.scratched(key, true);
                 Some((path, made))
@@ -342,7 +367,7 @@ impl super::Zonal {
                 unsure: false,
             };
             let written = async {
-                let mut tries = Tries::new(&inner, by);
+                let mut tries = Tries::of_key(&inner, by, &key);
                 loop {
                     let token = tries.token()?;
                     let asked = inner.whole_try(

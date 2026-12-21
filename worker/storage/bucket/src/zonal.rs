@@ -261,6 +261,9 @@ struct Inner {
     in_flight: tokio::sync::Semaphore,
     /// Until when every try waits, where the store asked to slow down.
     slowed: std::sync::Mutex<Option<Instant>>,
+    /// Until when a key's mutations wait, where the store said the key is
+    /// over its limit.
+    slowed_keys: std::sync::Mutex<std::collections::HashMap<String, Instant>>,
 }
 
 impl Inner {
@@ -329,6 +332,9 @@ fn again(status: &Status) -> Option<Failure> {
 struct Tries<'a> {
     inner: &'a Inner,
     by: Instant,
+    /// The key a mutation's tries are of: a slow-down the store asks of
+    /// them is that key's alone, as the store's limit on mutations is.
+    key: Option<String>,
     back_off: Duration,
     last: Failure,
     renewed: bool,
@@ -340,11 +346,40 @@ impl<'a> Tries<'a> {
         Self {
             inner,
             by,
+            key: None,
             back_off: inner.settings.first_back_off,
             last: Failure::Late,
             renewed: false,
             token: None,
         }
+    }
+
+    /// The tries of a mutation of `key` (a create, an open, a move, a
+    /// delete).
+    fn of_key(inner: &'a Inner, by: Instant, key: &str) -> Self {
+        Self {
+            key: Some(key.to_owned()),
+            ..Self::new(inner, by)
+        }
+    }
+
+    /// Until when this call's tries wait: the client's slow-down, and its
+    /// key's where it is a mutation.
+    fn slowed(&self) -> Option<Instant> {
+        let shared = *self
+            .inner
+            .slowed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let keyed = self.key.as_ref().and_then(|key| {
+            self.inner
+                .slowed_keys
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(key)
+                .copied()
+        });
+        shared.max(keyed).filter(|slowed| *slowed > Instant::now())
     }
 
     /// The token for the next try; the last failure once the deadline has
@@ -368,12 +403,7 @@ impl<'a> Tries<'a> {
         asked: impl Future<Output = Result<T, Status>>,
     ) -> Option<Result<T, Ended>> {
         // A slow-down the store asked of any try holds every try.
-        let slowed = *self
-            .inner
-            .slowed
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(slowed) = slowed.filter(|slowed| *slowed > Instant::now()) {
+        if let Some(slowed) = self.slowed() {
             if slowed >= self.by {
                 return Some(Err(Ended::Failed(Failure::Throttled)));
             }
@@ -391,7 +421,11 @@ impl<'a> Tries<'a> {
             Ok(Ok(answered)) => return Some(Ok(answered)),
             Ok(Err(status)) => status,
             Err(_) => {
-                self.last = Failure::Late;
+                // A try out of time after the store asked to slow down
+                // still says why it was held back.
+                if self.last != Failure::Throttled {
+                    self.last = Failure::Late;
+                }
                 self.inner.counted.again(None);
                 return None;
             }
@@ -425,13 +459,30 @@ impl<'a> Tries<'a> {
         // The delay the store asks for, where it says one.
         let delay = retry_delay(&status).unwrap_or(self.back_off);
         let wake = Instant::now() + delay;
+        // A mutation's refusal is about its key (the store's limit on one
+        // object's mutations): that key slows. Anything else, every call.
         if status.code() == Code::ResourceExhausted {
-            let mut slowed = self
-                .inner
-                .slowed
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *slowed = Some(slowed.map_or(wake, |slowed| slowed.max(wake)));
+            match &self.key {
+                Some(key) => {
+                    let mut keyed = self
+                        .inner
+                        .slowed_keys
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let now = Instant::now();
+                    keyed.retain(|_, until| *until > now);
+                    let until = keyed.entry(key.clone()).or_insert(wake);
+                    *until = (*until).max(wake);
+                }
+                None => {
+                    let mut slowed = self
+                        .inner
+                        .slowed
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    *slowed = Some(slowed.map_or(wake, |slowed| slowed.max(wake)));
+                }
+            }
         }
         if wake >= self.by {
             return Some(Err(Ended::Failed(self.last.clone())));
@@ -696,6 +747,7 @@ impl Zonal {
             settings: config.settings,
             writes: streams::Writes::default(),
             slowed: std::sync::Mutex::new(None),
+            slowed_keys: std::sync::Mutex::new(std::collections::HashMap::new()),
         });
         // Idle write streams are closed, until the client is gone.
         let swept = Arc::downgrade(&inner);
@@ -922,7 +974,7 @@ impl Objects for Zonal {
         let key = key.to_owned();
         self.spawn(move |inner| async move {
             let deleted = async {
-                let mut tries = Tries::new(&inner, by);
+                let mut tries = Tries::of_key(&inner, by, &key);
                 loop {
                     let token = tries.token()?;
                     if let Some(answer) = tries

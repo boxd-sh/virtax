@@ -1491,3 +1491,121 @@ fn a_whole_grows_by_appends_while_written_and_after_its_move() {
     assert!(!rig.stand_in.object("p/m").expect("there").finalized);
     rig.clean();
 }
+
+/// A key's moves go a second apart, whatever asks them sooner: under the
+/// store's two and a half a second.
+#[test]
+fn a_key_s_moves_go_a_second_apart() {
+    let rig = rig_with(|switches| switches.mutations = Some((1000, Duration::from_secs(60))));
+    let zonal = client(&rig);
+    let mut tag = first_written(&zonal, "p/m", 1, Shape::Whole);
+    for seed in 2..5 {
+        tag = whole(
+            &zonal,
+            "p/m",
+            &tag,
+            &pattern(seed, 8192),
+            Shape::Whole,
+            Tried::First,
+        )
+        .expect("moved");
+    }
+    let moves: Vec<Instant> = rig
+        .stand_in
+        .landings()
+        .iter()
+        .filter(|landing| landing.key == "p/m" && landing.what == "move")
+        .map(|landing| landing.at)
+        .collect();
+    assert_eq!(moves.len(), 3);
+    for pair in moves.windows(2) {
+        let apart = pair[1] - pair[0];
+        assert!(apart >= Duration::from_millis(950), "{apart:?}");
+    }
+    rig.clean();
+}
+
+/// A key the store says is over its moves' limit slows alone: its whole
+/// write is Throttled by its deadline, while another key's calls go on at
+/// once.
+#[test]
+fn a_key_over_its_limit_slows_that_key_alone() {
+    let rig = rig_with(|switches| {
+        switches.mutations = Some((1000, Duration::from_secs(60)));
+        switches.moves = (1, 0.001);
+    });
+    rig.put("p/b", &pattern(9, 4096), false);
+    // A back-off long enough that a slow-down held by every call would show.
+    let zonal = Arc::new(client_with(
+        &rig,
+        Settings {
+            first_back_off: Duration::from_millis(400),
+            most_back_off: Duration::from_secs(2),
+            ..Settings::default()
+        },
+    ));
+    let tag = first_written(&zonal, "p/m", 1, Shape::Whole);
+    let tag = whole(
+        &zonal,
+        "p/m",
+        &tag,
+        &pattern(2, 8192),
+        Shape::Whole,
+        Tried::First,
+    )
+    .expect("the one move it has");
+    let held = {
+        let zonal = Arc::clone(&zonal);
+        std::thread::spawn(move || {
+            let data = bytes::Bytes::from(pattern(3, 8192));
+            let by = Instant::now() + Duration::from_secs(4);
+            wait(|done| {
+                zonal.write(
+                    "p/m",
+                    data,
+                    Condition::IfMatch(tag),
+                    Tried::First,
+                    Shape::Whole,
+                    by,
+                    done,
+                )
+            })
+        })
+    };
+    // Another key's calls, one after another while the first is held back:
+    // none waits on its slow-down.
+    let began = Instant::now();
+    let mut slowest = Duration::ZERO;
+    while began.elapsed() < Duration::from_millis(3500) {
+        let asked = Instant::now();
+        let head = wait(|done| zonal.head("p/b", soon(), done));
+        assert!(head.expect("answered").is_some());
+        slowest = slowest.max(asked.elapsed());
+    }
+    assert!(slowest < Duration::from_millis(150), "{slowest:?}");
+    assert_eq!(held.join().expect("the write"), Err(Failure::Throttled));
+}
+
+/// A whole write asked again after its move was cut keeps the scratch it
+/// made, its bytes there: the scratch's name is created once.
+#[test]
+fn a_rewrite_asked_again_after_its_move_keeps_its_scratch() {
+    let rig = rig();
+    let zonal = client(&rig);
+    let tag = first_written(&zonal, "p/m", 1, Shape::Whole);
+    rig.stand_in
+        .switch(|switches| switches.move_cut = Some(false));
+    whole(
+        &zonal,
+        "p/m",
+        &tag,
+        &pattern(2, 8192),
+        Shape::Whole,
+        Tried::First,
+    )
+    .expect("moved");
+    assert!(rig.data("p/m") == pattern(2, 8192));
+    assert_eq!(rig.count("p/m.scratch", "create"), 1, "created once");
+    assert_eq!(rig.count("p/m", "move"), 1);
+    rig.clean();
+}
