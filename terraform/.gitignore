@@ -1,0 +1,6 @@
+/terraform-provider-virtax
+.terraform/
+.terraform.lock.hcl
+*.tfstate
+*.tfstate.*
+cluster.toml

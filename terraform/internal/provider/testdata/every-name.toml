@@ -1,0 +1,200 @@
+# Every name a cluster file can take, each in every place it can be.
+
+[release]
+url = "https://releases.home.arpa/virtax"
+version = "0.1.17"
+
+[cluster]
+addresses = "10.64.0.0/10"
+name_servers = ["10.0.0.53", "10.0.1.53"]
+ssh = "ubuntu@192.0.2.10"
+at = "192.0.2.10"
+listen = "192.0.2.10"
+sessions_last = 2592000
+dead_after = 30
+left_behind = 3600
+move_still = 0.05
+move_still_at_most = 1.0
+raise_after = 3600
+usage_reports = true
+default_issuer = "letsencrypt"
+
+[[cluster.ranges]]
+name = "ports"
+use = "ports"
+blocks = ["203.0.113.10/32"]
+only = [{ from = 10000, to = 65535 }]
+answers = "from-worker"
+largest_segment = 1360
+
+[[cluster.ranges]]
+name = "hosts"
+use = "hosts"
+blocks = ["203.0.113.11/32"]
+
+[cluster.api]
+hostname = "api.cluster.home.arpa"
+issuer = "letsencrypt"
+from = ["203.0.113.0/24"]
+
+[cluster.console]
+hostname = "console.cluster.home.arpa"
+issuer = "letsencrypt"
+from = ["203.0.113.0/24"]
+
+[cluster.sign_in]
+issuer = "https://id.home.arpa"
+client = "virtax-console"
+secret = "not-a-real-client-secret"
+console = "https://console.cluster.home.arpa"
+admit = { domains = ["home.arpa"], emails = ["ops@home.arpa"] }
+
+[[cluster.issuers]]
+kind = "acme"
+name = "letsencrypt"
+directory = "https://acme.home.arpa/directory"
+email = "ops@home.arpa"
+challenges = ["http-01", "dns-01"]
+account = { key_id = "not-a-real-key-id", key = "not-a-real-key" }
+
+[[cluster.issuers]]
+kind = "acme"
+name = "zerossl"
+directory = "https://acme.home.arpa/zerossl/directory"
+challenges = ["dns-01"]
+account = { file = "/etc/virtax/zerossl-eab.toml" }
+
+[[cluster.issuers]]
+kind = "ca"
+name = "private"
+certificate = "-----BEGIN CERTIFICATE-----\nnot a real certificate\n-----END CERTIFICATE-----\n"
+key = "-----BEGIN PRIVATE KEY-----\nnot a real key\n-----END PRIVATE KEY-----\n"
+days = 90
+
+[cluster.evpn]
+as = 4200001000
+links = ["ens6f0np0", "ens6f1np1"]
+reserved = { vnis = [18], targets = ["65000:18"] }
+
+[[cluster.host_services]]
+name = "metadata"
+at = "10.64.0.10"
+image = "registry.home.arpa/metadata:1"
+command = ["/usr/local/bin/metadata"]
+args = ["--port", "8080"]
+config = { listen = 8080, paths = ["/v1", "/v2"], strict = true, ratio = 0.5, nested = { level = "info" } }
+variables = { ENV = "prod", API_TOKEN = { store = "sto_0123456789abcdef0123", name = "metadata-token" } }
+
+[[cluster.guest_services]]
+name = "agent"
+image = "registry.home.arpa/guest-agent:1"
+command = ["/usr/local/bin/agent"]
+hooks = ["before-capture", "after-start-from-point", "after-wake"]
+keeps = "/var/lib/agent"
+
+[cluster.telemetry]
+endpoint = "https://otel.home.arpa:4317"
+protocol = "grpc"
+headers = { Authorization = "Bearer not-a-real-token" }
+traces = true
+metrics = true
+logs = false
+sample = 0.25
+metrics_every = 30
+resource = { "deployment.environment.name" = "prod" }
+
+[cluster.worker]
+outside = "eth0"
+overcommit = 2.0
+put_away = { file = "/var/lib/virtax/put-away", size = "64GiB", keep = "100GiB" }
+
+[cluster.worker.storage]
+local = "/var/lib/virtax/storage"
+push_before_stop = 100
+
+[cluster.worker.storage.target]
+paths = ["10.0.2.180:4420", "10.0.2.181:4420"]
+subsystem = "nqn.2024-08.arpa.home:virtax-block"
+host_nqn = "nqn.2014-08.arpa.home:virtax-workers"
+
+[cluster.worker.storage.pools.shared]
+nguid = "00000000-0000-4000-8000-0000000000aa"
+
+[cluster.worker.storage.pools.local]
+file = "/var/lib/virtax/pool.img"
+size = "64GiB"
+
+[cluster.worker.storage.pools.bucket]
+store = "s3"
+endpoint = "https://s3.home.arpa"
+bucket = "virtax-pool"
+region = "eu-central-1"
+prefix = "cluster/data"
+size = "1TiB"
+key = { id = "not-a-real-key-id", secret = "not-a-real-secret" }
+
+[[control]]
+name = "ctl-0"
+ssh = "ubuntu@192.0.2.10"
+at = "192.0.2.10"
+listen = "192.0.2.10"
+console_listen = "192.0.2.10:7480"
+api_listen = "203.0.113.20:7400"
+
+[[worker]]
+name = "worker-0"
+ssh = "ubuntu@192.0.2.20"
+at = "192.0.2.20"
+listen = "192.0.2.20"
+outside = "eth1"
+evpn = { as = 4200001021, endpoint = "10.255.0.21", links = ["ens6f0np0"] }
+spare = 2
+overcommit = "disabled"
+put_away = { file = "/var/lib/virtax/put-away", size = "32GiB", keep = "48GiB" }
+longest = 8
+move_way = "pool"
+move_connections = "shared"
+move_reader = "module"
+move_self_check = false
+scratch = "/var/lib/virtax/worker/scratch"
+vmm_assets = "/var/lib/virtax/vmm-assets"
+stretches = ["storage-1:0..512GiB"]
+
+[worker.storage]
+local = "/srv/virtax/storage"
+chunk = 8388608
+queues = 4
+push_before_stop = 60
+
+[worker.storage.target]
+paths = ["10.0.2.180:4420"]
+subsystem = "nqn.2024-08.arpa.home:virtax-block"
+host_nqn = "nqn.2014-08.arpa.home:worker-0"
+host_id = "00000000-0000-4000-8000-000000000001"
+connections = 4
+timeout_seconds = 30
+
+[worker.storage.pools.storage-1]
+nguid = "00000000-0000-4000-8000-0000000000aa"
+
+[worker.storage.pools.local]
+file = "/var/lib/virtax/pool.img"
+size = "64GiB"
+
+[worker.storage.pools.bucket]
+store = "s3"
+endpoint = "https://s3.home.arpa"
+bucket = "virtax-pool"
+region = "eu-central-1"
+prefix = "cluster/data"
+size = "1TiB"
+key = { id = "not-a-real-key-id", secret = "not-a-real-secret" }
+
+[[ingress]]
+name = "ingress-0"
+ssh = "ubuntu@192.0.2.11"
+at = "192.0.2.11"
+listen = "192.0.2.11"
+addresses = ["203.0.113.10", "203.0.113.11"]
+dns = { address = "203.0.113.11", name = "ns1.cluster.home.arpa" }
+edge = ["eth0"]
