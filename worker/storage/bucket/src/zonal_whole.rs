@@ -175,12 +175,11 @@ impl Inner {
         on: i64,
         token: Option<&str>,
     ) -> Result<Tag, Status> {
-        // The store holds a key to so many moves a second (about two and a
-        // half, after ten at once): a key's moves go a second apart.
-        if let Some(at) = self.writes.next_move(key, super::REWRITES_APART) {
+        // The store holds a key to so many moves (ten at once, then about two
+        // and a half a second): a key's moves are held to ten, then two.
+        if let Some(at) = self.writes.reserve_move(key) {
             tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await;
         }
-        self.writes.moving(key);
         let request = self.sendable(
             storage::MoveObjectRequest {
                 bucket: self.bucket.clone(),
