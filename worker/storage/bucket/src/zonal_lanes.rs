@@ -39,12 +39,24 @@ impl Connect {
     ///
     /// When the endpoint cannot be named.
     pub(super) fn new(config: &Config) -> Result<Self, std::io::Error> {
-        let scheme = match config.wire {
-            Wire::Plain => "http",
-            Wire::Tls(_) => "https",
+        // The connection is this client's own, its TLS made by the connector
+        // below, never tonic's: tonic is given an http URI to connect to, so
+        // that it never does TLS of its own, whatever features of it a build
+        // turns on (with any of its TLS features, an https URI it was given
+        // no TLS for is refused: "Connecting to HTTPS without TLS enabled").
+        // What the requests say is the origin, https over TLS.
+        let (host, port) = (&config.host, config.port);
+        let endpoint = Endpoint::from_shared(format!("http://{host}:{port}"))
+            .map_err(std::io::Error::other)?;
+        let endpoint = match config.wire {
+            Wire::Plain => endpoint,
+            Wire::Tls(_) => endpoint.origin(
+                format!("https://{host}:{port}")
+                    .parse()
+                    .map_err(std::io::Error::other)?,
+            ),
         };
-        let endpoint = Endpoint::from_shared(format!("{scheme}://{}:{}", config.host, config.port))
-            .map_err(std::io::Error::other)?
+        let endpoint = endpoint
             // A ping no more than once in five minutes, and none on an idle
             // connection: a gRPC server holds a client to that and answers
             // more with GOAWAY ENHANCE_YOUR_CALM ("too_many_pings"). A dead

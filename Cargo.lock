@@ -5442,6 +5442,7 @@ dependencies = [
  "prost-types",
  "protox",
  "quick-xml",
+ "rcgen",
  "rustls",
  "rustls-platform-verifier",
  "serde",

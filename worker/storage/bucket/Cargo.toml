@@ -38,7 +38,12 @@ protox.workspace = true
 tonic-prost-build.workspace = true
 
 [dev-dependencies]
+rcgen.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+# The worker's build has tonic's TLS on (through its telemetry's exporter):
+# the bucket's own tests are built so too, so that the zonal client is tested
+# as it ships (tests/zonal_tls.rs).
+tonic = { version = "0.14", default-features = false, features = ["channel", "codegen", "tls-ring"] }
 virtax-bucket-store = { path = "store" }
 tokio-stream.workspace = true
 
