@@ -4739,6 +4739,26 @@ mod sent {
             self.inner.rewrites_apart()
         }
 
+        fn traffic(&self) -> Option<virtax_storage::bucket::Traffic> {
+            self.inner.traffic()
+        }
+
+        fn retried(&self) -> Option<virtax_storage::bucket::Retried> {
+            self.inner.retried()
+        }
+
+        fn settled_by(&self, key: &str) -> Option<std::time::Instant> {
+            self.inner.settled_by(key)
+        }
+        fn list(
+            &self,
+            prefix: &str,
+            by: std::time::Instant,
+            done: Box<dyn FnOnce(Result<Vec<String>, virtax_storage::bucket::Failure>) + Send>,
+        ) {
+            self.inner.list(prefix, by, done);
+        }
+
         fn append(
             &self,
             key: &str,
@@ -9240,6 +9260,14 @@ mod tally {
 
         fn rewrites_apart(&self) -> Option<std::time::Duration> {
             self.inner.rewrites_apart()
+        }
+
+        fn traffic(&self) -> Option<virtax_storage::bucket::Traffic> {
+            self.inner.traffic()
+        }
+
+        fn retried(&self) -> Option<virtax_storage::bucket::Retried> {
+            self.inner.retried()
         }
 
         fn append(
