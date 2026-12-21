@@ -483,6 +483,9 @@ pub struct VhostUserBlock {
     region: Option<Region>,
     /// Set when a stop was given up on: refused again until a new session.
     in_flight: Option<InFlight>,
+    /// A stop given up on after a reset, off the PCI root's lock: taken up
+    /// at the block's next start or quiet.
+    given_up: Arc<Mutex<Option<InFlight>>>,
     started: Vec<Started>,
     lease: Option<Lease>,
     join: Join,
@@ -506,6 +509,7 @@ impl VhostUserBlock {
             link: Some(link),
             region: None,
             in_flight: None,
+            given_up: Arc::default(),
             started: Vec::new(),
             volume: lease.volume().clone(),
             lease: Some(lease),
@@ -527,6 +531,7 @@ impl VhostUserBlock {
             link: None,
             region: None,
             in_flight: None,
+            given_up: Arc::default(),
             started: Vec::new(),
             lease: None,
             volume: volume.clone(),
@@ -650,16 +655,89 @@ impl VhostUserBlock {
     /// nothing it took can be answered into the machine, and the stop fails
     /// with [`InFlight`].
     fn stop(&mut self) -> anyhow::Result<Positions> {
-        let Some(link) = self.link.as_mut() else {
+        let Some(stopping) = self.stop_rings()? else {
             return Ok(Vec::new());
         };
-        let mut positions = vec![None; usize::from(link.queues)];
+        match stopping.wait() {
+            Ok(positions) => Ok(positions),
+            Err(Waited::InFlight(in_flight)) => {
+                self.give_up(in_flight.clone());
+                Err(in_flight.into())
+            }
+            Err(Waited::Failed(error)) => Err(error),
+        }
+    }
+
+    /// Asks the storage server to stop every started ring: what is left is
+    /// to wait for the requests it still had ([`Stopping::wait`]), which
+    /// needs nothing of the block.
+    fn stop_rings(&mut self) -> anyhow::Result<Option<Stopping>> {
+        let Some(link) = self.link.as_mut() else {
+            return Ok(None);
+        };
         let mut stopped = Vec::new();
         for started in std::mem::take(&mut self.started) {
             let next = u16::try_from(link.frontend.get_vring_base(started.index)?)?;
             stopped.push((started, next));
         }
-        let asked = Instant::now();
+        Ok(Some(Stopping {
+            volume: self.volume.clone(),
+            queues: link.queues,
+            watched: link.watched.try_clone()?,
+            stopped,
+            asked: Instant::now(),
+        }))
+    }
+
+    /// The link of a stop given up on is dropped, so that nothing it took
+    /// can be answered into the machine, and the block refuses a stop again
+    /// until a new session.
+    fn give_up(&mut self, in_flight: InFlight) {
+        tracing::error!(volume = %self.volume, error = %in_flight, "the block's link is dropped");
+        self.link = None;
+        drop(self.lease.take());
+        self.in_flight = Some(in_flight);
+    }
+
+    /// Takes up a stop given up on after a reset, off the PCI root's lock.
+    fn taken_up(&mut self) {
+        let given_up = self
+            .given_up
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(in_flight) = given_up {
+            self.give_up(in_flight);
+        }
+    }
+}
+
+/// Why a wait for a stopped block's requests ended without them.
+enum Waited {
+    InFlight(InFlight),
+    Failed(anyhow::Error),
+}
+
+/// A block's rings, asked to stop: the requests the storage server took are
+/// waited for.
+struct Stopping {
+    volume: VolumeName,
+    queues: u16,
+    watched: UnixStream,
+    stopped: Vec<(Started, u16)>,
+    asked: Instant,
+}
+
+impl Stopping {
+    fn wait(self) -> Result<Positions, Waited> {
+        let Self {
+            volume,
+            queues,
+            watched,
+            stopped,
+            asked,
+        } = self;
+        let mut positions = vec![None; usize::from(queues)];
         let mut behind = 0_u16;
         for (started, next) in stopped {
             let mut first = true;
@@ -667,7 +745,8 @@ impl VhostUserBlock {
                 let used: u16 = started
                     .memory
                     .read_obj(GuestAddress(started.used.0 + 2))
-                    .context("cannot read a ring's used index")?;
+                    .context("cannot read a ring's used index")
+                    .map_err(Waited::Failed)?;
                 if used == next {
                     break;
                 }
@@ -675,24 +754,19 @@ impl VhostUserBlock {
                     behind = behind.saturating_add(next.wrapping_sub(used));
                     first = false;
                 }
-                anyhow::ensure!(
-                    !gone(&link.watched),
-                    "the storage server of {} hung up with {} requests of ring {} still in flight",
-                    self.volume,
-                    next.wrapping_sub(used),
-                    started.index
-                );
+                if gone(&watched) {
+                    return Err(Waited::Failed(anyhow::anyhow!(
+                        "the storage server of {volume} hung up with {} requests of ring {} still in flight",
+                        next.wrapping_sub(used),
+                        started.index
+                    )));
+                }
                 if asked.elapsed() >= IN_FLIGHT {
-                    let in_flight = InFlight {
+                    return Err(Waited::InFlight(InFlight {
                         ring: started.index,
-                        volume: self.volume.clone(),
+                        volume: volume.clone(),
                         count: next.wrapping_sub(used),
-                    };
-                    tracing::error!(volume = %self.volume, error = %in_flight, "the block's link is dropped");
-                    self.link = None;
-                    drop(self.lease.take());
-                    self.in_flight = Some(in_flight.clone());
-                    return Err(in_flight.into());
+                    }));
                 }
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -701,7 +775,7 @@ impl VhostUserBlock {
             }
         }
         if behind > 0 {
-            tracing::warn!(volume = %self.volume, behind, waited_us = asked.elapsed().as_micros(), "the storage server answered a stop before the requests it took: they were waited for");
+            tracing::warn!(volume = %volume, behind, waited_us = asked.elapsed().as_micros(), "the storage server answered a stop before the requests it took: they were waited for");
         }
         Ok(positions)
     }
@@ -750,6 +824,7 @@ impl Backend for VhostUserBlock {
     }
 
     fn activate(&mut self, activation: Activation) -> anyhow::Result<()> {
+        self.taken_up();
         let Err(first) = self.start(&activation) else {
             return Ok(());
         };
@@ -765,6 +840,7 @@ impl Backend for VhostUserBlock {
     }
 
     fn quiesce(&mut self) -> anyhow::Result<Positions> {
+        self.taken_up();
         if let Some(in_flight) = &self.in_flight {
             return Err(in_flight.clone().into());
         }
@@ -783,12 +859,34 @@ impl Backend for VhostUserBlock {
 
     /// Stops the queues; the machine reset the device, so what the storage
     /// server kept in flight for it is let go: its next start asks for a
-    /// new region.
-    fn reset(&mut self) {
-        if let Err(error) = self.stop() {
-            tracing::warn!(volume = %self.volume, error = format!("{error:#}"), "cannot stop a block's queues");
+    /// new region. The requests the storage server still had are waited
+    /// for once the PCI root's lock is let go.
+    fn reset(&mut self) -> super::Ending {
+        self.taken_up();
+        let mut ending = super::Ending::default();
+        match self.stop_rings() {
+            Ok(Some(stopping)) => {
+                let given_up = self.given_up.clone();
+                ending.then(move || match stopping.wait() {
+                    Ok(_) => {}
+                    Err(Waited::InFlight(in_flight)) => {
+                        *given_up.lock().unwrap_or_else(PoisonError::into_inner) = Some(in_flight);
+                    }
+                    Err(Waited::Failed(error)) => {
+                        tracing::warn!(
+                            error = format!("{error:#}"),
+                            "cannot stop a block's queues"
+                        );
+                    }
+                });
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(volume = %self.volume, error = format!("{error:#}"), "cannot stop a block's queues");
+            }
         }
         self.region = None;
+        ending
     }
 
     fn join(&mut self) -> anyhow::Result<()> {
@@ -1107,6 +1205,54 @@ mod tests {
         );
     }
 
+    /// A block the machine resets while the storage server still has a
+    /// request it took asks for the stop and returns at once: the request
+    /// is waited for in what the reset leaves to end, once the PCI root's
+    /// lock is let go.
+    #[test]
+    fn a_reset_with_a_request_in_flight_waits_for_it_only_once_it_ends() {
+        let memory = memory_answered(4);
+        let late = memory.clone();
+        let (mut block, serving) = stopping(&memory, 5, move || {
+            let late = late.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                late.write_obj(5u16, GuestAddress(USED + 2)).unwrap();
+            });
+        });
+        let asked = Instant::now();
+        let ending = block.reset();
+        assert!(
+            asked.elapsed() < Duration::from_millis(100),
+            "the reset waits for nothing in flight itself: {:?}",
+            asked.elapsed()
+        );
+        ending.end();
+        assert!(
+            asked.elapsed() >= Duration::from_millis(200),
+            "what the reset left to end waits for the late answer"
+        );
+        drop(block);
+        serving.join().unwrap();
+    }
+
+    /// One that never answers what it took after a reset has the wait given
+    /// up on off the lock, and the block takes it up as a stop given up on:
+    /// its link dropped, its saves refused until a new session.
+    #[test]
+    fn a_reset_whose_request_is_never_answered_drops_the_link_once_it_is_taken_up() {
+        let memory = memory_answered(3);
+        let (mut block, serving) = stopping(&memory, 5, || {});
+        let asked = Instant::now();
+        let ending = block.reset();
+        assert!(asked.elapsed() < Duration::from_millis(100));
+        ending.end();
+        let refused = block.quiesce().expect_err("no state that loses a write");
+        assert!(refused.downcast_ref::<InFlight>().is_some());
+        assert!(block.link.is_none(), "the link is dropped");
+        serving.join().unwrap();
+    }
+
     /// One that hangs up while its requests are waited for ends the wait at
     /// once: the block is a broken link's, going on from the used index.
     #[test]
@@ -1313,7 +1459,7 @@ mod tests {
         block
             .start(&activation())
             .expect("a start on the server started again");
-        block.reset();
+        block.reset().end();
         let again = closed(&mut block, &again, serving);
         assert_eq!(
             at(&again, GET_INFLIGHT_FD),

@@ -92,7 +92,9 @@ impl Backend for Taking {
     fn quiesce(&mut self) -> anyhow::Result<Positions> {
         Ok(vec![Some(Position::settled(0))])
     }
-    fn reset(&mut self) {}
+    fn reset(&mut self) -> crate::vm::virtio::Ending {
+        crate::vm::virtio::Ending::default()
+    }
 }
 
 fn transport(activated: &Arc<AtomicUsize>) -> Transport {
@@ -357,7 +359,9 @@ impl Backend for Remembering {
         }
         Ok(vec![None])
     }
-    fn reset(&mut self) {}
+    fn reset(&mut self) -> crate::vm::virtio::Ending {
+        crate::vm::virtio::Ending::default()
+    }
 }
 
 fn remembering(memory: &GuestMemoryMmap, refusing: bool) -> (Transport, Starts) {
@@ -430,4 +434,91 @@ fn a_block_whose_link_broke_while_the_machine_wrote_asks_again_exactly_what_was_
         [(Activated::ByDriver, 0, 0), (Activated::AfterPause, 4, 4)],
         "requests 4, 5 and 6 are asked again; 0 to 3 are not"
     );
+}
+
+/// A device whose reset leaves an ending that takes a while: what a thread
+/// of the device does as it ends.
+struct Slowly {
+    ended: Arc<AtomicBool>,
+}
+
+impl Backend for Slowly {
+    fn id(&self) -> u16 {
+        2
+    }
+    fn class(&self) -> u32 {
+        0x01_8000
+    }
+    fn features(&self) -> u64 {
+        1 << 32
+    }
+    fn queues(&self) -> u16 {
+        1
+    }
+    fn queue_size(&self) -> u16 {
+        256
+    }
+    fn read_config(&self, _offset: u64, data: &mut [u8]) {
+        data.fill(0);
+    }
+    fn activate(&mut self, _activation: Activation) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn quiesce(&mut self) -> anyhow::Result<Positions> {
+        Ok(vec![Some(Position::settled(0))])
+    }
+    fn reset(&mut self) -> crate::vm::virtio::Ending {
+        let ended = self.ended.clone();
+        let mut ending = crate::vm::virtio::Ending::default();
+        ending.then(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            ended.store(true, Ordering::SeqCst);
+        });
+        ending
+    }
+}
+
+/// A driver writes 0 to the device's status, as Linux's virtio-pci and the
+/// firmware's driver do to reset it, and reads the status back: once its
+/// write has returned the device has ended and the status reads 0 at once,
+/// so a driver that does not wait for it finds the reset done.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_reset_written_to_the_status_is_done_when_the_write_returns() {
+    let vm = crate::vm::arch::machine_for_tests();
+    let routes = Arc::new(Routes::new(Arc::new(vm), Default::default()).expect("routes"));
+    let ended = Arc::new(AtomicBool::new(false));
+    let base = 0xe000_0000;
+    let mut device = Transport::new(
+        Label {
+            kind: saved::Kind::Block,
+            name: String::from("root"),
+        },
+        Box::new(Slowly {
+            ended: ended.clone(),
+        }),
+        routes,
+        Arc::new(Windows(vec![(base, 0x1000_0000)])),
+        memory(),
+        base,
+        0,
+    )
+    .expect("a transport");
+    device.config_write(
+        crate::vm::pci::COMMAND,
+        &crate::vm::pci::COMMAND_MEMORY.to_le_bytes(),
+    );
+    started(&mut device, 0x1000);
+    let root = Arc::new(std::sync::Mutex::new(crate::vm::pci::Root::new()));
+    assert!(crate::vm::bus::lock(&root).place(1, Box::new(device)));
+    let mut window = crate::vm::pci::Window { root, base: 0 };
+    use crate::vm::bus::Device as _;
+    window.write(base + COMMON + 0x14, &[0]);
+    assert!(
+        ended.load(Ordering::SeqCst),
+        "the device has ended once the write returns"
+    );
+    let mut status = [0xffu8];
+    window.read(base + COMMON + 0x14, &mut status);
+    assert_eq!(status, [0], "the status reads 0 at once");
 }
