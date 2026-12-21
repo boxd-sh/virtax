@@ -45,9 +45,13 @@ impl Connect {
         };
         let endpoint = Endpoint::from_shared(format!("{scheme}://{}:{}", config.host, config.port))
             .map_err(std::io::Error::other)?
-            .http2_keep_alive_interval(Duration::from_secs(30))
-            .keep_alive_timeout(Duration::from_secs(10))
-            .keep_alive_while_idle(true)
+            // A ping no more than once in five minutes, and none on an idle
+            // connection: a gRPC server holds a client to that and answers
+            // more with GOAWAY ENHANCE_YOUR_CALM ("too_many_pings"). A dead
+            // path is found by each try's own deadlines.
+            .http2_keep_alive_interval(Duration::from_secs(300))
+            .keep_alive_timeout(Duration::from_secs(20))
+            .keep_alive_while_idle(false)
             .tcp_nodelay(true)
             .connect_timeout(Duration::from_secs(5));
         let tls = match &config.wire {

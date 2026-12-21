@@ -82,6 +82,8 @@ pub struct Switches {
     /// The next read streams, so many, are answered INTERNAL, as a read by
     /// name was at about one move in four.
     pub internal_reads: u32,
+    /// A move is done at once and answered this much later.
+    pub move_answer_after: Option<Duration>,
     /// Every write stream is answered RESOURCE_EXHAUSTED at this message,
     /// its earlier ones taken: as no trial has seen the store do, but might.
     pub exhausted_at: Option<u64>,
@@ -133,6 +135,7 @@ impl Default for Switches {
             moves: (10, 2.5),
             internal_reads: 0,
             exhausted_at: None,
+            move_answer_after: None,
             streams: None,
             bare_descriptions: false,
             move_cut: None,
@@ -629,6 +632,62 @@ impl Zonal {
                 .await;
         });
         Ok((at, task))
+    }
+
+    /// A move as the store does it: its answer, and how late to give it.
+    fn moved(
+        &self,
+        request: &Request<storage::MoveObjectRequest>,
+    ) -> Result<(storage::Object, Option<Duration>), Status> {
+        let mut state = locked(&self.state);
+        state.admit(request.metadata(), true)?;
+        let asked = request.get_ref();
+        let from = key_in(&asked.bucket, &asked.source_object)?;
+        let to = key_in(&asked.bucket, &asked.destination_object)?;
+        let (source_generation, source_owner) = state
+            .objects
+            .get(&from)
+            .map(|object| (object.kept.generation, object.owner))
+            .ok_or_else(|| no_such(&from))?;
+        if asked
+            .if_source_generation_match
+            .is_some_and(|wanted| wanted != source_generation)
+        {
+            return Err(preconditions());
+        }
+        let there = state.objects.get(&to).map(|object| object.kept.generation);
+        let holds = match (asked.if_generation_match, there) {
+            (None, _) | (Some(0), None) => true,
+            (Some(wanted), Some(generation)) => wanted == generation,
+            (Some(_), None) => false,
+        };
+        if !holds {
+            // As measured: a move refused on the key's condition breaks the
+            // source's own open stream all the same.
+            if let Some(owner) = source_owner {
+                state.orphaned.insert(owner);
+            }
+            return Err(preconditions());
+        }
+        let cut = state.switches.move_cut.take();
+        if cut == Some(false) {
+            return Err(Status::unavailable("The stand-in cut the move before it."));
+        }
+        state.mutate(Counted::Move(to.clone()))?;
+        let mut moved = state.objects.remove(&from).ok_or_else(|| no_such(&from))?;
+        state.generation += 1;
+        moved.kept.generation = 1_797_776_800_000_000 + state.generation;
+        moved.owner = None;
+        moved.closed = Some(moved.kept.data.len());
+        let answer = resource(&to, &moved.kept);
+        let (generation, size) = (moved.kept.generation, moved.kept.data.len());
+        state.objects.insert(to.clone(), moved);
+        state.landed(&to, "move", generation, size);
+        let late = state.switches.move_answer_after;
+        if cut == Some(true) {
+            return Err(Status::unavailable("The stand-in cut the move's answer."));
+        }
+        Ok((answer, late))
     }
 
     /// A write stream's first message: a create or an open.
@@ -1259,52 +1318,9 @@ impl Storage for Zonal {
         &self,
         request: Request<storage::MoveObjectRequest>,
     ) -> Result<Response<storage::Object>, Status> {
-        let mut state = locked(&self.state);
-        state.admit(request.metadata(), true)?;
-        let asked = request.get_ref();
-        let from = key_in(&asked.bucket, &asked.source_object)?;
-        let to = key_in(&asked.bucket, &asked.destination_object)?;
-        let (source_generation, source_owner) = state
-            .objects
-            .get(&from)
-            .map(|object| (object.kept.generation, object.owner))
-            .ok_or_else(|| no_such(&from))?;
-        if asked
-            .if_source_generation_match
-            .is_some_and(|wanted| wanted != source_generation)
-        {
-            return Err(preconditions());
-        }
-        let there = state.objects.get(&to).map(|object| object.kept.generation);
-        let holds = match (asked.if_generation_match, there) {
-            (None, _) | (Some(0), None) => true,
-            (Some(wanted), Some(generation)) => wanted == generation,
-            (Some(_), None) => false,
-        };
-        if !holds {
-            // As measured: a move refused on the key's condition breaks the
-            // source's own open stream all the same.
-            if let Some(owner) = source_owner {
-                state.orphaned.insert(owner);
-            }
-            return Err(preconditions());
-        }
-        let cut = state.switches.move_cut.take();
-        if cut == Some(false) {
-            return Err(Status::unavailable("The stand-in cut the move before it."));
-        }
-        state.mutate(Counted::Move(to.clone()))?;
-        let mut moved = state.objects.remove(&from).ok_or_else(|| no_such(&from))?;
-        state.generation += 1;
-        moved.kept.generation = 1_797_776_800_000_000 + state.generation;
-        moved.owner = None;
-        moved.closed = Some(moved.kept.data.len());
-        let answer = resource(&to, &moved.kept);
-        let (generation, size) = (moved.kept.generation, moved.kept.data.len());
-        state.objects.insert(to.clone(), moved);
-        state.landed(&to, "move", generation, size);
-        if cut == Some(true) {
-            return Err(Status::unavailable("The stand-in cut the move's answer."));
+        let (answer, late) = self.moved(&request)?;
+        if let Some(late) = late {
+            tokio::time::sleep(late).await;
         }
         Ok(Response::new(answer))
     }

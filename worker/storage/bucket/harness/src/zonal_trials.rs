@@ -169,6 +169,14 @@ pub fn said(status: &Status) -> String {
             ));
         }
     }
+    // A transport's own error (a GOAWAY, a stream reset) says its reason,
+    // who sent it and a GOAWAY's debug data only in its source: written in
+    // full, as "source=…" for each error under the status.
+    let mut source = std::error::Error::source(status);
+    while let Some(error) = source {
+        text.push_str(&format!(" source={:?}", error.to_string()));
+        source = error.source();
+    }
     text
 }
 
@@ -660,6 +668,13 @@ impl Asker {
                         end |= part.range_end;
                     }
                     if end && described.is_some() {
+                        // Read to the stream's end, not reset by dropping
+                        // it, as the client now does.
+                        let drained = tokio::time::Instant::now() + Duration::from_millis(200);
+                        while let Ok(Ok(Some(_))) =
+                            tokio::time::timeout_at(drained, answers.message()).await
+                        {
+                        }
                         break;
                     }
                 }
