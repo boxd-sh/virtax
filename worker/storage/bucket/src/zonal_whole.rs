@@ -174,10 +174,16 @@ impl Inner {
         key: &str,
         on: i64,
         token: Option<&str>,
+        ends: Instant,
     ) -> Result<Tag, Status> {
         // The store holds a key to so many moves (ten at once, then about two
-        // and a half a second): a key's moves are held to ten, then two.
-        if let Some(at) = self.writes.reserve_move(key) {
+        // and a half a second): a key's moves are held to ten, then two. One
+        // that cannot go before the try ends is not taken: the key is said
+        // over its limit, as the store would say it.
+        let (at, taken) = self.writes.reserve_move(key, ends).map_err(|_| {
+            Status::resource_exhausted(format!("{key}: its moves are spent past this try's end"))
+        })?;
+        if let Some(at) = at {
             tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await;
         }
         let request = self.sendable(
@@ -191,6 +197,7 @@ impl Inner {
             },
             token,
         )?;
+        taken.sent();
         let moved = self.reads.take().0.move_object(request).await?.into_inner();
         Tag::described(&moved).ok_or_else(|| Status::unavailable("a move answered with no crc32c"))
     }
@@ -327,6 +334,9 @@ impl Inner {
                         key,
                         tag.generation,
                         token.as_deref(),
+                        progress
+                            .ends
+                            .unwrap_or_else(|| Instant::now() + self.settings.try_for),
                     )
                     .await?;
                 self.writes.scratched(key, false);
@@ -364,11 +374,14 @@ impl super::Zonal {
             let mut progress = Progress {
                 generation: Some(tag.generation),
                 unsure: false,
+                ends: None,
             };
             let written = async {
                 let mut tries = Tries::of_key(&inner, by, &key);
                 loop {
                     let token = tries.token()?;
+                    // No try outlasts its time, nor the call its deadline.
+                    progress.ends = Some(by.min(Instant::now() + inner.settings.try_for));
                     let asked = inner.whole_try(
                         &key,
                         tag,

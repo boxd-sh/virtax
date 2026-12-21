@@ -1538,23 +1538,150 @@ fn a_key_s_moves_go_ten_at_once_then_two_a_second() {
 }
 
 /// Moves of one key asked at once each take a move of their own, the later
-/// ones later: never two at one instant.
+/// ones later: never two at one instant. A move that cannot go by its try's
+/// end is not taken; one taken and dropped unsent is given back.
 #[test]
 fn moves_asked_at_once_take_a_move_each() {
     let rig = rig();
     let zonal = client(&rig);
+    let writes = &zonal.inner.writes;
     let asked = Instant::now();
+    let far = asked + Duration::from_secs(60);
     let at: Vec<Option<Instant>> = (0..12)
-        .map(|_| zonal.inner.writes.reserve_move("p/m"))
+        .map(|_| {
+            let (at, taken) = writes.reserve_move("p/m", far).expect("taken");
+            taken.sent();
+            at
+        })
         .collect();
     assert!(at[..10].iter().all(Option::is_none), "ten at once");
     let later = |n: usize| at[n].expect("later") - asked;
     assert!(later(10) >= Duration::from_millis(450) && later(10) < Duration::from_millis(600));
     assert!(later(11) >= Duration::from_millis(950) && later(11) < Duration::from_millis(1100));
-    assert_eq!(
-        zonal.inner.writes.reserve_move("p/other"),
-        None,
+    assert!(
+        writes
+            .reserve_move("p/m", asked + Duration::from_millis(500))
+            .is_err(),
+        "spent past the try's end: not taken"
+    );
+    let (at, dropped) = writes.reserve_move("p/m", far).expect("taken");
+    drop(dropped);
+    let (again, kept) = writes.reserve_move("p/m", far).expect("taken");
+    kept.sent();
+    let gap = again.expect("later") - at.expect("later");
+    assert!(
+        gap < Duration::from_millis(50),
+        "the dropped one given back: {gap:?}"
+    );
+    assert!(
+        writes
+            .reserve_move("p/other", far)
+            .is_ok_and(|(at, _)| at.is_none()),
         "another key's own"
+    );
+}
+
+/// A whole write on a key whose moves are spent well past its try's end:
+/// no move is taken that cannot go before the try ends; the write ends
+/// Throttled by its deadline, not Late, and the key's moves are no further
+/// spent than before it.
+#[test]
+fn a_move_that_cannot_go_before_its_try_ends_is_not_taken() {
+    let rig = rig();
+    let zonal = client_with(
+        &rig,
+        Settings {
+            try_for: Duration::from_secs(2),
+            ..Settings::default()
+        },
+    );
+    let tag = first_written(&zonal, "p/m", 1, Shape::Whole);
+    let writes = &zonal.inner.writes;
+    let far = Instant::now() + Duration::from_secs(60);
+    for _ in 0..30 {
+        writes.reserve_move("p/m", far).expect("taken").1.sent();
+    }
+    let next = || {
+        writes
+            .reserve_move("p/m", far)
+            .expect("taken")
+            .0
+            .expect("later")
+    };
+    let before = next();
+    let by = Instant::now() + Duration::from_secs(5);
+    let data = bytes::Bytes::from(pattern(2, 8192));
+    let written = wait(|done| {
+        zonal.write(
+            "p/m",
+            data,
+            Condition::IfMatch(tag),
+            Tried::First,
+            Shape::Whole,
+            by,
+            done,
+        )
+    });
+    assert_eq!(written, Err(Failure::Throttled));
+    let after = next();
+    assert!(
+        after <= before + Duration::from_millis(200),
+        "spent further: {:?}",
+        after - before
+    );
+}
+
+/// Calls held on a key the store keeps refusing come back apart, not all at
+/// the key's one instant.
+#[test]
+fn calls_held_on_a_key_come_back_apart() {
+    let rig = rig();
+    rig.put("p/a", &pattern(1, 4096), true);
+    rig.stand_in
+        .switch(|switches| switches.mutations = Some((0, Duration::from_secs(60))));
+    let zonal = Arc::new(client(&rig));
+    let deletes: Vec<_> = (0..5)
+        .map(|_| {
+            let zonal = Arc::clone(&zonal);
+            std::thread::spawn(move || {
+                wait(|done| {
+                    zonal.delete(
+                        "p/a",
+                        None,
+                        Instant::now() + Duration::from_millis(1500),
+                        done,
+                    )
+                })
+            })
+        })
+        .collect();
+    for delete in deletes {
+        assert_eq!(delete.join().expect("a delete"), Err(Failure::Throttled));
+    }
+    let refused: Vec<Instant> = rig
+        .stand_in
+        .landings()
+        .iter()
+        .filter(|landing| landing.key == "p/a" && landing.what == "refused")
+        .map(|landing| landing.at)
+        .collect();
+    // Past the first five, asked together: how many come back within a
+    // millisecond of another. Held to the key's one instant, most do (12 to
+    // 16 of 20 measured); each its own part, few (0 to 2).
+    let later = &refused[5.min(refused.len())..];
+    assert!(later.len() >= 10, "{}", later.len());
+    let close = later
+        .iter()
+        .filter(|at| {
+            later.iter().any(|other| {
+                other != *at && (*other).max(**at) - (*other).min(**at) < Duration::from_millis(1)
+            })
+        })
+        .count();
+    assert!(
+        close * 10 <= later.len() * 3,
+        "calls come back together: {close} of {}",
+        later.len()
     );
 }
 

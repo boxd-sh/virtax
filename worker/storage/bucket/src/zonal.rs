@@ -31,7 +31,8 @@ use crate::objects::{
 use crate::transport::Wire;
 
 /// The least time apart two checkpoints of a layer: a zonal bucket takes ten
-/// creates of a name in ten seconds [T19], and a checkpoint's two slots take
+/// creates of a name in ten seconds (as the trials of 20 December 2026
+/// measured), and a checkpoint's two slots take
 /// turns, five of each. (Moves onto a key are held by a measure of their
 /// own: ten at once, then two a second, under the store's two and a half.)
 pub const REWRITES_APART: Duration = Duration::from_secs(1);
@@ -264,7 +265,7 @@ struct Inner {
     slowed: std::sync::Mutex<Option<Instant>>,
     /// Until when a key's mutations wait, where the store said the key is
     /// over its limit.
-    slowed_keys: std::sync::Mutex<std::collections::HashMap<String, Instant>>,
+    slowed_keys: std::sync::Mutex<std::collections::HashMap<String, (Instant, Duration)>>,
 }
 
 impl Inner {
@@ -368,7 +369,9 @@ impl<'a> Tries<'a> {
     }
 
     /// Until when this call's tries wait: the client's slow-down, and its
-    /// key's where it is a mutation.
+    /// key's where it is a mutation. A call held on its key adds a random
+    /// part of up to half the key's delay of its own, so that the calls held
+    /// on one key do not all wake at its one instant.
     fn slowed(&self) -> Option<Instant> {
         let shared = *self
             .inner
@@ -383,6 +386,9 @@ impl<'a> Tries<'a> {
                 .get(key)
                 .copied()
         });
+        let keyed = keyed
+            .filter(|(until, _)| *until > Instant::now())
+            .map(|(until, delay)| until + jitter(delay / 2));
         shared.max(keyed).filter(|slowed| *slowed > Instant::now())
     }
 
@@ -466,12 +472,6 @@ impl<'a> Tries<'a> {
         self.last = failure;
         // The delay the store asks for, where it says one.
         let delay = retry_delay(&status).unwrap_or(self.back_off);
-        // Calls held on one key wake apart, not all at one instant to be
-        // refused together again.
-        let delay = match (&self.key, status.code()) {
-            (Some(_), Code::ResourceExhausted) => delay + jitter(delay / 2),
-            _ => delay,
-        };
         let wake = Instant::now() + delay;
         // A mutation's refusal is about its key (the store's limit on one
         // object's mutations): that key slows. Anything else, every call.
@@ -484,9 +484,10 @@ impl<'a> Tries<'a> {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     let now = Instant::now();
-                    keyed.retain(|_, until| *until > now);
-                    let until = keyed.entry(key.clone()).or_insert(wake);
+                    keyed.retain(|_, (until, _)| *until > now);
+                    let (until, held) = keyed.entry(key.clone()).or_insert((wake, delay));
                     *until = (*until).max(wake);
+                    *held = (*held).max(delay);
                 }
                 None => {
                     let mut slowed = self
@@ -501,7 +502,11 @@ impl<'a> Tries<'a> {
         if wake >= self.by {
             return Some(Err(Ended::Failed(self.last.clone())));
         }
-        tokio::time::sleep_until(tokio::time::Instant::from_std(wake)).await;
+        // A call held on its key waits at the key's gate, its own part
+        // added, at its next try; not here as well.
+        if self.key.is_none() || status.code() != Code::ResourceExhausted {
+            tokio::time::sleep_until(tokio::time::Instant::from_std(wake)).await;
+        }
         self.back_off = (self.back_off * 2).min(self.inner.settings.most_back_off);
         None
     }
