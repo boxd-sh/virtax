@@ -251,9 +251,9 @@ pub(super) struct Progress {
     pub(super) generation: Option<i64>,
     /// A try sent something whose answer did not come.
     pub(super) unsure: bool,
-    /// By when the try under way must end: a move that cannot go by then is
-    /// not taken.
-    pub(super) ends: Option<Instant>,
+    /// The call's deadline: a try's end is the earlier of it and the try's
+    /// own time, counted from when the try begins (after the gates).
+    pub(super) by: Option<Instant>,
 }
 
 impl Writes {
@@ -433,7 +433,21 @@ impl Inner {
     /// Sends `content` at `stream`'s end, each message flushed, the last
     /// asking what the store holds; finalized with the whole object's crc32c
     /// where `finish`. Answers once the store holds it all.
+    /// A stream that sent its bytes may have landed some of them, whatever
+    /// it is answered: a RESOURCE_EXHAUSTED among its answers is marked so,
+    /// and the tries take it as a cut, not a refusal of the whole.
     pub(super) async fn send(
+        &self,
+        stream: &mut Stream,
+        content: &[u8],
+        finish: bool,
+    ) -> Result<Option<storage::Object>, Status> {
+        self.send_on(stream, content, finish)
+            .await
+            .map_err(super::after_data)
+    }
+
+    async fn send_on(
         &self,
         stream: &mut Stream,
         content: &[u8],
@@ -811,7 +825,7 @@ impl super::Zonal {
             let mut progress = Progress {
                 generation: Some(tag.generation),
                 unsure: false,
-                ends: None,
+                by: None,
             };
             let written = async {
                 let mut tries = Tries::of_key(&inner, by, &key);

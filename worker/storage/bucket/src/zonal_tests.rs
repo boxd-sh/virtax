@@ -1941,3 +1941,108 @@ fn a_failure_says_at_most_the_start_of_a_long_message() {
         words.chars().count()
     );
 }
+
+/// A move this client did not take (its key's moves spent) sets no gate on
+/// its key and counts no slow-down: the call ends Throttled at once where
+/// the move could not go before its deadline, or its next try waits to the
+/// move's own time; an append of the same key meanwhile goes at once.
+#[test]
+fn a_move_not_taken_holds_back_no_other_call_of_its_key() {
+    let rig = rig();
+    let zonal = client_with(
+        &rig,
+        Settings {
+            first_back_off: Duration::from_secs(1),
+            ..Settings::default()
+        },
+    );
+    let tag = first_written(&zonal, "p/a", 1, Shape::Grows);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    let spent = |at| async move { Err::<(), Status>(super::moves_spent("p/a", at)) };
+    runtime.block_on(async {
+        let asked = Instant::now();
+        let mut tries = Tries::of_key(&zonal.inner, asked + Duration::from_millis(300), "p/a");
+        assert!(tries.token().is_ok());
+        let ended = tries.ask(spent(asked + Duration::from_secs(1))).await;
+        assert!(matches!(
+            ended,
+            Some(Err(Ended::Failed(Failure::Throttled)))
+        ));
+        assert!(asked.elapsed() < Duration::from_millis(100), "at once");
+        let asked = Instant::now();
+        let mut tries = Tries::of_key(&zonal.inner, asked + Duration::from_secs(2), "p/a");
+        assert!(tries.token().is_ok());
+        let again = tries.ask(spent(asked + Duration::from_millis(300))).await;
+        assert!(again.is_none(), "asked again");
+        let waited = asked.elapsed();
+        assert!(
+            waited >= Duration::from_millis(280) && waited < Duration::from_millis(500),
+            "{waited:?}"
+        );
+    });
+    assert!(
+        zonal
+            .inner
+            .slowed_keys
+            .lock()
+            .expect("keys")
+            .get("p/a")
+            .is_none(),
+        "no gate"
+    );
+    assert_eq!(zonal.retried().map(|retried| retried.slowed), Some(0));
+    let asked = Instant::now();
+    grow(&zonal, "p/a", &tag, &pattern(2, 4096), Tried::First).expect("appended");
+    assert!(
+        asked.elapsed() < Duration::from_millis(300),
+        "{:?}",
+        asked.elapsed()
+    );
+}
+
+/// A slow-down asked of a stream after it sent its bytes (none seen yet,
+/// but the store might) may follow some that landed: the call ends Late,
+/// its key unsettled, never Throttled. One asked of a call's first message
+/// refused it whole: Throttled, as before.
+#[test]
+fn a_slow_down_after_bytes_were_sent_is_a_cut_and_one_at_the_first_message_is_not() {
+    let rig = rig();
+    let zonal = client(&rig);
+    let tag = first_written(&zonal, "p/a", 1, Shape::Grows);
+    rig.stand_in
+        .switch(|switches| switches.exhausted_at = Some(1));
+    let appended = grow_by(
+        &zonal,
+        "p/a",
+        &tag,
+        &pattern(2, 4096),
+        Tried::First,
+        Instant::now() + Duration::from_millis(800),
+    );
+    assert_eq!(appended, Err(Failure::Late), "after its bytes: a cut");
+    assert!(zonal.settled_by("p/a").is_some(), "unsettled a while");
+    rig.stand_in.switch(|switches| {
+        switches.exhausted_at = None;
+        switches.mutations = Some((0, Duration::from_secs(60)));
+    });
+    let data = bytes::Bytes::from(pattern(3, 4096));
+    let created = wait(|done| {
+        zonal.write(
+            "p/b",
+            data,
+            Condition::IfAbsent,
+            Tried::First,
+            Shape::Grows,
+            Instant::now() + Duration::from_millis(800),
+            done,
+        )
+    });
+    assert_eq!(
+        created,
+        Err(Failure::Throttled),
+        "its first message refused"
+    );
+}

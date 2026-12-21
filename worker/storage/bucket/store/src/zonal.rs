@@ -82,6 +82,9 @@ pub struct Switches {
     /// The next read streams, so many, are answered INTERNAL, as a read by
     /// name was at about one move in four.
     pub internal_reads: u32,
+    /// Every write stream is answered RESOURCE_EXHAUSTED at this message,
+    /// its earlier ones taken: as no trial has seen the store do, but might.
+    pub exhausted_at: Option<u64>,
     /// A write stream's first message, and a read stream's, is redirected
     /// unless it carries [`ROUTE`], as one from outside the bucket's zone is.
     pub redirect: bool,
@@ -129,6 +132,7 @@ impl Default for Switches {
             location_type: String::from("zone"),
             moves: (10, 2.5),
             internal_reads: 0,
+            exhausted_at: None,
             streams: None,
             bare_descriptions: false,
             move_cut: None,
@@ -784,6 +788,16 @@ impl Zonal {
         writing.messages += 1;
         if state.orphaned.remove(&writing.id) {
             return Step::Fail(internal());
+        }
+        if state
+            .switches
+            .exhausted_at
+            .is_some_and(|at| writing.messages >= at)
+        {
+            let key = writing.key.clone();
+            return Step::Fail(state.exhausted(format!(
+                "The object bucket/{key} exceeded the rate limit for object mutation operations (create, update, and delete). Please reduce your request rate."
+            )));
         }
         let cut = state
             .switches
