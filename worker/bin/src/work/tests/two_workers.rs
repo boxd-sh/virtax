@@ -36,6 +36,9 @@ const SLOW_PASS: Duration = Duration::from_millis(20);
 /// How fast a guest writes: 4 KiB blocks a second, 16 MiB/s, a busy disk
 /// whose moves still end.
 const WRITES_PER_SECOND: u64 = 4000;
+/// How long the held pass of the worker a machine moves to is kept past its
+/// switch's answer.
+const HELD_PAST_THE_SWITCH: Duration = Duration::from_millis(10);
 
 /// One worker: its program, its storage server, its vmms.
 struct Side {
@@ -1269,6 +1272,11 @@ mod slowed {
             if over {
                 self.over.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
+            // Let go once the worker it goes to has answered what it was
+            // ordered for the switch, and before it is ordered to take the
+            // volume up: the pass then decides with nothing of the volume
+            // waiting on its storage server.
+            tokio::time::sleep(HELD_PAST_THE_SWITCH).await;
             held.released.cancel();
             tracing::info!(machine = %switch.machine, to = %switch.to, reached, over, "a switch was answered while a pass of the worker it goes to was held");
             answered
@@ -1530,4 +1538,59 @@ mod slowed {
             }
         }
     }
+}
+
+/// The bench's view forwards every method of a worker's view of the cluster
+/// to the real one: a method it left out would take the trait's default, and
+/// the worker under the bench would decide from that instead, unseen, as a
+/// view on a tree whose trait has such a method would.
+#[test]
+fn the_bench_s_view_forwards_every_method_of_the_cluster() {
+    fn methods(source: &str, from: &str, indent: &str) -> Vec<String> {
+        let start = source.find(from).expect("the block is there");
+        let body = &source[start..];
+        let mut depth = 0usize;
+        let mut end = body.len();
+        for (at, character) in body.char_indices() {
+            match character {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = at;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        body[..end]
+            .lines()
+            .filter_map(|line| {
+                let line = line.strip_prefix(indent)?;
+                let line = line.strip_prefix("async ").unwrap_or(line);
+                let name = line.strip_prefix("fn ")?;
+                Some(name.split(['(', '<']).next()?.to_owned())
+            })
+            .collect()
+    }
+    let trait_methods = methods(
+        include_str!("../../cluster.rs"),
+        "pub trait Cluster",
+        "    ",
+    );
+    let forwarded = methods(
+        include_str!("two_workers.rs"),
+        "impl crate::cluster::Cluster for Slowed",
+        "        ",
+    );
+    assert!(!trait_methods.is_empty(), "the trait's methods are read");
+    let missing: Vec<&String> = trait_methods
+        .iter()
+        .filter(|method| !forwarded.contains(method))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "the bench's view does not forward {missing:?}"
+    );
 }
