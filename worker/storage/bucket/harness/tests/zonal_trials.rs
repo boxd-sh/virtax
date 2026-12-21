@@ -77,7 +77,10 @@ fn asked(taken: &str, questions: &[&str]) -> (String, Vec<String>) {
         bucket: String::from("bucket"),
         prefix: String::from("trials"),
         token: Some(SECRET.to_owned()),
+        bearer: None,
         moving: Duration::from_secs(2),
+        held: 20,
+        holding: Duration::from_secs(1),
         questions: questions.iter().map(|q| (*q).to_owned()).collect(),
     });
     let lines = Lines::default();

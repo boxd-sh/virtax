@@ -18,6 +18,10 @@
 //! - Q5: the same, the last finishing the object: every response.
 //! - Q6: an append stream open on a key while a scratch is moved onto it:
 //!   what its next append is answered, and what a read by name gives.
+//! - Q7: many objects left unfinalized (as a pool's pieces that grow, never
+//!   finalized when full) held for hours: each read back by name a round at
+//!   a time, some appended to, their tags said finalized or not, until the
+//!   first refusal or the end.
 //!
 //! The asks of Q1 to Q5 go by the store's protocol on a connection made as
 //! the zonal client makes its own (its TLS, its HTTP/2), with its token;
@@ -43,7 +47,7 @@ use virtax_bucket::google::storage::v2::{
     bidi_write_object_response::WriteStatus,
     storage_client::StorageClient,
 };
-use virtax_bucket::zonal::Zonal;
+use virtax_bucket::zonal::{Bearer, Zonal};
 use virtax_bucket::{Condition, ETag, Objects, Shape, Tried};
 
 const KIB: usize = 1 << 10;
@@ -60,8 +64,14 @@ pub struct Trials {
     pub prefix: String,
     /// The bearer token, never written anywhere.
     pub token: Option<String>,
+    /// A token kept fresh instead, for questions that run for hours: asked
+    /// for each request.
+    pub bearer: Option<Arc<dyn Bearer>>,
     /// How long Q2's two loops run.
     pub moving: Duration,
+    /// How many objects Q7 holds unfinalized, and for how long.
+    pub held: usize,
+    pub holding: Duration,
     /// Which questions, of "q0" to "q5".
     pub questions: Vec<String>,
 }
@@ -298,6 +308,7 @@ pub struct Asker {
     path: String,
     prefix: String,
     token: Option<String>,
+    bearer: Option<Arc<dyn Bearer>>,
     log: Arc<Log>,
     made: Mutex<BTreeSet<String>>,
     /// Routing tokens write and read redirects gave, by key.
@@ -324,6 +335,7 @@ impl Asker {
             path: format!("projects/_/buckets/{}", trials.bucket),
             prefix: trials.prefix.trim_end_matches('/').to_owned(),
             token: trials.token.clone(),
+            bearer: trials.bearer.clone(),
             log,
             made: Mutex::new(BTreeSet::new()),
             routes: Mutex::new(std::collections::HashMap::new()),
@@ -364,7 +376,11 @@ impl Asker {
                 .metadata_mut()
                 .insert("x-goog-request-params", params);
         }
-        if let Some(token) = &self.token
+        let token = match &self.bearer {
+            Some(bearer) => bearer.token().ok().flatten(),
+            None => self.token.clone(),
+        };
+        if let Some(token) = token
             && let Ok(value) = format!("Bearer {token}").parse()
         {
             request.metadata_mut().insert("authorization", value);
@@ -1149,6 +1165,143 @@ async fn call<T: Send + 'static>(ask: impl FnOnce(Box<dyn FnOnce(T) + Send>)) ->
     }
 }
 
+/// Q7: `held` objects made as a pool's pieces that grow (4 KiB each, left
+/// unfinalized), held for `holding`: a round about every tenth of it (ten
+/// minutes at most), each object read back by name and its bytes compared,
+/// ten of them appended to by 4 KiB, each asked by a HEAD whether the store
+/// has finalized it; each
+/// round's counts and its first refusal on one line. At the end each is
+/// deleted on its tag, by the client.
+pub async fn q7(asker: &Asker, zonal: &Zonal, held: usize, holding: Duration) {
+    let q = "q7";
+    const BLOCK: usize = 4 * KIB;
+    let by = || std::time::Instant::now() + Duration::from_secs(60);
+    let round_every = (holding / 10).min(Duration::from_secs(600));
+    let started = Instant::now();
+    // Each key, its bytes as they should read, and its tag.
+    let mut pieces: Vec<(String, Vec<u8>, ETag)> = Vec::new();
+    let mut first_failure = None;
+    for at in 0..held {
+        let key = asker.key(&format!("q7-held-{at}"));
+        let content = pattern((at % 251) as u8, BLOCK);
+        let written = call(|done| {
+            zonal.write(
+                &key,
+                bytes::Bytes::from(content.clone()),
+                Condition::IfAbsent,
+                Tried::First,
+                Shape::Grows,
+                by(),
+                done,
+            );
+        })
+        .await;
+        match written {
+            Ok(tag) => pieces.push((key, content, tag)),
+            Err(failure) => {
+                first_failure.get_or_insert_with(|| format!("{key}: {failure}"));
+            }
+        }
+    }
+    asker.line(
+        q,
+        &format!(
+            "made {} of {held} unfinalized in {:?}, first failure {first_failure:?}",
+            pieces.len(),
+            started.elapsed()
+        ),
+    );
+    let mut round = 0u32;
+    loop {
+        round += 1;
+        let (mut read_ok, mut wrong, mut failed, mut finalized) = (0, 0, 0, 0);
+        let mut first = None;
+        for (key, content, _) in &pieces {
+            // As the store has it now: finalized by itself, or not.
+            match call(|done| zonal.head(key, by(), done)).await {
+                Ok(Some((_, Some(now)))) if now.as_str().ends_with(".f") => finalized += 1,
+                Ok(_) => {}
+                Err(failure) => {
+                    first.get_or_insert_with(|| format!("{key}: head {failure}"));
+                }
+            }
+            let read =
+                call(|done| zonal.read(key, 0, vec![0; content.len() + BLOCK], by(), done)).await;
+            match read {
+                Ok((bytes, virtax_bucket::Read::Bytes(got))) if bytes[..got] == content[..] => {
+                    read_ok += 1;
+                }
+                Ok((_, found)) => {
+                    wrong += 1;
+                    first.get_or_insert_with(|| {
+                        format!("{key}: read {found:?}, not its {} bytes", content.len())
+                    });
+                }
+                Err(failure) => {
+                    failed += 1;
+                    first.get_or_insert_with(|| format!("{key}: read {failure}"));
+                }
+            }
+        }
+        let mut appended = 0;
+        for (key, content, tag) in pieces.iter_mut().take(10) {
+            let more = pattern(round as u8, BLOCK);
+            let asked = call(|done| {
+                zonal.append(
+                    key,
+                    content.len() as u64,
+                    bytes::Bytes::from(more.clone()),
+                    Condition::IfMatch(tag.clone()),
+                    Tried::First,
+                    by(),
+                    done,
+                );
+            })
+            .await;
+            match asked {
+                Ok(next) => {
+                    appended += 1;
+                    content.extend_from_slice(&more);
+                    *tag = next;
+                }
+                Err(failure) => {
+                    first.get_or_insert_with(|| format!("{key}: append {failure}"));
+                }
+            }
+        }
+        asker.line(
+            q,
+            &format!(
+                "round {round} at {:?}: {} held, read {read_ok} whole, {wrong} wrong, {failed} failed; appended {appended} of 10; finalized by the store {finalized}; first refusal {first:?}",
+                started.elapsed(),
+                pieces.len()
+            ),
+        );
+        if started.elapsed() + round_every > holding {
+            break;
+        }
+        tokio::time::sleep(round_every).await;
+    }
+    let mut deleted = 0;
+    for (key, _, tag) in &pieces {
+        if call(|done| zonal.delete(key, Some(tag.clone()), by(), done))
+            .await
+            .is_ok()
+        {
+            deleted += 1;
+        }
+    }
+    asker.line(
+        q,
+        &format!(
+            "held {} for {:?}, deleted {deleted} on their tags; client retried {:?}",
+            pieces.len(),
+            started.elapsed(),
+            zonal.retried()
+        ),
+    );
+}
+
 /// Q0: the zonal client's own calls, each answer and its time.
 pub async fn q0(asker: &Asker, zonal: &Zonal) {
     let q = "q0";
@@ -1306,10 +1459,13 @@ pub async fn questions(asker: Arc<Asker>, zonal: Arc<Zonal>, trials: Arc<Trials>
     if asked("q6") {
         asker.q6().await;
     }
+    if asked("q7") {
+        q7(&asker, &zonal, trials.held, trials.holding).await;
+    }
 }
 
 /// Every question, in the order they are asked.
-pub const QUESTIONS: [&str; 7] = ["q0", "q1", "q2", "q3", "q4", "q5", "q6"];
+pub const QUESTIONS: [&str; 8] = ["q0", "q1", "q2", "q3", "q4", "q5", "q6", "q7"];
 
 /// Runs the questions as a task of their own, then cleans up: after them,
 /// after one of them fails or panics, or after an interrupt. What is left

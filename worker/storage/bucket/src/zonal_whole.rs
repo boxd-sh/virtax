@@ -18,6 +18,14 @@
 //!   written whole over a writing is the engine's bug.
 //!
 //! Over a writing with no bytes, any shape is created on G in place.
+//!
+//! A Grows is never finalized, not even when the pool fills it: the pool
+//! does not say when a piece is full. Nothing correct needs it: an
+//! unfinalized writing reads as any other, and every append is held to its
+//! tag. What finalizing would add (the store's own check of the whole
+//! crc32c, no take-over at all) the tags give already. Whether the store
+//! holds a bucket to some number or age of unfinalized objects is not
+//! known; the trials' Q7 asks it. If it does, a full piece is finalized.
 
 use std::time::Instant;
 
