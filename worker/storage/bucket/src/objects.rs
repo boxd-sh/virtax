@@ -164,6 +164,15 @@ pub trait Objects: Send + Sync + 'static {
         false
     }
 
+    /// Whether the store writes an object that grows by appends whole again
+    /// only on the word that its writer still holds it (a zonal bucket of
+    /// Google Cloud Storage): where it does, what an earlier life left past a
+    /// layer's end is taken as none, so that it is written over on that word.
+    /// Elsewhere it is filled from and put on the fill's tag.
+    fn whole_over_grows_needs_held(&self) -> bool {
+        false
+    }
+
     /// The least time apart two whole writings of one name should be for the
     /// store to take them all, where it holds each name to a count of
     /// writings in a window (a zonal bucket of Google Cloud Storage: ten in

@@ -664,12 +664,14 @@ fn a_first_write_into_a_fresh_segment_reads_nothing_from_the_bucket() {
 }
 
 #[test]
-fn past_a_layers_end_an_earlier_life_is_taken_as_none_only_where_the_store_appends() {
-    for appending in [false, true] {
-        let objects = Arc::new(match appending {
-            true => MemoryObjects::appending(),
-            false => MemoryObjects::default(),
-        });
+fn past_a_layers_end_an_earlier_life_is_taken_as_none_only_where_a_growing_object_is_rewritten_held()
+ {
+    for (objects, held) in [
+        (MemoryObjects::default(), false),
+        (MemoryObjects::appending(), false),
+        (MemoryObjects::appending_held(), true),
+    ] {
+        let objects = Arc::new(objects);
         let pool = pool(&objects);
         pool.held_by(holding());
         let piece = Settings::new("cluster/pool-a", 4 * SEGMENT, SEGMENT).piece;
@@ -684,7 +686,7 @@ fn past_a_layers_end_an_earlier_life_is_taken_as_none_only_where_the_store_appen
         pool.flush().unwrap();
         let kept = objects.piece("cluster/pool-a/00000001/01").unwrap();
         assert_eq!(differs(&kept[..4096], &pattern(1, 4096)), None);
-        match appending {
+        match held {
             true => assert_eq!(objects.gets(), asked, "nothing read before the write"),
             false => {
                 assert_eq!(

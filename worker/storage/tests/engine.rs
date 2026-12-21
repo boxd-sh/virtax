@@ -4727,6 +4727,10 @@ mod sent {
             self.inner.appends()
         }
 
+        fn whole_over_grows_needs_held(&self) -> bool {
+            self.inner.whole_over_grows_needs_held()
+        }
+
         fn rewrites_apart(&self) -> Option<std::time::Duration> {
             self.inner.rewrites_apart()
         }
@@ -8610,7 +8614,7 @@ through!(PushesFail);
 #[test]
 fn a_layer_opened_again_writes_past_what_it_pushed_as_on_a_fresh_place() {
     let place = Place::small();
-    let objects = Arc::new(virtax_storage::bucket::MemoryObjects::appending());
+    let objects = Arc::new(virtax_storage::bucket::MemoryObjects::appending_held());
     let piece = place.segment / 4;
     for segment in 0..512 * MIB / place.segment {
         for at in 0..4 {
@@ -8687,7 +8691,7 @@ fn a_layer_opened_again_writes_past_what_it_pushed_as_on_a_fresh_place() {
 #[test]
 fn a_volume_taken_back_writes_past_its_end_as_on_a_fresh_place() {
     let place = Place::small();
-    let objects = Arc::new(virtax_storage::bucket::MemoryObjects::appending());
+    let objects = Arc::new(virtax_storage::bucket::MemoryObjects::appending_held());
     let piece = place.segment / 4;
     for segment in 0..512 * MIB / place.segment {
         for at in 0..4 {
@@ -9224,6 +9228,10 @@ mod tally {
 
         fn appends(&self) -> bool {
             self.inner.appends()
+        }
+
+        fn whole_over_grows_needs_held(&self) -> bool {
+            self.inner.whole_over_grows_needs_held()
         }
 
         fn rewrites_apart(&self) -> Option<std::time::Duration> {
