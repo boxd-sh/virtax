@@ -721,7 +721,23 @@ fn a_pins_fetch_stops_short_of_making_room_from_what_a_machine_reads() {
         .put("v", SIZE, &["v-0"], None, Some("worker-1"));
     let disk = engine.warm(&VolumeName::from("v")).expect("warm");
     model.check(&disk);
-    let cache = on_disk(&place.dir.path().join("worker-1").join("layers"));
+    // What the machine read is kept on the disk after it is read, the
+    // keeper writing on behind the reads: measured once it holds still.
+    let layers = place.dir.path().join("worker-1").join("layers");
+    let by = Instant::now() + Duration::from_secs(30);
+    let mut cache = on_disk(&layers);
+    loop {
+        thread::sleep(Duration::from_millis(500));
+        let now = on_disk(&layers);
+        if now == cache {
+            break;
+        }
+        assert!(
+            Instant::now() < by,
+            "what the machine read is kept, at last"
+        );
+        cache = now;
+    }
     assert!(cache > 0, "what the machine read is kept");
     // Room above the line under which the disk is tight, less than a step
     // of the copy: the room keeper has nothing to make.
