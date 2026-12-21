@@ -52,6 +52,10 @@ tempfile.workspace = true
 tracing-subscriber.workspace = true
 virtax-program = { workspace = true, features = ["testing"] }
 virtax-images = { workspace = true, features = ["testing"] }
+virtax-storage = { workspace = true, features = ["testing"] }
+vhost.workspace = true
+vm-memory.workspace = true
+vmm-sys-util.workspace = true
 
 [lints]
 workspace = true

@@ -449,6 +449,7 @@ mod stopping;
 mod straight;
 mod switch;
 mod taken_up;
+mod two_workers;
 mod waits;
 mod way;
 
@@ -1826,6 +1827,9 @@ struct FakeProcesses {
     taps: Arc<Mutex<BTreeSet<String>>>,
     /// How many taps it was asked to make.
     taps_made: Arc<std::sync::atomic::AtomicUsize>,
+    /// How each of its vmms says its machine is built, as a vmm that can
+    /// hand its machine over straight does; none says when none.
+    says_built: Option<vmm::AsBuilt>,
 }
 
 impl FakeProcesses {
@@ -1951,6 +1955,7 @@ impl Processes for FakeProcesses {
             self.assets.clone(),
             self.prepared_unsaid.clone(),
         );
+        vmm.0.lock().unwrap().built.clone_from(&self.says_built);
         self.running
             .lock()
             .unwrap()

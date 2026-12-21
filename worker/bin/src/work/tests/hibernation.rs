@@ -26,7 +26,7 @@ mod order;
 mod store;
 use crate::real::{Fitted, Real};
 
-const PATIENCE: Duration = Duration::from_secs(60);
+pub(super) const PATIENCE: Duration = Duration::from_secs(60);
 const PAGE: usize = 4096;
 const POOL: u64 = 16 << 30;
 const SMALL: u64 = 64 << 20;
@@ -108,7 +108,7 @@ struct Kept {
 /// frozen layer holds known pages, a save reads them, and a bring is checked
 /// against them as it is written and once it is finished.
 #[derive(Clone, Default)]
-struct Memories {
+pub(super) struct Memories {
     kept: Arc<Mutex<Kept>>,
     holding_saves: Arc<AtomicBool>,
     saves_begun: Arc<AtomicUsize>,
@@ -543,10 +543,10 @@ impl StorageLink for Between {
 /// The worker's program: its work loop and the link, in a runtime of their
 /// own, so that stopping it ends every task it had, as the end of its process
 /// does. The vmms and the storage server are not in it.
-struct Running {
-    stop: CancellationToken,
-    working: tokio::task::JoinHandle<anyhow::Result<()>>,
-    runtime: tokio::runtime::Runtime,
+pub(super) struct Running {
+    pub(super) stop: CancellationToken,
+    pub(super) working: tokio::task::JoinHandle<anyhow::Result<()>>,
+    pub(super) runtime: tokio::runtime::Runtime,
 }
 
 /// A cluster of one control node and this worker, with the storage server.
@@ -568,14 +568,18 @@ struct Staged {
 
 /// The storage server, as its own program: stopped and started again apart
 /// from the worker.
-struct Serving {
-    stop: CancellationToken,
-    served: tokio::task::JoinHandle<Result<(), virtax_storage::Error>>,
+pub(super) struct Serving {
+    pub(super) stop: CancellationToken,
+    pub(super) served: tokio::task::JoinHandle<Result<(), virtax_storage::Error>>,
 }
 
 /// Serves the storage server of `directory`'s storage.toml, until `stop` or
 /// its own stop.
-fn serve_storage(directory: &Path, memories: &Memories, stop: &CancellationToken) -> Serving {
+pub(super) fn serve_storage(
+    directory: &Path,
+    memories: &Memories,
+    stop: &CancellationToken,
+) -> Serving {
     std::fs::create_dir_all(directory.join("local")).unwrap();
     let stop = stop.child_token();
     let (config, module, sockets) = (
@@ -595,7 +599,7 @@ fn serve_storage(directory: &Path, memories: &Memories, stop: &CancellationToken
 
 /// What this file's tests log, to their own output and only while each runs:
 /// made once, so that every callsite is registered with it.
-fn logs() -> &'static tracing::Dispatch {
+pub(super) fn logs() -> &'static tracing::Dispatch {
     static LOGS: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
     LOGS.get_or_init(|| {
         tracing::Dispatch::new(
@@ -612,7 +616,12 @@ fn logs() -> &'static tracing::Dispatch {
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-fn serve_cluster(cluster: &Nodes, at: Ipv4Addr, control: bool, stop: &CancellationToken) {
+pub(super) fn serve_cluster(
+    cluster: &Nodes,
+    at: Ipv4Addr,
+    control: bool,
+    stop: &CancellationToken,
+) {
     tokio::spawn(virtax_program::serve_tcp(
         tonic::transport::Server::builder().add_service(cluster.replica()),
         SocketAddr::new(IpAddr::V4(at), ports::REPLICA),
@@ -631,7 +640,7 @@ fn worker_says(machine: &str) -> Option<String> {
     crate::waiting::reason(&MachineId::from(machine), crate::waiting::Source::Worker)
 }
 
-fn change(change: cluster::change::Change) -> cluster::Change {
+pub(super) fn change(change: cluster::change::Change) -> cluster::Change {
     cluster::Change {
         change: Some(change),
     }
