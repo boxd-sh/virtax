@@ -330,13 +330,6 @@ message TellPinned {
   uint64 lacks = 3;
 }
 
-// The segments of an OrderDelete whose deletes have ended: every request of
-// them has been answered or given up, and what may still land is refused by
-// its condition (each piece is deleted only on the tag it had when the order
-// began, so the store refuses it once another worker wrote there; the probe
-// at start demands that the store keeps that condition). Told once each
-// order's thread is done, whatever it deleted; a worker holds the segments as
-// in use until it hears this.
 // The segments of the orders to delete this storage server is still
 // carrying out, told first on every conversation (none: an empty list): a
 // worker whose program started again holds them, granting none, until each
@@ -345,6 +338,13 @@ message TellDeleting {
   repeated Segment segments = 1;
 }
 
+// The segments of an OrderDelete whose deletes have ended: every request of
+// them has been answered or given up, and what may still land is refused by
+// its condition (each piece is deleted only on the tag it had when the order
+// began, so the store refuses it once another worker wrote there; the probe
+// at start demands that the store keeps that condition). Told once each
+// order's thread is done, whatever it deleted; a worker holds the segments as
+// in use until it hears this.
 message TellDeleted {
   repeated Segment segments = 1;
 }

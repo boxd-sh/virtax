@@ -818,6 +818,16 @@ impl Hearing {
         }
     }
 
+    /// The segments the storage server told it is still deleting and this
+    /// worker's deletes have not taken yet, left where they are: what a
+    /// publish of the places held for deletes adds, so as not to wipe them.
+    pub fn deleting_untaken(&self) -> Vec<(PoolVolumeName, u64)> {
+        self.deleting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// The segments the storage server told it is still deleting since this
     /// was last asked.
     pub fn take_deleting(&self) -> Vec<(PoolVolumeName, u64)> {
@@ -1733,20 +1743,22 @@ async fn hear<C: Cluster>(
                         segments = ?segments,
                         "the storage server is still deleting these: held, granted to no one, until each is told deleted"
                     );
-                    {
-                        let mut held = heard
-                            .held_for_deletes
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        for (on, at) in &segments {
-                            held.insert(on.clone(), *at);
-                        }
+                    // The held set, then the list, both held together, in the
+                    // order a publish of the held set takes them: the two
+                    // never disagree to one that reads them both.
+                    let mut held = heard
+                        .held_for_deletes
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    for (on, at) in &segments {
+                        held.insert(on.clone(), *at);
                     }
                     heard
                         .deleting
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .extend(segments);
+                    drop(held);
                 }
                 T::Deleted(deleted) => {
                     let segments: Vec<(PoolVolumeName, u64)> = deleted

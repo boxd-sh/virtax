@@ -554,6 +554,12 @@ impl Link {
         }
     }
 
+    /// Whether anything is still being deleted here, for a test.
+    #[cfg(test)]
+    pub fn is_deleting(&self) -> bool {
+        !self.state().said.deleting.is_empty()
+    }
+
     /// Says again to the worker listening what is still being deleted here,
     /// if anything: while an order runs, so the worker holds it on.
     pub fn still_deleting(&self) {
