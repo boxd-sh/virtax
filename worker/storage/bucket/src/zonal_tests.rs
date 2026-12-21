@@ -1941,3 +1941,64 @@ fn a_failure_says_at_most_the_start_of_a_long_message() {
         words.chars().count()
     );
 }
+
+/// A move this client did not take (its key's moves spent) sets no gate on
+/// its key and counts no slow-down: the call ends Throttled at once where
+/// the move could not go before its deadline, or its next try waits to the
+/// move's own time; an append of the same key meanwhile goes at once.
+#[test]
+fn a_move_not_taken_holds_back_no_other_call_of_its_key() {
+    let rig = rig();
+    let zonal = client_with(
+        &rig,
+        Settings {
+            first_back_off: Duration::from_secs(1),
+            ..Settings::default()
+        },
+    );
+    let tag = first_written(&zonal, "p/a", 1, Shape::Grows);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    let spent = |at| async move { Err::<(), Status>(super::moves_spent("p/a", at)) };
+    runtime.block_on(async {
+        let asked = Instant::now();
+        let mut tries = Tries::of_key(&zonal.inner, asked + Duration::from_millis(300), "p/a");
+        assert!(tries.token().is_ok());
+        let ended = tries.ask(spent(asked + Duration::from_secs(1))).await;
+        assert!(matches!(
+            ended,
+            Some(Err(Ended::Failed(Failure::Throttled)))
+        ));
+        assert!(asked.elapsed() < Duration::from_millis(100), "at once");
+        let asked = Instant::now();
+        let mut tries = Tries::of_key(&zonal.inner, asked + Duration::from_secs(2), "p/a");
+        assert!(tries.token().is_ok());
+        let again = tries.ask(spent(asked + Duration::from_millis(300))).await;
+        assert!(again.is_none(), "asked again");
+        let waited = asked.elapsed();
+        assert!(
+            waited >= Duration::from_millis(280) && waited < Duration::from_millis(500),
+            "{waited:?}"
+        );
+    });
+    assert!(
+        zonal
+            .inner
+            .slowed_keys
+            .lock()
+            .expect("keys")
+            .get("p/a")
+            .is_none(),
+        "no gate"
+    );
+    assert_eq!(zonal.retried().map(|retried| retried.slowed), Some(0));
+    let asked = Instant::now();
+    grow(&zonal, "p/a", &tag, &pattern(2, 4096), Tried::First).expect("appended");
+    assert!(
+        asked.elapsed() < Duration::from_millis(300),
+        "{:?}",
+        asked.elapsed()
+    );
+}

@@ -491,6 +491,18 @@ impl<'a> Tries<'a> {
             }
             return None;
         }
+        // A move this client did not take, its key's moves spent: no gate
+        // set and no slow-down counted, as the store refused nothing. The
+        // next try waits to the move's own time where that is before the
+        // deadline; otherwise the call ends at once.
+        if let Some(at) = moves_spent_until(&status) {
+            self.last = Failure::Throttled;
+            if at >= self.by {
+                return Some(Err(Ended::Failed(self.ending())));
+            }
+            tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await;
+            return None;
+        }
         let Some(failure) = again(&status) else {
             return Some(Err(Ended::Said(status)));
         };
@@ -537,6 +549,38 @@ impl<'a> Tries<'a> {
         self.back_off = (self.back_off * 2).min(self.inner.settings.most_back_off);
         None
     }
+}
+
+/// The metadata a move this client did not take carries: in how many
+/// milliseconds the key's next move could go.
+const MOVES_SPENT: &str = "x-virtax-moves-spent-for-ms";
+
+/// A key's moves spent past a try's end, said by this client, not the store:
+/// a status the tries tell from the store's own RESOURCE_EXHAUSTED.
+fn moves_spent(key: &str, at: Instant) -> Status {
+    let mut metadata = tonic::metadata::MetadataMap::new();
+    let ms = at.saturating_duration_since(Instant::now()).as_millis();
+    if let Ok(value) = ms.to_string().parse() {
+        metadata.insert(MOVES_SPENT, value);
+    }
+    Status::with_metadata(
+        Code::ResourceExhausted,
+        format!("{key}: its moves are spent past this try's end"),
+        metadata,
+    )
+}
+
+/// When a key's next move could go, where `status` says this client did not
+/// take one.
+fn moves_spent_until(status: &Status) -> Option<Instant> {
+    let ms: u64 = status
+        .metadata()
+        .get(MOVES_SPENT)?
+        .to_str()
+        .ok()?
+        .parse()
+        .ok()?;
+    Some(Instant::now() + Duration::from_millis(ms))
 }
 
 /// A random share of `most`.
