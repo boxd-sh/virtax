@@ -426,6 +426,27 @@ fn retry_delay(status: &Status) -> Option<Duration> {
     )
 }
 
+/// A connection to `config`'s endpoint as this client makes it (HTTP/2,
+/// kept alive, over its TLS), for a tool that asks the store directly: made
+/// at its first call, on the runtime of the caller.
+///
+/// # Errors
+///
+/// When the endpoint cannot be named.
+pub fn channel(config: &Config) -> Result<tonic::transport::Channel, std::io::Error> {
+    Ok(lanes::Connect::new(config)?.channel())
+}
+
+/// The routing parameter this client sends with every call of `bucket`
+/// (its name alone): `bucket=projects%2F_%2Fbuckets%2FNAME`.
+#[must_use]
+pub fn routing(bucket: &str) -> String {
+    format!(
+        "bucket={}",
+        encoded(&format!("projects/_/buckets/{bucket}"))
+    )
+}
+
 /// `value` percent-encoded as a routing parameter's value, as Google's own
 /// clients send it: all but letters, digits and `-._~`.
 fn encoded(value: &str) -> String {
