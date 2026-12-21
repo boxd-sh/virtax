@@ -8232,9 +8232,6 @@ fn on_a_memory_bucket() -> Place {
         TestBucket::Memory(Arc::new(virtax_storage::bucket::MemoryObjects::default())),
         settings,
     ));
-    // The tally was made of the bucket the suite runs on: these tests' own
-    // bucket is not that one.
-    place.tally = None;
     place
 }
 
