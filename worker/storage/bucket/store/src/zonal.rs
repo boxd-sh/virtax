@@ -94,6 +94,11 @@ pub struct Switches {
     /// The streams one connection carries at once, the rest waiting without
     /// a word, as about 100 were seen to [T6]; taken when it is served.
     pub streams: Option<u32>,
+    /// A read stream describes its object with no checksums, as no trial
+    /// has seen it do.
+    pub bare_descriptions: bool,
+    /// The next move's answer is cut: the move done first, or not.
+    pub move_cut: Option<bool>,
 }
 
 impl Default for Switches {
@@ -109,6 +114,8 @@ impl Default for Switches {
             location_type: String::from("zone"),
             moves: 8,
             streams: None,
+            bare_descriptions: false,
+            move_cut: None,
         }
     }
 }
@@ -947,11 +954,15 @@ impl Storage for Zonal {
             kept
         };
         let ranges = self.ranges(&key, kept.generation, &first.read_ranges)?;
+        let mut described = resource(&key, &kept);
+        if locked(&self.state).switches.bare_descriptions {
+            described.checksums = None;
+        }
         let (sent, answers) = mpsc::channel(64);
         let _ = sent
             .send(Ok(storage::BidiReadObjectResponse {
                 object_data_ranges: ranges,
-                metadata: Some(resource(&key, &kept)),
+                metadata: Some(described),
                 read_handle: None,
             }))
             .await;
@@ -1107,6 +1118,10 @@ impl Storage for Zonal {
             }
             return Err(preconditions());
         }
+        let cut = state.switches.move_cut.take();
+        if cut == Some(false) {
+            return Err(Status::unavailable("The stand-in cut the move before it."));
+        }
         state.mutate(Counted::Move(to.clone()))?;
         let mut moved = state.objects.remove(&from).ok_or_else(|| no_such(&from))?;
         state.generation += 1;
@@ -1117,6 +1132,9 @@ impl Storage for Zonal {
         let (generation, size) = (moved.kept.generation, moved.kept.data.len());
         state.objects.insert(to.clone(), moved);
         state.landed(&to, "move", generation, size);
+        if cut == Some(true) {
+            return Err(Status::unavailable("The stand-in cut the move's answer."));
+        }
         Ok(Response::new(answer))
     }
 
