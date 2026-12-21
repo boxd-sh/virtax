@@ -15,6 +15,7 @@ mod layout;
 mod memory;
 mod objects;
 mod open;
+mod open_gcs;
 mod pool;
 mod probe;
 mod remote;
@@ -38,6 +39,7 @@ pub use objects::{
     Condition, DeleteAnswer, ETag, Failure, Objects, Read, ReadAnswer, Shape, Tried, WriteAnswer,
 };
 pub use open::{Source, open, service};
+pub use open_gcs::{GcsSource, Reach, gcs_at_risk, open_gcs, open_gcs_at};
 pub use pool::{
     BucketError, BucketPool, HEADER, Holding, Holds, LAYOUT, PIECE, ReadDone, Settings, object_of,
     of_layout,

@@ -85,6 +85,9 @@ pub enum PoolSource {
     },
     /// A bucket of an S3-compatible store, or the part of it under `prefix`.
     Bucket(virtax_bucket::Source),
+    /// A zonal bucket of Google Cloud Storage, or the part of it under
+    /// `prefix`, reached under the host's own service account.
+    Gcs(virtax_bucket::GcsSource),
 }
 
 /// How long a storage server told to stop pushes before it stops, unless
@@ -156,6 +159,19 @@ enum WrittenPool {
         size: u64,
         key: Option<WrittenKey>,
     },
+    Gcs {
+        store: WrittenStore,
+        bucket: String,
+        prefix: String,
+        size: u64,
+    },
+}
+
+/// The store a bucket pool volume names, where it names one.
+#[derive(Deserialize)]
+enum WrittenStore {
+    #[serde(rename = "gcs")]
+    Gcs,
 }
 
 #[derive(Deserialize)]
@@ -168,11 +184,23 @@ struct WrittenKey {
 /// Refuses two bucket pool volumes whose objects would meet: on one bucket
 /// of one store, with the same prefix, or one prefix inside the other.
 fn refuse_shared_prefixes(pools: &BTreeMap<String, PoolSource>) -> Result<(), ConfigError> {
-    let buckets: Vec<(&String, &virtax_bucket::Source)> = pools
+    // Each bucket volume as its store, bucket and prefix.
+    let buckets: Vec<(&String, (&str, &str, &str))> = pools
         .iter()
         .filter_map(|(name, pool)| match pool {
-            PoolSource::Bucket(source) => Some((name, source)),
-            _ => None,
+            PoolSource::Bucket(source) => Some((
+                name,
+                (
+                    source.endpoint.as_str(),
+                    source.bucket.as_str(),
+                    source.prefix.as_str(),
+                ),
+            )),
+            PoolSource::Gcs(source) => Some((
+                name,
+                ("gcs", source.bucket.as_str(), source.prefix.as_str()),
+            )),
+            PoolSource::File { .. } | PoolSource::Namespace { .. } => None,
         })
         .collect();
     let inside = |outer: &str, inner: &str| {
@@ -182,14 +210,14 @@ fn refuse_shared_prefixes(pools: &BTreeMap<String, PoolSource>) -> Result<(), Co
     };
     for (at, (name, one)) in buckets.iter().enumerate() {
         for (other, two) in &buckets[at + 1..] {
-            let same_bucket = one.endpoint == two.endpoint && one.bucket == two.bucket;
-            if same_bucket && (inside(&one.prefix, &two.prefix) || inside(&two.prefix, &one.prefix))
-            {
+            let ((one_store, one_bucket, one_prefix), (two_store, two_bucket, two_prefix)) =
+                (one, two);
+            let same_bucket = one_store == two_store && one_bucket == two_bucket;
+            if same_bucket && (inside(one_prefix, two_prefix) || inside(two_prefix, one_prefix)) {
                 return Err(ConfigError::Bucket(
                     (*name).clone(),
                     format!(
-                        "its prefix {:?} meets pool volume {other}'s {:?} in the same bucket: each needs a prefix of its own",
-                        one.prefix, two.prefix
+                        "its prefix {one_prefix:?} meets pool volume {other}'s {two_prefix:?} in the same bucket: each needs a prefix of its own"
                     ),
                 ));
             }
@@ -275,6 +303,24 @@ impl Config {
                                 id: key.id,
                                 secret: key.secret,
                             }),
+                        })
+                    }
+                    WrittenPool::Gcs {
+                        store: WrittenStore::Gcs,
+                        bucket,
+                        prefix,
+                        size,
+                    } => {
+                        if bucket.is_empty() || prefix.is_empty() || size == 0 {
+                            return Err(ConfigError::Bucket(
+                                name.clone(),
+                                String::from("it needs a bucket, a prefix of its own and a size"),
+                            ));
+                        }
+                        PoolSource::Gcs(virtax_bucket::GcsSource {
+                            bucket,
+                            prefix,
+                            size,
                         })
                     }
                     WrittenPool::Namespace { nguid } => PoolSource::Namespace {
@@ -477,6 +523,63 @@ mod tests {
             Config::parse(&text("", "http://store.example")),
             Err(Parsed::Config(ConfigError::Bucket(..)))
         ));
+    }
+
+    /// A pool volume on a zonal bucket of Google Cloud Storage names its
+    /// store, its bucket, its prefix and its size, and nothing more; one
+    /// missing a part, or naming another store, is refused.
+    #[test]
+    fn a_zonal_bucket_pool_names_its_store_bucket_prefix_and_size() {
+        let text = |pool: &str| format!("node = \"w\"\nlocal = \"/l\"\n\n[pools.g]\n{pool}");
+        let read = Config::parse(&text(
+            "store = \"gcs\"\nbucket = \"pool-a\"\nprefix = \"cluster/g\"\nsize = 1099511627776\n",
+        ))
+        .unwrap_or_else(|_| panic!("valid"));
+        assert_eq!(
+            read.pools["g"],
+            PoolSource::Gcs(virtax_bucket::GcsSource {
+                bucket: String::from("pool-a"),
+                prefix: String::from("cluster/g"),
+                size: 1_099_511_627_776,
+            })
+        );
+        assert!(matches!(
+            Config::parse(&text(
+                "store = \"gcs\"\nbucket = \"pool-a\"\nprefix = \"\"\nsize = 1099511627776\n"
+            )),
+            Err(Parsed::Config(ConfigError::Bucket(..)))
+        ));
+        for unread in [
+            "store = \"gcs\"\nbucket = \"pool-a\"\nprefix = \"cluster/g\"\nsize = 1099511627776\nregion = \"r\"\n",
+            "store = \"gcs\"\nbucket = \"pool-a\"\nprefix = \"cluster/g\"\nsize = 1099511627776\nendpoint = \"https://storage.googleapis.com\"\n",
+            "store = \"azure\"\nbucket = \"pool-a\"\nprefix = \"cluster/g\"\nsize = 1099511627776\n",
+        ] {
+            assert!(Config::parse(&text(unread)).is_err(), "{unread}");
+        }
+    }
+
+    /// Two zonal pool volumes on one bucket whose prefixes meet are refused;
+    /// an S3 bucket of the same name is another store's.
+    #[test]
+    fn zonal_bucket_pools_whose_prefixes_meet_are_refused() {
+        let gcs = |name: &str, prefix: &str| {
+            format!(
+                "[pools.{name}]\nstore = \"gcs\"\nbucket = \"bk\"\nprefix = \"{prefix}\"\nsize = 1099511627776\n"
+            )
+        };
+        let s3 = |name: &str, prefix: &str| {
+            format!(
+                "[pools.{name}]\nendpoint = \"https://store.example\"\nbucket = \"bk\"\nprefix = \"{prefix}\"\nregion = \"r\"\nsize = 1099511627776\n"
+            )
+        };
+        let parse =
+            |pools: String| Config::parse(&format!("node = \"w\"\nlocal = \"/l\"\n\n{pools}"));
+        assert!(matches!(
+            parse(format!("{}{}", gcs("a", "c/x"), gcs("b", "c/x/y"))),
+            Err(Parsed::Config(ConfigError::Bucket(..)))
+        ));
+        assert!(parse(format!("{}{}", gcs("a", "c/x"), gcs("b", "c/y"))).is_ok());
+        assert!(parse(format!("{}{}", gcs("a", "c/x"), s3("b", "c/x"))).is_ok());
     }
 
     /// Two bucket pool volumes on one bucket with the same prefix, or one

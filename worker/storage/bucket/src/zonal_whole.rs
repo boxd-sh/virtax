@@ -33,8 +33,11 @@ use crate::objects::{ETag, Failure, Shape, Tried};
 
 /// The scratch object a whole write over `key` is written to first.
 pub(super) fn scratch(key: &str) -> String {
-    format!("{key}.scratch")
+    format!("{key}{SCRATCH}")
 }
+
+/// What a scratch object's key ends in.
+pub(super) const SCRATCH: &str = ".scratch";
 
 /// What is done on G once the writing is settled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,7 +125,7 @@ impl Inner {
 
     /// Creates `key` on generation `on` with `content` in `shape`: a Grows
     /// keeps its stream.
-    async fn create_on(
+    pub(super) async fn create_on(
         &self,
         key: &str,
         on: Option<i64>,
@@ -403,6 +406,40 @@ impl super::Zonal {
             }
             .await;
             done(inner.answered(&key, Some(tag.generation), written, &progress));
+        });
+    }
+}
+
+impl super::Zonal {
+    /// Writes `data` as `key` over whatever is there, by a create with no
+    /// condition: what the probe asks of a store, an object written and
+    /// written again, and never a pool. Asked again after a cut, it is
+    /// created again, over whatever the cut try left.
+    pub(super) fn write_over_anything(
+        &self,
+        key: &str,
+        data: bytes::Bytes,
+        shape: Shape,
+        by: Instant,
+        done: Box<dyn FnOnce(Result<ETag, Failure>) + Send>,
+    ) {
+        let key = key.to_owned();
+        self.spawn(move |inner| async move {
+            let mut progress = Progress::default();
+            let written = async {
+                let mut tries = Tries::of_key(&inner, by, &key);
+                loop {
+                    let token = tries.token()?;
+                    inner.writes.drop_stream(&key);
+                    let asked = inner.create_on(&key, None, &data, shape, token.as_deref());
+                    if let Some(answer) = tries.ask(asked).await {
+                        return answer;
+                    }
+                    progress.unsure = true;
+                }
+            }
+            .await;
+            done(inner.answered(&key, None, written, &progress));
         });
     }
 }
