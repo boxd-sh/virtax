@@ -510,14 +510,9 @@ impl StoragePoolSpec {
                 bucket,
                 prefix,
                 region,
-                store,
                 ..
             } => Some(BucketSaid {
-                store: if store.as_deref() == Some(GCS_STORE) {
-                    GCS_STORE
-                } else {
-                    BUCKET_STORE
-                },
+                store: BUCKET_STORE,
                 bucket,
                 prefix: prefix.trim_end_matches('/'),
                 endpoint: Some(endpoint),
@@ -1118,6 +1113,24 @@ fn check_store(node: &str, pool_name: &str, pool: &StoragePoolSpec) -> Result<()
         StoragePoolSpec::Bucket {
             store: Some(store), ..
         } if store != BUCKET_STORE => Err(unknown(store)),
+        StoragePoolSpec::GcsBucket {
+            store,
+            endpoint,
+            region,
+            ..
+        } if store == BUCKET_STORE => {
+            let lacks: Vec<&str> = [
+                ("endpoint", endpoint.is_none()),
+                ("region", region.is_none()),
+            ]
+            .into_iter()
+            .filter_map(|(what, lacking)| lacking.then_some(what))
+            .collect();
+            bail!(
+                "worker '{node}' storage.pools.{pool_name} is a bucket of an S3-compatible store (store = \"{BUCKET_STORE}\") and gives no {}: an S3 volume names its endpoint, bucket, prefix, region and size",
+                lacks.join(" and no ")
+            )
+        }
         StoragePoolSpec::GcsBucket { store, .. } if store != GCS_STORE => Err(unknown(store)),
         StoragePoolSpec::GcsBucket {
             endpoint,

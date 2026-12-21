@@ -565,3 +565,31 @@ fn the_dry_run_says_a_gcs_volume_s_store_bucket_and_prefix() {
         ["  pool data: store = \"gcs\", bucket b, prefix cluster/data"]
     );
 }
+
+/// An S3 volume that says store = "s3" and lacks its endpoint or its region is told what it lacks, never that "s3"
+/// is no store.
+#[test]
+fn an_s3_volume_naming_its_store_and_lacking_its_endpoint_or_region_is_told_what_it_lacks() {
+    let named =
+        bucket("data", "b", "p", false).replacen("\nbucket = ", "\nstore = \"s3\"\nbucket = ", 1);
+    let said = |pools: String| {
+        parsed(&format!("{CONTROL}{}", worker("worker-0", 2, &pools)))
+            .expect_err("lacking")
+            .to_string()
+    };
+    let without = |key: &str| {
+        named
+            .lines()
+            .filter(|line| !line.starts_with(&format!("{key} = ")))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert_eq!(
+        said(without("region")),
+        "worker 'worker-0' storage.pools.data is a bucket of an S3-compatible store (store = \"s3\") and gives no region: an S3 volume names its endpoint, bucket, prefix, region and size"
+    );
+    assert_eq!(
+        said(without("endpoint")),
+        "worker 'worker-0' storage.pools.data is a bucket of an S3-compatible store (store = \"s3\") and gives no endpoint: an S3 volume names its endpoint, bucket, prefix, region and size"
+    );
+}
