@@ -446,16 +446,7 @@ fn bucket_for(size: u64, segment: u64) -> Option<(TestBucket, virtax_storage::bu
         .ok()
         .and_then(|ms| ms.parse().ok())
         .map_or(Duration::ZERO, Duration::from_millis);
-    let mut settings = virtax_storage::bucket::Settings::new("test/pool-a", size, segment);
-    settings.piece = (segment / 4).max(4096);
-    // A store broken on purpose fails what waits on it soon, as a file pool
-    // broken on purpose does at once.
-    settings.request = Duration::from_secs(5);
-    settings.patience = Duration::from_secs(2);
-    // A save flushes as often as on a disk, so that the suite's saves that
-    // fail and carry on find what they flushed (a bucket's own 256 MiB is
-    // the pool's tests' and the bench's).
-    settings.writes_in_flight = 64 << 20;
+    let settings = suite_settings(size, segment);
     let bucket = match pool.as_deref() {
         Ok("bucket") => {
             let objects = match std::env::var_os("VIRTAX_TEST_BUCKET_APPENDS") {
@@ -477,6 +468,21 @@ fn bucket_for(size: u64, segment: u64) -> Option<(TestBucket, virtax_storage::bu
         _ => return None,
     };
     Some((bucket, settings))
+}
+
+/// The settings of the pool volume a place's workers have of its bucket.
+fn suite_settings(size: u64, segment: u64) -> virtax_storage::bucket::Settings {
+    let mut settings = virtax_storage::bucket::Settings::new("test/pool-a", size, segment);
+    settings.piece = (segment / 4).max(4096);
+    // A store broken on purpose fails what waits on it soon, as a file pool
+    // broken on purpose does at once.
+    settings.request = Duration::from_secs(5);
+    settings.patience = Duration::from_secs(2);
+    // A save flushes as often as on a disk, so that the suite's saves that
+    // fail and carry on find what they flushed (a bucket's own 256 MiB is
+    // the pool's tests' and the bench's).
+    settings.writes_in_flight = 64 << 20;
+    settings
 }
 
 /// The bucket of a place's workers: held in memory, or with
@@ -751,6 +757,19 @@ impl Place {
 
     fn small() -> Self {
         Self::new(512 * MIB, 4 * MIB, 2 * MIB)
+    }
+
+    /// As [`Place::small`], its pool on the zonal client over the zonal
+    /// stand-in whatever `VIRTAX_TEST_POOL` says: for the tests of what the
+    /// zonal store itself does.
+    fn small_on_zonal() -> Self {
+        let mut place = Self::small();
+        place.bucket = Some((
+            TestBucket::zonal(),
+            suite_settings(512 * MIB, place.segment),
+        ));
+        place.tally = None;
+        place
     }
 
     fn worker(&self, node: &str) -> Arc<Engine> {
@@ -4818,6 +4837,9 @@ mod pin;
 
 #[path = "engine/follow.rs"]
 mod follow;
+
+#[path = "engine/zonal_store.rs"]
+mod zonal_store;
 
 #[path = "engine/warm_ahead.rs"]
 mod warm_ahead;
