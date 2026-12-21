@@ -134,7 +134,7 @@ export function PointSheet({ id }: { id: PointId }) {
                 ),
                 Kind: (one) => one.shape.kind,
                 Architecture: (one) => needed(one),
-                "Interrupt controller": (one) => one.needs?.interruptController,
+                ...(shown?.needs?.interruptController !== undefined ? { "Interrupt controller": (one: Point) => one.needs?.interruptController } : {}),
                 Processors: (one) => one.shape.cpus,
                 Memory: (one) => <ByteCount of={one.shape.memory} />,
                 Pinned: (one) => pinnedOn(one.pinned),
