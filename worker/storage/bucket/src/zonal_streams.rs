@@ -8,7 +8,9 @@
 //!   Otherwise a read stream must give exactly the tag first (R5), then an open
 //!   by G, its size and crc compared, and the write at s.
 //! - No more than 512 KiB goes unflushed: each message is flushed (R6). A
-//!   write is answered at a persisted size at least its end.
+//!   reader may see a message's bytes once it is flushed (the store shows
+//!   them 512 KiB at a time), before the write is answered; the write is
+//!   answered at a persisted size at its end.
 //! - A refusal of any kind on (key, G) marks it lost: no open of G after,
 //!   unless asked as held (R3).
 //! - A try cut, or asked again, is settled by reading back: what the store
@@ -74,6 +76,8 @@ pub(super) struct Writes {
     cut: Mutex<HashMap<String, Instant>>,
     /// Keys with a scratch object of this client's not moved onto them.
     scratches: Mutex<HashSet<String>>,
+    /// When each key was last moved onto.
+    moves: Mutex<HashMap<String, Instant>>,
     /// Keys a whole write was refused for as the engine's bug, said once.
     bugs: Mutex<HashSet<String>>,
 }
@@ -180,6 +184,23 @@ impl Writes {
 
     pub(super) fn drop_stream(&self, key: &str) {
         locked(&self.streams).remove(key);
+    }
+
+    /// When `key` may next be moved onto, `apart` after its last move; none
+    /// if it may now.
+    pub(super) fn next_move(&self, key: &str, apart: Duration) -> Option<Instant> {
+        locked(&self.moves)
+            .get(key)
+            .map(|last| *last + apart)
+            .filter(|next| *next > Instant::now())
+    }
+
+    /// `key` is being moved onto now.
+    pub(super) fn moving(&self, key: &str) {
+        let mut moves = locked(&self.moves);
+        let now = Instant::now();
+        moves.retain(|_, last| now.saturating_duration_since(*last) < Duration::from_secs(60));
+        moves.insert(key.to_owned(), now);
     }
 
     /// Whether this is the first time `key` met the engine's bug here.
@@ -674,7 +695,7 @@ impl super::Zonal {
         self.spawn(move |inner| async move {
             let mut progress = Progress::default();
             let written = async {
-                let mut tries = Tries::new(&inner, by);
+                let mut tries = Tries::of_key(&inner, by, &key);
                 loop {
                     let token = tries.token()?;
                     let asked = inner.create_try(&key, &data, shape, tried, token, &mut progress);
@@ -708,7 +729,7 @@ impl super::Zonal {
                 unsure: false,
             };
             let written = async {
-                let mut tries = Tries::new(&inner, by);
+                let mut tries = Tries::of_key(&inner, by, &key);
                 loop {
                     let token = tries.token()?;
                     let asked = inner.append_try(&key, tag, &data, tried, token, &mut progress);
