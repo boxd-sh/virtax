@@ -74,8 +74,14 @@ pub struct Switches {
     /// window, and the window: ten in ten seconds, as measured. None: no
     /// limit.
     pub mutations: Option<(u32, Duration)>,
-    /// Moves onto one key a window (seven or eight measured).
-    pub moves: u32,
+    /// Moves onto one key: so many at once, then so many a second (ten,
+    /// then two and a half, as measured on 21 December 2026), each refused
+    /// past that RESOURCE_EXHAUSTED with no RetryInfo. Held only where
+    /// `mutations` is.
+    pub moves: (u32, f64),
+    /// The next read streams, so many, are answered INTERNAL, as a read by
+    /// name was at about one move in four.
+    pub internal_reads: u32,
     /// A write stream's first message, and a read stream's, is redirected
     /// unless it carries [`ROUTE`], as one from outside the bucket's zone is.
     pub redirect: bool,
@@ -121,7 +127,8 @@ impl Default for Switches {
             unavailable: 0,
             token: None,
             location_type: String::from("zone"),
-            moves: 8,
+            moves: (10, 2.5),
+            internal_reads: 0,
             streams: None,
             bare_descriptions: false,
             move_cut: None,
@@ -190,6 +197,8 @@ struct State {
     streams: u64,
     /// For each thing counted, when its window began and how many in it.
     mutations: HashMap<Counted, (Duration, u32)>,
+    /// For each key moved onto, the moves it has left and when that was.
+    moved: HashMap<String, (f64, Duration)>,
     /// Streams answered INTERNAL at their next message.
     orphaned: std::collections::HashSet<u64>,
     asked: u64,
@@ -292,30 +301,30 @@ fn crc_mismatch(computed: u32, given: u32) -> Status {
     )
 }
 
-fn redirected(generation: Option<i64>) -> Status {
+/// A redirect as the store gave every one on 21 December 2026: a routing
+/// token alone, no handle, no generation, an open's by generation too.
+fn redirected() -> Status {
     let redirect = storage::BidiWriteObjectRedirectedError {
         routing_token: Some(ROUTE.to_owned()),
-        write_handle: Some(storage::BidiWriteHandle {
-            handle: b"stand-in-handle".to_vec(),
-        }),
-        generation,
+        write_handle: None,
+        generation: None,
     };
     let details = Detailed {
         code: Code::Aborted as i32,
-        message: String::from("Redirected."),
+        message: String::from(NOT_HERE),
         details: vec![prost_types::Any {
             type_url: REDIRECTED.to_owned(),
             value: redirect.encode_to_vec(),
         }],
     };
-    Status::with_details(Code::Aborted, "Redirected.", details.encode_to_vec().into())
+    Status::with_details(Code::Aborted, NOT_HERE, details.encode_to_vec().into())
 }
+
+const NOT_HERE: &str = "The object is not available from this location.";
 
 fn read_redirected() -> Status {
     let redirect = storage::BidiReadObjectRedirectedError {
-        read_handle: Some(storage::BidiReadHandle {
-            handle: b"stand-in-read-handle".to_vec(),
-        }),
+        read_handle: None,
         routing_token: Some(ROUTE.to_owned()),
     };
     let details = Detailed {
@@ -369,11 +378,28 @@ impl State {
         let Some((most, window)) = self.switches.mutations else {
             return Ok(());
         };
-        let most = match &what {
-            Counted::Move(_) => self.switches.moves,
-            _ => most,
-        };
         let now = self.now();
+        if let Counted::Move(key) = &what {
+            let (burst, rate) = self.switches.moves;
+            let (left, since) = self
+                .moved
+                .entry(key.clone())
+                .or_insert((f64::from(burst), now));
+            *left =
+                (*left + (now.saturating_sub(*since)).as_secs_f64() * rate).min(f64::from(burst));
+            *since = now;
+            if *left < 1.0 {
+                return Err(refused(
+                    Code::ResourceExhausted,
+                    format!(
+                        "The object bucket/{key} exceeded the rate limit for object mutation operations (create, update, and delete). Please reduce your request rate. See https://cloud.google.com/storage/docs/gcs429."
+                    ),
+                    None,
+                ));
+            }
+            *left -= 1.0;
+            return Ok(());
+        }
         let key = match &what {
             Counted::Create(key)
             | Counted::Delete(key)
@@ -419,7 +445,8 @@ impl State {
         )
     }
 
-    /// The token, and the shares refused.
+    /// The token, the routing header every request must carry, and the
+    /// shares refused.
     fn admit(&mut self, metadata: &MetadataMap, first: bool) -> Result<(), Status> {
         if let Some(token) = &self.switches.token {
             let given = metadata
@@ -430,6 +457,15 @@ impl State {
                     "Request had invalid authentication credentials.",
                 ));
             }
+        }
+        if metadata.get("x-goog-request-params").is_none() {
+            return Err(refused(
+                Code::InvalidArgument,
+                String::from(
+                    "An x-goog-request-params request metadata property must be provided for this request.",
+                ),
+                Some("GRPC_INVALID_X_GOOG_REQUEST_PARAMS"),
+            ));
         }
         if !first {
             return Ok(());
@@ -604,7 +640,7 @@ impl Zonal {
                     ));
                 }
                 if state.switches.redirect && !routed(metadata) {
-                    return Err(redirected(None));
+                    return Err(redirected());
                 }
                 let there = state.objects.get(&key).map(|object| object.kept.generation);
                 let holds = match (spec.if_generation_match, there) {
@@ -665,7 +701,7 @@ impl Zonal {
                 }
                 let routed = routed(metadata) || spec.routing_token.as_deref() == Some(ROUTE);
                 if state.switches.redirect && !routed {
-                    return Err(redirected(Some(spec.generation)));
+                    return Err(redirected());
                 }
                 let object = state
                     .objects
@@ -1020,6 +1056,12 @@ impl Storage for Zonal {
                 && spec.routing_token.as_deref() != Some(ROUTE)
             {
                 return Err(read_redirected());
+            }
+            if state.switches.internal_reads > 0 {
+                state.switches.internal_reads -= 1;
+                return Err(Status::internal(
+                    "We encountered an internal error. Please try again.",
+                ));
             }
             let kept = state
                 .objects

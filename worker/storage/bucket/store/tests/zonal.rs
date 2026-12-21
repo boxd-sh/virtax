@@ -7,6 +7,7 @@ use std::time::Duration;
 use prost::Message;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
+use tonic::codegen::InterceptedService;
 use tonic::transport::Channel;
 use tonic::{Code, Status, Streaming};
 use virtax_bucket::google::rpc::{ErrorInfo, Status as Detailed};
@@ -18,7 +19,24 @@ use virtax_bucket::google::storage::v2::{
 };
 use virtax_bucket_store::zonal::{BUCKET, Cut, ROUTE, Zonal};
 
-async fn served(zonal: &Zonal) -> StorageClient<Channel> {
+/// A client of the store's protocol that sends the routing header on every
+/// request that does not carry its own, as every client of the store does.
+type Client = StorageClient<InterceptedService<Channel, Params>>;
+type Params = fn(tonic::Request<()>) -> Result<tonic::Request<()>, Status>;
+
+fn params(mut request: tonic::Request<()>) -> Result<tonic::Request<()>, Status> {
+    if request.metadata().get("x-goog-request-params").is_none() {
+        let value = format!("bucket={BUCKET}")
+            .parse()
+            .map_err(|_| Status::internal("a header"))?;
+        request
+            .metadata_mut()
+            .insert("x-goog-request-params", value);
+    }
+    Ok(request)
+}
+
+async fn served(zonal: &Zonal) -> Client {
     let (at, task): (SocketAddr, _) = zonal.serve().await.expect("the stand-in serves");
     std::mem::forget(task);
     let channel = Channel::from_shared(format!("http://{at}"))
@@ -26,7 +44,7 @@ async fn served(zonal: &Zonal) -> StorageClient<Channel> {
         .connect()
         .await
         .expect("a connection");
-    StorageClient::new(channel)
+    StorageClient::with_interceptor(channel, params as Params)
 }
 
 fn reason(status: &Status) -> Option<String> {
@@ -53,7 +71,7 @@ fn data(content: &[u8]) -> Option<Data> {
 
 impl Writer {
     async fn begin(
-        client: &mut StorageClient<Channel>,
+        client: &mut Client,
         first: FirstMessage,
         routed: bool,
     ) -> Result<(Self, storage::Object), Status> {
@@ -82,7 +100,7 @@ impl Writer {
     }
 
     async fn create(
-        client: &mut StorageClient<Channel>,
+        client: &mut Client,
         key: &str,
         if_generation_match: Option<i64>,
     ) -> Result<(Self, storage::Object), Status> {
@@ -100,7 +118,7 @@ impl Writer {
     }
 
     async fn open(
-        client: &mut StorageClient<Channel>,
+        client: &mut Client,
         key: &str,
         generation: i64,
     ) -> Result<(Self, storage::Object), Status> {
@@ -194,7 +212,7 @@ impl Writer {
 
 /// The object's size and its bytes `[from, from + len)` by a new read stream.
 async fn read(
-    client: &mut StorageClient<Channel>,
+    client: &mut Client,
     key: &str,
     generation: i64,
     from: i64,
@@ -541,6 +559,12 @@ async fn a_first_open_is_redirected_and_taken_with_the_routing_token() {
         storage::BidiWriteObjectRedirectedError::decode(detail.details[0].value.as_slice())
             .expect("a redirect");
     assert_eq!(redirect.routing_token.as_deref(), Some(ROUTE));
+    // As the store gave every redirect: a token alone.
+    assert_eq!((redirect.write_handle, redirect.generation), (None, None));
+    assert_eq!(
+        redirected.message(),
+        "The object is not available from this location."
+    );
     let (_, made) = Writer::begin(&mut client, FirstMessage::WriteObjectSpec(spec), true)
         .await
         .expect("routed");
@@ -901,4 +925,114 @@ async fn a_unary_read_of_an_open_object_s_metadata_gives_size_0() {
         .await
         .expect("at the size");
     assert!(none.is_empty());
+}
+
+/// A request with no routing header is refused as the store refused each
+/// call of it on 21 December 2026, a read stream and a listing alike.
+#[tokio::test]
+async fn a_request_without_the_routing_header_is_refused_as_the_store_refuses_it() {
+    let zonal = Zonal::new();
+    let (at, task): (SocketAddr, _) = zonal.serve().await.expect("the stand-in serves");
+    std::mem::forget(task);
+    let channel = Channel::from_shared(format!("http://{at}"))
+        .expect("an address")
+        .connect()
+        .await
+        .expect("a connection");
+    let mut bare = StorageClient::new(channel);
+    let listed = bare
+        .list_objects(storage::ListObjectsRequest {
+            parent: BUCKET.to_owned(),
+            ..storage::ListObjectsRequest::default()
+        })
+        .await
+        .map(drop)
+        .expect_err("refused");
+    let first = BidiReadObjectRequest {
+        read_object_spec: Some(BidiReadObjectSpec {
+            bucket: BUCKET.to_owned(),
+            object: String::from("a"),
+            ..BidiReadObjectSpec::default()
+        }),
+        read_ranges: Vec::new(),
+    };
+    let read = bare
+        .bidi_read_object(tokio_stream::iter(vec![first]))
+        .await
+        .map(drop)
+        .expect_err("refused");
+    for status in [listed, read] {
+        assert_eq!(status.code(), Code::InvalidArgument);
+        assert_eq!(
+            reason(&status).as_deref(),
+            Some("GRPC_INVALID_X_GOOG_REQUEST_PARAMS")
+        );
+    }
+}
+
+/// Moves onto one key: ten at once, then two and a half a second, as
+/// measured; past that, refused with no RetryInfo, and nothing moved.
+#[tokio::test]
+async fn moves_onto_a_key_are_held_to_ten_at_once_then_two_and_a_half_a_second() {
+    let zonal = Zonal::new();
+    zonal.switch(|switches| switches.mutations = Some((1000, Duration::from_secs(10))));
+    let mut client = served(&zonal).await;
+    // The scratches made first, so that the moves come back to back.
+    let mut made = Vec::new();
+    for n in 0..12 {
+        let scratch = format!("scratch-{n}");
+        let (mut writer, object) = Writer::create(&mut client, &scratch, Some(0))
+            .await
+            .expect("made");
+        writer.append(0, &block(1)).await.expect("appended");
+        made.push((scratch, object.generation));
+    }
+    let moved = |n: usize| {
+        let mut client = client.clone();
+        let (scratch, generation) = made[n].clone();
+        async move {
+            client
+                .move_object(storage::MoveObjectRequest {
+                    bucket: BUCKET.to_owned(),
+                    source_object: scratch,
+                    destination_object: String::from("k"),
+                    if_source_generation_match: Some(generation),
+                    ..storage::MoveObjectRequest::default()
+                })
+                .await
+        }
+    };
+    for n in 0..10 {
+        moved(n).await.expect("within the first ten");
+    }
+    let refused = moved(10).await.map(drop).expect_err("the eleventh");
+    assert_eq!(refused.code(), Code::ResourceExhausted);
+    assert!(
+        Detailed::decode(refused.details()).map_or(true, |detail| detail.details.is_empty()),
+        "no RetryInfo"
+    );
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    moved(11).await.expect("one more after 0.4 s");
+}
+
+/// A read stream answered INTERNAL, as a read by name was at about one move
+/// in four: once, then read.
+#[tokio::test]
+async fn a_read_stream_may_be_answered_internal_once() {
+    let zonal = Zonal::new();
+    let mut client = served(&zonal).await;
+    let (mut writer, _) = Writer::create(&mut client, "a", Some(0))
+        .await
+        .expect("made");
+    writer.append(0, &block(1)).await.expect("appended");
+    zonal.switch(|switches| switches.internal_reads = 1);
+    let failed = read(&mut client, "a", 0, 0, 4096)
+        .await
+        .map(drop)
+        .expect_err("internal");
+    assert_eq!(failed.code(), Code::Internal);
+    assert_eq!(
+        read(&mut client, "a", 0, 0, 4096).await.expect("read").1,
+        block(1)
+    );
 }
