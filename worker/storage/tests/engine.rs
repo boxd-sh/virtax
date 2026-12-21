@@ -1106,17 +1106,23 @@ impl PoolIo for WritesHeld {
         len: u64,
         life: u64,
     ) -> Result<Option<virtax_storage::engine::LetGo>, virtax_storage::engine::PoolFailure> {
+        // Only the test's own retry, never a tell's of another layer: those
+        // hand kept give-backs back too, and pausing one would hold it. It
+        // pauses before the hold is looked at, so that it may be paused while
+        // the put is on its way and go on once it has landed.
+        if thread::current().name() == Some("the-retry")
+            && self.give_back_pause.swap(false, Ordering::SeqCst)
+        {
+            self.give_back_paused.store(true, Ordering::SeqCst);
+            while !self.give_back_resumed.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
         {
             let mut held = self.held_give_backs.lock().expect("held give-backs");
             if held.contains(&at) || self.give_backs_held.load(Ordering::SeqCst) {
                 held.insert(at);
                 return Ok(Some(virtax_storage::engine::LetGo::NotYet));
-            }
-        }
-        if self.give_back_pause.swap(false, Ordering::SeqCst) {
-            self.give_back_paused.store(true, Ordering::SeqCst);
-            while !self.give_back_resumed.load(Ordering::SeqCst) {
-                thread::sleep(Duration::from_millis(5));
             }
         }
         self.pool.give_back_in(at, len, life)
@@ -8511,13 +8517,15 @@ fn a_kept_give_back_tried_after_its_place_was_granted_again_lets_go_of_nothing_o
         .put("w", size, &[], Some("w-0"), Some("worker-0"));
     let b_disk = engine.warm(&VolumeName::from("w")).expect("warm w");
     settle(&engine);
-    // The put of S's life before lands; a retry copies what is kept and
-    // waits before its try.
-    gated.let_held_give_backs_go();
+    // A retry copies what is kept and waits before its try, the put of S's
+    // life before still on its way.
     gated.give_back_pause.store(true, Ordering::SeqCst);
     let retry = {
         let engine = Arc::clone(&engine);
-        thread::spawn(move || engine.give_back_kept())
+        thread::Builder::new()
+            .name(String::from("the-retry"))
+            .spawn(move || engine.give_back_kept())
+            .expect("the retry's thread")
     };
     let until = Instant::now() + Duration::from_secs(10);
     while !gated.give_back_paused.load(Ordering::SeqCst) {
@@ -8569,12 +8577,12 @@ fn a_kept_give_back_tried_after_its_place_was_granted_again_lets_go_of_nothing_o
         assert!(Instant::now() < until, "B's push at its flush");
         thread::sleep(Duration::from_millis(5));
     }
-    // The retry tries its copy now, B's piece written and not yet put.
+    // The put of S's life before lands, and the retry tries its copy now,
+    // B's piece written and not yet put. It may hand back another kept
+    // segment of v-0's, whose put landed too: of S, nothing (below).
+    gated.let_held_give_backs_go();
     gated.give_back_resumed.store(true, Ordering::SeqCst);
-    assert!(
-        !retry.join().expect("the retry ran"),
-        "nothing is handed back of a place in another life"
-    );
+    let _ = retry.join().expect("the retry ran");
     assert!(
         !place.record.told()[told_at_grant..].iter().any(|told| {
             matches!(told, Told::GivenBack { layer, segments } if *layer == AnyLayer::Disk(LayerName::from("v-0")) && segments.iter().any(|(_, at)| *at == s))
