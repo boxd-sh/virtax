@@ -82,6 +82,30 @@ pub fn gcs_at_risk(source: &GcsSource) -> String {
     )
 }
 
+/// A zonal pool volume's prefix as its keys begin: without its trailing
+/// slashes.
+///
+/// # Errors
+///
+/// When nothing is left (a prefix empty, or only slashes), or when it begins
+/// with a slash or has two together: on a bucket with a hierarchical
+/// namespace each would make a folder with an empty name.
+pub fn gcs_prefix(given: &str) -> Result<&str, String> {
+    const MAY: &str = "a zonal bucket's prefix is one or more names joined by single slashes, as cluster/data, with no slash before it";
+    match given.trim_end_matches('/') {
+        "" => Err(format!(
+            "the prefix {given:?} names none: it needs a prefix of its own"
+        )),
+        prefix if prefix.starts_with('/') => Err(format!(
+            "the prefix {given:?} begins with a slash, which would make a folder with an empty name: {MAY}"
+        )),
+        prefix if prefix.contains("//") => Err(format!(
+            "the prefix {given:?} has two slashes together, which would make a folder with an empty name: {MAY}"
+        )),
+        prefix => Ok(prefix),
+    }
+}
+
 /// Opens the pool volume `source` says on Google's store, whose segments are
 /// `segment` bytes.
 ///
@@ -99,6 +123,12 @@ pub fn open_gcs(source: &GcsSource, segment: u64) -> Result<BucketPool, String> 
 ///
 /// As [`open_gcs`].
 pub fn open_gcs_at(source: &GcsSource, segment: u64, reach: &Reach) -> Result<BucketPool, String> {
+    // A prefix's trailing slashes are not part of it: `p/` is `p`, its
+    // keys `p/00000000/00`, never `p//…`, which a bucket with a
+    // hierarchical namespace keeps as a folder with an empty name. One that
+    // is nothing but slashes, or empty, names no prefix; one that begins with
+    // a slash or has two together is refused.
+    let prefix = gcs_prefix(&source.prefix)?;
     let token = MetadataToken::start(reach.metadata)
         .map_err(|refused| format!("the VM's token for the bucket: {refused}"))?;
     let zonal = Zonal::start(
@@ -128,28 +158,28 @@ pub fn open_gcs_at(source: &GcsSource, segment: u64, reach: &Reach) -> Result<Bu
             source.bucket
         ));
     }
-    let probed = crate::probe(&zonal, &source.prefix).map_err(|refused| refused.to_string())?;
+    let probed = crate::probe(&zonal, prefix).map_err(|refused| refused.to_string())?;
     tracing::info!(bucket = source.bucket, tags = %probed.tags, "the store gives {}", probed.tags);
     let swept = zonal
-        .sweep_scratches(&source.prefix, SCRATCH_LEFT, Instant::now() + ASKED)
+        .sweep_scratches(prefix, SCRATCH_LEFT, Instant::now() + ASKED)
         .map_err(|failure| {
             format!(
                 "the scratch objects under {} cannot be swept: {failure}",
-                source.prefix
+                prefix
             )
         })?;
     if swept > 0 {
         tracing::info!(
             bucket = source.bucket,
-            prefix = source.prefix,
+            prefix,
             swept,
             "scratch objects whole writes left (a process that stopped before its move) deleted"
         );
     }
-    let found = crate::layout(&zonal, &source.prefix).map_err(|refused| refused.to_string())?;
+    let found = crate::layout(&zonal, prefix).map_err(|refused| refused.to_string())?;
     tracing::info!(
         bucket = source.bucket,
-        prefix = source.prefix,
+        prefix,
         marker = match found {
             crate::Found::Marked => "found",
             crate::Found::Written => "written now, the pool being new",
@@ -158,7 +188,7 @@ pub fn open_gcs_at(source: &GcsSource, segment: u64, reach: &Reach) -> Result<Bu
         crate::LAYOUT_LINE.trim_end()
     );
     tracing::warn!(bucket = source.bucket, "{}", gcs_at_risk(source));
-    let mut settings = Settings::new(source.prefix.clone(), source.size, segment);
+    let mut settings = Settings::new(prefix.to_owned(), source.size, segment);
     settings.conditional = probed.conditional;
     Ok(BucketPool::new(Arc::new(zonal), settings))
 }
