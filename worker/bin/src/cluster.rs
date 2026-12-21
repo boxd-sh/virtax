@@ -199,6 +199,13 @@ pub trait Cluster: Send + Sync + 'static {
         (0, 0)
     }
 
+    /// Waits, until `by` at most, until every report this worker made
+    /// before it is decided and its own view applied it: whether they were.
+    /// The reports it makes meanwhile go on.
+    fn reports_settled(&self, _by: std::time::Instant) -> impl Future<Output = bool> + Send {
+        async { true }
+    }
+
     /// What this node's view says of the layer of memory `layer`, when it
     /// knows it: answered without making a view where it can be.
     fn memory_layer(&self, layer: &crate::names::MemoryLayerName) -> Option<MemoryFacts> {

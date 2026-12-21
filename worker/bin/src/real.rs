@@ -816,6 +816,9 @@ fn switch_wire(switch: &crate::state::Switch, incarnation: u64, sequence: u64) -
 enum Queue {
     Report(Box<Queued>),
     Barrier(tokio::sync::oneshot::Sender<(u64, u64)>),
+    /// Answered once every report queued before it is decided and this
+    /// worker's view applied it; the reports after it go on as before.
+    Settled(tokio::sync::oneshot::Sender<()>),
 }
 
 struct Queued {
@@ -1268,8 +1271,12 @@ async fn report_in_order(
     let proposer = Arc::clone(cluster.proposer());
     let mut pending: std::collections::VecDeque<Queued> = std::collections::VecDeque::new();
     let mut barrier: Option<tokio::sync::oneshot::Sender<(u64, u64)>> = None;
+    let mut settled: Vec<tokio::sync::oneshot::Sender<()>> = Vec::new();
     loop {
         if pending.is_empty() {
+            for answer in settled.drain(..) {
+                let _ = answer.send(());
+            }
             if let Some(answer) = barrier.take() {
                 switching.store(true, std::sync::atomic::Ordering::SeqCst);
                 if answer.send((incarnation, sequence)).is_err() {
@@ -1284,15 +1291,20 @@ async fn report_in_order(
                     barrier = Some(answer);
                     continue;
                 }
+                Some(Queue::Settled(answer)) => {
+                    settled.push(answer);
+                    continue;
+                }
                 None => return,
             }
         }
-        while pending.len() < BATCH && barrier.is_none() {
+        while pending.len() < BATCH && barrier.is_none() && settled.is_empty() {
             match queued.try_recv() {
                 Ok(Queue::Report(next)) => {
                     coalesce(&mut pending, *next, &|change| repository.forget(change));
                 }
                 Ok(Queue::Barrier(answer)) => barrier = Some(answer),
+                Ok(Queue::Settled(answer)) => settled.push(answer),
                 Err(_) => break,
             }
         }
@@ -2058,6 +2070,17 @@ impl Cluster for Real {
             None => None,
         };
         (decided, placement)
+    }
+
+    async fn reports_settled(&self, by: std::time::Instant) -> bool {
+        let (answer, settled) = tokio::sync::oneshot::channel();
+        if self.reports.send(Queue::Settled(answer)).is_err() {
+            return false;
+        }
+        matches!(
+            tokio::time::timeout_at(by.into(), settled).await,
+            Ok(Ok(()))
+        )
     }
 
     async fn switch(

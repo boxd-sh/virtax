@@ -7,6 +7,7 @@ struct Destination {
     local: Arc<Local>,
     here: Arc<Mutex<Here>>,
     memory: FakeMemory,
+    processes: Arc<FakeProcesses>,
     client: crate::proto::workers_client::WorkersClient<tonic::transport::Channel>,
     stop: CancellationToken,
     working: tokio::task::JoinHandle<anyhow::Result<()>>,
@@ -124,11 +125,12 @@ impl Destination {
         let client = crate::proto::workers_client::WorkersClient::new(
             virtax_program::unix_channel(workers_at),
         );
+        let processes = Arc::new(FakeProcesses::default());
         let worker = Worker::new(Parts {
             cluster: local.clone(),
             link: Link::open(link_at, local.clone()),
             memory: Arc::new(memory.clone()),
-            processes: Arc::new(FakeProcesses::default()),
+            processes: processes.clone(),
             paths: Paths {
                 vmm: "virtax-vmm".into(),
                 vmms: directory.path().join("vmm"),
@@ -153,6 +155,7 @@ impl Destination {
             local,
             here,
             memory,
+            processes,
             client,
             stop,
             working,
@@ -750,5 +753,173 @@ async fn a_layer_whose_bring_a_storage_restart_cuts_is_ordered_again_and_the_mac
     );
     expected.expect("the layer is here once brought again");
     let _ = tokio::time::timeout(Duration::from_secs(20), expecting).await;
+    destination.end().await;
+}
+
+/// The worker a machine moves from merges layers of its memory into one, and
+/// the cluster takes the merged layer in place of the one the worker it moves
+/// to is bringing: that worker brings the merged layer, the one the cluster
+/// has now, and expects the machine, never waiting on the layer let go of.
+#[tokio::test]
+async fn a_merge_agreed_while_an_expected_machine_s_layer_is_brought_brings_the_merged_one() {
+    let destination = Destination::new().await;
+    destination.here.lock().unwrap().bringing_slowly = true;
+    let expecting = {
+        let destination_client = destination.client.clone();
+        tokio::spawn(async move {
+            let mut client = destination_client;
+            client
+                .expect(tonic::Request::new(crate::proto::ExpectRequest {
+                    position: 0,
+                    regions: Vec::new(),
+                    assets: false,
+                    attempt: String::new(),
+                    machine: "m".into(),
+                    from: "worker-0".into(),
+                    built: None,
+                }))
+                .await
+                .map(|_| ())
+        })
+    };
+    let since = Instant::now();
+    while destination.here.lock().unwrap().bring_orders == 0 {
+        assert!(
+            since.elapsed() < Duration::from_secs(10),
+            "the layer under its region is ordered brought"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let merged = MemoryLayerName::from("m.18ed00aa");
+    destination
+        .local
+        .change(|state| {
+            state.memory.insert(
+                merged.clone(),
+                crate::state::MemoryLayer {
+                    size: 64 * MIB,
+                    segments: Vec::new(),
+                    whole: true,
+                    here: BTreeSet::from([NodeName::from("worker-0")]),
+                },
+            );
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.regions = vec![crate::state::Region {
+                    at: 0,
+                    size: 64 * MIB,
+                    layers: vec![merged.clone(), MemoryLayerName::from("m.18ed0002")],
+                }];
+            }
+            state.memory.remove(&destination.layer);
+        })
+        .unwrap();
+    destination.here.lock().unwrap().bringing_slowly = false;
+    let started = Instant::now();
+    tokio::time::timeout(Duration::from_secs(20), expecting)
+        .await
+        .expect("the machine is expected well within the bound, not after it")
+        .unwrap()
+        .expect("the machine is expected");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "expected in {:?}",
+        started.elapsed()
+    );
+    assert!(
+        destination.here.lock().unwrap().brings.contains(&merged.0),
+        "the merged layer, the one the cluster has now, is brought"
+    );
+    assert!(
+        destination
+            .memory
+            .0
+            .lock()
+            .unwrap()
+            .layers
+            .contains(&merged),
+        "and is here before the rounds"
+    );
+    destination.end().await;
+}
+
+/// The merge is agreed while the worker a machine moves to is setting up for
+/// it, after it looked at the machine and before it lists the layers to
+/// bring: it lists them from what the cluster has then, the merged layer,
+/// not from what it had seen, and never waits on a layer let go of.
+#[tokio::test]
+async fn a_merge_agreed_while_an_expected_machine_is_set_up_is_brought_as_the_cluster_has_it() {
+    let destination = Destination::new().await;
+    *destination.processes.starts.gate.at.lock().unwrap() = Some(super::overtaken::Step::Hold);
+    let expecting = {
+        let mut client = destination.client.clone();
+        tokio::spawn(async move {
+            client
+                .expect(tonic::Request::new(crate::proto::ExpectRequest {
+                    position: 0,
+                    regions: Vec::new(),
+                    assets: false,
+                    attempt: String::new(),
+                    machine: "m".into(),
+                    from: "worker-0".into(),
+                    built: None,
+                }))
+                .await
+                .map(|_| ())
+        })
+    };
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        destination.processes.starts.gate.reached.cancelled(),
+    )
+    .await
+    .expect("the vmm is asked to hold the machine's taps");
+    let merged = MemoryLayerName::from("m.18ed00aa");
+    destination
+        .local
+        .change(|state| {
+            state.memory.insert(
+                merged.clone(),
+                crate::state::MemoryLayer {
+                    size: 64 * MIB,
+                    segments: Vec::new(),
+                    whole: true,
+                    here: BTreeSet::from([NodeName::from("worker-0")]),
+                },
+            );
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.regions = vec![crate::state::Region {
+                    at: 0,
+                    size: 64 * MIB,
+                    layers: vec![merged.clone(), MemoryLayerName::from("m.18ed0002")],
+                }];
+            }
+            state.memory.remove(&destination.layer);
+        })
+        .unwrap();
+    destination.processes.starts.gate.released.cancel();
+    let started = Instant::now();
+    tokio::time::timeout(Duration::from_secs(20), expecting)
+        .await
+        .expect("the machine is expected well within the bound, not after it")
+        .unwrap()
+        .expect("the machine is expected");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "expected in {:?}",
+        started.elapsed()
+    );
+    assert!(
+        destination.here.lock().unwrap().brings.contains(&merged.0),
+        "the merged layer is brought"
+    );
+    assert!(
+        !destination
+            .here
+            .lock()
+            .unwrap()
+            .brings
+            .contains(&destination.layer.0),
+        "the layer let go of is not"
+    );
     destination.end().await;
 }

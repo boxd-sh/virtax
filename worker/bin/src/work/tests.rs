@@ -1229,6 +1229,7 @@ impl Vmm for FakeVmm {
         &self,
         request: Request<vmm::HoldRequest>,
     ) -> Result<Response<vmm::Spare>, Status> {
+        self.6.gate.pass(overtaken::Step::Hold).await;
         let taps = request.into_inner().taps;
         if taps
             .iter()
