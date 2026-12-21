@@ -504,8 +504,23 @@ impl Known {
         };
         let mut netlink = Netlink::open().map_err(Unset::Listing)?;
         heal(&mut netlink, &found, &chosen)?;
+        let links = netlink.links().map_err(Unset::Listing)?;
         let mut rules = Vec::new();
         for (net, interface) in chosen {
+            // A net's interface the machine made a port of its own bond or
+            // bridge is the machine's to set: it moved the net's address to
+            // the master, and taking the port down or giving it the address
+            // again would cut what runs over it.
+            let master = links
+                .iter()
+                .find(|link| link.index == interface.index)
+                .and_then(|link| link.master);
+            if let Some(master) = master {
+                tracing::info!(net = %net.net, interface = %interface.name, master, "the net's interface is a port of the machine's own; init leaves it as the machine set it");
+                self.interfaces.insert(net.net.clone(), interface.index);
+                self.set.insert(net.net.clone(), net);
+                continue;
+            }
             let way = if net.net == first {
                 Way::First
             } else {
@@ -1498,5 +1513,60 @@ mod tests {
         let up = Interface { up: true, ..going };
         let chosen = choose(&BTreeMap::new(), &nets, &[main, up], true, &before).unwrap();
         assert_eq!(chosen[1].1.name, "eth1", "one that is up");
+    }
+
+    /// The machine makes a net's device a port of its own bridge (or bond)
+    /// and moves the net's address to it: init leaves the port as the
+    /// machine set it, the first net's as a later one's, and sets the net
+    /// again once the machine lets the port go.
+    #[test]
+    #[ignore = "run inside a net namespace of its own by a_net_s_device_the_machine_made_a_port_is_left_as_it_set_it_in_a_namespace_of_its_own"]
+    fn inside_a_net_s_device_the_machine_made_a_port_is_left_as_it_set_it() {
+        tap("vxm", "10.64.0.2");
+        tap("vxs", "10.64.1.2");
+        let mut known = the_machine_s_nets(Duration::from_secs(10));
+        known
+            .set(&[main_net(), side_net()])
+            .expect("the nets are set");
+        for (bridge, port, address) in [("brm", "vxm", "10.64.0.2"), ("brs", "vxs", "10.64.1.2")] {
+            ip(&format!("link add {bridge} type bridge"));
+            ip(&format!("link set {port} master {bridge}"));
+            ip(&format!("addr del {address}/32 dev {port}"));
+            ip(&format!("addr add {address}/32 dev {bridge}"));
+            ip(&format!("link set {bridge} up"));
+        }
+        let seen = || ["vxm", "vxs", "brm", "brs"].map(|name| (link_of(name), addresses_of(name)));
+        let before = seen();
+        for _ in 0..2 {
+            known
+                .set(&[main_net(), side_net()])
+                .expect("the nets are set again");
+            assert_eq!(
+                seen(),
+                before,
+                "the ports and their bridges are as the machine set them"
+            );
+        }
+        ip("link set vxs nomaster");
+        ip("addr del 10.64.1.2/32 dev brs");
+        known
+            .set(&[main_net(), side_net()])
+            .expect("the nets are set once a port is let go");
+        assert!(
+            addresses_of("vxs").contains("10.64.1.2/32"),
+            "{}",
+            addresses_of("vxs")
+        );
+        assert_eq!(seen()[0], before[0], "the first net's port is still left");
+    }
+
+    #[test]
+    fn a_net_s_device_the_machine_made_a_port_is_left_as_it_set_it_in_a_namespace_of_its_own() {
+        assert!(
+            passes_inside_a_namespace_of_its_own(
+                "nets::tests::inside_a_net_s_device_the_machine_made_a_port_is_left_as_it_set_it"
+            ),
+            "the test failed inside a namespace of its own"
+        );
     }
 }
