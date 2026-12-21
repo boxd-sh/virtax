@@ -1,9 +1,15 @@
 pub mod balloon;
 pub mod block;
+#[cfg(test)]
+mod loop_bench;
 pub mod mem;
 pub mod net;
 pub mod pmem;
 mod ring;
+#[cfg(test)]
+mod waiting_tests;
+
+pub use ring::Ending;
 pub mod tap;
 pub mod vhost_user;
 pub mod vsock;
@@ -166,7 +172,9 @@ pub trait Backend: Send {
     fn read_config(&self, offset: u64, data: &mut [u8]);
     fn activate(&mut self, activation: Activation) -> anyhow::Result<()>;
     fn quiesce(&mut self) -> anyhow::Result<Positions>;
-    fn reset(&mut self);
+    /// Tells the device's threads to stop and lets go of its queues: what
+    /// is left to end (each thread, joined) is ended where no lock is held.
+    fn reset(&mut self) -> Ending;
     fn watch(&mut self, _changes: Changes) {}
     /// What joins the backend again after its link broke, done off the PCI
     /// root's lock however long it waits: `None` when joining it again
@@ -294,6 +302,12 @@ pub struct Transport {
     generation: u8,
     queue_select: u16,
     settings: Vec<Setting>,
+    /// What the device's last resets left to end once the PCI root's lock
+    /// is let go.
+    ending: Ending,
+    /// Whether the device was started since its last reset: a driver's
+    /// start of it again, before a reset, starts nothing.
+    begun: bool,
 }
 
 /// Whether a driver's `queue` can be handed to its device: inside the
@@ -428,6 +442,8 @@ impl Transport {
                 };
                 usize::from(queues)
             ],
+            ending: Ending::default(),
+            begun: false,
         })
     }
 
@@ -582,6 +598,18 @@ impl Transport {
         if !starting {
             return;
         }
+        if self.begun {
+            // A driver clears no status bit (the virtio rules): one that set
+            // DRIVER_OK again without a reset is told the device needs one,
+            // and what served it ends once the PCI root's lock is let go.
+            // Nothing is started beside it: the reset starts it afresh.
+            tracing::warn!(device = %self.label.name, "a driver starts a device it did not reset since it last started it: the device needs a reset");
+            self.status |= NEEDS_RESET;
+            let ended = self.backend.reset();
+            self.ending = std::mem::take(&mut self.ending).and(ended);
+            self.config_changed();
+            return;
+        }
         match self.start(Activated::ByDriver, &[]) {
             Ok(()) => {}
             Err(Unstarted::Queues(error)) => {
@@ -603,6 +631,7 @@ impl Transport {
         activated: Activated,
         positions: &[Option<Position>],
     ) -> Result<(), Unstarted> {
+        self.begun = true;
         let queues = self
             .queues_from(activated, positions)
             .map_err(Unstarted::Queues)?;
@@ -689,10 +718,12 @@ impl Transport {
     }
 
     fn reset(&mut self) {
-        self.backend.reset();
+        let ended = self.backend.reset();
+        self.ending = std::mem::take(&mut self.ending).and(ended);
         self.held = None;
         self.unusable = false;
         self.status = 0;
+        self.begun = false;
         self.driver_features = 0;
         self.device_feature_select = 0;
         self.driver_feature_select = 0;
@@ -921,6 +952,7 @@ impl Transport {
         self.driver_features = transport.driver_features;
         self.config_vector = narrow(transport.config_vector)?;
         self.status = byte(transport.status)?;
+        self.begun = self.status & DRIVER_OK != 0;
         self.generation = byte(transport.generation)?;
         self.queue_select = narrow(transport.queue_select)?;
         let mut positions = Vec::with_capacity(transport.queues.len());
@@ -1003,6 +1035,10 @@ impl Function for Transport {
 
     fn join(&mut self) -> anyhow::Result<()> {
         self.backend.join()
+    }
+
+    fn ending(&mut self) -> Ending {
+        std::mem::take(&mut self.ending)
     }
 
     fn queues(&self) -> usize {
@@ -1112,7 +1148,7 @@ impl Function for Transport {
 
 impl Drop for Transport {
     fn drop(&mut self) {
-        self.backend.reset();
+        let _ended = self.backend.reset();
         let wanted = self.registered;
         if let Some(old) = wanted {
             for (index, event) in self.notify.iter().enumerate() {

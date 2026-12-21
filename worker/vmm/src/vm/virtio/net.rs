@@ -8,11 +8,12 @@ use vhost::vhost_kern::net::Net as Vhost;
 use vhost::{VhostBackend, VhostUserMemoryRegionInfo, VringConfigData};
 use virtio_queue::{Queue, QueueT};
 use vm_memory::{Bytes, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
-use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
+use super::ring::{self, Stop};
 use super::tap::{self, Queues};
 use super::{
-    Activation, Active, Backend, Position, Positions, RING_EVENT_IDX, RING_INDIRECT_DESC, VERSION_1,
+    Activation, Active, Backend, Ending, Position, Positions, RING_EVENT_IDX, RING_INDIRECT_DESC,
+    VERSION_1,
 };
 
 const QUEUE_SIZE: u16 = 256;
@@ -40,7 +41,7 @@ pub fn mac(address: Ipv4Addr) -> Mac {
 
 struct Control {
     index: usize,
-    stop: EventFd,
+    stop: Stop,
     thread: JoinHandle<Queue>,
 }
 
@@ -191,7 +192,7 @@ impl Backend for Net {
     }
 
     fn activate(&mut self, activation: Activation) -> anyhow::Result<()> {
-        self.reset();
+        self.reset().end();
         let features = activation.features;
         let mut offload = 0;
         for (feature, flag) in [
@@ -223,8 +224,8 @@ impl Backend for Net {
         }
         self.pairs = started;
         if let Some(Some(control)) = queues.next() {
-            let stop = EventFd::new(EFD_NONBLOCK)?;
-            let watching = stop.try_clone()?;
+            let stop = Stop::new()?;
+            let watching = stop.clone();
             let thread = std::thread::Builder::new()
                 .name("virtax-net-control".into())
                 .spawn(move || serve_control(&memory, control, &watching))?;
@@ -252,7 +253,7 @@ impl Backend for Net {
             stopped?;
         }
         if let Some(control) = self.control.take() {
-            control.stop.write(1)?;
+            control.stop.set();
             let queue = control
                 .thread
                 .join()
@@ -264,23 +265,25 @@ impl Backend for Net {
         Ok(positions)
     }
 
-    fn reset(&mut self) {
+    fn reset(&mut self) -> Ending {
         for pair in std::mem::take(&mut self.pairs) {
             for index in 0..2 {
                 let _ = pair.vhost.set_backend(index, None);
             }
             self.idle.push(pair.vhost);
         }
+        let mut ending = Ending::default();
         if let Some(control) = self.control.take() {
-            let _ = control.stop.write(1);
-            let _ = control.thread.join();
+            control.stop.set();
+            ending.join(control.thread);
         }
+        ending
     }
 }
 
 impl Drop for Net {
     fn drop(&mut self) {
-        self.reset();
+        self.reset().end();
         let unread = self.taps.unread();
         let dropped =
             std::fs::read_to_string(format!("/sys/class/net/{}/statistics/tx_dropped", self.tap))
@@ -290,7 +293,7 @@ impl Drop for Net {
     }
 }
 
-fn serve_control(memory: &GuestMemoryMmap, mut active: Active, stop: &EventFd) -> Queue {
+fn serve_control(memory: &GuestMemoryMmap, mut active: Active, stop: &Stop) -> Queue {
     let _ = active.kick.write(1);
     loop {
         let mut polled = [
@@ -300,7 +303,7 @@ fn serve_control(memory: &GuestMemoryMmap, mut active: Active, stop: &EventFd) -
                 revents: 0,
             },
             libc::pollfd {
-                fd: stop.as_raw_fd(),
+                fd: stop.fd(),
                 events: libc::POLLIN,
                 revents: 0,
             },
@@ -315,12 +318,19 @@ fn serve_control(memory: &GuestMemoryMmap, mut active: Active, stop: &EventFd) -
         let _ = active.kick.read();
         let queue = &mut active.queue;
         let mut answered = false;
-        if !super::ring::reachable(queue, memory) {
+        if !ring::reachable(queue, memory) {
             continue;
         }
-        while let Some(chain) = queue.pop_descriptor_chain(memory) {
+        let mut pass = ring::Pass::new(stop);
+        while let Some(chain) = pass.next(queue, memory) {
             let head = chain.head_index();
-            let descriptors: Vec<_> = chain.collect();
+            let Some(descriptors) = ring::parts(chain, queue.size()) else {
+                ring::wrong(
+                    queue,
+                    "a request links more parts than the queue has places",
+                );
+                break;
+            };
             let Some(ack) = descriptors
                 .iter()
                 .rev()

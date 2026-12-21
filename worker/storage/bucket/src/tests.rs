@@ -313,7 +313,8 @@ fn a_store_slower_than_the_volumes_patience_fails_what_waits_on_it() {
 
 #[test]
 fn a_store_with_latency_is_waited_for_and_reads_in_parallel() {
-    let objects = Arc::new(MemoryObjects::with_latency(Duration::from_millis(20)));
+    let latency = Duration::from_millis(200);
+    let objects = Arc::new(MemoryObjects::with_latency(latency));
     let pool = pool(&objects);
     pool.write(0, &pattern(5, 16 * MIB as usize)).unwrap();
     pool.flush().unwrap();
@@ -333,8 +334,10 @@ fn a_store_with_latency_is_waited_for_and_reads_in_parallel() {
     for _ in 0..4 {
         assert_eq!(came.recv().unwrap(), Ok((4 * MIB) as usize));
     }
+    // One after another they would take four latencies; at once, one, and
+    // twice that leaves room for a loaded machine.
     assert!(
-        started.elapsed() < Duration::from_millis(60),
+        started.elapsed() < 2 * latency,
         "four reads in flight at once take one latency, not four: {:?}",
         started.elapsed()
     );
@@ -624,6 +627,35 @@ fn a_full_piece_handed_to_its_put_reads_as_written_and_takes_a_write_after() {
 fn a_bucket_says_it_wants_more_writes_in_flight_than_a_disk() {
     let pool = pool(&Arc::new(MemoryObjects::default()));
     assert_eq!(pool.writes_in_flight(), 256 << 20);
+}
+
+#[test]
+fn a_give_back_in_a_life_before_lets_go_of_nothing_of_the_segments_life_since() {
+    let objects = Arc::new(MemoryObjects::default());
+    let pool = pool(&objects);
+    pool.held_by(holding());
+    let given_in = pool.life(SEGMENT);
+    // Granted again: a new life, written and not yet put.
+    pool.fresh(SEGMENT, SEGMENT);
+    assert_ne!(pool.life(SEGMENT), given_in);
+    pool.write(SEGMENT + 4096, &pattern(1, 4096)).unwrap();
+    assert_eq!(
+        pool.give_back_in(SEGMENT, SEGMENT, given_in).unwrap(),
+        None,
+        "nothing of the life since is let go of"
+    );
+    pool.flush().unwrap();
+    let kept = objects.piece("cluster/pool-a/00000001/00").unwrap();
+    assert_eq!(differs(&kept[4096..8192], &pattern(1, 4096)), None);
+    // Found as another layer's: a new life too.
+    let now = pool.life(SEGMENT);
+    pool.new_life(SEGMENT, SEGMENT);
+    assert_eq!(pool.give_back_in(SEGMENT, SEGMENT, now).unwrap(), None);
+    let current = pool.life(SEGMENT);
+    assert_eq!(
+        pool.give_back_in(SEGMENT, SEGMENT, current).unwrap(),
+        Some(true)
+    );
 }
 
 #[test]
@@ -1150,7 +1182,7 @@ fn a_delete_that_lands_late_does_not_undo_the_writing_after_it() {
     pool.write(SEGMENT, &pattern(3, piece))
         .expect("written after the delete");
     assert_eq!(deleting.join().expect("deleted"), Ok(true));
-    std::thread::sleep(Duration::from_millis(1700));
+    assert!(objects.wait_landed(Duration::from_secs(30)), "landed");
     let kept = objects
         .piece("cluster/pool-a/00000001/00")
         .expect("the writing after the delete stands");
@@ -1227,7 +1259,7 @@ fn a_delete_that_lands_late_is_refused_by_its_tag() {
     pool.write(SEGMENT, &pattern(3, piece))
         .expect("written after the delete");
     pool.flush().expect("flushed");
-    std::thread::sleep(Duration::from_millis(1700));
+    assert!(objects.wait_landed(Duration::from_secs(30)), "landed");
     let kept = objects
         .piece("cluster/pool-a/00000001/00")
         .expect("the writing after the delete stands");
@@ -1242,7 +1274,8 @@ fn a_put_answered_late_holds_its_segment_while_it_is_on_its_way() {
     let objects = Arc::new(MemoryObjects::default());
     let mut settings = Settings::new("cluster/pool-a", 4 * SEGMENT, SEGMENT);
     settings.request = Duration::from_millis(150);
-    settings.patience = Duration::from_millis(300);
+    // Long past the look below, however late a loaded machine wakes it.
+    settings.patience = Duration::from_millis(2000);
     let first = BucketPool::new(Arc::new(Arc::clone(&objects)), settings);
     first.fresh(0, SEGMENT);
     // Slower than a request may take: every try is answered late.
@@ -1397,7 +1430,7 @@ fn a_first_put_landing_late_after_the_next_holder_wrote_is_refused() {
         .write(0, &pattern(2, piece))
         .expect("the second worker writes");
     second.flush().expect("flushed");
-    std::thread::sleep(Duration::from_millis(2300));
+    assert!(objects.wait_landed(Duration::from_secs(30)), "landed");
     assert_eq!(
         differs(
             &objects
@@ -1560,7 +1593,6 @@ fn a_late_first_put_of_a_life_before_never_outlives_the_next_holders_write() {
             first.held_by(holding());
             first.fresh(0, SEGMENT);
             objects.land_late(1, lands);
-            let began = Instant::now();
             first
                 .write(0, &pattern(1, piece))
                 .expect("taken on asking again");
@@ -1576,9 +1608,8 @@ fn a_late_first_put_of_a_life_before_never_outlives_the_next_holders_write() {
                 false => first.clone(),
             };
             next.fresh(0, SEGMENT);
-            let landed = lands.saturating_sub(began.elapsed()) + Duration::from_millis(200);
             if lands_first {
-                std::thread::sleep(landed);
+                assert!(objects.wait_landed(Duration::from_secs(30)), "landed");
                 assert_eq!(
                     differs(&objects.piece(key).expect("landed"), &pattern(1, piece)),
                     None,
@@ -1589,7 +1620,7 @@ fn a_late_first_put_of_a_life_before_never_outlives_the_next_holders_write() {
                 .expect("the next holder writes");
             next.flush().expect("flushed");
             if !lands_first {
-                std::thread::sleep(landed);
+                assert!(objects.wait_landed(Duration::from_secs(30)), "landed");
             }
             assert_eq!(
                 differs(&objects.piece(key).expect("the piece"), &pattern(2, piece)),

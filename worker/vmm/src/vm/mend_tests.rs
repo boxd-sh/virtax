@@ -73,7 +73,9 @@ impl Backend for Away {
     fn quiesce(&mut self) -> anyhow::Result<Positions> {
         Ok(vec![Some(Position::settled(0))])
     }
-    fn reset(&mut self) {}
+    fn reset(&mut self) -> crate::vm::virtio::Ending {
+        crate::vm::virtio::Ending::default()
+    }
     fn watch(&mut self, changes: Changes) {
         *lock(&self.changes) = Some(changes);
     }

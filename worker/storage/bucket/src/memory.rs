@@ -52,6 +52,8 @@ pub struct MemoryObjects {
     landing_after: AtomicU64,
     /// When each key's request still on its way lands.
     landing: Arc<Mutex<HashMap<String, Instant>>>,
+    /// How many requests answered late have yet to land.
+    unlanded: Arc<AtomicU64>,
     /// Writings that land on their key right after its next HEAD is
     /// answered, as another writer's might between a HEAD and a GET.
     after_head: Mutex<Vec<(String, bytes::Bytes)>>,
@@ -213,6 +215,19 @@ impl MemoryObjects {
         self.landing_late.store(count, Ordering::Relaxed);
     }
 
+    /// Waits until every request answered late has landed, at most
+    /// `within`: whether they all have.
+    pub fn wait_landed(&self, within: Duration) -> bool {
+        let until = Instant::now() + within;
+        while self.unlanded.load(Ordering::Acquire) > 0 {
+            if Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
+
     /// Whether this request is one answered late to land later, and when.
     fn lands_later(&self, key: &str) -> Option<Instant> {
         self.landing_late
@@ -220,6 +235,7 @@ impl MemoryObjects {
                 left.checked_sub(1)
             })
             .ok()?;
+        self.unlanded.fetch_add(1, Ordering::AcqRel);
         let at = Instant::now() + Duration::from_nanos(self.landing_after.load(Ordering::Relaxed));
         self.landing
             .lock()
@@ -516,11 +532,13 @@ impl Objects for MemoryObjects {
             );
             let (ignores, refuses) = (self.ignores_conditions, self.refuses_if_match);
             let by_content = self.tags_by_content;
+            let unlanded = Arc::clone(&self.unlanded);
             std::thread::spawn(move || {
                 std::thread::sleep(at.saturating_duration_since(Instant::now()));
                 let _ = applied(
                     &kept, &writings, by_content, ignores, refuses, &key, data, &condition, tried,
                 );
+                unlanded.fetch_sub(1, Ordering::AcqRel);
             });
             return done(Err(Failure::Late));
         }
@@ -728,9 +746,11 @@ impl Objects for MemoryObjects {
         let any = self.deletes_on_any_tag;
         if let Some(at) = self.lands_later(key) {
             let (kept, key) = (Arc::clone(&self.kept), key.to_owned());
+            let unlanded = Arc::clone(&self.unlanded);
             std::thread::spawn(move || {
                 std::thread::sleep(at.saturating_duration_since(Instant::now()));
                 removed(&kept, any, &key, tag.as_ref());
+                unlanded.fetch_sub(1, Ordering::AcqRel);
             });
             return done(Err(Failure::Late));
         }

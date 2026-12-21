@@ -1119,12 +1119,29 @@ struct WritesHeld {
     /// Places answered not let go of yet, and still so until let go of
     /// (`let_held_give_backs_go`), whether or not new ones are held.
     held_give_backs: Mutex<std::collections::BTreeSet<u64>>,
+    /// While set, a flush waits before it reaches the pool, and is counted
+    /// among `flushes_waiting`: what was written before it is in the pool,
+    /// not yet put.
+    flushes_held: AtomicBool,
+    flushes_waiting: AtomicU64,
+    /// Once set, the next give-back let go of in a life (a kept one tried
+    /// again) waits before it reaches the pool, said by `give_back_paused`,
+    /// until `give_back_resumed`: the window between a retry's copy of what
+    /// is kept and its try.
+    give_back_pause: AtomicBool,
+    give_back_paused: AtomicBool,
+    give_back_resumed: AtomicBool,
 }
 
 impl WritesHeld {
     fn new(pool: Arc<dyn PoolIo>) -> Self {
         Self {
             give_backs_held: AtomicBool::new(false),
+            flushes_held: AtomicBool::new(false),
+            flushes_waiting: AtomicU64::new(0),
+            give_back_pause: AtomicBool::new(false),
+            give_back_paused: AtomicBool::new(false),
+            give_back_resumed: AtomicBool::new(false),
             held_give_backs: Mutex::new(std::collections::BTreeSet::new()),
             pool,
             held: Mutex::new(Some(Vec::new())),
@@ -1246,6 +1263,13 @@ impl Through for WritesHeld {
         self.pool.write_zeroes(at, len)
     }
     fn flush(&self) -> Result<(), PoolFailure> {
+        if self.flushes_held.load(Ordering::SeqCst) {
+            self.flushes_waiting.fetch_add(1, Ordering::SeqCst);
+            while self.flushes_held.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            self.flushes_waiting.fetch_sub(1, Ordering::SeqCst);
+        }
         self.pool.flush()
     }
     fn read_then(&self, at: u64, len: usize, done: ReadDone) {
@@ -1309,6 +1333,42 @@ impl Through for WritesHeld {
         }
         drop(held);
         self.pool.give_back(at, len)
+    }
+
+    fn life(&self, at: u64) -> u64 {
+        self.pool.life(at)
+    }
+
+    fn new_life(&self, at: u64, len: u64) {
+        self.pool.new_life(at, len);
+    }
+
+    fn give_back_in(
+        &self,
+        at: u64,
+        len: u64,
+        life: u64,
+    ) -> Result<Option<virtax_storage::engine::LetGo>, virtax_storage::engine::PoolFailure> {
+        // Only the test's own retry, never a layer's idle look: those hand
+        // kept give-backs back too, and pausing one would hold its layer.
+        // It pauses before the hold is looked at, so that it may be paused
+        // while the put is on its way and go on once it has landed.
+        if thread::current().name() == Some("the-retry")
+            && self.give_back_pause.swap(false, Ordering::SeqCst)
+        {
+            self.give_back_paused.store(true, Ordering::SeqCst);
+            while !self.give_back_resumed.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        {
+            let mut held = self.held_give_backs.lock().expect("held give-backs");
+            if held.contains(&at) || self.give_backs_held.load(Ordering::SeqCst) {
+                held.insert(at);
+                return Ok(Some(virtax_storage::engine::LetGo::NotYet));
+            }
+        }
+        self.pool.give_back_in(at, len, life)
     }
 
     fn forget(&self, at: u64, len: u64) {
@@ -9541,22 +9601,25 @@ fn a_volume_is_let_go_only_once_its_give_backs_kept_for_a_put_have_gone_back() {
 }
 
 /// The same for a drop: the volume is told dropped only once its layers'
-/// give-backs kept for a put on their way have gone back; within the drop's
-/// bound it fails and nothing is told.
+/// give-backs kept for a put on their way have gone back. The drop makes its
+/// live layer whole first, which waits for them too: while the put is on its
+/// way nothing is told, whole or dropped; once it lands, the drop ends.
 #[test]
 fn a_volume_is_told_dropped_only_once_its_give_backs_kept_for_a_put_have_gone_back() {
     let (place, engine, gated, volume) = with_a_give_back_kept();
     engine.kept_waits_most(Duration::from_millis(300));
-    assert!(
-        engine.drop_volume(&volume).is_err(),
-        "dropped while a give-back of its layer is kept for a put on its way"
-    );
+    let dropping = {
+        let (engine, volume) = (Arc::clone(&engine), volume.clone());
+        thread::spawn(move || engine.drop_volume(&volume))
+    };
+    thread::sleep(Duration::from_secs(1));
     assert!(!told_dropped(&place, &volume), "nothing told dropped");
     assert!(engine.kept_back() > 0, "the give-back is still kept");
     gated.let_held_give_backs_go();
     engine.kept_waits_most(Duration::from_secs(10));
-    engine
-        .drop_volume(&volume)
+    dropping
+        .join()
+        .expect("the drop ran")
         .expect("dropped once the put has landed");
     assert!(told_dropped(&place, &volume));
     assert_eq!(engine.kept_back(), 0, "the give-back went back first");
@@ -9630,6 +9693,523 @@ fn a_quiet_layers_give_back_kept_for_a_put_goes_back_once_the_put_lands() {
         thread::sleep(Duration::from_millis(20));
     }
     assert!(free() >= before + kept, "the segments are free again");
+}
+
+/// A bucket pool place for the tests of places kept for a put: a memory
+/// bucket, whatever `VIRTAX_TEST_POOL` says, so that the bucket pool's own
+/// pieces are what is let go of.
+fn on_a_memory_bucket() -> Place {
+    let mut place = Place::small();
+    let mut settings =
+        virtax_storage::bucket::Settings::new("test/pool-a", 512 * MIB, place.segment);
+    settings.piece = place.segment / 4;
+    settings.request = Duration::from_secs(5);
+    settings.patience = Duration::from_secs(2);
+    place.bucket = Some((
+        TestBucket::Memory(Arc::new(virtax_storage::bucket::MemoryObjects::default())),
+        settings,
+    ));
+    place
+}
+
+/// Writes `disk` over its first segment until a checkpoint gives a segment
+/// of `layer` back while the double answers that a put of it is on its way:
+/// kept by the engine. Answers the place kept.
+fn a_give_back_kept_of(engine: &Engine, gated: &WritesHeld, disk: &Disk, model: &mut Model) -> u64 {
+    for at in 0..4u64 {
+        model.write(disk, at * 2 * MIB, &pattern(at + 1, (2 * MIB) as usize));
+    }
+    disk.flush().expect("a flush");
+    settle(engine);
+    gated.hold_give_backs(true);
+    let until = Instant::now() + Duration::from_secs(60);
+    let mut round = 0u64;
+    while engine.kept_back() == 0 {
+        assert!(Instant::now() < until, "a segment given back is kept");
+        round += 1;
+        model.write(disk, 0, &pattern(round + 100, (4 * MIB) as usize));
+        disk.flush().expect("a flush");
+        thread::sleep(Duration::from_millis(50));
+    }
+    gated.hold_give_backs(false);
+    *gated
+        .held_give_backs
+        .lock()
+        .expect("held give-backs")
+        .iter()
+        .next()
+        .expect("a place held")
+}
+
+/// Waits until `layer` is told whole, and answers what it named.
+fn told_whole(place: &Place, layer: &AnyLayer, within: Duration) -> Option<Vec<(PoolName, u64)>> {
+    let until = Instant::now() + within;
+    loop {
+        let found = place.record.told().iter().find_map(|told| match told {
+            Told::Whole { layer: whole, of } if whole == layer => Some(of.clone()),
+            _ => None,
+        });
+        if let Some(of) = found {
+            return of;
+        }
+        assert!(Instant::now() < until, "{layer:?} told whole");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A live layer begun here (as every one after a volume's first), frozen
+/// while a segment it gave back is kept for a put on its way, is told whole
+/// only once that segment has gone back to the cluster: whole frees every
+/// place this worker holds for it that it does not name, and would free that
+/// one under its put.
+#[test]
+fn a_frozen_layer_is_told_whole_only_once_its_give_backs_kept_for_a_put_have_gone_back() {
+    let place = on_a_memory_bucket();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", 64 * MIB, &[], Some("v-0"), Some("worker-0"));
+    let gated = Arc::new(WritesHeld::new(place.base()));
+    gated.let_go();
+    let engine = place.worker_on("worker-0", Arc::clone(&gated) as Arc<dyn PoolIo>);
+    let disk = engine.warm(&volume).expect("warm");
+    let mut model = Model::new(64 * MIB);
+    engine
+        .freeze(&volume, LayerName::from("v-1"))
+        .expect("v-1 begun here");
+    let a = AnyLayer::Disk(LayerName::from("v-1"));
+    let s = a_give_back_kept_of(&engine, &gated, &disk, &mut model);
+    engine
+        .freeze(&volume, LayerName::from("v-2"))
+        .expect("v-1 frozen");
+    thread::sleep(Duration::from_millis(1500));
+    assert!(
+        !place
+            .record
+            .told()
+            .iter()
+            .any(|told| matches!(told, Told::Whole { layer, .. } if *layer == a)),
+        "told whole while a give-back of it is kept for a put on its way"
+    );
+    assert!(engine.kept_back() > 0, "the give-back is still kept");
+    gated.let_held_give_backs_go();
+    let named = told_whole(&place, &a, Duration::from_secs(30)).expect("naming its places");
+    assert!(!named.iter().any(|(_, at)| *at == s), "S is not named");
+    let told = place.record.told();
+    let whole_at = told
+        .iter()
+        .position(|told| matches!(told, Told::Whole { layer, .. } if *layer == a))
+        .expect("told whole");
+    let given_at = told
+        .iter()
+        .position(|told| {
+            matches!(told, Told::GivenBack { layer, segments } if *layer == a && segments.iter().any(|(_, at)| *at == s))
+        })
+        .expect("S told given back");
+    assert!(given_at < whole_at, "S is told given back before whole");
+    assert_eq!(engine.kept_back(), 0);
+    model.check(&disk);
+}
+
+/// A segment a live layer gave back while a put of it was on its way, kept
+/// by the engine, that the record frees all the same (by any way it frees a
+/// place: as a restart's would, never told it given back), granted again on
+/// this worker to another volume's layer B. B writes there, its write in the
+/// pool and not yet put when the put of the place's life before lands and a
+/// tell of another layer's follows: what B wrote, answered and flushed,
+/// reads back as written on another worker.
+#[test]
+fn a_place_kept_for_a_put_and_granted_again_here_keeps_what_its_new_holder_wrote() {
+    let place = on_a_memory_bucket();
+    place
+        .record
+        .put("v", 64 * MIB, &[], Some("v-0"), Some("worker-0"));
+    let gated = Arc::new(WritesHeld::new(place.base()));
+    gated.let_go();
+    let engine = place.worker_on("worker-0", Arc::clone(&gated) as Arc<dyn PoolIo>);
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    let mut model = Model::new(64 * MIB);
+    let s = a_give_back_kept_of(&engine, &gated, &disk, &mut model);
+    // The record frees S, held here for v-0 and kept by the engine; what is
+    // free below S is taken, so that the next grant is S.
+    {
+        let mut state = place.record.state.lock().expect("record");
+        for segment in &mut state.segments {
+            if segment.at == s {
+                segment.usage = Use::Free;
+            } else if segment.usage == Use::Free && segment.at < s {
+                segment.usage = Use::Held {
+                    by: NodeName::from("worker-9"),
+                    layer: AnyLayer::Disk(LayerName::from("other-0")),
+                };
+            }
+        }
+    }
+    // B, of another volume here: granted S at its first write, which is
+    // pushed and put, its header with it.
+    let size = 16 * MIB;
+    place
+        .record
+        .put("w", size, &[], Some("w-0"), Some("worker-0"));
+    let b_disk = engine.warm(&VolumeName::from("w")).expect("warm w");
+    let mut b_model = Model::new(size);
+    let b = AnyLayer::Disk(LayerName::from("w-0"));
+    b_model.write(&b_disk, 0, &pattern(200, 4096));
+    let pushed_into_s = |place: &Place| {
+        let granted = place
+            .record
+            .state
+            .lock()
+            .expect("record")
+            .segments
+            .iter()
+            .any(|segment| segment.at == s && segment.layer() == Some(&b));
+        let now = stats(&engine, "w-0");
+        granted && now.pushed >= now.end
+    };
+    let until = Instant::now() + Duration::from_secs(30);
+    while !pushed_into_s(&place) {
+        assert!(Instant::now() < until, "S granted to B, its write pushed");
+        thread::sleep(Duration::from_millis(5));
+    }
+    // B writes again into S's first piece, not yet full; its flush is held,
+    // so the piece is in the pool, written and not yet put.
+    gated.flushes_held.store(true, Ordering::SeqCst);
+    let written = pattern(201, 256 * 1024);
+    b_model.write(&b_disk, 4096, &written);
+    let until = Instant::now() + Duration::from_secs(30);
+    while gated.flushes_waiting.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < until, "B's push at its flush");
+        thread::sleep(Duration::from_millis(5));
+    }
+    // The put of S's life before lands, and a tell that needs no flush
+    // follows (another volume frozen).
+    gated.let_held_give_backs_go();
+    place
+        .record
+        .put("u", size, &[], Some("u-0"), Some("worker-0"));
+    let _u = engine.warm(&VolumeName::from("u")).expect("warm u");
+    engine
+        .freeze(&VolumeName::from("u"), LayerName::from("u-1"))
+        .expect("u frozen");
+    thread::sleep(Duration::from_millis(200));
+    gated.flushes_held.store(false, Ordering::SeqCst);
+    b_disk.flush().expect("B's flush");
+    settle(&engine);
+    engine
+        .freeze(&VolumeName::from("w"), LayerName::from("w-1"))
+        .expect("B frozen");
+    let _ = told_whole(&place, &b, Duration::from_secs(30));
+    place
+        .record
+        .put("copy", size, &["w-0"], Some("copy-0"), Some("worker-1"));
+    let reader = place.worker("worker-1");
+    let copy = reader
+        .warm(&VolumeName::from("copy"))
+        .expect("warm the copy");
+    let mut read = vec![0; written.len()];
+    copy.read(4096, &mut read).expect("a read");
+    assert!(
+        read == written,
+        "what B wrote into the place granted again reads back as written"
+    );
+    b_model.check(&copy);
+}
+
+/// A drop of a volume whose live layer has a give-back kept for a put on its
+/// way, while another thread hands kept give-backs back on end, as the tells
+/// of other layers do: the segment stays kept while it is tried, so neither
+/// wait (the frozen layer's before whole, the drop's before dropped) finds
+/// it gone while its put is still on its way. Nothing is told whole or
+/// dropped until it lands; then the give-back, whole and dropped, in order.
+#[test]
+fn a_drop_waiting_for_a_kept_give_back_is_not_told_while_another_hand_back_tries_it() {
+    let (place, engine, gated, volume) = with_a_give_back_kept();
+    let v0 = AnyLayer::Disk(LayerName::from("v-0"));
+    let stop = Arc::new(AtomicBool::new(false));
+    let looping = {
+        let (engine, stop) = (Arc::clone(&engine), Arc::clone(&stop));
+        thread::spawn(move || {
+            while !stop.load(Ordering::Acquire) {
+                let _ = engine.give_back_kept();
+            }
+        })
+    };
+    let dropping = {
+        let (engine, volume) = (Arc::clone(&engine), volume.clone());
+        thread::spawn(move || engine.drop_volume(&volume))
+    };
+    thread::sleep(Duration::from_secs(2));
+    let whole = |told: &Told| matches!(told, Told::Whole { layer, .. } if *layer == v0);
+    assert!(
+        !place.record.told().iter().any(whole),
+        "told whole while a give-back of it is kept for a put on its way"
+    );
+    assert!(!told_dropped(&place, &volume), "nothing told dropped");
+    assert!(engine.kept_back() > 0, "the give-back is still kept");
+    gated.let_held_give_backs_go();
+    dropping
+        .join()
+        .expect("the drop ran")
+        .expect("dropped once the put has landed");
+    stop.store(true, Ordering::Release);
+    looping.join().expect("the loop ends");
+    let told = place.record.told();
+    let given = told
+        .iter()
+        .position(|told| matches!(told, Told::GivenBack { layer, .. } if *layer == v0))
+        .expect("the kept give-back told");
+    let whole_at = told.iter().position(whole).expect("told whole");
+    let dropped_at = told
+        .iter()
+        .position(|told| matches!(told, Told::Dropped(of) if *of == volume))
+        .expect("told dropped");
+    assert!(
+        given < whole_at && whole_at < dropped_at,
+        "given back, whole, dropped"
+    );
+    assert_eq!(engine.kept_back(), 0);
+}
+
+/// A retry of kept give-backs that copied what is kept, its try still to
+/// come, while the record frees the place and grants it here to another
+/// volume's layer B, which writes there: the try lets go of nothing of B's
+/// life, its writes in the pool and not yet put, and tells nothing; what B
+/// wrote reads back as written on another worker.
+#[test]
+fn a_kept_give_back_tried_after_its_place_was_granted_again_lets_go_of_nothing_of_the_new_life() {
+    let place = on_a_memory_bucket();
+    place
+        .record
+        .put("v", 64 * MIB, &[], Some("v-0"), Some("worker-0"));
+    let gated = Arc::new(WritesHeld::new(place.base()));
+    gated.let_go();
+    let engine = place.worker_on("worker-0", Arc::clone(&gated) as Arc<dyn PoolIo>);
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    let mut model = Model::new(64 * MIB);
+    let s = a_give_back_kept_of(&engine, &gated, &disk, &mut model);
+    let size = 16 * MIB;
+    place
+        .record
+        .put("w", size, &[], Some("w-0"), Some("worker-0"));
+    let b_disk = engine.warm(&VolumeName::from("w")).expect("warm w");
+    settle(&engine);
+    // A retry copies what is kept and waits before its try, the put of S's
+    // life before still on its way.
+    gated.give_back_pause.store(true, Ordering::SeqCst);
+    let retry = {
+        let engine = Arc::clone(&engine);
+        thread::Builder::new()
+            .name(String::from("the-retry"))
+            .spawn(move || engine.give_back_kept())
+            .expect("the retry's thread")
+    };
+    let until = Instant::now() + Duration::from_secs(10);
+    while !gated.give_back_paused.load(Ordering::SeqCst) {
+        assert!(Instant::now() < until, "the retry at its try");
+        thread::sleep(Duration::from_millis(5));
+    }
+    // Meanwhile the record frees S, and grants it here to B.
+    {
+        let mut state = place.record.state.lock().expect("record");
+        for segment in &mut state.segments {
+            if segment.at == s {
+                segment.usage = Use::Free;
+            } else if segment.usage == Use::Free && segment.at < s {
+                segment.usage = Use::Held {
+                    by: NodeName::from("worker-9"),
+                    layer: AnyLayer::Disk(LayerName::from("other-0")),
+                };
+            }
+        }
+    }
+    let b = AnyLayer::Disk(LayerName::from("w-0"));
+    let mut b_model = Model::new(size);
+    b_model.write(&b_disk, 0, &pattern(200, 4096));
+    let until = Instant::now() + Duration::from_secs(30);
+    loop {
+        let granted = place
+            .record
+            .state
+            .lock()
+            .expect("record")
+            .segments
+            .iter()
+            .any(|segment| segment.at == s && segment.layer() == Some(&b));
+        let now = stats(&engine, "w-0");
+        if granted && now.pushed >= now.end {
+            break;
+        }
+        assert!(Instant::now() < until, "S granted to B, its write pushed");
+        thread::sleep(Duration::from_millis(5));
+    }
+    // Before the grant, the life before was S's: a tell meanwhile may have
+    // told it given back. From the grant on, nothing is told of it.
+    let told_at_grant = place.record.told().len();
+    gated.flushes_held.store(true, Ordering::SeqCst);
+    let written = pattern(201, 256 * 1024);
+    b_model.write(&b_disk, 4096, &written);
+    let until = Instant::now() + Duration::from_secs(30);
+    while gated.flushes_waiting.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < until, "B's push at its flush");
+        thread::sleep(Duration::from_millis(5));
+    }
+    // The put of S's life before lands, and the retry tries its copy now,
+    // B's piece written and not yet put.
+    gated.let_held_give_backs_go();
+    gated.give_back_resumed.store(true, Ordering::SeqCst);
+    // It may hand back another kept segment of v-0's, whose put landed
+    // too: of S, nothing (below).
+    let _ = retry.join().expect("the retry ran");
+    assert!(
+        !place.record.told()[told_at_grant..].iter().any(|told| {
+            matches!(told, Told::GivenBack { layer, segments } if *layer == AnyLayer::Disk(LayerName::from("v-0")) && segments.iter().any(|(_, at)| *at == s))
+        }),
+        "the place is not told given back for the life before"
+    );
+    gated.flushes_held.store(false, Ordering::SeqCst);
+    b_disk.flush().expect("B's flush");
+    settle(&engine);
+    engine
+        .freeze(&VolumeName::from("w"), LayerName::from("w-1"))
+        .expect("B frozen");
+    let _ = told_whole(&place, &b, Duration::from_secs(30));
+    place
+        .record
+        .put("copy", size, &["w-0"], Some("copy-0"), Some("worker-1"));
+    let reader = place.worker("worker-1");
+    let copy = reader
+        .warm(&VolumeName::from("copy"))
+        .expect("warm the copy");
+    let mut read = vec![0; written.len()];
+    copy.read(4096, &mut read).expect("a read");
+    assert!(
+        read == written,
+        "what B wrote into the place granted again reads back as written"
+    );
+    b_model.check(&copy);
+}
+
+/// A place kept here for a put of its life before, freed by the record and
+/// granted on another worker to a layer C, which then comes here: its open
+/// finds the place as C's, with no grant made here. What was kept of it is
+/// let go of then, so that the kept give-back, once its put lands, lets go
+/// of nothing of C's writes there, in the pool and not yet put.
+#[test]
+fn a_place_kept_for_a_put_and_found_here_as_another_layers_keeps_what_that_layer_writes() {
+    let place = on_a_memory_bucket();
+    place
+        .record
+        .put("v", 64 * MIB, &[], Some("v-0"), Some("worker-0"));
+    let gated = Arc::new(WritesHeld::new(place.base()));
+    gated.let_go();
+    let engine = place.worker_on("worker-0", Arc::clone(&gated) as Arc<dyn PoolIo>);
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    let mut model = Model::new(64 * MIB);
+    let s = a_give_back_kept_of(&engine, &gated, &disk, &mut model);
+    {
+        let mut state = place.record.state.lock().expect("record");
+        for segment in &mut state.segments {
+            if segment.at == s {
+                segment.usage = Use::Free;
+            } else if segment.usage == Use::Free && segment.at < s {
+                segment.usage = Use::Held {
+                    by: NodeName::from("worker-9"),
+                    layer: AnyLayer::Disk(LayerName::from("other-0")),
+                };
+            }
+        }
+    }
+    // C, on worker-1, is granted S and writes there, all of it pushed.
+    let size = 16 * MIB;
+    let c = AnyLayer::Disk(LayerName::from("c-0"));
+    place
+        .record
+        .put("c", size, &[], Some("c-0"), Some("worker-1"));
+    let mut c_model = Model::new(size);
+    {
+        let other = place.worker("worker-1");
+        let c_disk = other.warm(&VolumeName::from("c")).expect("warm c there");
+        c_model.write(&c_disk, 0, &pattern(200, 4096));
+        c_disk.flush().expect("a flush there");
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
+            let granted = place
+                .record
+                .state
+                .lock()
+                .expect("record")
+                .segments
+                .iter()
+                .any(|segment| segment.at == s && segment.layer() == Some(&c));
+            let now = stats(&other, "c-0");
+            if granted && now.pushed >= now.end {
+                break;
+            }
+            assert!(
+                Instant::now() < until,
+                "S granted to C there, its write pushed"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        settle(&other);
+        let _ = other.stop();
+    }
+    // C comes here: what worker-1 held for it, worker-0 holds.
+    {
+        let mut state = place.record.state.lock().expect("record");
+        for segment in &mut state.segments {
+            if let Use::Held { by, layer } = &mut segment.usage
+                && by.as_str() == "worker-1"
+                && *layer == c
+            {
+                *by = NodeName::from("worker-0");
+            }
+        }
+        if let Some(volume) = state.volumes.get_mut(&VolumeName::from("c")) {
+            volume.open = Some(NodeName::from("worker-0"));
+        }
+    }
+    let kept_before = engine.kept_back();
+    let c_disk = engine.warm(&VolumeName::from("c")).expect("warm c here");
+    assert_eq!(
+        engine.kept_back(),
+        kept_before - 1,
+        "what was kept of the place found as C's, and that alone, is let go of"
+    );
+    // C writes into S here, its flush held; the put of S's life before
+    // lands, and a retry runs.
+    gated.flushes_held.store(true, Ordering::SeqCst);
+    let written = pattern(201, 256 * 1024);
+    c_model.write(&c_disk, 4096, &written);
+    let until = Instant::now() + Duration::from_secs(30);
+    while gated.flushes_waiting.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < until, "C's push at its flush");
+        thread::sleep(Duration::from_millis(5));
+    }
+    gated.let_held_give_backs_go();
+    let _ = engine.give_back_kept();
+    gated.flushes_held.store(false, Ordering::SeqCst);
+    c_disk.flush().expect("C's flush");
+    settle(&engine);
+    engine
+        .freeze(&VolumeName::from("c"), LayerName::from("c-1"))
+        .expect("C frozen");
+    let _ = told_whole(&place, &c, Duration::from_secs(30));
+    place
+        .record
+        .put("copy", size, &["c-0"], Some("copy-0"), Some("worker-2"));
+    let reader = place.worker("worker-2");
+    let copy = reader
+        .warm(&VolumeName::from("copy"))
+        .expect("warm the copy");
+    let mut read = vec![0; written.len()];
+    copy.read(4096, &mut read).expect("a read");
+    assert!(
+        read == written,
+        "what C wrote into the place found here reads back as written"
+    );
+    c_model.check(&copy);
 }
 
 /// The same for a volume given up once another worker has it: released for

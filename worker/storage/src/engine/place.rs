@@ -5,7 +5,7 @@ use std::sync::{Arc, mpsc};
 use super::EngineError;
 use super::cluster::{AnyLayer, NodeName, PoolName, Segment, Use};
 use super::format::{BLOCK, BLOCK_U64, PIECE, SegmentHeader, SegmentKind};
-use super::pool::{PoolFailure, PoolIo};
+use super::pool::{LetGo, PoolFailure, PoolIo};
 
 #[derive(Clone)]
 pub struct PoolPlace {
@@ -167,6 +167,37 @@ impl Pools {
     /// same, as what is left of it is written over when it is used again.
     /// Answers the segments of `segments` a pool could not let go of yet,
     /// a write of them still on its way: kept, to be given back later.
+    /// The life `segment` has in its pool now (see [`PoolIo::life`]).
+    pub fn life(&self, segment: &(PoolName, u64)) -> u64 {
+        self.pools
+            .get(&segment.0)
+            .map_or(0, |pool| pool.life(segment.1))
+    }
+
+    /// Begins a new life of `segment` in its pool (see [`PoolIo::new_life`]).
+    pub fn new_life(&self, segment: &(PoolName, u64)) {
+        if let Some(pool) = self.pools.get(&segment.0) {
+            pool.new_life(segment.1, self.segment);
+        }
+    }
+
+    /// Lets the pool of `segment`, given back in `life`, go of it: whether
+    /// it did (or could not, said as in [`Pools::give_back`]), could not yet,
+    /// or the place has begun another life since (None: nothing of it is let
+    /// go of, and nothing is to be told).
+    pub fn give_back_in(&self, segment: &(PoolName, u64), life: u64) -> Option<LetGo> {
+        let Some(pool) = self.pools.get(&segment.0) else {
+            return Some(LetGo::Done);
+        };
+        match pool.give_back_in(segment.1, self.segment, life) {
+            Ok(answer) => answer,
+            Err(failure) => {
+                tracing::warn!(pool = %segment.0, at = segment.1, %failure, "a segment given back is not let go of in its pool: what is left of it is written over when it is used again");
+                Some(LetGo::Done)
+            }
+        }
+    }
+
     pub fn give_back(&self, segments: &[(PoolName, u64)]) -> Vec<(PoolName, u64)> {
         let mut kept = Vec::new();
         for (name, at) in segments {
