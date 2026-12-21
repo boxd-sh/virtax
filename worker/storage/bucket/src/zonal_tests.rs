@@ -3,7 +3,7 @@ use std::sync::mpsc;
 
 use tokio::sync::mpsc as channel;
 use tokio_stream::wrappers::ReceiverStream;
-use virtax_bucket_store::zonal::{BUCKET, Cut, Zonal as StandIn};
+use virtax_bucket_store::zonal::{BUCKET, Cut, ROUTE, Zonal as StandIn};
 
 use super::streams::MESSAGE;
 use super::*;
@@ -36,6 +36,9 @@ fn rig_with(switch: impl FnOnce(&mut virtax_bucket_store::zonal::Switches)) -> R
         .build()
         .expect("a runtime");
     let stand_in = StandIn::new();
+    // From outside a bucket's zone every new stream is redirected once: so
+    // is every stream of these tests, unless one says otherwise.
+    stand_in.switch(|switches| switches.redirect = true);
     stand_in.switch(switch);
     let (at, raw) = runtime.block_on(async {
         let (at, task) = stand_in.serve().await.expect("served");
@@ -53,6 +56,18 @@ fn rig_with(switch: impl FnOnce(&mut virtax_bucket_store::zonal::Switches)) -> R
         at,
         raw,
     }
+}
+
+/// A request of the test's own, on the route a redirect gives.
+fn routed<T>(message: T) -> tonic::Request<T> {
+    let mut request = tonic::Request::new(message);
+    request.metadata_mut().insert(
+        "x-goog-request-params",
+        format!("bucket={BUCKET}&routing_token={ROUTE}")
+            .parse()
+            .expect("a header"),
+    );
+    request
 }
 
 fn config(rig: &Rig, bearer: Arc<dyn Bearer>) -> Config {
@@ -117,7 +132,7 @@ impl Rig {
             let mut answers = self
                 .raw
                 .clone()
-                .bidi_write_object(ReceiverStream::new(asked))
+                .bidi_write_object(routed(ReceiverStream::new(asked)))
                 .await
                 .expect("opened")
                 .into_inner();
@@ -176,7 +191,7 @@ impl Rig {
             let mut answers = self
                 .raw
                 .clone()
-                .bidi_write_object(ReceiverStream::new(asked))
+                .bidi_write_object(routed(ReceiverStream::new(asked)))
                 .await
                 .expect("opened")
                 .into_inner();
@@ -855,7 +870,11 @@ fn a_write_cut_to_its_deadline_leaves_its_key_unsettled_a_while() {
 /// and reads on connections of their own, so that none waits.
 #[test]
 fn streams_past_a_connection_s_share_go_on_another_and_reads_apart() {
-    let rig = rig_with(|switches| switches.streams = Some(100));
+    // Its subject is connections: no redirect doubling its 200 opens.
+    let rig = rig_with(|switches| {
+        switches.streams = Some(100);
+        switches.redirect = false;
+    });
     let zonal = client(&rig);
     let kept = 2 * lanes::STREAMS + 20;
     for at in 0..kept {
@@ -932,7 +951,7 @@ fn a_read_on_a_tag_takes_the_same_bytes_finalized_since() {
         let mut answers = rig
             .raw
             .clone()
-            .bidi_write_object(ReceiverStream::new(asked))
+            .bidi_write_object(routed(ReceiverStream::new(asked)))
             .await
             .expect("opened")
             .into_inner();

@@ -405,7 +405,9 @@ impl<'a> Tries<'a> {
             if let Some(token) = &self.token {
                 self.inner.bearer.refused(token);
             }
-            if let Some(renewals) = renewals.as_mut() {
+            // A renewal that landed already, another call's: nothing to wait.
+            let renewed = self.inner.bearer.token().ok().flatten() != self.token;
+            if let Some(renewals) = renewals.as_mut().filter(|_| !renewed) {
                 let until = self.by.min(Instant::now() + RENEWAL_WAIT);
                 let _ = tokio::time::timeout_at(
                     tokio::time::Instant::from_std(until),
@@ -495,9 +497,26 @@ fn encoded(value: &str) -> String {
 impl Inner {
     /// `message` with the token and the bucket's routing parameter.
     fn sendable<T>(&self, message: T, token: Option<&str>) -> Result<tonic::Request<T>, Status> {
+        self.routed(message, token, None)
+    }
+
+    /// As [`Inner::sendable`], with the routing token a redirect gave.
+    fn routed<T>(
+        &self,
+        message: T,
+        token: Option<&str>,
+        route: Option<&str>,
+    ) -> Result<tonic::Request<T>, Status> {
         let mut request = tonic::Request::new(message);
         let metadata = request.metadata_mut();
-        let params = format!("bucket={}", encoded(&self.bucket));
+        let params = match route {
+            None => format!("bucket={}", encoded(&self.bucket)),
+            Some(route) => format!(
+                "bucket={}&routing_token={}",
+                encoded(&self.bucket),
+                encoded(route)
+            ),
+        };
         metadata.insert(
             "x-goog-request-params",
             params
@@ -518,6 +537,10 @@ impl Inner {
     /// One read stream: `key`'s description, of generation `generation`
     /// where one is given, and `[from, from + into.len())` of it into
     /// `into` when a length is asked; how many bytes came, from `from` on.
+    /// A read stream redirected (from outside the bucket's zone, every new
+    /// one is) is asked again at once with the redirect's routing token and
+    /// read handle, the token kept for the key's later reads. A redirect
+    /// with no token is a refusal: never asked again as it was.
     async fn read_stream(
         &self,
         key: &str,
@@ -526,10 +549,55 @@ impl Inner {
         into: &mut [u8],
         token: Option<String>,
     ) -> Result<(storage::Object, usize), Status> {
+        let route = self.writes.read_route(key);
+        let first = self
+            .read_on(key, generation, from, into, token.clone(), route, None)
+            .await;
+        let Err(status) = first else {
+            return first;
+        };
+        let Some(redirect) = streams::read_redirect_of(&status) else {
+            return Err(status);
+        };
+        let Some(route) = redirect.routing_token else {
+            return Err(Status::permission_denied(format!(
+                "{key}: a read redirected with no routing token"
+            )));
+        };
+        self.writes.read_routed(key, route.clone());
+        self.read_on(
+            key,
+            generation,
+            from,
+            into,
+            token,
+            Some(route),
+            redirect.read_handle,
+        )
+        .await
+    }
+
+    /// One read stream, on `route` and `handle` where a redirect gave them.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a read is its key, generation, place and buffer, its token and its route"
+    )]
+    async fn read_on(
+        &self,
+        key: &str,
+        generation: i64,
+        from: u64,
+        into: &mut [u8],
+        token: Option<String>,
+        route: Option<String>,
+        handle: Option<storage::BidiReadHandle>,
+    ) -> Result<(storage::Object, usize), Status> {
         let spec = BidiReadObjectSpec {
             bucket: self.bucket.clone(),
             object: key.to_owned(),
             generation,
+            routing_token: route.clone(),
+            read_handle: handle,
             ..BidiReadObjectSpec::default()
         };
         let ranges = match into.len() {
@@ -547,7 +615,11 @@ impl Inner {
             read_object_spec: Some(spec),
             read_ranges: ranges,
         };
-        let request = self.sendable(futures_util::stream::iter([first]), token.as_deref())?;
+        let request = self.routed(
+            futures_util::stream::iter([first]),
+            token.as_deref(),
+            route.as_deref(),
+        )?;
         let (mut client, _busy) = self.reads.take();
         // The first answer within first_byte, each after within stall.
         let mut wait = self.settings.first_byte;

@@ -68,6 +68,8 @@ pub(super) struct Writes {
     lost: Mutex<HashSet<(String, i64)>>,
     /// The routing token a redirect gave, by key.
     route: Mutex<HashMap<String, String>>,
+    /// The routing token a read stream's redirect gave, by key.
+    read_route: Mutex<HashMap<String, String>>,
     /// Keys whose last write was cut, and when.
     cut: Mutex<HashMap<String, Instant>>,
     /// Keys with a scratch object of this client's not moved onto them.
@@ -105,6 +107,39 @@ fn redirect_of(status: &Status) -> Option<BidiWriteObjectRedirectedError> {
         .into_iter()
         .find(|detail| detail.type_url == REDIRECTED)
         .and_then(|detail| BidiWriteObjectRedirectedError::decode(detail.value.as_slice()).ok())
+}
+
+const READ_REDIRECTED: &str = "type.googleapis.com/google.storage.v2.BidiReadObjectRedirectedError";
+
+/// The redirect a refused read stream carries, if it carries one.
+pub(super) fn read_redirect_of(
+    status: &Status,
+) -> Option<crate::google::storage::v2::BidiReadObjectRedirectedError> {
+    if status.code() != Code::Aborted {
+        return None;
+    }
+    Detailed::decode(status.details())
+        .ok()?
+        .details
+        .into_iter()
+        .find(|detail| detail.type_url == READ_REDIRECTED)
+        .and_then(|detail| {
+            crate::google::storage::v2::BidiReadObjectRedirectedError::decode(
+                detail.value.as_slice(),
+            )
+            .ok()
+        })
+}
+
+impl Writes {
+    /// The routing token `key`'s read streams were redirected with.
+    pub(super) fn read_route(&self, key: &str) -> Option<String> {
+        locked(&self.read_route).get(key).cloned()
+    }
+
+    pub(super) fn read_routed(&self, key: &str, token: String) {
+        locked(&self.read_route).insert(key.to_owned(), token);
+    }
 }
 
 /// How a write began, so that a try after a cut knows what may be its own.
@@ -260,20 +295,7 @@ impl Inner {
             let outgoing = futures_util::stream::unfold(asking, |mut asking| async move {
                 asking.recv().await.map(|message| (message, asking))
             });
-            let mut request = self.sendable(outgoing, token)?;
-            if let Some(route) = &route {
-                let params = format!(
-                    "bucket={}&routing_token={}",
-                    super::encoded(&self.bucket),
-                    super::encoded(route)
-                );
-                request.metadata_mut().insert(
-                    "x-goog-request-params",
-                    params
-                        .parse()
-                        .map_err(|_| Status::invalid_argument("a routing token unsendable"))?,
-                );
-            }
+            let request = self.routed(outgoing, token, route.as_deref())?;
             let (mut client, busy) = self.write_lanes.take();
             let opened = async {
                 let mut answers = client.bidi_write_object(request).await?.into_inner();

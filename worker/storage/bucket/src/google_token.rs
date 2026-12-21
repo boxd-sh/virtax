@@ -130,8 +130,9 @@ impl MetadataToken {
     /// Asks the metadata server at `metadata` for the VM's scopes and its
     /// first token, on a thread of its own that then keeps it fresh until
     /// the token is dropped. Blocks its caller until the first token comes,
-    /// or start gives up: three tries, each within two seconds, a second and
-    /// then two apart. It may be called from inside a runtime.
+    /// or start gives up: three tries, each two asks of at most two seconds,
+    /// a second and then two apart, so at most 15 s. It may be called from
+    /// inside a runtime.
     ///
     /// # Errors
     ///

@@ -12,7 +12,8 @@
 //! - `VIRTAX_ZONAL_MOVING`: how many seconds Q2's loops run, 60 if not set.
 //!
 //! `bucket-zonal-trials dry [q0 …]` asks the zonal stand-in instead, on the
-//! loopback, with a token it requires and Q2 for 3 s.
+//! loopback, with a token it requires, every new stream redirected once as
+//! from outside the bucket's zone, and Q2 for 3 s.
 
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
@@ -93,7 +94,11 @@ fn trials() -> Result<(), String> {
     let stand_in = virtax_bucket_store::zonal::Zonal::new();
     let (host, port, address, wire) = match dry {
         true => {
-            stand_in.switch(|switches| switches.token = Some(DRY_TOKEN.to_owned()));
+            // As from outside the bucket's zone: every new stream redirected.
+            stand_in.switch(|switches| {
+                switches.token = Some(DRY_TOKEN.to_owned());
+                switches.redirect = true;
+            });
             let at = runtime
                 .block_on(stand_in.serve())
                 .map_err(|error| format!("the stand-in would not serve: {error}"))?

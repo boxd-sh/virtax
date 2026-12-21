@@ -100,6 +100,8 @@ fn served() -> Served {
         .build()
         .expect("a runtime");
     let stand_in = StandIn::new();
+    // As from outside the bucket's zone: every new stream redirected once.
+    stand_in.switch(|switches| switches.redirect = true);
     let at = runtime.block_on(async {
         let (at, task) = stand_in.serve().await.expect("served");
         std::mem::forget(task);
