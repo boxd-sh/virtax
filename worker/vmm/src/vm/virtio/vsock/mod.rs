@@ -142,6 +142,7 @@ impl Backend for Vsock {
                 Activated::ByDriver | Activated::AfterPause => Announce::Nothing,
             },
             taking: Taking::Open,
+            owed: Owed::default(),
         };
         let thread = std::thread::Builder::new()
             .name("virtax-vsock".into())
@@ -211,6 +212,36 @@ struct Device {
     stop: Stop,
     announce: Announce,
     taking: Taking,
+    owed: Owed,
+}
+
+/// The buffers a queue's passes used that the machine has not been told of
+/// yet: told by the first pass that ends without spending its budget, or as
+/// the device stops, so that none is used untold.
+#[derive(Default)]
+struct Owed {
+    tx: bool,
+    rx: bool,
+}
+
+/// Tells the machine of what `active`'s passes used, once a pass ends with
+/// nothing left to take now: `used` by this pass, `spent` if it ended on its
+/// budget.
+fn tell(memory: &GuestMemoryMmap, active: &mut Active, owed: &mut bool, used: bool, spent: bool) {
+    if tells(owed, used, spent) {
+        interrupt(memory, active);
+    }
+}
+
+/// Whether a pass that `used` buffers, and ended on its budget if `spent`,
+/// tells the machine now of what is `owed` (which it then no longer is).
+fn tells(owed: &mut bool, used: bool, spent: bool) -> bool {
+    *owed |= used;
+    let now = *owed && !spent;
+    if now {
+        *owed = false;
+    }
+    now
 }
 
 fn pollfd(fd: &impl AsRawFd) -> libc::pollfd {
@@ -273,10 +304,25 @@ impl Device {
                 let _ = active.kick.read();
             }
         }
+        self.tell_owed();
         [self.rx, self.tx, self.event]
             .into_iter()
             .map(|active| active.map(|active| active.queue))
             .collect()
+    }
+
+    /// Stopped with buffers used and not yet told of: told now, so that a
+    /// device set going again owes nothing it does not know of.
+    fn tell_owed(&mut self) {
+        let memory = &self.memory;
+        for (active, owed) in [
+            (&mut self.tx, &mut self.owed.tx),
+            (&mut self.rx, &mut self.owed.rx),
+        ] {
+            if let Some(active) = active {
+                tell(memory, active, owed, false, false);
+            }
+        }
     }
 
     /// Serves the device's queues for one pass: whether a pass spent its
@@ -295,10 +341,8 @@ impl Device {
             self.taking = taking;
             spent |= more;
             // A pass that spent its budget goes around again at once: what it
-            // used is told when a pass finds the ring empty, as before.
-            if used && !more {
-                interrupt(memory, tx);
-            }
+            // used is told by the first pass that does not.
+            tell(memory, tx, &mut self.owed.tx, used, more);
         }
         if self.announce == Announce::TransportReset
             && let Some(event) = &mut self.event
@@ -343,9 +387,7 @@ impl Device {
                 received(memory, &mut rx.queue, &self.shared.connections, &self.stop)?;
             self.taking = taking;
             spent |= more;
-            if used && !more {
-                interrupt(memory, rx);
-            }
+            tell(memory, rx, &mut self.owed.rx, used, more);
             if stopped
                 && taking == Taking::Open
                 && let Some(tx) = &mut self.tx
@@ -359,9 +401,7 @@ impl Device {
                 )?;
                 self.taking = taking;
                 spent |= more;
-                if used && !more {
-                    interrupt(memory, tx);
-                }
+                tell(memory, tx, &mut self.owed.tx, used, more);
             }
         }
         Ok(spent)
@@ -1057,6 +1097,283 @@ mod tests {
             .err()
             .map(|error| error.kind());
         assert_eq!(refused, Some(io::ErrorKind::ConnectionRefused));
+    }
+
+    /// The guest is told of every buffer the device used, however the
+    /// device's passes fall: here a pass that fills every buffer the ring
+    /// holds, while the guest gives it more, ends on its budget, and the next
+    /// finds nothing more to give.
+    mod told {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        use virtio_queue::{Queue, QueueT};
+        use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+        use vmm_sys_util::eventfd::EventFd;
+
+        use super::super::packet::{GUEST_CID, HOST_CID, Header, Op, STREAM};
+        use super::super::{Activated, Activation, Active, Backend, VERSION_1, Vsock, lock};
+        use crate::vm::virtio::Interrupt;
+
+        const SIZE: u16 = 16;
+        const TABLE: u64 = 0x1000;
+        const AVAILABLE: u64 = 0x2000;
+        const USED: u64 = 0x3000;
+        const BUFFERS: u64 = 0x10000;
+        const ANSWERS: u16 = 16;
+
+        /// Whether vector 0 of `msix` was raised: with the table not enabled,
+        /// a raised vector is held pending.
+        fn raised(msix: &crate::vm::interrupts::Msix) -> bool {
+            let mut bits = [0u8; 8];
+            msix.read_pending(0, &mut bits);
+            bits[0] & 1 != 0
+        }
+
+        /// One round: the host owes the guest `ANSWERS` answers, the guest
+        /// keeps its receive ring full; once every answer is in a buffer and
+        /// the device is idle (or, when `stopped`, stopped at once, then set
+        /// going again from where it stopped as it says), whether the guest
+        /// was told.
+        fn told_once_all_received(stopped: Option<Activated>) -> bool {
+            let vm = crate::vm::arch::machine_for_tests();
+            let routes = Arc::new(
+                crate::vm::interrupts::Routes::new(Arc::new(vm), Default::default())
+                    .expect("routes"),
+            );
+            let msix = Arc::new(crate::vm::interrupts::Msix::new(routes, 3, 0).expect("MSI-X"));
+            let memory =
+                GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x80_0000)]).unwrap();
+            for index in 0..u64::from(SIZE) {
+                let place = GuestAddress(TABLE + index * 16);
+                memory.write_obj(BUFFERS + index * 0x1000, place).unwrap();
+                memory.write_obj(256u32, GuestAddress(place.0 + 8)).unwrap();
+                memory.write_obj(2u16, GuestAddress(place.0 + 12)).unwrap();
+            }
+            let mut queue = Queue::new(SIZE).unwrap();
+            queue.set_desc_table_address(Some(TABLE as u32), Some(0));
+            queue.set_avail_ring_address(Some(AVAILABLE as u32), Some(0));
+            queue.set_used_ring_address(Some(USED as u32), Some(0));
+            queue.set_ready(true);
+            let kick = EventFd::new(vmm_sys_util::eventfd::EFD_NONBLOCK).unwrap();
+            let kicking = kick.try_clone().unwrap();
+            let mut vsock = Vsock::new().unwrap();
+            vsock
+                .activate(Activation {
+                    activated: Activated::ByDriver,
+                    memory: memory.clone(),
+                    features: VERSION_1,
+                    queues: vec![
+                        Some(Active {
+                            queue,
+                            kick,
+                            interrupt: Interrupt {
+                                msix: msix.clone(),
+                                vector: 0,
+                            },
+                        }),
+                        None,
+                        None,
+                    ],
+                })
+                .expect("activated");
+            let refilling = Arc::new(AtomicBool::new(true));
+            let refiller = std::thread::spawn({
+                let (memory, refilling) = (memory.clone(), refilling.clone());
+                move || {
+                    let mut given = 0u16;
+                    while refilling.load(Ordering::SeqCst) {
+                        let used: u16 = memory.read_obj(GuestAddress(USED + 2)).unwrap();
+                        let refilled = given.wrapping_sub(used) < SIZE;
+                        while given.wrapping_sub(used) < SIZE {
+                            memory
+                                .write_obj(
+                                    given % SIZE,
+                                    GuestAddress(AVAILABLE + 4 + u64::from(given % SIZE) * 2),
+                                )
+                                .unwrap();
+                            given = given.wrapping_add(1);
+                            memory
+                                .write_obj(given, GuestAddress(AVAILABLE + 2))
+                                .unwrap();
+                        }
+                        if refilled {
+                            let _ = kicking.write(1);
+                        }
+                        std::hint::spin_loop();
+                    }
+                }
+            });
+            {
+                let mut connections = lock(&vsock.shared.connections);
+                for port in 0..u32::from(ANSWERS) {
+                    connections.receive(
+                        &Header {
+                            src_cid: GUEST_CID,
+                            dst_cid: HOST_CID,
+                            src_port: 5000 + port,
+                            dst_port: 99,
+                            kind: STREAM,
+                            op: Op::Request as u16,
+                            buf_alloc: 1 << 16,
+                            ..Header::default()
+                        },
+                        &[],
+                    );
+                }
+            }
+            vsock.shared.signal();
+            let since = Instant::now();
+            while memory.read_obj::<u16>(GuestAddress(USED + 2)).unwrap() < ANSWERS {
+                assert!(
+                    since.elapsed() < Duration::from_secs(5),
+                    "every answer is given: {} used, {} offered, owed {}",
+                    memory.read_obj::<u16>(GuestAddress(USED + 2)).unwrap(),
+                    memory.read_obj::<u16>(GuestAddress(AVAILABLE + 2)).unwrap(),
+                    !lock(&vsock.shared.connections).takes_more(1)
+                );
+                std::thread::sleep(Duration::from_micros(100));
+            }
+            if let Some(again) = stopped {
+                let positions = vsock.quiesce().expect("quiet");
+                let told = raised(&msix);
+                let at = positions[0].expect("the receive queue's position");
+                let mut queue = Queue::new(SIZE).unwrap();
+                queue.set_desc_table_address(Some(TABLE as u32), Some(0));
+                queue.set_avail_ring_address(Some(AVAILABLE as u32), Some(0));
+                queue.set_used_ring_address(Some(USED as u32), Some(0));
+                queue.set_next_avail(at.next_avail);
+                queue.set_next_used(at.next_used);
+                queue.set_ready(true);
+                if again == Activated::FromState {
+                    vsock = Vsock::new().unwrap();
+                }
+                vsock
+                    .activate(Activation {
+                        activated: again,
+                        memory: memory.clone(),
+                        features: VERSION_1,
+                        queues: vec![
+                            Some(Active {
+                                queue,
+                                kick: EventFd::new(vmm_sys_util::eventfd::EFD_NONBLOCK).unwrap(),
+                                interrupt: Interrupt {
+                                    msix: msix.clone(),
+                                    vector: 0,
+                                },
+                            }),
+                            None,
+                            None,
+                        ],
+                    })
+                    .expect("set going again");
+                std::thread::sleep(Duration::from_millis(20));
+                refilling.store(false, Ordering::SeqCst);
+                refiller.join().unwrap();
+                drop(vsock);
+                return told;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            let told = raised(&msix);
+            refilling.store(false, Ordering::SeqCst);
+            refiller.join().unwrap();
+            drop(vsock);
+            told
+        }
+
+        #[test]
+        #[ignore = "needs /dev/kvm"]
+        fn a_guest_is_told_of_every_buffer_given_though_the_pass_that_gave_it_spent_its_budget() {
+            let untold = (0..30).filter(|_| !told_once_all_received(None)).count();
+            assert_eq!(
+                untold, 0,
+                "{untold} of 30 rounds gave buffers the guest was not told of"
+            );
+        }
+
+        /// The device is stopped the moment the last answer is in a buffer,
+        /// maybe right after the pass that gave it spent its budget: the
+        /// guest is told as the device stops, and the device set going again
+        /// (a resume in place, or a restore into a fresh one) owes nothing.
+        #[test]
+        #[ignore = "needs /dev/kvm"]
+        fn a_guest_is_told_of_every_buffer_given_before_a_stop_after_a_pause_and_a_restore() {
+            for again in [Activated::AfterPause, Activated::FromState] {
+                let untold = (0..30)
+                    .filter(|_| !told_once_all_received(Some(again)))
+                    .count();
+                assert_eq!(
+                    untold, 0,
+                    "{untold} of 30 stops left buffers the guest was not told of"
+                );
+            }
+        }
+
+        /// A device that stops right after a pass that spent its budget,
+        /// with buffers used and not yet told of, tells the guest as it stops.
+        #[test]
+        #[ignore = "needs /dev/kvm"]
+        fn a_device_stopped_with_buffers_untold_tells_them_as_it_stops() {
+            let vm = crate::vm::arch::machine_for_tests();
+            let routes = Arc::new(
+                crate::vm::interrupts::Routes::new(Arc::new(vm), Default::default())
+                    .expect("routes"),
+            );
+            let msix = Arc::new(crate::vm::interrupts::Msix::new(routes, 3, 0).expect("MSI-X"));
+            let memory =
+                GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x80_0000)]).unwrap();
+            let mut queue = Queue::new(SIZE).unwrap();
+            queue.set_desc_table_address(Some(TABLE as u32), Some(0));
+            queue.set_avail_ring_address(Some(AVAILABLE as u32), Some(0));
+            queue.set_used_ring_address(Some(USED as u32), Some(0));
+            queue.set_ready(true);
+            let vsock = Vsock::new().unwrap();
+            let mut device = super::super::Device {
+                memory: memory.clone(),
+                rx: Some(Active {
+                    queue,
+                    kick: EventFd::new(vmm_sys_util::eventfd::EFD_NONBLOCK).unwrap(),
+                    interrupt: Interrupt {
+                        msix: msix.clone(),
+                        vector: 0,
+                    },
+                }),
+                tx: None,
+                event: None,
+                shared: vsock.shared.clone(),
+                stop: super::super::Stop::new().unwrap(),
+                announce: super::super::Announce::Nothing,
+                taking: super::super::Taking::Open,
+                owed: super::super::Owed {
+                    tx: false,
+                    rx: true,
+                },
+            };
+            assert!(!raised(&msix));
+            device.tell_owed();
+            assert!(raised(&msix), "the guest is told as the device stops");
+        }
+
+        /// What a pass tells: what it and the passes before it used, once it
+        /// ends without spending its budget, and never anything else.
+        #[test]
+        fn a_pass_tells_what_it_and_the_spent_passes_before_it_used() {
+            use super::super::tells;
+            let mut owed = false;
+            // Receive: a pass fills every buffer and spends its budget, the
+            // next finds nothing more to give.
+            assert!(!tells(&mut owed, true, true));
+            assert!(tells(&mut owed, false, false), "told by the pass after");
+            // Transmit: a pass that spent its budget, then one the answers
+            // owed keep from taking anything.
+            assert!(!tells(&mut owed, true, true));
+            assert!(tells(&mut owed, false, false));
+            // Nothing used: nothing told, however the passes end.
+            assert!(!tells(&mut owed, false, false));
+            assert!(!tells(&mut owed, false, true));
+            assert!(tells(&mut owed, true, false));
+        }
     }
 
     mod queues {
