@@ -308,6 +308,9 @@ pub struct Transport {
     /// Whether the device was started since its last reset: a driver's
     /// start of it again, before a reset, starts nothing.
     begun: bool,
+    /// Whether the device needs a reset because its driver set DRIVER_OK
+    /// again without one: its status is restored as it is.
+    started_again: bool,
 }
 
 /// Whether a driver's `queue` can be handed to its device: inside the
@@ -444,6 +447,7 @@ impl Transport {
             ],
             ending: Ending::default(),
             begun: false,
+            started_again: false,
         })
     }
 
@@ -605,6 +609,7 @@ impl Transport {
             // Nothing is started beside it: the reset starts it afresh.
             tracing::warn!(device = %self.label.name, "a driver starts a device it did not reset since it last started it: the device needs a reset");
             self.status |= NEEDS_RESET;
+            self.started_again = true;
             let ended = self.backend.reset();
             self.ending = std::mem::take(&mut self.ending).and(ended);
             self.config_changed();
@@ -724,6 +729,7 @@ impl Transport {
         self.unusable = false;
         self.status = 0;
         self.begun = false;
+        self.started_again = false;
         self.driver_features = 0;
         self.device_feature_select = 0;
         self.driver_feature_select = 0;
@@ -890,6 +896,7 @@ impl Transport {
                 generation: u32::from(self.generation),
                 queue_select: u32::from(self.queue_select),
                 queues,
+                started_again: self.started_again,
             }),
             msix: Some(self.msix.save()),
             slot: 0,
@@ -953,6 +960,7 @@ impl Transport {
         self.config_vector = narrow(transport.config_vector)?;
         self.status = byte(transport.status)?;
         self.begun = self.status & DRIVER_OK != 0;
+        self.started_again = transport.started_again;
         self.generation = byte(transport.generation)?;
         self.queue_select = narrow(transport.queue_select)?;
         let mut positions = Vec::with_capacity(transport.queues.len());
@@ -979,6 +987,7 @@ impl Transport {
         }
         self.place_notifications();
         if self.label.kind == saved::Kind::Block
+            && !self.started_again
             && self.status & DRIVER_OK != 0
             && self.status & NEEDS_RESET != 0
         {
