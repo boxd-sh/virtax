@@ -611,13 +611,7 @@ impl Engine {
             return Ok(None);
         }
         let any = AnyLayer::Disk(live.clone());
-        if !self
-            .shared
-            .pools
-            .find(&any, segments)?
-            .map_writers
-            .is_empty()
-        {
+        if !self.shared.find(&any, segments)?.map_writers.is_empty() {
             return Ok(None);
         }
         Ok(Some(live))
@@ -1305,7 +1299,7 @@ impl Engine {
                 .map(|(name, ahead)| {
                     let any = AnyLayer::Disk((*name).clone());
                     let reading = scope.spawn(move || {
-                        let found = self.shared.pools.find_all(&any, segments)?;
+                        let found = self.shared.find_all(&any, segments)?;
                         let map = (!found.map.is_empty())
                             .then(|| self.read_map(name, &found, AHEAD_BODY));
                         Ok((found, map))
@@ -1548,7 +1542,7 @@ impl Engine {
         // As the layer's first open: a place sealed for it that holds
         // another layer is passed over, and refused only while a segment its
         // map reaches has no place.
-        let found = self.shared.pools.find_all(&any, &new)?;
+        let found = self.shared.find_all(&any, &new)?;
         for (ordinal, place) in &found.log {
             if lacking.contains(ordinal) {
                 layer.store.set_place(*ordinal, place.clone());
@@ -1607,7 +1601,7 @@ impl Engine {
                 let Read { found, map, _ahead } = read?;
                 (found, map, Some(_ahead))
             }
-            None => (self.shared.pools.find_all(&any, segments)?, None, None),
+            None => (self.shared.find_all(&any, segments)?, None, None),
         };
         self.give_back_strays(name, &found);
         let end = found
@@ -1770,7 +1764,7 @@ impl Engine {
             return;
         };
         let any = AnyLayer::Disk(name.clone());
-        let found = match self.shared.pools.find_all(&any, &segments) {
+        let found = match self.shared.find_all(&any, &segments) {
             Ok(found) if found.overwritten.is_empty() && found.strays.is_empty() => found,
             Ok(_) | Err(_) => return,
         };
@@ -2284,7 +2278,7 @@ impl Engine {
             });
         }
         let any = AnyLayer::Disk(name.clone());
-        let (found, settled) = self.shared.pools.find_writing(&any, segments)?;
+        let (found, settled) = self.shared.find_writing(&any, segments)?;
         say_settled(name, &settled);
         if let Some(by) = found.map_writers.values().next() {
             tracing::error!(layer = %name, by, "a layer the volume's record has live is whole in the pool; it is not opened");
@@ -2396,7 +2390,7 @@ impl Engine {
         // Only who wrote its map is read: a checkpoint slot with two places
         // is its writer's to settle as it opens the layer, not refused here.
         let any = AnyLayer::Disk(name.clone());
-        let found = self.shared.pools.find_all(&any, segments)?;
+        let found = self.shared.find_all(&any, segments)?;
         found.refuse_overwritten(&any)?;
         let here = self.shared.pools.node.as_str();
         Ok(!found.map_writers.is_empty()
@@ -2712,21 +2706,13 @@ impl Engine {
         layers: &[AnyLayer],
         until: Instant,
     ) -> Result<(), EngineError> {
-        loop {
-            let _ = self.shared.give_back_later();
-            if !self.shared.keeps_any_of(layers) {
-                return Ok(());
-            }
+        match self.shared.kept_handed_back(layers, until) {
+            Ok(()) => Ok(()),
             // Stopped: nothing is told, and the wait does not hold the stop.
-            if self.shared.is_stopped() {
-                return Err(EngineError::Stopped);
-            }
-            if Instant::now() >= until {
-                return Err(EngineError::Invalid(format!(
-                    "volume {volume}: a segment of its layers given back is still kept for a put on its way; it is not told let go of"
-                )));
-            }
-            std::thread::sleep(Duration::from_millis(20));
+            Err(super::shared::KeptWait::Stopped) => Err(EngineError::Stopped),
+            Err(super::shared::KeptWait::Late) => Err(EngineError::Invalid(format!(
+                "volume {volume}: a segment of its layers given back is still kept for a put on its way; it is not told let go of"
+            ))),
         }
     }
 
@@ -2755,6 +2741,13 @@ impl Engine {
         self.kept_handed_back(volume, &layers, Instant::now() + within)?;
         self.shared.tell(Told::Dropped(volume.clone()));
         Ok(())
+    }
+
+    /// Hands back, for a test, what was kept for a put and has landed since,
+    /// as a tell does: whether anything was.
+    #[cfg(feature = "testing")]
+    pub fn give_back_kept(&self) -> bool {
+        self.shared.give_back_later()
     }
 
     /// Shortens, for a test, how long a drop waits for its layers' kept

@@ -47,10 +47,11 @@ impl Engine {
             )));
         }
         let segments = self.shared.cluster.state_to_write(point)?;
-        let found = self.shared.pools.find(&any, &segments)?;
+        let found = self.shared.find(&any, &segments)?;
         if found.sealed > 0 || found.held_elsewhere > 0 {
             return match self.read_state(point, &found.state) {
                 Ok(kept) if kept == state => {
+                    self.shared.kept_gone_before(&any, "kept")?;
                     self.shared.tell(Told::Kept {
                         point: point.clone(),
                         of: None,
@@ -89,11 +90,7 @@ impl Engine {
                     None => {
                         let segment = self.shared.segment_written_once(any.clone())?;
                         let granted = self.shared.pools.place(&segment)?;
-                        match self
-                            .shared
-                            .pools
-                            .take(segment, SegmentKind::State, ordinal, &any)
-                        {
+                        match self.shared.take(segment, SegmentKind::State, ordinal, &any) {
                             Ok(place) => place,
                             Err(error) => {
                                 strays.push(granted);
@@ -148,6 +145,7 @@ impl Engine {
                 .map(|place| (place.name.clone(), place.at))
                 .collect()
         });
+        self.shared.kept_gone_before(&any, "kept")?;
         self.shared.tell(Told::Kept {
             point: point.clone(),
             of,
@@ -171,7 +169,7 @@ impl Engine {
             Some((state, header)) => (state, header, None),
             None => {
                 let segments = self.shared.cluster.state(point)?;
-                let found = self.shared.pools.find(&any, &segments)?;
+                let found = self.shared.find(&any, &segments)?;
                 let (state, header) = self.read_state_with(point, &found.state)?;
                 (state, header, Some(found.state))
             }
@@ -184,7 +182,7 @@ impl Engine {
                         Some(places) => places,
                         None => {
                             let segments = self.shared.cluster.state(point)?;
-                            self.shared.pools.find(&any, &segments)?.state
+                            self.shared.find(&any, &segments)?.state
                         }
                     };
                     self.read_assets(point, &places, &header, &part)?
@@ -318,7 +316,7 @@ impl Engine {
     fn fetch_pinned_state(&self, point: &PointId) -> Result<Said, EngineError> {
         let any = AnyLayer::State(point.clone());
         let segments = self.shared.cluster.state(point)?;
-        let places = self.shared.pools.find(&any, &segments)?.state;
+        let places = self.shared.find(&any, &segments)?.state;
         let header = self.read_state_header(point, &places)?;
         let assets = match header.assets {
             Some(part) if self.assets_here(point, &part)?.is_none() => part.len,

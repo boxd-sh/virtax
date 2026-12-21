@@ -255,6 +255,10 @@ impl Joined {
 #[derive(Default)]
 struct State {
     pieces: HashMap<u64, Piece>,
+    /// Each segment's life here, by index: a new one begins each time the
+    /// segment is granted or found as another layer's. What was given back
+    /// in a life before is let go of in none after.
+    lives: HashMap<u64, u64>,
     /// The tails in the bucket that are kept, oldest first.
     kept: VecDeque<u64>,
     putting: usize,
@@ -433,18 +437,64 @@ impl BucketPool {
     /// they were. They are deleted only once no one can read them, as
     /// ordered ([`BucketPool::delete`]).
     pub fn give_back(&self, at: u64, len: u64) -> Result<bool, BucketError> {
+        self.give_back_of(at, len, None)
+            .map(|given| given.unwrap_or(true))
+    }
+
+    /// The life the segment holding `at` has here now (see
+    /// [`BucketPool::new_life`]).
+    pub fn life(&self, at: u64) -> u64 {
+        let segment = self.inner.settings.segment;
+        self.inner
+            .lock()
+            .lives
+            .get(&(at / segment))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Begins a new life of the segments of `[at, at + len)` here: granted
+    /// again, or found as another layer's. A give-back of a life before
+    /// lets go of nothing of this one.
+    pub fn new_life(&self, at: u64, len: u64) {
+        let segment = self.inner.settings.segment;
+        let mut state = self.inner.lock();
+        for index in at / segment..(at + len).div_ceil(segment) {
+            *state.lives.entry(index).or_default() += 1;
+        }
+    }
+
+    /// As [`BucketPool::give_back`], for a give-back made in `life`: if the
+    /// segment has begun another life since, nothing of it is let go of
+    /// (None), checked under the same lock as the letting go.
+    pub fn give_back_in(&self, at: u64, len: u64, life: u64) -> Result<Option<bool>, BucketError> {
+        self.give_back_of(at, len, Some(life))
+    }
+
+    fn give_back_of(
+        &self,
+        at: u64,
+        len: u64,
+        life: Option<u64>,
+    ) -> Result<Option<bool>, BucketError> {
         let piece = self.inner.settings.piece;
         let ids: Vec<u64> = (at / piece..(at + len).div_ceil(piece)).collect();
         let mut unanswered: Vec<Answered> = Vec::new();
         {
             let mut state = self.inner.lock();
+            let segment = self.inner.settings.segment;
+            if let Some(life) = life
+                && state.lives.get(&(at / segment)).copied().unwrap_or(0) != life
+            {
+                return Ok(None);
+            }
             // A put of it still on its way could land after another worker
             // writes there: not yet; it is given back once the put is in.
             if ids
                 .iter()
                 .any(|id| state.pieces.get(id).is_some_and(|piece| piece.putting))
             {
-                return Ok(false);
+                return Ok(Some(false));
             }
             for id in &ids {
                 if let Some(piece) = state.pieces.remove(id) {
@@ -467,7 +517,7 @@ impl BucketPool {
                 "the segment was given back before its write reached the bucket",
             ))));
         }
-        Ok(true)
+        Ok(Some(true))
     }
 
     /// Deletes the pieces of `[at, at + len)`, a segment this worker gave
@@ -616,6 +666,10 @@ impl BucketPool {
         }
         state.kept.retain(|kept| !ids.contains(kept));
         self.inner.unknown(&mut state, &ids);
+        let segment = self.inner.settings.segment;
+        for index in at / segment..(at + len).div_ceil(segment) {
+            *state.lives.entry(index).or_default() += 1;
+        }
     }
 
     /// Notes `[at, at + len)` as made the place of `owner` here: its writes

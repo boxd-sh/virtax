@@ -81,6 +81,25 @@ pub trait PoolIo: Send + Sync {
         Ok(LetGo::Done)
     }
 
+    /// The life the segment holding `at` has in this pool now: a pool that
+    /// keeps anything of a place apart from its bytes (a bucket) begins a
+    /// new one at each [`PoolIo::fresh`] and [`PoolIo::new_life`]. 0 for the
+    /// others.
+    fn life(&self, _at: u64) -> u64 {
+        0
+    }
+
+    /// Begins a new life of `[at, at + len)` here, found as another layer's
+    /// place: a give-back made in a life before lets go of nothing of it.
+    fn new_life(&self, _at: u64, _len: u64) {}
+
+    /// As [`PoolIo::give_back`], for a give-back made in `life`: None, with
+    /// nothing let go of, when the segment has begun another life since.
+    fn give_back_in(&self, at: u64, len: u64, life: u64) -> Result<Option<LetGo>, PoolFailure> {
+        let _ = life;
+        self.give_back(at, len).map(Some)
+    }
+
     /// Whether the pool lets go of a given-back segment's bytes when told
     /// ([`PoolIo::delete`]): a bucket, whose objects are paid for until
     /// deleted. The others keep their bytes in place, and are never told.
@@ -496,6 +515,26 @@ impl PoolIo for virtax_bucket::BucketPool {
             true => Ok(LetGo::Done),
             false => Ok(LetGo::NotYet),
         }
+    }
+
+    fn life(&self, at: u64) -> u64 {
+        virtax_bucket::BucketPool::life(self, at)
+    }
+
+    fn new_life(&self, at: u64, len: u64) {
+        virtax_bucket::BucketPool::new_life(self, at, len);
+    }
+
+    fn give_back_in(&self, at: u64, len: u64, life: u64) -> Result<Option<LetGo>, PoolFailure> {
+        Ok(
+            match virtax_bucket::BucketPool::give_back_in(self, at, len, life)
+                .map_err(bucket_failure)?
+            {
+                Some(true) => Some(LetGo::Done),
+                Some(false) => Some(LetGo::NotYet),
+                None => None,
+            },
+        )
     }
 
     fn held_by(&self, holds: virtax_bucket::Holds) {
