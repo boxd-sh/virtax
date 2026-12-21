@@ -398,6 +398,17 @@ struct Place {
 
 impl Drop for Place {
     fn drop(&mut self) {
+        // On the zonal stand-in: nothing a client of the store must never do
+        // (a write handle sent), in any test.
+        if let Some((TestBucket::Zonal(zonal), _)) = &self.bucket
+            && !thread::panicking()
+        {
+            let violations = zonal.stand_in.violations();
+            assert!(
+                violations.is_empty(),
+                "the zonal client did what a client of the store must never do: {violations:?}"
+            );
+        }
         if let Some(tally) = &self.tally {
             println!(
                 "what {} asked of its bucket:",
@@ -424,7 +435,10 @@ impl Drop for Place {
     }
 }
 
-/// The bucket a place's workers share when the suite runs on a bucket pool:
+/// The bucket a place's workers share when the suite runs on a bucket pool
+/// (`VIRTAX_TEST_POOL`: `bucket`, held in memory, appending with
+/// `VIRTAX_TEST_BUCKET_APPENDS`; `remote`, the S3 client over the S3
+/// stand-in; `zonal`, the zonal client over the zonal stand-in; `real`):
 /// pieces of a quarter of the place's segment, so that a segment has several.
 fn bucket_for(size: u64, segment: u64) -> Option<(TestBucket, virtax_storage::bucket::Settings)> {
     let pool = std::env::var("VIRTAX_TEST_POOL");
@@ -452,6 +466,7 @@ fn bucket_for(size: u64, segment: u64) -> Option<(TestBucket, virtax_storage::bu
             TestBucket::Memory(Arc::new(objects))
         }
         Ok("remote") => TestBucket::remote(latency),
+        Ok("zonal") => TestBucket::zonal(),
         Ok("real") => {
             let (bucket, prefix) = TestBucket::real();
             let mut settings =
@@ -474,6 +489,17 @@ enum TestBucket {
     /// With `VIRTAX_TEST_POOL=real`: the store `VIRTAX_REAL_POOL_*` names,
     /// for the bench only; it is not slowed or broken on purpose.
     Real(Arc<virtax_storage::bucket::Remote>),
+    /// With `VIRTAX_TEST_POOL=zonal`: the zonal client over the zonal
+    /// stand-in, its limits as measured on the store (ten mutations of a
+    /// name in ten seconds; moves onto a key ten at once, then two and a half
+    /// a second).
+    Zonal(Box<ZonalBucket>),
+}
+
+struct ZonalBucket {
+    stand_in: virtax_bucket_store::zonal::Zonal,
+    objects: Arc<virtax_storage::bucket::zonal::Zonal>,
+    _runtime: tokio::runtime::Runtime,
 }
 
 struct RemoteBucket {
@@ -558,6 +584,46 @@ impl TestBucket {
         }))
     }
 
+    fn zonal() -> Self {
+        use virtax_storage::bucket::zonal as client;
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        let stand_in = virtax_bucket_store::zonal::Zonal::new();
+        // As from outside the bucket's zone, every new stream is redirected
+        // once; with VIRTAX_TEST_ZONAL_LIMITS=off, a name's mutations and a
+        // key's moves are not limited (the store's limits are the default).
+        stand_in.switch(|switches| {
+            switches.redirect = true;
+            if std::env::var("VIRTAX_TEST_ZONAL_LIMITS").is_ok_and(|limits| limits == "off") {
+                switches.mutations = None;
+            }
+        });
+        let at = runtime.block_on(async {
+            let (at, task) = stand_in.serve().await.expect("the stand-in serves");
+            std::mem::forget(task);
+            at
+        });
+        let objects = client::Zonal::start(
+            client::Config {
+                bucket: virtax_bucket_store::zonal::BUCKET
+                    .trim_start_matches("projects/_/buckets/")
+                    .to_owned(),
+                host: String::from("127.0.0.1"),
+                port: at.port(),
+                address: Some(at),
+                wire: virtax_storage::bucket::Wire::Plain,
+                bearer: Arc::new(client::NoToken),
+                settings: client::Settings::default(),
+            },
+            std::num::NonZeroUsize::new(4).expect("not 0"),
+        )
+        .expect("the client starts");
+        Self::Zonal(Box::new(ZonalBucket {
+            stand_in,
+            objects: Arc::new(objects),
+            _runtime: runtime,
+        }))
+    }
+
     fn real() -> (Self, String) {
         let (config, prefix) =
             virtax_bucket_harness::real::store_from_env("pool").expect("the real store's settings");
@@ -585,6 +651,9 @@ impl TestBucket {
             Self::Remote(remote) => {
                 Arc::clone(&remote.objects) as Arc<dyn virtax_storage::bucket::Objects>
             }
+            Self::Zonal(zonal) => {
+                Arc::clone(&zonal.objects) as Arc<dyn virtax_storage::bucket::Objects>
+            }
         }
     }
 
@@ -596,6 +665,9 @@ impl TestBucket {
                 first_byte: virtax_bucket_harness::Latency::Fixed(latency),
                 ..remote.faults
             }),
+            // The stand-in is not slowed: a test that slows the pool runs on
+            // it at full speed.
+            Self::Zonal(_) => {}
         }
     }
 
@@ -610,6 +682,11 @@ impl TestBucket {
                 },
                 false => remote.faults,
             }),
+            // Every stream's first message answered UNAVAILABLE: the client
+            // asks again until it gives up, as on a store that is down.
+            Self::Zonal(zonal) => zonal
+                .stand_in
+                .switch(|switches| switches.unavailable = if broken { 1000 } else { 0 }),
         }
     }
 
@@ -618,6 +695,8 @@ impl TestBucket {
             Self::Real(remote) => remote.client().traffic().received,
             Self::Memory(objects) => objects.read_bytes(),
             Self::Remote(remote) => remote.store.read_bytes(),
+            // The stand-in does not count what it serves.
+            Self::Zonal(_) => 0,
         }
     }
 
@@ -626,6 +705,15 @@ impl TestBucket {
             Self::Real(_) => panic!("a real store is not listed whole"),
             Self::Memory(objects) => objects.snapshot(),
             Self::Remote(remote) => remote.store.snapshot(),
+            Self::Zonal(zonal) => zonal
+                .stand_in
+                .keys()
+                .into_iter()
+                .filter_map(|key| {
+                    let kept = zonal.stand_in.object(&key)?;
+                    Some((key, bytes::Bytes::from(kept.data)))
+                })
+                .collect(),
         }
     }
 
@@ -634,6 +722,7 @@ impl TestBucket {
             Self::Real(remote) => remote.client().traffic().requests,
             Self::Memory(objects) => objects.requests(),
             Self::Remote(remote) => remote.store.requests(),
+            Self::Zonal(_) => 0,
         }
     }
 }
