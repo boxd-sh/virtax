@@ -33,6 +33,24 @@ check "the take-down is valid shell" "bash -n '$here/down.sh'"
 check "the take-down puts forwarding back when it was off" "grep -q 'forward_before=0' '$here/down.sh'"
 down_script 0 '' eth0 "virtax-nightly-other.service virtax-old.service" >"$here/down-kept.sh"
 check "the take-down that keeps units is valid shell" "bash -n '$here/down-kept.sh'"
+check "the take-down removes the second address by its address, whatever its prefix" "grep -qF 'grep \"^\$second/\"' '$here/down.sh' && ! grep -q 'second/24' '$here/down.sh'"
+# The second address takes the card's own prefix: a /32 card (Google's network, no layer 2) gets a /32, not a /24
+# that would make the host ask its subnet by ARP. Each case runs in a subshell, its stand-ins kept to it.
+(
+    on() { shift; printf '%s\n' "$*" >"$here/second.cmd"; }
+    second() { echo 192.0.2.41; }
+    card() { echo eth0; }
+    add_second SINGLE
+)
+check "the second address is added with the card's own prefix" "grep -qF '192.0.2.41/\${p:-24}' '$here/second.cmd' && ! grep -q '192.0.2.41/24 ' '$here/second.cmd'"
+(
+    ip() { [ "$1 $2 $3 $4 $5" = "-4 -o addr show eth0" ] && echo "2: eth0    inet 10.78.1.10/32 scope global eth0"; }
+    sudo() { [ "$1 $2 $3" = "ip addr add" ] && echo "$4" >"$here/second.added"; }
+    # What the host runs: the command add_second sends, up to the marker it leaves.
+    host=$(sed 's/ && mkdir.*//; s/^.*|| { //' "$here/second.cmd")
+    eval "$host"
+)
+check "on a card with a /32 the second address is a /32" "[ \"\$(cat '$here/second.added' 2>/dev/null)\" = 192.0.2.41/32 ]"
 ours_line=$(grep '^ours()' "$here/down-kept.sh")
 kept_line=$(grep '^forward_before=' "$here/down-kept.sh")
 check "the take-down leaves a runner's own units (virtax-nightly-*) and those there before, and takes virtax-install's" "bash -c \"\$kept_line; \$ours_line; ! ours virtax-nightly-end.timer && ! ours virtax-nightly-end.service && ! ours virtax-old.service && ours virtax-worker.service && ours virtax-proof-release.service\""
