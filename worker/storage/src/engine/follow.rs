@@ -480,9 +480,13 @@ impl Engine {
         tail: &Tail,
         until_resumed: bool,
     ) -> Result<Arc<Disk>, EngineError> {
-        self.asking_again(volume, super::TAKEN_OVER_ASKED_AGAIN_MOST, |last| {
+        let taken = self.asking_again(volume, super::TAKEN_OVER_ASKED_AGAIN_MOST, |last| {
             self.take_over_once(volume, tail, until_resumed, last)
-        })
+        });
+        if taken.is_err() {
+            self.forget_empty_slot(volume);
+        }
+        taken
     }
 
     fn take_over_once(
@@ -694,6 +698,7 @@ impl Engine {
         let Some(disk) = self.disk(volume) else {
             drop(opening);
             tracing::info!(%volume, "a volume to be given up is not warm here: it is given up already");
+            self.forget_empty_slot(volume);
             self.forget_held_strays_of(volume);
             self.tell_dropped(volume)?;
             return Ok(());
