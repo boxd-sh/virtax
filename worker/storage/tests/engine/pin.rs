@@ -28,21 +28,9 @@ impl Going {
     }
 }
 
-impl PoolIo for Going {
-    fn held_by(&self, holds: virtax_storage::bucket::Holds) {
-        self.pool.held_by(holds);
-    }
-
-    fn size(&self) -> u64 {
-        self.pool.size()
-    }
-
-    fn refresh(&self) -> Result<u64, PoolFailure> {
-        self.pool.refresh()
-    }
-
-    fn block(&self) -> u32 {
-        self.pool.block()
+impl crate::through::Through for Going {
+    fn inner(&self) -> &dyn PoolIo {
+        &*self.pool
     }
 
     fn read(&self, at: u64, into: &mut [u8]) -> Result<(), PoolFailure> {
@@ -53,18 +41,6 @@ impl PoolIo for Going {
         }
     }
 
-    fn write(&self, at: u64, data: &[u8]) -> Result<(), PoolFailure> {
-        self.pool.write(at, data)
-    }
-
-    fn write_zeroes(&self, at: u64, len: u64) -> Result<(), PoolFailure> {
-        self.pool.write_zeroes(at, len)
-    }
-
-    fn flush(&self) -> Result<(), PoolFailure> {
-        self.pool.flush()
-    }
-
     fn read_then(&self, at: u64, len: usize, done: ReadDone) {
         self.bytes.fetch_add(len as u64, Ordering::SeqCst);
         match self.failure() {
@@ -72,35 +48,9 @@ impl PoolIo for Going {
             None => self.pool.read_then(at, len, done),
         }
     }
-
-    fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone) {
-        self.pool.write_then(at, data, done);
-    }
-
-    fn writes_in_flight(&self) -> u64 {
-        self.pool.writes_in_flight()
-    }
-
-    fn reads_given_back_empty(&self) -> bool {
-        self.pool.reads_given_back_empty()
-    }
-
-    fn fresh(&self, at: u64, len: u64) {
-        self.pool.fresh(at, len);
-    }
-
-    fn give_back(
-        &self,
-        at: u64,
-        len: u64,
-    ) -> Result<virtax_storage::engine::LetGo, virtax_storage::engine::PoolFailure> {
-        self.pool.give_back(at, len)
-    }
-
-    fn forget(&self, at: u64, len: u64) {
-        self.pool.forget(at, len);
-    }
 }
+
+through!(Going);
 
 const SIZE: u64 = 16 * MIB;
 
