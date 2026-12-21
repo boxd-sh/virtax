@@ -629,6 +629,35 @@ fn a_bucket_says_it_wants_more_writes_in_flight_than_a_disk() {
 }
 
 #[test]
+fn a_give_back_in_a_life_before_lets_go_of_nothing_of_the_segments_life_since() {
+    let objects = Arc::new(MemoryObjects::default());
+    let pool = pool(&objects);
+    pool.held_by(holding());
+    let given_in = pool.life(SEGMENT);
+    // Granted again: a new life, written and not yet put.
+    pool.fresh(SEGMENT, SEGMENT);
+    assert_ne!(pool.life(SEGMENT), given_in);
+    pool.write(SEGMENT + 4096, &pattern(1, 4096)).unwrap();
+    assert_eq!(
+        pool.give_back_in(SEGMENT, SEGMENT, given_in).unwrap(),
+        None,
+        "nothing of the life since is let go of"
+    );
+    pool.flush().unwrap();
+    let kept = objects.piece("cluster/pool-a/00000001/00").unwrap();
+    assert_eq!(differs(&kept[4096..8192], &pattern(1, 4096)), None);
+    // Found as another layer's: a new life too.
+    let now = pool.life(SEGMENT);
+    pool.new_life(SEGMENT, SEGMENT);
+    assert_eq!(pool.give_back_in(SEGMENT, SEGMENT, now).unwrap(), None);
+    let current = pool.life(SEGMENT);
+    assert_eq!(
+        pool.give_back_in(SEGMENT, SEGMENT, current).unwrap(),
+        Some(true)
+    );
+}
+
+#[test]
 fn a_first_write_into_a_fresh_segment_reads_nothing_from_the_bucket() {
     let objects = Arc::new(MemoryObjects::default());
     let pool = pool(&objects);

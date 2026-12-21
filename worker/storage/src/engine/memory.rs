@@ -338,7 +338,6 @@ impl Engine {
         };
         let found = self
             .shared
-            .pools
             .find(&AnyLayer::Memory(layer.clone()), &segments)?;
         let strays = found.stray_places(&self.shared.pools)?;
         if !strays.is_empty() {
@@ -669,7 +668,7 @@ impl Engine {
         }
         let any = AnyLayer::Memory(layer.clone());
         let segments = self.shared.cluster.layer(layer)?;
-        let places = self.shared.pools.find(&any, &segments)?.memory;
+        let places = self.shared.find(&any, &segments)?.memory;
         let (header, index) = self.whole_index(layer, &places)?;
         self.bring_from(layer, sink, &places, header, index, "the pool", started)
     }
@@ -983,7 +982,7 @@ impl Engine {
     fn copy_pinned_memory(&self, layer: &MemoryLayerName) -> Result<Said, EngineError> {
         let any = AnyLayer::Memory(layer.clone());
         let segments = self.shared.cluster.layer(layer)?;
-        let places = self.shared.pools.find(&any, &segments)?.memory;
+        let places = self.shared.find(&any, &segments)?.memory;
         self.whole_index(layer, &places)?;
         let segment = self.shared.segment;
         let len = places

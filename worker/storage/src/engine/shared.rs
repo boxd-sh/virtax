@@ -9,12 +9,24 @@ use super::cluster::PoolName;
 use super::cluster::{AnyLayer, Asking, Cluster, PoolFull, Segment, Told};
 use super::format::SegmentKind;
 use super::pieces::Pieces;
-use super::place::{PoolPlace, Pools};
+use super::place::{Found, PoolPlace, Pools};
+use super::pool::LetGo;
 use super::store::ChunkWriter;
 
 /// How long a drop waits for its layers' give-backs kept for a put still on
 /// its way to be handed back before it tells the volume dropped.
 pub const KEPT_WAITS_MOST: Duration = Duration::from_secs(30);
+
+/// A segment given back while a write of it was on its way, kept to be let
+/// go of in its pool and told given back once it has landed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Kept {
+    layer: AnyLayer,
+    segment: (PoolName, u64),
+    /// The place's life in its pool when it was given back: a give-back of
+    /// it lets go of nothing of a life after.
+    life: u64,
+}
 
 /// Why a wait for kept give-backs ended with some still kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,7 +41,9 @@ pub struct Shared {
     pub pools: Pools,
     /// Segments given back while a write of them was on its way: given back
     /// once their pool has let go of them.
-    given_back_later: Mutex<Vec<(AnyLayer, (PoolName, u64))>>,
+    /// Segments given back while a write of them was on their way: whose,
+    /// which, and the life of the place they were given back in.
+    given_back_later: Mutex<Vec<Kept>>,
     /// How long a drop waits for its layers' kept give-backs (see
     /// `Engine::kept_handed_back`), in milliseconds.
     pub kept_waits_most_ms: AtomicU64,
@@ -266,7 +280,7 @@ impl Shared {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
-            .any(|(layer, _)| layers.contains(layer))
+            .any(|kept| layers.contains(&kept.layer))
     }
 
     fn keep_for_later(&self, layer: &AnyLayer, kept: Vec<(PoolName, u64)>) {
@@ -274,10 +288,21 @@ impl Shared {
             return;
         }
         tracing::info!(%layer, segments = ?kept, "segments given back with a write still on its way are kept, and given back once it has landed");
+        // The record still holds each for this layer, told nothing: none can
+        // be granted again before this, so the life read is the one it was
+        // given back in.
+        let kept: Vec<Kept> = kept
+            .into_iter()
+            .map(|segment| Kept {
+                layer: layer.clone(),
+                life: self.pools.life(&segment),
+                segment,
+            })
+            .collect();
         self.given_back_later
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .extend(kept.into_iter().map(|segment| (layer.clone(), segment)));
+            .extend(kept);
     }
 
     /// Gives back what was kept for a write still on its way, now let go of:
@@ -289,7 +314,7 @@ impl Shared {
     /// the list let go of: they answer writes waiting on what they let go
     /// of, which may tell the cluster.
     pub(super) fn give_back_later(&self) -> bool {
-        let waiting: Vec<(AnyLayer, (PoolName, u64))> = self
+        let waiting: Vec<Kept> = self
             .given_back_later
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -297,13 +322,17 @@ impl Shared {
         if waiting.is_empty() {
             return false;
         }
-        let landed: Vec<(AnyLayer, (PoolName, u64))> = waiting
+        // Each is let go of in the life it was given back in: a copy taken
+        // here may be tried after the place was granted again or found as
+        // another layer's, and then lets go of nothing of that life (None),
+        // and is not told: the record has freed it already.
+        let tried: Vec<(Kept, Option<LetGo>)> = waiting
             .into_iter()
-            .filter(|(_, segment)| {
-                self.pools
-                    .give_back(std::slice::from_ref(segment))
-                    .is_empty()
+            .map(|kept| {
+                let answer = self.pools.give_back_in(&kept.segment, kept.life);
+                (kept, answer)
             })
+            .filter(|(_, answer)| *answer != Some(LetGo::NotYet))
             .collect();
         let mut done: Vec<(AnyLayer, Vec<(PoolName, u64)>)> = Vec::new();
         {
@@ -311,11 +340,14 @@ impl Shared {
                 .given_back_later
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for entry in landed {
+            for (entry, answer) in tried {
                 let Some(at) = kept.iter().position(|held| *held == entry) else {
                     continue;
                 };
-                let (layer, segment) = kept.remove(at);
+                let Kept { layer, segment, .. } = kept.remove(at);
+                if answer.is_none() {
+                    continue;
+                }
                 match done.iter_mut().find(|(held, _)| *held == layer) {
                     Some((_, segments)) => segments.push(segment),
                     None => done.push((layer, vec![segment])),
@@ -390,8 +422,80 @@ impl Shared {
         self.given_back_later
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|(_, kept)| *kept != place);
+            .retain(|kept| kept.segment != place);
         self.pools.take(segment, kind, ordinal, layer)
+    }
+
+    /// Finds `layer`'s places among `segments` (see [`Pools::find`]), as
+    /// [`Self::adopt`] adopts them.
+    pub(super) fn find(
+        &self,
+        layer: &AnyLayer,
+        segments: &[Segment],
+    ) -> Result<Found, EngineError> {
+        let found = self.pools.find(layer, segments)?;
+        self.adopt(layer, &found);
+        Ok(found)
+    }
+
+    /// Finds `layer`'s places among `segments` (see [`Pools::find_all`]), as
+    /// [`Self::adopt`] adopts them.
+    pub(super) fn find_all(
+        &self,
+        layer: &AnyLayer,
+        segments: &[Segment],
+    ) -> Result<Found, EngineError> {
+        let found = self.pools.find_all(layer, segments)?;
+        self.adopt(layer, &found);
+        Ok(found)
+    }
+
+    /// Finds `layer`'s places for its writer (see [`Pools::find_writing`]),
+    /// as [`Self::adopt`] adopts them.
+    pub(super) fn find_writing(
+        &self,
+        layer: &AnyLayer,
+        segments: &[Segment],
+    ) -> Result<(Found, Vec<super::layer::Settled>), EngineError> {
+        let (found, settled) = self.pools.find_writing(layer, segments)?;
+        self.adopt(layer, &found);
+        Ok((found, settled))
+    }
+
+    /// Takes the places found as `layer`'s as its own here. One kept for a
+    /// put of another layer's life before was freed by the record and is
+    /// `layer`'s now, adopted without a grant (an open, a take-over, a
+    /// follow of a layer that came here): what was kept of it is let go of
+    /// here, and it begins a new life in its pool, so that no give-back of
+    /// the life before lets go of anything of this one. One kept for
+    /// `layer` itself is still its own give-back, owed, and stays kept.
+    fn adopt(&self, layer: &AnyLayer, found: &Found) {
+        let places: Vec<(PoolName, u64)> = found
+            .log
+            .values()
+            .chain(found.map.values())
+            .chain(found.memory.values())
+            .chain(found.state.values())
+            .chain(found.checkpoint.values())
+            .map(|place| (place.name.clone(), place.at))
+            .collect();
+        let overtaken: Vec<(PoolName, u64)> = {
+            let mut kept = self
+                .given_back_later
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let overtaken: Vec<(PoolName, u64)> = kept
+                .iter()
+                .filter(|kept| kept.layer != *layer && places.contains(&kept.segment))
+                .map(|kept| kept.segment.clone())
+                .collect();
+            kept.retain(|kept| !overtaken.contains(&kept.segment));
+            overtaken
+        };
+        for segment in &overtaken {
+            tracing::info!(%layer, ?segment, "a place kept for a put of another layer's life before is found as this layer's: what was kept of it is let go of");
+            self.pools.new_life(segment);
+        }
     }
 
     /// Says that a local copy may have become droppable, once the state that
