@@ -339,6 +339,9 @@ struct Tries<'a> {
     key: Option<String>,
     /// A try of this call was sent: the store may have taken it.
     sent: bool,
+    /// A sent try was not answered (cut by its time, or ended by anything
+    /// but the store's RESOURCE_EXHAUSTED): what it asked may have landed.
+    cut: bool,
     back_off: Duration,
     last: Failure,
     renewed: bool,
@@ -352,6 +355,7 @@ impl<'a> Tries<'a> {
             by,
             key: None,
             sent: false,
+            cut: false,
             back_off: inner.settings.first_back_off,
             last: Failure::Late,
             renewed: false,
@@ -392,16 +396,27 @@ impl<'a> Tries<'a> {
         shared.max(keyed).filter(|slowed| *slowed > Instant::now())
     }
 
+    /// How the call ends now: as its last try did, except that a call
+    /// held back by the store's slow-downs ends Late, not Throttled, where
+    /// one of its sent tries went unanswered: the pool then takes what it
+    /// asked as one that may have landed.
+    fn ending(&self) -> Failure {
+        match (&self.last, self.cut) {
+            (Failure::Throttled, true) => Failure::Late,
+            (last, _) => last.clone(),
+        }
+    }
+
     /// The token for the next try; the last failure once the deadline has
     /// passed.
     fn token(&mut self) -> Result<Option<String>, Ended> {
         if Instant::now() >= self.by {
-            return Err(Ended::Failed(self.last.clone()));
+            return Err(Ended::Failed(self.ending()));
         }
         // No token: nothing sent by this call is Unsent; a call that sent a
         // try (which the store may have taken) ends as that try did.
         let sent = self.sent;
-        let last = self.last.clone();
+        let last = self.ending();
         self.token = self.inner.bearer.token().map_err(|why| match sent {
             false => Ended::Failed(Failure::Unsent(why)),
             true => Ended::Failed(last),
@@ -418,7 +433,8 @@ impl<'a> Tries<'a> {
         // A slow-down the store asked of any try holds every try.
         if let Some(slowed) = self.slowed() {
             if slowed >= self.by {
-                return Some(Err(Ended::Failed(Failure::Throttled)));
+                self.last = Failure::Throttled;
+                return Some(Err(Ended::Failed(self.ending())));
             }
             tokio::time::sleep_until(tokio::time::Instant::from_std(slowed)).await;
         }
@@ -440,6 +456,7 @@ impl<'a> Tries<'a> {
                 if self.last != Failure::Throttled {
                     self.last = Failure::Late;
                 }
+                self.cut = true;
                 self.inner.counted.again(None);
                 return None;
             }
@@ -469,6 +486,7 @@ impl<'a> Tries<'a> {
             return Some(Err(Ended::Said(status)));
         };
         self.inner.counted.again(Some(&status));
+        self.cut |= status.code() != Code::ResourceExhausted;
         self.last = failure;
         // The delay the store asks for, where it says one.
         let delay = retry_delay(&status).unwrap_or(self.back_off);
@@ -500,7 +518,7 @@ impl<'a> Tries<'a> {
             }
         }
         if wake >= self.by {
-            return Some(Err(Ended::Failed(self.last.clone())));
+            return Some(Err(Ended::Failed(self.ending())));
         }
         // A call held on its key waits at the key's gate, its own part
         // added, at its next try; not here as well.

@@ -1827,3 +1827,86 @@ fn a_call_that_sent_a_try_is_never_answered_unsent() {
         "nothing sent: Unsent"
     );
 }
+
+/// How a call ends whose tries answer as `answer` says, try by try.
+fn ended_after(
+    zonal: &Zonal,
+    by: Instant,
+    held: Option<Instant>,
+    answer: impl Fn(usize) -> Option<Status>,
+) -> Failure {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    runtime.block_on(async {
+        let mut tries = Tries::of_key(&zonal.inner, by, "p/a");
+        let mut n = 0;
+        loop {
+            if n == 1
+                && let Some(held) = held
+            {
+                *zonal.inner.slowed.lock().expect("slowed") = Some(held);
+            }
+            if let Err(Ended::Failed(failure)) = tries.token() {
+                return failure;
+            }
+            let said = answer(n);
+            n += 1;
+            let asked = async move {
+                match said {
+                    Some(status) => Err::<(), Status>(status),
+                    None => std::future::pending().await,
+                }
+            };
+            match tries.ask(asked).await {
+                Some(Err(Ended::Failed(failure))) => return failure,
+                Some(other) => panic!("{:?}", other.map(drop).err().map(|_| ())),
+                None => {}
+            }
+        }
+    })
+}
+
+/// A call whose sent tries the store answered RESOURCE_EXHAUSTED, each, ends
+/// Throttled; one with a sent try cut (by its time, or a status other than
+/// RESOURCE_EXHAUSTED) ends Late, whichever door it leaves by: a try out of
+/// time after a slow-down, or a slow-down reaching past its deadline. The
+/// pool then takes what it asked as one that may have landed.
+#[test]
+fn a_call_with_a_sent_try_cut_never_ends_throttled() {
+    let rig = rig();
+    let zonal = client_with(
+        &rig,
+        Settings {
+            try_for: Duration::from_millis(200),
+            first_back_off: Duration::from_millis(50),
+            ..Settings::default()
+        },
+    );
+    let exhausted = || Some(Status::resource_exhausted("over its limit"));
+    let soon = || Instant::now() + Duration::from_millis(800);
+    assert_eq!(
+        ended_after(&zonal, soon(), None, |_| exhausted()),
+        Failure::Throttled,
+        "every try answered RESOURCE_EXHAUSTED"
+    );
+    assert_eq!(
+        ended_after(&zonal, soon(), None, |n| match n {
+            0 => exhausted(),
+            _ => None,
+        }),
+        Failure::Late,
+        "a slow-down, then tries cut by their time"
+    );
+    assert_eq!(
+        ended_after(
+            &zonal,
+            soon(),
+            Some(Instant::now() + Duration::from_secs(60)),
+            |_| Some(Status::unavailable("cut")),
+        ),
+        Failure::Late,
+        "a cut try, then a slow-down past the deadline"
+    );
+}
