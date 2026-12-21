@@ -17,7 +17,7 @@ import { HealthMark, MembershipMark, PlacementMark } from "../marks";
 import { go, replace, type Narrowed, type Place } from "../places";
 import { JoinNode } from "./join";
 import { forEachNode, nodeActions } from "./node-actions";
-import { NodeSheet } from "./node-sheet";
+import { anyFeatures, featuresOf, NodeSheet } from "./node-sheet";
 
 type Here = Extract<Place, { at: "nodes" }>;
 
@@ -162,7 +162,7 @@ export function Nodes({ place }: { place: Here }) {
                   sorts: (member) => (member.kind === "worker" ? member.has?.architecture : member.architecture) ?? "",
                   waits: "word",
                 },
-                { heading: "Interrupt controllers", shows: (member) => (member.kind === "worker" ? member.has?.interruptControllers?.join(", ") : undefined), waits: "word" },
+                ...(nodes.state === "ready" && anyFeatures(nodes.value.members) ? [{ heading: "Features", shows: (member: Member) => featuresOf(member), waits: "word" as const }] : []),
                 { heading: "Health", shows: (member) => <HealthMark health={member.health} />, sorts: (member) => member.health, waits: "mark" },
                 { heading: "Membership", shows: (member) => <MembershipMark member={member} />, sorts: (member) => member.membership, waits: "mark" },
                 { heading: "Placement", shows: (member) => (member.kind === "worker" ? <PlacementMark placement={member.placement} /> : undefined), waits: "mark" },

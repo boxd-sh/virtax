@@ -26,6 +26,17 @@ import { nodeActions } from "./node-actions";
 
 type Held = { address: OutsideAddress; range: RangeName };
 
+/** What a worker gives that not every worker of its architecture does: today the interrupt controllers it says. Nothing for an ingress node or a worker that says none. */
+export function featuresOf(member: Member): string | undefined {
+  if (member.kind !== "worker") return undefined;
+  const said = member.has?.interruptControllers ?? [];
+  return said.length > 0 ? said.join(", ") : undefined;
+}
+
+export function anyFeatures(members: Member[]): boolean {
+  return members.some((member) => featuresOf(member) !== undefined);
+}
+
 function HeldAddresses({ name }: { name: NodeName }) {
   const ranges = useKept(() => api.range.list({}), [], [name]);
   const [heldOrder, setHeldOrder] = useState<Order>({ by: "Address", going: "up" });
@@ -124,7 +135,7 @@ export function NodeSheet({ name }: { name: NodeName }) {
                 Kind: (one) => (one.kind === "worker" ? "Worker: it runs machines" : "Ingress node: the outside reaches the cluster through it"),
                 Address: (one) => <CopyText value={one.at} />,
                 Architecture: (one) => (one.kind === "worker" ? one.has?.architecture : one.architecture),
-                "Interrupt controllers": (one) => (one.kind === "worker" ? one.has?.interruptControllers?.join(", ") : undefined),
+                ...(member !== undefined && featuresOf(member) !== undefined ? { Features: (one: Member) => featuresOf(one) } : {}),
                 Health: (one) => <HealthMark health={one.health} />,
                 Membership: (one) => <MembershipMark member={one} />,
                 Placement: (one) => (one.kind === "worker" ? <PlacementMark placement={one.placement} /> : "Not placed on: it runs no machines"),
