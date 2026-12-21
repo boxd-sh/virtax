@@ -783,6 +783,7 @@ impl ClusterSpec {
                             &format!("storage.pools.{pool_name}.prefix"),
                             &node.name,
                         )?;
+                        check_gcs_prefix(prefix, pool_name, &node.name)?;
                         if size.0 == 0 {
                             bail!(
                                 "worker '{}' storage.pools.{pool_name}.size must be greater than zero",
@@ -1397,6 +1398,23 @@ fn check_unique_name(names: &mut BTreeSet<String>, name: &str, role: &str) -> Re
         bail!("duplicate node name {name:?}");
     }
     Ok(())
+}
+
+/// A zonal bucket's prefix, its trailing slashes dropped, has no part with an empty name: none begins with a slash
+/// and none has two together, each of which a bucket with a hierarchical namespace keeps as a folder with an empty
+/// name. An S3 volume's prefix is not judged so: its layout is released.
+fn check_gcs_prefix(prefix: &str, pool_name: &str, node: &str) -> Result<()> {
+    let kept = prefix.trim_end_matches('/');
+    let what = if kept.starts_with('/') {
+        "begins with a slash"
+    } else if kept.contains("//") {
+        "has two slashes together"
+    } else {
+        return Ok(());
+    };
+    bail!(
+        "worker '{node}' storage.pools.{pool_name}.prefix {prefix:?} {what}, which would make a folder with an empty name: a zonal bucket's prefix (store = \"{GCS_STORE}\") is one or more names joined by single slashes, as \"cluster/data\", with no slash before it"
+    )
 }
 
 fn check_non_empty(value: &str, field: &str, node: &str) -> Result<()> {
