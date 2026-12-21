@@ -1022,10 +1022,6 @@ struct Shared<C, P> {
     stocking: AtomicBool,
     saving: Mutex<BTreeSet<MemoryLayerName>>,
     lives: Mutex<BTreeMap<VolumeName, LayerName>>,
-    /// The places of each volume's live layer a switch this program proposed
-    /// named as held here: the switch hands them to the worker it moves the
-    /// volume to, and none of them is ever given back from here.
-    switched_held: Mutex<BTreeMap<VolumeName, BTreeSet<(PoolVolumeName, u64)>>>,
     /// When each freeze the state named was last ordered here, by volume
     /// and the live layer it makes.
     freezes_ordered: Mutex<BTreeMap<(VolumeName, LayerName), Instant>>,
@@ -1206,8 +1202,6 @@ pub struct Worker<C, P> {
     /// The points whose state's places were last given back, and when: not
     /// given back again before the cluster has had time to agree it.
     states_given_back: BTreeMap<PointId, Instant>,
-    /// The same, for the live layers of volumes handed to another worker.
-    handed_given_back: BTreeMap<LayerName, Instant>,
     absent: Option<Absent>,
     woken: tokio::sync::mpsc::UnboundedReceiver<()>,
     /// The vmms found here that did not say what they hold: looked at again
@@ -2781,7 +2775,6 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 stocking: AtomicBool::new(false),
                 saving: Mutex::default(),
                 lives: Mutex::default(),
-                switched_held: Mutex::default(),
                 freezes_ordered: Mutex::default(),
                 expecting: Mutex::default(),
                 redirected: Mutex::default(),
@@ -2856,7 +2849,6 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             asked: None,
             asked_local: Instant::now(),
             states_given_back: BTreeMap::new(),
-            handed_given_back: BTreeMap::new(),
             absent: None,
             woken,
             unanswered: BTreeSet::new(),
@@ -4323,7 +4315,6 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             });
         self.forget_layers(&state);
         self.give_back_ended_states();
-        self.give_back_handed_over(&state);
         if let Err(error) = self.stock() {
             tracing::error!("{error:#}");
         }
@@ -4862,83 +4853,6 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 layer,
                 segments,
                 by: cluster.node().clone(),
-            });
-        }
-    }
-
-    /// Gives back, from the ninth rules, the places this worker still holds
-    /// for the live layer of a volume another worker has now (a grant of the
-    /// layer agreed after the switch or bring-back that handed it over):
-    /// once nothing of this worker writes it, that is, the storage server has
-    /// said on its present conversation that it does not keep it, no order
-    /// of the volume waits for its answer here, no make of this program
-    /// writes it and no grant of it waits to be agreed. Only places not
-    /// among those the switch that handed the volume over named as held
-    /// here, and only for a volume whose switch this program proposed: for
-    /// any other nothing is given back.
-    fn give_back_handed_over(&mut self, state: &State) {
-        let cluster = Arc::clone(&self.shared.parts.cluster);
-        if cluster.rules() < 9 {
-            return;
-        }
-        let me = cluster.node().clone();
-        let heard = &self.shared.parts.link.heard;
-        let written = heard.written_here();
-        let held = cluster.disk_layers_held_here();
-        lock(&self.shared.switched_held).retain(|volume, _| state.volumes.contains_key(volume));
-        self.handed_given_back
-            .retain(|layer, at| held.contains(layer) && at.elapsed() < GRANTS_AGREED);
-        for layer in held {
-            if self.handed_given_back.contains_key(&layer) {
-                continue;
-            }
-            let Some((volume, _)) = state.volumes.iter().find(|(_, volume)| {
-                volume.live.as_ref() == Some(&layer)
-                    && volume.open.as_ref() != Some(&me)
-                    && volume.held.as_ref() != Some(&me)
-                    && (volume.open.is_some() || volume.held.is_some())
-            }) else {
-                continue;
-            };
-            let any = crate::state::AnyLayer::Disk(layer.clone());
-            let ordered = !heard
-                .unanswered(&|order| match order {
-                    Order::Warm(of)
-                    | Order::WarmHeld(of)
-                    | Order::Drop { volume: of, .. }
-                    | Order::Release(of)
-                    | Order::Resume(of)
-                    | Order::GiveUp(of)
-                    | Order::LetGo { volume: of, .. }
-                    | Order::Follow { volume: of, .. }
-                    | Order::TakeOver { volume: of, .. } => of == volume,
-                    _ => false,
-                })
-                .is_empty();
-            if ordered
-                || written.contains(&any)
-                || !heard.told_not_written(&any)
-                || !cluster.granted_to(&any).is_empty()
-            {
-                continue;
-            }
-            let Some(switched) = lock(&self.shared.switched_held).get(volume).cloned() else {
-                continue;
-            };
-            let segments: Vec<(PoolVolumeName, u64)> = cluster
-                .held_here(&any)
-                .into_iter()
-                .filter(|place| !switched.contains(place))
-                .collect();
-            if segments.is_empty() {
-                continue;
-            }
-            tracing::info!(%volume, %layer, places = segments.len(), "this worker still holds places of the live layer of a volume another worker has now: they are given back");
-            self.handed_given_back.insert(layer, Instant::now());
-            cluster.register(Change::GivenBack {
-                layer: any,
-                segments,
-                by: me.clone(),
             });
         }
     }

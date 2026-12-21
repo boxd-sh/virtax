@@ -89,6 +89,9 @@ pub(super) struct Took {
     pub(super) handed: Duration,
     pub(super) agreed: Duration,
     pub(super) held: Duration,
+    /// Whether the other worker said it runs the machine: not when it was
+    /// brought back, or has not said so yet.
+    pub(super) ran: bool,
 }
 
 /// How the disks' part of a switch ended before the change.
@@ -209,7 +212,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     released_ms = took.released.as_millis(),
                     handed_ms = took.handed.as_millis(),
                     agreed_ms = took.agreed.as_millis(),
-                    "the machine moved and runs there"
+                    "{}",
+                    match took.ran {
+                        true => "the machine moved and runs there",
+                        false => "the switch was agreed and the machine does not run there: brought back, or not said yet",
+                    }
                 );
             }
             Switched::CalledOff(why) => {
@@ -275,15 +282,6 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             })
             .collect();
         self.give_back_unnamed(id, &ready.released);
-        {
-            let mut switched = lock(&self.switched_held);
-            for released in &ready.released {
-                switched
-                    .entry(released.volume.clone())
-                    .or_default()
-                    .extend(released.held.iter().cloned());
-            }
-        }
         let switch = Switch {
             machine: id.clone(),
             from: self.node(),
@@ -418,6 +416,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             handed: ready.handed,
             agreed,
             held,
+            ran: ran.is_some(),
         })
     }
 
