@@ -73,6 +73,7 @@ impl GoogleMetadata {
                 let Ok((socket, _)) = listener.accept().await else {
                     continue;
                 };
+                let _ = socket.set_nodelay(true);
                 let shared = Arc::clone(&serving);
                 tokio::spawn(async move {
                     let service = service_fn(move |request| {

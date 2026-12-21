@@ -740,7 +740,19 @@ impl Zonal {
             let _ = tonic::transport::Server::builder()
                 .max_concurrent_streams(streams)
                 .add_service(service)
-                .serve_with_incoming(TcpListenerStream::new(listener))
+                // Each accepted socket without Nagle's wait, as the store's
+                // own: tonic's tcp_nodelay covers only a server it binds
+                // itself, and with Nagle and delayed ACKs every answer
+                // waited some 40 ms.
+                .serve_with_incoming(tokio_stream::StreamExt::map(
+                    TcpListenerStream::new(listener),
+                    |accepted| {
+                        accepted.and_then(|socket| {
+                            socket.set_nodelay(true)?;
+                            Ok(socket)
+                        })
+                    },
+                ))
                 .await;
         });
         Ok((at, task))

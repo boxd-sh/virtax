@@ -46,6 +46,7 @@ fn the_client_reaches_the_bucket_over_tls_with_http2() {
         let at = listener.local_addr().expect("an address");
         tokio::spawn(async move {
             while let Ok((tcp, _)) = listener.accept().await {
+                let _ = tcp.set_nodelay(true);
                 let acceptor = acceptor.clone();
                 tokio::spawn(async move {
                     let Ok(mut tls) = acceptor.accept(tcp).await else {
@@ -57,6 +58,7 @@ fn the_client_reaches_the_bucket_over_tls_with_http2() {
                         "HTTP/2 by ALPN"
                     );
                     if let Ok(mut to) = TcpStream::connect(plain).await {
+                        let _ = to.set_nodelay(true);
                         let _ = tokio::io::copy_bidirectional(&mut tls, &mut to).await;
                     }
                 });

@@ -39,9 +39,11 @@ impl GoAwayFront {
         let telling = told.clone();
         let task = tokio::spawn(async move {
             while let Ok((client, _)) = listener.accept().await {
+                let _ = client.set_nodelay(true);
                 let told = telling.subscribe();
                 tokio::spawn(async move {
                     if let Ok(server) = TcpStream::connect(upstream).await {
+                        let _ = server.set_nodelay(true);
                         let _ = carry(client, server, told).await;
                     }
                 });
