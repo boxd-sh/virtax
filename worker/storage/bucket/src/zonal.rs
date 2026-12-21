@@ -392,7 +392,7 @@ impl<'a> Tries<'a> {
             .inner
             .bearer
             .token()
-            .map_err(|why| Ended::Failed(Failure::Gone(why)))?;
+            .map_err(|why| Ended::Failed(Failure::Unsent(why)))?;
         Ok(self.token.clone())
     }
 
