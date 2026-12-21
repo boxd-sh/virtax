@@ -1,21 +1,35 @@
 //! A Google Cloud VM's own token, from its metadata server, for the zonal
 //! client's calls: asked at start, kept fresh off the calls' way (at half
 //! its life, or five minutes before its end, whichever comes first), and
-//! asked again at once when the store refuses the one it was given.
+//! asked again when the store refuses the one it was given.
 //!
-//! The VM's access scopes must let it write to storage: a VM whose scopes do
-//! not is refused at start, in words, before any call is made.
+//! - Start waits out a slow metadata server: three tries, a second apart and
+//!   then two, each within two seconds. Its asks are made on the token's own
+//!   thread, so start may be called from inside a runtime: it blocks its
+//!   caller up to that bound, and nothing else.
+//! - The VM's access scopes must let it write to storage: a VM whose scopes
+//!   do not is refused at start, in words, before any call is made.
+//! - A refusal never blocks: it wakes the renewer, and a call refused waits
+//!   for the renewal on its own runtime ([`Bearer::renewals`]). The renewer
+//!   asks no sooner than a second after its last ask, longer while the
+//!   server keeps giving the token back unchanged; a token given back
+//!   unchanged wakes no one.
+//! - Past its end with no new one, the token is none: each call fails at
+//!   once saying so, and it is said once at error.
+//! - The token is held as a secret: never in a log line or an error.
 
 use std::net::SocketAddr;
-use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 
+use crate::sign::Secret;
 use crate::zonal::Bearer;
 
 /// Where a Google Cloud VM's metadata server answers
@@ -34,10 +48,17 @@ const WRITING_SCOPES: [&str; 3] = [
 ];
 /// The longest a question to the metadata server may take.
 const ASKED: Duration = Duration::from_secs(2);
+/// How many times start asks, and how long it waits between.
+const BOOT_TRIES: u32 = 3;
+const BOOT_AGAIN: Duration = Duration::from_secs(1);
 /// A token is asked for again no later than this before its end.
 const EARLY: Duration = Duration::from_secs(5 * 60);
 /// After a failed ask, the next one.
 const AGAIN: Duration = Duration::from_secs(10);
+/// The least time between two asks, and the most it grows to while the
+/// server gives the refused token back unchanged.
+const FLOOR: Duration = Duration::from_secs(1);
+const MOST_FLOOR: Duration = Duration::from_secs(60);
 
 #[derive(Debug, thiserror::Error)]
 pub enum NoGoogleToken {
@@ -45,8 +66,8 @@ pub enum NoGoogleToken {
     Reach(String),
     #[error("the metadata server answered {status} to {asked}")]
     Status { asked: &'static str, status: u16 },
-    #[error("the metadata server's answer cannot be read: {0}")]
-    Unreadable(String),
+    #[error("the metadata server's answer is not {0}")]
+    Unreadable(&'static str),
     #[error(
         "the VM's access scopes do not let it write to storage: it has {has}; it needs one of devstorage.read_write, devstorage.full_control or cloud-platform"
     )]
@@ -54,9 +75,8 @@ pub enum NoGoogleToken {
 }
 
 /// A token and when it ends.
-#[derive(Clone)]
 struct Held {
-    token: String,
+    token: Secret,
     ends: Instant,
     asked: Instant,
 }
@@ -64,7 +84,7 @@ struct Held {
 impl Held {
     /// When to ask for the next: at half its life, or `EARLY` before its
     /// end, whichever comes first; a token lasting less than `EARLY` at half
-    /// its life; and never within a second of the last ask, so that a token
+    /// its life; and never within `FLOOR` of the last ask, so that a token
     /// that lasts nothing is not asked for over and over.
     fn renew_at(&self) -> Instant {
         let life = self.ends.saturating_duration_since(self.asked);
@@ -74,17 +94,25 @@ impl Held {
             .checked_sub(EARLY)
             .filter(|early| *early > self.asked)
             .unwrap_or(half);
-        half.min(early).max(self.asked + Duration::from_secs(1))
+        half.min(early).max(self.asked + FLOOR)
     }
 }
 
 struct Shared {
     metadata: SocketAddr,
-    held: Mutex<Held>,
-    /// Woken when a token is renewed.
-    renewed: Condvar,
+    held: Mutex<Option<Held>>,
+    /// Counts the new tokens: a call refused waits on it.
+    renewed: watch::Sender<u64>,
     /// Wakes the renewer at once.
     now: Notify,
+    /// The token's end was said at error, and not since renewed.
+    lapse_said: AtomicBool,
+}
+
+impl Shared {
+    fn held(&self) -> MutexGuard<'_, Option<Held>> {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// The VM's token, kept fresh while a client holds it.
@@ -100,41 +128,57 @@ struct Answer {
 
 impl MetadataToken {
     /// Asks the metadata server at `metadata` for the VM's scopes and its
-    /// first token, then keeps it fresh on a thread of its own until the
-    /// token is dropped.
+    /// first token, on a thread of its own that then keeps it fresh until
+    /// the token is dropped. Blocks its caller until the first token comes,
+    /// or start gives up: three tries, each within two seconds, a second and
+    /// then two apart. It may be called from inside a runtime.
     ///
     /// # Errors
     ///
-    /// When the metadata server cannot be reached or read, or the VM's
-    /// scopes do not let it write to storage.
+    /// When the metadata server cannot be reached or read after the tries,
+    /// or the VM's scopes do not let it write to storage.
     pub fn start(metadata: SocketAddr) -> Result<Arc<Self>, NoGoogleToken> {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|error| NoGoogleToken::Reach(error.to_string()))?;
-        let held = runtime.block_on(async {
-            scopes(metadata).await?;
-            ask_token(metadata).await
-        })?;
         let shared = Arc::new(Shared {
             metadata,
-            held: Mutex::new(held),
-            renewed: Condvar::new(),
+            held: Mutex::new(None),
+            renewed: watch::Sender::new(0),
             now: Notify::new(),
+            lapse_said: AtomicBool::new(false),
         });
+        let (booted, boot) = mpsc::channel();
         let renewing = Arc::downgrade(&shared);
         std::thread::Builder::new()
             .name(String::from("google-token"))
-            .spawn(move || runtime.block_on(renew(renewing)))
+            .spawn(move || {
+                let runtime = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => runtime,
+                    Err(error) => {
+                        let _ = booted.send(Err(NoGoogleToken::Reach(error.to_string())));
+                        return;
+                    }
+                };
+                runtime.block_on(async move {
+                    match start_asks(metadata).await {
+                        Ok(held) => {
+                            if let Some(shared) = renewing.upgrade() {
+                                *shared.held() = Some(held);
+                            }
+                            let _ = booted.send(Ok(()));
+                            renew(renewing).await;
+                        }
+                        Err(error) => {
+                            let _ = booted.send(Err(error));
+                        }
+                    }
+                });
+            })
             .map_err(|error| NoGoogleToken::Reach(error.to_string()))?;
+        boot.recv()
+            .map_err(|_| NoGoogleToken::Reach(String::from("the token's thread ended")))??;
         Ok(Arc::new(Self { shared }))
-    }
-
-    fn held(&self) -> std::sync::MutexGuard<'_, Held> {
-        self.shared
-            .held
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -145,49 +189,113 @@ impl Drop for MetadataToken {
 }
 
 impl Bearer for MetadataToken {
-    fn token(&self) -> Option<String> {
-        Some(self.held().token.clone())
+    /// The token, while it lasts; past its end with no new one, none, said
+    /// once at error.
+    fn token(&self) -> Result<Option<String>, String> {
+        let held = self.shared.held();
+        let Some(held) = held.as_ref() else {
+            return Err(String::from("the VM has no token yet"));
+        };
+        if Instant::now() < held.ends {
+            return Ok(Some(held.token.expose().to_owned()));
+        }
+        if !self.shared.lapse_said.swap(true, Ordering::Relaxed) {
+            tracing::error!(
+                "the VM's token has ended and the metadata server gave no new one: every call fails until it does"
+            );
+        }
+        Err(String::from(
+            "the VM's token has ended and the metadata server gave no new one",
+        ))
     }
 
-    /// The store refused `token`: a new one is asked for at once, and this
-    /// waits for it a short while, so that the call asked again carries it.
+    /// Wakes the renewer, at once; never waits.
     fn refused(&self, token: &str) {
-        let held = self.held();
-        if held.token != token {
-            return;
+        let held = self.shared.held();
+        if held
+            .as_ref()
+            .is_some_and(|held| held.token.expose() == token)
+        {
+            self.shared.now.notify_one();
         }
-        self.shared.now.notify_one();
-        let _ = self
-            .shared
-            .renewed
-            .wait_timeout_while(held, ASKED, |held| held.token == token);
+    }
+
+    fn renewals(&self) -> Option<watch::Receiver<u64>> {
+        Some(self.shared.renewed.subscribe())
+    }
+}
+
+/// Start's asks: the scopes, then the first token, each tried three times
+/// unless refused outright.
+async fn start_asks(metadata: SocketAddr) -> Result<Held, NoGoogleToken> {
+    let mut wait = BOOT_AGAIN;
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        let asked = async {
+            scopes(metadata).await?;
+            ask_token(metadata).await
+        }
+        .await;
+        match asked {
+            Ok(held) => return Ok(held),
+            Err(refused @ NoGoogleToken::Scopes { .. }) => return Err(refused),
+            Err(error) if tries >= BOOT_TRIES => return Err(error),
+            Err(error) => {
+                tracing::warn!(%error, "the metadata server did not give the VM's token; asked again");
+                tokio::time::sleep(wait).await;
+                wait *= 2;
+            }
+        }
     }
 }
 
 /// Keeps the token fresh until no one holds it: the token's drop wakes it to
 /// end.
 async fn renew(shared: Weak<Shared>) {
+    let mut floor = FLOOR;
     loop {
         let Some(strong) = shared.upgrade() else {
             return;
         };
-        let at = strong
-            .held
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .renew_at();
-        tokio::select! {
-            () = tokio::time::sleep_until(tokio::time::Instant::from_std(at)) => {}
-            () = strong.now.notified() => {}
-        }
-        // Only this renewer holds it: the token is gone.
+        let (at, last) = match strong.held().as_ref() {
+            Some(held) => (held.renew_at(), held.asked),
+            None => return,
+        };
+        let woken = tokio::select! {
+            () = tokio::time::sleep_until(tokio::time::Instant::from_std(at)) => false,
+            () = strong.now.notified() => true,
+        };
         if Arc::strong_count(&strong) == 1 {
             return;
         }
-        match ask_token(strong.metadata).await {
+        // A refusal's wake asks no sooner than the floor after the last ask.
+        if woken {
+            tokio::time::sleep_until(tokio::time::Instant::from_std(last + floor)).await;
+        }
+        let asked = ask_token(strong.metadata).await;
+        // Dropped while it asked: nothing more to keep.
+        if Arc::strong_count(&strong) == 1 {
+            return;
+        }
+        match asked {
             Ok(held) => {
-                *strong.held.lock().unwrap_or_else(PoisonError::into_inner) = held;
-                strong.renewed.notify_all();
+                let same = strong
+                    .held()
+                    .as_ref()
+                    .is_some_and(|old| old.token.expose() == held.token.expose());
+                *strong.held() = Some(held);
+                match same {
+                    // Given back unchanged: no one is woken, and a refusal's
+                    // next ask waits longer.
+                    true if woken => floor = (floor * 2).min(MOST_FLOOR),
+                    true => {}
+                    false => {
+                        floor = FLOOR;
+                        strong.lapse_said.store(false, Ordering::Relaxed);
+                        strong.renewed.send_modify(|count| *count += 1);
+                    }
+                }
             }
             Err(error) => {
                 tracing::warn!(%error, "the VM's token was not renewed; the last is used while it lasts");
@@ -201,10 +309,11 @@ async fn renew(shared: Weak<Shared>) {
 async fn ask_token(metadata: SocketAddr) -> Result<Held, NoGoogleToken> {
     let asked = Instant::now();
     let body = ask(metadata, TOKEN_PATH, "the token").await?;
-    let answer: Answer = serde_json::from_slice(&body)
-        .map_err(|error| NoGoogleToken::Unreadable(error.to_string()))?;
+    // Never serde's words: they quote what they could not read.
+    let answer: Answer =
+        serde_json::from_slice(&body).map_err(|_| NoGoogleToken::Unreadable("the token's JSON"))?;
     Ok(Held {
-        token: answer.access_token,
+        token: Secret::new(answer.access_token),
         ends: asked + Duration::from_secs(answer.expires_in),
         asked,
     })
@@ -245,7 +354,7 @@ async fn ask(at: SocketAddr, path: &str, asked: &'static str) -> Result<Bytes, N
             .header(http::header::HOST, "metadata.google.internal")
             .header("Metadata-Flavor", "Google")
             .body(Full::new(Bytes::new()))
-            .map_err(|error| NoGoogleToken::Unreadable(error.to_string()))?;
+            .map_err(|_| NoGoogleToken::Unreadable("a request it takes"))?;
         let response = send
             .send_request(request)
             .await
@@ -262,9 +371,7 @@ async fn ask(at: SocketAddr, path: &str, asked: &'static str) -> Result<Bytes, N
             .get("Metadata-Flavor")
             .is_none_or(|flavor| flavor != "Google")
         {
-            return Err(NoGoogleToken::Unreadable(String::from(
-                "the answer does not say it is Google's metadata server",
-            )));
+            return Err(NoGoogleToken::Unreadable("Google's metadata server's"));
         }
         Ok(response
             .into_body()
@@ -284,7 +391,7 @@ mod tests {
     fn held(life: Duration) -> Held {
         let asked = Instant::now();
         Held {
-            token: String::new(),
+            token: Secret::new(String::new()),
             ends: asked + life,
             asked,
         }

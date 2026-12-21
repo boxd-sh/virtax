@@ -30,6 +30,11 @@ struct Shared {
     scopes: Mutex<String>,
     issued: AtomicU64,
     refused: AtomicU64,
+    /// Every request answered 503.
+    down: std::sync::atomic::AtomicBool,
+    /// Each read gives the token of the last one.
+    same: std::sync::atomic::AtomicBool,
+    asked: AtomicU64,
 }
 
 impl Drop for GoogleMetadata {
@@ -58,6 +63,9 @@ impl GoogleMetadata {
             )),
             issued: AtomicU64::new(0),
             refused: AtomicU64::new(0),
+            down: std::sync::atomic::AtomicBool::new(false),
+            same: std::sync::atomic::AtomicBool::new(false),
+            asked: AtomicU64::new(0),
         });
         let serving = Arc::clone(&shared);
         let task = tokio::spawn(async move {
@@ -94,6 +102,23 @@ impl GoogleMetadata {
             .unwrap_or_else(PoisonError::into_inner) = scopes.to_owned();
     }
 
+    /// Every request answered 503 from now on, or no longer.
+    pub fn down(&self, down: bool) {
+        self.shared.down.store(down, Ordering::Relaxed);
+    }
+
+    /// Each read gives the token of the read before from now on, or no
+    /// longer.
+    pub fn same(&self, same: bool) {
+        self.shared.same.store(same, Ordering::Relaxed);
+    }
+
+    /// How many times the token was asked for, answered or not.
+    #[must_use]
+    pub fn asked(&self) -> u64 {
+        self.shared.asked.load(Ordering::Relaxed)
+    }
+
     /// How many tokens it gave, and how many requests it refused for want
     /// of the header.
     #[must_use]
@@ -123,9 +148,20 @@ fn answer(shared: &Shared, request: &Request<Incoming>) -> Response<Full<Bytes>>
         shared.refused.fetch_add(1, Ordering::Relaxed);
         return flavoured(StatusCode::FORBIDDEN, String::new());
     }
+    let token =
+        request.uri().path() == "/computeMetadata/v1/instance/service-accounts/default/token";
+    if token {
+        shared.asked.fetch_add(1, Ordering::Relaxed);
+    }
+    if shared.down.load(Ordering::Relaxed) {
+        return flavoured(StatusCode::SERVICE_UNAVAILABLE, String::new());
+    }
     match request.uri().path() {
         "/computeMetadata/v1/instance/service-accounts/default/token" => {
-            let n = shared.issued.fetch_add(1, Ordering::Relaxed) + 1;
+            let n = match shared.same.load(Ordering::Relaxed) {
+                true => shared.issued.load(Ordering::Relaxed).max(1),
+                false => shared.issued.fetch_add(1, Ordering::Relaxed) + 1,
+            };
             flavoured(
                 StatusCode::OK,
                 format!(
