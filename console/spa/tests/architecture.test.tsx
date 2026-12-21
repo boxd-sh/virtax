@@ -334,7 +334,8 @@ describe("an arm64 machine's interrupt controller", () => {
     await sheet.done();
     answering("point", { get: async () => ({ ...point, needs: { architecture: "x86-64" } }) });
     sheet = await shown(kit.React.createElement(kit.PointSheet, { id: "pnt_a" }));
-    expect(field("Interrupt controller")).toBe("—");
+    expect(field("Architecture")).toBe("x86-64");
+    expect(field("Interrupt controller")).toBeUndefined();
     await sheet.done();
     const machine = { id: "mch_a", shape: { cpus: 1, memory: GiB, kind: "oci", devices: [] }, phase: "stopped", wanted: "stopped", made: "2026-12-18T09:00:00Z" } as unknown as Placed;
     answering("disk", { get: async () => disk });
@@ -342,11 +343,42 @@ describe("an arm64 machine's interrupt controller", () => {
     expect(field("Interrupt controller")).toBe("gic-v2: it runs only on workers that give it");
     await view.done();
     view = await shown(kit.React.createElement(kit.Overview, { machine }));
-    expect(words()).not.toContain("it runs only on workers that give it");
+    expect(field("Architecture")).toBe("x86-64: it runs only on workers of it");
+    expect(field("Interrupt controller")).toBeUndefined();
     await view.done();
   });
 
+  const armTotals: Totals = { ...totals, byArchitecture: [totals.byArchitecture![0], { architecture: "arm64", workers: 1, machines: 0, cpus: 64, memory: 256 * GiB, memoryUsed: 0 }] };
+  const x86Totals: Totals = { ...totals, byArchitecture: [totals.byArchitecture![0]] };
+  const icHint = "For a machine of arm64, for its life. A gic-v2 has at most 8 processors, and the machine runs only on workers that give one.";
+
+  test("the new machine's form asks for it only where the machine may be of arm64", async () => {
+    const image = { ...kit.blank, origin: "oci" as const, boot: { by: "image" as const, image: "" } };
+    answering("cluster", { totals: async () => x86Totals });
+    let form = await shown(kit.React.createElement(kit.StartFrom, { draft: image, set: () => {} }));
+    expect(words()).toContain("Which of the image's variants to use.");
+    expect(words()).not.toContain(icHint);
+    await form.done();
+    answering("cluster", { totals: async () => armTotals });
+    for (const architecture of [undefined, "arm64" as const]) {
+      form = await shown(kit.React.createElement(kit.StartFrom, { draft: { ...image, architecture }, set: () => {} }));
+      expect(words()).toContain(icHint);
+      await form.done();
+    }
+    let dropped: unknown = "not asked";
+    form = await shown(kit.React.createElement(kit.StartFrom, { draft: { ...image, architecture: "x86-64" as const, interruptController: "gic-v2" as const }, set: (next) => (dropped = next) }));
+    expect(words()).not.toContain(icHint);
+    expect(dropped).toMatchObject({ architecture: "x86-64", interruptController: undefined });
+    await form.done();
+    const x86Disk: Disk = { ...disk, id: "dsk_x", architecture: "x86-64", says: { image: "docker.io/library/nginx:1.27", command: [], args: [], env: {} } };
+    answering("disk", { list: async () => ({ disks: [x86Disk] }) });
+    form = await shown(kit.React.createElement(kit.StartFrom, { draft: { ...kit.blank, origin: "oci" as const, boot: { by: "disk" as const, disk: "dsk_x" } }, set: () => {} }));
+    expect(words()).not.toContain(icHint);
+    await form.done();
+  });
+
   test("the new machine's form asks for it for an oci machine only, the cluster's choice first", async () => {
+    answering("cluster", { totals: async () => armTotals });
     const image = { ...kit.blank, origin: "oci" as const, boot: { by: "image" as const, image: "" } };
     let chosen: unknown;
     let form = await shown(kit.React.createElement(kit.StartFrom, { draft: image, set: (next) => (chosen = next.interruptController) }));
