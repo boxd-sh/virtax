@@ -1459,7 +1459,14 @@ async fn pinning(it: &Run) -> Result<(), String> {
             _ => None,
         })
         .collect();
-    let not_worker = nodes
+    let ingress = nodes.members.iter().find_map(|member| match member {
+        virtax::Member::Ingress(ingress) => Some(ingress.name.clone()),
+        _ => None,
+    });
+    if ingress.is_none() {
+        say("a pin to a member that is no worker is left out: the cluster has no ingress member");
+    }
+    let control = nodes
         .leader
         .clone()
         .or_else(|| nodes.controls.first().map(|control| control.name.clone()));
@@ -1514,11 +1521,21 @@ async fn pinning(it: &Run) -> Result<(), String> {
             },
         )
         .await;
-        if let Some(not_worker) = &not_worker {
+        // A member that is no worker (an ingress node) is refused NotWorker; a control node, which is no member,
+        // is no node at all to a worker's operations, as `vx node drain` of one says too: NoSuchNode.
+        if let Some(ingress) = &ingress {
             refused(
-                "DiskHandle::pin (to a node that is no worker)",
-                call!(handle => pin()).on(not_worker.clone()),
+                "DiskHandle::pin (to an ingress member, no worker)",
+                call!(handle => pin()).on(ingress.clone()),
                 |error| matches!(error, Error::Invalid(Invalid::NotWorker { .. })),
+            )
+            .await;
+        }
+        if let Some(control) = &control {
+            refused(
+                "DiskHandle::pin (to a control node)",
+                call!(handle => pin()).on(control.clone()),
+                |error| matches!(error, Error::Missing(Missing::NoSuchNode { .. })),
             )
             .await;
         }
@@ -1622,11 +1639,21 @@ async fn pinning(it: &Run) -> Result<(), String> {
             },
         )
         .await;
-        if let Some(not_worker) = &not_worker {
+        // A member that is no worker (an ingress node) is refused NotWorker; a control node, which is no member,
+        // is no node at all to a worker's operations, as `vx node drain` of one says too: NoSuchNode.
+        if let Some(ingress) = &ingress {
             refused(
-                "PointHandle::pin (to a node that is no worker)",
-                call!(handle => pin()).on(not_worker.clone()),
+                "PointHandle::pin (to an ingress member, no worker)",
+                call!(handle => pin()).on(ingress.clone()),
                 |error| matches!(error, Error::Invalid(Invalid::NotWorker { .. })),
+            )
+            .await;
+        }
+        if let Some(control) = &control {
+            refused(
+                "PointHandle::pin (to a control node)",
+                call!(handle => pin()).on(control.clone()),
+                |error| matches!(error, Error::Missing(Missing::NoSuchNode { .. })),
             )
             .await;
         }
