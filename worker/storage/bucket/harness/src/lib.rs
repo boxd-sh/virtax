@@ -10,6 +10,7 @@ mod proxy;
 pub mod real;
 mod shape;
 mod tls;
+pub mod zonal_trials;
 
 use std::time::Duration;
 

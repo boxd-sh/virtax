@@ -69,7 +69,7 @@ impl Connect {
     }
 
     /// A connection made at its first stream; on the runtime of the caller.
-    fn channel(&self) -> Channel {
+    pub(super) fn channel(&self) -> Channel {
         let (host, port, address) = (self.host.clone(), self.port, self.address);
         let (tls, name) = (self.tls.clone(), self.name.clone());
         self.endpoint
