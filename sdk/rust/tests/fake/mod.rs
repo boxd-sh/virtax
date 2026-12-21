@@ -37,6 +37,10 @@ pub struct Behaviour {
     /// A move is answered as agreed, and the machine's record is left as it was before it, as a node behind the
     /// move's agreement reads it; nothing more happens, as with `quiet`.
     pub behind: bool,
+    /// The call-off of `call_off` is recorded and told before the move is answered: before the caller can read it.
+    pub at_once: bool,
+    /// The cluster's events start this late: what happens before is told to no one who asks for them meanwhile.
+    pub events_late: Option<Duration>,
 }
 
 #[derive(Default)]
@@ -501,6 +505,10 @@ impl c::cluster_server::Cluster for Fake {
         request: Request<c::EventsRequest>,
     ) -> Result<Response<BoxStream<c::Event>>, Status> {
         self.state.asked("Cluster.Events", request.get_ref())?;
+        let late = lock(&self.state.behaviour).events_late;
+        if let Some(late) = late {
+            tokio::time::sleep(late).await;
+        }
         let machine = request.into_inner().machine;
         let events =
             BroadcastStream::new(self.state.sender().subscribe()).filter_map(move |event| {
@@ -730,6 +738,24 @@ impl m::machine_server::Machine for Fake {
             .change(&id, agreed)
             .ok_or_else(|| not_found(&id))?;
         let state = self.state.clone();
+        if behaviour.at_once
+            && let Some(why) = behaviour.call_off
+        {
+            state.change(&id, |placed| {
+                placed.moving = None;
+                placed.called_off = Some(cluster::LastCalledOff {
+                    doing: cluster::Doing::Move.into(),
+                    why: why.clone(),
+                    at: None,
+                });
+            });
+            state.emit(c::event::What::MachineCalledOff(c::MachineCalledOff {
+                machine: id,
+                doing: c::machine_called_off::Doing::Move.into(),
+                why,
+            }));
+            return Ok(Response::new(placed));
+        }
         tokio::spawn(async move {
             if behaviour.quiet {
                 return;

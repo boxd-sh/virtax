@@ -558,18 +558,21 @@ export class Machines$ implements Machines {
     const end = () => ending.abort(signal?.reason);
     signal?.addEventListener("abort", end, { once: true });
     let last: number | undefined;
-    const follow = async (): Promise<AsyncIterator<W> | undefined> => {
+    // The first stream must have started before anything is asked, or the wait fails having asked nothing: what is done
+    // before it starts is told to no one, and a read cannot tell a call-off from the one before it. One followed again
+    // later carries on after the last event seen, and is read for on a period meanwhile.
+    const follow = async (first = false): Promise<AsyncIterator<W> | undefined> => {
       try {
         const request: W = { follow: true, ...(machine !== undefined ? { machine } : {}), ...(last !== undefined ? { after: last } : {}) };
         return (await this.wire.follow("Cluster", "Events", request, { signal: ending.signal }))[Symbol.asyncIterator]();
       } catch (error) {
-        if (ending.signal.aborted) throw error;
+        if (first || ending.signal.aborted) throw error;
         return undefined;
       }
     };
     const read = async (): Promise<T | undefined> => check(await this.wire.unary("Machine", "Get", { machine }, { signal: ending.signal }));
     try {
-      let events = await follow();
+      let events = await follow(true);
       const made = await act();
       machine ??= inward("machine", made as MachineId);
       let done = await read();

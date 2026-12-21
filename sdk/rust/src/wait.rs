@@ -7,7 +7,6 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
 use tonic::Streaming;
 use virtax_client::api::cluster::{self as cluster_api, event::What};
 
@@ -61,7 +60,9 @@ pub(crate) enum Until {
 
 /// A call that waits until the machine is where it was asked to be: `.await` it for the [`Arrival`].
 ///
-/// It follows the cluster's events from before the call is made, so that nothing is missed, and reads the machine
+/// It follows the cluster's events from before the call is made, so that nothing is missed: the call is made only once
+/// the events have started, and when they have not within 10 s the wait fails with
+/// [`Transport::Broken`](crate::Transport::Broken) in its own words, having asked for nothing. It reads the machine
 /// once the call is made and again whenever an event speaks of it. It has no time limit of its own: put one around
 /// it with [`tokio::time::timeout`]. Dropping it gives up the wait only, never what was asked: that was asked before
 /// the wait began.
@@ -280,20 +281,30 @@ fn moved(now: Machine, from: Option<&NodeName>, to: &NodeName, seen: Seen) -> Op
     }
 }
 
-const STARTED_WITHIN: Duration = Duration::from_millis(250);
+/// How long a wait waits for its stream of events to have started before it gives up, having asked for nothing (its
+/// words, [`NotStarted`], say 10 s). The operation is asked for only once the stream has started: control fixes where
+/// a stream begins when it starts it, so everything that happens from then on is in it, the call-off of what is asked
+/// included. Asked for before, what is done before the stream starts would be told to no one, and a read cannot tell a
+/// call-off from the one before it.
+const STARTED_WITHIN: Duration = Duration::from_secs(10);
 
-type Opened = Result<Streaming<cluster_api::Event>, tonic::Status>;
+/// The words of a wait whose stream of events did not start: nothing was asked.
+#[derive(Debug)]
+struct NotStarted;
 
-enum Events {
-    Opening(JoinHandle<Opened>),
-    Open(Box<Streaming<cluster_api::Event>>),
+impl std::fmt::Display for NotStarted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the cluster's events did not start within 10 s, so nothing was asked")
+    }
 }
+
+impl std::error::Error for NotStarted {}
 
 /// The cluster's events about one machine, or about every machine until the one asked for is known: a machine being
 /// made has no id before it is made.
 struct Following {
     machine: Option<MachineId>,
-    events: Events,
+    events: Box<Streaming<cluster_api::Event>>,
     last: Option<u64>,
 }
 
@@ -315,24 +326,17 @@ impl Following {
             machine: machine.clone().map(String::from),
             node: None,
         };
-        let mut opening = tokio::spawn(async move {
-            cluster
-                .events(request)
-                .await
-                .map(tonic::Response::into_inner)
-        });
-        let events = match tokio::time::timeout(STARTED_WITHIN, &mut opening).await {
-            Ok(Ok(opened)) => Events::Open(Box::new(opened?)),
-            Ok(Err(stopped)) => {
+        let events = match tokio::time::timeout(STARTED_WITHIN, cluster.events(request)).await {
+            Ok(opened) => opened?.into_inner(),
+            Err(_) => {
                 return Err(Error::Transport(crate::Transport::Broken {
-                    source: Box::new(stopped),
+                    source: Box::new(NotStarted),
                 }));
             }
-            Err(_) => Events::Opening(opening),
         };
         Ok(Self {
             machine,
-            events,
+            events: Box::new(events),
             last: None,
         })
     }
@@ -349,25 +353,14 @@ impl Following {
             node: None,
         };
         let opened = client.services.cluster.clone().events(request).await?;
-        self.events = Events::Open(Box::new(opened.into_inner()));
+        *self.events = opened.into_inner();
         Ok(())
     }
 
-    /// Waits for the next event about the machine. A stream that has just opened, or that had to be followed again,
-    /// counts as one: the machine is read again after it, so nothing done in between is missed.
+    /// Waits for the next event about the machine. A stream that had to be followed again counts as one: the machine
+    /// is read again after it, so nothing done in between is missed.
     async fn next(&mut self, client: &Client) -> Result<Next, Error> {
-        let events = match &mut self.events {
-            Events::Opening(opening) => {
-                let opened = opening.await.map_err(|stopped| {
-                    Error::Transport(crate::Transport::Broken {
-                        source: Box::new(stopped),
-                    })
-                })?;
-                self.events = Events::Open(Box::new(opened?));
-                return Ok(Next::About);
-            }
-            Events::Open(events) => events,
-        };
+        let events = &mut self.events;
         loop {
             let event = match events.message().await {
                 Ok(Some(event)) => event,
