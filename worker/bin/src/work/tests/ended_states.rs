@@ -357,18 +357,20 @@ async fn the_layer_a_let_go_names_is_kept_in_held_json_before_it_is_ordered() {
     bench.end().await;
 }
 
-/// A volume handed to worker-1 whose live layer still has a place held by
-/// this worker, as a grant agreed after the switch leaves it.
-fn handed_over(state: &mut State) {
-    let live = LayerName::from("ho.root-live");
+/// A volume worker-1 has now, as a switch leaves it on the worker it moved
+/// to, whose live layer still has a place held by this worker: one granted
+/// to the layer's writer since its last switch, as this worker's view of the
+/// switch catches up.
+fn moved_away(state: &mut State) {
+    let live = LayerName::from("mv.root-live");
     state.volumes.insert(
-        VolumeName::from("ho.root"),
+        VolumeName::from("mv.root"),
         crate::state::Volume {
             size: 64 * MIB,
             frozen: Vec::new(),
             live: Some(live.clone()),
             open: Some("worker-1".into()),
-            held: None,
+            held: Some("worker-1".into()),
             left: None,
         },
     );
@@ -392,109 +394,44 @@ fn handed_over(state: &mut State) {
     );
 }
 
-/// Keeps, as a switch this program proposed does, the places of the volume
-/// handed over that the switch named as held here.
-fn switched(bench: &Bench, held: &[(u64, &str)]) {
-    bench.shared.switched_held.lock().unwrap().insert(
-        VolumeName::from("ho.root"),
-        held.iter().map(|(at, on)| ((*on).into(), *at)).collect(),
-    );
-}
-
-/// From the ninth rules, the places this worker still holds for the live
-/// layer of a volume another worker has now are given back, once its storage
-/// server says it no longer keeps the layer; the other worker's stay.
-#[tokio::test]
-async fn places_still_held_for_a_live_layer_handed_over_are_given_back_once_nothing_here_writes_it()
-{
-    let bench = Bench::new().await;
-    bench.local.at_the_ninth_rules();
-    let live = LayerName::from("ho.root-live");
-    bench.here.lock().unwrap().local = vec![wire::AnyLayer {
-        kind: Some(wire::any_layer::Kind::Disk(live.0.clone())),
-    }];
-    bench.local.change(handed_over).unwrap();
-    switched(&bench, &[(128 * MIB, "pool")]);
-    told_local(&bench).await;
-    for _ in 0..20 {
-        look(&bench);
+/// Passes enough for any give-back to have been registered.
+async fn passes(bench: &Bench) {
+    told_local(bench).await;
+    for _ in 0..40 {
+        look(bench);
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(
-        !given_back(&bench),
-        "a place is given back while the storage server here keeps the layer"
-    );
+}
 
-    bench.here.lock().unwrap().local = Vec::new();
-    told_local(&bench).await;
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !given_back(&bench) {
-            look(&bench);
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the place still held here is given back");
+/// No worker gives back a place held for the live layer of a volume that
+/// still names it, whoever has the volume and whatever its storage server
+/// says it keeps: the layer's writer may be writing it, and a place given
+/// back is free to be granted to another layer.
+#[tokio::test]
+async fn no_place_of_a_live_layer_a_volume_names_is_given_back_by_a_worker_that_does_not_have_it() {
+    let bench = Bench::new().await;
+    bench.local.at_the_ninth_rules();
+    bench.local.change(moved_away).unwrap();
+    passes(&bench).await;
+    assert!(!given_back(&bench), "a place of a live layer is given back");
     assert_eq!(
-        bench.local.state().layers[&live].segments,
-        [crate::state::Placed {
-            on: "pool".into(),
-            at: 0,
-            by: "worker-1".into(),
-        }],
-        "only this worker's own place is given back"
+        bench.local.state().layers[&LayerName::from("mv.root-live")]
+            .segments
+            .len(),
+        2
     );
     bench.end().await;
 }
 
+/// The same once the cluster is raised from the eighth rules to the ninth
+/// with the volume moved away already.
 #[tokio::test]
-async fn below_the_ninth_rules_places_held_for_a_live_layer_handed_over_stay_held() {
+async fn no_place_of_a_live_layer_a_volume_names_is_given_back_after_a_raise_to_the_ninth_rules() {
     let bench = Bench::new().await;
-    bench.local.change(handed_over).unwrap();
-    told_local(&bench).await;
-    for _ in 0..20 {
-        look(&bench);
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(!given_back(&bench));
-    bench.end().await;
-}
-
-/// A place the switch that handed the volume over named as held here is the
-/// other worker's to write: it is never given back from here.
-#[tokio::test]
-async fn a_place_the_switch_named_as_held_here_is_not_given_back() {
-    let bench = Bench::new().await;
+    bench.local.change(moved_away).unwrap();
+    passes(&bench).await;
     bench.local.at_the_ninth_rules();
-    let live = LayerName::from("ho.root-live");
-    bench.local.change(handed_over).unwrap();
-    switched(&bench, &[(64 * MIB, "pool")]);
-    told_local(&bench).await;
-    for _ in 0..40 {
-        look(&bench);
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(
-        !given_back(&bench),
-        "a place the switch named is given back"
-    );
-    assert_eq!(bench.local.state().layers[&live].segments.len(), 2);
-    bench.end().await;
-}
-
-/// A volume handed over by no switch this program proposed (another kind of
-/// hand-over, or a switch before this program started): what the switch
-/// named is not known here, and nothing is given back.
-#[tokio::test]
-async fn places_of_a_volume_handed_over_by_no_switch_known_here_are_not_given_back() {
-    let bench = Bench::new().await;
-    bench.local.at_the_ninth_rules();
-    bench.local.change(handed_over).unwrap();
-    told_local(&bench).await;
-    for _ in 0..40 {
-        look(&bench);
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(!given_back(&bench));
+    passes(&bench).await;
+    assert!(!given_back(&bench), "a place of a live layer is given back");
     bench.end().await;
 }
