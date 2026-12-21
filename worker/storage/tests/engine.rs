@@ -508,6 +508,13 @@ struct ZonalBucket {
     _runtime: tokio::runtime::Runtime,
 }
 
+impl ZonalBucket {
+    fn traffic(&self) -> virtax_storage::bucket::Traffic {
+        virtax_storage::bucket::Objects::traffic(self.objects.as_ref())
+            .expect("the zonal client counts its traffic")
+    }
+}
+
 struct RemoteBucket {
     store: virtax_bucket_store::Store,
     proxy: virtax_bucket_harness::Proxy,
@@ -701,8 +708,7 @@ impl TestBucket {
             Self::Real(remote) => remote.client().traffic().received,
             Self::Memory(objects) => objects.read_bytes(),
             Self::Remote(remote) => remote.store.read_bytes(),
-            // The stand-in does not count what it serves.
-            Self::Zonal(_) => 0,
+            Self::Zonal(zonal) => zonal.traffic().received,
         }
     }
 
@@ -728,7 +734,7 @@ impl TestBucket {
             Self::Real(remote) => remote.client().traffic().requests,
             Self::Memory(objects) => objects.requests(),
             Self::Remote(remote) => remote.store.requests(),
-            Self::Zonal(_) => 0,
+            Self::Zonal(zonal) => zonal.traffic().requests,
         }
     }
 }
@@ -7586,7 +7592,7 @@ fn a_bucket_pool_says_what_it_asked_of_its_store() {
     let counts = pool.bucket_counts();
     match &place.bucket {
         None => assert_eq!(counts, None, "the file says nothing"),
-        Some((TestBucket::Remote(_), _)) => {
+        Some((TestBucket::Remote(_) | TestBucket::Zonal(_), _)) => {
             let traffic = counts
                 .and_then(|counts| counts.traffic)
                 .expect("the client's traffic");
