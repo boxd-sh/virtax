@@ -231,6 +231,11 @@ where
             }
             Err(error) if begun && refused(&error).is_some() => {
                 let said = refused(&error).unwrap_or_default();
+                waiting::says(
+                    &MachineId::from(machine.as_str()),
+                    waiting::Source::Begin,
+                    said,
+                );
                 match tries {
                     1 => tracing::info!(%machine, "init refuses the change for now: {said}"),
                     _ => {
@@ -455,6 +460,42 @@ mod tests {
         tokio::time::timeout(LONGEST + TRY, asking)
             .await
             .expect("it begins once init answers")
+            .unwrap();
+        assert_eq!(waiting::reason(&id, waiting::Source::Begin), None);
+    }
+
+    /// A change init refuses for now (a plugged net whose device has not
+    /// come, a disk still in use inside) holds the machine back in init's
+    /// words, until init takes it.
+    #[tokio::test(start_paused = true)]
+    async fn a_change_init_refuses_for_now_says_why_the_machine_waits_until_init_takes_it() {
+        let id = MachineId::from("mch_refused");
+        let taking = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let takes = Arc::clone(&taking);
+        let ask = move || {
+            let takes = takes.load(std::sync::atomic::Ordering::SeqCst);
+            async move {
+                match takes {
+                    true => Ok(init::BeginAnswer {
+                        began: "mch_refused".into(),
+                        unset: Vec::new(),
+                    }),
+                    false => Err(anyhow::Error::from(tonic::Status::failed_precondition(
+                        "the machine has no interface for the net eth1 yet",
+                    ))),
+                }
+            }
+        };
+        let asking = tokio::spawn(keep_asking("mch_refused".into(), true, ask));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(
+            waiting::reason(&id, waiting::Source::Begin).as_deref(),
+            Some("the machine has no interface for the net eth1 yet")
+        );
+        taking.store(true, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(5), asking)
+            .await
+            .expect("it begins once init takes the change")
             .unwrap();
         assert_eq!(waiting::reason(&id, waiting::Source::Begin), None);
     }
