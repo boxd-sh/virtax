@@ -457,7 +457,11 @@ fn bucket_for(size: u64, segment: u64) -> Option<(TestBucket, virtax_storage::bu
             TestBucket::Memory(Arc::new(objects))
         }
         Ok("remote") => TestBucket::remote(latency),
-        Ok("zonal") => TestBucket::zonal(),
+        Ok("zonal") => {
+            let zonal = TestBucket::zonal();
+            zonal.set_latency(latency);
+            zonal
+        }
         Ok("real") => {
             let (bucket, prefix) = TestBucket::real();
             let mut settings =
@@ -713,9 +717,9 @@ impl TestBucket {
                 first_byte: virtax_bucket_harness::Latency::Fixed(latency),
                 ..remote.faults
             }),
-            // The stand-in is not slowed: a test that slows the pool runs on
-            // it at full speed.
-            Self::Zonal(_) => {}
+            Self::Zonal(zonal) => zonal
+                .stand_in
+                .switch(|switches| switches.latency = (!latency.is_zero()).then_some(latency)),
         }
     }
 
