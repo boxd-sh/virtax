@@ -336,6 +336,8 @@ struct Tries<'a> {
     /// The key a mutation's tries are of: a slow-down the store asks of
     /// them is that key's alone, as the store's limit on mutations is.
     key: Option<String>,
+    /// A try of this call was sent: the store may have taken it.
+    sent: bool,
     back_off: Duration,
     last: Failure,
     renewed: bool,
@@ -348,6 +350,7 @@ impl<'a> Tries<'a> {
             inner,
             by,
             key: None,
+            sent: false,
             back_off: inner.settings.first_back_off,
             last: Failure::Late,
             renewed: false,
@@ -389,11 +392,14 @@ impl<'a> Tries<'a> {
         if Instant::now() >= self.by {
             return Err(Ended::Failed(self.last.clone()));
         }
-        self.token = self
-            .inner
-            .bearer
-            .token()
-            .map_err(|why| Ended::Failed(Failure::Gone(why)))?;
+        // No token: nothing sent by this call is Unsent; a call that sent a
+        // try (which the store may have taken) ends as that try did.
+        let sent = self.sent;
+        let last = self.last.clone();
+        self.token = self.inner.bearer.token().map_err(|why| match sent {
+            false => Ended::Failed(Failure::Unsent(why)),
+            true => Ended::Failed(last),
+        })?;
         Ok(self.token.clone())
     }
 
@@ -418,6 +424,7 @@ impl<'a> Tries<'a> {
             return None;
         };
         Counted::add(&self.inner.counted.requests, 1);
+        self.sent = true;
         let status = match tokio::time::timeout_at(until, asked).await {
             Ok(Ok(answered)) => return Some(Ok(answered)),
             Ok(Err(status)) => status,

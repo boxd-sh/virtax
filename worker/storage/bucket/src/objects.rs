@@ -56,6 +56,10 @@ pub enum Failure {
     Denied(String),
     #[error("the store cannot be reached or keeps failing: {0}")]
     Gone(String),
+    /// Nothing was asked of the store (the client had no token to send):
+    /// asked again as `Gone` is, but nothing of it can have landed.
+    #[error("nothing was asked of the store: {0}")]
+    Unsent(String),
 }
 
 pub type ReadAnswer = Box<dyn FnOnce(Result<(Vec<u8>, Read), Failure>) + Send>;

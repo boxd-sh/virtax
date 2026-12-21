@@ -2202,3 +2202,129 @@ fn a_read_of_a_piece_whose_tag_is_known_found_missing_is_asked_again_never_zeroe
         "no tag known: zeroes"
     );
 }
+
+/// A store whose next append fails as it is told, taking nothing; and how
+/// each append was asked.
+struct FailingOnce {
+    objects: Arc<MemoryObjects>,
+    failures: Mutex<Vec<Failure>>,
+    asked: Mutex<Vec<crate::objects::Tried>>,
+}
+
+impl Objects for FailingOnce {
+    fn read(
+        &self,
+        key: &str,
+        from: u64,
+        into: Vec<u8>,
+        by: Instant,
+        done: crate::objects::ReadAnswer,
+    ) {
+        self.objects.read(key, from, into, by, done);
+    }
+
+    fn write(
+        &self,
+        key: &str,
+        data: bytes::Bytes,
+        condition: Condition,
+        tried: crate::objects::Tried,
+        shape: crate::objects::Shape,
+        by: Instant,
+        done: crate::objects::WriteAnswer,
+    ) {
+        self.objects
+            .write(key, data, condition, tried, shape, by, done);
+    }
+
+    fn delete(
+        &self,
+        key: &str,
+        tag: Option<ETag>,
+        by: Instant,
+        done: crate::objects::DeleteAnswer,
+    ) {
+        self.objects.delete(key, tag, by, done);
+    }
+
+    fn appends(&self) -> bool {
+        true
+    }
+
+    fn head(&self, key: &str, by: Instant, done: crate::objects::HeadAnswer) {
+        self.objects.head(key, by, done);
+    }
+
+    fn append(
+        &self,
+        key: &str,
+        offset: u64,
+        data: bytes::Bytes,
+        condition: Condition,
+        tried: crate::objects::Tried,
+        by: Instant,
+        done: crate::objects::WriteAnswer,
+    ) {
+        self.asked.lock().expect("asked").push(tried);
+        let failure = self.failures.lock().expect("failures").pop();
+        if let Some(failure) = failure {
+            return done(Err(failure));
+        }
+        self.objects
+            .append(key, offset, data, condition, tried, by, done);
+    }
+}
+
+/// An append that failed having sent nothing (the client had no token) is
+/// asked again, within the patience and after it, as a first one, as nothing
+/// of it can have landed; one that failed Gone, as one that may have.
+#[test]
+fn an_append_that_sent_nothing_is_asked_next_as_a_first_one() {
+    for (failure, next) in [
+        (
+            Failure::Unsent(String::from("no token")),
+            crate::objects::Tried::First,
+        ),
+        (
+            Failure::Gone(String::from("cut")),
+            crate::objects::Tried::Again,
+        ),
+    ] {
+        let objects = Arc::new(MemoryObjects::appending());
+        let failing = Arc::new(FailingOnce {
+            objects: Arc::clone(&objects),
+            failures: Mutex::new(Vec::new()),
+            asked: Mutex::new(Vec::new()),
+        });
+        let pool = BucketPool::new(
+            Arc::clone(&failing) as Arc<dyn Objects>,
+            Settings {
+                request: Duration::from_millis(200),
+                patience: Duration::from_millis(300),
+                ..Settings::new("cluster/pool-a", 4 * SEGMENT, SEGMENT)
+            },
+        );
+        pool.write(0, &pattern(1, 8192)).expect("written");
+        pool.flush().expect("put");
+        // Failed twice: asked again within the patience, then past it.
+        *failing.failures.lock().expect("failures") = vec![failure.clone(), failure.clone()];
+        pool.write(8192, &pattern(2, 8192)).expect("written");
+        assert!(pool.flush().is_err(), "{failure:?}: the flush fails");
+        // A failure past a flush's return fails the next one, once.
+        let flushed = (0..3).any(|_| pool.flush().is_ok());
+        assert!(flushed, "{failure:?}: asked again and appended");
+        let asked = failing.asked.lock().expect("asked").clone();
+        // Its first try, its try within the patience, the next flush's.
+        assert_eq!(
+            asked,
+            [crate::objects::Tried::First, next, next],
+            "{failure:?}: {asked:?}"
+        );
+        let mut expected = pattern(1, 8192);
+        expected.extend_from_slice(&pattern(2, 8192));
+        assert_eq!(
+            differs(&objects.piece(TAIL).expect("the tail"), &expected),
+            None
+        );
+    }
+}

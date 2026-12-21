@@ -1084,7 +1084,7 @@ impl Inner {
                 Ok(head) => {
                     return Ok(head.map(|(len, etag)| (len.saturating_sub(HEADER as u64), etag)));
                 }
-                Err(Failure::Late | Failure::Throttled | Failure::Gone(_))
+                Err(Failure::Late | Failure::Throttled | Failure::Gone(_) | Failure::Unsent(_))
                     if first.elapsed() < self.settings.patience =>
                 {
                     std::thread::sleep(AGAIN_AFTER);
@@ -1472,7 +1472,7 @@ impl Inner {
         // A piece let go is not asked again: its bytes are no one's.
         let retry = matches!(
             written,
-            Err(Failure::Late | Failure::Throttled | Failure::Gone(_))
+            Err(Failure::Late | Failure::Throttled | Failure::Gone(_) | Failure::Unsent(_))
                 if first.elapsed() < self.settings.patience
         ) && self.lock().pieces.contains_key(&put.id);
         if retry {
@@ -1533,6 +1533,18 @@ impl Inner {
                         format!(
                             "the bucket refused to write {key} again: another worker wrote it since this one did, so this one writes no more of it"
                         ),
+                    )),
+                )
+            }
+            // An append that was never sent cannot have landed: the next goes
+            // on as a first one.
+            Err(Failure::Unsent(why)) if put.append.is_some() => {
+                piece.dirty = true;
+                (
+                    false,
+                    Some((
+                        false,
+                        format!("the bucket was not asked to take {key}: {why}"),
                     )),
                 )
             }
@@ -1681,7 +1693,7 @@ impl Inner {
                     into.fill(0);
                     done(Ok(into));
                 }
-                Err(Failure::Late | Failure::Throttled | Failure::Gone(_))
+                Err(Failure::Late | Failure::Throttled | Failure::Gone(_) | Failure::Unsent(_))
                     if first.elapsed() < again.settings.patience =>
                 {
                     std::thread::spawn(move || {
@@ -1746,7 +1758,7 @@ impl Inner {
             // Another writing than the tag's.
             Err(Failure::Refused) => done(Ok(None)),
             Err(Failure::Denied(_)) if tagged => Inner::fetch_on(&again, id, None, first, done),
-            Err(Failure::Late | Failure::Throttled | Failure::Gone(_))
+            Err(Failure::Late | Failure::Throttled | Failure::Gone(_) | Failure::Unsent(_))
                 if first.elapsed() < again.settings.patience =>
             {
                 std::thread::spawn(move || {
@@ -1812,7 +1824,7 @@ impl Inner {
                         ))),
                     ));
                 }
-                Err(Failure::Late | Failure::Throttled | Failure::Gone(_))
+                Err(Failure::Late | Failure::Throttled | Failure::Gone(_) | Failure::Unsent(_))
                     if first.elapsed() < again.settings.patience =>
                 {
                     std::thread::spawn(move || {
@@ -1844,7 +1856,7 @@ impl Inner {
             Some(tag.clone()),
             by,
             Box::new(move |deleted| match deleted {
-                Err(Failure::Late | Failure::Throttled | Failure::Gone(_))
+                Err(Failure::Late | Failure::Throttled | Failure::Gone(_) | Failure::Unsent(_))
                     if first.elapsed() < again.settings.patience =>
                 {
                     std::thread::spawn(move || {

@@ -209,7 +209,7 @@ fn a_refused_token_blocks_no_thread_of_the_client() {
 }
 
 /// Past its end with the metadata server down, the token is none: calls
-/// fail at once saying so, and none is sent dead; it comes back once the
+/// fail at once as unsent, saying so, and none is sent dead; it comes back once the
 /// server does.
 #[test]
 fn past_its_end_a_token_is_none_and_calls_fail_at_once() {
@@ -222,7 +222,7 @@ fn past_its_end_a_token_is_none_and_calls_fail_at_once() {
     assert!(token.token().is_err_and(|why| why.contains("ended")));
     let (answers, took) = heads_at_once(&zonal, 50);
     assert!(
-        answers.iter().all(|answer| matches!(answer, Err(virtax_bucket::Failure::Gone(why)) if why.contains("ended"))),
+        answers.iter().all(|answer| matches!(answer, Err(virtax_bucket::Failure::Unsent(why)) if why.contains("ended"))),
         "{:?}",
         answers.first()
     );

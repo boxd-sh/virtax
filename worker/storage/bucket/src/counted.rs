@@ -20,6 +20,7 @@ pub struct Failures {
     pub gone: u64,
     pub refused: u64,
     pub denied: u64,
+    pub unsent: u64,
 }
 
 /// What a bucket pool volume asked of its store: the client's traffic (none
@@ -40,6 +41,7 @@ pub(crate) struct Failed {
     gone: AtomicU64,
     refused: AtomicU64,
     denied: AtomicU64,
+    unsent: AtomicU64,
 }
 
 impl Failed {
@@ -53,6 +55,7 @@ impl Failed {
             Failure::Gone(_) => &self.gone,
             Failure::Refused => &self.refused,
             Failure::Denied(_) => &self.denied,
+            Failure::Unsent(_) => &self.unsent,
         };
         counter.fetch_add(1, Ordering::Relaxed);
     }
@@ -64,6 +67,7 @@ impl Failed {
             gone: self.gone.load(Ordering::Relaxed),
             refused: self.refused.load(Ordering::Relaxed),
             denied: self.denied.load(Ordering::Relaxed),
+            unsent: self.unsent.load(Ordering::Relaxed),
         }
     }
 }
