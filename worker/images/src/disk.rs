@@ -466,6 +466,14 @@ fn open_pool(name: &str, source: &PoolSource) -> Result<Arc<dyn PoolIo>, PoolsEr
                 }
             })?,
         ),
+        PoolSource::Gcs(source) => Arc::new(
+            virtax_bucket::open_gcs(source, virtax_storage::engine::SEGMENT).map_err(|reason| {
+                PoolsError::Bucket {
+                    name: name.to_owned(),
+                    reason,
+                }
+            })?,
+        ),
         PoolSource::Namespace { target, nguid } => Arc::new(
             virtax_pool::PoolVolume::connect(&namespace(target, nguid.0)).map_err(|error| {
                 PoolsError::Namespace {

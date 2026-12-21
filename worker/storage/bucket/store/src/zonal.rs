@@ -1194,6 +1194,12 @@ impl Storage for Zonal {
             .objects
             .iter()
             .filter(|(key, _)| key.starts_with(&asked.prefix))
+            // A glob as the sweep asks one, `start**end`: what the stand-in
+            // answers of the store's own.
+            .filter(|(key, _)| match asked.match_glob.split_once("**") {
+                Some((start, end)) => key.starts_with(start) && key.ends_with(end),
+                None => asked.match_glob.is_empty() || **key == asked.match_glob,
+            })
             .filter(|(key, _)| asked.page_token.is_empty() || **key > asked.page_token)
             .take(most + 1)
             .map(|(key, object)| {

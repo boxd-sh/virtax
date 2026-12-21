@@ -281,8 +281,13 @@ impl Inner {
     /// Deletes the scratch object a whole write over `key` left unmoved,
     /// within `by`, whatever it holds: no one reads it.
     async fn forget_scratch(&self, key: &str, by: Instant) {
-        let path = whole::scratch(key);
-        let _ = async {
+        let _ = self.forget_scratch_key(&whole::scratch(key), by).await;
+    }
+
+    /// Deletes the scratch object `path`, whatever it holds: no one reads
+    /// it. Gone already counts as deleted.
+    async fn forget_scratch_key(&self, path: &str, by: Instant) -> Result<(), Failure> {
+        let deleted = async {
             let mut tries = Tries::new(self, by);
             loop {
                 let token = tries.token()?;
@@ -290,7 +295,7 @@ impl Inner {
                     let request = self.sendable(
                         storage::DeleteObjectRequest {
                             bucket: self.bucket.clone(),
-                            object: path.clone(),
+                            object: path.to_owned(),
                             ..storage::DeleteObjectRequest::default()
                         },
                         token.as_deref(),
@@ -303,6 +308,11 @@ impl Inner {
             }
         }
         .await;
+        match deleted {
+            Ok(_) => Ok(()),
+            Err(Ended::Said(status)) if status.code() == Code::NotFound => Ok(()),
+            Err(ended) => Err(ended.failure()),
+        }
     }
 }
 
@@ -894,6 +904,105 @@ impl Zonal {
     {
         self.handle.spawn(work(Arc::clone(&self.inner)));
     }
+
+    /// Runs `work` on the client's runtime and waits for it on this thread:
+    /// for what a pool asks once, at its open.
+    fn waited<T, F, Fut>(&self, work: F) -> T
+    where
+        T: Send + 'static,
+        F: FnOnce(Arc<Inner>) -> Fut,
+        Fut: Future<Output = T> + Send + 'static,
+    {
+        let (sent, came) = std::sync::mpsc::channel();
+        let asked = work(Arc::clone(&self.inner));
+        self.handle.spawn(async move {
+            let _ = sent.send(asked.await);
+        });
+        came.recv()
+            .unwrap_or_else(|_| unreachable!("the client's runtime answers what it is asked"))
+    }
+
+    /// The bucket's location type, as the store says it ("zone" for a zonal
+    /// bucket), by `by`.
+    ///
+    /// # Errors
+    ///
+    /// When the store does not say it by then, or refuses the asking.
+    pub fn location_type(&self, by: Instant) -> Result<String, Failure> {
+        self.waited(move |inner| async move {
+            let asked = async {
+                let mut tries = Tries::new(&inner, by);
+                loop {
+                    let token = tries.token()?;
+                    let request = storage::GetBucketRequest {
+                        name: inner.bucket.clone(),
+                        ..storage::GetBucketRequest::default()
+                    };
+                    let asked = async {
+                        let request = inner.sendable(request, token.as_deref())?;
+                        inner.reads.take().0.get_bucket(request).await
+                    };
+                    if let Some(answer) = tries.ask(asked).await {
+                        return answer;
+                    }
+                }
+            }
+            .await;
+            asked
+                .map(|bucket| bucket.into_inner().location_type)
+                .map_err(Ended::failure)
+        })
+    }
+
+    /// Deletes every scratch object a whole write left under `prefix` (each
+    /// key ending ".scratch"), listed by the store itself, by `by`: how many.
+    ///
+    /// # Errors
+    ///
+    /// When the listing or a delete is refused or not answered by then.
+    pub fn sweep_scratches(&self, prefix: &str, by: Instant) -> Result<usize, Failure> {
+        let glob = format!("{}/**{}", prefix.trim_end_matches('/'), whole::SCRATCH);
+        let listed = format!("{}/", prefix.trim_end_matches('/'));
+        self.waited(move |inner| async move {
+            let mut keys = Vec::new();
+            let mut page = String::new();
+            loop {
+                let asked = async {
+                    let mut tries = Tries::new(&inner, by);
+                    loop {
+                        let token = tries.token()?;
+                        let request = storage::ListObjectsRequest {
+                            parent: inner.bucket.clone(),
+                            prefix: listed.clone(),
+                            match_glob: glob.clone(),
+                            page_size: 1000,
+                            page_token: page.clone(),
+                            ..storage::ListObjectsRequest::default()
+                        };
+                        let asked = async {
+                            let request = inner.sendable(request, token.as_deref())?;
+                            inner.reads.take().0.list_objects(request).await
+                        };
+                        if let Some(answer) = tries.ask(asked).await {
+                            return answer;
+                        }
+                    }
+                }
+                .await
+                .map_err(Ended::failure)?
+                .into_inner();
+                keys.extend(asked.objects.into_iter().map(|object| object.name));
+                if asked.next_page_token.is_empty() {
+                    break;
+                }
+                page = asked.next_page_token;
+            }
+            for key in &keys {
+                inner.forget_scratch_key(key, by).await?;
+            }
+            Ok(keys.len())
+        })
+    }
 }
 
 impl Objects for Zonal {
@@ -1009,9 +1118,9 @@ impl Objects for Zonal {
                 Some(tag) => self.whole_over(key, tag, Some(data), shape, tried, by, done),
                 None => done(Err(Failure::Refused)),
             },
-            Condition::Always => done(Err(Failure::Denied(String::from(
-                "a zonal bucket is written on a condition",
-            )))),
+            // Asked by the probe alone, never by a pool: a create over
+            // whatever is there.
+            Condition::Always => self.write_over_anything(key, data, shape, by, done),
         }
     }
 
