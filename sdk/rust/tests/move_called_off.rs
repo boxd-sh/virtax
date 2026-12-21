@@ -12,6 +12,19 @@ use virtax_machine::proto as model;
 
 const WHY: &str = "worker-1 did not take the machine within 0.05 s; it runs on here, and the move can be tried again";
 
+/// Until the wait has read the machine since it asked for the move: what the test puts after it is a change the wait
+/// is told of, never what its first read finds, however slowly the wait runs (under emulation a fixed sleep is not
+/// enough). The fake answers a read in the same poll it records it.
+async fn read_since_the_move(fake: &Fake) {
+    fake.seen(|fake| {
+        fake.methods()
+            .iter()
+            .skip_while(|method| *method != "Machine.Move")
+            .any(|method| method == "Machine.Get")
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_move_called_off_at_its_bound_ends_the_wait_with_the_workers_words_even_when_only_a_change_tells_of_it()
  {
@@ -35,10 +48,7 @@ async fn a_move_called_off_at_its_bound_ends_the_wait_with_the_workers_words_eve
                 .await
         }
     });
-    while !fake.methods().iter().any(|method| method == "Machine.Move") {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    read_since_the_move(&fake).await;
     let mut stayed = fake.state.machine("mch_1").unwrap();
     assert_eq!(stayed.moving.as_deref(), Some("worker-1"));
     stayed.moving = None;
@@ -89,10 +99,7 @@ async fn a_move_arriving_after_the_switch_ends_in_its_call_off_when_brought_back
             let client = client.clone();
             async move { client.machine("mch_1").move_().to("worker-1").wait().await }
         });
-        while !fake.methods().iter().any(|method| method == "Machine.Move") {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        read_since_the_move(&fake).await;
         let mut switched = fake.state.machine("mch_1").unwrap();
         switched.on = Some("worker-1".into());
         switched.moving = None;
@@ -170,10 +177,7 @@ async fn a_move_back_on_its_source_is_undone_only_once_the_switch_was_seen() {
         let client = client.clone();
         async move { client.machine("mch_1").move_().to("worker-1").wait().await }
     });
-    while !fake.methods().iter().any(|method| method == "Machine.Move") {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    read_since_the_move(&fake).await;
     let mut stale = fake.state.machine("mch_1").unwrap();
     stale.on = Some("worker-0".into());
     stale.moving = None;
@@ -243,10 +247,7 @@ async fn a_move_taken_on_from_where_it_went_before_it_was_read_there_has_arrived
         let client = client.clone();
         async move { client.machine("mch_1").move_().to("worker-1").wait().await }
     });
-    while !fake.methods().iter().any(|method| method == "Machine.Move") {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    read_since_the_move(&fake).await;
     let mut on = fake.state.machine("mch_1").unwrap();
     on.on = Some("worker-2".into());
     on.moving = None;
@@ -282,12 +283,10 @@ async fn after_the_move(records: Vec<cluster::Placed>) -> Arrival {
         let client = client.clone();
         async move { client.machine("mch_1").move_().to("worker-1").wait().await }
     });
-    while !fake.methods().iter().any(|method| method == "Machine.Move") {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    read_since_the_move(&fake).await;
     let last = records.len() - 1;
     for (at, record) in records.into_iter().enumerate() {
+        let reads = gets(&fake);
         fake.state.put(record);
         fake.state.emit(c::event::What::Changed(c::Changed {
             of: c::changed::Of::Machine.into(),
@@ -295,6 +294,8 @@ async fn after_the_move(records: Vec<cluster::Placed>) -> Arrival {
             gone: false,
         }));
         if at < last {
+            // Each record is read before the next is put: the wait is to judge every one, however slowly it runs.
+            fake.seen(|fake| gets(fake) > reads).await;
             tokio::time::sleep(Duration::from_millis(100)).await;
             assert!(
                 !waiting.is_finished(),
@@ -307,6 +308,14 @@ async fn after_the_move(records: Vec<cluster::Placed>) -> Arrival {
         .expect("the wait ends")
         .unwrap()
         .unwrap()
+}
+
+/// How many times the machine has been read so far.
+fn gets(fake: &Fake) -> usize {
+    fake.methods()
+        .iter()
+        .filter(|method| *method == "Machine.Get")
+        .count()
 }
 
 fn on(worker: &str, change: impl FnOnce(&mut cluster::Placed)) -> cluster::Placed {
@@ -391,10 +400,7 @@ async fn behind(
     });
     let waiting =
         tokio::spawn(async move { client.machine("mch_1").move_().to("worker-1").wait().await });
-    while !fake.methods().iter().any(|method| method == "Machine.Move") {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    read_since_the_move(&fake).await;
     (fake, waiting)
 }
 
@@ -480,4 +486,37 @@ async fn the_call_off_of_the_move_before_ends_nothing_until_this_moves_is_told()
         matches!(&arrival, Arrival::CalledOff { why, .. } if why == WHY),
         "{arrival:?}"
     );
+}
+
+/// A wait asks for the move only once its stream of events has started: here the stream starts late, and the move is
+/// called off before the wait can read the machine, so the read shows a call-off it cannot tell from the one before
+/// it. Only the call-off's event, told on the stream, ends the wait; asked before the stream started, it was told to
+/// no one and the wait went on for ever.
+#[tokio::test]
+async fn a_move_called_off_before_its_first_read_ends_the_wait_though_its_stream_started_late() {
+    let (fake, client) = Fake::start().await;
+    let mut placed = fake::placed("mch_1", model::Phase::Running);
+    placed.on = Some("worker-0".into());
+    fake.state.put(placed);
+    fake.behave(Behaviour {
+        call_off: Some(WHY.into()),
+        at_once: true,
+        events_late: Some(Duration::from_millis(600)),
+        ..Behaviour::default()
+    });
+    let arrival = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.machine("mch_1").move_().to("worker-1").wait(),
+    )
+    .await
+    .expect("the wait ends")
+    .unwrap();
+    assert!(
+        matches!(&arrival, Arrival::CalledOff { doing: Doing::Move, why, .. } if why == WHY),
+        "{arrival:?}"
+    );
+    let order = fake.methods();
+    let events = order.iter().position(|method| method == "Cluster.Events");
+    let moved = order.iter().position(|method| method == "Machine.Move");
+    assert!(events < moved, "{order:?}");
 }

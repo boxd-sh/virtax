@@ -407,7 +407,8 @@ async function pins<T extends PinnedSeen>(
   what: "disk" | "point",
   calls: { pin: (on?: string[]) => Promise<T>; unpin: () => Promise<T>; get: () => Promise<T> },
   workers: readonly string[],
-  notWorker: string | undefined,
+  ingress: string | undefined,
+  control: string | undefined,
 ) {
   const known = (pinned: NonNullable<PinnedSeen["pinned"]>) => pinned.on.every((one) => workers.includes(one));
   await step(`${what}.pin (every worker)`, () => calls.pin(), (t) =>
@@ -419,7 +420,11 @@ async function pins<T extends PinnedSeen>(
     t.pinned && t.pinned.workers === 1 && t.pinned.to?.length === 1 && t.pinned.to[0] === one ? undefined : pinnedSaid(t));
   await step(`${what}.pin: on the worker named`, () => whole(calls.get, 120, (p) => p.workers === 1 && p.on.includes(one)), (t) =>
     t.pinned && t.pinned.workers === 1 && t.pinned.to?.[0] === one && t.pinned.on.includes(one) ? undefined : pinnedSaid(t), 150);
-  if (notWorker) await refused(`${what}.pin (to a node that is no worker)`, () => calls.pin([notWorker]), ["not-a-worker"]);
+  // A member that is no worker (an ingress node) is refused not-a-worker; a control node, which is no member, is no
+  // node at all to a worker's operations, as `vx node drain` of one says too: no-such-node.
+  if (ingress) await refused(`${what}.pin (to an ingress member, no worker)`, () => calls.pin([ingress]), ["not-a-worker"]);
+  else say(`${what}.pin to a member that is no worker is left out: the cluster has no ingress member`);
+  if (control) await refused(`${what}.pin (to a control node)`, () => calls.pin([control]), ["no-such-node"]);
   await refused(`${what}.pin (to a node that does not exist)`, () => calls.pin([`nightly-sdk-${slug}-nonode`]), ["no-such-node"]);
   await step(`${what}.unpin`, () => calls.unpin(), (t) => (t.pinned === undefined ? undefined : pinnedSaid(t)));
 }
@@ -428,8 +433,9 @@ const pinWork = (async () => {
   await section("pinning", async () => {
     const nodes = await c.node.list();
     const workers = nodes.filter((one) => one.kind === "worker").map((one) => one.name);
+    const ingress = nodes.find((one) => one.kind === "ingress")?.name;
     const leader = await c.cluster.leader().catch(() => undefined);
-    const notWorker = leader?.kind === "control" ? leader.name : nodes.find((one) => one.kind !== "worker")?.name;
+    const control = leader?.kind === "control" ? leader.name : nodes.find((one) => one.kind === "control")?.name;
     if (workers.length === 0) throw new Error("the cluster has no worker");
     let disk: Awaited<ReturnType<Client["disk"]["create"]>> | undefined;
     let pinMachine: Machine | undefined;
@@ -438,7 +444,7 @@ const pinWork = (async () => {
       disk = await step("disk.fromImage (to pin)", () => c.disk.fromImage(imageRef, named("pin"), { wait: true }), (d) => (d.ready ? undefined : "not ready"), 300);
       if (disk) {
         const id = disk.id;
-        await pins("disk", { pin: (on) => c.disk.pin(id, on ? { on } : undefined), unpin: () => c.disk.unpin(id), get: () => c.disk.get(id) }, workers, notWorker);
+        await pins("disk", { pin: (on) => c.disk.pin(id, on ? { on } : undefined), unpin: () => c.disk.unpin(id), get: () => c.disk.get(id) }, workers, ingress, control);
       }
       const image = await step("image.oci (a machine to pin a point of)", () => c.image.oci(imageRef, named("pin-boot")), (i) => (i.kind === "oci" ? undefined : i.kind), 300);
       if (!image) return;
@@ -449,7 +455,7 @@ const pinWork = (async () => {
       point = await step("machine.capture (a point to pin)", () => c.machine.capture(machineId, named("pin-point"), { wait: true }), (p) => (p.ready ? undefined : "not ready"), 240);
       if (point) {
         const id = point.id;
-        await pins("point", { pin: (on) => c.point.pin(id, on ? { on } : undefined), unpin: () => c.point.unpin(id), get: () => c.point.get(id) }, workers, notWorker);
+        await pins("point", { pin: (on) => c.point.pin(id, on ? { on } : undefined), unpin: () => c.point.unpin(id), get: () => c.point.get(id) }, workers, ingress, control);
       }
     } finally {
       if (point) {

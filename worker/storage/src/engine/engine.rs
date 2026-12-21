@@ -465,6 +465,36 @@ impl Engine {
         Ok(Arc::clone(volumes.entry(volume.clone()).or_default()))
     }
 
+    /// Removes `volume`'s slot if it holds no disk and no one but the map has
+    /// it: one a warm or a take-over made and did not open, which would else
+    /// stay in the map for good. Under the map's lock, where every slot is
+    /// handed out: a slot someone holds (a warm or take-over of the volume
+    /// under way) is left, so that no disk is ever opened into a slot the
+    /// map no longer has.
+    pub(super) fn forget_empty_slot(&self, volume: &VolumeName) {
+        let Ok(mut volumes) = self.volumes.lock() else {
+            return;
+        };
+        let empty = volumes.get(volume).is_some_and(|slot| {
+            Arc::strong_count(slot) == 1 && slot.try_lock().is_ok_and(|disk| disk.is_none())
+        });
+        if empty {
+            volumes.remove(volume);
+        }
+    }
+
+    /// Every volume the map has a slot for, a disk in it or not, for a test.
+    #[cfg(feature = "testing")]
+    pub fn volume_slots(&self) -> Vec<VolumeName> {
+        let mut slots: Vec<VolumeName> = self
+            .volumes
+            .lock()
+            .map(|volumes| volumes.keys().cloned().collect())
+            .unwrap_or_default();
+        slots.sort();
+        slots
+    }
+
     /// The warm volumes whose machine's writes have waited at least `long`
     /// for the live layer's log to come within its bound in the pool.
     pub fn waiting_volumes(&self, long: Duration) -> Vec<VolumeName> {
@@ -487,12 +517,25 @@ impl Engine {
 
     /// The volumes warm here, in order; none answered from a poisoned lock.
     pub fn warm_volumes(&self) -> Result<Vec<VolumeName>, crate::engine::Poisoned> {
-        let mut warm: Vec<VolumeName> = self
+        // A slot made for a warm or a take-over that did not open holds no
+        // disk: the volume is not warm here. The slots are taken under the
+        // map's lock and looked into after it is let go: a slot's own lock is
+        // held for a whole open, and the map's must not wait on it, as every
+        // other volume's warm, drop and take-over asks the map. A slot whose
+        // open is under way is waited for: it says what it is once that open
+        // ends (a slot that holds a disk is also locked a moment by each
+        // look at it, so a slot not free at once is no proof it is empty).
+        let slots: Vec<(VolumeName, Slot)> = self
             .volumes
             .lock()
             .map_err(|_| crate::engine::Poisoned("warm volumes"))?
-            .keys()
-            .cloned()
+            .iter()
+            .map(|(volume, slot)| (volume.clone(), Arc::clone(slot)))
+            .collect();
+        let mut warm: Vec<VolumeName> = slots
+            .into_iter()
+            .filter(|(_, slot)| slot.lock().ok().is_some_and(|disk| disk.is_some()))
+            .map(|(volume, _)| volume)
             .collect();
         warm.sort();
         Ok(warm)
@@ -664,9 +707,13 @@ impl Engine {
     }
 
     fn warm_as(&self, volume: &VolumeName, until_resumed: bool) -> Result<Arc<Disk>, EngineError> {
-        self.asking_again(volume, ASKED_AGAIN_MOST, |last| {
+        let warmed = self.asking_again(volume, ASKED_AGAIN_MOST, |last| {
             self.warm_as_once(volume, until_resumed, last)
-        })
+        });
+        if warmed.is_err() {
+            self.forget_empty_slot(volume);
+        }
+        warmed
     }
 
     /// Opens with `open`, tried again, the volume asked again each time, while
@@ -2521,6 +2568,11 @@ impl Engine {
         volume: &VolumeName,
         dropping: DropFor,
     ) -> Result<(), EngineError> {
+        // Not open here: a slot left by a warm or a take-over that did not
+        // open goes with the drop (a warm below makes its own again).
+        if self.disk(volume).is_none() {
+            self.forget_empty_slot(volume);
+        }
         if self.disk(volume).is_none() && self.is_followed(volume) {
             tracing::info!(%volume, "a volume this worker only follows is let go as it is: it is not opened here and nothing of it is frozen here; its follow is left to the worker");
             self.tell_dropped(volume)?;

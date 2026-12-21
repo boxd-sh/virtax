@@ -26,21 +26,15 @@ pub struct Following {
     client: Client,
     cluster: Cluster,
     machine: String,
-    events: Events,
+    events: Box<tonic::Streaming<cluster_api::Event>>,
     last: Option<u64>,
 }
 
-type Opened = Result<tonic::Streaming<cluster_api::Event>, tonic::Status>;
-
-/// The stream of events: open, or still opening when the operation had to be asked for.
-enum Events {
-    Opening(tokio::task::JoinHandle<Opened>),
-    Open(Box<tonic::Streaming<cluster_api::Event>>),
-}
-
-/// How long the operation waits for its stream of events to have started. A stream that starts later is followed
-/// all the same, and the machine is read again once it has, so that nothing done in between is missed.
-const STARTED_WITHIN: std::time::Duration = std::time::Duration::from_millis(250);
+/// How long the operation waits for its stream of events to have started; it is asked for only once the stream has.
+/// Control fixes where a stream begins when it starts it, so everything from then on is in it, the call-off of what
+/// is asked included; asked for before, what is done before the stream starts would be told to no one, and a read
+/// cannot tell a call-off from the one before it. A stream that does not start in time fails the wait, nothing asked.
+const STARTED_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub async fn follow(client: &Client, machine: &str) -> Result<Following, Failure> {
     let cluster = client.services().cluster.clone();
@@ -65,7 +59,10 @@ pub async fn follow_all(client: &Client) -> Result<Following, Failure> {
     })
 }
 
-async fn start(cluster: &Cluster, machine: Option<&str>) -> Result<Events, Failure> {
+async fn start(
+    cluster: &Cluster,
+    machine: Option<&str>,
+) -> Result<Box<tonic::Streaming<cluster_api::Event>>, Failure> {
     let mut cluster = cluster.clone();
     let request = cluster_api::EventsRequest {
         after: None,
@@ -73,18 +70,11 @@ async fn start(cluster: &Cluster, machine: Option<&str>) -> Result<Events, Failu
         machine: machine.map(str::to_owned),
         node: None,
     };
-    let mut opening = tokio::spawn(async move {
-        cluster
-            .events(request)
-            .await
-            .map(tonic::Response::into_inner)
-    });
-    match tokio::time::timeout(STARTED_WITHIN, &mut opening).await {
-        Ok(Ok(opened)) => Ok(Events::Open(Box::new(opened?))),
-        Ok(Err(_)) => Err(Failure::unavailable(
-            "the cluster's events could not be followed",
+    match tokio::time::timeout(STARTED_WITHIN, cluster.events(request)).await {
+        Ok(opened) => Ok(Box::new(opened?.into_inner())),
+        Err(_) => Err(Failure::unavailable(
+            "the cluster's events did not start within 10 s, so nothing was asked; ask again, or ask without waiting",
         )),
-        Err(_) => Ok(Events::Opening(opening)),
     }
 }
 
@@ -332,23 +322,12 @@ impl Following {
     /// Waits for the next event about the machine: that it moved, and where to; that what was asked of it was called
     /// off; or anything else about it.
     async fn next(&mut self) -> Result<Next, Failure> {
-        if let Events::Opening(opening) = &mut self.events {
-            let opened = opening
-                .await
-                .map_err(|_| Failure::unavailable("the cluster's events could not be followed"))?;
-            self.events = Events::Open(Box::new(opened?));
-            return Ok(Next::About);
-        }
-        let Events::Open(events) = &mut self.events else {
-            return Ok(Next::About);
-        };
+        let events = &mut self.events;
         loop {
             let event = match events.message().await {
                 Ok(Some(event)) => event,
                 Ok(None) | Err(_) => {
-                    self.events = Events::Open(Box::new(
-                        open(&mut self.cluster, Some(&self.machine), self.last).await?,
-                    ));
+                    *self.events = open(&mut self.cluster, Some(&self.machine), self.last).await?;
                     return Ok(Next::About);
                 }
             };
