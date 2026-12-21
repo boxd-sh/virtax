@@ -66,8 +66,8 @@ pub(super) struct Writes {
     streams: Mutex<HashMap<String, Stream>>,
     /// Writings refused to this client: no open of them after, unless held.
     lost: Mutex<HashSet<(String, i64)>>,
-    /// The routing token a redirect gave.
-    route: Mutex<Option<String>>,
+    /// The routing token a redirect gave, by key.
+    route: Mutex<HashMap<String, String>>,
     /// Keys whose last write was cut, and when.
     cut: Mutex<HashMap<String, Instant>>,
     /// Keys with a scratch object of this client's not moved onto them.
@@ -163,6 +163,18 @@ impl Writes {
         locked(&self.lost).insert((key.to_owned(), generation));
     }
 
+    /// A new writing of `key` is this client's: what was lost of it before
+    /// is no longer asked about.
+    pub(super) fn renewed(&self, key: &str) {
+        locked(&self.lost).retain(|(lost, _)| lost != key);
+    }
+
+    /// How many writings are lost to this client.
+    #[cfg(test)]
+    pub(super) fn lost_count(&self) -> usize {
+        locked(&self.lost).len()
+    }
+
     pub(super) fn is_lost(&self, key: &str, generation: i64) -> bool {
         locked(&self.lost).contains(&(key.to_owned(), generation))
     }
@@ -218,7 +230,16 @@ impl Inner {
     > {
         let mut first = first;
         for asked in 0..2 {
-            let route = locked(&self.writes.route).clone();
+            let key = match &first {
+                FirstMessage::AppendObjectSpec(spec) => spec.object.clone(),
+                FirstMessage::WriteObjectSpec(spec) => spec
+                    .resource
+                    .as_ref()
+                    .map(|object| object.name.clone())
+                    .unwrap_or_default(),
+                FirstMessage::UploadId(_) => String::new(),
+            };
+            let route = locked(&self.writes.route).get(&key).cloned();
             if let (FirstMessage::AppendObjectSpec(spec), Some(route)) = (&mut first, &route) {
                 spec.routing_token = Some(route.clone());
             }
@@ -263,7 +284,9 @@ impl Inner {
                 Ok((object, answers)) => return Ok((object, sent, answers, busy)),
                 Err(status) if asked == 0 => match redirect_of(&status) {
                     Some(redirect) => {
-                        *locked(&self.writes.route) = redirect.routing_token;
+                        if let Some(token) = redirect.routing_token {
+                            locked(&self.writes.route).insert(key, token);
+                        }
                     }
                     None => return Err(status),
                 },
@@ -321,19 +344,27 @@ impl Inner {
                 .message()
                 .await?
                 .ok_or_else(|| Status::unavailable("the write stream ended unanswered"))?;
-            match answer.write_status {
-                Some(WriteStatus::PersistedSize(size)) if u64::try_from(size).ok() == Some(end) => {
+            // A store may answer each flush with what it holds, and a finish
+            // with its size before its object: only the end answers, and a
+            // finish only by its finalized object. A real failure ends the
+            // stream with its own status.
+            let size = match answer.write_status {
+                Some(WriteStatus::PersistedSize(size)) => u64::try_from(size).ok(),
+                Some(WriteStatus::Resource(object)) if finish && object.finalize_time.is_some() => {
+                    stream.size = end;
+                    stream.crc32c = crc;
+                    return Ok(Some(object));
+                }
+                _ => continue,
+            };
+            match size {
+                Some(size) if size == end && !finish => {
                     stream.size = end;
                     stream.crc32c = crc;
                     return Ok(None);
                 }
-                Some(WriteStatus::PersistedSize(_)) => {
-                    return Err(Status::unavailable("the store holds less than was flushed"));
-                }
-                Some(WriteStatus::Resource(object)) if object.finalize_time.is_some() => {
-                    stream.size = end;
-                    stream.crc32c = crc;
-                    return Ok(Some(object));
+                Some(size) if size > end => {
+                    return Err(Status::unavailable("the store holds more than was sent"));
                 }
                 _ => {}
             }
@@ -372,7 +403,7 @@ impl Inner {
     /// opened by the generation once a read stream gave its tag (R4, R5).
     #[expect(
         clippy::too_many_arguments,
-        reason = "a writing is its key, generation, base and bytes, with how it ends and its token"
+        reason = "a writing is its key, generation, base and bytes, how it ends, what was just read of it and its token"
     )]
     async fn resume(
         &self,
@@ -381,13 +412,19 @@ impl Inner {
         base: u64,
         content: &[u8],
         finish: bool,
+        read: Option<Tag>,
         token: Option<String>,
         progress: &mut Progress,
     ) -> Result<Tag, Status> {
         let len = content.len();
-        let there = self
-            .described(key, generation, base, len, token.clone())
-            .await?;
+        // A writing just read at exactly `base` is not read again.
+        let there = match read.filter(|read| read.size == base) {
+            Some(read) => Some((read, Vec::new())),
+            None => {
+                self.described(key, generation, base, len, token.clone())
+                    .await?
+            }
+        };
         let Some((tag, held)) = there else {
             return Err(refusal("the writing is gone"));
         };
@@ -462,7 +499,7 @@ impl Inner {
         let finish = shape != Shape::Grows;
         if let Some(generation) = progress.generation {
             return self
-                .resume(key, generation, 0, content, finish, token, progress)
+                .resume(key, generation, 0, content, finish, None, token, progress)
                 .await;
         }
         let spec = WriteObjectSpec {
@@ -492,7 +529,16 @@ impl Inner {
                 };
                 progress.generation = Some(tag.generation);
                 return self
-                    .resume(key, tag.generation, 0, content, finish, token, progress)
+                    .resume(
+                        key,
+                        tag.generation,
+                        0,
+                        content,
+                        finish,
+                        None,
+                        token,
+                        progress,
+                    )
                     .await;
             }
             Err(status) => {
@@ -557,6 +603,7 @@ impl Inner {
         if tried == Tried::Again {
             progress.unsure = true;
         }
+        let mut read = None;
         if !progress.unsure {
             // Nothing of these bytes can be there: the writing must be
             // exactly the tag before an open (R5).
@@ -564,7 +611,7 @@ impl Inner {
                 .described(key, tag.generation, 0, 0, token.clone())
                 .await?
             {
-                Some((there, _)) if there == tag => {}
+                Some((there, _)) if there == tag => read = Some(there),
                 _ => return Err(refusal("the writing is not the tag")),
             }
         }
@@ -574,6 +621,7 @@ impl Inner {
             tag.size,
             content,
             false,
+            read,
             token,
             progress,
         )
@@ -658,6 +706,9 @@ impl Inner {
         match written {
             Ok(tag) => {
                 self.writes.ended(key, false);
+                if generation != Some(tag.generation) {
+                    self.writes.renewed(key);
+                }
                 Ok(tag.etag())
             }
             Err(super::Ended::Said(status)) if refused_by(&status) => {
