@@ -265,10 +265,22 @@ fn not_exclusive() -> Status {
     )
 }
 
+/// The store's Internal, as a writer whose key was moved over met it: its
+/// sentence, then some 3 KB of opaque base64, different each time.
 fn internal() -> Status {
+    use std::hash::BuildHasher;
+    let seed = std::collections::hash_map::RandomState::new().hash_one(Instant::now());
+    let opaque: String = (0..3276u64)
+        .map(|at| {
+            const LETTERS: &[u8] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let drawn = seed.wrapping_mul(at.wrapping_add(1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            char::from(LETTERS[usize::try_from(drawn >> 58).unwrap_or(0)])
+        })
+        .collect();
     refused(
         Code::Internal,
-        String::from("We encountered an internal error. Please try again."),
+        format!("We encountered an internal error. Please try again. Internal details: {opaque}"),
         None,
     )
 }
@@ -1062,9 +1074,7 @@ impl Storage for Zonal {
             }
             if state.switches.internal_reads > 0 {
                 state.switches.internal_reads -= 1;
-                return Err(Status::internal(
-                    "We encountered an internal error. Please try again.",
-                ));
+                return Err(internal());
             }
             let kept = state
                 .objects

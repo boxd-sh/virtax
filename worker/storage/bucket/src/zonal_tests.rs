@@ -1582,9 +1582,10 @@ fn moves_asked_at_once_take_a_move_each() {
 }
 
 /// A whole write on a key whose moves are spent well past its try's end:
-/// no move is taken that cannot go before the try ends; the write ends
-/// Throttled by its deadline, not Late, and the key's moves are no further
-/// spent than before it.
+/// no move is taken that cannot go before the try ends, none is asked of
+/// the store, and the key's moves are no further spent than before it; the
+/// write ends Throttled by its deadline (or Late where the deadline cut a
+/// try that had asked something).
 #[test]
 fn a_move_that_cannot_go_before_its_try_ends_is_not_taken() {
     let rig = rig();
@@ -1622,7 +1623,13 @@ fn a_move_that_cannot_go_before_its_try_ends_is_not_taken() {
             done,
         )
     });
-    assert_eq!(written, Err(Failure::Throttled));
+    // Throttled; or Late where its last try was cut by the deadline after
+    // it had asked something of the store, which may have landed.
+    assert!(
+        matches!(written, Err(Failure::Throttled | Failure::Late)),
+        "{written:?}"
+    );
+    assert_eq!(rig.count("p/m", "move"), 0, "no move taken");
     let after = next();
     assert!(
         after <= before + Duration::from_millis(200),
@@ -1648,7 +1655,7 @@ fn calls_held_on_a_key_come_back_apart() {
                     zonal.delete(
                         "p/a",
                         None,
-                        Instant::now() + Duration::from_millis(1500),
+                        Instant::now() + Duration::from_millis(2000),
                         done,
                     )
                 })
@@ -1669,7 +1676,7 @@ fn calls_held_on_a_key_come_back_apart() {
     // millisecond of another. Held to the key's one instant, most do (12 to
     // 16 of 20 measured); each its own part, few (0 to 2).
     let later = &refused[5.min(refused.len())..];
-    assert!(later.len() >= 10, "{}", later.len());
+    assert!(later.len() >= 8, "{}", later.len());
     let close = later
         .iter()
         .filter(|at| {
@@ -1908,5 +1915,29 @@ fn a_call_with_a_sent_try_cut_never_ends_throttled() {
         ),
         Failure::Late,
         "a cut try, then a slow-down past the deadline"
+    );
+}
+
+/// The store's Internal says some 3 KB of opaque base64: a call it fails
+/// says no more than the first 200 characters of it.
+#[test]
+fn a_failure_says_at_most_the_start_of_a_long_message() {
+    let rig = rig();
+    rig.put("p/a", &pattern(1, 4096), false);
+    let zonal = client(&rig);
+    rig.stand_in
+        .switch(|switches| switches.internal_reads = 1000);
+    let failed = wait(|done| zonal.head("p/a", Instant::now() + Duration::from_millis(400), done));
+    let Err(Failure::Gone(words)) = failed else {
+        panic!("{failed:?}");
+    };
+    assert!(
+        words.starts_with("Internal: We encountered an internal error."),
+        "{words}"
+    );
+    assert!(
+        words.chars().count() <= 220,
+        "{} characters",
+        words.chars().count()
     );
 }

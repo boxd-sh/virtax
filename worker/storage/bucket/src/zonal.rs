@@ -200,8 +200,17 @@ enum Ended {
     Failed(Failure),
 }
 
+/// The most of a status's message said in a failure's words: the store's
+/// Internal carries some 3 KB of opaque base64, different each time, which
+/// would fill every warning and count of a writing lost to a move.
+const SAID_AT_MOST: usize = 200;
+
 fn said(status: &Status) -> String {
-    format!("{:?}: {}", status.code(), status.message())
+    let message = status.message();
+    match message.char_indices().nth(SAID_AT_MOST) {
+        None => format!("{:?}: {message}", status.code()),
+        Some((cut, _)) => format!("{:?}: {}…", status.code(), &message[..cut]),
+    }
 }
 
 impl Ended {
