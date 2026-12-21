@@ -12,9 +12,12 @@ crc32c.workspace = true
 getrandom.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 http.workspace = true
+prost.workspace = true
+prost-types.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["client", "http1"] }
 hyper-util.workspace = true
+h2 = "0.4"
 jiff.workspace = true
 quick-xml = "0.42"
 rustls.workspace = true
@@ -25,11 +28,24 @@ sha2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "time", "sync", "rt", "rt-multi-thread", "macros"] }
 tokio-rustls.workspace = true
+tonic = { version = "0.14", default-features = false, features = ["channel", "codegen"] }
+tonic-prost.workspace = true
+tower = { workspace = true, features = ["util"] }
 tracing.workspace = true
 
+[build-dependencies]
+protox.workspace = true
+tonic-prost-build.workspace = true
+
 [dev-dependencies]
+rcgen.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+# The worker's build has tonic's TLS on (through its telemetry's exporter):
+# the bucket's own tests are built so too, so that the zonal client is tested
+# as it ships (tests/zonal_tls.rs).
+tonic = { version = "0.14", default-features = false, features = ["channel", "codegen", "tls-ring"] }
 virtax-bucket-store = { path = "store" }
+tokio-stream.workspace = true
 
 [lints]
 workspace = true

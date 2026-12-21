@@ -599,7 +599,7 @@ impl Engine {
             pages: runs.pages.clone(),
             crcs,
         };
-        layout.write(&places, 0, &index.encode())?;
+        layout.write(&places, 0, &index.encode(), SegmentKind::Memory)?;
         flush_all(&places.values().collect::<Vec<_>>(), mark)?;
         if let Err(error) = fs::remove_file(self.saving_path(layer)) {
             tracing::warn!(%layer, %error, "the record of a saved layer of memory was not removed");

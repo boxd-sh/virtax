@@ -371,7 +371,7 @@ fn a_bucket_with_store_s3_and_one_with_no_store_are_the_same_volume_down_to_each
 /// A store other than "s3" is refused before any change, saying what it may be.
 #[test]
 fn a_bucket_naming_another_store_is_refused_in_words() {
-    for store in ["gcs", "S3", ""] {
+    for store in ["S3", ""] {
         let pool = bucket("data", "b", "p", false).replacen(
             "\nbucket = ",
             &format!("\nstore = \"{store}\"\nbucket = "),
@@ -382,7 +382,7 @@ fn a_bucket_naming_another_store_is_refused_in_words() {
                 .expect_err("another store")
                 .to_string(),
             format!(
-                "worker 'worker-0' storage.pools.data.store is {store:?}, which is no store this release knows: a bucket pool volume's store is \"s3\", an S3-compatible one, or is left out, which is the same"
+                "worker 'worker-0' storage.pools.data.store is {store:?}, which is no store this release knows: a bucket pool volume's store is \"s3\", an S3-compatible one (or is left out, which is the same), or \"gcs\", a zonal bucket of Google Cloud Storage"
             )
         );
     }
@@ -398,7 +398,198 @@ fn a_store_on_a_volume_that_is_not_a_bucket_is_refused_in_words() {
             parsed(&format!("{CONTROL}{}", worker("worker-0", 2, pools)))
                 .expect_err("a store on no bucket")
                 .to_string(),
-            "worker 'worker-0' storage.pools.data says store = \"s3\", which only a bucket pool volume says (store = \"s3\"): leave it out of a volume of an NVMe over TCP target or of a file"
+            "worker 'worker-0' storage.pools.data says store = \"s3\", which only a bucket pool volume says (store = \"s3\" or \"gcs\"): leave it out of a volume of an NVMe over TCP target or of a file"
         );
     }
+}
+
+/// A zonal bucket of Google Cloud Storage: its store, bucket, prefix and size, nothing else.
+fn gcs(name: &str, bucket: &str, prefix: &str) -> String {
+    format!(
+        "\n[worker.storage.pools.{name}]\nstore = \"gcs\"\nbucket = \"{bucket}\"\nprefix = \"{prefix}\"\nsize = \"1TiB\"\n"
+    )
+}
+
+/// An S3 volume's storage configuration stays byte for byte what it was before a gcs volume could be written.
+#[test]
+fn an_s3_volume_s_rendering_is_unchanged_by_the_gcs_store() {
+    let spec = parsed(&format!(
+        "{CONTROL}{}",
+        worker("worker-0", 2, &bucket("data", "b", "cluster/data", true))
+    ))
+    .expect("an s3 volume");
+    let storage = &rendered(&spec).workers[0].storage_toml;
+    assert!(
+        storage.contains(&format!(
+            "[pools.data]\nendpoint = \"https://s3express-euc1-az1.eu-central-1.amazonaws.com\"\nbucket = \"b\"\nprefix = \"cluster/data\"\nregion = \"eu-central-1\"\nsize = 1099511627776\n\n[pools.data.key]\nid = \"AKIAEXAMPLE\"\nsecret = \"{SECRET}\"\n"
+        )),
+        "{storage}"
+    );
+}
+
+/// A gcs volume is taken on a worker and said once in the cluster part, and each worker's configuration is given its
+/// store, bucket, prefix and size.
+#[test]
+fn a_gcs_volume_is_taken_and_rendered_into_every_worker_s_storage_configuration() {
+    let pools = gcs("data", "pool--europe-west4-a", "cluster-a/data");
+    let spec = parsed(&format!(
+        "{CONTROL}{}{}",
+        worker("worker-0", 2, &pools),
+        worker("worker-1", 3, &pools)
+    ))
+    .expect("a gcs volume needs no target, endpoint, region or key");
+    for files in &rendered(&spec).workers {
+        let storage: toml::Table = toml::from_str(&files.storage_toml).expect("storage.toml");
+        let data = storage["pools"]["data"].as_table().expect("the pool");
+        assert_eq!(data["store"].as_str(), Some("gcs"));
+        assert_eq!(data["bucket"].as_str(), Some("pool--europe-west4-a"));
+        assert_eq!(data["prefix"].as_str(), Some("cluster-a/data"));
+        assert_eq!(data["size"].as_integer(), Some(1 << 40));
+        assert!(
+            !data.contains_key("endpoint")
+                && !data.contains_key("region")
+                && !data.contains_key("key")
+        );
+        assert!(!storage.contains_key("target"));
+    }
+    let shared = format!(
+        "[cluster]\n[cluster.worker.storage.pools.data]\nstore = \"gcs\"\nbucket = \"b\"\nprefix = \"p\"\nsize = \"1TiB\"\n{CONTROL}{}{}",
+        worker("worker-0", 2, ""),
+        worker("worker-1", 3, "")
+    );
+    let spec = parsed(&shared).expect("a gcs volume in the cluster part");
+    assert_eq!(rendered(&spec).workers.len(), 2);
+}
+
+/// A store that is neither "s3" nor "gcs" is refused, naming both and what leaving it out means.
+#[test]
+fn an_unknown_store_is_refused_naming_s3_and_gcs() {
+    let expected = |store: &str| {
+        format!(
+            "worker 'worker-0' storage.pools.data.store is {store:?}, which is no store this release knows: a bucket pool volume's store is \"s3\", an S3-compatible one (or is left out, which is the same), or \"gcs\", a zonal bucket of Google Cloud Storage"
+        )
+    };
+    let with_endpoint = bucket("data", "b", "p", false).replacen(
+        "\nbucket = ",
+        "\nstore = \"azure\"\nbucket = ",
+        1,
+    );
+    let without_endpoint = gcs("data", "b", "p").replace("store = \"gcs\"", "store = \"GCS\"");
+    for (pools, store) in [(with_endpoint, "azure"), (without_endpoint, "GCS")] {
+        assert_eq!(
+            parsed(&format!("{CONTROL}{}", worker("worker-0", 2, &pools)))
+                .expect_err("an unknown store")
+                .to_string(),
+            expected(store)
+        );
+    }
+}
+
+/// A gcs volume says nothing of an endpoint, a region or a key: each given is named.
+#[test]
+fn an_endpoint_a_region_or_a_key_on_a_gcs_volume_is_refused_naming_each() {
+    let refused = |pools: String| {
+        parsed(&format!("{CONTROL}{}", worker("worker-0", 2, &pools)))
+            .expect_err("refused")
+            .to_string()
+    };
+    let prefix = "worker 'worker-0' storage.pools.data is a zonal bucket of Google Cloud Storage (store = \"gcs\"), which says nothing of an endpoint, a region or a key: each host is answered under its own service account; leave out ";
+    let s3_shaped =
+        bucket("data", "b", "p", true).replacen("\nbucket = ", "\nstore = \"gcs\"\nbucket = ", 1);
+    assert_eq!(refused(s3_shaped), format!("{prefix}endpoint, region, key"));
+    assert_eq!(
+        refused(gcs("data", "b", "p") + "region = \"europe-west4\"\n"),
+        format!("{prefix}region")
+    );
+    assert_eq!(
+        refused(gcs("data", "b", "p") + "key = { id = \"i\", secret = \"s\" }\n"),
+        format!("{prefix}key")
+    );
+}
+
+/// Two gcs volumes on one bucket with the same or a nested prefix are refused as S3's are; a gcs bucket and an S3
+/// bucket of the same name are two buckets.
+#[test]
+fn gcs_volumes_on_one_bucket_with_meeting_prefixes_are_refused_and_another_store_s_bucket_of_that_name_is_not()
+ {
+    let pools = format!(
+        "{}{}",
+        gcs("data", "b", "cluster/data"),
+        gcs("more", "b", "cluster/data/more")
+    );
+    let said = parsed(&format!("{CONTROL}{}", worker("worker-0", 2, &pools)))
+        .expect_err("nested")
+        .to_string();
+    assert!(
+        said.contains("name one bucket with one prefix under the other"),
+        "{said}"
+    );
+    let pools = format!(
+        "{}{}",
+        gcs("data", "b", "cluster/data"),
+        bucket("more", "b", "cluster/data", false)
+    );
+    assert!(
+        parsed(&format!("{CONTROL}{}", worker("worker-0", 2, &pools))).is_ok(),
+        "two stores, two buckets"
+    );
+}
+
+/// One pool name written as a gcs bucket on one worker and an S3 one on another is refused, naming the store.
+#[test]
+fn one_pool_name_gcs_on_one_worker_and_s3_on_another_is_refused() {
+    let said = parsed(&format!(
+        "{CONTROL}{}{}",
+        worker("worker-0", 2, &gcs("data", "b", "p")),
+        worker("worker-1", 3, &bucket("data", "b", "p", false))
+    ))
+    .expect_err("one name, two stores")
+    .to_string();
+    assert!(
+        said.starts_with(
+            "pool 'data' names store gcs on worker 'worker-0' and store s3 on worker 'worker-1'"
+        ),
+        "{said}"
+    );
+}
+
+#[test]
+fn the_dry_run_says_a_gcs_volume_s_store_bucket_and_prefix() {
+    let spec = parsed(&format!(
+        "{CONTROL}{}",
+        worker("worker-0", 2, &gcs("data", "b", "cluster/data"))
+    ))
+    .expect("a gcs volume");
+    assert_eq!(
+        dry_run_buckets(&spec),
+        ["  pool data: store = \"gcs\", bucket b, prefix cluster/data"]
+    );
+}
+
+/// An S3 volume that says store = "s3" and lacks its endpoint or its region is told what it lacks, never that "s3"
+/// is no store.
+#[test]
+fn an_s3_volume_naming_its_store_and_lacking_its_endpoint_or_region_is_told_what_it_lacks() {
+    let named =
+        bucket("data", "b", "p", false).replacen("\nbucket = ", "\nstore = \"s3\"\nbucket = ", 1);
+    let said = |pools: String| {
+        parsed(&format!("{CONTROL}{}", worker("worker-0", 2, &pools)))
+            .expect_err("lacking")
+            .to_string()
+    };
+    let without = |key: &str| {
+        named
+            .lines()
+            .filter(|line| !line.starts_with(&format!("{key} = ")))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert_eq!(
+        said(without("region")),
+        "worker 'worker-0' storage.pools.data is a bucket of an S3-compatible store (store = \"s3\") and gives no region: an S3 volume names its endpoint, bucket, prefix, region and size"
+    );
+    assert_eq!(
+        said(without("endpoint")),
+        "worker 'worker-0' storage.pools.data is a bucket of an S3-compatible store (store = \"s3\") and gives no endpoint: an S3 volume names its endpoint, bucket, prefix, region and size"
+    );
 }

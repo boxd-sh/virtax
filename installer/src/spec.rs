@@ -472,10 +472,63 @@ pub enum StoragePoolSpec {
         /// same. It is the file's alone: each node's configuration is given the same with it or without it.
         store: Option<String>,
     },
+    /// A zonal bucket of Google Cloud Storage (`store = "gcs"`), or the part of it under `prefix`: nothing of an
+    /// endpoint, a region or a key, each host answered under its own service account. The three are taken here only
+    /// to be refused in words.
+    GcsBucket {
+        store: String,
+        bucket: String,
+        prefix: String,
+        size: Size,
+        endpoint: Option<String>,
+        region: Option<String>,
+        key: Option<BucketKeySpec>,
+    },
 }
 
-/// The one store a bucket pool volume may name in this release.
+/// The store an S3-compatible bucket pool volume names, or leaves out.
 pub const BUCKET_STORE: &str = "s3";
+/// The store a zonal bucket of Google Cloud Storage names.
+pub const GCS_STORE: &str = "gcs";
+
+/// What a bucket pool volume is in, whichever store: which store, the bucket, the prefix with no trailing slash, and
+/// an S3-compatible store's endpoint and region.
+pub struct BucketSaid<'a> {
+    pub store: &'static str,
+    pub bucket: &'a str,
+    pub prefix: &'a str,
+    pub endpoint: Option<&'a str>,
+    pub region: Option<&'a str>,
+}
+
+impl StoragePoolSpec {
+    /// The bucket this volume is, whichever store, or none for a namespace or a file.
+    pub fn bucket_said(&self) -> Option<BucketSaid<'_>> {
+        match self {
+            StoragePoolSpec::Bucket {
+                endpoint,
+                bucket,
+                prefix,
+                region,
+                ..
+            } => Some(BucketSaid {
+                store: BUCKET_STORE,
+                bucket,
+                prefix: prefix.trim_end_matches('/'),
+                endpoint: Some(endpoint),
+                region: Some(region),
+            }),
+            StoragePoolSpec::GcsBucket { bucket, prefix, .. } => Some(BucketSaid {
+                store: GCS_STORE,
+                bucket,
+                prefix: prefix.trim_end_matches('/'),
+                endpoint: None,
+                region: None,
+            }),
+            StoragePoolSpec::Namespace { .. } | StoragePoolSpec::File { .. } => None,
+        }
+    }
+}
 
 /// A bucket's key, written into the storage configuration only, which is root's alone to read; never said.
 #[derive(Clone, Deserialize, Serialize)]
@@ -705,6 +758,29 @@ impl ClusterSpec {
                         check_non_empty(
                             file,
                             &format!("storage.pools.{pool_name}.file"),
+                            &node.name,
+                        )?;
+                        if size.0 == 0 {
+                            bail!(
+                                "worker '{}' storage.pools.{pool_name}.size must be greater than zero",
+                                node.name
+                            );
+                        }
+                    }
+                    StoragePoolSpec::GcsBucket {
+                        bucket,
+                        prefix,
+                        size,
+                        ..
+                    } => {
+                        check_non_empty(
+                            bucket,
+                            &format!("storage.pools.{pool_name}.bucket"),
+                            &node.name,
+                        )?;
+                        check_non_empty(
+                            prefix.trim_end_matches('/'),
+                            &format!("storage.pools.{pool_name}.prefix"),
                             &node.name,
                         )?;
                         if size.0 == 0 {
@@ -953,26 +1029,20 @@ fn check_control_count(count: usize) -> Result<()> {
 /// `NAME`, so a segment one worker wrote to its bucket would be looked for in another's, and a disk opened there
 /// would be read as new and empty. A key may differ, each worker reading the same bucket with its own.
 fn check_one_volume(workers: &[WorkerNode]) -> Result<()> {
-    type Said<'a> = (&'a str, Option<[(&'static str, String); 4]>);
+    type Said<'a> = (&'a str, Option<[(&'static str, String); 5]>);
     let mut first: BTreeMap<&str, Said> = BTreeMap::new();
     let mut differs = Vec::new();
     for node in workers {
         for (name, pool) in &node.storage.pools {
-            let said = match pool {
-                StoragePoolSpec::Bucket {
-                    endpoint,
-                    bucket,
-                    prefix,
-                    region,
-                    ..
-                } => Some([
-                    ("bucket", bucket.clone()),
-                    ("prefix", prefix.trim_end_matches('/').to_owned()),
-                    ("endpoint", endpoint.clone()),
-                    ("region", region.clone()),
-                ]),
-                _ => None,
-            };
+            let said = pool.bucket_said().map(|said| {
+                [
+                    ("store", said.store.to_owned()),
+                    ("bucket", said.bucket.to_owned()),
+                    ("prefix", said.prefix.to_owned()),
+                    ("endpoint", said.endpoint.unwrap_or("none").to_owned()),
+                    ("region", said.region.unwrap_or("none").to_owned()),
+                ]
+            });
             let Some((earlier, earlier_said)) = first.get(name.as_str()) else {
                 first.insert(name.as_str(), (node.name.as_str(), said));
                 continue;
@@ -1017,19 +1087,77 @@ fn check_one_volume(workers: &[WorkerNode]) -> Result<()> {
 /// A pool volume's `store`: a bucket's is "s3" or left out, and any other is refused with what it may be; a volume
 /// that is not a bucket names none.
 fn check_store(node: &str, pool_name: &str, pool: &StoragePoolSpec) -> Result<()> {
+    let unknown = |store: &str| {
+        anyhow::anyhow!(
+            "worker '{node}' storage.pools.{pool_name}.store is {store:?}, which is no store this release knows: a bucket pool volume's store is \"{BUCKET_STORE}\", an S3-compatible one (or is left out, which is the same), or \"{GCS_STORE}\", a zonal bucket of Google Cloud Storage"
+        )
+    };
+    let given_on_gcs = |given: Vec<&str>| {
+        anyhow::anyhow!(
+            "worker '{node}' storage.pools.{pool_name} is a zonal bucket of Google Cloud Storage (store = \"{GCS_STORE}\"), which says nothing of an endpoint, a region or a key: each host is answered under its own service account; leave out {}",
+            given.join(", ")
+        )
+    };
     match pool {
         StoragePoolSpec::Bucket {
+            store: Some(store),
+            key,
+            ..
+        } if store == GCS_STORE => {
+            let mut given = vec!["endpoint", "region"];
+            if key.is_some() {
+                given.push("key");
+            }
+            Err(given_on_gcs(given))
+        }
+        StoragePoolSpec::Bucket {
             store: Some(store), ..
-        } if store != BUCKET_STORE => bail!(
-            "worker '{node}' storage.pools.{pool_name}.store is {store:?}, which is no store this release knows: a bucket pool volume's store is \"{BUCKET_STORE}\", an S3-compatible one, or is left out, which is the same"
-        ),
+        } if store != BUCKET_STORE => Err(unknown(store)),
+        StoragePoolSpec::GcsBucket {
+            store,
+            endpoint,
+            region,
+            ..
+        } if store == BUCKET_STORE => {
+            let lacks: Vec<&str> = [
+                ("endpoint", endpoint.is_none()),
+                ("region", region.is_none()),
+            ]
+            .into_iter()
+            .filter_map(|(what, lacking)| lacking.then_some(what))
+            .collect();
+            bail!(
+                "worker '{node}' storage.pools.{pool_name} is a bucket of an S3-compatible store (store = \"{BUCKET_STORE}\") and gives no {}: an S3 volume names its endpoint, bucket, prefix, region and size",
+                lacks.join(" and no ")
+            )
+        }
+        StoragePoolSpec::GcsBucket { store, .. } if store != GCS_STORE => Err(unknown(store)),
+        StoragePoolSpec::GcsBucket {
+            endpoint,
+            region,
+            key,
+            ..
+        } => {
+            let given: Vec<&str> = [
+                ("endpoint", endpoint.is_some()),
+                ("region", region.is_some()),
+                ("key", key.is_some()),
+            ]
+            .into_iter()
+            .filter_map(|(what, is)| is.then_some(what))
+            .collect();
+            match given.is_empty() {
+                true => Ok(()),
+                false => Err(given_on_gcs(given)),
+            }
+        }
         StoragePoolSpec::Namespace {
             store: Some(store), ..
         }
         | StoragePoolSpec::File {
             store: Some(store), ..
         } => bail!(
-            "worker '{node}' storage.pools.{pool_name} says store = {store:?}, which only a bucket pool volume says (store = \"{BUCKET_STORE}\"): leave it out of a volume of an NVMe over TCP target or of a file"
+            "worker '{node}' storage.pools.{pool_name} says store = {store:?}, which only a bucket pool volume says (store = \"{BUCKET_STORE}\" or \"{GCS_STORE}\"): leave it out of a volume of an NVMe over TCP target or of a file"
         ),
         _ => Ok(()),
     }
@@ -1037,25 +1165,28 @@ fn check_store(node: &str, pool_name: &str, pool: &StoragePoolSpec) -> Result<()
 
 fn check_buckets(workers: &[WorkerNode]) -> Result<()> {
     check_one_volume(workers)?;
-    let mut volumes: BTreeMap<&str, (&str, String)> = BTreeMap::new();
+    let mut volumes: BTreeMap<&str, (&str, &str, String)> = BTreeMap::new();
     for node in workers {
         for (name, pool) in &node.storage.pools {
-            if let StoragePoolSpec::Bucket { bucket, prefix, .. } = pool {
-                volumes
-                    .entry(name.as_str())
-                    .or_insert((bucket.as_str(), prefix.trim_end_matches('/').to_owned()));
+            if let Some(said) = pool.bucket_said() {
+                volumes.entry(name.as_str()).or_insert((
+                    said.store,
+                    said.bucket,
+                    said.prefix.to_owned(),
+                ));
             }
         }
     }
-    let volumes: Vec<(&str, &str, String)> = volumes
+    let volumes: Vec<(&str, &str, &str, String)> = volumes
         .into_iter()
-        .map(|(name, (bucket, prefix))| (name, bucket, prefix))
+        .map(|(name, (store, bucket, prefix))| (name, store, bucket, prefix))
         .collect();
     let mut clashes = Vec::new();
-    for (index, (name, bucket, prefix)) in volumes.iter().enumerate() {
-        for (other, other_bucket, other_prefix) in &volumes[index + 1..] {
+    for (index, (name, store, bucket, prefix)) in volumes.iter().enumerate() {
+        for (other, other_store, other_bucket, other_prefix) in &volumes[index + 1..] {
             let under = |a: &str, b: &str| a == b || a.starts_with(&format!("{b}/"));
-            if bucket == other_bucket
+            if store == other_store
+                && bucket == other_bucket
                 && (under(prefix, other_prefix) || under(other_prefix, prefix))
             {
                 let how = if prefix == other_prefix {

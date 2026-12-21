@@ -783,6 +783,20 @@ impl LayerStore {
             .map_or(0, |places| places.range(first..=last).count() as u64)
     }
 
+    /// Every segment of the log from `first` on with a place in the pool,
+    /// and its place, gaps passed over.
+    pub fn placed_from(&self, first: u32) -> Vec<(u32, PoolPlace)> {
+        self.places
+            .read()
+            .map(|places| {
+                places
+                    .range(first..)
+                    .map(|(ordinal, place)| (*ordinal, place.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Every place of the pool the log holds.
     pub fn places(&self) -> Vec<PoolPlace> {
         self.places

@@ -33,6 +33,21 @@
 //!   asked again within the patience, then failing a flush, never the pool.
 //!   After one such refusal in a segment, the segment's other fresh pieces
 //!   take their tag by a HEAD first.
+//! - A put written again on the tag there because the record says this
+//!   worker holds the place is asked as held ([`Tried::Held`]): a store whose
+//!   writer may be displaced (a zonal bucket's open) may take the object back
+//!   for it; to the others it is a first try.
+//!
+//! # What becomes of an object
+//!
+//! The engine says the shape of each of its places' objects
+//! ([`BucketPool::shaped`]), for the place's life here: a log's grow
+//! ([`Shape::Grows`]); a map's, memory's or state's are written whole, growing
+//! while they are written ([`Shape::Whole`]); a checkpoint slot's are written
+//! whole again in place and never appended to ([`Shape::Slot`]). Each put
+//! says its shape, so that a store that appends writes one again over bytes
+//! it holds as the shape allows: in place for a slot, whose readers pass over
+//! a half-written one; in one step no reader sees half done for the others.
 //!
 //! Each object is a piece header and then the piece's bytes ([`HEADER`]):
 //! "VXP", the layout's byte, and twelve random bytes drawn by the writing
@@ -54,7 +69,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(test)]
 use crate::memory::MemoryObjects;
-use crate::objects::{Condition, ETag, Failure, Objects, Read, ReadAnswer, Tried};
+use crate::objects::{Condition, ETag, Failure, Objects, Read, ReadAnswer, Shape, Tried};
 #[cfg(test)]
 use crate::probe::{Probed, probe};
 
@@ -168,8 +183,23 @@ struct Piece {
     changed_from: usize,
     /// Its next put is of the whole piece, not an append.
     whole_next: bool,
+    /// An append of it failed past the volume's patience and may have landed
+    /// all the same: its next append is asked again from `put_len`, the
+    /// store settling what it holds of it, and nothing is put whole for it.
+    landed_maybe: bool,
+    /// Its tag is that of what an earlier life left, taken by a HEAD after
+    /// the record said this worker holds its segment (one of its fresh pieces
+    /// was refused as there already): its put over it is asked as held.
+    over_held: bool,
+    /// The shape its segment had when it was last written into: kept with
+    /// the piece, so that a put after the segment was let go (a release's
+    /// forget between a write and its flush) goes in the shape it was
+    /// written in.
+    shape: Option<Shape>,
     /// Written since its last put began.
     dirty: bool,
+    /// A whole put of it was denied and said at error.
+    denied_said: bool,
     putting: bool,
     /// The piece's bytes handed to its put as they were, with no copy, while
     /// `data` is empty: a full piece put whole.
@@ -288,6 +318,10 @@ struct State {
     /// already: an earlier life not deleted, or a put of it landed late. A
     /// first write of another of their pieces takes its tag first.
     occupied: std::collections::HashSet<u64>,
+    /// The shape of the objects of the segments the engine said are not
+    /// ones that grow (a checkpoint slot, a map, memory, state), for the
+    /// place's life here.
+    shapes: HashMap<u64, Shape>,
 }
 
 /// Whether this worker still holds the place a put of it was refused at, by
@@ -350,6 +384,11 @@ struct Put {
     rounds: u32,
     /// The record said another worker holds its place: refused, it fences.
     lost: bool,
+    /// Asked again on the tag there after the record said this worker holds
+    /// the place.
+    held: bool,
+    /// Whether its object is appended to after, or written whole for good.
+    shape: Shape,
 }
 
 #[derive(Clone)]
@@ -422,6 +461,28 @@ impl BucketPool {
             .holder
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(holds);
+    }
+
+    /// Takes `[at, at + len)`, a segment this worker holds, as one whose
+    /// objects are of `shape`, for the place's life here: until it is given
+    /// back, forgotten or granted afresh, a segment is one that grows unless
+    /// said.
+    pub fn shaped(&self, at: u64, len: u64, shape: Shape) {
+        let segment = self.inner.settings.segment;
+        let mut state = self.inner.lock();
+        for index in at / segment..(at + len).div_ceil(segment) {
+            match shape {
+                Shape::Grows => state.shapes.remove(&index),
+                _ => state.shapes.insert(index, shape),
+            };
+        }
+    }
+
+    /// The least time apart two writings of one place should be, as its
+    /// store holds each name to a count of writings in a window: a
+    /// checkpoint slot is written again no sooner. None, for most stores.
+    pub fn checkpoints_apart(&self) -> Option<Duration> {
+        self.inner.objects.rewrites_apart()
     }
 
     /// The object that holds piece `id`: its segment, and its place in it.
@@ -672,6 +733,41 @@ impl BucketPool {
         }
     }
 
+    /// Takes the pieces lying wholly within `[at, at + len)` as holding
+    /// nothing of this life, as [`BucketPool::fresh`] does a whole segment:
+    /// their first write reads nothing of the bucket and is put on there
+    /// being none, so that what an earlier life left there is written over
+    /// only on its tag, after the record is asked. A piece holding the
+    /// range's first byte but beginning before it is left as it is, and so
+    /// is any piece with writes the bucket lacks.
+    ///
+    /// Only where the store writes a growing object whole again on its
+    /// writer's word alone: a fill of an earlier life there would be such a
+    /// write without it. Elsewhere (appending or not) a write there fills
+    /// from what the bucket has and puts on the fill's tag, as a pool volume
+    /// writes over its bytes in place, and the record is not asked.
+    pub fn unwritten(&self, at: u64, len: u64) {
+        if !self.inner.objects.whole_over_grows_needs_held() {
+            return;
+        }
+        let piece = self.inner.settings.piece;
+        let ids: Vec<u64> = (at.div_ceil(piece)..(at + len) / piece).collect();
+        let mut state = self.inner.lock();
+        for id in &ids {
+            let unsettled = state
+                .pieces
+                .get(id)
+                .is_some_and(|piece| piece.dirty || piece.putting || !piece.waiting.is_empty());
+            if unsettled {
+                continue;
+            }
+            state.pieces.remove(id);
+            state.fresh.insert(*id);
+            state.tags.remove(id);
+        }
+        state.kept.retain(|kept| !ids.contains(kept));
+    }
+
     /// Notes `[at, at + len)` as made the place of `owner` here: its writes
     /// from now on are that layer's, and a delete that names that layer once
     /// the cluster frees it deletes what they wrote.
@@ -751,15 +847,36 @@ impl BucketPool {
             }
             let whole = self.inner.piece();
             let piece = state.pieces.get_mut(&id).expect("ensured");
+            // Bytes the bucket already has of the piece, written again the
+            // same (a push behind a lost mark), change nothing: nothing below
+            // what the bucket has is put whole for them.
+            let known = match piece.etag {
+                Some(_) => piece.put_len,
+                None => 0,
+            };
+            let below = known.min(within + len).saturating_sub(within);
+            let same =
+                below > 0 && piece.bytes()[within..within + below] == data[from..from + below];
+            if same && below == len {
+                continue;
+            }
             piece.own();
             piece.data[HEADER + within..HEADER + within + len]
                 .copy_from_slice(&data[from..from + len]);
             piece.len = piece.len.max(within + len);
-            piece.changed_from = piece.changed_from.min(within);
+            piece.changed_from = match same {
+                true => piece.changed_from.min(known),
+                false => piece.changed_from.min(within),
+            };
             piece.dirty = true;
             let full = piece.len == whole;
             if full {
                 piece.waiting.push(joined.part());
+            }
+            let segment = id * self.inner.settings.piece / self.inner.settings.segment;
+            let shaped = state.shapes.get(&segment).copied();
+            if let Some(piece) = state.pieces.get_mut(&id) {
+                piece.shape = Some(shaped.unwrap_or(Shape::Grows));
             }
             state.kept.retain(|kept| *kept != id);
             if full && let Some(put) = self.inner.begin(&mut state, id) {
@@ -857,36 +974,52 @@ impl BucketPool {
         // read from what it holds. A piece the bucket has its writing of is
         // read from the bucket, even one this worker keeps: another worker
         // may have written it since (the layer moved away and back).
-        let asked: Vec<(u64, usize, usize, usize)> = {
+        // A piece whose writing this worker knows the tag of is there: found
+        // missing, it is not yet (moved onto its key, or written again in
+        // place), and is asked again.
+        let asked: Vec<(u64, usize, usize, usize, bool)> = {
             let state = self.inner.lock();
             self.inner
                 .spans(at, into.len())
                 .into_iter()
-                .filter(|(id, within, from, len)| match state.pieces.get(id) {
+                .filter_map(|(id, within, from, len)| match state.pieces.get(&id) {
                     Some(piece) if piece.dirty || piece.putting => {
-                        into[*from..*from + *len]
-                            .copy_from_slice(&piece.bytes()[*within..*within + *len]);
-                        false
+                        into[from..from + len]
+                            .copy_from_slice(&piece.bytes()[within..within + len]);
+                        None
                     }
-                    _ => true,
+                    piece => {
+                        let known = piece.is_some_and(|piece| piece.etag.is_some())
+                            || state.tags.contains_key(&id);
+                        Some((id, within, from, len, known))
+                    }
                 })
                 .collect()
         };
         match asked.as_slice() {
             [] => done(Ok(into)),
-            [(id, within, 0, len)] if *len == into.len() => {
-                Inner::fetch(&self.inner, *id, *within as u64, into, Instant::now(), done);
+            [(id, within, 0, len, known)] if *len == into.len() => {
+                Inner::fetch(
+                    &self.inner,
+                    *id,
+                    *within as u64,
+                    into,
+                    *known,
+                    Instant::now(),
+                    done,
+                );
             }
             _ => {
                 let total = asked.len();
                 let joined = Arc::new(Mutex::new((into, 0usize, None::<BucketError>, Some(done))));
-                for (id, within, from, len) in asked {
+                for (id, within, from, len, known) in asked {
                     let joined = Arc::clone(&joined);
                     Inner::fetch(
                         &self.inner,
                         id,
                         within as u64,
                         vec![0; len],
+                        known,
                         Instant::now(),
                         Box::new(move |read| {
                             let mut joined = joined.lock().unwrap_or_else(PoisonError::into_inner);
@@ -947,6 +1080,7 @@ impl Inner {
             state.tags.remove(id);
             let segment = self.segment_of(*id);
             state.occupied.remove(&segment);
+            state.shapes.remove(&segment);
         }
     }
 
@@ -1013,7 +1147,7 @@ impl Inner {
                 Ok(head) => {
                     return Ok(head.map(|(len, etag)| (len.saturating_sub(HEADER as u64), etag)));
                 }
-                Err(Failure::Late | Failure::Throttled | Failure::Gone(_))
+                Err(Failure::Late | Failure::Throttled | Failure::Gone(_) | Failure::Unsent(_))
                     if first.elapsed() < self.settings.patience =>
                 {
                     std::thread::sleep(AGAIN_AFTER);
@@ -1031,12 +1165,33 @@ impl Inner {
     /// of: the tag by a HEAD, then the bytes by a GET on it, so that a put on
     /// the tag writes over exactly what was read. Where the object changed
     /// between the two it is asked again, a few times.
-    fn filled(self: &Arc<Self>, id: u64) -> Result<(Vec<u8>, usize, Option<ETag>), BucketError> {
-        for _ in 0..FILL_ROUNDS {
+    /// Where this worker knows a writing of it (`known`), an object found
+    /// missing is not yet there (moved, or the store between two writings of
+    /// it): asked again within the volume's patience, then a failure, never
+    /// taken as empty.
+    fn filled(
+        self: &Arc<Self>,
+        id: u64,
+        known: bool,
+    ) -> Result<(Vec<u8>, usize, Option<ETag>), BucketError> {
+        let first = Instant::now();
+        let mut rounds = 0;
+        while rounds < FILL_ROUNDS {
             let etag = match self.head(id)? {
+                None if known && first.elapsed() < self.settings.patience => {
+                    std::thread::sleep(AGAIN_AFTER);
+                    continue;
+                }
+                None if known => {
+                    return Err(BucketError(format!(
+                        "{} is missing though this worker knows a writing of it, and did not come back within the patience",
+                        self.key(id)
+                    )));
+                }
                 None => return Ok((vec![0; HEADER + self.piece()], 0, None)),
                 Some((_, etag)) => etag,
             };
+            rounds += 1;
             let (sent, came) = mpsc::channel();
             Inner::fetch_on(
                 self,
@@ -1086,6 +1241,10 @@ impl Inner {
                     false => None,
                 },
             ),
+            // Written whole over an object the store appends to: read first,
+            // so that bytes the bucket already has are told from new ones and
+            // not put whole again.
+            (false, true) if self.objects.appends() => self.filled(id, kept.is_some())?,
             // Written whole: on the tag it had when let go, or one HEAD's.
             (false, true) => (
                 vec![0; HEADER + self.piece()],
@@ -1095,11 +1254,12 @@ impl Inner {
                     None => self.head(id)?.and_then(|(_, etag)| etag),
                 },
             ),
-            (false, false) => self.filled(id)?,
+            (false, false) => self.filled(id, kept.is_some())?,
         };
         // What the bucket has of it, and as which writing: its first put is
         // on that writing, and goes on from its end where the store appends.
         let put_len = if etag.is_some() { len } else { 0 };
+        let over_held = fresh && occupied && etag.is_some();
         self.lock().pieces.entry(id).or_insert(Piece {
             data,
             len,
@@ -1107,7 +1267,11 @@ impl Inner {
             put_len,
             changed_from: usize::MAX,
             whole_next: false,
+            landed_maybe: false,
+            over_held,
+            shape: None,
             dirty: false,
+            denied_said: false,
             putting: false,
             sent: None,
             waiting: Vec::new(),
@@ -1138,7 +1302,14 @@ impl Inner {
         // Appended where the store appends and keeps the tail's condition, the
         // bucket's copy is known by its tag, and nothing below its end was
         // written since: a tail grown is written by its new bytes alone.
+        // A checkpoint slot's piece is never appended to: each of its
+        // writings is put whole.
+        let shape = piece
+            .shape
+            .or_else(|| state.shapes.get(&self.segment_of(id)).copied())
+            .unwrap_or(Shape::Grows);
         let appended = self.objects.appends()
+            && shape != Shape::Slot
             && matches!(condition, Condition::IfMatch(_))
             && !piece.whole_next
             && piece.put_len > 0
@@ -1177,14 +1348,20 @@ impl Inner {
             }
         };
         state.putting += 1;
+        // An append that failed may have landed: this one, from the same
+        // place, is asked as one that may have been taken.
+        let maybe_taken = append.is_some() && piece.landed_maybe;
+        let held = piece.over_held && matches!(condition, Condition::IfMatch(_));
         Some(Put {
             id,
             data,
             condition,
             append,
-            maybe_taken: false,
+            maybe_taken,
             rounds: 0,
             lost: false,
+            held,
+            shape,
         })
     }
 
@@ -1197,9 +1374,10 @@ impl Inner {
             Box::new(move |written| again.put(answered, first, written));
         // Asked again after an answer was lost: a refused condition may be its
         // own earlier try, which the store settles by reading back.
-        let tried = match put.maybe_taken {
-            true => Tried::Again,
-            false => Tried::First,
+        let tried = match (put.maybe_taken, put.held) {
+            (true, _) => Tried::Again,
+            (false, true) => Tried::Held,
+            (false, false) => Tried::First,
         };
         match put.append {
             Some(offset) => {
@@ -1209,7 +1387,7 @@ impl Inner {
             }
             None => inner
                 .objects
-                .write(&key, put.data, put.condition, tried, by, done),
+                .write(&key, put.data, put.condition, tried, put.shape, by, done),
         }
     }
 
@@ -1277,6 +1455,24 @@ impl Inner {
                 return unanswered(self, put, why);
             }
         };
+        // The tag there is the one the put was asked on: no one wrote since,
+        // and the refusal was the store's alone. The same put is asked again,
+        // an append still an append, never the piece put whole for it.
+        if let (Condition::IfMatch(asked), Some(there)) = (&put.condition, &etag)
+            && asked == there
+        {
+            let again = Put {
+                held: true,
+                rounds: put.rounds + 1,
+                ..put
+            };
+            tracing::info!(
+                key = %self.key(again.id),
+                round = again.rounds,
+                "a put was refused on the tag the object still has, where this worker holds the place: asked again as it was"
+            );
+            return Inner::issue(&self, again, first);
+        }
         let again = {
             let mut state = self.lock();
             if matches!(put.condition, Condition::IfAbsent) {
@@ -1301,6 +1497,8 @@ impl Inner {
                 maybe_taken: false,
                 rounds: put.rounds + 1,
                 lost: false,
+                held: true,
+                shape: put.shape,
             }
         };
         tracing::info!(
@@ -1337,7 +1535,7 @@ impl Inner {
         // A piece let go is not asked again: its bytes are no one's.
         let retry = matches!(
             written,
-            Err(Failure::Late | Failure::Throttled | Failure::Gone(_))
+            Err(Failure::Late | Failure::Throttled | Failure::Gone(_) | Failure::Unsent(_))
                 if first.elapsed() < self.settings.patience
         ) && self.lock().pieces.contains_key(&put.id);
         if retry {
@@ -1373,6 +1571,8 @@ impl Inner {
         let (clean, refusal) = match written {
             Ok(etag) => {
                 piece.etag = Some(etag);
+                piece.landed_maybe = false;
+                piece.over_held = false;
                 piece.put_len = match put.append {
                     Some(offset) => offset as usize - HEADER + put.data.len(),
                     None => put.data.len() - HEADER,
@@ -1399,9 +1599,40 @@ impl Inner {
                     )),
                 )
             }
+            // An append that was never sent cannot have landed: the next goes
+            // on as a first one.
+            Err(Failure::Unsent(why)) if put.append.is_some() => {
+                piece.dirty = true;
+                (
+                    false,
+                    Some((
+                        false,
+                        format!("the bucket was not asked to take {key}: {why}"),
+                    )),
+                )
+            }
+            // An append not answered in time may have landed: the next is
+            // asked again from where the bucket last said it ends, and
+            // settled by what is there, so that bytes already answered safe
+            // are never put whole again for it.
+            Err(failure) if put.append.is_some() => {
+                piece.dirty = true;
+                piece.landed_maybe = true;
+                (
+                    false,
+                    Some((false, format!("the bucket did not take {key}: {failure}"))),
+                )
+            }
             Err(failure) => {
                 piece.dirty = true;
                 piece.whole_next = true;
+                // The store refusing a whole put of the key is no passing
+                // fault: said at error, once per piece, and counted with the
+                // failures.
+                if matches!(failure, Failure::Denied(_)) && !piece.denied_said {
+                    piece.denied_said = true;
+                    tracing::error!(key, %failure, "the bucket denies a whole put; the flush fails");
+                }
                 (
                     false,
                     Some((false, format!("the bucket did not take {key}: {failure}"))),
@@ -1483,26 +1714,17 @@ impl Inner {
 
     /// Reads part of piece `id` from the bucket into `into`, asking again
     /// within the volume's patience; what the object does not have reads as
-    /// zeroes.
-    fn fetch(inner: &Arc<Self>, id: u64, from: u64, into: Vec<u8>, first: Instant, done: ReadDone) {
-        Inner::fetch_counted(
-            inner,
-            id,
-            from,
-            into,
-            first,
-            Box::new(move |read| done(read.map(|(into, _)| into))),
-        );
-    }
-
-    /// As [`Inner::fetch`], answering too how many bytes the object had there.
-    fn fetch_counted(
+    /// zeroes. Where this worker knows the tag of its writing (`known`), an
+    /// object found missing is not yet there: asked again within the
+    /// patience, then a failure, never zeroes.
+    fn fetch(
         inner: &Arc<Self>,
         id: u64,
         from: u64,
         into: Vec<u8>,
+        known: bool,
         first: Instant,
-        done: CountedDone,
+        done: ReadDone,
     ) {
         let key = inner.key(id);
         let by = Instant::now() + inner.settings.request;
@@ -1519,18 +1741,27 @@ impl Inner {
                 Ok((mut into, Read::Bytes(got))) => {
                     let got = got.min(len);
                     into[got..].fill(0);
-                    done(Ok((into, got)));
+                    done(Ok(into));
                 }
+                Ok((_, Read::Absent)) if known && first.elapsed() < again.settings.patience => {
+                    std::thread::spawn(move || {
+                        std::thread::sleep(AGAIN_AFTER);
+                        Inner::fetch(&again, id, from, vec![0; len], known, first, done);
+                    });
+                }
+                Ok((_, Read::Absent)) if known => done(Err(BucketError(format!(
+                    "{key} is missing though this worker knows a writing of it, and did not come back within the patience"
+                )))),
                 Ok((mut into, Read::Absent)) => {
                     into.fill(0);
-                    done(Ok((into, 0)));
+                    done(Ok(into));
                 }
-                Err(Failure::Late | Failure::Throttled | Failure::Gone(_))
+                Err(Failure::Late | Failure::Throttled | Failure::Gone(_) | Failure::Unsent(_))
                     if first.elapsed() < again.settings.patience =>
                 {
                     std::thread::spawn(move || {
                         std::thread::sleep(AGAIN_AFTER);
-                        Inner::fetch_counted(&again, id, from, vec![0; len], first, done);
+                        Inner::fetch(&again, id, from, vec![0; len], known, first, done);
                     });
                 }
                 Err(failure) => done(Err(BucketError(format!(
@@ -1590,7 +1821,7 @@ impl Inner {
             // Another writing than the tag's.
             Err(Failure::Refused) => done(Ok(None)),
             Err(Failure::Denied(_)) if tagged => Inner::fetch_on(&again, id, None, first, done),
-            Err(Failure::Late | Failure::Throttled | Failure::Gone(_))
+            Err(Failure::Late | Failure::Throttled | Failure::Gone(_) | Failure::Unsent(_))
                 if first.elapsed() < again.settings.patience =>
             {
                 std::thread::spawn(move || {
@@ -1656,7 +1887,7 @@ impl Inner {
                         ))),
                     ));
                 }
-                Err(Failure::Late | Failure::Throttled | Failure::Gone(_))
+                Err(Failure::Late | Failure::Throttled | Failure::Gone(_) | Failure::Unsent(_))
                     if first.elapsed() < again.settings.patience =>
                 {
                     std::thread::spawn(move || {
@@ -1688,7 +1919,7 @@ impl Inner {
             Some(tag.clone()),
             by,
             Box::new(move |deleted| match deleted {
-                Err(Failure::Late | Failure::Throttled | Failure::Gone(_))
+                Err(Failure::Late | Failure::Throttled | Failure::Gone(_) | Failure::Unsent(_))
                     if first.elapsed() < again.settings.patience =>
                 {
                     std::thread::spawn(move || {
@@ -1712,8 +1943,6 @@ type OnTagDone = Box<dyn FnOnce(Result<Option<(Vec<u8>, usize)>, BucketError>) +
 /// How many times a piece is read again on its tag when it was written
 /// again between its HEAD and its GET, before the write that needs it fails.
 const FILL_ROUNDS: u32 = 4;
-
-type CountedDone = Box<dyn FnOnce(Result<(Vec<u8>, usize), BucketError>) + Send>;
 
 #[cfg(test)]
 #[path = "tests.rs"]
