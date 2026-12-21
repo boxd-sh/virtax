@@ -1642,3 +1642,61 @@ fn a_rewrite_asked_again_after_its_move_keeps_its_scratch() {
     assert_eq!(rig.count("p/m", "move"), 1);
     rig.clean();
 }
+
+/// A call whose first try was sent and cut (the store may have taken it),
+/// whose next try finds no token, ends as its sent try did, never Unsent:
+/// the pool asks what may have landed again, and its key is unsettled.
+#[test]
+fn a_call_that_sent_a_try_is_never_answered_unsent() {
+    struct Lapsing(std::sync::atomic::AtomicU32);
+    impl Bearer for Lapsing {
+        fn token(&self) -> Result<Option<String>, String> {
+            match self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                0 => Ok(Some(String::from("once"))),
+                _ => Err(String::from("the token has ended")),
+            }
+        }
+    }
+    let rig = rig();
+    rig.stand_in.switch(|switches| {
+        switches.cut = Some(Cut {
+            after: 1,
+            flush_lands: true,
+        });
+    });
+    let zonal = Zonal::start(
+        config(
+            &rig,
+            Arc::new(Lapsing(std::sync::atomic::AtomicU32::new(0))),
+        ),
+        NonZeroUsize::MIN,
+    )
+    .expect("started");
+    let written = first(&zonal, "p/a", &pattern(1, 4096), Shape::Grows, Tried::First);
+    assert!(
+        matches!(written, Err(Failure::Gone(_) | Failure::Late)),
+        "{written:?}"
+    );
+    assert!(zonal.settled_by("p/a").is_some(), "unsettled a while");
+    let lapsed = Zonal::start(
+        config(
+            &rig,
+            Arc::new(Lapsing(std::sync::atomic::AtomicU32::new(1))),
+        ),
+        NonZeroUsize::MIN,
+    )
+    .expect("started");
+    assert!(
+        matches!(
+            first(
+                &lapsed,
+                "p/b",
+                &pattern(1, 4096),
+                Shape::Grows,
+                Tried::First
+            ),
+            Err(Failure::Unsent(_))
+        ),
+        "nothing sent: Unsent"
+    );
+}
