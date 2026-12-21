@@ -59,10 +59,15 @@ Two proofs that a pin reads nothing from the pool, each standing alone:
    the pins are whole there again from what they kept (storage_repin_seconds, storage_repin_fetched_mib, as
    above), then a machine from a copy of the pinned disk starts with the pool out of reach, its checksum right
    (start_after_storage_restart_seconds).
-5. Unpin gives the room back: both unpinned; the workers that kept the point's memory say their used disk fell by
-   about the copy's size (unpin_freed_mib, the median fall; the copy's size from the storage server's "a pinned
-   layer of memory is whole on this worker" line where it is read); a disk layer unpinned stays as cache, as the
-   spec says. The disk and the point still work: a machine from a copy of each, the pattern right.
+5. Unpin gives the room back: both unpinned; the point's copies (what its pin added under the storage server's
+   pinned-memory/ and pinned-states/ on each worker: its memory's layers and its state) are gone from every worker
+   that kept them, waited for UNPIN_GONE_WAIT (120) seconds at most (unpin_copies_gone_seconds); unpin_freed_mib is
+   the median over those workers of the bytes the copies took. The storage server removes them as it takes the
+   Unpin order (its "ordered" line) and says nothing more unless a removal fails, so where the hosts are not
+   reached the check is said as not read. A worker's whole used disk moves for other reasons on a worker that
+   serves other machines: its fall is a figure (unpin_disk_used_fell_mib), not judged. A disk layer unpinned
+   stays as cache, as the spec says. The disk and the point still work: a machine from a copy of each, the
+   pattern right.
 6. The refusals, in the spec's words, each answered at once with the pin unchanged: a worker of no such name (no
    such node), a node that is not a worker (the node is not a worker), and a worker of another architecture (the
    worker is of another architecture than what is pinned) where the cluster has one. Not staged: a pin below the
@@ -75,7 +80,8 @@ label). It never pins, moves, stops or removes what it did not make.
 Figures: pin_whole_seconds, pin_whole_mib, start_pinned_seconds, start_unpinned_seconds, start_pinned_fetched_mib,
 start_unpinned_fetched_mib, point_pin_whole_seconds, wake_pinned_seconds, wake_unpinned_seconds,
 wake_pinned_fetched_mib, wake_unpinned_fetched_mib, pattern_mib_wrong, placed_seconds, repin_seconds,
-repin_fetched_mib, unpin_freed_mib; by hand with PIN_SSH, start_pool_out_of_reach_seconds,
+repin_fetched_mib, unpin_freed_mib, unpin_copies_gone_seconds, unpin_disk_used_fell_mib;
+by hand with PIN_SSH, start_pool_out_of_reach_seconds,
 control_after_block_seconds, wake_pool_out_of_reach_seconds, storage_repin_seconds, storage_repin_fetched_mib,
 start_after_storage_restart_seconds, block_seconds_most.
 
@@ -106,6 +112,9 @@ WAIT = 600
 WHOLE_WAIT = int(os.environ.get("PIN_WHOLE_WAIT", "600"))
 POLL = float(os.environ.get("PIN_POLL", "1"))
 SAID_EVERY = float(os.environ.get("PIN_SAID_EVERY", "12"))
+# How long the copies of an unpinned point may take to go: the storage server removes them as it takes the order, so
+# this is the order's way from the cluster through a busy worker.
+UNPIN_GONE_WAIT = float(os.environ.get("PIN_UNPIN_GONE_WAIT", "120"))
 # Pinned is not slower: at most 20 % and half a second more than not pinned, for the noise of one start.
 STARTS_SLACK = 1.2
 STARTS_GRACE = 0.5
@@ -269,6 +278,22 @@ class Hosts:
             parts = line.rsplit(" ", 3)
             if len(parts) == 4 and parts[1].isdigit():
                 found[parts[0]] = (parts[1], parts[2], int(float(parts[3])))
+        return found
+
+    def allocated(self, worker, paths):
+        """{path: bytes it takes on WORKER's disk} of those of PATHS still there; None when unread."""
+        if not paths:
+            return {}
+        command = (f"for f in {' '.join(shlex.quote(path) for path in sorted(paths))}; do "
+                   f"sudo -n stat -c '%b %B %n' \"$f\" 2>/dev/null; done; echo end")
+        status, out, _ = self.run(worker, command, timeout=60)
+        if status != 0 or "end" not in out:
+            return None
+        found = {}
+        for line in out.splitlines():
+            parts = line.split(" ", 2)
+            if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
+                found[parts[2]] = int(parts[0]) * int(parts[1])
         return found
 
 
@@ -765,7 +790,7 @@ class Run:
             s.remove("machine", machine)
             points.append(point)
         self.pinned_point, self.plain_point = points
-        copied = self.hosts.mark(other)
+        before_pin = {w: self.hosts.copies(w) for w in self.workers}
         ok, answer, _ = s.vx("point", "pin", self.pinned_point, timeout=120)
         s.check("a point is pinned", ok, str(answer)[:300])
         if not ok:
@@ -777,9 +802,14 @@ class Run:
         s.figure("point_pin_whole_seconds", seconds, "s", "lower")
         if seconds is None:
             raise nightly.Failed("the pinned point is not whole on every worker")
-        sizes = [int(m.group(1)) for m in (re.search(r"bytes=(\d+)", line) for line in
-                 self.hosts.said_since(other, copied, "a pinned layer of memory is whole on this worker") or []) if m]
-        self.copy_bytes = sizes[-1] if sizes else None
+        # The point's copies on each worker: what its pin added under pinned-memory/ and pinned-states/ (its memory's
+        # layers and its state); None where the worker's host is not reached.
+        self.point_copies = {}
+        for worker in self.workers:
+            after_pin = self.hosts.copies(worker)
+            self.point_copies[worker] = (None if before_pin[worker] is None or after_pin is None else
+                                         sorted(set(after_pin) - set(before_pin[worker])))
+        s.say(f"the point's copies: {json.dumps(self.point_copies)}")
 
         woken = {}
         for which, point in (("pinned", self.pinned_point), ("plain", self.plain_point)):
@@ -982,21 +1012,19 @@ class Run:
         if not hasattr(self, "pinned_point"):
             return
         before = {w: disk_used(s, w) for w in self.workers}
+        copies = getattr(self, "point_copies", {})
+        held = {w: self.hosts.allocated(w, paths) if paths is not None else None for w, paths in copies.items()}
         for kind, ident in (("point", self.pinned_point), ("disk", self.pinned_image)):
             ok, answer, _ = s.vx(kind, "unpin", ident, timeout=120)
             s.check(f"the {kind} is unpinned", ok and isinstance(answer, dict) and not answer.get("pinned"),
                     str(answer)[:300])
             if ok and (kind, ident) in self.pinned:
                 self.pinned.remove((kind, ident))
-        time.sleep(SAID_EVERY * 2)
+        self.copies_gone(held)
+        time.sleep(SAID_EVERY)
         fell = [before[w] - after for w in self.workers
                 if (after := disk_used(s, w)) is not None and before[w] is not None]
-        freed = statistics.median(fell) if fell else None
-        s.figure("unpin_freed_mib", mib(freed), "MiB", "higher")
-        size = getattr(self, "copy_bytes", None)
-        s.check("unpin gives the room of the point's memory back", freed is not None and (
-            freed >= size * 0.5 if size else freed > 0),
-            f"the used disk fell by {mib(freed)} MiB (median of {len(fell)}), the copy {mib(size)} MiB")
+        s.figure("unpin_disk_used_fell_mib", mib(statistics.median(fell)) if fell else None, "MiB", "higher")
         machine, _ = started(s, made_disk(s, "copy", self.pinned_image, "--name", "nightly-pin-after-boot"),
                              "--name", "nightly-pin-after", "--on", self.workers[0], *IDLE)
         s.check("the disk still starts a machine once unpinned", True, f"{machine} on {self.workers[0]}")
@@ -1007,6 +1035,41 @@ class Run:
         bad = wrong(s, woken)
         s.check("the point still wakes once unpinned, the pattern right", bad[0] == 0, pattern_said(*bad))
         s.remove("machine", woken)
+
+    def copies_gone(self, held):
+        """The unpin's room: the point's copies of its memory and state, read on each worker that kept them before the
+        unpin, are gone from it, waited for UNPIN_GONE_WAIT seconds at most. The storage server removes them in the
+        same call as it takes the Unpin order (its "ordered" line), saying nothing more unless a removal fails; the
+        wait is for the order to come from the cluster through the worker. A worker's whole used disk is not judged:
+        on a worker that serves other machines it moves for other reasons."""
+        s = self.stage
+        name = "unpin gives the room of the point's copies back on each worker that kept them"
+        unread = [w for w, copies in held.items() if copies is None]
+        kept = {w: copies for w, copies in held.items() if copies}
+        if not held or unread:
+            s.check(name, False, "not read: " + (f"the copies on {', '.join(unread)} are not read" if unread
+                                                 else "no worker's host is reached"))
+            return
+        missing = [w for w, copies in held.items() if not copies]
+        if missing:
+            s.check(name, False, f"no copy of the point was found on {', '.join(missing)} before the unpin")
+            return
+        began, left = time.monotonic(), dict(kept)
+        while left and time.monotonic() - began < UNPIN_GONE_WAIT:
+            for worker in list(left):
+                now = self.hosts.allocated(worker, left[worker])
+                if now == {}:
+                    del left[worker]
+            if left:
+                time.sleep(POLL)
+        gone = time.monotonic() - began
+        freed = [sum(copies.values()) for w, copies in kept.items() if w not in left]
+        s.figure("unpin_freed_mib", mib(statistics.median(freed)) if freed else None, "MiB", "higher")
+        s.figure("unpin_copies_gone_seconds", gone if not left else None, "s", "lower")
+        s.check(name, not left,
+                "; ".join(f"{w}: {len(c)} copies, {mib(sum(c.values()))} MiB, "
+                          + ("still there" if w in left else "gone") for w, c in kept.items())
+                + f" (after {gone:.1f} s)")
 
     def refusals(self):
         s = self.stage
