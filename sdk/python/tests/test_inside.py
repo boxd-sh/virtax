@@ -150,8 +150,8 @@ def test_environment_and_set_env(control: str) -> None:
         machine = running(client)
         placed = client.inside.environment(machine, env={"A": "1", "B": "2"})
         assert placed.id == machine
-        placed = client.inside.set_env(machine, "C", "3")
-        placed = client.inside.set_env(machine, "A", None)
+        placed = client.machine.set_env(machine, "C", "3")
+        placed = client.machine.set_env(machine, "A", None)
         assert placed.inside is not None
         assert sorted(placed.inside.env) == ["B", "C"]
 
@@ -161,12 +161,12 @@ def test_services_add_and_remove(control: str) -> None:
         machine = running(client)
         uses = virtax.UsesService
         placed = client.inside.services(machine, [uses(service="metrics", config={"every": 5})])
-        placed = client.inside.remove_service(machine, "metrics")
+        placed = client.machine.remove_service(machine, "metrics")
         assert placed.inside is not None and list(placed.inside.services) == []
-        placed = client.inside.add_service(machine, uses(service="metrics", config=None))
+        placed = client.machine.add_service(machine, uses(service="metrics", config=None))
         assert placed.inside is not None and [one.service for one in placed.inside.services] == ["metrics"]
         try:
-            client.inside.add_service(machine, uses(service="nothing", config=None))
+            client.machine.add_service(machine, uses(service="nothing", config=None))
         except virtax.Missing as error:
             assert error.failure == virtax.NoSuchGuestService(service="nothing")
         else:

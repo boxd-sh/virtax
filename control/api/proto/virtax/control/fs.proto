@@ -5,7 +5,7 @@ package virtax.control.fs;
 import "google/protobuf/timestamp.proto";
 
 service Fs {
-  rpc Read(ReadRequest) returns (stream Read);
+  rpc Read(ReadRequest) returns (stream .virtax.control.fs.Read);
   rpc Write(stream WriteRequest) returns (Entry);
   rpc Stat(StatRequest) returns (Entry);
   rpc List(ListRequest) returns (stream Entry);
