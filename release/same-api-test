@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# release/same-api on copies of this checkout's API: a copy is the same API; one whose two names written in full are
+# written short again (as releases before had them) is the same; one with a field added, or a field's number changed,
+# is another, and the difference is named. Against v0.1.18 too, when the checkout has that tag.
+set -euo pipefail
+
+repo=$(cd "$(dirname "$0")/.." && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+export UV_PROJECT_ENVIRONMENT="$repo/target/python/venv"
+same_api() {
+    uv run --quiet --frozen --project "$repo/sdk/python" python "$repo/release/same-api" "$@"
+}
+
+copy() {
+    mkdir -p "$work/$1"
+    git -C "$repo" ls-files -z control/api/proto machine/proto cluster/proto | (cd "$repo" && xargs -0 cp --parents -t "$work/$1")
+}
+
+for tree in same short added renumbered; do
+    copy "$tree"
+done
+sed -i 's/returns (\.virtax\.control\.cluster\.Totals);/returns (Totals);/' "$work/short/control/api/proto/virtax/control/cluster.proto"
+grep -q 'returns (Totals);' "$work/short/control/api/proto/virtax/control/cluster.proto"
+sed -i 's/^  Pinned pinned = 14;$/  Pinned pinned = 14;\n  string kept_by_the_test = 99;/' "$work/added/machine/proto/virtax/machine/model.proto"
+sed -i 's/^  Pinned pinned = 14;$/  Pinned pinned = 15;/' "$work/renumbered/machine/proto/virtax/machine/model.proto"
+
+same_api "$repo" "$work/same" >/dev/null || { echo "same-api-test: FAILED: a copy is said to be another API" >&2; exit 1; }
+same_api "$repo" "$work/short" >/dev/null || { echo "same-api-test: FAILED: a name written short is said to be another API" >&2; exit 1; }
+
+if same_api "$repo" "$work/added" >/dev/null 2>"$work/said"; then
+    echo "same-api-test: FAILED: a field added is said to be the same API" >&2
+    exit 1
+fi
+grep -qF "only in $work/added: field .virtax.machine.Disk.kept_by_the_test = 99: LABEL_OPTIONAL TYPE_STRING" "$work/said" || {
+    echo "same-api-test: FAILED: the field added is not named:" >&2
+    cat "$work/said" >&2
+    exit 1
+}
+if same_api "$repo" "$work/renumbered" >/dev/null 2>"$work/said"; then
+    echo "same-api-test: FAILED: a field renumbered is said to be the same API" >&2
+    exit 1
+fi
+grep -qF "field .virtax.machine.Disk.pinned = 15" "$work/said" && grep -qF "field .virtax.machine.Disk.pinned = 14" "$work/said" || {
+    echo "same-api-test: FAILED: the field renumbered is not named both ways:" >&2
+    cat "$work/said" >&2
+    exit 1
+}
+
+if git -C "$repo" rev-parse -q --verify v0.1.18 >/dev/null; then
+    same_api --ref v0.1.18 >/dev/null || { echo "same-api-test: FAILED: v0.1.18 is said to be another API" >&2; exit 1; }
+    against="v0.1.18 the same"
+else
+    against="v0.1.18 not compared: the checkout has no such tag"
+fi
+
+echo "same-api-test: passed: a copy and a copy with names written short are the same API, a field added or renumbered is another and named; $against"

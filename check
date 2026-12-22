@@ -157,6 +157,8 @@ release/assemble-test
     && uv run --frozen mypy && uv run --frozen pytest -q \
     && UV_PROJECT_ENVIRONMENT="$PWD/../../target/python/venv-oldest" \
         uv run --frozen --python "$(sed -n 's/^uv_python=//p' ../../setup)" pytest -q)
+release/same-api-test
+release/python-for-test
 # Every file a published package carries is from a directory under the Apache license by REUSE.toml.
 release/published-files-test
 release/published-files
