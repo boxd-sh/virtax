@@ -46,13 +46,17 @@ HostDns = ByCluster | ByOwner
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Host:
-    """A name in DNS given to a port of a machine."""
+    """A name in DNS given to a port of a machine.
+
+    A word of the API this SDK does not know, as a newer cluster may send, is given as the number it is sent as,
+    in text ("7"); the wire's first value, where the wire names it so, as "unspecified".
+    """
 
     id: HostId
     hostname: HostName
     """The name in DNS the outside reaches the host by; the host's own name, like any thing's, is only what a person
     calls it."""
-    mode: Mode
+    mode: Mode | str
     to: HostTarget | None
     """Where the host sends its connections; nothing when it was made or pointed so, and once the machine it pointed at
     has been removed, until it is pointed at a machine."""

@@ -2087,10 +2087,12 @@ async fn machine(
                 any_refusal,
             )
             .await;
-            refused(
+            // Neither the SDK nor control refuses a service the machine does not have: the call answers.
+            step(
                 "MachineHandle::remove_service",
+                60,
                 call!(m => remove_service("nightly-no-such-service")),
-                any_refusal,
+                |_| None,
             )
             .await;
             step(

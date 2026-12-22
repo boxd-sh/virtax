@@ -124,10 +124,18 @@ class AsyncWire:
         self._opened = False
         self._closed = False
         self._opening = io.lock()
+        self._loop: object = None
 
     async def _open(self) -> None:
         if self._closed:
             raise raised(Closed(), "the client is closed")
+        running = io.loop()
+        if running is not self._loop:
+            self._loop = running
+            self._opening = io.lock()
+            abandoned, self._channels = list(self._channels.values()), {}
+            for channel in abandoned:
+                channel.abandon()
         if self._opened:
             return
         async with self._opening:
@@ -244,8 +252,8 @@ class AsyncWire:
                     await io.sleep(pause)
                     continue
                 failure = self.failed(error)
-                if isinstance(failure.failure, ConnectionLost) and not self._closed:
-                    await self._find_leader()
+                if isinstance(failure.failure, ConnectionLost):
+                    await self.found_again()
                 raise failure from None
 
     async def upload(self, method: Method[Request, Answer], requests: AsyncIterator[Request]) -> Answer:
@@ -319,6 +327,11 @@ class AsyncWire:
             raise raised(TimedOut(), f"the cluster's {method.name.lower()} did not start within {within:g} s")
         return AsyncDuplex(self, call, convert)
 
+    async def found_again(self) -> None:
+        """The leader found again after a connection broke, as a call made again would find it."""
+        if not self._closed:
+            await self._find_leader()
+
     async def close(self) -> None:
         self._closed = True
         channels, self._channels = list(self._channels.values()), {}
@@ -346,7 +359,10 @@ class AsyncStream(Generic[Item]):
             item = await self._streaming.next()
         except io.RpcError as error:
             self._ended = True
-            raise self._wire.failed(error) from None
+            failure = self._wire.failed(error)
+            if isinstance(failure.failure, ConnectionLost):
+                await self._wire.found_again()
+            raise failure from None
         if item is None:
             self._ended = True
             raise StopAsyncIteration

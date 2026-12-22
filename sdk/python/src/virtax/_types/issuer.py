@@ -39,7 +39,11 @@ class AcmeAccount:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Acme:
-    """An ACME certificate authority, such as Let's Encrypt."""
+    """An ACME certificate authority, such as Let's Encrypt.
+
+    A word of the API this SDK does not know, as a newer cluster may send, is given as the number it is sent as,
+    in text ("7"); the wire's first value, where the wire names it so, as "unspecified".
+    """
 
     wire: ClassVar[str] = "acme"
     name: str
@@ -47,7 +51,7 @@ class Acme:
     """The address of the authority's ACME directory."""
     email: str | None
     account: AcmeAccount | None
-    challenges: tuple[Challenge, ...]
+    challenges: tuple[Challenge | str, ...]
     """The ways this issuer may prove a name, one of them or both. With both, each certificate is proven over DNS when
     every name of it lies in a zone that is handed to the cluster, which a wildcard needs, and over HTTP otherwise."""
 

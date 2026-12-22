@@ -15,16 +15,20 @@ EntryType = Literal["file", "directory", "symlink", "other"]
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Entry:
-    """What is at a path inside a machine."""
+    """What is at a path inside a machine.
+
+    A word of the API this SDK does not know, as a newer cluster may send, is given as the number it is sent as,
+    in text ("7"); the wire's first value, where the wire names it so, as "unspecified".
+    """
 
     wire: ClassVar[str] = "entry"
     name: bytes
     """Its name in its directory."""
     path: bytes
     """The path as it was given, or, in a list, the directory's path joined with the name."""
-    type: EntryType
+    type: EntryType | str
     """What the entry itself is: a symlink is a symlink."""
-    target: EntryType | None
+    target: EntryType | str | None
     """What it is after following symlinks; the same as type for anything but a symlink, and none for a symlink that
     leads nowhere or in a circle."""
     size: int

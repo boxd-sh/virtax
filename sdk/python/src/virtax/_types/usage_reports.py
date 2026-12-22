@@ -27,27 +27,38 @@ Because = Literal["not-turned-off", "no-opt-out", "turned-off", "no-cluster-id"]
 @dataclass(frozen=True, slots=True, kw_only=True)
 class NodeSize:
     """One node of the cluster: which kind it is, and how many processors and how much memory its host has, as far as
-    the node has said. Never its name or its address."""
+    the node has said. Never its name or its address.
 
-    kind: Literal["control", "worker", "ingress"]
+    A word of the API this SDK does not know, as a newer cluster may send, is given as the number it is sent as,
+    in text ("7"); the wire's first value, where the wire names it so, as "unspecified".
+    """
+
+    kind: Literal["control", "worker", "ingress"] | str
     cpus: int | None
     memory: int | None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ReportLicenseNone:
-    """No license is installed, or one is and its text is not taken."""
+    """No license is installed, or one is and its text is not taken.
 
-    state: Literal["none", "rejected"]
+    A word of the API this SDK does not know, as a newer cluster may send, is given as the number it is sent as,
+    in text ("7"); the wire's first value, where the wire names it so, as "unspecified".
+    """
+
+    state: Literal["none", "rejected"] | str
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ReportLicenseHeld:
-    state: Literal["valid", "expiring-soon", "grace", "expired"]
+    """A word of the API this SDK does not know, as a newer cluster may send, is given as the number it is sent
+    as, in text ("7"); the wire's first value, where the wire names it so, as "unspecified"."""
+
+    state: Literal["valid", "expiring-soon", "grace", "expired"] | str
     id: LicenseId
     licensee: str
     """The one name a report ever holds, which boxd wrote into the license itself."""
-    features: tuple[Feature, ...]
+    features: tuple[Feature | str, ...]
 
 
 ReportLicense = ReportLicenseNone | ReportLicenseHeld
@@ -95,9 +106,12 @@ class UsageReport:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Reporting:
+    """A word of the API this SDK does not know, as a newer cluster may send, is given as the number it is sent
+    as, in text ("7"); the wire's first value, where the wire names it so, as "unspecified"."""
+
     sent: bool
     """Whether the cluster sends its reports now."""
-    because: Because
+    because: Because | str
     last: datetime | None
     """When the control node that leads last sent a report that the receiver took; not there when it has sent none
     since it began to lead."""

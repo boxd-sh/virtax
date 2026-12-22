@@ -116,10 +116,10 @@ def test_asyncio_cluster(control: str) -> None:
 
 
 def test_following(control: str) -> None:
-    from virtax._sync.cluster import _Following
+    from virtax._sync._following import Following
 
     with virtax.Client(control, proof="vk_test") as client:
-        with _Following(client._wire) as following:
+        with Following(client._wire) as following:
             following.node = "worker-4"
             client.cluster.join(virtax.Learner(kind="worker", name="worker-3", at="10.0.0.13"))
             client.cluster.join(virtax.Learner(kind="worker", name="worker-4", at="10.0.0.14"))
@@ -182,3 +182,24 @@ def test_read_what_the_fake_never_says() -> None:
         case other:
             raise AssertionError(other)
     assert isinstance(read_event(cluster_pb2.Event(at=6)), virtax.UnknownEvent)
+
+
+def test_a_drain_waited_on_ends_when_the_worker_is_undrained_meanwhile() -> None:
+    from virtax._proto.virtax.cluster import cluster_pb2 as cluster_model
+    from virtax._proto.virtax.control import cluster_pb2
+
+    from .fake import serving
+
+    def member(membership: int) -> cluster_model.Member:
+        one = cluster_model.Member(membership=membership)  # type: ignore[arg-type]
+        one.node.worker.name = "worker-1"
+        one.node.worker.at = "10.0.0.1"
+        return one
+
+    with serving() as (fake, at), virtax.Client(at) as client:
+        fake.answer("virtax.control.cluster.Cluster/Drain", member(cluster_model.MEMBERSHIP_DRAINING))
+        draining = cluster_pb2.NodeAnswer(member=member(cluster_model.MEMBERSHIP_DRAINING))
+        undrained = cluster_pb2.NodeAnswer(member=member(cluster_model.MEMBERSHIP_SERVING))
+        fake.answer("virtax.control.cluster.Cluster/Node", draining, undrained)
+        ended = client.cluster.drain("worker-1", wait=True)
+        assert isinstance(ended, virtax.Worker) and ended.membership == "serving"

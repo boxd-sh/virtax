@@ -25,10 +25,14 @@ class Held:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Range:
-    """A range of outside addresses as the cluster knows it, as the common configuration has it."""
+    """A range of outside addresses as the cluster knows it, as the common configuration has it.
+
+    A word of the API this SDK does not know, as a newer cluster may send, is given as the number it is sent as,
+    in text ("7"); the wire's first value, where the wire names it so, as "unspecified".
+    """
 
     name: str
-    use: RangeUse
+    use: RangeUse | str
     blocks: tuple[AddressBlock, ...]
     only: tuple[PortRange, ...]
     """In a range for ports: the spans of ports that are given out on its addresses, and no others; every port when

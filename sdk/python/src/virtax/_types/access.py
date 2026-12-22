@@ -82,8 +82,11 @@ class PairingAnswer:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class MeAnswer:
+    """A word of the API this SDK does not know, as a newer cluster may send, is given as the number it is sent
+    as, in text ("7"); the wire's first value, where the wire names it so, as "unspecified"."""
+
     person: Person
-    with_: Literal["session"] | KeyId
+    with_: Literal["session"] | KeyId | str
     """What proved it: a session, or the API key of this id."""
 
 

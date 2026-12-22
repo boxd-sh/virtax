@@ -5,19 +5,15 @@ from __future__ import annotations
 from virtax import _given
 from virtax._common import ref
 from virtax._convert import decode, encode
-from virtax._failures import Unavailable
 from virtax._ids import MachineId, NodeName
-from virtax._io import aio as io
 from virtax._proto.virtax.cluster import cluster_pb2 as model_pb2
 from virtax._proto.virtax.control import cluster_pb2
 from virtax._types.cluster import (
     Applies,
-    Changed,
     Control,
     Event,
     Ingress,
     Learner,
-    MachineMoved,
     Member,
     Node,
     NodesAnswer,
@@ -32,6 +28,7 @@ from virtax._types.cluster import (
     read_nodes,
 )
 
+from ._following import READ_EVERY, AsyncFollowing
 from ._wire import AsyncStream, AsyncWire, Method
 
 _CLUSTER = "virtax.control.cluster.Cluster"
@@ -52,11 +49,6 @@ TOTALS = Method(_CLUSTER, "Totals", cluster_pb2.TotalsRequest, cluster_pb2.Total
 NodeRef = Control | Worker | Ingress | str
 """A node, as the SDK gave it or by its name."""
 
-FOLLOWED_WITHIN = 10.0
-"""How long the events a wait follows are given to start before the wait fails, TimedOut, having asked nothing."""
-FOLLOWED_AGAIN = 0.25
-"""The pause before events that ended or broke under a wait are followed again."""
-
 
 def node_name(node: NodeRef, field: str) -> str:
     """The name of NODE, given as its name or as the node itself as the SDK gave it."""
@@ -66,87 +58,6 @@ def node_name(node: NodeRef, field: str) -> str:
     if not isinstance(found, str):
         raise TypeError(f"{field} must be a node's name or a node the SDK gave, not {node!r}")
     return found
-
-
-class _AsyncFollowing:
-    """The cluster's events about one machine or one node, followed for a wait from before it asks anything.
-
-    `open` starts the first stream, which has to start within ten seconds or the wait fails, TimedOut, having asked
-    nothing. `next` gives the next event about the thing; when the stream ends or breaks it is followed again, after
-    the last event seen, and `next` gives None: what happened in between may not all be told, so the thing is to be
-    read again. A thing whose id is known only once it is made is given afterwards, as `machine`."""
-
-    def __init__(self, wire: AsyncWire, *, machine: str | None = None, node: str | None = None) -> None:
-        self._wire = wire
-        self.machine = machine
-        self.node = node
-        self.last: int | None = None
-        self._events: AsyncStream[Event] | None = None
-        self._asked: tuple[str | None, str | None] = (None, None)
-
-    async def _follow(self) -> AsyncStream[Event]:
-        request = cluster_pb2.EventsRequest(follow=True)
-        if self.last is not None:
-            request.after = self.last
-        if self.machine is not None:
-            request.machine = self.machine
-        if self.node is not None:
-            request.node = self.node
-        events = await self._wire.stream(EVENTS, request, read_event, within=FOLLOWED_WITHIN)
-        self._asked = (self.machine, self.node)
-        return events
-
-    async def open(self) -> None:
-        self._events = await self._follow()
-
-    def _about(self, event: Event) -> bool:
-        if (self.machine, self.node) == self._asked:
-            return True
-        if self.machine is not None:
-            told = getattr(event, "machine", None) or getattr(event, "of", None)
-            if isinstance(event, Changed):
-                told = event.id if event.of == "machine" else None
-            if told != self.machine:
-                return False
-        if self.node is not None:
-            if isinstance(event, MachineMoved):
-                return self.node in (event.from_, event.to)
-            told = event.id if isinstance(event, Changed) and event.of == "node" else getattr(event, "node", None)
-            if told != self.node:
-                return False
-        return True
-
-    async def next(self) -> Event | None:
-        """The next event about the thing, or None once its events have been followed again."""
-        while True:
-            if self._events is None:
-                await io.sleep(FOLLOWED_AGAIN)
-                try:
-                    self._events = await self._follow()
-                except Unavailable:
-                    continue
-                return None
-            try:
-                event = await self._events.__anext__()
-            except (StopAsyncIteration, Unavailable):
-                await self._events.aclose()
-                self._events = None
-                continue
-            self.last = event.at
-            if self._about(event):
-                return event
-
-    async def aclose(self) -> None:
-        if self._events is not None:
-            await self._events.aclose()
-            self._events = None
-
-    async def __aenter__(self) -> _AsyncFollowing:
-        await self.open()
-        return self
-
-    async def __aexit__(self, *_: object) -> None:
-        await self.aclose()
 
 
 class AsyncCluster:
@@ -184,19 +95,21 @@ class AsyncCluster:
         A machine that no other worker covers stays where it is, running, and says why in its waiting; the worker
         stays draining until such machines are stopped, removed or moved.
 
-        Given `wait=True` it answers once the worker is drained, with the worker as it is then: it follows the
-        node's events from before the call is made and reads the node at each, with no time limit of its own; giving
-        the wait up gives up only the wait, never the drain."""
+        Given `wait=True` it answers once the worker is drained, with the worker as it is then; or, when someone has
+        meanwhile undrained it, with the worker serving again, as a wait on a machine ends when someone has asked for
+        something else of it. It follows the node's events from before the call is made and reads the node at each,
+        and every three seconds beside them, with no time limit of its own; giving the wait up gives up only the wait,
+        never the drain."""
         request = cluster_pb2.DrainRequest(node=node_name(node, "node"))
         if not wait:
             return read_member(await self._wire.unary(DRAIN, request))
-        async with _AsyncFollowing(self._wire, node=request.node) as following:
+        async with AsyncFollowing(self._wire, node=request.node) as following:
             await self._wire.unary(DRAIN, request)
-            now = await self.node(request.node)
-            while not (isinstance(now, Worker) and now.membership == "drained"):
-                await following.next()
-                now = await self.node(request.node)
-            return now
+            while True:
+                now = await self._member(request.node)
+                if not isinstance(now, Worker) or now.membership in ("drained", "serving"):
+                    return now
+                await following.next(READ_EVERY)
 
     async def exclude(self, node: NodeRef) -> Member:
         """Proposes that placement no longer picks the worker for a machine, whether new, waking or moving; the
@@ -220,6 +133,11 @@ class AsyncCluster:
         """The control nodes and every member, as this node's repository has them, and which control node leads
         now."""
         return read_nodes(await self._wire.unary(NODES, cluster_pb2.NodesRequest()))
+
+    async def _member(self, node: str) -> Member:
+        """The member NODE names, as a drain reads it: a control node it cannot be, Drain having refused one."""
+        answer = await self._wire.unary(NODE, cluster_pb2.NodeRequest(node=node))
+        return read_member(answer.member)
 
     async def node(self, node: NodeRef) -> Node:
         """One node, a control node or a member."""

@@ -19,13 +19,17 @@ through the control API."""
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class DnsRecord:
-    """One record of a zone."""
+    """One record of a zone.
+
+    A word of the API this SDK does not know, as a newer cluster may send, is given as the number it is sent as,
+    in text ("7"); the wire's first value, where the wire names it so, as "unspecified".
+    """
 
     name: str
-    kind: RecordKind
+    kind: RecordKind | str
     values: tuple[str, ...]
     ttl: timedelta = field(metadata={"unit": "seconds"})
-    by: RecordBy
+    by: RecordBy | str
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

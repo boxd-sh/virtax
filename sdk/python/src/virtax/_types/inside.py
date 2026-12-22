@@ -55,10 +55,14 @@ SignalName = Literal["int", "term", "kill", "hup"]
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Signal:
-    """A signal sent to the command."""
+    """A signal sent to the command.
+
+    A word of the API this SDK does not know, as a newer cluster may send, is given as the number it is sent as,
+    in text ("7"); the wire's first value, where the wire names it so, as "unspecified".
+    """
 
     wire: ClassVar[str] = "signal"
-    signal: SignalName
+    signal: SignalName | str
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -112,8 +116,12 @@ Written = Output | Errors | Exited | Signalled | Taken
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Line:
-    """A line the machine's command wrote."""
+    """A line the machine's command wrote.
+
+    A word of the API this SDK does not know, as a newer cluster may send, is given as the number it is sent as,
+    in text ("7"); the wire's first value, where the wire names it so, as "unspecified".
+    """
 
     at: datetime
-    stream: Literal["output", "errors"]
+    stream: Literal["output", "errors"] | str
     line: str
