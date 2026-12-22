@@ -5,6 +5,8 @@ mod disk;
 mod engine;
 mod extents;
 mod format;
+#[cfg(feature = "testing")]
+pub use format::{BLOCK, SegmentHeader, SegmentKind};
 mod import;
 mod layer;
 mod memory;

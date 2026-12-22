@@ -51,6 +51,7 @@ telemetry = ["dep:opentelemetry", "virtax-program/otel"]
 counted = []
 from-rest = []
 keeper-rig = []
+rules-at = []
 rules-five = []
 
 [lints]

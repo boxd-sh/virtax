@@ -215,6 +215,9 @@ pub struct Proposer {
     shared: Option<Arc<crate::raft::Shared>>,
     /// One founding raise at a time.
     founding: tokio::sync::Mutex<()>,
+    /// The newest rules this node's build applies: what its founding raise
+    /// raises a new cluster to.
+    applies: crate::proto::Applies,
     heard: Arc<crate::heard::Heard>,
     up: Vec<(u64, Up)>,
     lane: Lane,
@@ -256,6 +259,7 @@ impl Proposer {
         raft: Option<Raft>,
         shared: Option<Arc<crate::raft::Shared>>,
         heard: Arc<crate::heard::Heard>,
+        applies: crate::proto::Applies,
     ) -> Result<Self, virtax_program::Error> {
         let up = common
             .controls
@@ -279,6 +283,7 @@ impl Proposer {
             raft,
             shared,
             founding: tokio::sync::Mutex::new(()),
+            applies,
             heard,
             up,
             lane: Lane::default(),
@@ -315,7 +320,7 @@ impl Proposer {
     async fn founded(&self, from: &str, change: &Change) -> Result<(), NotProposed> {
         if matches!(
             &change.change,
-            Some(crate::proto::change::Change::RaiseRules(raise)) if raise.to == crate::APPLIES.to
+            Some(crate::proto::change::Change::RaiseRules(raise)) if raise.to == self.applies.to
         ) {
             return Ok(());
         }
@@ -334,12 +339,12 @@ impl Proposer {
         let raise = Change {
             change: Some(crate::proto::change::Change::RaiseRules(
                 crate::proto::RaiseRules {
-                    to: crate::APPLIES.to,
+                    to: self.applies.to,
                 },
             )),
         };
         tracing::info!(
-            to = crate::APPLIES.to,
+            to = self.applies.to,
             "a new cluster is raised to the newest rules this build applies, by its first change"
         );
         self.propose_from_traced(from, raise, None).await.map(drop)

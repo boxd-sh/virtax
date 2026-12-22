@@ -6239,6 +6239,7 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
+ "vhost",
  "virtax-cluster",
  "virtax-fabric",
  "virtax-fabric-maps",
@@ -6250,6 +6251,8 @@ dependencies = [
  "virtax-program",
  "virtax-storage",
  "virtax-vmm",
+ "vm-memory",
+ "vmm-sys-util",
 ]
 
 [[package]]

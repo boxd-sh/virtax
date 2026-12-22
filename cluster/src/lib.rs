@@ -188,6 +188,7 @@ impl Cluster {
             None,
             None,
             Arc::clone(&heard),
+            APPLIES,
         )?;
         let repository = Arc::new(Repository::new(None, node.name().as_str()));
         Ok(Self {
@@ -214,9 +215,36 @@ impl Cluster {
     }
 
     pub async fn start(node: Node, common: Common, keep: &Path) -> Result<Self, Unstarted> {
+        Self::started(node, common, keep, APPLIES).await
+    }
+
+    /// `start`, as a node of a build that applies `applies` would: a new
+    /// cluster it founds is raised to `applies.to`, and it applies nothing
+    /// past it. For the tests that run a cluster through a raise.
+    #[cfg(feature = "rules-at")]
+    pub async fn start_applying(
+        node: Node,
+        common: Common,
+        keep: &Path,
+        applies: proto::Applies,
+    ) -> Result<Self, Unstarted> {
+        Self::started(node, common, keep, applies).await
+    }
+
+    async fn started(
+        node: Node,
+        common: Common,
+        keep: &Path,
+        applies: proto::Applies,
+    ) -> Result<Self, Unstarted> {
         let proof = NodeProof::new(common.node_key.as_ref());
-        let (raft, shared) =
-            raft::start(node.name(), keep, raft::Network::new(proof.clone())).await?;
+        let (raft, shared) = raft::start_applying(
+            node.name(),
+            keep,
+            raft::Network::new(proof.clone()),
+            applies,
+        )
+        .await?;
         if let Node::Control(_) = node
             && let Some(why) = shared.held()
         {
@@ -241,6 +269,7 @@ impl Cluster {
             Some(raft.clone()),
             Some(Arc::clone(&shared)),
             Arc::clone(&heard),
+            applies,
         )?;
         let repository = Arc::new(Repository::new(Some(shared), node.name().as_str()));
         let raft_metrics = raft::metrics::observe(&raft, &common.controls, Arc::clone(&repository));
