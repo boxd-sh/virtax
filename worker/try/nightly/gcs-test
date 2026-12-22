@@ -1,0 +1,98 @@
+#!/bin/bash
+# Tests worker/try/nightly/gcs on this computer, against no host, with a stand-in for hosts-proof (HOSTS_PROOF): the
+# runner's file (--gcp, aws.py's shape with "cloud": "gcp") read, and refused when it is not Google's, has no control
+# with a second address, no two x86-64 workers or no bucket; a build that does not know store = "gcs" skipping the
+# stage in words with nothing made; the proof judged, its figures said as zonal_*; a run that outlasts the budget
+# stopped and the hosts taken down; --cleanup taking them down; --aws taking the same file.
+#
+#   worker/try/nightly/gcs-test
+set -uo pipefail
+stage=$(cd "$(dirname "$0")" && pwd)/gcs
+here=$(mktemp -d)
+trap 'rm -rf "$here"' EXIT
+bad=0
+check() { if eval "$2"; then echo "ok: $1"; else echo "FAILED: $1"; bad=$((bad + 1)); fi; }
+
+touch "$here/key"
+bucket='{"bucket": "nightly-test-zonal", "prefix": "run-test/", "size": "1TiB"}'
+file() {
+    cat <<FILE
+{"stage": "gcs", "run": "test", "cloud": "${1:-gcp}", "project": "example-project", "zone": "europe-west4-a",
+ "hosts": [{"role": "control", "public": "203.0.113.10", "private": "10.0.0.10", ${2:-"\"second\": \"10.0.0.11\","} "arch": "amd64", "type": "e2-standard-4"},
+           {"role": "worker-0", "public": "203.0.113.21", "private": "10.0.0.21", "arch": "amd64", "type": "n2-standard-8"},
+           {"role": "worker-1", "public": "203.0.113.22", "private": "10.0.0.22", "arch": "${3:-amd64}", "type": "n2-standard-8"}],
+ "ssh": {"user": "ubuntu", "key": "$here/key"}, "bucket": ${4:-$bucket},
+ "release": {"version": "0.0.0-test", "url": "https://releases.example.org"}}
+FILE
+}
+file >"$here/gcp.json"
+file aws >"$here/aws.json"
+file gcp " " >"$here/nosecond.json"
+file gcp '"second": "10.0.0.11",' arm64 >"$here/arm.json"
+file gcp '"second": "10.0.0.11",' amd64 '{"bucket": "b"}' >"$here/nobucket.json"
+cat >"$here/stand-in" <<'TOOL'
+#!/bin/sh
+d=$(dirname "$0")
+if [ "$1" = down ]; then echo "$*" >>"$d/downs"; exit 0; fi
+cp "$2" "$d/given.env"
+echo "$*" >>"$d/calls"
+if [ "$3" = --dry-run ]; then
+    [ -n "${REFUSE:-}" ] && echo '19:00:00 refused: this release'"'"'s virtax-install does not take the cluster file: failed to parse TOML: data did not match any variant'
+    echo "PASS (dry run: nothing was proved)"; exit 0
+fi
+if [ -n "${HANG:-}" ]; then echo "09:00:00 ok: the release is served"; exec sleep 600; fi
+cat <<LINES
+09:00:01 ok: the pool is the zonal bucket (volume data)
+09:00:02 ok: a machine does not reach the hosts' metadata server at 169.254.169.254
+figure: up_seconds 120
+figure: cold_boot_ms 2100
+figure: stop_start_ms 4100
+figure: wake_ms_a_running_machine 790
+figure: write_1gib_ms 9000
+figure: read_1gib_ms 6000
+figure: move_1_ms 900
+figure: move_2_ms 850
+figure: rewrite_1gib_small_disk_ms 30000
+figure: storage_kills_survived 3
+figure: writes_synced 4321
+09:00:03 FAILED: the disk's file differs after the move (2 of 2)
+FAIL (1)
+LINES
+TOOL
+chmod +x "$here/stand-in"
+run() { HOSTS_PROOF=$here/stand-in "$stage" --out "$here/$2" --budget "$3" --run "$2" --gcp "$1" >"$here/$2.log" 2>&1; }
+
+run "$here/gcp.json" one 600
+result=$here/one/result.json
+check "the hosts become hosts-proof's file, the control with its alias" "grep -q '^PROOF_HOST_CONTROL=.203.0.113.10 10.0.0.10 - 10.0.0.11.$' '$here/given.env' && grep -q '^PROOF_HOST_W1=.203.0.113.21 10.0.0.21 -.$' '$here/given.env' && grep -q '^PROOF_HOST_W2=.203.0.113.22 10.0.0.22 -.$' '$here/given.env'"
+check "the bucket is the zonal pool's: bucket, prefix and size, no endpoint" "grep -q '^PROOF_GCS_BUCKET=nightly-test-zonal$' '$here/given.env' && grep -q '^PROOF_GCS_PREFIX=run-test/$' '$here/given.env' && grep -q '^PROOF_GCS_SIZE=1TiB$' '$here/given.env' && ! grep -q ENDPOINT '$here/given.env'"
+check "the build is asked first (a dry run), then the proof" "[ \"\$(awk '{print \$1 (\$3 ? \" \" \$3 : \"\")}' '$here/calls' | tr '\n' ';')\" = 'gcs --dry-run;gcs;' ]"
+check "an ok line is a passed check, a FAILED one a failed check" "jq -e '.checks[] | select(.name == \"the pool is the zonal bucket (volume data)\" and .ok)' '$result' >/dev/null && jq -e '.checks[] | select(.name == \"the disk'\"'\"'s file differs after the move (# of #)\" and (.ok | not))' '$result' >/dev/null"
+check "the figures are said as zonal_*" "[ \"\$(jq -r '.figures | keys | join(\" \")' '$result')\" = 'zonal_cold_boot_ms zonal_move_1_ms zonal_move_2_ms zonal_read_1gib_ms zonal_rewrite_1gib_small_disk_ms zonal_stop_start_ms zonal_storage_kills_survived zonal_up_seconds zonal_wake_ms zonal_write_1gib_ms zonal_writes_synced' ] && [ \"\$(jq -r .figures.zonal_rewrite_1gib_small_disk_ms.value '$result')\" = 30000 ]"
+check "FAIL from hosts-proof fails the stage" "[ \"\$(jq -r .status '$result')\" = fail ]"
+
+rm -f "$here/calls"
+REFUSE=1 run "$here/gcp.json" two 600
+check "a build that does not know store = gcs skips the stage in words, and nothing is made" "[ \"\$(jq -r .status '$here/two/result.json')\" = pass ] && jq -e '.skipped | test(\"does not know store = .gcs.: this release.s virtax-install does not take the cluster file\")' '$here/two/result.json' >/dev/null && grep -q 'Skipped: this build does not know store' '$here/two/result.json' && [ \"\$(wc -l < '$here/calls')\" = 1 ]"
+
+run "$here/aws.json" three 600
+check "a file that is not Google's is refused" "jq -e '.checks[] | select(.name == \"the stage ran\" and (.ok | not) and (.detail | test(\"not for Google Cloud\")))' '$here/three/result.json' >/dev/null"
+run "$here/nosecond.json" four 600
+check "a control with no second address is refused" "jq -e '.checks[] | select(.name == \"the stage ran\" and (.ok | not) and (.detail | test(\"second address\")))' '$here/four/result.json' >/dev/null"
+run "$here/arm.json" five 600
+check "a worker that is not x86-64 is refused" "jq -e '.checks[] | select(.name == \"the stage ran\" and (.ok | not) and (.detail | test(\"two x86-64 workers\")))' '$here/five/result.json' >/dev/null"
+run "$here/nobucket.json" six 600
+check "a bucket without prefix and size is refused" "jq -e '.checks[] | select(.name == \"the stage ran\" and (.ok | not) and (.detail | test(\"bucket, a prefix and a size\")))' '$here/six/result.json' >/dev/null"
+
+rm -f "$here/downs"
+HANG=1 run "$here/gcp.json" seven 70
+check "a run past the budget is stopped" "jq -e '.checks[] | select(.name == \"hosts-proof gcs ended within the stage'\"'\"'s budget\" and (.ok | not))' '$here/seven/result.json' >/dev/null"
+check "then the hosts are taken down" "grep -q 'down .*seven/proof.env CONTROL W1 W2' '$here/downs'"
+
+rm -f "$here/downs"
+HOSTS_PROOF=$here/stand-in TMPDIR=$here "$stage" --cleanup --run eight --gcp "$here/gcp.json" >/dev/null 2>&1
+check "--cleanup takes the hosts down" "grep -q 'down .*nightly-gcs-eight/proof.env CONTROL W1 W2' '$here/downs'"
+HOSTS_PROOF=$here/stand-in "$stage" --out "$here/nine" --budget 600 --run nine --aws "$here/gcp.json" >/dev/null 2>&1
+check "--aws takes the same file" "jq -e '.figures.zonal_up_seconds.value == 120' '$here/nine/result.json' >/dev/null"
+
+if [ $bad -eq 0 ]; then echo PASS; else echo "FAIL ($bad)"; exit 1; fi

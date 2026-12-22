@@ -265,6 +265,23 @@ nguid = "00000000-0000-4000-8000-0000000000aa"
 # [cluster.worker.storage.pools.local-dev]
 # file = "/var/lib/virtax/pool.img"
 # size = "64GiB"
+# Example pool in a bucket of an S3-compatible store (no target needed; the key is
+# left out where each host has credentials of its own from the store):
+# [cluster.worker.storage.pools.data]
+# store = "s3"
+# endpoint = "https://s3express-euc1-az1.eu-central-1.amazonaws.com"
+# bucket = "pool--euc1-az1--x-s3"
+# prefix = "cluster-a/data"
+# region = "eu-central-1"
+# size = "2TiB"
+# Example pool in a zonal bucket of Google Cloud Storage, in the workers' own zone:
+# nothing of an endpoint, a region or a key; each host is answered under its own
+# service account, whose access scopes must let it write to storage:
+# [cluster.worker.storage.pools.data]
+# store = "gcs"
+# bucket = "pool-europe-west4-a"
+# prefix = "cluster-a/data"
+# size = "2TiB"
 
 # -----------------------------------------------------------------------------
 # Control plane nodes: 1 (dev/small), 3 (keeps working with one down) or 5 (two down)

@@ -18,13 +18,16 @@ futures-util = { version = "0.3", default-features = false, features = ["alloc"]
 rustls.workspace = true
 rustls-platform-verifier = "0.7"
 thiserror.workspace = true
-tokio = { workspace = true, features = ["net", "time", "sync", "rt", "rt-multi-thread", "macros", "io-util", "io-std", "process"] }
+tokio = { workspace = true, features = ["net", "time", "sync", "rt", "rt-multi-thread", "macros", "io-util", "io-std", "process", "signal"] }
 tokio-rustls.workspace = true
 tracing.workspace = true
 crc32c.workspace = true
 sha2.workspace = true
 virtax-bucket = { path = ".." }
 virtax-bucket-store = { path = "../store" }
+prost.workspace = true
+prost-types.workspace = true
+tonic = { version = "0.14", default-features = false, features = ["channel", "codegen"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
@@ -36,6 +39,10 @@ path = "src/bin/bench.rs"
 [[bin]]
 name = "bucket-real"
 path = "src/bin/real.rs"
+
+[[bin]]
+name = "bucket-zonal-trials"
+path = "src/bin/zonal_trials.rs"
 
 [lints]
 workspace = true
