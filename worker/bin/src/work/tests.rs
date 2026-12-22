@@ -1231,6 +1231,7 @@ impl Vmm for FakeVmm {
         &self,
         request: Request<vmm::HoldRequest>,
     ) -> Result<Response<vmm::Spare>, Status> {
+        self.6.gate.pass(overtaken::Step::Hold).await;
         let taps = request.into_inner().taps;
         if taps
             .iter()
@@ -2065,6 +2066,9 @@ struct Here {
     keeping_fails: bool,
     keeping_nothing: bool,
     saving_fails: bool,
+    /// Every Bring is answered as failed, as a storage server that cannot
+    /// read the layer from the pool answers it.
+    bring_refused: bool,
     freezing_fails: bool,
     refused_freezes: usize,
     refused_keeps: usize,
@@ -2544,6 +2548,16 @@ impl FakeStorage {
                 }))]
             }
             O::Save(save) => vec![whole(wire::any_layer::Kind::Memory(save.layer))],
+            O::Bring(bring) if self.here.lock().unwrap().bring_refused => {
+                vec![told(wire::told::Told::Failed(wire::TellFailed {
+                    order: Some(wire::Ordered {
+                        order: Some(O::Bring(bring)),
+                        trace: None,
+                    }),
+                    why: String::from("the layer cannot be read from the pool"),
+                    ..Default::default()
+                }))]
+            }
             O::Bring(bring) => {
                 self.here
                     .lock()
