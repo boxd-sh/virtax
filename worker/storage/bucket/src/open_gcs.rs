@@ -72,16 +72,6 @@ impl Reach {
     }
 }
 
-/// What the storage server says at each start of a pool volume on a zonal
-/// bucket of Google Cloud Storage: not one of the stores measured yet.
-#[must_use]
-pub fn gcs_at_risk(source: &GcsSource) -> String {
-    format!(
-        "the bucket pool volume's store, the zonal bucket {} of Google Cloud Storage, is not one of the stores measured: it passed the probe and is served at its operator's own risk",
-        source.bucket
-    )
-}
-
 /// A zonal pool volume's prefix as its keys begin: without its trailing
 /// slashes.
 ///
@@ -187,7 +177,6 @@ pub fn open_gcs_at(source: &GcsSource, segment: u64, reach: &Reach) -> Result<Bu
         "the pool volume's layout: {}",
         crate::LAYOUT_LINE.trim_end()
     );
-    tracing::warn!(bucket = source.bucket, "{}", gcs_at_risk(source));
     let mut settings = Settings::new(prefix.to_owned(), source.size, segment);
     settings.conditional = probed.conditional;
     Ok(BucketPool::new(Arc::new(zonal), settings))

@@ -129,6 +129,45 @@ fn a_zonal_pool_volume_opens_and_serves() {
     assert_eq!(rig.stand_in.violations(), Vec::<String>::new());
 }
 
+/// A zonal bucket is one of the stores measured: its open says its layout
+/// and nothing of an operator's own risk. The lines are caught by a subscriber
+/// set for the whole binary, each thread's into its own buffer: one set for
+/// this thread alone may find a line's interest already settled as never by
+/// another test.
+#[test]
+fn a_zonal_pool_volume_s_open_says_it_is_no_store_at_risk() {
+    thread_local! {
+        static SAID: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    struct Said;
+    impl std::io::Write for Said {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            SAID.with_borrow_mut(|said| said.extend_from_slice(bytes));
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    tracing::subscriber::set_global_default(
+        tracing_subscriber::fmt()
+            .with_writer(|| Said)
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .finish(),
+    )
+    .expect("this test alone sets the binary's subscriber");
+    let rig = rig();
+    SAID.with_borrow_mut(Vec::clear);
+    open_gcs_at(&rig.source(), SEGMENT, &rig.reach()).expect("opened");
+    let said = String::from_utf8(SAID.with_borrow(Clone::clone)).expect("text");
+    assert!(said.contains("the pool volume's layout"), "{said}");
+    assert!(
+        !said.contains("own risk") && !said.contains(" WARN "),
+        "{said}"
+    );
+}
+
 /// A bucket that is not zonal is refused, saying what it is and what a pool
 /// volume needs.
 #[test]
