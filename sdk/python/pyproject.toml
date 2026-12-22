@@ -47,8 +47,15 @@ dev = [
 [tool.uv]
 required-version = ">=0.13"
 
+# Every tool's cache goes to the repository's target/python (pytest's is off), never into the source tree: a cache directory holds an
+# ignore file of its own with a wildcard, which the cluster's source walks refuse (cluster/src/state/tests.rs). This
+# holds for a person running ruff, mypy or pytest by hand in sdk/python too. The environment `uv run` makes here by
+# hand, sdk/python/.venv, is named in the repository's .gitignore, and the walks do not go into it; check, generate
+# and release/build-python-sdk make theirs under target/python instead.
+
 [tool.ruff]
 line-length = 120
+cache-dir = "../../target/python/ruff"
 target-version = "py310"
 extend-exclude = ["src/virtax/_proto"]
 
@@ -57,6 +64,7 @@ select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF"]
 
 [tool.mypy]
 strict = true
+cache_dir = "../../target/python/mypy"
 python_version = "3.10"
 files = ["src/virtax", "tests"]
 exclude = ["src/virtax/_proto/"]
@@ -67,3 +75,4 @@ follow_imports = "silent"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+addopts = "-p no:cacheprovider"

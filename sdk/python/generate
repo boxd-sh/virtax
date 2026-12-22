@@ -15,6 +15,10 @@ if [ "${1:-}" = --sources ]; then
     exit 0
 fi
 
+# The environment the tools run in, outside the source tree (see pyproject.toml), unless the caller names another.
+UV_PROJECT_ENVIRONMENT=${UV_PROJECT_ENVIRONMENT:-$(cd "$repository" && pwd)/target/python/venv}
+export UV_PROJECT_ENVIRONMENT
+
 files=$(python3 tools/protos.py $(for root in $roots; do printf '%s ' "$repository/$root"; done))
 out=src/virtax/_proto
 rm -rf "$out"
