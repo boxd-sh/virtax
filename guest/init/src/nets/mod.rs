@@ -156,6 +156,10 @@ pub struct Known {
     /// The machine's first net: everything goes through it that no later net
     /// is the way to. It stays the first while the machine has it.
     first: Option<String>,
+    /// The masters of the nets whose interfaces the machine made ports of
+    /// its own: init's routes for such a net go out through its master,
+    /// which outlives the port, so they are dropped when the net goes.
+    masters: BTreeMap<String, u32>,
     drivers: &'static [&'static str],
     patience: Duration,
 }
@@ -166,6 +170,7 @@ impl Default for Known {
             interfaces: BTreeMap::new(),
             set: BTreeMap::new(),
             first: None,
+            masters: BTreeMap::new(),
             drivers: OURS,
             patience: PATIENCE,
         }
@@ -325,6 +330,34 @@ fn route(netlink: &mut Netlink, net: &Wanted, out: u32, way: Way) -> io::Result<
     Ok(())
 }
 
+/// Drops the routes init made for a net whose interface `index` was a port of
+/// `master`: those of its table, and its blocks in the main table, out
+/// through the master. The master outlives the port, so the kernel keeps
+/// them when the port goes.
+fn through_master_dropped(
+    netlink: &mut Netlink,
+    index: u32,
+    master: u32,
+    was: Option<&Wanted>,
+) -> io::Result<()> {
+    let table = Table::Own(table_of(index));
+    for present in netlink.routes(table)? {
+        if present.by_init {
+            match netlink.drop_route(table, present.to, master) {
+                Err(error) if error.raw_os_error() == Some(libc::ENODEV) => return Ok(()),
+                done => done?,
+            }
+        }
+    }
+    for route in was.map(|net| net.routes.as_slice()).unwrap_or_default() {
+        match netlink.drop_route(Table::Main, *route, master) {
+            Err(error) if error.raw_os_error() == Some(libc::ENODEV) => return Ok(()),
+            done => done?,
+        }
+    }
+    Ok(())
+}
+
 /// Whether init may put its route to `to` where `present` are: when there is
 /// none there, or the one there is init's. A route the machine made is left
 /// as it is.
@@ -451,10 +484,18 @@ impl Known {
             if self.first.as_ref() == Some(&net) {
                 self.first = None;
             }
-            self.set.remove(&net);
+            let was = self.set.remove(&net);
             let Some(index) = self.interfaces.remove(&net) else {
                 continue;
             };
+            if let Some(master) = self.masters.remove(&net) {
+                through_master_dropped(&mut netlink, index, master, was.as_ref()).map_err(
+                    |error| Unset::Io {
+                        net: net.clone(),
+                        error,
+                    },
+                )?;
+            }
             let forgotten = (|| {
                 for (address, prefix) in netlink.addresses(index)? {
                     netlink.forget(index, address, prefix)?;
@@ -531,8 +572,29 @@ impl Known {
                 .iter()
                 .find(|link| link.index == interface.index)
                 .and_then(|link| link.master);
+            if let Some(before) = self
+                .masters
+                .get(&net.net)
+                .copied()
+                .filter(|before| Some(*before) != master)
+            {
+                // A port let go since, or given another master: what init
+                // routed through the master before goes, and is set anew.
+                through_master_dropped(
+                    &mut netlink,
+                    interface.index,
+                    before,
+                    self.set.get(&net.net),
+                )
+                .map_err(|error| Unset::Io {
+                    net: net.net.clone(),
+                    error,
+                })?;
+                self.masters.remove(&net.net);
+            }
             if let Some(master) = master {
                 tracing::info!(net = %net.net, interface = %interface.name, master, "the net's interface is a port of the machine's own; init leaves it as the machine set it");
+                self.masters.insert(net.net.clone(), master);
                 if let Way::Later(table) = way {
                     route(&mut netlink, &net, master, way).map_err(|error| Unset::Io {
                         net: net.net.clone(),
@@ -1600,6 +1662,69 @@ mod tests {
         assert!(
             passes_inside_a_namespace_of_its_own(
                 "nets::tests::inside_a_net_s_device_the_machine_made_a_port_is_left_as_it_set_it"
+            ),
+            "the test failed inside a namespace of its own"
+        );
+    }
+
+    /// A later net whose device the machine made a port of its own bridge is
+    /// taken away: its device goes, the bridge stays, and none of init's
+    /// routes for the net is left going out through the bridge, neither in
+    /// its table nor to its blocks in the main table.
+    #[test]
+    #[ignore = "run inside a net namespace of its own by a_port_s_net_taken_away_leaves_no_route_of_init_s_through_its_master_in_a_namespace_of_its_own"]
+    fn inside_a_port_s_net_taken_away_leaves_no_route_of_init_s_through_its_master() {
+        tap("vxm", "10.64.0.2");
+        tap("vxs", "10.64.1.2");
+        let mut known = the_machine_s_nets(Duration::from_secs(10));
+        known
+            .set(&[main_net(), side_net()])
+            .expect("the nets are set");
+        ip("link add brs type bridge");
+        ip("link set vxs master brs");
+        ip("addr del 10.64.1.2/32 dev vxs");
+        ip("addr add 10.64.1.2/32 dev brs");
+        ip("link set brs up");
+        known
+            .set(&[main_net(), side_net()])
+            .expect("the nets are set again, the later one a port");
+        let table = table_of_interface("vxs");
+        assert_eq!(ip_routes(&["show", "table", &table]), later("brs"));
+        assert!(
+            ip_routes(&[]).contains("10.200.0.0/16 via 10.64.0.1 dev brs proto 118 onlink"),
+            "{}",
+            ip_routes(&[])
+        );
+        ip("link del vxs");
+        known
+            .set(&[main_net()])
+            .expect("the later net is taken away");
+        let through = |routes: String| {
+            routes
+                .lines()
+                .filter(|line| line.contains(" dev brs ") && line.contains("proto 118"))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            through(ip_routes(&["show", "table", &table])),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            through(ip_routes(&[])),
+            Vec::<String>::new(),
+            "the block's route went"
+        );
+        assert!(rules_from("10.64.1.2").is_empty(), "{}", shown(&["rule"]));
+        assert!(link_of("brs").contains("brs"), "the bridge stays");
+    }
+
+    #[test]
+    fn a_port_s_net_taken_away_leaves_no_route_of_init_s_through_its_master_in_a_namespace_of_its_own()
+     {
+        assert!(
+            passes_inside_a_namespace_of_its_own(
+                "nets::tests::inside_a_port_s_net_taken_away_leaves_no_route_of_init_s_through_its_master"
             ),
             "the test failed inside a namespace of its own"
         );
