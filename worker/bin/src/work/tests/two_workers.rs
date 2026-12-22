@@ -1371,6 +1371,10 @@ mod slowed {
             self.0.agreed_reports()
         }
 
+        async fn reports_settled(&self, by: std::time::Instant) -> bool {
+            self.0.reports_settled(by).await
+        }
+
         fn memory_layer(
             &self,
             layer: &crate::names::MemoryLayerName,
