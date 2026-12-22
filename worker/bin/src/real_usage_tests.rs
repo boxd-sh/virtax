@@ -355,3 +355,56 @@ async fn the_worker_makes_a_disk_from_its_image_at_the_size_the_cluster_holds_fo
         down(control).await;
     }
 }
+
+/// A worker's reports are settled once every one it made before is agreed
+/// and in its own view, and not while one waits: what a move asks the worker
+/// it goes to to judge from is then in the position it sends.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_s_reports_are_settled_once_each_made_before_is_agreed() {
+    let keep = tempfile::tempdir().unwrap();
+    let common = common(230);
+    let stop = CancellationToken::new();
+    let controls = [
+        up(&common, 0, keep.path()).await,
+        up(&common, 1, keep.path()).await,
+        up(&common, 2, keep.path()).await,
+    ];
+    let leader = leading(&controls.iter().collect::<Vec<_>>()).await;
+    let worker_at = at(233);
+    let real = start_worker(&common, worker_at, keep.path(), &stop).await;
+    joined(&leader, worker_at, &real).await;
+    assert!(
+        real.reports_settled(Instant::now() + PATIENCE).await,
+        "with nothing on its way, its reports are settled"
+    );
+
+    real.hold_reports_back(true);
+    real.register(crate::state::Change::Gone {
+        layer: crate::names::MemoryLayerName::from("m.18ed00ff"),
+        on: crate::names::NodeName::from("worker-0"),
+    });
+    assert!(
+        real.cluster().repository().pending() > 0,
+        "the report waits"
+    );
+    assert!(
+        !real
+            .reports_settled(Instant::now() + Duration::from_millis(500))
+            .await,
+        "not while a report made before waits"
+    );
+    real.hold_reports_back(false);
+    assert!(
+        real.reports_settled(Instant::now() + PATIENCE).await,
+        "settled once it is agreed"
+    );
+    assert_eq!(
+        real.cluster().repository().pending(),
+        0,
+        "the report made before is agreed and applied by then"
+    );
+    stop.cancel();
+    for control in &controls {
+        down(control).await;
+    }
+}

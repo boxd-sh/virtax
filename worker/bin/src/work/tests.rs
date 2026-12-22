@@ -952,6 +952,8 @@ struct Held {
     /// The vmm refuses to plug or unplug while its machine runs, as an arm64
     /// vmm does (NoPlugThere).
     refuses_plugs: bool,
+    /// Init refuses every begin for now (FailedPrecondition), in these words.
+    refuses_begin: Option<String>,
     /// The vmm answers an unplug NotGivenUp and its machine lets the device
     /// go late, as an arm64 machine whose guest is slow to let go: the device
     /// is gone, and a later unplug of it finds no such device.
@@ -1230,6 +1232,7 @@ impl Vmm for FakeVmm {
         &self,
         request: Request<vmm::HoldRequest>,
     ) -> Result<Response<vmm::Spare>, Status> {
+        self.6.gate.pass(overtaken::Step::Hold).await;
         let taps = request.into_inner().taps;
         if taps
             .iter()
@@ -1788,6 +1791,10 @@ impl Vmm for FakeVmm {
             .ok_or_else(|| Status::invalid_argument("init is asked nothing it knows"))?;
         let begun = init::BeginRequest::decode(said.bytes.as_slice())
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        let refused = self.0.lock().unwrap().refuses_begin.clone();
+        if let Some(words) = refused {
+            return Err(Status::failed_precondition(words));
+        }
         let answer = init::BeginAnswer {
             began: begun.machine.clone(),
             unset: Vec::new(),
@@ -2064,6 +2071,9 @@ struct Here {
     keeping_fails: bool,
     keeping_nothing: bool,
     saving_fails: bool,
+    /// Every Bring is answered as failed, as a storage server that cannot
+    /// read the layer from the pool answers it.
+    bring_refused: bool,
     freezing_fails: bool,
     refused_freezes: usize,
     refused_keeps: usize,
@@ -2543,6 +2553,16 @@ impl FakeStorage {
                 }))]
             }
             O::Save(save) => vec![whole(wire::any_layer::Kind::Memory(save.layer))],
+            O::Bring(bring) if self.here.lock().unwrap().bring_refused => {
+                vec![told(wire::told::Told::Failed(wire::TellFailed {
+                    order: Some(wire::Ordered {
+                        order: Some(O::Bring(bring)),
+                        trace: None,
+                    }),
+                    why: String::from("the layer cannot be read from the pool"),
+                    ..Default::default()
+                }))]
+            }
             O::Bring(bring) => {
                 self.here
                     .lock()

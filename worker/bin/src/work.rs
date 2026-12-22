@@ -101,6 +101,18 @@ const STOP_WAITS_AT_MOST: Duration = Duration::from_secs(40);
 /// How long a move asks again a worker it moves to that cannot be reached,
 /// as one that is starting up, before the move is called off.
 const REACHING: Duration = Duration::from_secs(5);
+/// The longest a worker a machine moves to takes, every pass together, to
+/// bring the layers under the machine's regions that the pool has.
+#[cfg(not(test))]
+const BRINGING_UNDER: Duration = HANDED;
+#[cfg(test)]
+const BRINGING_UNDER: Duration = Duration::from_secs(5);
+/// The longest a move waits, before it asks the worker it goes to to expect
+/// the machine, for this worker's own reports before it to be agreed.
+#[cfg(not(test))]
+const REPORTS_SETTLING: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const REPORTS_SETTLING: Duration = Duration::from_secs(1);
 /// The longest a worker a machine moves to waits to apply the agreed position
 /// at which the worker it moves from saw the move, before it answers from
 /// what it sees: one a position or two behind expects the machine once it
@@ -7298,16 +7310,6 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             bail!("a vmm does not hold the taps of {id}: {}", status.message());
         }
         tracing::info!(%id, %from, "a machine is expected here: a vmm holds its taps");
-        let under: Vec<MemoryLayerName> = machine
-            .regions
-            .iter()
-            .flat_map(|region| region.layers[..region.layers.len().saturating_sub(1)].iter())
-            .filter(|layer| self.parts.memory.held(layer).is_err())
-            .filter(|layer| state.memory.get(*layer).is_some_and(|found| found.whole))
-            .cloned()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
         lock(&self.expecting).insert(
             id.clone(),
             Expected {
@@ -7322,16 +7324,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 shows,
             },
         );
-        if !under.is_empty() {
-            let started = Instant::now();
-            self.bring(Some(id), &under)
-                .await
-                .context("the layers of its memory the pool has are not brought here")?;
-            tracing::info!(%id, layers = under.len(), took_ms = started.elapsed().as_millis(), "the layers of an expected machine's memory the pool has are brought here ahead of its rounds");
-            if let Some(expected) = lock(&self.expecting).get_mut(id) {
-                expected.layers.extend(under);
-            }
-        }
+        self.bring_under(id)
+            .await
+            .context("the layers of its memory the pool has are not brought here")?;
         // Announced last, once it is expected: every way out before this
         // leaves nothing announced, and a Forget from now on finds it. The
         // one way out after it, the speaker not answering, gives up all
@@ -8203,14 +8198,31 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         what: &str,
         done: impl Fn() -> bool,
     ) -> anyhow::Result<()> {
+        self.in_cluster_until(id, what, Instant::now() + HANDED, done)
+            .await
+    }
+
+    /// [`Self::in_cluster`], waiting until `until` at most.
+    async fn in_cluster_until(
+        &self,
+        id: Option<&MachineId>,
+        what: &str,
+        until: Instant,
+        done: impl Fn() -> bool,
+    ) -> anyhow::Result<()> {
         if done() {
             return Ok(());
         }
         if let Some(id) = id {
             waiting::says(id, waiting::Source::Worker, format!("it waits for {what}"));
         }
-        self.until_cluster(HANDED, what, |_| false, |_| done())
-            .await
+        self.until_cluster(
+            until.saturating_duration_since(Instant::now()),
+            what,
+            |_| false,
+            |_| done(),
+        )
+        .await
     }
 
     /// The state of `point`, once this worker's view shows it kept: a
@@ -8239,22 +8251,105 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         }
     }
 
+    /// The layers under the regions of `id` that the cluster has now, whole
+    /// in the pool and not held here: those an expected machine's rounds
+    /// do not send, but write over.
+    fn under_now(&self, id: &MachineId) -> Vec<MemoryLayerName> {
+        let state = self.parts.cluster.state();
+        let Some(machine) = state.machines.get(id) else {
+            return Vec::new();
+        };
+        machine
+            .regions
+            .iter()
+            .flat_map(|region| region.layers[..region.layers.len().saturating_sub(1)].iter())
+            .filter(|layer| self.parts.memory.held(layer).is_err())
+            .filter(|layer| state.memory.get(*layer).is_some_and(|found| found.whole))
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    /// Brings the layers under the regions of expected machine `id` that
+    /// the pool has, as the cluster has them while they are brought: its
+    /// regions may change meanwhile, as when the worker it comes from merges
+    /// layers of its memory into one, and then what is brought is the list
+    /// as it is now, never a list of layers the cluster let go of.
+    async fn bring_under(&mut self, id: &MachineId) -> anyhow::Result<()> {
+        let started = Instant::now();
+        // One bound for every pass together: each bring is given only what
+        // is left of it, so a list that changes at every pass still ends
+        // within it.
+        let until = started + BRINGING_UNDER;
+        let mut brought = BTreeSet::new();
+        loop {
+            let under = self.under_now(id);
+            if under.is_empty() {
+                break;
+            }
+            let failed = self.bring_within(Some(id), &under, until).await.err();
+            let held: Vec<MemoryLayerName> = under
+                .iter()
+                .filter(|layer| self.parts.memory.held(layer).is_ok())
+                .cloned()
+                .collect();
+            brought.extend(held.iter().cloned());
+            if let Some(expected) = lock(&self.expecting).get_mut(id) {
+                expected.layers.extend(held);
+            }
+            let now = self.under_now(id);
+            if failed.is_none() && now.is_empty() {
+                break;
+            }
+            if now == under || Instant::now() >= until {
+                return Err(failed.unwrap_or_else(|| {
+                    anyhow!(
+                        "the layers under its regions are brought and not all held here: {now:?}"
+                    )
+                }));
+            }
+            tracing::info!(%id, before = ?under, now = ?now, "the layers under an expected machine's regions changed in the cluster while they were brought: what it has now is brought");
+        }
+        if !brought.is_empty() {
+            tracing::info!(%id, layers = brought.len(), took_ms = started.elapsed().as_millis(), "the layers of an expected machine's memory the pool has are brought here ahead of its rounds");
+        }
+        Ok(())
+    }
+
     async fn bring(
         &mut self,
         id: Option<&MachineId>,
         layers: &[MemoryLayerName],
     ) -> anyhow::Result<()> {
+        self.bring_within(id, layers, Instant::now() + HANDED).await
+    }
+
+    /// [`Self::bring`], its wait for the layers to be in the pool and its
+    /// asking again of a refused bring ending at `until`; the bring itself,
+    /// once ordered, is waited for as long as a bring takes.
+    async fn bring_within(
+        &mut self,
+        id: Option<&MachineId>,
+        layers: &[MemoryLayerName],
+        until: Instant,
+    ) -> anyhow::Result<()> {
         let node = self.node();
-        let memory = Arc::clone(&self.parts.memory);
-        self.in_cluster(id, "its memory to be in the pool", || {
+        // A layer the cluster no longer has is not waited for: what it means
+        // here, held or known nowhere, is the bring's to say at once.
+        let in_the_pool = || {
             layers
                 .iter()
                 .all(|layer| match self.parts.cluster.memory_layer(layer) {
                     Some(found) => found.here.contains(&node) || found.whole,
-                    None => memory.held(layer).is_ok(),
+                    None => true,
                 })
-        })
-        .await?;
+        };
+        if !in_the_pool() {
+            tracing::info!(machine = ?id, ?layers, "layers of memory to bring are not in the pool yet: they are waited for");
+        }
+        self.in_cluster_until(id, "its memory to be in the pool", until, in_the_pool)
+            .await?;
         let shared = Arc::clone(&self.shared);
         let progress = move || {
             let (done, all) = brought(
@@ -8269,18 +8364,24 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 gib(all)
             )
         };
-        let since = Instant::now();
         let bringing = async {
+            let mut said = false;
             loop {
                 let brought = self.bring_once(layers).await;
                 match brought {
                     Err(error)
-                        if error.downcast_ref::<Refused>().is_some()
-                            && since.elapsed() < HANDED =>
+                        if error.downcast_ref::<Refused>().is_some() && Instant::now() < until =>
                     {
-                        tracing::warn!(
-                            "a layer of memory is not brought yet; it is ordered again: {error:#}"
-                        );
+                        match std::mem::replace(&mut said, true) {
+                            false => tracing::info!(
+                                ?layers,
+                                "a layer of memory is not brought yet; it is ordered again: {error:#}"
+                            ),
+                            true => tracing::debug!(
+                                ?layers,
+                                "a layer of memory is not brought yet; it is ordered again: {error:#}"
+                            ),
+                        }
                         tokio::time::sleep(Duration::from_millis(200)).await;
                     }
                     brought => return brought,
@@ -8357,11 +8458,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 "its memory to come from the pool",
                 |order| matches!(order, Order::Bring(brought) if brought.iter().any(|layer| names.contains(layer))),
                 |_| {
+                    // One the cluster let go of meanwhile is not waited for.
                     names.iter().all(|layer| {
                         self.parts
                             .cluster
                             .memory_layer(layer)
-                            .is_some_and(|found| found.here.contains(&node))
+                            .is_none_or(|found| found.here.contains(&node))
                     })
                 },
             )
@@ -9886,6 +9988,18 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         self.attempt = fresh(&id.0);
         self.again = 0;
         self.drop_move_peer(id);
+        // The worker it moves to judges the machine from the position sent:
+        // every report of this worker's before it is in it first, as the
+        // regions a merge of its memory just changed, so that the layers it
+        // brings are the ones the cluster has.
+        if !self
+            .parts
+            .cluster
+            .reports_settled(Instant::now() + REPORTS_SETTLING)
+            .await
+        {
+            tracing::info!(%id, %to, within_ms = REPORTS_SETTLING.as_millis(), "this worker's reports before the move are not all agreed in time: the move goes on from the position it has");
+        }
         let seen_at = self.parts.cluster.position();
         self.progress(id, to, crate::progress::Step::Preparing);
         let built = self.as_built_for_a_move().await;
@@ -10914,6 +11028,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             tracing::info!(%id, "a machine marked as maybe slowed is given up: the mark goes with it");
         }
         waiting::over(id, waiting::Source::Slowed);
+        // What init refused while it ran is no longer why it waits: its
+        // telling went with it, and it is told again when it next runs.
+        waiting::over(id, waiting::Source::Begin);
         let found = lock(&self.held).0.get(id).cloned();
         let Some(held) = found else {
             return Ok(());

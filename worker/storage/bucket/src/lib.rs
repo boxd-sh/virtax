@@ -39,7 +39,7 @@ pub use objects::{
     Condition, DeleteAnswer, ETag, Failure, Objects, Read, ReadAnswer, Shape, Tried, WriteAnswer,
 };
 pub use open::{Source, open, service};
-pub use open_gcs::{GcsSource, Reach, gcs_at_risk, gcs_prefix, open_gcs, open_gcs_at};
+pub use open_gcs::{GcsSource, Reach, gcs_prefix, open_gcs, open_gcs_at};
 pub use pool::{
     BucketError, BucketPool, HEADER, Holding, Holds, LAYOUT, PIECE, ReadDone, Settings, object_of,
     of_layout,

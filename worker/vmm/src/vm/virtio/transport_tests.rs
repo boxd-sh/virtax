@@ -258,6 +258,72 @@ fn a_start_a_resume_and_a_restore_start_the_device_and_a_reset_lets_its_driver_s
     assert_eq!(restored.read_common(0x14), ok);
 }
 
+/// A block whose driver set DRIVER_OK again without a reset comes back from
+/// its state as its driver left it: still needing a reset, nothing started,
+/// until its driver gives it one.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_block_started_again_without_a_reset_comes_back_from_its_state_still_needing_one() {
+    let ok = u64::from(ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK);
+    let activated = Arc::new(AtomicUsize::new(0));
+    let mut device = transport(&activated);
+    started(&mut device, 0x1000);
+    device.write_common(0x14, u64::from(ACKNOWLEDGE | DRIVER | FEATURES_OK));
+    device.write_common(0x14, ok);
+    assert_eq!(device.read_common(0x14), ok | u64::from(NEEDS_RESET));
+    let saved = device.save().expect("saved");
+    let restored_activated = Arc::new(AtomicUsize::new(0));
+    let mut restored = transport(&restored_activated);
+    restored.restore(&saved).expect("restored");
+    assert_eq!(
+        restored.read_common(0x14),
+        ok | u64::from(NEEDS_RESET),
+        "its status as its driver left it"
+    );
+    assert_eq!(
+        restored_activated.load(Ordering::SeqCst),
+        0,
+        "nothing is started"
+    );
+    assert!(!restored.running() && !restored.lost());
+    let again = restored.save().expect("saved again");
+    let mut moved = transport(&restored_activated);
+    moved.restore(&again).expect("restored again");
+    assert_eq!(moved.read_common(0x14), ok | u64::from(NEEDS_RESET));
+    moved.write_common(0x14, 0);
+    started(&mut moved, 0x1000);
+    assert_eq!(
+        restored_activated.load(Ordering::SeqCst),
+        1,
+        "a reset lets its driver start it"
+    );
+    assert_eq!(moved.read_common(0x14), ok);
+    let saved = moved.save().expect("saved once reset");
+    assert!(
+        !saved.transport.as_ref().expect("a transport").started_again,
+        "a reset clears it"
+    );
+}
+
+/// A block a build before left needing a reset when its link went down, its
+/// state holding DRIVER_OK and NEEDS_RESET, goes on from its state.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_block_left_needing_a_reset_by_its_link_in_a_state_of_a_build_before_goes_on() {
+    let ok = u64::from(ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK);
+    let activated = Arc::new(AtomicUsize::new(0));
+    let mut device = transport(&activated);
+    started(&mut device, 0x1000);
+    let mut saved = device.save().expect("saved");
+    saved.transport.as_mut().expect("a transport").status |= u32::from(NEEDS_RESET);
+    let restored_activated = Arc::new(AtomicUsize::new(0));
+    let mut restored = transport(&restored_activated);
+    restored.restore(&saved).expect("restored");
+    assert_eq!(restored.read_common(0x14), ok, "it needs no reset");
+    assert_eq!(restored_activated.load(Ordering::SeqCst), 1, "it goes on");
+    assert!(restored.running());
+}
+
 /// Queues that cannot be taken up again, as a state an earlier build saved
 /// after such a write holds, leave the device needing a reset, not lost: the
 /// machine runs on, and the state can be had back.

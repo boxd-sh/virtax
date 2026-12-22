@@ -5,6 +5,8 @@ use super::*;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Step {
     Holding,
+    /// The vmm taking a coming machine's taps.
+    Hold,
     Take,
     Start,
     Prepare,

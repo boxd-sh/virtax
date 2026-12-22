@@ -31,6 +31,7 @@ tonic = { version = "0.14", default-features = false, features = ["channel", "co
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tracing-subscriber.workspace = true
 
 [[bin]]
 name = "bucket-bench"

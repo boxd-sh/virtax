@@ -8,6 +8,7 @@ const RTM_NEWADDR: u16 = 20;
 const RTM_DELADDR: u16 = 21;
 const RTM_GETADDR: u16 = 22;
 const RTM_NEWROUTE: u16 = 24;
+const RTM_DELROUTE: u16 = 25;
 const RTM_GETROUTE: u16 = 26;
 const RTM_NEWRULE: u16 = 32;
 const RTM_DELRULE: u16 = 33;
@@ -47,6 +48,8 @@ const RTPROT_STATIC: u8 = 4;
 const RTPROT_INIT: u8 = 0x76;
 const RT_SCOPE_UNIVERSE: u8 = 0;
 const RT_SCOPE_LINK: u8 = 253;
+/// Any scope, for a route that is dropped, as `ip route del` asks.
+const RT_SCOPE_NOWHERE: u8 = 255;
 const RTN_UNICAST: u8 = 1;
 const RTNH_F_ONLINK: u32 = 4;
 
@@ -490,6 +493,30 @@ impl Netlink {
                     _ => {}
                 }
             }
+        }
+    }
+
+    /// Drops init's route to `to` in `table` out through the interface `out`:
+    /// only one init made (its mark) through that interface is dropped, and
+    /// one already gone is no error.
+    pub fn drop_route(&mut self, table: Table, to: (Ipv4Addr, u8), out: u32) -> io::Result<()> {
+        let (address, prefix) = to;
+        let message = route(
+            Message::new(
+                RTM_DELROUTE,
+                NLM_F_REQUEST | NLM_F_ACK,
+                &route_body(prefix, RT_SCOPE_NOWHERE, 0, table, RTPROT_INIT),
+            )
+            .attribute(RTA_OIF, &out.to_ne_bytes()),
+            table,
+        );
+        let message = match prefix {
+            0 => message,
+            _ => message.attribute(RTA_DST, &address.octets()),
+        };
+        match self.ask(message) {
+            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(()),
+            done => done,
         }
     }
 

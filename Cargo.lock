@@ -5484,6 +5484,7 @@ dependencies = [
  "tokio-rustls",
  "tonic",
  "tracing",
+ "tracing-subscriber",
  "virtax-bucket",
  "virtax-bucket-store",
 ]
