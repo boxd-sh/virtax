@@ -64,7 +64,8 @@ fn endpoint(url: &str) -> Result<Endpoint, String> {
 
 /// Whether `host` is AWS S3, general purpose (`s3.<region>.amazonaws.com`,
 /// with or without the bucket's name before it) or S3 Express One Zone
-/// (`s3express-<zone>.<region>.amazonaws.com`): the stores measured.
+/// (`s3express-<zone>.<region>.amazonaws.com`): with a zonal bucket of
+/// Google Cloud Storage, opened apart by `open_gcs`, the stores measured.
 fn measured(host: &str) -> bool {
     let Some(name) = host.strip_suffix(".amazonaws.com") else {
         return false;
@@ -80,7 +81,7 @@ pub fn at_risk(source: &Source) -> Option<String> {
     let host = endpoint(&source.endpoint).ok()?.host;
     (!measured(&host)).then(|| {
         format!(
-            "the bucket pool volume's store at {} is not AWS S3 (general purpose or Express One Zone), the stores measured: it passed the probe and is served at its operator's own risk",
+            "the bucket pool volume's store at {} is not AWS S3 (general purpose or Express One Zone) or a zonal bucket of Google Cloud Storage, the stores measured: it passed the probe and is served at its operator's own risk",
             source.endpoint
         )
     })
