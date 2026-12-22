@@ -962,3 +962,27 @@ jobs:
       # and how to publish by hand, and the release does not fail for it.
       - name: Publish the npm package
         run: release/publish-registries npm dist/release
+
+      # Last, PyPI, by its own action and trusted publishing alone: no token.
+      # Until the repository variable PYPI_PUBLISH is on (Settings, Secrets
+      # and variables, Actions, Variables), which is set once PyPI has a
+      # trusted publisher for this workflow and environment, the step is
+      # skipped and says so; a version PyPI has already is never sent again.
+      - name: Ready the Python package for PyPI
+        id: pypi
+        if: vars.PYPI_PUBLISH == 'on'
+        run: release/publish-registries pypi dist/release dist/pypi
+
+      - name: Publish the Python package
+        if: vars.PYPI_PUBLISH == 'on' && steps.pypi.outputs.publish == 'yes'
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist/pypi
+
+      - name: Say that PyPI is not published to
+        if: vars.PYPI_PUBLISH != 'on'
+        run: |
+          {
+            echo "### PyPI: skipped"
+            echo "The repository variable PYPI_PUBLISH is not on. On pypi.org, project virtax, Publishing, add a trusted publisher (GitHub: owner boxd-sh, repository virtax, workflow release.yml, environment release), then set PYPI_PUBLISH to on. To publish by hand, from the release's wheel and sdist in the bucket: \`uv publish\` of both."
+          } | tee -a "$GITHUB_STEP_SUMMARY"

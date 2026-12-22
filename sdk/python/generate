@@ -1,0 +1,31 @@
+#!/bin/sh
+# What the package is built with but does not keep in the repository, made here from what it is made of:
+#   - src/virtax/_proto: the messages of the control API, from the same .proto files the other SDKs speak by: the
+#     control API's own and every file they import, and nothing else (none of how a node keeps or agrees the state);
+#   - src/virtax/_sync: the blocking client, from the asyncio one in src/virtax/_async by tools/unasync.py.
+# With --sources it says which directories the .proto files come from, as release/published-files traces the
+# package's files to them.
+set -eu
+cd "$(dirname "$0")"
+repository=../..
+roots="control/api/proto machine/proto cluster/proto"
+
+if [ "${1:-}" = --sources ]; then
+    printf '%s\n' $roots
+    exit 0
+fi
+
+copied=$(mktemp -d)
+trap 'rm -rf "$copied"' EXIT
+files=$(python3 tools/protos.py --copy "$copied" $(for root in $roots; do printf '%s ' "$repository/$root"; done))
+out=src/virtax/_proto
+rm -rf "$out"
+mkdir -p "$out"
+# shellcheck disable=SC2086
+uv run --frozen --group dev python -m grpc_tools.protoc -I"$copied" --python_out="$out" --pyi_out="$out" $files
+python3 tools/protos.py --rewrite "$out"
+
+rm -rf src/virtax/_sync
+python3 tools/unasync.py src/virtax/_async src/virtax/_sync
+uv run --frozen --group dev ruff check --quiet --fix --select I src/virtax/_sync
+uv run --frozen --group dev ruff format --quiet src/virtax/_sync

@@ -5,7 +5,8 @@
 #   LICENSES/ and its NOTICE, the same in content as at the commit the release is built from; the module's packages
 #   hold, besides, the module's own (c/LICENSE, zig/LICENSE), in the package's place for them and beside the source
 #   under /usr/src, and the .rpm marks the former as license files;
-# - every package of an open part published on its own (the TypeScript SDK's .tgz, the Rust crates) holds, in place
+# - every package of an open part published on its own (the TypeScript SDK's .tgz, the Rust crates, the Python SDK's
+#   wheel, under its .dist-info/licenses, and sdist) holds, in place
 #   of the repository's texts, the LICENSE release/published-files traces it to, as the commit has it, which is the
 #   text of that path's license in LICENSES/, and the part's own NOTICE (beside it) when it has one;
 # - what the release publishes bare (a program or a script that is no archive, as virtax-install-<os>-<arch>) has
@@ -132,7 +133,10 @@ unpack() {
 
 archives=()
 for archive in "$release"/*.tar.gz; do
-    [ "$(basename "$archive")" = LICENSES.tar.gz ] || archives+=("$archive")
+    case "$(basename "$archive")" in
+    LICENSES.tar.gz | virtax-[0-9]*.tar.gz) ;;
+    *) archives+=("$archive") ;;
+    esac
 done
 [ -e "$release/virtax-server-linux-x86_64.tar.gz" ] || fault "there is no virtax-server-linux-x86_64.tar.gz"
 [ -e "$release/virtax-guest-x86_64.tar.gz" ] || fault "there is no virtax-guest-x86_64.tar.gz"
@@ -248,11 +252,16 @@ what() {
 }
 known_packages=$(python3 -c 'import json, sys; print("\n".join(json.load(open(sys.argv[1]))))' "$scratch/sources.json" 2>/dev/null || true)
 
-packages=("$release"/*.tgz "$release"/*.crate)
+# The Python SDK's sdist is the one .tar.gz that is a package and no archive: virtax-<version>.tar.gz.
+packages=("$release"/*.tgz "$release"/*.crate "$release"/*.whl "$release"/virtax-[0-9]*.tar.gz)
 for package in "${packages[@]}"; do
     name=$(basename "$package")
-    kind=crate
-    [ "${name%.tgz}" = "$name" ] || kind=npm
+    case "$name" in
+    *.tgz) kind=npm ;;
+    *.whl) kind=wheel ;;
+    *.tar.gz) kind=sdist ;;
+    *) kind=crate ;;
+    esac
     known=""
     while read -r what_kind what_name; do
         [ "$what_kind" = "$kind" ] || continue
@@ -264,13 +273,19 @@ for package in "${packages[@]}"; do
         fault "$name is a package release/published-files does not know"
         continue
     fi
-    if [ "$kind" = npm ]; then
-        top=package
-    else
-        top=${name%.crate}
-    fi
+    case "$kind" in
+    npm) top=package ;;
+    wheel) top=$(sed 's/^\([^-]*-[^-]*\)-.*/\1/' <<<"$name").dist-info/licenses ;;
+    sdist) top=${name%.tar.gz} ;;
+    *) top=${name%.crate} ;;
+    esac
     dir=$(unpack)
-    if ! tar -xzf "$package" -C "$dir" 2>"$scratch/err"; then
+    if [ "$kind" = wheel ]; then
+        unpacked=$(python3 -m zipfile -e "$package" "$dir" 2>&1 >/dev/null) || {
+            fault "$name does not unpack: $(head -n 1 <<<"$unpacked")"
+            continue
+        }
+    elif ! tar -xzf "$package" -C "$dir" 2>"$scratch/err"; then
         fault "$name does not unpack: $(head -n 1 "$scratch/err")"
         continue
     fi

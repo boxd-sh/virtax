@@ -181,6 +181,14 @@ TypeScript SDK ($sdk_published):
   npm install $sdk_tarball_url   # or: bun add $sdk_tarball_url
 SDK
 fi
+if [ -f "$src/virtax-python-sdk.meta.json" ]; then
+    python_wheel=$(python3 -c 'import json, sys; print(next(f["file"] for f in json.load(open(sys.argv[1]))["files"] if f["file"].endswith(".whl")))' "$src/virtax-python-sdk.meta.json")
+    cat <<PYTHON_SDK
+
+Python SDK:
+  pip install $public_base/releases/$version/$python_wheel   # or: uv add
+PYTHON_SDK
+fi
 if [ -n "$rust_sdk_version" ]; then
     cat <<RUST_SDK
 

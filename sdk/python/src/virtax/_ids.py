@@ -1,0 +1,38 @@
+"""The ids and names the cluster gives things, as the cluster gives them: each a str of its own kind for a checker."""
+
+from __future__ import annotations
+
+from typing import NewType
+
+NetworkId = NewType("NetworkId", str)
+DiskId = NewType("DiskId", str)
+MachineId = NewType("MachineId", str)
+PointId = NewType("PointId", str)
+PortId = NewType("PortId", str)
+HostId = NewType("HostId", str)
+GatewayId = NewType("GatewayId", str)
+SshKeyId = NewType("SshKeyId", str)
+CertificateId = NewType("CertificateId", str)
+ZoneId = NewType("ZoneId", str)
+StoreId = NewType("StoreId", str)
+CredentialId = NewType("CredentialId", str)
+KeyId = NewType("KeyId", str)
+PersonId = NewType("PersonId", str)
+ClusterId = NewType("ClusterId", str)
+LicenseId = NewType("LicenseId", str)
+ConnectionId = NewType("ConnectionId", str)
+AttemptId = NewType("AttemptId", str)
+PairingId = NewType("PairingId", str)
+NodeName = NewType("NodeName", str)
+ServiceName = NewType("ServiceName", str)
+ImageName = NewType("ImageName", str)
+NetName = NewType("NetName", str)
+Build = NewType("Build", str)
+HostName = NewType("HostName", str)
+AddressBlock = NewType("AddressBlock", str)
+OutsideAddress = NewType("OutsideAddress", str)
+MachineAddress = NewType("MachineAddress", str)
+RouteTarget = NewType("RouteTarget", str)
+Rules = NewType("Rules", int)
+Position = NewType("Position", int)
+Vni = NewType("Vni", int)

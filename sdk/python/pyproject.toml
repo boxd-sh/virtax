@@ -1,0 +1,69 @@
+[project]
+name = "virtax"
+dynamic = ["version"]
+description = "The SDK for virtax: every call of the control API, blocking and for asyncio"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = ["grpcio>=1.86.1,<2", "protobuf>=7.35.1,<8"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Framework :: AsyncIO",
+    "Typing :: Typed",
+]
+
+[project.urls]
+Homepage = "https://virtax.dev"
+Documentation = "https://docs.virtax.dev"
+Source = "https://github.com/boxd-sh/virtax"
+
+[build-system]
+requires = ["hatchling==1.33.0"]
+build-backend = "hatchling.build"
+
+[tool.hatch.version]
+path = "src/virtax/_version.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/virtax"]
+artifacts = ["src/virtax/_proto/**", "src/virtax/_sync/**"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src/virtax", "README.md", "LICENSE", "pyproject.toml"]
+artifacts = ["src/virtax/_proto/**", "src/virtax/_sync/**"]
+
+[dependency-groups]
+dev = [
+    "grpcio-tools==1.86.1",
+    "mypy==2.5.0",
+    "ruff==0.17.8",
+    "pytest==9.2.0",
+    "types-grpcio==1.86.1.20261217",
+    "types-protobuf==7.37.0.20261218",
+]
+
+[tool.uv]
+required-version = ">=0.13"
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+extend-exclude = ["src/virtax/_proto"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF"]
+
+[tool.mypy]
+strict = true
+python_version = "3.10"
+files = ["src/virtax", "tests"]
+exclude = ["src/virtax/_proto/"]
+
+[[tool.mypy.overrides]]
+module = ["virtax._proto.*"]
+follow_imports = "silent"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
