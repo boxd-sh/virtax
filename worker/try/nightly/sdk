@@ -189,10 +189,18 @@ def build_python(stage, into):
         return False
     shutil.copy(PROGRAMS / "python" / "all.py", project / "all.py")
     (project / "run.py").write_text(RUN_PY)
+    # mypy is given the installed virtax alone (the whole of site would shadow typeshed's own typing_extensions), and
+    # leaves its generated protobuf stubs unchecked, as the SDK's own configuration does.
+    typed = into / "python-typed"
+    typed.mkdir(exist_ok=True)
+    (typed / "virtax").symlink_to(site / "virtax", target_is_directory=True)
+    config = into / "python-mypy.ini"
+    config.write_text("[mypy]\n[mypy-virtax._proto.*]\nfollow_imports = silent\nignore_errors = True\n")
     return run(stage, "the Python program checked against the installed SDK",
-               ["uv", "run", "--frozen", "--project", str(sdk), "mypy", "--strict", "--python-version", "3.10",
+               ["uv", "run", "--frozen", "--project", str(sdk), "mypy", "--config-file", str(config),
+                "--cache-dir", str(into / "python-mypy-cache"), "--strict", "--python-version", "3.10",
                 "--follow-imports", "silent", str(project / "all.py")],
-               cwd=project, env={**os.environ, "MYPYPATH": str(site)})
+               cwd=project, env={**os.environ, "MYPYPATH": str(typed)})
 
 
 def python_surface(stage, interpreter, site):
@@ -405,8 +413,9 @@ def main():
         seconds = int(max(60, min(PROGRAM_SECONDS, stage.left())))
         answers = {}
         if STAND_IN:
+            stand_in_log = open(stage.out / "stand-in.log", "w")
             stand_in = subprocess.Popen(["bun", "run", str(PROGRAMS / "stand-in.ts")], cwd=CHECKOUT / "sdk/typescript",
-                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                                        stdout=stand_in_log, stderr=subprocess.STDOUT)
             time.sleep(3)
             at = shipped
             runs = {"typescript": ["node", "--experimental-strip-types", "ts/all.ts"], "rust": ["./virtax-nightly-sdk"],
@@ -433,6 +442,7 @@ def main():
         if STAND_IN:
             stand_in.terminate()
             stand_in.wait(timeout=30)
+            stand_in_log.close()
         uncalled = []
         if typescript_built:
             uncalled += [f"typescript {name}" for name in judge(stage, "typescript", answers.get("typescript"), typescript_offered)]
