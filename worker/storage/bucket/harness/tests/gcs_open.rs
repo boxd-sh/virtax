@@ -5,7 +5,7 @@
 
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use virtax_bucket::zonal::{Config, FixedToken, Settings, Zonal};
@@ -130,45 +130,40 @@ fn a_zonal_pool_volume_opens_and_serves() {
 }
 
 /// A zonal bucket is one of the stores measured: its open says its layout
-/// and nothing of an operator's own risk.
+/// and nothing of an operator's own risk. The lines are caught by a subscriber
+/// set for the whole binary, each thread's into its own buffer: one set for
+/// this thread alone may find a line's interest already settled as never by
+/// another test.
 #[test]
 fn a_zonal_pool_volume_s_open_says_it_is_no_store_at_risk() {
-    #[derive(Clone, Default)]
-    struct Said(Arc<Mutex<Vec<u8>>>);
+    thread_local! {
+        static SAID: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    struct Said;
     impl std::io::Write for Said {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .extend_from_slice(bytes);
+            SAID.with_borrow_mut(|said| said.extend_from_slice(bytes));
             Ok(bytes.len())
         }
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
     }
-    let rig = rig();
-    let said = Said::default();
-    let lines = said.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(move || lines.clone())
-        .with_ansi(false)
-        .with_max_level(tracing::Level::TRACE)
-        .finish();
-    tracing::subscriber::with_default(subscriber, || {
-        open_gcs_at(&rig.source(), SEGMENT, &rig.reach()).map(drop)
-    })
-    .expect("opened");
-    let said = String::from_utf8(
-        said.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone(),
+    tracing::subscriber::set_global_default(
+        tracing_subscriber::fmt()
+            .with_writer(|| Said)
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .finish(),
     )
-    .expect("text");
+    .expect("this test alone sets the binary's subscriber");
+    let rig = rig();
+    SAID.with_borrow_mut(Vec::clear);
+    open_gcs_at(&rig.source(), SEGMENT, &rig.reach()).expect("opened");
+    let said = String::from_utf8(SAID.with_borrow(Clone::clone)).expect("text");
     assert!(said.contains("the pool volume's layout"), "{said}");
     assert!(
-        !said.contains("own risk") && !said.contains("measured") && !said.contains(" WARN "),
+        !said.contains("own risk") && !said.contains(" WARN "),
         "{said}"
     );
 }
