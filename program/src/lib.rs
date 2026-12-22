@@ -496,7 +496,9 @@ pub fn node_endpoint(endpoint: Endpoint) -> Endpoint {
 pub struct Unconnected(pub Duration);
 
 /// A channel like [`tcp_channel`] whose connection is seen to stop within
-/// seconds: HTTP/2 pings while calls are open, and a TCP user timeout.
+/// seconds: HTTP/2 pings whether or not a call is open, so that a call that
+/// sent its request and waits for its answer is watched too, and a TCP user
+/// timeout.
 pub fn watched_tcp_channel(host: &str, port: u16) -> Result<Channel, Error> {
     let uri = format!("http://{}:{port}", bracketed(host));
     let endpoint = Endpoint::from_shared(uri.clone()).map_err(|_| Error::Address(uri))?;
@@ -504,7 +506,7 @@ pub fn watched_tcp_channel(host: &str, port: u16) -> Result<Channel, Error> {
     Ok(wide(endpoint)
         .http2_keep_alive_interval(WATCH_PING)
         .keep_alive_timeout(WATCH_PING_ANSWER)
-        .keep_alive_while_idle(false)
+        .keep_alive_while_idle(true)
         .connect_with_connector_lazy(tower::service_fn(move |_: Uri| {
             let host = host.clone();
             async move {

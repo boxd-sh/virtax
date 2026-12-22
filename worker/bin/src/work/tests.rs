@@ -421,6 +421,7 @@ mod disks;
 mod fetched;
 mod forgotten;
 mod giving_up;
+mod gone;
 mod handover;
 mod held;
 mod hibernation;
