@@ -1004,6 +1004,9 @@ impl Engine {
     }
 
     fn start_pushing(&self, layer: &Arc<Layer>) {
+        // Opened for writing: what lies past what its push has pushed is
+        // no one's, said before the push begins.
+        layer.unwritten_past_pushed();
         layer.owe_what_it_would_give_back();
         let before = self
             .pushing

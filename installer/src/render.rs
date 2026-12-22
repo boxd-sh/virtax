@@ -577,6 +577,26 @@ enum RenderedStoragePool<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         key: Option<&'a crate::spec::BucketKeySpec>,
     },
+    Gcs(GcsRendered<'a>),
+}
+
+/// A zonal bucket of Google Cloud Storage as each worker's storage configuration is given it.
+#[derive(Serialize)]
+struct GcsRendered<'a> {
+    store: &'static str,
+    bucket: &'a str,
+    prefix: &'a str,
+    size: u64,
+}
+
+/// The one place a gcs volume's keys in the storage configuration are said.
+fn rendered_gcs<'a>(bucket: &'a str, prefix: &'a str, size: u64) -> RenderedStoragePool<'a> {
+    RenderedStoragePool::Gcs(GcsRendered {
+        store: crate::spec::GCS_STORE,
+        bucket,
+        prefix,
+        size,
+    })
 }
 
 fn render_storage_toml(node: &WorkerNode, telemetry: Option<&TelemetrySpec>) -> Result<String> {
@@ -608,6 +628,12 @@ fn render_storage_toml(node: &WorkerNode, telemetry: Option<&TelemetrySpec>) -> 
                     size: size.0,
                     key: key.as_ref(),
                 },
+                StoragePoolSpec::GcsBucket {
+                    bucket,
+                    prefix,
+                    size,
+                    ..
+                } => rendered_gcs(bucket, prefix, size.0),
             };
             (name.as_str(), rendered)
         })

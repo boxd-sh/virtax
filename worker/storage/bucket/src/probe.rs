@@ -77,6 +77,10 @@ fn write(
         bytes::Bytes::copy_from_slice(data),
         condition,
         Tried::First,
+        // Written whole and written again whole, as the layout's marker is:
+        // a zonal store takes a writing that grows written over only from
+        // its holder.
+        crate::objects::Shape::Whole,
         Instant::now() + PROBE,
         Box::new(move |written| {
             let _ = sent.send(written);

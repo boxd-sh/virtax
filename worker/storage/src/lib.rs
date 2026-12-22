@@ -144,6 +144,7 @@ fn bucket_counters(
                         ("gone", failed.gone),
                         ("refused", failed.refused),
                         ("denied", failed.denied),
+                        ("unsent", failed.unsent),
                     ] {
                         observer.observe(
                             count,

@@ -262,6 +262,22 @@ jobs:
           path: dist/check-${{ needs.version.outputs.version }}
           retention-days: 1
 
+      # The Terraform provider: built and tested with every release, from its
+      # commit and under its version, and published by none. It is kept as
+      # this run's artifact alone, outside dist/<version>: in no sums, no
+      # manifest, no bucket and no GitHub release.
+      - name: Build and test the Terraform provider for Linux on x86-64
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: release/build-terraform-provider "$VERSION" "dist/terraform-provider-$VERSION" linux/amd64
+
+      - name: Keep the Terraform provider for Linux on x86-64 as the run's artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: terraform-provider-linux-x86_64
+          path: dist/terraform-provider-${{ needs.version.outputs.version }}
+          retention-days: 1
+
   build-linux-arm64:
     needs: version
     # arm64's own files, built natively on an arm64 runner rather than
@@ -387,6 +403,22 @@ jobs:
           path: dist/parts-${{ needs.version.outputs.version }}
           retention-days: 1
 
+      # The Terraform provider: built and tested with every release, from its
+      # commit and under its version, and published by none. It is kept as
+      # this run's artifact alone, outside dist/<version>: in no sums, no
+      # manifest, no bucket and no GitHub release.
+      - name: Build and test the Terraform provider for Linux on arm64
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: release/build-terraform-provider "$VERSION" "dist/terraform-provider-$VERSION" linux/arm64
+
+      - name: Keep the Terraform provider for Linux on arm64 as the run's artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: terraform-provider-linux-arm64
+          path: dist/terraform-provider-${{ needs.version.outputs.version }}
+          retention-days: 1
+
   build-macos:
     needs: version
     # Blacksmith's Apple Silicon runner, as in boxd: GitHub's own macOS arm64
@@ -429,6 +461,30 @@ jobs:
           path: |
             dist/${{ needs.version.outputs.version }}/vx-darwin-arm64.tar.gz
             dist/${{ needs.version.outputs.version }}/virtax-install-darwin-arm64
+          retention-days: 1
+
+      # The Go of setup's Linux runners, by the provider's go.mod; nothing is
+      # cached, as nothing else a release's build reads is.
+      - name: Install Go for the Terraform provider
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: terraform/go.mod
+          cache: false
+
+      # The Terraform provider: built and tested with every release, from its
+      # commit and under its version, and published by none. It is kept as
+      # this run's artifact alone, outside dist/<version>: in no sums, no
+      # manifest, no bucket and no GitHub release.
+      - name: Build and test the Terraform provider for macOS
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: release/build-terraform-provider "$VERSION" "dist/terraform-provider-$VERSION" darwin/arm64 darwin/amd64
+
+      - name: Keep the Terraform provider for macOS as the run's artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: terraform-provider-darwin
+          path: dist/terraform-provider-${{ needs.version.outputs.version }}
           retention-days: 1
 
   # On every ref, so that a run on a branch shows what a release would be made

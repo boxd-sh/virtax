@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# The Terraform provider, built with every release and published by none: its tests are run on this machine, then it is
+# built, with cgo off, for each platform given, as <out>/<os>_<arch>/terraform-provider-virtax_v<version>. A binary
+# for this machine's own platform is run once, and must say it is a plugin. On an arm64 Mac that runs x86-64 programs
+# (Rosetta) the tests are run for amd64 as well, and the log says when it does not. What it writes is kept as the
+# run's artifact alone: it is in none of a release's files, sums or manifest. Runs under macOS's bash 3.2 too.
+#
+#   release/build-terraform-provider <version> <out> <os>/<arch>...
+set -euo pipefail
+
+if [ $# -lt 3 ]; then
+    echo "usage: release/build-terraform-provider <version> <out> <os>/<arch>..." >&2
+    exit 2
+fi
+version=$1
+out=$2
+shift 2
+mkdir -p "$out"
+out=$(cd "$out" && pwd)
+cd "$(dirname "$0")/../terraform"
+
+export GOTOOLCHAIN=local CGO_ENABLED=0 GOFLAGS=-mod=readonly
+go version
+go mod download
+go vet ./...
+go test ./...
+if [ "$(go env GOHOSTOS)/$(go env GOHOSTARCH)" = darwin/arm64 ]; then
+    if arch -x86_64 /usr/bin/true 2>/dev/null; then
+        echo "this Mac runs x86-64 programs: the tests are run for amd64 too"
+        GOARCH=amd64 go test ./...
+    else
+        echo "this Mac runs no x86-64 programs: darwin/amd64 is built, and its tests are run for arm64 alone"
+    fi
+fi
+
+host="$(go env GOHOSTOS)/$(go env GOHOSTARCH)"
+for platform in "$@"; do
+    case "$platform" in
+    linux/amd64 | linux/arm64 | darwin/amd64 | darwin/arm64) ;;
+    *)
+        echo "build-terraform-provider: $platform is not one of linux/amd64, linux/arm64, darwin/amd64, darwin/arm64" >&2
+        exit 2
+        ;;
+    esac
+    os=${platform%/*}
+    arch=${platform#*/}
+    binary="$out/${os}_${arch}/terraform-provider-virtax_v$version"
+    GOOS=$os GOARCH=$arch go build -trimpath -ldflags "-s -w -X main.version=$version" -o "$binary" \
+        ./cmd/terraform-provider-virtax
+    echo "built $binary"
+    if [ "$platform" = "$host" ]; then
+        said=$("$binary" 2>&1 || true)
+        case "$said" in
+        *"This binary is a plugin"*) echo "ran it: it says it is a plugin" ;;
+        *)
+            echo "build-terraform-provider: $binary, run, did not say it is a plugin: $said" >&2
+            exit 1
+            ;;
+        esac
+    fi
+done

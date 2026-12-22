@@ -191,6 +191,7 @@ impl Objects for Remote {
         data: Bytes,
         condition: Condition,
         tried: Tried,
+        _shape: crate::objects::Shape,
         by: Instant,
         done: WriteAnswer,
     ) {

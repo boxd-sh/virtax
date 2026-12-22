@@ -2962,7 +2962,11 @@ struct ReadsCounted {
     reads: AtomicU64,
 }
 
-impl PoolIo for ReadsCounted {
+impl Through for ReadsCounted {
+    fn inner(&self) -> &dyn PoolIo {
+        &*self.pool
+    }
+
     fn held_by(&self, holds: virtax_storage::bucket::Holds) {
         self.pool.held_by(holds);
     }
@@ -3016,6 +3020,18 @@ impl PoolIo for ReadsCounted {
         self.pool.fresh(at, len);
     }
 
+    fn unwritten(&self, at: u64, len: u64) {
+        self.pool.unwritten(at, len);
+    }
+
+    fn shaped(&self, at: u64, len: u64, shape: virtax_storage::bucket::Shape) {
+        self.pool.shaped(at, len, shape);
+    }
+
+    fn checkpoints_apart(&self) -> Option<std::time::Duration> {
+        self.pool.checkpoints_apart()
+    }
+
     fn give_back(
         &self,
         at: u64,
@@ -3028,6 +3044,8 @@ impl PoolIo for ReadsCounted {
         self.pool.forget(at, len);
     }
 }
+
+through!(ReadsCounted);
 
 /// A follower reads a log of many small batches, as a database that flushes
 /// each commit writes, in a few large reads of the pool, not each batch with
@@ -3107,7 +3125,11 @@ impl Counted {
     }
 }
 
-impl PoolIo for Counted {
+impl Through for Counted {
+    fn inner(&self) -> &dyn PoolIo {
+        &*self.pool
+    }
+
     fn held_by(&self, holds: virtax_storage::bucket::Holds) {
         self.pool.held_by(holds);
     }
@@ -3153,6 +3175,18 @@ impl PoolIo for Counted {
         self.pool.fresh(at, len);
     }
 
+    fn unwritten(&self, at: u64, len: u64) {
+        self.pool.unwritten(at, len);
+    }
+
+    fn shaped(&self, at: u64, len: u64, shape: virtax_storage::bucket::Shape) {
+        self.pool.shaped(at, len, shape);
+    }
+
+    fn checkpoints_apart(&self) -> Option<std::time::Duration> {
+        self.pool.checkpoints_apart()
+    }
+
     fn give_back(
         &self,
         at: u64,
@@ -3165,6 +3199,8 @@ impl PoolIo for Counted {
         self.pool.forget(at, len);
     }
 }
+
+through!(Counted);
 
 /// A disk written on worker-0, whose reads there are counted, moved to
 /// worker-1, which writes nothing: worker-0 gave it up, and worker-1 writes
@@ -3484,7 +3520,11 @@ impl CheckpointHeaderHeld {
     }
 }
 
-impl PoolIo for CheckpointHeaderHeld {
+impl Through for CheckpointHeaderHeld {
+    fn inner(&self) -> &dyn PoolIo {
+        &*self.pool
+    }
+
     fn held_by(&self, holds: virtax_storage::bucket::Holds) {
         self.pool.held_by(holds);
     }
@@ -3524,6 +3564,8 @@ impl PoolIo for CheckpointHeaderHeld {
         self.pool.write_then(at, data, done);
     }
 }
+
+through!(CheckpointHeaderHeld);
 
 /// A place granted to a live layer for a checkpoint slot is read by the
 /// worker following it before the slot's header is written there: the
@@ -3634,7 +3676,11 @@ struct HeadersCounted {
     read: Mutex<BTreeSet<u64>>,
 }
 
-impl PoolIo for HeadersCounted {
+impl Through for HeadersCounted {
+    fn inner(&self) -> &dyn PoolIo {
+        &*self.pool
+    }
+
     fn held_by(&self, holds: virtax_storage::bucket::Holds) {
         self.pool.held_by(holds);
     }
@@ -3669,6 +3715,8 @@ impl PoolIo for HeadersCounted {
         self.pool.write_then(at, data, done);
     }
 }
+
+through!(HeadersCounted);
 
 /// A worker that takes a volume over trusts nothing it read of the live
 /// layer while another worker wrote it: the take-over reads the header of
@@ -3807,7 +3855,11 @@ impl LastRead {
     }
 }
 
-impl PoolIo for LastRead {
+impl Through for LastRead {
+    fn inner(&self) -> &dyn PoolIo {
+        &*self.pool
+    }
+
     fn held_by(&self, holds: virtax_storage::bucket::Holds) {
         self.pool.held_by(holds);
     }
@@ -3862,6 +3914,18 @@ impl PoolIo for LastRead {
         self.pool.fresh(at, len);
     }
 
+    fn unwritten(&self, at: u64, len: u64) {
+        self.pool.unwritten(at, len);
+    }
+
+    fn shaped(&self, at: u64, len: u64, shape: virtax_storage::bucket::Shape) {
+        self.pool.shaped(at, len, shape);
+    }
+
+    fn checkpoints_apart(&self) -> Option<std::time::Duration> {
+        self.pool.checkpoints_apart()
+    }
+
     fn give_back(
         &self,
         at: u64,
@@ -3874,6 +3938,8 @@ impl PoolIo for LastRead {
         self.pool.forget(at, len);
     }
 }
+
+through!(LastRead);
 
 /// A segment the writer gives back after its follower's last look, the one
 /// the follower read last, is granted again to the layer once the follower
@@ -4523,7 +4589,7 @@ fn a_place_kept_for_a_put_and_found_again_as_another_segment_of_the_same_layer_i
     taken.flush().expect("a flush there");
     settle(&there);
     let kept_before = here.kept_back();
-    let life_before = gated.life(s);
+    let life_before = PoolIo::life(gated.as_ref(), s);
     here.follow(&volume, Some(pushed(&place, "v-0")))
         .expect("a follow back");
     assert_eq!(
@@ -4531,7 +4597,11 @@ fn a_place_kept_for_a_put_and_found_again_as_another_segment_of_the_same_layer_i
         kept_before - 1,
         "what was kept of S, found again as another segment of v-0, and that alone, is let go of"
     );
-    assert_ne!(gated.life(s), life_before, "S begins another life here");
+    assert_ne!(
+        PoolIo::life(gated.as_ref(), s),
+        life_before,
+        "S begins another life here"
+    );
     gated.let_held_give_backs_go();
     let _ = here.give_back_kept();
     model.check(&taken);
