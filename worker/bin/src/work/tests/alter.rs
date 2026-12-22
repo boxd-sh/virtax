@@ -488,6 +488,61 @@ async fn a_size_given_before_a_storage_restart_is_given_again() {
     trial.end().await;
 }
 
+/// A machine stopped while init refused a change for now says nothing of
+/// that refusal once stopped: init's words go with its telling, and another
+/// reason it still has is told alone (here a resize's, which a stop does not
+/// end), not joined to them.
+#[tokio::test]
+async fn a_machine_stopped_while_init_refuses_a_change_no_longer_says_init_s_words() {
+    let name = "m-refused-stopped";
+    let words = "the machine has no interface for the net eth1 yet";
+    let other = "another reason";
+    let trial = running_named(name, None).await;
+    let (local, processes) = (trial.local.clone(), trial.processes.clone());
+    until_did(&processes, name, |did| did.contains(&began(&["eth0"], &[]))).await;
+    processes
+        .running
+        .lock()
+        .unwrap()
+        .values()
+        .for_each(|(_, vmm)| vmm.0.lock().unwrap().refuses_begin = Some(words.to_owned()));
+    change_named(&local, name, &|m| {
+        m.shape.nets.push(Net {
+            name: "eth1".into(),
+            address: "10.64.1.3".into(),
+            scope: None,
+            routes: Vec::new(),
+        });
+    });
+    let id = MachineId::from(name);
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while crate::waiting::reason(&id, crate::waiting::Source::Begin).as_deref() != Some(words) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the refused change holds the machine back in init's words");
+    crate::waiting::says(&id, crate::waiting::Source::Resize, other);
+    change_named(&local, name, &|m| m.wanted = Phase::Stopped);
+    want(&local, phase_of(name, Phase::Stopped)).await;
+    let told = crate::waiting::told(&id);
+    let joined = told
+        .iter()
+        .position(|said| {
+            said.as_deref()
+                .is_some_and(|said| said.contains(words) && said.contains(other))
+        })
+        .expect("both reasons were told together while it ran");
+    assert!(
+        told[joined..]
+            .iter()
+            .any(|said| said.as_deref() == Some(other)),
+        "once stopped, the other reason is told without init's words: {told:?}"
+    );
+    crate::waiting::over(&id, crate::waiting::Source::Resize);
+    trial.end().await;
+}
+
 /// A vmm that will not plug a device into its running machine (an arm64 one,
 /// NoPlugThere): the disk is not plugged, nothing else is done to the
 /// machine, and its words are what holds the machine back, as the worker says

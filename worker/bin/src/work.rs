@@ -10914,6 +10914,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             tracing::info!(%id, "a machine marked as maybe slowed is given up: the mark goes with it");
         }
         waiting::over(id, waiting::Source::Slowed);
+        // What init refused while it ran is no longer why it waits: its
+        // telling went with it, and it is told again when it next runs.
+        waiting::over(id, waiting::Source::Begin);
         let found = lock(&self.held).0.get(id).cloned();
         let Some(held) = found else {
             return Ok(());
