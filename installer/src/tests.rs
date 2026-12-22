@@ -1284,3 +1284,21 @@ fn a_terminal_for_standard_input_is_refused_at_once() {
         crate::spec::ClusterSource::Stdin
     );
 }
+
+/// Input without an end is not held whole: past the bound it is refused in words.
+#[test]
+fn standard_input_past_its_bound_is_refused() {
+    use std::io::Read as _;
+    let endless = std::io::repeat(b'y');
+    assert_eq!(
+        crate::spec::from_standard_input(endless, false)
+            .expect_err("no end")
+            .to_string(),
+        "standard input holds more than 8 MiB, which no cluster file does"
+    );
+    let at_most = std::io::repeat(b'#').take(crate::spec::STANDARD_INPUT_MOST);
+    assert!(
+        crate::spec::from_standard_input(at_most, false).is_ok(),
+        "the bound itself is taken"
+    );
+}

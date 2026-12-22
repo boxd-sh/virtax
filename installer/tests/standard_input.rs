@@ -144,3 +144,28 @@ fn a_mistake_in_a_piped_file_is_refused_in_the_words_of_the_same_file_by_its_pat
         String::from_utf8_lossy(&piped.stderr).contains("invalid cluster spec in standard input")
     );
 }
+
+/// A run's first line says where its file and state are, before anything else it says: the warning of an example name
+/// comes after it.
+#[test]
+fn the_first_line_comes_before_an_example_name_s_warning() {
+    let with_example = example().replacen(
+        "# dns = { address = \"203.0.113.11\", name = \"ns1.example.com\" }",
+        "dns = { address = \"203.0.113.11\", name = \"ns1.example.com\" }",
+        1,
+    );
+    assert_ne!(
+        with_example,
+        example(),
+        "the example's DNS line is there to uncomment"
+    );
+    let here = tempfile::tempdir().expect("where the installer runs");
+    let run = up(here.path(), &["-", "--dry-run"], &with_example);
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert!(
+        lines[0].starts_with("virtax-install: the cluster file is standard input"),
+        "{stdout}"
+    );
+    assert!(lines[1].starts_with("virtax-install: warning:"), "{stdout}");
+}

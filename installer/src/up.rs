@@ -406,9 +406,6 @@ pub async fn run(
 ) -> Result<()> {
     let source = crate::spec::ClusterSource::of(cluster_path);
     let mut spec = ClusterSpec::load(&source)?;
-    for warning in spec.example_name_warnings() {
-        println!("virtax-install: warning: {warning}");
-    }
     let state_path = match state_dir {
         Some(path) => path.to_path_buf(),
         None => default_state_dir(&source),
@@ -417,6 +414,9 @@ pub async fn run(
         "virtax-install: the cluster file is {source}, and its state is in {}",
         state_path.display()
     );
+    for warning in spec.example_name_warnings() {
+        println!("virtax-install: warning: {warning}");
+    }
 
     let need_default_ca = spec.cluster.issuers.is_empty();
     let mut state = ClusterState::load_or_init(&state_path, need_default_ca)?;

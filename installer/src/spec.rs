@@ -610,18 +610,32 @@ impl std::fmt::Display for ClusterSource {
     }
 }
 
+/// The most standard input is read for a cluster file: far past any, so that input without an end is refused.
+pub const STANDARD_INPUT_MOST: u64 = 8 << 20;
+
 /// Everything `input` holds until it ends, as the cluster file: refused at once when it is a terminal (nothing is
 /// asked on standard input, so a run would wait for typing), and when it holds nothing.
-pub fn from_standard_input(mut input: impl std::io::Read, terminal: bool) -> Result<String> {
+pub fn from_standard_input(input: impl std::io::Read, terminal: bool) -> Result<String> {
+    use std::io::Read as _;
     if terminal {
         bail!(
             "the cluster file is read from standard input when its path is -, and standard input is a terminal: pipe the file in (virtax-install up - < cluster.toml), or give its path"
         );
     }
-    let mut text = String::new();
+    let mut bytes = Vec::new();
     input
-        .read_to_string(&mut text)
+        .take(STANDARD_INPUT_MOST + 1)
+        .read_to_end(&mut bytes)
         .context("failed to read the cluster file from standard input")?;
+    if bytes.len() as u64 > STANDARD_INPUT_MOST {
+        bail!(
+            "standard input holds more than {} MiB, which no cluster file does",
+            STANDARD_INPUT_MOST >> 20
+        );
+    }
+    let text = String::from_utf8(bytes).map_err(|_| {
+        anyhow::anyhow!("standard input is not text: a cluster file is TOML, in UTF-8")
+    })?;
     if text.trim().is_empty() {
         bail!(
             "standard input held nothing: the cluster file is read from it whole when its path is -"
