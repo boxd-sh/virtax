@@ -142,7 +142,7 @@ fn lost(status: &Status) -> bool {
         )
 }
 
-fn translated(status: Status, machine: &str) -> Status {
+pub(crate) fn translated(status: Status, machine: &str) -> Status {
     match failure::detail_name(&status).as_deref() {
         Some("virtax.worker.NotMoving") => failure::renamed(&status, "virtax.machine.NotMoving"),
         Some(name) => match name.strip_prefix("virtax.files.") {

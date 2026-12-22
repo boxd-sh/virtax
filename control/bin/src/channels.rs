@@ -3,6 +3,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use tonic::transport::Channel;
 
+/// One channel to each node, made once and kept: pinged all along, so that
+/// a call to a node gone without a word fails within seconds,
+/// its connection is let go and the next call makes a new one; a call that
+/// rightly lasts, a followed stream, lives as long as both ends are there.
 #[derive(Clone, Default)]
 pub struct Channels(Arc<Mutex<HashMap<String, Channel>>>);
 
@@ -12,7 +16,7 @@ impl Channels {
         if let Some(channel) = known.get(at) {
             return Ok(channel.clone());
         }
-        let channel = virtax_program::tcp_channel(at, port)?;
+        let channel = virtax_program::node_channel(at, port)?;
         known.insert(at.to_owned(), channel.clone());
         Ok(channel)
     }

@@ -420,13 +420,33 @@ fn watched_listener(at: SocketAddr) -> io::Result<TcpListener> {
 /// stop within seconds while calls are open: HTTP/2 pings, each to be
 /// answered within [`WATCH_PING_ANSWER`].
 pub fn pinged_tcp_channel(host: &str, port: u16, connect: Duration) -> Result<Channel, Error> {
+    pinged_channel(host, port, connect, false)
+}
+
+/// A channel from one node to another, made once and kept: its connection is
+/// given up after [`NODE_CONNECT`], and it is pinged every [`WATCH_PING`],
+/// each ping to be answered within [`WATCH_PING_ANSWER`], whether or not a
+/// call is open. So a call to a node gone without a word, one that waits for
+/// an answer or follows a stream with nothing left to send, fails within
+/// seconds, its connection is let go and the next call makes a new one; a
+/// call that rightly lasts lives as long as both ends are there.
+pub fn node_channel(host: &str, port: u16) -> Result<Channel, Error> {
+    pinged_channel(host, port, NODE_CONNECT, true)
+}
+
+fn pinged_channel(
+    host: &str,
+    port: u16,
+    connect: Duration,
+    while_idle: bool,
+) -> Result<Channel, Error> {
     let uri = format!("http://{}:{port}", bracketed(host));
     let endpoint = Endpoint::from_shared(uri.clone()).map_err(|_| Error::Address(uri))?;
     let host = host.to_owned();
     Ok(wide(endpoint)
         .http2_keep_alive_interval(WATCH_PING)
         .keep_alive_timeout(WATCH_PING_ANSWER)
-        .keep_alive_while_idle(false)
+        .keep_alive_while_idle(while_idle)
         .connect_with_connector_lazy(tower::service_fn(move |_: Uri| {
             let host = host.clone();
             async move {
@@ -439,6 +459,34 @@ pub fn pinged_tcp_channel(host: &str, port: u16, connect: Duration) -> Result<Ch
                 Ok::<_, Box<dyn std::error::Error + Send + Sync>>(TokioIo::new(stream))
             }
         })))
+}
+
+/// `status` as a call that failed with it is to be seen: one that ended
+/// because its connection did (the other node gone without a word, a ping
+/// unanswered) fails as unavailable, whatever code its transport gave it,
+/// with the transport's words; one the other node answered is as it said.
+pub fn unavailable_when_gone(status: tonic::Status) -> tonic::Status {
+    if status.code() != tonic::Code::Unavailable && std::error::Error::source(&status).is_some() {
+        return tonic::Status::unavailable(status.message().to_owned());
+    }
+    status
+}
+
+/// How long a call from one node to another waits for its connection to be
+/// made: room for one lost opening segment to be sent again, and no more.
+pub const NODE_CONNECT: Duration = Duration::from_secs(2);
+
+/// `endpoint` as a [`node_channel`]'s, for a caller that connects it itself:
+/// its connection is given up after [`NODE_CONNECT`], and it is pinged
+/// whether or not a call is open, so that a node gone without a word fails
+/// its calls within seconds.
+pub fn node_endpoint(endpoint: Endpoint) -> Endpoint {
+    wide(endpoint)
+        .connect_timeout(NODE_CONNECT)
+        .tcp_nodelay(true)
+        .http2_keep_alive_interval(WATCH_PING)
+        .keep_alive_timeout(WATCH_PING_ANSWER)
+        .keep_alive_while_idle(true)
 }
 
 /// Why a call of a [`pinged_tcp_channel`] failed when its connection was not
