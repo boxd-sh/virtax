@@ -417,8 +417,9 @@ fn watched_listener(at: SocketAddr) -> io::Result<TcpListener> {
 
 /// A channel like [`tcp_channel`] that gives up connecting after `connect`,
 /// failing its call with [`Unconnected`], and whose connection is seen to
-/// stop within seconds while calls are open: HTTP/2 pings, each to be
-/// answered within [`WATCH_PING_ANSWER`].
+/// stop within seconds while a handle of the channel is left: HTTP/2 pings,
+/// each to be answered within [`WATCH_PING_ANSWER`]. A stream still read
+/// after every handle of its channel is dropped is not pinged.
 pub fn pinged_tcp_channel(host: &str, port: u16, connect: Duration) -> Result<Channel, Error> {
     pinged_channel(host, port, connect, false)
 }
@@ -496,9 +497,9 @@ pub fn node_endpoint(endpoint: Endpoint) -> Endpoint {
 pub struct Unconnected(pub Duration);
 
 /// A channel like [`tcp_channel`] whose connection is seen to stop within
-/// seconds: HTTP/2 pings whether or not a call is open, so that a call that
-/// sent its request and waits for its answer is watched too, and a TCP user
-/// timeout.
+/// seconds: HTTP/2 pings whether or not a handle of the channel is left, so
+/// that a stream still read after every handle is dropped is watched too,
+/// and a TCP user timeout.
 pub fn watched_tcp_channel(host: &str, port: u16) -> Result<Channel, Error> {
     let uri = format!("http://{}:{port}", bracketed(host));
     let endpoint = Endpoint::from_shared(uri.clone()).map_err(|_| Error::Address(uri))?;

@@ -306,36 +306,34 @@ async fn exec(
     let pumping = tokio::spawn(aim(typed, aimed));
     let id = writing.id();
     loop {
-        let Some(said) = written.recv().await else {
-            match rejoin(&signed, &name, &target).await {
-                Ok(again) => {
-                    written = again;
-                    continue;
-                }
-                Err(why) => {
-                    let _ = writing
-                        .extended_data_bytes(ERRORS, Bytes::from(format!("{why}\r\n")))
-                        .await;
+        let broke = match written.recv().await {
+            None => None,
+            Some(Written::Unavailable(why)) => Some(why),
+            Some(Written::Output(bytes)) => {
+                if writing.data_bytes(bytes).await.is_err() {
                     break;
                 }
+                continue;
             }
-        };
-        let sent = match said {
-            Written::Output(bytes) => writing.data_bytes(bytes).await,
-            Written::Errors(bytes) => writing.extended_data_bytes(ERRORS, bytes).await,
-            Written::Exited(Exited::Code(code)) => {
+            Some(Written::Errors(bytes)) => {
+                if writing.extended_data_bytes(ERRORS, bytes).await.is_err() {
+                    break;
+                }
+                continue;
+            }
+            Some(Written::Exited(Exited::Code(code))) => {
                 let _ = writing
                     .exit_status(u32::from_ne_bytes(code.to_ne_bytes()))
                     .await;
                 break;
             }
-            Written::Exited(Exited::Signal(name)) => {
+            Some(Written::Exited(Exited::Signal(name))) => {
                 let _ = handle
                     .exit_signal_request(id, sig(&name), false, String::new(), String::new())
                     .await;
                 break;
             }
-            Written::Taken => {
+            Some(Written::Taken) => {
                 let _ = writing
                     .extended_data_bytes(
                         ERRORS,
@@ -345,8 +343,18 @@ async fn exec(
                 break;
             }
         };
-        if sent.is_err() {
-            break;
+        match rejoin(&signed, &name, &target).await {
+            Ok(again) => written = again,
+            Err(why) => {
+                let said = match broke {
+                    Some(broke) => {
+                        format!("the machine's worker is unavailable: {broke}\r\n{why}\r\n")
+                    }
+                    None => format!("{why}\r\n"),
+                };
+                let _ = writing.extended_data_bytes(ERRORS, Bytes::from(said)).await;
+                break;
+            }
         }
     }
     typing.abort();

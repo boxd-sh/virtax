@@ -160,12 +160,30 @@ fn wire_typed(said: Typed) -> wire::Typed {
 }
 
 /// What a command writes, as init says it, until it ends or is taken; a
-/// call that breaks just ends the stream, so that the command can be joined
-/// again.
+/// call that breaks before either ends with the worker unavailable, so that
+/// the command can be joined again.
 fn relayed(mut answers: Streaming<Chunk>) -> mpsc::Receiver<Written> {
     let (written, out) = mpsc::channel(SAID_WAITING);
     tokio::spawn(async move {
-        while let Ok(Some(chunk)) = answers.message().await {
+        loop {
+            let chunk = match answers.message().await {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => {
+                    let _ = written
+                        .send(Written::Unavailable(String::from(
+                            "the machine's worker ended the call before the command ended",
+                        )))
+                        .await;
+                    return;
+                }
+                Err(status) => {
+                    let status = virtax_program::unavailable_when_gone(status);
+                    let _ = written
+                        .send(Written::Unavailable(status.message().to_owned()))
+                        .await;
+                    return;
+                }
+            };
             let Ok(said) = wire::Written::decode(chunk.bytes.as_slice()) else {
                 continue;
             };
@@ -827,13 +845,62 @@ mod gone {
             Status,
         > {
             let first = tokio_stream::once(Ok(Chunk {
-                bytes: b"first".to_vec(),
+                bytes: prost::Message::encode_to_vec(&super::wire::Written {
+                    written: Some(super::wire::written::Written::Output(b"first".to_vec())),
+                }),
             }));
             Ok(Response::new(Box::pin(tokio_stream::StreamExt::chain(
                 first,
                 tokio_stream::pending(),
             ))))
         }
+    }
+
+    /// A command in a machine whose worker goes silent, as one whose host
+    /// lost power does, after it wrote: the caller is given what it wrote,
+    /// then within seconds that the worker is unavailable, and not an end
+    /// with nothing said.
+    #[tokio::test]
+    async fn a_command_in_a_machine_whose_worker_goes_silent_ends_unavailable_within_seconds() {
+        let listener = tokio::net::TcpListener::bind((virtax_program::testing::loopback(), 0))
+            .await
+            .expect("a port");
+        let at = listener.local_addr().expect("its address");
+        tokio::spawn(async move {
+            virtax_program::server()
+                .add_service(ReachServer::new(Worker))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await
+        });
+        let relay = Relay::to(at).await;
+        let channel = worker_channel(format!("http://{}", relay.at))
+            .await
+            .expect("the worker is reached");
+        let answers = super::ReachClient::new(channel)
+            .call(tokio_stream::iter(vec![CallRequest::default()]))
+            .await
+            .expect("the call is taken")
+            .into_inner();
+        let mut written = super::relayed(answers);
+        assert_eq!(
+            written.recv().await,
+            Some(super::Written::Output(bytes::Bytes::from_static(b"first")))
+        );
+        relay.silence();
+        let silenced = Instant::now();
+        let last = tokio::time::timeout(Duration::from_secs(20), written.recv())
+            .await
+            .expect("the command's stream ends within seconds of the worker going silent");
+        assert!(
+            matches!(last, Some(super::Written::Unavailable(_))),
+            "{last:?}"
+        );
+        assert!(
+            silenced.elapsed() < Duration::from_secs(12),
+            "it ended after {:?}",
+            silenced.elapsed()
+        );
+        assert_eq!(written.recv().await, None, "nothing comes after");
     }
 
     /// A request into a machine whose worker goes silent, as one whose host
@@ -864,7 +931,7 @@ mod gone {
             .await
             .expect("a chunk")
             .expect("not the end");
-        assert_eq!(first.bytes, b"first");
+        assert!(!first.bytes.is_empty());
         relay.silence();
         let silenced = Instant::now();
         let ended = tokio::time::timeout(Duration::from_secs(20), answers.message())

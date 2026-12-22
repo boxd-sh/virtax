@@ -282,6 +282,7 @@ impl wire::init_server::Init for FakeInit {
                         }),
                     }),
                     Written::Taken => wire::written::Written::Taken(wire::Taken {}),
+                    Written::Unavailable(why) => return Err(Status::unavailable(why)),
                 }),
             })
         });
