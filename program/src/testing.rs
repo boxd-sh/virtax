@@ -130,3 +130,126 @@ pub fn unimplemented<T: std::fmt::Debug>(answer: Result<T, tonic::Status>) {
         Ok(answer) => panic!("expected UNIMPLEMENTED, got {answer:?}"),
     }
 }
+
+/// A relay between two ends on loopback, standing for the network between
+/// two hosts: every connection made to it is passed on to `to`, bytes both
+/// ways, until [`Relay::silence`]. Silenced, a connection passes nothing more
+/// either way and stays open, as one to a host that lost power or a program
+/// held still does; connections made after are passed on as before.
+pub struct Relay {
+    pub at: std::net::SocketAddr,
+    made: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    silenced_below: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    stop: tokio_util::sync::CancellationToken,
+}
+
+impl Relay {
+    /// A relay on loopback to `to`.
+    pub async fn to(to: std::net::SocketAddr) -> Self {
+        Self::listening((loopback(), 0).into(), to).await
+    }
+
+    /// A relay listening at `at` to `to`.
+    pub async fn listening(at: std::net::SocketAddr, to: std::net::SocketAddr) -> Self {
+        use std::sync::atomic::Ordering;
+        let listener = tokio::net::TcpListener::bind(at)
+            .await
+            .expect("the relay listens");
+        let at = listener.local_addr().expect("the relay's address");
+        let made = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let silenced_below = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let stop = tokio_util::sync::CancellationToken::new();
+        {
+            let (made, silenced_below, stop) = (made.clone(), silenced_below.clone(), stop.clone());
+            tokio::spawn(async move {
+                loop {
+                    let accepted = tokio::select! {
+                        () = stop.cancelled() => return,
+                        accepted = listener.accept() => accepted,
+                    };
+                    let Ok((from, _)) = accepted else { continue };
+                    let Ok(onward) = tokio::net::TcpStream::connect(to).await else {
+                        continue;
+                    };
+                    let _ = from.set_nodelay(true);
+                    let _ = onward.set_nodelay(true);
+                    let id = made.fetch_add(1, Ordering::SeqCst);
+                    let (from_read, from_write) = from.into_split();
+                    let (onward_read, onward_write) = onward.into_split();
+                    for (read, write) in [(from_read, onward_write), (onward_read, from_write)] {
+                        let (silenced_below, stop) = (silenced_below.clone(), stop.clone());
+                        tokio::spawn(async move {
+                            tokio::select! {
+                                () = stop.cancelled() => {}
+                                () = pass(read, write, id, &silenced_below) => {}
+                            }
+                        });
+                    }
+                }
+            });
+        }
+        Self {
+            at,
+            made,
+            silenced_below,
+            stop,
+        }
+    }
+
+    /// Every connection made so far passes nothing more and stays open.
+    pub fn silence(&self) {
+        use std::sync::atomic::Ordering;
+        self.silenced_below
+            .store(self.made.load(Ordering::SeqCst), Ordering::SeqCst);
+    }
+
+    /// How many connections were made through the relay.
+    pub fn connections(&self) -> u64 {
+        self.made.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+/// Passes what `read` gives to `write` until the connection `id` is
+/// silenced; then holds both, passing nothing, until the relay stops.
+async fn pass(
+    mut read: tokio::net::tcp::OwnedReadHalf,
+    mut write: tokio::net::tcp::OwnedWriteHalf,
+    id: u64,
+    silenced_below: &std::sync::atomic::AtomicU64,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let silenced = || id < silenced_below.load(std::sync::atomic::Ordering::SeqCst);
+    let mut buffer = vec![0u8; 64 << 10];
+    loop {
+        if silenced() {
+            break;
+        }
+        let read_now = tokio::select! {
+            read = read.read(&mut buffer) => read,
+            () = async {
+                while !silenced() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            } => break,
+        };
+        let Ok(count) = read_now else { return };
+        if count == 0 || silenced() {
+            if count == 0 {
+                let _ = write.shutdown().await;
+                return;
+            }
+            break;
+        }
+        if write.write_all(&buffer[..count]).await.is_err() {
+            return;
+        }
+    }
+    let _held = (read, write);
+    std::future::pending::<()>().await;
+}

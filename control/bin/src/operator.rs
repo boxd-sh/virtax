@@ -24,7 +24,7 @@ type Nodes = NodesClient<
 fn nodes(config: &Path) -> anyhow::Result<Nodes> {
     let Configuration { common, own } = Configuration::load(config)?;
     let proof = NodeProof::new(common.node_key.as_ref());
-    let channel = virtax_program::tcp_channel(own.at.as_str(), ports::NODES)?;
+    let channel = virtax_program::node_channel(own.at.as_str(), ports::NODES)?;
     Ok(NodesClient::with_interceptor(channel, proof.carry()))
 }
 
@@ -41,7 +41,9 @@ async fn propose(config: &Path, change: change::Change) -> anyhow::Result<Outcom
     );
     let mut last = None;
     for at in ats {
-        let channel = virtax_program::tcp_channel(&at, ports::NODES)?;
+        // A node that is not reached is never asked, and the next is: its
+        // connection is not made within the bound (the call never left).
+        let channel = virtax_program::node_channel(&at, ports::NODES)?;
         let answer = NodesClient::with_interceptor(channel, proof.carry())
             .propose(ProposeRequest {
                 from: own.name.to_string(),
@@ -391,5 +393,83 @@ mod emptiable_tests {
         );
         assert!(refusal(&[volume(None, None, true, 0)]).contains("live layer"));
         assert!(refusal(&[volume(None, None, false, 2)]).contains("2 segments"));
+    }
+}
+
+#[cfg(test)]
+mod gone {
+    use std::time::{Duration, Instant};
+
+    use virtax_cluster::proto::nodes_server::{Nodes, NodesServer};
+    use virtax_cluster::proto::{ProposeAnswer, ProposeRequest, RaiseRules, change};
+    use virtax_program::testing::Relay;
+
+    /// A control node that takes a proposal and never answers it.
+    struct Holding;
+
+    #[tonic::async_trait]
+    impl Nodes for Holding {
+        async fn propose(
+            &self,
+            _: tonic::Request<ProposeRequest>,
+        ) -> Result<tonic::Response<ProposeAnswer>, tonic::Status> {
+            std::future::pending().await
+        }
+    }
+
+    /// An operator's command to a control node that goes silent while it has
+    /// the command, as one whose host lost power does, ends within seconds,
+    /// saying the change may or may not have been taken.
+    #[tokio::test]
+    async fn a_command_to_a_control_node_gone_silent_ends_within_seconds() {
+        let listener = tokio::net::TcpListener::bind((virtax_program::testing::loopback(), 0))
+            .await
+            .expect("a port");
+        let serving = listener.local_addr().expect("its address");
+        tokio::spawn(async move {
+            virtax_program::server()
+                .add_service(NodesServer::new(Holding))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await
+        });
+        let own = virtax_program::testing::loopback();
+        let relay = Relay::listening((own, virtax_cluster::ports::NODES).into(), serving).await;
+        let directory = tempfile::tempdir().expect("a directory");
+        let config = directory.path().join("control.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "[common]\ncontrols = [{{ name = \"ctl-0\", at = \"{own}\" }}]\nkek = \"kek\"\nnode_key = \"node\"\n\n[own]\nname = \"ctl-0\"\nat = \"{own}\"\n"
+            ),
+        )
+        .expect("the configuration is written");
+        let proposing = tokio::spawn(async move {
+            super::propose(&config, change::Change::RaiseRules(RaiseRules { to: 99 })).await
+        });
+        let since = Instant::now();
+        while relay.connections() == 0 {
+            assert!(
+                since.elapsed() < Duration::from_secs(5),
+                "the command reaches the node"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        relay.silence();
+        let silenced = Instant::now();
+        let ended = tokio::time::timeout(Duration::from_secs(20), proposing)
+            .await
+            .expect("the command ends within seconds of the node going silent")
+            .expect("the command ran");
+        let error = ended.expect_err("the command fails");
+        assert!(
+            format!("{error:#}").contains("may or may not have taken the change"),
+            "{error:#}"
+        );
+        assert!(
+            silenced.elapsed() < Duration::from_secs(12),
+            "it ended after {:?}",
+            silenced.elapsed()
+        );
     }
 }

@@ -449,8 +449,10 @@ impl Real {
         if let Some(client) = clients.get(control.name.as_str()) {
             return Some(client.clone());
         }
+        // Pinged all along: a connection to a node gone without a word is
+        // let go within seconds, not kept for every call after.
         let Ok(channel) =
-            virtax_program::tcp_channel(control.at.as_str(), virtax_cluster::ports::NODES)
+            virtax_program::node_channel(control.at.as_str(), virtax_cluster::ports::NODES)
         else {
             tracing::warn!(control = %control.name.as_str(), "the control node's address is unusable");
             return None;

@@ -17,7 +17,7 @@ pub async fn typed(
     command: &str,
     patience: Duration,
 ) -> anyhow::Result<Vec<String>> {
-    let channel = virtax_program::tcp_channel(at, ports::WORKERS)?;
+    let channel = virtax_program::node_channel(at, ports::WORKERS)?;
     let mut reach = ReachClient::with_interceptor(channel, proof);
     let (typing, typed) = mpsc::channel(4);
     let request = |request| ConsoleRequest {
@@ -28,9 +28,9 @@ pub async fn typed(
             machine: machine.to_owned(),
         })))
         .await?;
-    let mut written = reach
-        .console(ReceiverStream::new(typed))
+    let mut written = tokio::time::timeout(patience, reach.console(ReceiverStream::new(typed)))
         .await
+        .with_context(|| format!("the worker does not open the machine's console in {patience:?}"))?
         .context("the worker does not open the machine's console")?
         .into_inner();
     typing

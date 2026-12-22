@@ -46,7 +46,7 @@ pub async fn report(
     let clients: Vec<_> = controls
         .into_iter()
         .filter_map(|control| {
-            match virtax_program::tcp_channel(control.at.as_str(), ports::NODES) {
+            match virtax_program::node_channel(control.at.as_str(), ports::NODES) {
                 Ok(channel) => Some((
                     control,
                     NodesClient::with_interceptor(channel, proof.carry()),

@@ -42,7 +42,7 @@ impl Asking {
         let controls = controls
             .iter()
             .filter_map(|control| {
-                match virtax_program::tcp_channel(control.at.as_str(), ports::NODES) {
+                match virtax_program::node_channel(control.at.as_str(), ports::NODES) {
                     Ok(channel) => Some((
                         control.clone(),
                         NodesClient::with_interceptor(channel, proof.carry()),

@@ -282,6 +282,11 @@ impl wire::init_server::Init for FakeInit {
                         }),
                     }),
                     Written::Taken => wire::written::Written::Taken(wire::Taken {}),
+                    Written::Unavailable => {
+                        return Err(Status::unavailable(
+                            virtax_ingress::gateway::inside::WORKER_DOES_NOT_ANSWER,
+                        ));
+                    }
                 }),
             })
         });

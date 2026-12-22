@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::service::Interceptor;
-use tonic::transport::Endpoint;
+use tonic::transport::{Channel, Endpoint};
 use tonic::{Code, Request, Status, Streaming};
 use virtax_cluster::ports;
 use virtax_cluster::proof::NodeProof;
@@ -159,13 +159,32 @@ fn wire_typed(said: Typed) -> wire::Typed {
     wire::Typed { typed: Some(typed) }
 }
 
-/// What a command writes, as init says it, until it ends or is taken; a
-/// call that breaks just ends the stream, so that the command can be joined
-/// again.
-fn relayed(mut answers: Streaming<Chunk>) -> mpsc::Receiver<Written> {
+/// What a command of `machine`, called on the worker `worker`, writes, as
+/// init says it, until it ends or is taken; a call that breaks before either
+/// ends with the worker unavailable, so that the command can be joined
+/// again, and how it broke goes to the log.
+fn relayed(
+    mut answers: Streaming<Chunk>,
+    machine: MachineId,
+    worker: String,
+) -> mpsc::Receiver<Written> {
     let (written, out) = mpsc::channel(SAID_WAITING);
     tokio::spawn(async move {
-        while let Ok(Some(chunk)) = answers.message().await {
+        loop {
+            let chunk = match answers.message().await {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => {
+                    tracing::warn!(%machine, %worker, "the worker ended a command's call before the command ended");
+                    let _ = written.send(Written::Unavailable).await;
+                    return;
+                }
+                Err(status) => {
+                    let status = virtax_program::unavailable_when_gone(status);
+                    tracing::warn!(%machine, %worker, why = status.message(), "a command's call to its worker broke");
+                    let _ = written.send(Written::Unavailable).await;
+                    return;
+                }
+            };
             let Ok(said) = wire::Written::decode(chunk.bytes.as_slice()) else {
                 continue;
             };
@@ -189,6 +208,22 @@ fn relayed(mut answers: Streaming<Chunk>) -> mpsc::Receiver<Written> {
         }
     });
     out
+}
+
+/// A connection to the worker at `at`, made within
+/// [`virtax_program::NODE_CONNECT`] and pinged all along: a request into a
+/// machine whose worker is gone without a word fails within seconds,
+/// whatever it waits for.
+async fn worker_channel(at: String) -> Result<Channel, Status> {
+    let endpoint = Endpoint::from_shared(at).map_err(|error| {
+        Status::aborted(format!("the machine's worker cannot be reached: {error}"))
+    })?;
+    virtax_program::node_endpoint(endpoint)
+        .connect()
+        .await
+        .map_err(|error| {
+            Status::aborted(format!("the machine's worker cannot be reached: {error}"))
+        })
 }
 
 impl Reach {
@@ -223,18 +258,19 @@ impl Reach {
         method: Method,
         said: mpsc::Receiver<Bytes>,
     ) -> Result<Streaming<Chunk>, Status> {
+        Ok(self.called(method, said).await?.0)
+    }
+
+    /// A call into the machine, with the worker it was made to.
+    async fn called(
+        &self,
+        method: Method,
+        said: mpsc::Receiver<Bytes>,
+    ) -> Result<(Streaming<Chunk>, String), Status> {
         let at = self
             .worker()
             .map_err(|Unreachable(reason)| Status::unavailable(reason))?;
-        let channel = Endpoint::from_shared(at)
-            .map_err(|error| {
-                Status::aborted(format!("the machine's worker cannot be reached: {error}"))
-            })?
-            .connect()
-            .await
-            .map_err(|error| {
-                Status::aborted(format!("the machine's worker cannot be reached: {error}"))
-            })?;
+        let channel = worker_channel(at.clone()).await?;
         let mut client = ReachClient::new(channel);
         let start = CallRequest {
             request: Some(call_request::Request::Start(CallStart {
@@ -251,7 +287,10 @@ impl Reach {
         let proof = self.proof.carry().call(Request::new(()))?;
         let mut request = Request::new(requests);
         *request.metadata_mut() = proof.into_parts().0;
-        Ok(client.call(request).await.map_err(refused)?.into_inner())
+        Ok((
+            client.call(request).await.map_err(refused)?.into_inner(),
+            at,
+        ))
     }
 
     async fn once<A: Message + Default>(
@@ -265,7 +304,8 @@ impl Reach {
         let mut answers = self.call(method, said).await?;
         let chunk = answers
             .message()
-            .await?
+            .await
+            .map_err(virtax_program::unavailable_when_gone)?
             .ok_or_else(|| Status::unavailable("init said nothing"))?;
         A::decode(chunk.bytes.as_slice()).map_err(|error| Status::unavailable(error.to_string()))
     }
@@ -295,13 +335,13 @@ impl Reach {
             }
         });
         let answers =
-            self.call(Method::Exec, said)
+            self.called(Method::Exec, said)
                 .await
                 .map_err(|status| match status.code() {
                     Code::InvalidArgument => ExecFailed::NoSuchUser(user.unwrap_or_default()),
                     _ => ExecFailed::Unreachable(unreachable(&status)),
                 })?;
-        Ok(relayed(answers))
+        Ok(relayed(answers.0, self.machine.clone(), answers.1))
     }
 
     /// Takes up again the kept command of this name where the machine is
@@ -333,14 +373,14 @@ impl Reach {
             }
         });
         let answers =
-            self.call(Method::Join, said)
+            self.called(Method::Join, said)
                 .await
                 .map_err(|status| match status.code() {
                     Code::NotFound => JoinFailed::NoSuchExec(name.to_owned()),
                     Code::Unimplemented => JoinFailed::Unknown,
                     _ => JoinFailed::Unreachable(unreachable(&status)),
                 })?;
-        Ok(relayed(answers))
+        Ok(relayed(answers.0, self.machine.clone(), answers.1))
     }
 
     async fn piped<M: Message + 'static>(
@@ -789,5 +829,134 @@ mod keeping {
     fn init_is_told_to_keep_what_is_kept_and_nothing_else() {
         assert_eq!(first_request(exec(true)).keep, Some(true));
         assert_eq!(first_request(exec(false)).keep, None);
+    }
+}
+
+#[cfg(test)]
+mod gone {
+    use std::time::{Duration, Instant};
+
+    use tonic::{Response, Status};
+
+    use super::proto::reach_server::{Reach, ReachServer};
+    use super::proto::{CallRequest, Chunk};
+    use super::worker_channel;
+    use virtax_program::testing::Relay;
+
+    /// A worker whose every call answers one chunk and then nothing more.
+    struct Worker;
+
+    #[tonic::async_trait]
+    impl Reach for Worker {
+        async fn call(
+            &self,
+            _: tonic::Request<tonic::Streaming<CallRequest>>,
+        ) -> Result<
+            Response<
+                std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<Chunk, Status>> + Send>>,
+            >,
+            Status,
+        > {
+            let first = tokio_stream::once(Ok(Chunk {
+                bytes: prost::Message::encode_to_vec(&super::wire::Written {
+                    written: Some(super::wire::written::Written::Output(b"first".to_vec())),
+                }),
+            }));
+            Ok(Response::new(Box::pin(tokio_stream::StreamExt::chain(
+                first,
+                tokio_stream::pending(),
+            ))))
+        }
+    }
+
+    /// A command in a machine whose worker goes silent, as one whose host
+    /// lost power does, after it wrote: the caller is given what it wrote,
+    /// then within seconds that the worker is unavailable, and not an end
+    /// with nothing said.
+    #[tokio::test]
+    async fn a_command_in_a_machine_whose_worker_goes_silent_ends_unavailable_within_seconds() {
+        let listener = tokio::net::TcpListener::bind((virtax_program::testing::loopback(), 0))
+            .await
+            .expect("a port");
+        let at = listener.local_addr().expect("its address");
+        tokio::spawn(async move {
+            virtax_program::server()
+                .add_service(ReachServer::new(Worker))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await
+        });
+        let relay = Relay::to(at).await;
+        let channel = worker_channel(format!("http://{}", relay.at))
+            .await
+            .expect("the worker is reached");
+        let answers = super::ReachClient::new(channel)
+            .call(tokio_stream::iter(vec![CallRequest::default()]))
+            .await
+            .expect("the call is taken")
+            .into_inner();
+        let mut written = super::relayed(
+            answers,
+            virtax_machine::MachineId::from("mch_a"),
+            relay.at.to_string(),
+        );
+        assert_eq!(
+            written.recv().await,
+            Some(super::Written::Output(bytes::Bytes::from_static(b"first")))
+        );
+        relay.silence();
+        let silenced = Instant::now();
+        let last = tokio::time::timeout(Duration::from_secs(20), written.recv())
+            .await
+            .expect("the command's stream ends within seconds of the worker going silent");
+        assert_eq!(last, Some(super::Written::Unavailable));
+        assert!(
+            silenced.elapsed() < Duration::from_secs(12),
+            "it ended after {:?}",
+            silenced.elapsed()
+        );
+        assert_eq!(written.recv().await, None, "nothing comes after");
+    }
+
+    /// A request into a machine whose worker goes silent, as one whose host
+    /// lost power does, fails as unavailable within seconds.
+    #[tokio::test]
+    async fn a_request_into_a_machine_whose_worker_goes_silent_fails_within_seconds() {
+        let listener = tokio::net::TcpListener::bind((virtax_program::testing::loopback(), 0))
+            .await
+            .expect("a port");
+        let at = listener.local_addr().expect("its address");
+        tokio::spawn(async move {
+            virtax_program::server()
+                .add_service(ReachServer::new(Worker))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await
+        });
+        let relay = Relay::to(at).await;
+        let channel = worker_channel(format!("http://{}", relay.at))
+            .await
+            .expect("the worker is reached");
+        let mut answers = super::ReachClient::new(channel)
+            .call(tokio_stream::iter(vec![CallRequest::default()]))
+            .await
+            .expect("the call is taken")
+            .into_inner();
+        let first = answers
+            .message()
+            .await
+            .expect("a chunk")
+            .expect("not the end");
+        assert!(!first.bytes.is_empty());
+        relay.silence();
+        let silenced = Instant::now();
+        let ended = tokio::time::timeout(Duration::from_secs(20), answers.message())
+            .await
+            .expect("the request ends within seconds of the worker going silent");
+        let status = virtax_program::unavailable_when_gone(ended.expect_err("it fails"));
+        assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
+        assert!(
+            silenced.elapsed() < Duration::from_secs(12),
+            "it ended after {:?}",
+            silenced.elapsed()
+        );
     }
 }

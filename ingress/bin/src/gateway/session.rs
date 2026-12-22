@@ -8,7 +8,9 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::forward;
-use super::inside::{Exec, ExecFailed, Exited, JoinFailed, Signal, Size, Typed, Written};
+use super::inside::{
+    Exec, ExecFailed, Exited, JoinFailed, Signal, Size, Typed, WORKER_DOES_NOT_ANSWER, Written,
+};
 use super::scp::{self, Scp};
 use super::server::Signed;
 use super::sftp;
@@ -306,36 +308,34 @@ async fn exec(
     let pumping = tokio::spawn(aim(typed, aimed));
     let id = writing.id();
     loop {
-        let Some(said) = written.recv().await else {
-            match rejoin(&signed, &name, &target).await {
-                Ok(again) => {
-                    written = again;
-                    continue;
-                }
-                Err(why) => {
-                    let _ = writing
-                        .extended_data_bytes(ERRORS, Bytes::from(format!("{why}\r\n")))
-                        .await;
+        let broke = match written.recv().await {
+            None => false,
+            Some(Written::Unavailable) => true,
+            Some(Written::Output(bytes)) => {
+                if writing.data_bytes(bytes).await.is_err() {
                     break;
                 }
+                continue;
             }
-        };
-        let sent = match said {
-            Written::Output(bytes) => writing.data_bytes(bytes).await,
-            Written::Errors(bytes) => writing.extended_data_bytes(ERRORS, bytes).await,
-            Written::Exited(Exited::Code(code)) => {
+            Some(Written::Errors(bytes)) => {
+                if writing.extended_data_bytes(ERRORS, bytes).await.is_err() {
+                    break;
+                }
+                continue;
+            }
+            Some(Written::Exited(Exited::Code(code))) => {
                 let _ = writing
                     .exit_status(u32::from_ne_bytes(code.to_ne_bytes()))
                     .await;
                 break;
             }
-            Written::Exited(Exited::Signal(name)) => {
+            Some(Written::Exited(Exited::Signal(name))) => {
                 let _ = handle
                     .exit_signal_request(id, sig(&name), false, String::new(), String::new())
                     .await;
                 break;
             }
-            Written::Taken => {
+            Some(Written::Taken) => {
                 let _ = writing
                     .extended_data_bytes(
                         ERRORS,
@@ -345,13 +345,30 @@ async fn exec(
                 break;
             }
         };
-        if sent.is_err() {
-            break;
+        match rejoin(&signed, &name, &target).await {
+            Ok(again) => written = again,
+            Err(why) => {
+                let _ = writing
+                    .extended_data_bytes(ERRORS, Bytes::from(not_joined(broke, &why)))
+                    .await;
+                break;
+            }
         }
     }
     typing.abort();
     pumping.abort();
     end(&writing, None).await;
+}
+
+/// What a person is told when their command's call broke, or ended with no
+/// word, and it could not be joined again for `why`: that the machine's
+/// worker does not answer when it is so, then why.
+fn not_joined(broke: bool, why: &str) -> String {
+    if broke {
+        format!("{WORKER_DOES_NOT_ANSWER}\r\n{why}\r\n")
+    } else {
+        format!("{why}\r\n")
+    }
 }
 
 /// Passes what the person types to whichever call has the command now.
@@ -504,6 +521,21 @@ mod keeping {
         assert_eq!(
             started(&Asked::Command("ls".to_owned())),
             Some(vec!["/bin/sh".to_owned(), "-c".to_owned(), "ls".to_owned()])
+        );
+    }
+}
+
+#[cfg(test)]
+mod broke {
+    #[test]
+    fn a_person_is_told_the_worker_does_not_answer_and_then_why_in_those_words() {
+        assert_eq!(
+            super::not_joined(true, "the machine m is not running"),
+            "the machine's worker, or init in the machine, does not answer\r\nthe machine m is not running\r\n"
+        );
+        assert_eq!(
+            super::not_joined(false, "the machine m is not running"),
+            "the machine m is not running\r\n"
         );
     }
 }
