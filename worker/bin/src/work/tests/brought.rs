@@ -923,3 +923,81 @@ async fn a_merge_agreed_while_an_expected_machine_is_set_up_is_brought_as_the_cl
     );
     destination.end().await;
 }
+
+/// The worker a machine moves to brings the layers under its regions within
+/// one bound for every pass together: with every bring refused and the list
+/// changing between passes, it says it does not expect the machine once the
+/// bound has passed, never after a bound for each pass.
+#[tokio::test]
+async fn bringing_an_expected_machine_s_layers_ends_within_one_bound_however_its_list_changes() {
+    let destination = Destination::new().await;
+    destination.here.lock().unwrap().bring_refused = true;
+    let started = Instant::now();
+    let expecting = {
+        let mut client = destination.client.clone();
+        tokio::spawn(async move {
+            client
+                .expect(tonic::Request::new(crate::proto::ExpectRequest {
+                    position: 0,
+                    regions: Vec::new(),
+                    assets: false,
+                    attempt: String::new(),
+                    machine: "m".into(),
+                    from: "worker-0".into(),
+                    built: None,
+                }))
+                .await
+                .map(|_| ())
+        })
+    };
+    while destination.here.lock().unwrap().bring_orders == 0 {
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the layer under its region is ordered brought"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let merged = MemoryLayerName::from("m.18ed00bb");
+    destination
+        .local
+        .change(|state| {
+            state.memory.insert(
+                merged.clone(),
+                crate::state::MemoryLayer {
+                    size: 64 * MIB,
+                    segments: Vec::new(),
+                    whole: true,
+                    here: BTreeSet::from([NodeName::from("worker-0")]),
+                },
+            );
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.regions = vec![crate::state::Region {
+                    at: 0,
+                    size: 64 * MIB,
+                    layers: vec![merged.clone(), MemoryLayerName::from("m.18ed0002")],
+                }];
+            }
+            state.memory.remove(&destination.layer);
+        })
+        .unwrap();
+    let answered = tokio::time::timeout(Duration::from_secs(20), expecting)
+        .await
+        .expect("it answers within the bound, not a bound for each pass")
+        .unwrap();
+    assert!(
+        answered.is_err(),
+        "the machine is not expected: {answered:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(9),
+        "answered after {:?}, past the one bound of 5 s",
+        started.elapsed()
+    );
+    assert!(
+        destination.here.lock().unwrap().brings.is_empty()
+            || destination.here.lock().unwrap().bring_orders >= 2,
+        "the changed list was tried too"
+    );
+    destination.end().await;
+}

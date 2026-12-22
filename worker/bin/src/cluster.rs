@@ -201,7 +201,8 @@ pub trait Cluster: Send + Sync + 'static {
 
     /// Waits, until `by` at most, until every report this worker made
     /// before it is decided and its own view applied it: whether they were.
-    /// The reports it makes meanwhile go on.
+    /// The reports it makes meanwhile wait for the batch after those, and
+    /// go on.
     fn reports_settled(&self, _by: std::time::Instant) -> impl Future<Output = bool> + Send {
         async { true }
     }

@@ -817,7 +817,10 @@ enum Queue {
     Report(Box<Queued>),
     Barrier(tokio::sync::oneshot::Sender<(u64, u64)>),
     /// Answered once every report queued before it is decided and this
-    /// worker's view applied it; the reports after it go on as before.
+    /// worker's view applied it. Until then the batch being sent takes no
+    /// report queued after it: those wait for the next batch, so a move
+    /// asked while many reports are on their way (a drain of many machines)
+    /// delays the reports after it by up to one batch.
     Settled(tokio::sync::oneshot::Sender<()>),
 }
 
