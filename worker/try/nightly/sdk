@@ -2,15 +2,19 @@
 """The nightly stage `sdk`: every operation of both SDKs, called on staging through the SDK itself, each answer
 checked, and no operation left uncalled.
 
-Two programs, built here from the checkout under test and run on the control host as the operator's environment
+Three programs, built here from the checkout under test and run on the control host as the operator's environment
 there gives them the API and its key (~/virtax-env: VIRTAX_API, VIRTAX_API_KEY; the key never leaves ctl-0), and
 NIGHTLY_LICENSE_FILE, a file on ctl-0 with a license boxd signed, which license.install is given (it never leaves
 ctl-0 either, and no program prints it):
   - worker/try/nightly/sdk-programs/ts/all.ts, with the package virtax installed from the tarball `npm pack` makes of
     sdk/typescript, type-checked against its declarations and run by node (the package's dist, as npm gives it);
   - worker/try/nightly/sdk-programs/rust, a package of its own outside the repository's workspace (its own
-    Cargo.lock, so nothing of it unifies with what ships), on sdk/rust by path.
-Both run at once. Each makes its own network, disks, secret store, machines (oci, from a point, efi), ports, a
+    Cargo.lock, so nothing of it unifies with what ships), on sdk/rust by path;
+  - worker/try/nightly/sdk-programs/python/all.py, with the package virtax installed from the wheel
+    release/build-python-sdk makes of sdk/python and the dependencies its lock pins, type-checked against the
+    installed package (mypy, strict) and run by the oldest Python the package takes (setup's uv_python, uv's own
+    build of it, copied to the control host as node is).
+All three run at once. Each makes its own network, disks, secret store, machines (oci, from a point, efi), ports, a
 gateway, a zone, certificates and a host, all labelled with the run's label, and calls on them every operation its
 SDK has: each within a bound of time, so a call that never returns fails with its name. What would change the
 cluster's own nodes or the operator's key is asked so that it is refused (a node that does not exist, a join with
@@ -18,16 +22,19 @@ no name, a key the API key may not change), and the refusal is checked.
 
 The guard: the operations each SDK offers, taken from the SDK itself (TypeScript: every function the Client
 interface reaches, from the installed package's declarations; Rust: every public method that reaches the API, from
-sdk/rust/src by rust_surface.py), against the operations its program called (seen by a Proxy around the client,
-and by the program's call! macro, which names the receiver's type as the compiler does). An operation not called
+sdk/rust/src by rust_surface.py; Python: every public call of every service of virtax.Client, from the installed
+package itself), against the operations its program called (seen by a Proxy around the client, by the program's
+call! macro, which names the receiver's type as the compiler does, and by a wrapper around each service of the Python
+client). An operation not called
 fails the stage by its name, so a new method cannot ship unexercised.
 
-Checks: every program check (`typescript: NAME`, `rust: NAME`), both programs built and run to their end, and the
-guard per SDK. Figures: sdk_typescript_seconds and sdk_rust_seconds, how long each program ran; and per SDK the
+Checks: every program check (`typescript: NAME`, `rust: NAME`, `python: NAME`), the programs built and run to their
+end, and the guard per SDK. Figures: sdk_typescript_seconds, sdk_rust_seconds and sdk_python_seconds, how long each
+program ran; and per SDK the
 number of operations offered (context). It leaves uncalled.txt and the programs' own logs and answers in DIR.
 
 What it needs here: node 22 or later with npm, bun (to install the TypeScript SDK's own dependencies from its
-lock, for npm pack), cargo, openssl. On ctl-0: nothing; node and the programs are copied there.
+lock, for npm pack), cargo, openssl, uv (which setup installs, with the Python the program runs on). On ctl-0: nothing; node and the programs are copied there.
 
     sdk --out DIR --budget SECONDS --run RUN
     sdk --cleanup --run RUN
@@ -96,10 +103,10 @@ def run(stage, what, command, cwd=None, env=None, timeout=900):
 
 def needs(stage):
     """The tools the stage builds with: a check, and False when one is missing."""
-    missing = [tool for tool in ("node", "npm", "bun", "cargo", "openssl") if shutil.which(tool) is None]
+    missing = [tool for tool in ("node", "npm", "bun", "cargo", "openssl", "uv") if shutil.which(tool) is None]
     node = subprocess.run(["node", "--version"], capture_output=True, text=True).stdout.strip() if shutil.which("node") else ""
     old = node and int(node.lstrip("v").split(".")[0]) < 22
-    stage.check("the tools to build both programs are here", not missing and not old,
+    stage.check("the tools to build the programs are here", not missing and not old,
                 f"missing: {' '.join(missing)}" if missing else f"node {node} is older than 22" if old else f"node {node}")
     return not missing and not old
 
@@ -128,6 +135,81 @@ def build_typescript(stage, into):
         return False
     return run(stage, "the TypeScript program checked against the SDK's declarations",
                [str(project / "node_modules/.bin/tsc"), "-p", str(project)], cwd=project)
+
+
+def oldest_python():
+    """The oldest Python the Python SDK takes, as setup names it (uv_python)."""
+    for line in (CHECKOUT / "setup").read_text().splitlines():
+        if line.startswith("uv_python="):
+            return line.split("=", 1)[1]
+    raise SystemExit("setup names no uv_python")
+
+
+def python_interpreter(stage):
+    """uv's own build of the oldest Python the SDK takes: its interpreter, or None."""
+    version = oldest_python()
+    if not run(stage, f"python {version}", ["uv", "python", "install", "--quiet", version]):
+        return None
+    found = subprocess.run(["uv", "python", "find", version], capture_output=True, text=True)
+    return Path(found.stdout.strip()) if found.returncode == 0 and found.stdout.strip() else None
+
+
+def build_python(stage, into):
+    """The Python program in INTO/py: the SDK from the wheel release/build-python-sdk makes, with the dependencies its
+    lock pins, in INTO/py/site, and the program checked against the installed package."""
+    interpreter = python_interpreter(stage)
+    if interpreter is None:
+        return False
+    packed = into / "python-packed"
+    if not run(stage, "the Python SDK's wheel", [str(CHECKOUT / "release/build-python-sdk"), "0.0.0-nightly.sdk"],
+               cwd=CHECKOUT, env={**os.environ, "VIRTAX_PYTHON_SDK_OUT": str(packed)}):
+        return False
+    wheels = sorted(packed.glob("*.whl"))
+    if not wheels:
+        stage.say("release/build-python-sdk made no wheel")
+        return False
+    sdk = CHECKOUT / "sdk/python"
+    pinned = into / "python-requirements.txt"
+    exported = subprocess.run(["uv", "export", "--frozen", "--no-dev", "--no-emit-project", "--quiet"], cwd=sdk,
+                              capture_output=True, text=True)
+    if exported.returncode != 0:
+        stage.say(f"the Python SDK's lock cannot be read: {exported.stderr[-300:]}")
+        return False
+    pinned.write_text(exported.stdout)
+    project = into / "py"
+    site = project / "site"
+    site.mkdir(parents=True, exist_ok=True)
+    if not run(stage, "the SDK's dependencies, as its lock pins them",
+               ["uv", "pip", "install", "--quiet", "--python", str(interpreter), "--target", str(site),
+                "--require-hashes", "-r", str(pinned)]):
+        return False
+    if not run(stage, "the SDK from its wheel",
+               ["uv", "pip", "install", "--quiet", "--python", str(interpreter), "--target", str(site), "--no-deps",
+                str(wheels[-1])]):
+        return False
+    shutil.copy(PROGRAMS / "python" / "all.py", project / "all.py")
+    (project / "run.py").write_text(RUN_PY)
+    # mypy is given the installed virtax alone (the whole of site would shadow typeshed's own typing_extensions), and
+    # leaves its generated protobuf stubs unchecked, as the SDK's own configuration does.
+    typed = into / "python-typed"
+    typed.mkdir(exist_ok=True)
+    (typed / "virtax").symlink_to(site / "virtax", target_is_directory=True)
+    config = into / "python-mypy.ini"
+    config.write_text("[mypy]\n[mypy-virtax._proto.*]\nfollow_imports = silent\nignore_errors = True\n")
+    return run(stage, "the Python program checked against the installed SDK",
+               ["uv", "run", "--frozen", "--project", str(sdk), "mypy", "--config-file", str(config),
+                "--cache-dir", str(into / "python-mypy-cache"), "--strict", "--python-version", "3.10",
+                "--follow-imports", "silent", str(project / "all.py")],
+               cwd=project, env={**os.environ, "MYPYPATH": str(typed)})
+
+
+def python_surface(stage, interpreter, site):
+    """Every public call of every service of virtax.Client, as service.call, from the installed package."""
+    done = subprocess.run([str(interpreter), "-I", "-c", PYTHON_SURFACE, str(site)], capture_output=True, text=True)
+    if done.returncode != 0:
+        stage.say(f"the Python SDK's calls cannot be read: {done.stderr[-300:]}")
+        return []
+    return sorted(done.stdout.split())
 
 
 def build_rust(stage):
@@ -159,8 +241,9 @@ def node_binary():
     return Path(shutil.which("node") or "node").resolve()
 
 
-def ship(stage, local, remote):
-    """LOCAL's files to REMOTE on the control host, node beside them (kept there by its digest across nights)."""
+def ship(stage, local, remote, interpreter=None):
+    """LOCAL's files to REMOTE on the control host, node beside them and the Python the Python program runs on (each
+    kept there by its digest across nights)."""
     node = node_binary()
     digest = hashlib.sha256(node.read_bytes()).hexdigest()[:16]
     kept = f"{REMOTE}/node-{digest}"
@@ -174,9 +257,27 @@ def ship(stage, local, remote):
         if done.returncode != 0:
             stage.say(f"node is not copied: {done.stderr.decode()[-300:]}")
             return None
+    python_link = ""
+    if interpreter is not None:
+        home = interpreter.resolve().parent.parent
+        python_kept = f"{REMOTE}/{home.name}"
+        status, _, _ = nightly.ssh(nightly.CONTROL, f"test -x {shlex.quote(python_kept)}/bin/python3", timeout=30)
+        if status != 0:
+            stage.say(f"{home.name} is copied to {nightly.CONTROL}")
+            tarred = subprocess.run(["tar", "-C", str(home.parent), "-cz", home.name], capture_output=True,
+                                    timeout=600, check=True)
+            done = subprocess.run(nightly.SSH + [nightly.CONTROL, f"mkdir -p {REMOTE} && rm -rf {python_kept}.part && "
+                                                 f"mkdir {python_kept}.part && tar -C {python_kept}.part -xz && "
+                                                 f"mv {python_kept}.part/{home.name} {python_kept} && "
+                                                 f"rmdir {python_kept}.part"],
+                                  input=tarred.stdout, capture_output=True, timeout=900)
+            if done.returncode != 0:
+                stage.say(f"python is not copied: {done.stderr.decode()[-300:]}")
+                return None
+        python_link = f" && ln -s {python_kept} {remote}/python"
     packed = subprocess.run(["tar", "-C", str(local), "-cz", "."], capture_output=True, timeout=300, check=True)
     done = subprocess.run(nightly.SSH + [nightly.CONTROL, f"rm -rf {remote} && mkdir -p {remote} && "
-                                         f"tar -C {remote} -xz && ln -s {kept} {remote}/node"],
+                                         f"tar -C {remote} -xz && ln -s {kept} {remote}/node{python_link}"],
                           input=packed.stdout, capture_output=True, timeout=600)
     if done.returncode != 0:
         stage.say(f"the programs are not copied: {done.stderr.decode()[-300:]}")
@@ -286,15 +387,19 @@ def main():
         stage.check("the TypeScript program builds, the SDK from its npm pack tarball", typescript_built)
         rust = build_rust(stage)
         stage.check("the Rust program builds", rust is not None)
+        python_built = build_python(stage, work)
+        stage.check("the Python program builds, the SDK from its wheel", python_built)
+        interpreter = python_interpreter(stage) if python_built else None
         typescript_offered = []
         if typescript_built:
             done = subprocess.run(["node", "-e", SURFACE, str(work / "ts/node_modules/virtax/dist")],
                                   capture_output=True, text=True)
             typescript_offered = sorted(done.stdout.split())
         rust_offered = rust_surface()
+        python_offered = python_surface(stage, interpreter, work / "py/site") if interpreter is not None else []
         stage.write("offered.txt", "typescript\n  " + "\n  ".join(typescript_offered) + "\nrust\n  "
-                    + "\n  ".join(rust_offered) + "\n")
-        if not typescript_built and rust is None:
+                    + "\n  ".join(rust_offered) + "\npython\n  " + "\n  ".join(python_offered) + "\n")
+        if not typescript_built and rust is None and interpreter is None:
             return finish(stage)
         shipped = work / "shipped"
         shipped.mkdir()
@@ -303,25 +408,31 @@ def main():
             shutil.copytree(work / "ts", shipped / "ts", symlinks=True)
         if rust is not None:
             shutil.copy(rust, shipped / "virtax-nightly-sdk")
+        if interpreter is not None:
+            shutil.copytree(work / "py", shipped / "py", symlinks=True)
         seconds = int(max(60, min(PROGRAM_SECONDS, stage.left())))
         answers = {}
         if STAND_IN:
+            stand_in_log = open(stage.out / "stand-in.log", "w")
             stand_in = subprocess.Popen(["bun", "run", str(PROGRAMS / "stand-in.ts")], cwd=CHECKOUT / "sdk/typescript",
-                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                                        stdout=stand_in_log, stderr=subprocess.STDOUT)
             time.sleep(3)
             at = shipped
-            runs = {"typescript": ["node", "--experimental-strip-types", "ts/all.ts"], "rust": ["./virtax-nightly-sdk"]}
+            runs = {"typescript": ["node", "--experimental-strip-types", "ts/all.ts"], "rust": ["./virtax-nightly-sdk"],
+                    "python": [str(interpreter), "-I", "py/run.py"]}
             target = run_here
         else:
-            at = ship(stage, shipped, f"{REMOTE}/{stage.run}")
+            at = ship(stage, shipped, f"{REMOTE}/{stage.run}", interpreter)
             stage.check("the programs are on the control host", at is not None)
             if at is None:
                 return finish(stage)
-            runs = {"typescript": "./node --experimental-strip-types ts/all.ts", "rust": "./virtax-nightly-sdk"}
+            runs = {"typescript": "./node --experimental-strip-types ts/all.ts", "rust": "./virtax-nightly-sdk",
+                    "python": "./python/bin/python3 -I py/run.py"}
             target = run_remote
         threads = []
         for sdk, command in runs.items():
-            if (sdk == "typescript" and not typescript_built) or (sdk == "rust" and rust is None):
+            if ((sdk == "typescript" and not typescript_built) or (sdk == "rust" and rust is None)
+                    or (sdk == "python" and interpreter is None)):
                 continue
             thread = threading.Thread(target=lambda s=sdk, c=command: answers.__setitem__(s, target(stage, at, s, c, seconds)))
             thread.start()
@@ -331,11 +442,14 @@ def main():
         if STAND_IN:
             stand_in.terminate()
             stand_in.wait(timeout=30)
+            stand_in_log.close()
         uncalled = []
         if typescript_built:
             uncalled += [f"typescript {name}" for name in judge(stage, "typescript", answers.get("typescript"), typescript_offered)]
         if rust is not None:
             uncalled += [f"rust {name}" for name in judge(stage, "rust", answers.get("rust"), rust_offered)]
+        if interpreter is not None:
+            uncalled += [f"python {name}" for name in judge(stage, "python", answers.get("python"), python_offered)]
         stage.write("uncalled.txt", "\n".join(uncalled) + ("\n" if uncalled else ""))
         if not STAND_IN:
             nightly.ssh(nightly.CONTROL, f"rm -rf {REMOTE}/{shlex.quote(stage.run)}", timeout=60)
@@ -354,6 +468,26 @@ def finish(stage):
     stage.finish()
     return 0
 
+
+# How the Python program is run, isolated (-I) from whatever the host's Python finds: the installed SDK first.
+RUN_PY = """import os, runpy, sys
+here = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(here, "site"))
+sys.argv = [os.path.join(here, "all.py"), *sys.argv[1:]]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+
+# What the Python SDK offers: every public call of every service the blocking client has, as service.call; the
+# asyncio client has the same, which the SDK's own tests hold it to.
+PYTHON_SURFACE = r"""
+import inspect, re, sys
+sys.path.insert(0, sys.argv[1])
+import virtax
+for attr, cls in re.findall(r"self\.(\w+) = (\w+)\(self\._wire\)", inspect.getsource(virtax.Client.__init__)):
+    for name, member in vars(getattr(virtax, cls)).items():
+        if callable(member) and not name.startswith("_"):
+            print(f"{attr}.{name}")
+"""
 
 # What the TypeScript SDK offers: every function the Client interface reaches, by its path (machine.fs.read), read
 # from the installed package's own declarations.

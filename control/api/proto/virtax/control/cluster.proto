@@ -20,7 +20,7 @@ service Cluster {
   rpc Events(EventsRequest) returns (stream Event);
   rpc Version(VersionRequest) returns (VersionAnswer);
   rpc Pool(PoolRequest) returns (PoolAnswer);
-  rpc Totals(TotalsRequest) returns (Totals);
+  rpc Totals(TotalsRequest) returns (.virtax.control.cluster.Totals);
 }
 
 message NoSuchNode {

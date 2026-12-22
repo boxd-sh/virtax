@@ -9,6 +9,9 @@ bpf_linker_version=0.13.0
 bun_version=1.4.4
 node_version=24.22.2
 pebble_version=2.10.3
+uv_version=0.13.10
+# The oldest Python the Python SDK takes, which check runs its tests on beside the system's own; uv knows its bytes.
+uv_python=3.10.22
 
 # Each tool for the machine's own architecture, under the name its project gives that architecture.
 case "$(uname -m)" in
@@ -23,6 +26,8 @@ x86_64)
     node_sha256=48cc0e21e048790e54c0cf5749c2725005313d652651c40b7a21feb9697aaf75
     go_arch=amd64
     pebble_sha256=7e33cf3e426b67e9e647c44e8cc91683caa8ab331f7a99e5e27fcee291c4c7e2
+    uv_arch=x86_64-unknown-linux-gnu
+    uv_sha256=bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c
     qemu=qemu-system-x86
     # What the check cross-builds the workspace for arm64 with: the C and C++ compilers and the C library of Ubuntu's
     # cross toolchain (qemu-user, under which its tests run, comes with the arm64 guest's below).
@@ -40,6 +45,8 @@ aarch64)
     node_sha256=eb187837a2230d4047161ac0be008584e16b46f726e9c9490ee35dc6b17d9ba8
     go_arch=arm64
     pebble_sha256=1dc8fa9b1dd68529eb62fe685d3a40d5929cea8a17fefbff0940aed0901a1a47
+    uv_arch=aarch64-unknown-linux-gnu
+    uv_sha256=14590f644805a6234ffe071154340669e38137f38e60aa9629690119704107d2
     qemu=qemu-system-arm
     other=()
     other_target=
@@ -162,6 +169,17 @@ if [ "$(bun --version 2>/dev/null || true)" != "$bun_version" ]; then
     verified_download "https://github.com/oven-sh/bun/releases/download/bun-v$bun_version/bun-linux-$bun_arch.zip" "$scratch/bun.zip" "$bun_sha256"
     unzip -q -o "$scratch/bun.zip" -d "$scratch"
     as_root install -m 755 "$scratch/bun-linux-$bun_arch/bun" /usr/local/bin/bun
+fi
+
+say "uv $uv_version"
+if [ "$(uv --version 2>/dev/null | cut -d' ' -f2)" != "$uv_version" ]; then
+    verified_download "https://github.com/astral-sh/uv/releases/download/$uv_version/uv-$uv_arch.tar.gz" "$scratch/uv.tar.gz" "$uv_sha256"
+    tar -xzf "$scratch/uv.tar.gz" -C "$scratch"
+    as_root install -m 755 "$scratch/uv-$uv_arch/uv" "$scratch/uv-$uv_arch/uvx" /usr/local/bin
+fi
+if [ "$release" != yes ]; then
+    say "python $uv_python, for the Python SDK's tests"
+    uv python install --quiet "$uv_python"
 fi
 
 say "node $node_version"

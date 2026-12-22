@@ -346,6 +346,9 @@ say "packaging virtax (TypeScript)"
 say "packaging virtax, the Rust SDK"
 "$here/build-rust-sdk" "$version"
 
+say "packaging virtax, the Python SDK"
+"$here/build-python-sdk" "$version"
+
 # What a release publishes bare (virtax-install-<os>-<arch>, and install-vx.sh, which release/publish puts out) has the
 # texts beside it as files of the release, in SHA256SUMS with the rest.
 "$here/license-files" --bare "$out"

@@ -1,0 +1,379 @@
+"""What runs inside a machine: client.inside."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable, Mapping, Sequence
+from datetime import timedelta
+from typing import TYPE_CHECKING, Any, Union
+
+from google.protobuf.message import Message
+
+from virtax import _given
+from virtax._common import labels_of, ref, refs
+from virtax._convert import decode, encode
+from virtax._ids import ServiceName, StoreId
+from virtax._proto.virtax.cluster import cluster_pb2
+from virtax._proto.virtax.control import inside_pb2, machine_pb2
+from virtax._proto.virtax.machine import model_pb2
+from virtax._types import machine as _machine
+from virtax._types.inside import (
+    Chunk,
+    End,
+    Errors,
+    Exited,
+    Line,
+    Output,
+    Resize,
+    Signal,
+    Signalled,
+    Taken,
+    Terminal,
+    Typed,
+    Written,
+)
+from virtax._types.secret import SecretRef
+from virtax._words import number
+
+from ._wire import AsyncDuplex, AsyncStream, AsyncWire, Method
+
+if TYPE_CHECKING:
+    from virtax._types.machine import Placed, SecretFile, UsesService
+
+_INSIDE = "virtax.control.inside.Inside"
+EXEC = Method(_INSIDE, "Exec", inside_pb2.ExecRequest, inside_pb2.Written)
+JOIN = Method(_INSIDE, "Join", inside_pb2.JoinRequest, inside_pb2.Written)
+TUNNEL = Method(_INSIDE, "Tunnel", inside_pb2.TunnelRequest, inside_pb2.Chunk)
+LOGS = Method(_INSIDE, "Logs", inside_pb2.LogsRequest, inside_pb2.Line)
+CALL = Method(_INSIDE, "Call", inside_pb2.CallRequest, inside_pb2.Chunk)
+ENVIRONMENT = Method(_INSIDE, "Environment", inside_pb2.EnvironmentRequest, cluster_pb2.Placed)
+SERVICES = Method(_INSIDE, "Services", inside_pb2.ServicesRequest, cluster_pb2.Placed)
+MACHINE_GET = Method("virtax.control.machine.Machine", "Get", machine_pb2.GetRequest, cluster_pb2.Placed)
+
+MachineRef = Union["Placed", str]
+"""A machine, as the SDK gave it or by its id."""
+
+_SIGNALS = inside_pb2.Signal.DESCRIPTOR
+
+
+def _placed(message: cluster_pb2.Placed) -> Placed:
+    return _machine.placed_of(message)
+
+
+def _texts(field: str, values: Sequence[str]) -> list[str]:
+    if isinstance(values, str) or not isinstance(values, Sequence):
+        raise TypeError(f"{field} must be a list of str, not {values!r}")
+    return [_given.text(f"{field}[{index}]", one) for index, one in enumerate(values)]
+
+
+def _typed(typed: Typed) -> inside_pb2.Typed:
+    if isinstance(typed, Chunk):
+        if not isinstance(typed.bytes, (bytes, bytearray, memoryview)):
+            raise TypeError(f"bytes must be bytes, not {typed.bytes!r}")
+        return inside_pb2.Typed(bytes=bytes(typed.bytes))
+    if isinstance(typed, Resize):
+        columns, rows = _given.uint32("columns", typed.columns), _given.uint32("rows", typed.rows)
+        return inside_pb2.Typed(resize=inside_pb2.Resize(columns=columns, rows=rows))
+    if isinstance(typed, Signal):
+        return inside_pb2.Typed(signal=number(_SIGNALS, _given.text("signal", typed.signal), "signal"))  # type: ignore[arg-type]
+    if isinstance(typed, End):
+        return inside_pb2.Typed(end=True)
+    raise TypeError(f"what is typed must be a Chunk, a Resize, a Signal or an End, not {typed!r}")
+
+
+def _written(message: inside_pb2.Written) -> Written:
+    which = message.WhichOneof("written")
+    if which == "output":
+        return Output(bytes=message.output)
+    if which == "errors":
+        return Errors(bytes=message.errors)
+    if which == "taken":
+        return Taken()
+    if message.exited.WhichOneof("exited") == "signal":
+        return Signalled(signal=message.exited.signal)
+    return Exited(code=message.exited.code)
+
+
+def _chunk(message: inside_pb2.Chunk) -> Chunk:
+    return Chunk(bytes=message.bytes)
+
+
+def _env_value(name: str, value: str | SecretRef) -> model_pb2.EnvValue:
+    if isinstance(value, SecretRef):
+        secret = model_pb2.SecretRef(
+            store=_given.text(f"env[{name!r}] store", value.store), name=_given.text(f"env[{name!r}] name", value.name)
+        )
+        return model_pb2.EnvValue(secret=secret)
+    return model_pb2.EnvValue(value=_given.text(f"env[{name!r}]", value))
+
+
+def _uses_service(at: str, used: UsesService) -> model_pb2.UsesService:
+    message = model_pb2.UsesService(service=_given.text(f"{at}.service", used.service))
+    if used.config is not None:
+        message.config = json.dumps(used.config)
+    return message
+
+
+class AsyncCommand:
+    """A command running inside a machine, as exec started it or join took it up: `send` what is typed to it, `end`
+    when nothing more will be, and read what it writes as it writes it. What it writes ends with how it ended
+    (Exited or Signalled), or with Taken when another caller joined it, and nothing is waited for after that.
+    Leaving a `with` block over it, or closing it, ends the call."""
+
+    def __init__(self, call: AsyncDuplex[Any, Written], typed: Callable[[inside_pb2.Typed], Message]) -> None:
+        self._call = call
+        self._typed = typed
+        self._said_last = False
+
+    async def send(self, typed: Typed) -> None:
+        """Sends TYPED to the command; End also ends what is sent."""
+        await self._call.send(self._typed(_typed(typed)))
+        if isinstance(typed, End):
+            await self._call.end()
+
+    async def end(self) -> None:
+        """Says that nothing more will be typed, and ends what is sent."""
+        await self.send(End())
+
+    def __aiter__(self) -> AsyncCommand:
+        return self
+
+    async def __anext__(self) -> Written:
+        if self._said_last:
+            raise StopAsyncIteration
+        written = await self._call.__anext__()
+        if isinstance(written, (Exited, Signalled, Taken)):
+            self._said_last = True
+            await self._call.aclose()
+        return written
+
+    async def aclose(self) -> None:
+        """Ends the call, if the API has not ended it."""
+        await self._call.aclose()
+
+    async def __aenter__(self) -> AsyncCommand:
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        await self.aclose()
+
+
+class AsyncChunks:
+    """Bytes sent and bytes answered, as a tunnel or a call to a guest service carries them: `send` a chunk, `end`
+    when nothing more will be sent, and read what is answered as it comes, until the API ends it. Leaving a `with`
+    block over it, or closing it, ends the call."""
+
+    def __init__(self, call: AsyncDuplex[Any, Chunk], chunk: Callable[[inside_pb2.Chunk], Message]) -> None:
+        self._call = call
+        self._chunk = chunk
+
+    async def send(self, chunk: Chunk) -> None:
+        if not isinstance(chunk, Chunk) or not isinstance(chunk.bytes, (bytes, bytearray, memoryview)):
+            raise TypeError(f"what is sent must be a Chunk of bytes, not {chunk!r}")
+        await self._call.send(self._chunk(inside_pb2.Chunk(bytes=bytes(chunk.bytes))))
+
+    async def end(self) -> None:
+        """Ends what is sent: the other end sees the end of what it reads."""
+        await self._call.end()
+
+    def __aiter__(self) -> AsyncChunks:
+        return self
+
+    async def __anext__(self) -> Chunk:
+        return await self._call.__anext__()
+
+    async def aclose(self) -> None:
+        """Ends the call, if the API has not ended it."""
+        await self._call.aclose()
+
+    async def __aenter__(self) -> AsyncChunks:
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        await self.aclose()
+
+
+class AsyncInside:
+    """What runs inside a machine: commands, logs, tunnels, the guest's services and its environment."""
+
+    def __init__(self, wire: AsyncWire) -> None:
+        self._wire = wire
+
+    async def exec(
+        self,
+        machine: MachineRef,
+        command: Sequence[str],
+        *,
+        cwd: str | None = None,
+        env: Mapping[str, str] | None = None,
+        user: str | None = None,
+        terminal: Terminal | None = None,
+        timeout: timedelta | None = None,
+        as_: str | None = None,
+        keep: bool | None = None,
+    ) -> AsyncCommand:
+        """Runs a command inside a running machine: what is sent to it is its input, and what it writes comes back as
+        it writes it, ending with how it ended. A shell with a terminal is one such command. Given once the API has
+        answered the call, so a command started with `keep` is there for a join made the moment after.
+
+        `env` is over the machine's own variables, for this command. `terminal` gives the command a terminal; what
+        it writes as errors then comes with its output. `timeout` kills the command when it has not ended by then.
+        `as_` is a name its caller gives the command, by which the command is joined again once the call that started
+        it has broken, as it does when the machine moves; it means something only with `keep`. `keep` leaves the
+        command running when whoever asked for it goes away; unless said, a command whose caller is gone is asked to
+        end, and ended three seconds later if it still runs."""
+        exec_ = inside_pb2.Exec(command=_texts("command", command))
+        if cwd is not None:
+            exec_.cwd = _given.text("cwd", cwd)
+        if env is not None:
+            exec_.env.update(labels_of("env", env))
+        if user is not None:
+            exec_.user = _given.text("user", user)
+        if terminal is not None:
+            exec_.terminal.columns = _given.uint32("terminal.columns", terminal.columns)
+            exec_.terminal.rows = _given.uint32("terminal.rows", terminal.rows)
+        if timeout is not None:
+            exec_.timeout = _given.seconds("timeout", timeout)
+        if as_ is not None:
+            setattr(exec_, "as", _given.text("as_", as_))
+        if keep is not None:
+            exec_.keep = _given.flag("keep", keep)
+        start = inside_pb2.ExecStart(machine=ref(machine, "machine"), exec=exec_)
+        call = await self._wire.duplex(EXEC, inside_pb2.ExecRequest(start=start), _written)
+        return AsyncCommand(call, lambda t: inside_pb2.ExecRequest(typed=t))
+
+    async def join(self, machine: MachineRef, exec: str) -> AsyncCommand:
+        """Takes up again, wherever the machine now runs, a command started in it with `keep` and the name EXEC, as
+        init's join does: a caller whose exec broke, because the machine moved or for any other reason, gets back
+        what the command wrote meanwhile and goes on with it. The caller that had it is told Taken."""
+        start = inside_pb2.JoinStart(machine=ref(machine, "machine"), exec=_given.text("exec", exec))
+        call = await self._wire.duplex(JOIN, inside_pb2.JoinRequest(start=start), _written)
+        return AsyncCommand(call, lambda t: inside_pb2.JoinRequest(typed=t))
+
+    async def tunnel(
+        self,
+        machine: MachineRef,
+        *,
+        port: int | None = None,
+        address: str | None = None,
+        socket: str | None = None,
+    ) -> AsyncChunks:
+        """A connection to a port (at `address`, when given) or a socket inside the machine that travels to it over
+        the machine's own channel: it works for a machine with no net at all. One of `port` and `socket` is given."""
+        start = inside_pb2.TunnelStart(machine=ref(machine, "machine"))
+        if (port is None) == (socket is None):
+            raise TypeError("tunnel takes a port or a socket: one of the two")
+        if port is not None:
+            start.port.port = _given.uint32("port", port)
+            if address is not None:
+                start.port.address = _given.text("address", address)
+        else:
+            if address is not None:
+                raise TypeError("address is of a port, and a socket was given")
+            start.socket = _given.text("socket", socket)
+        call = await self._wire.duplex(TUNNEL, inside_pb2.TunnelRequest(start=start), _chunk)
+        return AsyncChunks(call, lambda c: inside_pb2.TunnelRequest(chunk=c))
+
+    async def logs(
+        self, machine: MachineRef, *, follow: bool | None = None, tail: int | None = None
+    ) -> AsyncStream[Line]:
+        """What the machine's command has written since the machine started, or only its last `tail` lines, and
+        then, with `follow`, each line as it is written."""
+        request = inside_pb2.LogsRequest(machine=ref(machine, "machine"))
+        if follow is not None:
+            request.follow = _given.flag("follow", follow)
+        if tail is not None:
+            request.tail = _given.uint32("tail", tail)
+        return await self._wire.stream(LOGS, request, lambda line: decode(Line, line))
+
+    async def call(self, machine: MachineRef, service: ServiceName | str, method: str) -> AsyncChunks:
+        """One call to an operation of a guest service the machine has; the service opens no network port for it.
+        What is sent is what the call says, and what is read is what it answers."""
+        start = inside_pb2.CallStart(
+            machine=ref(machine, "machine"),
+            service=_given.text("service", service),
+            method=_given.text("method", method),
+        )
+        call = await self._wire.duplex(CALL, inside_pb2.CallRequest(start=start), _chunk)
+        return AsyncChunks(call, lambda c: inside_pb2.CallRequest(chunk=c))
+
+    async def environment(
+        self,
+        machine: MachineRef,
+        *,
+        env: Mapping[str, str | SecretRef] | None = None,
+        env_from: Sequence[StoreId | str] | None = None,
+        files: Sequence[SecretFile] | None = None,
+    ) -> Placed:
+        """Proposes that the machine's variables and secret files are these, in place of the ones it had: what is not
+        given is then none. In a running machine, what is started afterwards gets them: a command run inside, and
+        the machine's own command when it is started again; what already runs keeps what it was given.
+
+        `env` is variables for the command and for everything started inside later, over the image's own; one that
+        names a secret gets the secret's value. `env_from` gives every secret of each store as a variable of the
+        secret's name. `files` are secrets as files inside the machine, which follow their secrets."""
+        environment = model_pb2.Environment()
+        if env is not None:
+            for name, value in _env_of(env).items():
+                environment.env[name].CopyFrom(_env_value(name, value))
+        if env_from is not None:
+            environment.env_from.extend(refs(env_from, "env_from"))
+        if files is not None:
+            if isinstance(files, (str, bytes)) or not isinstance(files, Sequence):
+                raise TypeError(f"files must be a list, not {files!r}")
+            for index, one in enumerate(files):
+                encode(environment.files.add(), one, f"files[{index}].")
+        return await self._environment(ref(machine, "machine"), environment)
+
+    async def _environment(self, machine: str, environment: model_pb2.Environment) -> Placed:
+        request = inside_pb2.EnvironmentRequest(machine=machine, environment=environment)
+        return _placed(await self._wire.unary(ENVIRONMENT, request))
+
+    async def services(self, machine: MachineRef, services: Sequence[UsesService]) -> Placed:
+        """Proposes that the machine has exactly these guest services, each with its config. In a running machine,
+        one that is new is started, one whose config changed is handed the new config, and one that is gone is
+        stopped."""
+        if isinstance(services, (str, bytes)) or not isinstance(services, Sequence):
+            raise TypeError(f"services must be a list, not {services!r}")
+        given = [_uses_service(f"services[{index}]", one) for index, one in enumerate(services)]
+        return await self._services(ref(machine, "machine"), given)
+
+    async def _services(self, machine: str, services: list[model_pb2.UsesService]) -> Placed:
+        request = inside_pb2.ServicesRequest(machine=machine, services=services)
+        return _placed(await self._wire.unary(SERVICES, request))
+
+    async def _read(self, machine: MachineRef) -> cluster_pb2.Placed:
+        return await self._wire.unary(MACHINE_GET, machine_pb2.GetRequest(machine=ref(machine, "machine")))
+
+    async def _set_env(self, machine: MachineRef, name: str, value: str | SecretRef | None) -> Placed:
+        _given.text("name", name)
+        change = None if value is None else _env_value(name, value)
+        placed = await self._read(machine)
+        environment = model_pb2.Environment()
+        environment.CopyFrom(placed.inside.environment)
+        if change is None:
+            if name in environment.env:
+                del environment.env[name]
+        else:
+            environment.env[name].CopyFrom(change)
+        return await self._environment(placed.id, environment)
+
+    async def _add_service(self, machine: MachineRef, service: UsesService) -> Placed:
+        added = _uses_service("service", service)
+        placed = await self._read(machine)
+        kept = [one for one in placed.inside.services if one.service != added.service]
+        return await self._services(placed.id, [*kept, added])
+
+    async def _remove_service(self, machine: MachineRef, service: ServiceName | str) -> Placed:
+        _given.text("service", service)
+        placed = await self._read(machine)
+        kept = [one for one in placed.inside.services if one.service != service]
+        return await self._services(placed.id, kept)
+
+
+def _env_of(env: Mapping[str, str | SecretRef]) -> dict[str, str | SecretRef]:
+    if not isinstance(env, Mapping):
+        raise TypeError(f"env must be a mapping of str to a str or a SecretRef, not {env!r}")
+    for key in env:
+        _given.text("env key", key)
+    return dict(env)

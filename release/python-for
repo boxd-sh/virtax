@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+# The Python package of a release that is already published without one (the releases before the Python SDK), for
+# release.yml's run with the input python_for: built from the run's commit, which must speak the very API the release
+# speaks, and published to PyPI alone. Nothing of the release changes: not its files in the bucket, its sums, its
+# manifest or its GitHub release.
+#
+#   release/python-for tools                      uv and bun as setup pins them, and the oldest Python the SDK takes
+#   release/python-for check <version>            refuses a run off main (GITHUB_REF), a version that is not X.Y.Z,
+#                                                 one that is no published release (its manifest.json in the bucket
+#                                                 does not answer) and one PyPI has already
+#   release/python-for same <version>             refuses when the control API at tag v<version> and at this checkout
+#                                                 differ (release/same-api), naming each difference
+#   release/python-for build <version> <into>     the wheel and the sdist release/build-python-sdk makes, alone in
+#                                                 <into>, once the package's own tests pass
+#
+# VIRTAX_RELEASES_URL and VIRTAX_PYPI_URL name the bucket and PyPI elsewhere, for the test.
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$here/.." && pwd)
+releases=${VIRTAX_RELEASES_URL:-https://storage.googleapis.com/virtax-releases}
+pypi=${VIRTAX_PYPI_URL:-https://pypi.org}
+export UV_PROJECT_ENVIRONMENT="$repo/target/python/venv"
+
+refuse() {
+    echo "release/python-for: $*" >&2
+    exit 1
+}
+
+usage() {
+    echo "usage: release/python-for tools | check <version> | same <version> | build <version> <into>" >&2
+    exit 2
+}
+
+# A variable of setup, for this machine's architecture where setup gives it one per architecture.
+pinned() {
+    python3 - "$repo/setup" "$1" "$(uname -m)" <<'PY'
+import re
+import sys
+
+text, name, arch = open(sys.argv[1]).read(), sys.argv[2], sys.argv[3]
+block = re.search(rf"^{re.escape(arch)}\)\n(.*?)\n    ;;", text, re.M | re.S)
+for scope in ([block.group(1)] if block else []) + [text]:
+    found = re.search(rf"^\s*{re.escape(name)}=(\S+)$", scope, re.M)
+    if found:
+        print(found.group(1))
+        break
+else:
+    raise SystemExit(f"setup names no {name}")
+PY
+}
+
+tools() {
+    local scratch uv_version uv_arch bun_version bun_arch
+    scratch=$(mktemp -d)
+    uv_version=$(pinned uv_version)
+    uv_arch=$(pinned uv_arch)
+    curl -fsSL --retry 3 -o "$scratch/uv.tar.gz" "https://github.com/astral-sh/uv/releases/download/$uv_version/uv-$uv_arch.tar.gz"
+    echo "$(pinned uv_sha256)  $scratch/uv.tar.gz" | sha256sum --check --quiet
+    tar -xzf "$scratch/uv.tar.gz" -C "$scratch"
+    sudo install -m 755 "$scratch/uv-$uv_arch/uv" /usr/local/bin/uv
+    bun_version=$(pinned bun_version)
+    bun_arch=$(pinned bun_arch)
+    curl -fsSL --retry 3 -o "$scratch/bun.zip" "https://github.com/oven-sh/bun/releases/download/bun-v$bun_version/bun-linux-$bun_arch.zip"
+    echo "$(pinned bun_sha256)  $scratch/bun.zip" | sha256sum --check --quiet
+    unzip -q -o "$scratch/bun.zip" -d "$scratch"
+    sudo install -m 755 "$scratch/bun-linux-$bun_arch/bun" /usr/local/bin/bun
+    uv python install --quiet "$(pinned uv_python)"
+    rm -rf "$scratch"
+}
+
+check() {
+    local version=$1 code
+    [ "${GITHUB_REF:-}" = refs/heads/main ] || refuse "a release's Python package is published from main alone, not from ${GITHUB_REF:-no ref}"
+    [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || refuse "$version is not a release's version, X.Y.Z"
+    curl -fsS --retry 3 -o /dev/null "$releases/releases/$version/manifest.json" 2>/dev/null \
+        || refuse "$version is no published release: $releases/releases/$version/manifest.json does not answer"
+    code=$(curl -s -o /dev/null -w '%{http_code}' --retry 3 "$pypi/pypi/virtax/$version/json")
+    case "$code" in
+    404) ;;
+    200) refuse "PyPI has virtax $version already; a version is never published twice" ;;
+    *) refuse "PyPI answered $code when asked for virtax $version" ;;
+    esac
+    echo "release/python-for: $version is a published release that PyPI does not have"
+}
+
+same() {
+    local version=$1
+    git -C "$repo" rev-parse -q --verify "refs/tags/v$version" >/dev/null || refuse "this checkout has no tag v$version"
+    uv run --quiet --frozen --project "$repo/sdk/python" python "$here/same-api" --ref "v$version" \
+        || refuse "the control API at v$version is not the one of this commit: its Python package cannot be built from here"
+}
+
+build() {
+    local version=$1 into=$2 built
+    built=$(mktemp -d)
+    VIRTAX_PYTHON_SDK_OUT=$built "$here/build-python-sdk" "$version"
+    (cd "$repo/sdk/typescript" && bun install --frozen-lockfile)
+    (cd "$repo/sdk/python" && uv run --frozen pytest -q \
+        && UV_PROJECT_ENVIRONMENT="$repo/target/python/venv-oldest" uv run --frozen --python "$(pinned uv_python)" pytest -q)
+    rm -rf "$into"
+    mkdir -p "$into"
+    cp "$built/virtax-$version-py3-none-any.whl" "$built/virtax-$version.tar.gz" "$into/"
+    rm -rf "$built"
+    echo "release/python-for: $(ls "$into" | tr '\n' ' ')ready for PyPI"
+}
+
+case "${1:-}" in
+tools) [ $# -eq 1 ] || usage; tools ;;
+check) [ $# -eq 2 ] || usage; check "$2" ;;
+same) [ $# -eq 2 ] || usage; same "$2" ;;
+build) [ $# -eq 3 ] || usage; build "$2" "$3" ;;
+*) usage ;;
+esac

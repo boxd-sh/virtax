@@ -621,7 +621,8 @@ await section("a machine and everything inside it", async () => {
   } else {
     await refused("machine.addService", () => c.machine.addService(id, { service: "nightly-no-such-service" }));
     await refused("machine.configureService", () => c.machine.configureService(id, "nightly-no-such-service", {}));
-    await refused("machine.removeService", () => c.machine.removeService(id, "nightly-no-such-service"));
+    // Neither the SDK nor control refuses a service the machine does not have: the machine's services are as they were.
+    await step("machine.removeService", () => c.machine.removeService(id, "nightly-no-such-service"), (m) => (m.services?.some((one) => one.service === "nightly-no-such-service") ? "used" : undefined));
     const channel = c.machine.service(id, "nightly-no-such-service");
     check("machine.service", channel.machine === id, channel.machine);
   }

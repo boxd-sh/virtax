@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# The Python SDK, the package virtax on PyPI: a wheel and an sdist of sdk/python, made from a copy of it whose
+# src/virtax/_version.py says the release's version, with what sdk/python/generate makes (the wire's messages and the
+# blocking client) inside both. The version is the release's, in Python's form (PEP 440): a release's X.Y.Z as it is;
+# any other, a preview's or a dated build's 0.0.0-<rest>, as 0.0.0.dev0+<rest> with every mark between its words a
+# dot, which sorts below every release. Both files are dated by the commit, so the same commit makes the same bytes.
+#
+#   release/build-python-sdk <version>
+#
+# VIRTAX_PYTHON_SDK_OUT puts the files elsewhere than dist/<version>.
+set -euo pipefail
+
+if [ $# -ne 1 ]; then
+    echo "usage: release/build-python-sdk <version>" >&2
+    exit 2
+fi
+
+version=$1
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$here/.." && pwd)
+sdk="$repo/sdk/python"
+out="${VIRTAX_PYTHON_SDK_OUT:-$repo/dist/$version}"
+
+for tool in uv python3; do
+    command -v "$tool" >/dev/null 2>&1 || { echo "$tool is required to build the Python SDK" >&2; exit 1; }
+done
+
+python_version=$(python3 - "$version" <<'PY'
+import re
+import sys
+
+version = sys.argv[1].removeprefix("v")
+if re.fullmatch(r"\d+\.\d+\.\d+", version):
+    print(version)
+else:
+    found = re.fullmatch(r"(\d+\.\d+\.\d+)-([0-9A-Za-z.-]+)", version)
+    if found is None:
+        raise SystemExit(f"release/build-python-sdk: {version!r} is no release's version and no build's")
+    print(f"{found.group(1)}.dev0+{re.sub(r'[^0-9A-Za-z]+', '.', found.group(2)).strip('.').lower()}")
+PY
+)
+
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+mkdir -p "$out"
+
+printf 'release: building virtax (Python) %s for %s\n' "$python_version" "$version"
+(cd "$sdk" && ./generate)
+
+# The package's own files as the commit has them, and what generate made; nothing else of the working tree.
+git -C "$repo" archive --format=tar HEAD sdk/python | tar -xf - -C "$scratch"
+stage="$scratch/sdk/python"
+cp -R "$sdk/src/virtax/_proto" "$sdk/src/virtax/_sync" "$stage/src/virtax/"
+find "$stage" -name __pycache__ -prune -exec rm -rf {} +
+printf '__version__ = "%s"\n' "$python_version" >"$stage/src/virtax/_version.py"
+
+epoch=$(git -C "$repo" log -1 --format=%ct HEAD)
+built="$scratch/built"
+(cd "$stage" && SOURCE_DATE_EPOCH=$epoch uv build --quiet --wheel --sdist --out-dir "$built")
+
+wheel="virtax-$python_version-py3-none-any.whl"
+sdist="virtax-$python_version.tar.gz"
+for file in "$wheel" "$sdist"; do
+    [ -f "$built/$file" ] || { echo "release/build-python-sdk: the build made no $file: $(ls "$built")" >&2; exit 1; }
+    cp "$built/$file" "$out/$file"
+done
+
+# Both say the version they are published under: the package's metadata, and the version the package itself says.
+python3 - "$out/$wheel" "$out/$sdist" "$python_version" <<'PY'
+import sys
+import tarfile
+import zipfile
+
+wheel, sdist, version = sys.argv[1:4]
+said = f'__version__ = "{version}"\n'
+with zipfile.ZipFile(wheel) as packed:
+    if packed.read("virtax/_version.py").decode() != said:
+        raise SystemExit(f"release/build-python-sdk: {wheel} does not say {version} in virtax/_version.py")
+    metadata = packed.read(f"virtax-{version}.dist-info/METADATA").decode()
+    if f"\nVersion: {version}\n" not in metadata:
+        raise SystemExit(f"release/build-python-sdk: {wheel}'s metadata is not of version {version}")
+    for needed in ("virtax/_sync/_client.py", "virtax/_proto/virtax/control/machine_pb2.py", "virtax/py.typed"):
+        packed.getinfo(needed)
+with tarfile.open(sdist) as packed:
+    member = packed.extractfile(f"virtax-{version}/src/virtax/_version.py")
+    if member is None or member.read().decode() != said:
+        raise SystemExit(f"release/build-python-sdk: {sdist} does not say {version} in src/virtax/_version.py")
+PY
+
+python3 - "$out" "$wheel" "$sdist" "$python_version" <<'PY'
+import hashlib
+import json
+import os
+import sys
+
+out, wheel, sdist, version = sys.argv[1:5]
+files = []
+for name in (wheel, sdist):
+    with open(os.path.join(out, name), "rb") as f:
+        data = f.read()
+    files.append({"file": name, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)})
+with open(os.path.join(out, "virtax-python-sdk.meta.json"), "w", encoding="utf-8") as f:
+    json.dump({"name": "virtax", "version": version, "files": files}, f, indent=2)
+    f.write("\n")
+PY
+
+printf 'release: packaged %s and %s (%s)\n' "$out/$wheel" "$out/$sdist" "$python_version"
