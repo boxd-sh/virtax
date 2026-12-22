@@ -16,7 +16,7 @@ SPDX-License-Identifier = "PolyForm-Noncommercial-1.0.0 AND LicenseRef-Virtax-Sm
 
 # Edge: what you build against. The SDKs, the vx CLI, the API and its clients, the
 # protocol and model crates with their .proto files, the shared program helpers,
-# the dashboards, the Terraform provider, README.md and CONTRIBUTING.md.
+# the dashboards, README.md and CONTRIBUTING.md.
 [[annotations]]
 path = [
   "sdk/**",
@@ -31,7 +31,6 @@ path = [
   "program/**",
   "guest/program/**",
   "monitoring/**",
-  "terraform/**",
   "README.md",
   "CONTRIBUTING.md",
   ".github/pull_request_template.md",

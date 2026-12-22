@@ -125,10 +125,7 @@ guest/init/try/source --crates
 
 cargo fmt --all --check
 zig fmt --check worker/kernel guest/kernel
-test -z "$(gofmt -l worker/images terraform)"
-# The Terraform provider, a Go module of its own that no program of virtax is built from: built, vetted and tested
-# with the Go setup installs.
-(cd terraform && export GOTOOLCHAIN=local && go mod download && go vet ./... && go test ./...)
+test -z "$(gofmt -l worker/images)"
 worker/try/rollout-module-test
 worker/try/leftover-layers-test
 worker/try/rollout-record-test
