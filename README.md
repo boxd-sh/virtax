@@ -76,7 +76,7 @@ Install `vx`, the command line, on Linux or macOS:
 curl -fsSL https://storage.googleapis.com/virtax-releases/install-vx.sh | sh
 ```
 
-To run Virtax on your own servers, `virtax-install` sets up the whole cluster over SSH from one file that describes it. [Install a cluster](https://docs.virtax.dev/setup/install) walks through it, from what the servers need to the first `vx node list`.
+To run Virtax on your own servers, `virtax-install` sets up the whole cluster over SSH from one file that describes it. [Install a cluster](https://docs.virtax.dev/setup/install) walks through it, from what the servers need to the first `vx node list`. A Terraform stack that makes the servers can write that file with the [`virtaxinstall` provider](https://docs.virtax.dev/setup/install/terraform).
 
 ## The parts
 
@@ -95,7 +95,7 @@ To run Virtax on your own servers, `virtax-install` sets up the whole cluster ov
 
 **`virtax-install`** sets up a cluster on your servers over SSH from one file that describes it, and upgrades it one node at a time.
 
-**The SDKs** are a TypeScript library, the npm package `virtax`, and a Rust crate, the crate `virtax` on crates.io, for programs that make and manage machines.
+**The SDKs** are a TypeScript library, the npm package `virtax`, a Rust crate, the crate `virtax` on crates.io, and a Python package, `virtax` on PyPI, for programs that make and manage machines.
 
 ## An example
 
@@ -208,6 +208,7 @@ The SDKs come with short programs for the things people build most:
 | `virtax-install` | your computer | `installer/` |
 | `virtax` on npm | your programs | `sdk/typescript/` |
 | `virtax` on crates.io | your Rust programs | `sdk/rust/` |
+| `virtax` on PyPI | your Python programs | `sdk/python/` |
 
 Every node runs Linux on x86-64 or arm64, and one cluster can have workers of both: a Debian-based distribution such as Ubuntu 24.04 or later or Debian 13, Fedora 43 or later, or RHEL 10 and its rebuilds on a newer kernel than their own 6.12. Workers need KVM and a kernel of 6.17 or later, which DKMS builds virtax's host module for. Every node, and the computer `vx` and `virtax-install` run on, needs the GNU C library 2.34 or later (Ubuntu 22.04, Debian 12 and later); `up` refuses a node with an older one. On 2.34 to 2.38, `virtax-worker`, `virtax-ingress` and `vx` print "weak version \`GLIBC_2.39' not found" when they start: it is harmless, and names a function they use only where the library has it. [Install a cluster](https://docs.virtax.dev/setup/install) says how to set up a cluster from a release. To build everything from this repository on Ubuntu 24.04, run `./setup` once to install what the build needs, then `./check`, which builds every program and runs its tests.
 
@@ -222,7 +223,7 @@ The documentation at [docs.virtax.dev](https://docs.virtax.dev) explains each pa
 - [Points, hibernation and moving](https://docs.virtax.dev/concepts/points)
 - [Reaching machines from the outside](https://docs.virtax.dev/concepts/reaching-machines)
 - [Running a cluster](https://docs.virtax.dev/setup/workers)
-- [vx](https://docs.virtax.dev/reference/vx) and the [TypeScript SDK](https://docs.virtax.dev/reference/typescript-sdk)
+- [vx](https://docs.virtax.dev/reference/vx), the [TypeScript SDK](https://docs.virtax.dev/reference/typescript-sdk) and the [Python SDK](https://docs.virtax.dev/reference/python-sdk)
 - [Install a cluster](https://docs.virtax.dev/setup/install)
 - [Monitoring](https://docs.virtax.dev/setup/monitoring)
 - [How it works inside](https://docs.virtax.dev/internals/cluster-state)
@@ -259,7 +260,6 @@ The documentation at [docs.virtax.dev](https://docs.virtax.dev) explains each pa
 **Making Virtax available to everyone**
 
 - Windows support for the `vx` CLI
-- A Python SDK
 
 ## Community
 
