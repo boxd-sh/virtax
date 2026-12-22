@@ -294,23 +294,30 @@ fn apply(
         netlink.alone(index, net.address)?;
     }
     netlink.link(index, true)?;
+    route(netlink, net, index, way)
+}
+
+/// The routes of `net` out through the interface `out`: its own, or the
+/// master the machine made it a port of, which holds the net's address then
+/// and on which the gateway is found.
+fn route(netlink: &mut Netlink, net: &Wanted, out: u32, way: Way) -> io::Result<()> {
     match way {
         Way::First => {
-            netlink.on_link(index, net.gateway, Table::Main)?;
-            netlink.through(index, net.gateway, Table::Main)?;
+            netlink.on_link(out, net.gateway, Table::Main)?;
+            netlink.through(out, net.gateway, Table::Main)?;
         }
         Way::Later(table) => {
             let own = netlink.routes(Table::Own(table))?;
             if free(&own, (net.gateway, 32), &net.net) {
-                netlink.on_link(index, net.gateway, Table::Own(table))?;
+                netlink.on_link(out, net.gateway, Table::Own(table))?;
             }
             if free(&own, (Ipv4Addr::UNSPECIFIED, 0), &net.net) {
-                netlink.through(index, net.gateway, Table::Own(table))?;
+                netlink.through(out, net.gateway, Table::Own(table))?;
             }
             let main = netlink.routes(Table::Main)?;
             for route in &net.routes {
                 if free(&main, *route, &net.net) {
-                    netlink.toward(index, *route, net.gateway)?;
+                    netlink.toward(out, *route, net.gateway)?;
                 }
             }
         }
@@ -507,25 +514,40 @@ impl Known {
         let links = netlink.links().map_err(Unset::Listing)?;
         let mut rules = Vec::new();
         for (net, interface) in chosen {
+            let way = if net.net == first {
+                Way::First
+            } else {
+                Way::Later(table_of(interface.index))
+            };
             // A net's interface the machine made a port of its own bond or
             // bridge is the machine's to set: it moved the net's address to
             // the master, and taking the port down or giving it the address
-            // again would cut what runs over it.
+            // again would cut what runs over it. A later net keeps its table
+            // and its rule, its routes going out through the master, so that
+            // what answers something that came in on it still leaves by it;
+            // the machine's first net, whose routes are the main table's, is
+            // then the machine's to route as well.
             let master = links
                 .iter()
                 .find(|link| link.index == interface.index)
                 .and_then(|link| link.master);
             if let Some(master) = master {
                 tracing::info!(net = %net.net, interface = %interface.name, master, "the net's interface is a port of the machine's own; init leaves it as the machine set it");
+                if let Way::Later(table) = way {
+                    route(&mut netlink, &net, master, way).map_err(|error| Unset::Io {
+                        net: net.net.clone(),
+                        error,
+                    })?;
+                    rules.push(Rule {
+                        from: net.address,
+                        table,
+                        priority: RULES,
+                    });
+                }
                 self.interfaces.insert(net.net.clone(), interface.index);
                 self.set.insert(net.net.clone(), net);
                 continue;
             }
-            let way = if net.net == first {
-                Way::First
-            } else {
-                Way::Later(table_of(interface.index))
-            };
             apply(&mut netlink, &net, &interface, self.set.get(&net.net), way).map_err(
                 |error| Unset::Io {
                     net: net.net.clone(),
@@ -1518,7 +1540,9 @@ mod tests {
     /// The machine makes a net's device a port of its own bridge (or bond)
     /// and moves the net's address to it: init leaves the port as the
     /// machine set it, the first net's as a later one's, and sets the net
-    /// again once the machine lets the port go.
+    /// again once the machine lets the port go. A later net keeps its rule
+    /// and its table, which go out through the bridge: an answer from its
+    /// address leaves by it.
     #[test]
     #[ignore = "run inside a net namespace of its own by a_net_s_device_the_machine_made_a_port_is_left_as_it_set_it_in_a_namespace_of_its_own"]
     fn inside_a_net_s_device_the_machine_made_a_port_is_left_as_it_set_it() {
@@ -1537,6 +1561,7 @@ mod tests {
         }
         let seen = || ["vxm", "vxs", "brm", "brs"].map(|name| (link_of(name), addresses_of(name)));
         let before = seen();
+        let table = table_of_interface("vxs");
         for _ in 0..2 {
             known
                 .set(&[main_net(), side_net()])
@@ -1545,6 +1570,16 @@ mod tests {
                 seen(),
                 before,
                 "the ports and their bridges are as the machine set them"
+            );
+            assert_eq!(
+                rules_from("10.64.1.2"),
+                vec![format!("1000:\tfrom 10.64.1.2 lookup {table} proto 118")]
+            );
+            assert_eq!(ip_routes(&["show", "table", &table]), later("brs"));
+            let answer = shown(&["route", "get", "198.51.100.7", "from", "10.64.1.2"]);
+            assert!(
+                answer.contains(" dev brs "),
+                "the answer leaves by the bridge: {answer}"
             );
         }
         ip("link set vxs nomaster");
