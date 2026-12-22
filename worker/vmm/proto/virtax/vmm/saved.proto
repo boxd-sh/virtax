@@ -138,6 +138,11 @@ message Transport {
   uint32 generation = 6;
   uint32 queue_select = 7;
   repeated Queue queues = 8;
+  // The driver set DRIVER_OK again without a reset, so the device needs one
+  // by its driver: its status is restored as it is. Unset in a state of a
+  // build before, where a block's NEEDS_RESET beside DRIVER_OK is one left
+  // when its link went down.
+  bool started_again = 9;
 }
 
 message Queue {
