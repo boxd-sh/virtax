@@ -3798,7 +3798,7 @@ fn give_back(shared: &Arc<Shared>, layer: &Arc<Layer>) {
             Ok(place) => {
                 layer.given_back().insert(ordinal);
                 given.push(ordinal);
-                segments.extend(place.map(|place| (place.name, place.at)));
+                segments.extend(place.map(|place| ((place.name, place.at), ordinal)));
             }
             Err(error) => {
                 tracing::warn!(layer = %layer.name, ordinal, %error, "a segment of the log was not given back");
@@ -3811,10 +3811,7 @@ fn give_back(shared: &Arc<Shared>, layer: &Arc<Layer>) {
     tracing::info!(layer = %layer.name, segments = segments.len(), "segments of the log nothing reads any more are given back");
     layer.trace(|| format!("given back {} segments: {given:?}", segments.len()));
     repaid(layer, segments.len());
-    shared.tell(Told::GivenBack {
-        layer: AnyLayer::Disk(layer.name.clone()),
-        segments,
-    });
+    shared.give_back_log(&AnyLayer::Disk(layer.name.clone()), segments);
     // What the layer gave back is in the pool once told: a write that waits for
     // room asks for it at once (`room_for_waiting`, next in the push's
     // step), not after the backoff that the pool's refusals ran up.
@@ -3876,7 +3873,7 @@ fn give_back_unreached(shared: &Shared, layer: &Layer) {
         match layer.store.give_back(ordinal) {
             Ok(place) => {
                 layer.given_back().insert(ordinal);
-                segments.extend(place.map(|place| (place.name, place.at)));
+                segments.extend(place.map(|place| ((place.name, place.at), ordinal)));
             }
             Err(error) => {
                 tracing::warn!(layer = %layer.name, ordinal, %error, "a segment of the log was not given back");
@@ -3888,10 +3885,7 @@ fn give_back_unreached(shared: &Shared, layer: &Layer) {
     }
     tracing::info!(layer = %layer.name, segments = segments.len(), "a layer made whole gives back what its map no longer reaches, repaying what it was lent");
     repaid(layer, segments.len());
-    shared.tell(Told::GivenBack {
-        layer: AnyLayer::Disk(layer.name.clone()),
-        segments,
-    });
+    shared.give_back_log(&AnyLayer::Disk(layer.name.clone()), segments);
 }
 
 /// A place for segment `ordinal` of the log, which the push has reached: a

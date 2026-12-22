@@ -4515,3 +4515,94 @@ fn a_take_over_refused_leaves_no_warm_volume_and_a_drop_of_it_leaves_none() {
     drop(released);
     source.resume(&volume).expect("resumed on the source");
 }
+
+/// A place kept here for a put of the live layer's life before (a log
+/// segment of v-0 given back), freed by the record as the volume moves to
+/// worker-1 and granted there to the same layer as a new segment of its
+/// log: following the volume back, this worker finds the place as that
+/// other segment of v-0, another life of it. What was kept of it is let go
+/// of then, and that alone; the place's give-back of the life before lets
+/// go of nothing in the pool. (Writing on into it here needs the volume
+/// taken over here, which waits for this worker to give the volume up, and
+/// that waits for the layer's kept give-backs.)
+#[test]
+fn a_place_kept_for_a_put_and_found_again_as_another_segment_of_the_same_layer_is_another_life() {
+    let place = super::on_a_memory_bucket();
+    let volume = VolumeName::from("v");
+    let v0 = AnyLayer::Disk(LayerName::from("v-0"));
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let gated = Arc::new(WritesHeld::new(place.base()));
+    gated.let_go();
+    let here = place.worker_on("worker-0", Arc::clone(&gated) as Arc<dyn PoolIo>);
+    let disk = here.warm(&volume).expect("warm");
+    let mut model = Model::new(SIZE);
+    let s = super::a_give_back_kept_of(&here, &gated, &disk, &mut model);
+    let there = place.worker("worker-1");
+    there.follow(&volume, None).expect("a follow");
+    there
+        .follow(&volume, Some(pushed(&place, "v-0")))
+        .expect("a follow on");
+    let released = here
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release");
+    switched(&place, "v-0", "worker-0", "worker-1");
+    {
+        let mut state = place.record.state.lock().expect("record");
+        for segment in &mut state.segments {
+            if segment.at == s {
+                segment.usage = Use::Free;
+            } else if segment.usage == Use::Free && segment.at < s {
+                segment.usage = Use::Held {
+                    by: NodeName::from("worker-9"),
+                    layer: AnyLayer::Disk(LayerName::from("other-0")),
+                };
+            }
+        }
+    }
+    let taken = there
+        .take_over(&volume, &released.tail, false)
+        .expect("a take over there");
+    let until = Instant::now() + Duration::from_secs(30);
+    let mut round = 0u64;
+    loop {
+        let granted = place
+            .record
+            .state
+            .lock()
+            .expect("record")
+            .segments
+            .iter()
+            .any(|segment| {
+                segment.at == s
+                    && matches!(&segment.usage, Use::Held { by, layer } if by.as_str() == "worker-1" && *layer == v0)
+            });
+        if granted {
+            break;
+        }
+        assert!(Instant::now() < until, "S granted to v-0 there");
+        round += 1;
+        model.write(&taken, 8 * MIB, &pattern(round + 300, MIB as usize));
+        taken.flush().expect("a flush there");
+    }
+    taken.flush().expect("a flush there");
+    settle(&there);
+    let kept_before = here.kept_back();
+    let life_before = PoolIo::life(gated.as_ref(), s);
+    here.follow(&volume, Some(pushed(&place, "v-0")))
+        .expect("a follow back");
+    assert_eq!(
+        here.kept_back(),
+        kept_before - 1,
+        "what was kept of S, found again as another segment of v-0, and that alone, is let go of"
+    );
+    assert_ne!(
+        PoolIo::life(gated.as_ref(), s),
+        life_before,
+        "S begins another life here"
+    );
+    gated.let_held_give_backs_go();
+    let _ = here.give_back_kept();
+    model.check(&taken);
+}
