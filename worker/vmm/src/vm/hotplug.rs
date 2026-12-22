@@ -120,7 +120,11 @@ impl Hotplug {
                 if !self.takes_away {
                     return Ok(Ejected::Kept);
                 }
-                lock(&self.root).take_away(slot);
+                // Ended once the root's lock is let go: a device's threads
+                // end within the vmm's own bound, and nothing of the machine
+                // waits on them meanwhile.
+                let taken = lock(&self.root).take_away(slot);
+                drop(taken);
                 return Ok(Ejected::TakenAway);
             }
             pending = self
@@ -138,8 +142,11 @@ impl Hotplug {
     }
 
     fn ejected(&self, slots: u32) {
+        // Slot 0 holds no device the machine can let go of.
+        let slots = slots & !bit(0);
         let removed: Vec<usize> = (0..32).filter(|slot| slots & bit(*slot) != 0).collect();
         let mut late = Vec::new();
+        let mut taken = Vec::new();
         {
             let mut root = lock(&self.root);
             for slot in &removed {
@@ -147,9 +154,12 @@ impl Hotplug {
                     tracing::info!(slot, "the machine ejected a device");
                     let label = function.label();
                     late.push((label.kind, label.name.clone()));
+                    taken.push(function);
                 }
             }
         }
+        // Ended once the root's lock is let go (see `eject`).
+        drop(taken);
         lock(&self.pending).ejected |= slots;
         self.ejecting.notify_all();
         if late.is_empty() {
@@ -236,6 +246,8 @@ impl Device for Registers {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use super::*;
     use crate::proto::saved;
     use crate::vm::virtio::Label;
@@ -268,6 +280,134 @@ mod tests {
         fn restore(&mut self, _device: &saved::Device) -> anyhow::Result<()> {
             Ok(())
         }
+    }
+
+    /// A device whose ending waits until it is let end, saying meanwhile
+    /// that it began ending.
+    struct Slow(
+        Label,
+        Arc<(Mutex<bool>, std::sync::Condvar)>,
+        Arc<AtomicBool>,
+    );
+
+    impl super::super::pci::Function for Slow {
+        fn label(&self) -> &Label {
+            &self.0
+        }
+        fn config_read(&mut self, _offset: usize, data: &mut [u8]) {
+            data.fill(0);
+        }
+        fn config_write(&mut self, _offset: usize, _data: &[u8]) {}
+        fn bar(&self) -> Option<(u64, u64)> {
+            None
+        }
+        fn bar_read(&mut self, _offset: u64, data: &mut [u8]) {
+            data.fill(0);
+        }
+        fn bar_write(&mut self, _offset: u64, _data: &[u8]) {}
+        fn quiesce(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn thaw(&mut self) {}
+        fn save(&mut self) -> anyhow::Result<saved::Device> {
+            Ok(saved::Device::default())
+        }
+        fn restore(&mut self, _device: &saved::Device) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Drop for Slow {
+        fn drop(&mut self) {
+            self.2.store(true, Ordering::SeqCst);
+            let (ended, told) = &*self.1;
+            let mut ended = ended.lock().unwrap();
+            while !*ended {
+                ended = told.wait(ended).unwrap();
+            }
+        }
+    }
+
+    /// The machine ejects a device nobody asked it to let go of, and names
+    /// slot 0 and an empty slot with it: the device is taken away and told
+    /// of, and nothing else. While the device ends, the PCI root's lock is
+    /// free: another of the machine's devices is reached meanwhile.
+    #[test]
+    #[ignore = "needs /dev/kvm"]
+    fn an_eject_takes_only_a_device_in_its_slot_and_ends_it_with_the_root_free() {
+        let vm = crate::vm::arch::machine_for_tests();
+        let root = Arc::new(Mutex::new(Root::new()));
+        let hotplug = Arc::new(Hotplug::new(
+            root.clone(),
+            Arc::new(vm),
+            crate::vm::arch::EVENT_INTERRUPT,
+        ));
+        let told: Arc<Mutex<Vec<String>>> = Arc::default();
+        hotplug.on_let_go_late(Arc::new({
+            let told = told.clone();
+            move |_, name| told.lock().unwrap().push(name)
+        }));
+        let ending: Arc<(Mutex<bool>, std::sync::Condvar)> = Arc::default();
+        let began = Arc::new(AtomicBool::new(false));
+        let slot = lock(&root).free().expect("a free slot");
+        let label = Label {
+            kind: saved::Kind::Block,
+            name: String::from("data"),
+        };
+        assert!(lock(&root).place(slot, Box::new(Slow(label, ending.clone(), began.clone()))));
+        let other = lock(&root).free().expect("another free slot");
+        assert!(lock(&root).place(other, disk("other")));
+        let empty = lock(&root).free().expect("an empty slot");
+
+        let ejecting = std::thread::spawn({
+            let hotplug = hotplug.clone();
+            move || {
+                Registers(hotplug).write(EJECTED, &(bit(slot) | bit(0) | bit(empty)).to_le_bytes());
+            }
+        });
+        let asked = Instant::now();
+        while !began.load(Ordering::SeqCst) {
+            assert!(asked.elapsed() < Duration::from_secs(5), "the device ends");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let reached = (0..2000).find_map(|_| match root.try_lock() {
+            Ok(root) => Some(root.slot_of(saved::Kind::Block, "other")),
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(1));
+                None
+            }
+        });
+        if reached.is_none() {
+            *ending.0.lock().unwrap() = true;
+            ending.1.notify_all();
+        }
+        assert_eq!(
+            reached,
+            Some(Some(other)),
+            "the root is reached while the device ends"
+        );
+        assert!(
+            !ejecting.is_finished(),
+            "the eject ends its device before it returns"
+        );
+        *ending.0.lock().unwrap() = true;
+        ending.1.notify_all();
+        ejecting.join().unwrap();
+
+        assert_eq!(lock(&root).slot_of(saved::Kind::Block, "data"), None);
+        assert_eq!(
+            lock(&root).slot_of(saved::Kind::Block, "other"),
+            Some(other)
+        );
+        let asked = Instant::now();
+        while told.lock().unwrap().is_empty() && asked.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            *told.lock().unwrap(),
+            vec![String::from("data")],
+            "only the device in its slot is told of"
+        );
     }
 
     fn disk(name: &str) -> Box<dyn super::super::pci::Function> {

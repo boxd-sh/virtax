@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { Architecture } from "@/api/types/machine";
 import type { Disk, DiskId, InterruptController, Point, PointId } from "@/api/types/model";
 import { SelectField } from "@/ui/select-field";
@@ -19,6 +19,16 @@ export function StartFrom({ draft, set }: { draft: Draft; set: (next: Draft) => 
   const point = points.find((one) => one.id === draft.point);
   const start = startOf(draft);
   const boot = draft.boot;
+  const totals = useKept(() => api.cluster.totals({}), about.node, []);
+  const bootDisk = boot.by === "disk" ? disks.find((one) => one.id === boot.disk) : undefined;
+  const mayBeArm64 =
+    totals.state === "ready" &&
+    (totals.value.byArchitecture ?? []).some((one) => one.architecture === "arm64" && one.workers > 0) &&
+    draft.architecture !== "x86-64" &&
+    bootDisk?.architecture !== "x86-64";
+  useEffect(() => {
+    if (totals.state === "ready" && !mayBeArm64 && draft.interruptController !== undefined) set({ ...draft, interruptController: undefined });
+  }, [totals.state, mayBeArm64, draft, set]);
   const by = (next: Boot) => set({ ...draft, boot: next });
   const chooseDisk = (disk: DiskId | undefined, known: Disk[] = disks) => {
     const found = known.find((one) => one.id === disk);
@@ -71,7 +81,7 @@ export function StartFrom({ draft, set }: { draft: Draft; set: (next: Draft) => 
           hint={boot.by === "image" ? "Which of the image's variants to use. The machine runs only on workers of it." : "The architecture of the system on the disk. The machine runs only on workers of it."}
         />
       )}
-      {draft.origin === "oci" && (
+      {draft.origin === "oci" && mayBeArm64 && (
         <SelectField<InterruptController>
           label="Interrupt controller"
           shape="segments"

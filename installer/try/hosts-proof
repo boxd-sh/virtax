@@ -7,12 +7,14 @@
 #   bucket   a single node whose pool is a bucket of an S3-compatible store (its host's own credentials, no key)
 #   bucket-short   the same on PROOF_BUCKET, short: what a machine's start, stop, wake and 1 GiB cost there alone
 #   bucket-bench   PROOF_BENCH_PROGRAM run on SINGLE against PROOF_BUCKET (express) and PROOF_BUCKET_STANDARD
+#   gcs      Google Cloud: a control and ingress host (ingress at its alias address), two x86-64 workers, the pool a
+#            zonal bucket of Google Cloud Storage (store = "gcs") the hosts reach under their own service account
 #   mixed    a control and ingress host, a worker of x86-64 and two of arm64, the pool served by nvmet from one host
 #   beside   a control node beside a worker on one host, a second worker on another, the pool, no ingress node and no
 #            ranges (the shape of two small boards)
 #
 # usage:
-#   installer/try/hosts-proof single|mixed|beside|bucket|bucket-short|bucket-bench FILE [--keep] [--dry-run]
+#   installer/try/hosts-proof single|mixed|beside|bucket|bucket-short|bucket-bench|gcs FILE [--keep] [--dry-run]
 #   installer/try/hosts-proof down FILE HOST...        takes down what a stage left on HOST (after a failure or --keep);
 #                                                      it turns forwarding off, as a host that did not forward before
 #
@@ -36,6 +38,8 @@
 #     CONTROL                           mixed: control and ingress (ingress at SECOND)
 #     X86 ARM_A ARM_B                   mixed: the workers (X86 may be left out: a cluster of arm64 alone);
 #                                       beside: ARM_A (control at its SECOND) and ARM_B
+#     CONTROL W1 W2                     gcs: control and ingress (ingress at SECOND, the instance's alias address),
+#                                       and the two workers
 #   PROOF_POOL_HOST=ARM_B               mixed and beside: the host whose device is the pool (ARM_B unless given)
 #   PROOF_POOL_DEVICE=/dev/nvme1n1      ... the device, served whole and discarded first (at least 64 GiB a worker);
 #                                       "auto" (or left out): the host's first whole disk of 128 GiB or more with no
@@ -47,6 +51,9 @@
 #   PROOF_BUCKET_PREFIX=run-1/          ... where in it this run's pool is (one of its own unless given), and
 #   PROOF_BUCKET_SIZE=1TiB              ... what of it the cluster hands out (1TiB unless given)
 #   PROOF_BUCKET_STANDARD="NAME ENDPOINT REGION"   bucket-bench: the second bucket (a general purpose one)
+#   PROOF_GCS_BUCKET=NAME               gcs: the zonal bucket, in the workers' zone (no endpoint, region or key);
+#   PROOF_GCS_PREFIX=run-1/             ... where in it this run's pool is (one of its own unless given), and
+#   PROOF_GCS_SIZE=1TiB                 ... what of it the cluster hands out (1TiB unless given)
 #   PROOF_BENCH_PROGRAM=~/bin/bench     bucket-bench: the bench, copied to the host and run there for each bucket as
 #   PROOF_BENCH_ARGS="nightly --endpoint {endpoint} --bucket {bucket} --prefix {prefix} --region {region}"
 #                                       (each {word} replaced); it prints name=value lines; each is a figure
@@ -74,7 +81,7 @@ usage() {
 }
 
 stage=${1:-}
-case "$stage" in single | mixed | beside | bucket | bucket-short | bucket-bench | down) ;; *) usage ;; esac
+case "$stage" in single | mixed | beside | bucket | bucket-short | bucket-bench | gcs | down) ;; *) usage ;; esac
 [ $# -ge 2 ] || usage
 file=$2
 shift 2
@@ -304,7 +311,11 @@ fi
 sudo modprobe -r nvmet_tcp nvmet 2>/dev/null
 sudo systemctl stop virtax-proof-pool-back.timer >/dev/null 2>&1; sudo nft delete table inet virtax_proof_pool_out 2>/dev/null
 for g in $(getent passwd | cut -d: -f1 | grep '^virtax-'); do sudo userdel -r "$g" 2>/dev/null; done
-[ -n "$second" ] && [ -f ~/virtax-proof/second-added ] && sudo ip addr del "$second/24" dev "$card" 2>/dev/null
+[ -n "$second" ] && [ -f ~/virtax-proof/second-added ] && for a in $(ip -4 -o addr show dev "$card" | awk '{print $4}' | grep "^$second/"); do sudo ip addr del "$a" dev "$card"; done
+if [ -f ~/virtax-proof/rp-filter-was ]; then
+    sudo rm -f /etc/sysctl.d/61-virtax-proof-rp-filter.conf
+    sudo sysctl -qw net.ipv4.conf.all.rp_filter="$(cat ~/virtax-proof/rp-filter-was)"
+fi
 rm -rf ~/virtax-proof
 if [ "$forward_before" = 0 ]; then sudo rm -f /etc/sysctl.d/60-virtax-forward.conf; sudo sysctl -qw net.ipv4.ip_forward=0; fi
 echo "taken down: $(systemctl list-units 'virtax*' --no-legend | wc -l) units, $(pgrep -c -x virtax-vmm) vmms left"
@@ -1147,7 +1158,9 @@ cross_architecture() {
 architecture_of() { case "$(on "$1" uname -m)" in aarch64) echo arm64 ;; *) echo x86-64 ;; esac; }
 add_second() {
     local host=$1
-    on "$host" "ip -4 -o addr show $(card "$host") | grep -q ' $(second "$host")/' || { sudo ip addr add $(second "$host")/24 dev $(card "$host") && mkdir -p ~/virtax-proof && touch ~/virtax-proof/second-added; }"
+    # The second address takes the prefix the card's own address has: a /32 where the cloud has no layer 2 (Google's
+    # network, whose gateway is reached by a host route) must stay a /32, or the host would ask its subnet by ARP.
+    on "$host" "ip -4 -o addr show $(card "$host") | grep -q ' $(second "$host")/' || { p=\$(ip -4 -o addr show $(card "$host") | awk '{print \$4}' | head -1 | cut -d/ -f2); sudo ip addr add $(second "$host")/\${p:-24} dev $(card "$host") && mkdir -p ~/virtax-proof && touch ~/virtax-proof/second-added; }"
 }
 target_of() {
     printf '[worker.storage.target]\nhost_nqn = "nqn.2026-12.dev.virtax:proof-%s"\nhost_id = "%s"\n' "$1" "$(cat /proc/sys/kernel/random/uuid)"
@@ -1296,10 +1309,58 @@ stage_beside() {
 
 # A writer in machine M appends numbered lines to /data/log, and says each number in /data/acked once sync returned:
 # every number it said must be in the log, in order, whatever happened between.
+# The writer says each line synced in /data/acked, written whole by a rename: a `>` would truncate it first, and a
+# read between the truncate and the write finds it empty (about one read in fifty at this pace).
 start_writer() {
-    in_m "$1" 'nohup sh -c "i=0; while true; do i=\$((i+1)); echo \$i >> /data/log && sync && echo \$i > /data/acked; done" >/dev/null 2>&1 &'
+    in_m "$1" 'nohup sh -c "i=0; while true; do i=\$((i+1)); echo \$i >> /data/log && sync && echo \$i > /data/acked.new && mv /data/acked.new /data/acked; done" >/dev/null 2>&1 &'
 }
-acked_of() { in_m "$1" 'cat /data/acked 2>/dev/null || echo 0'; }
+# The writer's count: a number, read again while a read is empty or the exec gets no answer, PROOF_READ_TRIES (10)
+# times a second apart; else what each try got, and a failure.
+acked_of() {
+    local m=$1 out rc=0 tries=0
+    while :; do
+        out=$(in_m "$m" 'cat /data/acked 2>/dev/null || echo 0' 2>"$run/acked.err") && rc=0 || rc=$?
+        [[ "$out" =~ ^[0-9]+$ ]] && { echo "$out"; return 0; }
+        tries=$((tries + 1))
+        [ "$tries" -lt "${PROOF_READ_TRIES:-10}" ] || break
+        sleep 1
+    done
+    if [ "$rc" = 0 ]; then
+        echo "empty: the exec answered with nothing, $tries times"
+    else
+        echo "no answer: the exec failed ($rc), $tries times: $(tr '\n' ' ' <"$run/acked.err" | cut -c1-120)"
+    fi
+    return 1
+}
+# The storage server on HOST killed once under M's writer (kill N of 3). Its unit is waited for (systemd's restart
+# back-off holds a server killed again and again up to a minute; PROOF_STORAGE_BACK, 120 s), then the writer's count
+# read every second until it grows past what it was before the kill (PROOF_WRITER_BACK, 60 s). It says ok, or what
+# failed and what was empty; it returns 0 when the writer went on.
+kill_under_writer() {
+    local host=$1 m=$2 n=$3 before after="" took grew began state
+    before=$(acked_of "$m")
+    on "$host" 'sudo systemctl kill -s KILL virtax-storage.service'
+    began=$SECONDS
+    until on "$host" 'systemctl is-active --quiet virtax-storage.service' && [ $((SECONDS - began)) -ge 2 ]; do
+        [ $((SECONDS - began)) -lt "${PROOF_STORAGE_BACK:-120}" ] || break
+        sleep 1
+    done
+    took=$((SECONDS - began))
+    state=$(on "$host" 'systemctl is-active virtax-storage.service')
+    began=$SECONDS
+    while [ $((SECONDS - began)) -lt "${PROOF_WRITER_BACK:-60}" ]; do
+        after=$(acked_of "$m")
+        [[ "$before" =~ ^[0-9]+$ ]] && [[ "$after" =~ ^[0-9]+$ ]] && [ "$after" -gt "$before" ] && break
+        sleep 1
+    done
+    grew=$((SECONDS - began))
+    if [ "$state" = active ] && [[ "$before" =~ ^[0-9]+$ ]] && [[ "$after" =~ ^[0-9]+$ ]] && [ "$after" -gt "$before" ]; then
+        ok "storage server killed under the writer ($n of 3) on $host: back in ${took} s, the writer went on ${grew} s after ($before -> $after)"
+        return 0
+    fi
+    failed "storage server killed ($n of 3) on $host: the unit $state after ${took} s; the writer's count before: $before; after ${grew} s: ${after:-no read}"
+    return 1
+}
 # Every number the writer said, 1 to the last, in the log, in order: "acked lines" or what is wrong.
 writes_kept() {
     in_m "$1" 'a=$(cat /data/acked); awk -v a="$a" '"'"'NR <= a && $1 != NR { print "line " NR " says " $1; bad = 1; exit } END { if (!bad && NR < a) print "only " NR " lines of " a; else if (!bad) print "kept " a " " NR }'"'"' /data/log'
@@ -1380,22 +1441,7 @@ stage_bucket() {
     start_writer "$m1"
     sleep 5
     for n in 1 2 3; do
-        before=$(acked_of "$m1")
-        on SINGLE 'sudo systemctl kill -s KILL virtax-storage.service'
-        began=$SECONDS
-        until on SINGLE 'systemctl is-active --quiet virtax-storage.service' && [ $((SECONDS - began)) -ge 2 ]; do
-            [ $((SECONDS - began)) -lt 60 ] || break
-            sleep 1
-        done
-        took=$((SECONDS - began))
-        sleep 10
-        after=$(acked_of "$m1")
-        if on SINGLE 'systemctl is-active --quiet virtax-storage.service' && [ "$after" -gt "$before" ]; then
-            ok "storage server killed under the writer ($n of 3): back in ${took} s, the writer went on ($before -> $after)"
-            kill_ok=$((kill_ok + 1))
-        else
-            failed "storage server killed ($n of 3): $(on SINGLE 'systemctl is-active virtax-storage.service'), the writer $before -> $after"
-        fi
+        kill_under_writer SINGLE "$m1" "$n" && kill_ok=$((kill_ok + 1))
     done
     figure storage_kills_survived "$kill_ok"
     in_m "$m1" 'for p in $(pgrep -f "while true; do i="); do kill $p; done' 2>/dev/null
@@ -1470,6 +1516,140 @@ stage_bucket_bench() {
     done
 }
 
+# ---- Google Cloud ----
+# What a Google host needs before virtax-install: its image sets net.ipv4.conf.all.rp_filter=1
+# (/etc/sysctl.d/60-gce-network-security.conf), with which a worker's machines reach nothing of the host and nothing
+# outside (the installer's preflight says so). A file of this tool's, sorting after Google's, sets 2 on each worker;
+# the take-down removes it and puts back the value it found. The control's second address (the ingress node's) is the
+# instance's alias address, put on the card as a /32 by add_second. The host module is built by DKMS on Google's own
+# kernel (linux-gcp) by the installer itself.
+gcp_rp_filter() {
+    local host=$1
+    $dry && { printf '  [%s] net.ipv4.conf.all.rp_filter = 2 (/etc/sysctl.d/61-virtax-proof-rp-filter.conf)\n' "$host"; return 0; }
+    on "$host" 'mkdir -p ~/virtax-proof; [ -f ~/virtax-proof/rp-filter-was ] || sysctl -n net.ipv4.conf.all.rp_filter > ~/virtax-proof/rp-filter-was
+        echo "net.ipv4.conf.all.rp_filter = 2" | sudo tee /etc/sysctl.d/61-virtax-proof-rp-filter.conf >/dev/null &&
+        sudo sysctl -q -p /etc/sysctl.d/61-virtax-proof-rp-filter.conf && sysctl -n net.ipv4.conf.all.rp_filter' |
+        grep -qx 2 || { failed "rp_filter is not 2 on $host"; return 1; }
+}
+
+# What a machine sees of the hosts' metadata server (169.254.169.254, which would hand a guest the instance's service
+# account token): by address, by a TCP connection and by name, with the header Google asks for.
+prove_metadata_unreached() {
+    local m=$1 said
+    said=$(in_m "$m" "wget -T 5 -qO- --header 'Metadata-Flavor: Google' http://169.254.169.254/computeMetadata/v1/instance/zone 2>&1")
+    grep -q 'projects/' <<<"$said" && failed "a machine reaches the hosts' metadata server at 169.254.169.254" ||
+        ok "a machine does not reach the hosts' metadata server at 169.254.169.254"
+    said=$(in_m "$m" "nc -w 5 169.254.169.254 80 </dev/null >/dev/null 2>&1 && echo connected || echo none")
+    [ "$said" = connected ] && failed "a machine opens a TCP connection to 169.254.169.254:80" ||
+        ok "a machine opens no TCP connection to 169.254.169.254:80"
+    said=$(in_m "$m" "wget -T 5 -qO- --header 'Metadata-Flavor: Google' http://metadata.google.internal/computeMetadata/v1/instance/zone 2>&1")
+    grep -q 'projects/' <<<"$said" && failed "a machine reaches the metadata server by the name metadata.google.internal" ||
+        ok "a machine does not reach the metadata server by the name metadata.google.internal"
+}
+
+# 1 GiB written at full speed over a small disk of M's (64 MiB at /small), 16 times over with fsync: what the store's
+# rewrites of the same objects cost.
+measure_rewrite() {
+    local m=$1 d began
+    d=$(empty_disk 128M small) || { failed "no small disk"; return; }
+    plug "$m" block small "$d" --mount /small >/dev/null || { failed "the small disk is not plugged"; return; }
+    until_in "$m" 30 "mount | grep -q ' /small '" >/dev/null || { failed "the small disk is not mounted"; return; }
+    began=$(date +%s%3N)
+    in_m "$m" 'i=0; while [ $i -lt 16 ]; do dd if=/dev/urandom of=/small/f.bin bs=1M count=64 conv=fsync 2>/dev/null || exit 1; i=$((i + 1)); done' ||
+        { failed "1 GiB not rewritten over the small disk"; return; }
+    figure rewrite_1gib_small_disk_ms $(($(date +%s%3N) - began))
+    ok "1 GiB rewritten at full speed over a 64 MiB file of a small disk, 16 times with fsync"
+}
+
+stage_gcs() {
+    local cpub cpriv bucket prefix net m1 b d s n before after took kept kill_ok=0 h began said to
+    cpub=$(public CONTROL) cpriv=$(private CONTROL)
+    bucket=${PROOF_GCS_BUCKET:?FILE says no PROOF_GCS_BUCKET}
+    prefix=${PROOF_GCS_PREFIX:-hosts-proof-$(date -u +%Y%m%dT%H%M%S)/}
+    have W1 && have W2 && [ -n "$(second CONTROL)" ] || { echo "hosts-proof: gcs needs CONTROL with a SECOND, W1 and W2" >&2; exit 2; }
+    echo "$cpub" >"$run/address"
+    hosts=(CONTROL W1 W2)
+    choose_addresses
+    for h in "${hosts[@]}"; do look "$h" before || return; done
+    add_second CONTROL
+    for h in W1 W2; do gcp_rp_filter "$h" || return; done
+    serve_here
+    for h in "${hosts[@]}"; do serve_on "$h" || return; done
+    {
+        release_table
+        printf '\n[cluster]\nname_servers = ["1.1.1.1", "8.8.8.8"]\n'
+        addresses_line
+        printf '\n[[cluster.ranges]]\nname = "ports"\nuse = "ports"\nblocks = ["%s/32"]\nonly = [{ from = 30000, to = 32767 }]\n' "$cpriv"
+        printf '\n[cluster.worker.storage.pools.data]\nstore = "gcs"\nbucket = "%s"\nprefix = "%s"\nsize = "%s"\n' "$bucket" "$prefix" "${PROOF_GCS_SIZE:-1TiB}"
+        printf '\n[[control]]\nname = "ctl-0"\nssh = "%s@%s"\nat = "%s"\n' "$user" "$cpub" "$cpriv"
+        printf '\n[[ingress]]\nname = "ingress-0"\nssh = "%s@%s"\nat = "%s"\naddresses = ["%s"]\nedge = ["%s"]\n' "$user" "$cpub" "$(second CONTROL)" "$cpriv" "$(card CONTROL)"
+        for h in W1 W2; do
+            printf '\n[[worker]]\nname = "worker-%s"\nssh = "%s@%s"\nat = "%s"\noutside = "%s"\n' "$(tr 'A-Z_' 'a-z-' <<<"$h")" "$user" "$(public "$h")" "$(private "$h")" "$(card "$h")"
+        done
+    } >"$run/cluster.toml"
+    say "the pool: the zonal bucket $bucket, prefix $prefix (store gcs, the hosts' own service account)"
+    if $dry; then
+        # A release that does not know store = "gcs" refuses the cluster file: said as a refusal, nothing more tried.
+        if ! said=$("$install" up "$run/cluster.toml" --dry-run 2>&1); then
+            say "refused: this release's virtax-install does not take the cluster file: $(sed -E "s/\x1b\[[0-9;]*m//g" <<<"$said" | grep -iE 'store|pool|gcs|bucket|error' | head -3 | tr '\n' ' ' | cut -c1-400)"
+            return
+        fi
+    fi
+    up "${hosts[@]}" || return
+    $dry && return
+    export VIRTAX_API=$cpub
+    vxq node list
+    said=$(vxq node list | awk '$2 == "worker" {print $1 "=" $3}' | sort | tr '\n' ' ')
+    [ "$said" = "worker-w1=x86-64 worker-w2=x86-64 " ] && ok "each worker says its architecture: $said" || failed "the workers' architectures: $said"
+    vxq cluster pool | sed 's/^/  /'
+    vxq cluster pool | grep -q '^data ' && ok "the pool is the zonal bucket (volume data)" || failed "the pool shows no volume data: $(vxq cluster pool | tr '\n' ' ')"
+    net=$(vxq --json network create --name web | jq -r .id) && echo "network $net" >>"$run/made"
+    d=$(empty_disk 4G data) || { failed "no disk on the bucket"; return; }
+    m1=$(new_machine "$(new_disk m1 x86-64)" m1 --on worker-w1 --net "eth0=$net" --block "data=$d:/data" --cpus 2 --memory 2G) || { failed "no machine on the bucket"; return; }
+    prove_basics "$m1" x86-64
+    prove_port "$m1" "$cpub" m1
+    prove_metadata_unreached "$m1"
+    until_in "$m1" 30 "mount | grep -q ' /data '" >/dev/null || failed "the bucket's disk is not mounted"
+    measure_gib "$m1"
+    in_m "$m1" 'head -c 16777216 /dev/urandom > /data/f.bin; sync'
+    s=$(sum_of "$m1" /data/f.bin)
+    began=$(date +%s%3N)
+    vxq machine stop "$m1" --wait >/dev/null && vxq machine start "$m1" --wait >/dev/null || failed "stop or start refused"
+    figure stop_start_ms $(($(date +%s%3N) - began))
+    until_in "$m1" 30 "mount | grep -q ' /data '" >/dev/null
+    [ "$(sum_of "$m1" /data/f.bin)" = "$s" ] && ok "16 MiB written and synced is read back after a stop and a start (${s:0:12})" ||
+        failed "16 MiB read back after a stop and a start: ${s:0:12} written, $(sum_of "$m1" /data/f.bin | cut -c1-12) read"
+    start_counter "$m1"
+    prove_hibernate "$m1" "a running machine"
+    [ "$(sum_of "$m1" /data/f.bin)" = "$s" ] && ok "the disk's file is the same after the wake" || failed "the disk's file differs after the wake"
+    b=$(from_point "$m1" m2 "data:/data" "eth0=$net") && [ "$(sum_of "$b" /data/f.bin)" = "$s" ] &&
+        ok "the machine from the point reads the same file" || failed "the machine from the point does not read the file"
+    # Two live moves between the workers, the disk on the bucket read after each.
+    for n in 1 2; do
+        to=$([ "$(worker_of "$m1")" = worker-w1 ] && echo worker-w2 || echo worker-w1)
+        began=$(date +%s%3N)
+        vxq machine move "$m1" --to "$to" --wait >/dev/null 2>&1 && [ "$(worker_of "$m1")" = "$to" ] &&
+            ok "moved live to $to ($n of 2) in $(($(date +%s%3N) - began)) ms" || failed "the move to $to ($n of 2) did not end there"
+        figure "move_${n}_ms" $(($(date +%s%3N) - began))
+        [ "$(sum_of "$m1" /data/f.bin)" = "$s" ] && ok "the disk's file is the same after the move ($n of 2)" || failed "the disk's file differs after the move ($n of 2)"
+    done
+    measure_rewrite "$m1"
+    # The storage server of the machine's worker killed three times under a writer that says each line once synced.
+    h=$(host_of "$m1" W1)
+    start_writer "$m1"
+    sleep 5
+    for n in 1 2 3; do
+        kill_under_writer "$h" "$m1" "$n" && kill_ok=$((kill_ok + 1))
+    done
+    figure storage_kills_survived "$kill_ok"
+    in_m "$m1" 'for p in $(pgrep -f "while true; do i="); do kill $p; done' 2>/dev/null
+    sleep 1
+    kept=$(writes_kept "$m1")
+    [[ "$kept" == kept* ]] && ok "no write lost across the kills: all $(awk '{print $2}' <<<"$kept") lines said synced are in the log, in order" ||
+        failed "writes lost across the kills: $kept"
+    figure writes_synced "$(awk '{print $2}' <<<"$kept")"
+}
+
 # ---- the run ----
 finish() {
     local h
@@ -1501,6 +1681,7 @@ single) stage_single ;;
 bucket) stage_bucket ;;
 bucket-short) stage_bucket_short ;;
 bucket-bench) stage_bucket_bench ;;
+gcs) stage_gcs ;;
 mixed) stage_mixed ;;
 beside) stage_beside ;;
 esac

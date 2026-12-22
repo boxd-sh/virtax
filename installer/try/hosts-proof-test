@@ -1,6 +1,7 @@
 #!/bin/bash
 # Tests installer/try/hosts-proof on this computer, against no host: the scripts it sends a host (the take-down, the
-# pool, the looks) are valid shell; the take-down leaves a runner's own units and those there before; a look that
+# pool, the looks) are valid shell; the writer's count written whole and read patiently after a kill; the gcs stage's cluster file and its refusal by a release without the store; the
+# take-down leaves a runner's own units and those there before; a look that
 # cannot be taken fails in words and is not judged; a plugged net's tap is looked for where its machine is now, and
 # its pages fetched in to its address and out from it; the looks run here (they only read) and two looks in a row are judged the same;
 # a refusal is told from an answer and from other words; the polls' count and longest gap; move-judge's counts and
@@ -33,6 +34,24 @@ check "the take-down is valid shell" "bash -n '$here/down.sh'"
 check "the take-down puts forwarding back when it was off" "grep -q 'forward_before=0' '$here/down.sh'"
 down_script 0 '' eth0 "virtax-nightly-other.service virtax-old.service" >"$here/down-kept.sh"
 check "the take-down that keeps units is valid shell" "bash -n '$here/down-kept.sh'"
+check "the take-down removes the second address by its address, whatever its prefix" "grep -qF 'grep \"^\$second/\"' '$here/down.sh' && ! grep -q 'second/24' '$here/down.sh'"
+# The second address takes the card's own prefix: a /32 card (Google's network, no layer 2) gets a /32, not a /24
+# that would make the host ask its subnet by ARP. Each case runs in a subshell, its stand-ins kept to it.
+(
+    on() { shift; printf '%s\n' "$*" >"$here/second.cmd"; }
+    second() { echo 192.0.2.41; }
+    card() { echo eth0; }
+    add_second SINGLE
+)
+check "the second address is added with the card's own prefix" "grep -qF '192.0.2.41/\${p:-24}' '$here/second.cmd' && ! grep -q '192.0.2.41/24 ' '$here/second.cmd'"
+(
+    ip() { [ "$1 $2 $3 $4 $5" = "-4 -o addr show eth0" ] && echo "2: eth0    inet 10.0.0.10/32 scope global eth0"; }
+    sudo() { [ "$1 $2 $3" = "ip addr add" ] && echo "$4" >"$here/second.added"; }
+    # What the host runs: the command add_second sends, up to the marker it leaves.
+    host=$(sed 's/ && mkdir.*//; s/^.*|| { //' "$here/second.cmd")
+    eval "$host"
+)
+check "on a card with a /32 the second address is a /32" "[ \"\$(cat '$here/second.added' 2>/dev/null)\" = 192.0.2.41/32 ]"
 ours_line=$(grep '^ours()' "$here/down-kept.sh")
 kept_line=$(grep '^forward_before=' "$here/down-kept.sh")
 check "the take-down leaves a runner's own units (virtax-nightly-*) and those there before, and takes virtax-install's" "bash -c \"\$kept_line; \$ours_line; ! ours virtax-nightly-end.timer && ! ours virtax-nightly-end.service && ! ours virtax-old.service && ours virtax-worker.service && ours virtax-proof-release.service\""
@@ -153,6 +172,31 @@ card() { echo eth0; }
 take_down ARM_B >/dev/null
 check "and the take-down leaves forwarding as it is" "grep -q '^forward_before= ' '$here/down-nolook.sh'"
 unset -f on_script second card
+
+# Google Cloud: the take-down puts rp_filter back as this tool found it; the gcs stage's cluster file names the zonal
+# bucket as store = "gcs" with nothing of an endpoint, a region or a key; a release that does not take that file is a
+# refusal in words, and nothing more is tried.
+down_script 0 '' eth0 >"$here/down-gcp.sh"
+check "the take-down puts rp_filter back where this tool set it" "grep -q 'rp-filter-was' '$here/down-gcp.sh' && grep -q 'rm -f /etc/sysctl.d/61-virtax-proof-rp-filter.conf' '$here/down-gcp.sh'"
+# The tool's own second and card, which a stand-in above unset, are taken again from its source.
+eval "$(sed -n '/^second() /p; /^card() {/,/^}/p' "$(dirname "$0")/hosts-proof")"
+gcs_dry() {
+    local PROOF_HOST_CONTROL="203.0.113.10 10.0.0.10 eth0 10.0.0.11" PROOF_HOST_W1="203.0.113.21 10.0.0.21 eth0"
+    local PROOF_HOST_W2="203.0.113.22 10.0.0.22 eth0" PROOF_GCS_BUCKET=pool-zonal PROOF_GCS_PREFIX=run-1/
+    local dry=true install=$here/install-$1 run=$here/gcs-$1 failures=0
+    mkdir -p "$run/looks"
+    stage_gcs >"$here/gcs-$1.out" 2>&1
+}
+printf '#!/bin/sh\necho "ERROR virtax_install: invalid cluster spec: failed to parse TOML: data did not match any variant"; exit 1\n' >"$here/install-old"
+printf '#!/bin/sh\necho "  pool data: store = \\"gcs\\""; exit 0\n' >"$here/install-new"
+chmod +x "$here/install-old" "$here/install-new"
+gcs_dry old
+check "a release that does not know store = gcs is a refusal in words" "grep -q 'refused: this release.s virtax-install does not take the cluster file: ERROR virtax_install: invalid cluster spec' '$here/gcs-old.out'"
+gcs_dry new
+check "a release that knows it goes on, no refusal" "! grep -q 'refused:' '$here/gcs-new.out'"
+check "the gcs cluster file names the zonal bucket, store gcs, nothing of an endpoint, a region or a key" "grep -q '^store = \"gcs\"$' '$here/gcs-new/cluster.toml' && grep -q '^bucket = \"pool-zonal\"$' '$here/gcs-new/cluster.toml' && grep -q '^prefix = \"run-1/\"$' '$here/gcs-new/cluster.toml' && ! grep -qE '^(endpoint|region|key) ' '$here/gcs-new/cluster.toml'"
+check "and the ingress node at the control's alias, the two workers by their names" "grep -q '^at = \"10.0.0.11\"$' '$here/gcs-new/cluster.toml' && grep -q '^name = \"worker-w1\"$' '$here/gcs-new/cluster.toml' && grep -q '^name = \"worker-w2\"$' '$here/gcs-new/cluster.toml'"
+check "the workers' rp_filter is set to 2 before the install (Google's image sets 1)" "[ \"\$(grep -c 'rp_filter = 2' '$here/gcs-new.out')\" = 2 ]"
 failures=0
 refused "worker-a is arm64" sh -c 'echo "error: no worker has room"; echo "  why: worker-a is arm64 and the machine is x86-64"; exit 5' >/dev/null
 check "a refusal in the words asked passes" "[ \$failures = 0 ]"
@@ -185,4 +229,33 @@ check "its counts are figures" "grep -q 'judge_judge-disk 20_moves,_moved_19,_ca
 check "its held times are figures" "grep -q 'judge_judge-idle_held_us min_29000_median_33000_max_65000' '$run/figures'"
 check "from its record: three moves, one called off" "grep -qx 'figure: moves 3' '$run/figures' && grep -qx 'figure: moves_called_off 1' '$run/figures'"
 check "from its record: held 33 ms the median, 65 ms the worst" "grep -qx 'figure: held_ms_median 33' '$run/figures' && grep -qx 'figure: held_ms_worst 65' '$run/figures'"
+# The writer's count after a kill: written whole by a rename; read again past an empty answer (one read in fifty
+# met the truncated file); a kill judged by the count growing within a bound, and a failure saying what was empty.
+check "the writer writes its count by a rename, never truncating it in place" "declare -f start_writer | grep -q 'acked.new && mv /data/acked.new /data/acked' && ! declare -f start_writer | grep -q 'echo \\\\\$i > /data/acked;'"
+reads() { printf '%s\n' "$@" >"$here/reads"; }
+next_read() { local first; first=$(head -1 "$here/reads"); sed -i 1d "$here/reads"; [ "$first" = FAIL ] && return 255; printf '%s' "$first"; }
+(
+    sleep() { :; }
+    in_m() { next_read; }
+    reads "" "" 1234
+    acked_of m1 >"$here/acked.out"
+    reads "" "" ""
+    PROOF_READ_TRIES=3 acked_of m1 >"$here/acked-empty.out"
+)
+check "an empty read of the count is read again, and the number comes" "[ \"\$(cat '$here/acked.out')\" = 1234 ]"
+check "a count still empty after its tries says so" "[ \"\$(cat '$here/acked-empty.out')\" = 'empty: the exec answered with nothing, 3 times' ]"
+(
+    sleep() { :; }
+    on() { case "$2" in *"is-active --quiet"*) return 0 ;; *"is-active"*) echo active ;; esac; }
+    in_m() { next_read; }
+    SECONDS=100
+    reads 500 "" 500 600
+    failures=0
+    kill_under_writer W1 m1 3 >"$here/kill-ok.out" 2>&1 && echo yes >"$here/kill-ok.rc"
+    reads 500 "" "" "" "" "" ""
+    PROOF_READ_TRIES=2 PROOF_WRITER_BACK=1 kill_under_writer W1 m1 3 >"$here/kill-empty.out" 2>&1 || echo no >"$here/kill-empty.rc"
+)
+check "a kill passes when the count grows on a later read, past an empty one" "[ -e '$here/kill-ok.rc' ] && grep -q 'ok: storage server killed under the writer (3 of 3) on W1: back in .* the writer went on .* (500 -> 600)' '$here/kill-ok.out'"
+check "a kill whose count stays empty fails, saying the read was empty" "[ -e '$here/kill-empty.rc' ] && grep -q \"FAILED: storage server killed (3 of 3) on W1: the unit active after .*; the writer's count before: 500; after .*: empty: the exec answered with nothing, 2 times\" '$here/kill-empty.out'"
+
 if [ $bad -eq 0 ]; then echo PASS; else echo "FAIL ($bad)"; exit 1; fi

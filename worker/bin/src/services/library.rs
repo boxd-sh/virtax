@@ -2,7 +2,6 @@ use std::path::PathBuf;
 
 use anyhow::Context;
 use prost::Message;
-use tokio_stream::StreamExt;
 use virtax_init_proto::init;
 use virtax_vmm as vmm;
 
@@ -51,11 +50,21 @@ async fn root<A: Message + Default>(
         let cx = tracing::Span::current().context();
         virtax_program::telemetry::propagate::inject_grpc(&cx, req.metadata_mut());
     }
-    let mut answer = orders.call(req).await?.into_inner();
-    let mut bytes = Vec::new();
-    while let Some(chunk) = answer.next().await {
-        bytes.extend(chunk?.bytes);
-    }
+    let asked = async {
+        let answer = orders.call(req).await?.into_inner();
+        crate::inside::gathered(answer, || {
+            format!("the root answered {method} with something else")
+        })
+        .await
+    };
+    let bytes = tokio::time::timeout(crate::inside::TRY, asked)
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "the root did not answer {method} within {:?}",
+                crate::inside::TRY
+            )
+        })??;
     A::decode(bytes.as_slice())
         .with_context(|| format!("the root answered {method} with something else"))
 }

@@ -15,7 +15,8 @@ use virtio_queue::{Queue, QueueOwnedT, QueueT};
 use vm_memory::{Address, Bytes, GuestMemory, GuestMemoryMmap};
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
-use super::{Activated, Activation, Active, Backend, Position, Positions, VERSION_1};
+use super::ring::{self, Stop};
+use super::{Activated, Activation, Active, Backend, Ending, Position, Positions, VERSION_1};
 use crate::vm::bus::lock;
 use connections::{Connections, Key, MOST_PAYLOAD};
 use packet::{GUEST_CID, HEADER, Header};
@@ -46,7 +47,7 @@ impl Shared {
 }
 
 struct Worker {
-    stop: EventFd,
+    stop: Stop,
     thread: JoinHandle<Vec<Option<Queue>>>,
 }
 
@@ -77,7 +78,7 @@ impl Vsock {
         let Some(worker) = self.worker.take() else {
             return Ok(Vec::new());
         };
-        worker.stop.write(1)?;
+        worker.stop.set();
         worker
             .thread
             .join()
@@ -126,7 +127,7 @@ impl Backend for Vsock {
             }
             connections.ready();
         }
-        let stop = EventFd::new(EFD_NONBLOCK)?;
+        let stop = Stop::new()?;
         let mut queues = activation.queues.into_iter();
         let mut take = || queues.next().flatten();
         let device = Device {
@@ -135,11 +136,13 @@ impl Backend for Vsock {
             tx: take(),
             event: take(),
             shared: self.shared.clone(),
-            stop: stop.try_clone()?,
+            stop: stop.clone(),
             announce: match activation.activated {
                 Activated::FromState => Announce::TransportReset,
                 Activated::ByDriver | Activated::AfterPause => Announce::Nothing,
             },
+            taking: Taking::Open,
+            owed: Owed::default(),
         };
         let thread = std::thread::Builder::new()
             .name("virtax-vsock".into())
@@ -167,20 +170,20 @@ impl Backend for Vsock {
         Ok(())
     }
 
-    fn reset(&mut self) {
-        if let Err(error) = self.halt() {
-            tracing::warn!(
-                error = format!("{error:#}"),
-                "the vsock device did not stop"
-            );
+    fn reset(&mut self) -> Ending {
+        let mut ending = Ending::default();
+        if let Some(worker) = self.worker.take() {
+            worker.stop.set();
+            ending.join(worker.thread);
         }
         lock(&self.shared.connections).reset();
+        ending
     }
 }
 
 impl Drop for Vsock {
     fn drop(&mut self) {
-        Backend::reset(self);
+        Backend::reset(self).end();
     }
 }
 
@@ -202,8 +205,39 @@ struct Device {
     tx: Option<Active>,
     event: Option<Active>,
     shared: Arc<Shared>,
-    stop: EventFd,
+    stop: Stop,
     announce: Announce,
+    taking: Taking,
+    owed: Owed,
+}
+
+/// The buffers a queue's passes used that the machine has not been told of
+/// yet: told by the first pass that ends without spending its budget, or as
+/// the device stops, so that none is used untold.
+#[derive(Default)]
+struct Owed {
+    tx: bool,
+    rx: bool,
+}
+
+/// Tells the machine of what `active`'s passes used, once a pass ends with
+/// nothing left to take now: `used` by this pass, `spent` if it ended on its
+/// budget.
+fn tell(memory: &GuestMemoryMmap, active: &mut Active, owed: &mut bool, used: bool, spent: bool) {
+    if tells(owed, used, spent) {
+        interrupt(memory, active);
+    }
+}
+
+/// Whether a pass that `used` buffers, and ended on its budget if `spent`,
+/// tells the machine now of what is `owed` (which it then no longer is).
+fn tells(owed: &mut bool, used: bool, spent: bool) -> bool {
+    *owed |= used;
+    let now = *owed && !spent;
+    if now {
+        *owed = false;
+    }
+    now
 }
 
 fn pollfd(fd: &impl AsRawFd) -> libc::pollfd {
@@ -223,11 +257,22 @@ fn interrupt(memory: &GuestMemoryMmap, active: &mut Active) {
 impl Device {
     fn run(mut self) -> Vec<Option<Queue>> {
         loop {
-            if let Err(error) = self.serve() {
-                tracing::warn!(%error, "the vsock device failed");
-                break;
+            match self.serve() {
+                Ok(true) if !self.stop.is_set() => continue,
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "the vsock device failed");
+                    break;
+                }
             }
-            let mut polled = vec![pollfd(&self.stop), pollfd(&self.shared.wake)];
+            let mut polled = vec![
+                libc::pollfd {
+                    fd: self.stop.fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                pollfd(&self.shared.wake),
+            ];
             polled.extend(
                 [&self.rx, &self.tx, &self.event]
                     .into_iter()
@@ -255,18 +300,45 @@ impl Device {
                 let _ = active.kick.read();
             }
         }
+        self.tell_owed();
         [self.rx, self.tx, self.event]
             .into_iter()
             .map(|active| active.map(|active| active.queue))
             .collect()
     }
 
-    fn serve(&mut self) -> Result<(), virtio_queue::Error> {
+    /// Stopped with buffers used and not yet told of: told now, so that a
+    /// device set going again owes nothing it does not know of.
+    fn tell_owed(&mut self) {
         let memory = &self.memory;
-        if let Some(tx) = &mut self.tx
-            && transmitted(memory, &mut tx.queue, &self.shared.connections)?
-        {
-            interrupt(memory, tx);
+        for (active, owed) in [
+            (&mut self.tx, &mut self.owed.tx),
+            (&mut self.rx, &mut self.owed.rx),
+        ] {
+            if let Some(active) = active {
+                tell(memory, active, owed, false, false);
+            }
+        }
+    }
+
+    /// Serves the device's queues for one pass: whether a pass spent its
+    /// budget, with requests maybe left for the next.
+    fn serve(&mut self) -> Result<bool, virtio_queue::Error> {
+        let memory = &self.memory;
+        let mut spent = false;
+        if let Some(tx) = &mut self.tx {
+            let (used, more, taking) = transmitted(
+                memory,
+                &mut tx.queue,
+                &self.shared.connections,
+                self.taking,
+                &self.stop,
+            )?;
+            self.taking = taking;
+            spent |= more;
+            // A pass that spent its budget goes around again at once: what it
+            // used is told by the first pass that does not.
+            tell(memory, tx, &mut self.owed.tx, used, more);
         }
         if self.announce == Announce::TransportReset
             && let Some(event) = &mut self.event
@@ -305,11 +377,30 @@ impl Device {
         }
         if self.announce == Announce::Nothing
             && let Some(rx) = &mut self.rx
-            && received(memory, &mut rx.queue, &self.shared.connections)?
         {
-            interrupt(memory, rx);
+            let stopped = self.taking == Taking::Stopped;
+            let (used, more, taking) =
+                received(memory, &mut rx.queue, &self.shared.connections, &self.stop)?;
+            self.taking = taking;
+            spent |= more;
+            tell(memory, rx, &mut self.owed.rx, used, more);
+            if stopped
+                && taking == Taking::Open
+                && let Some(tx) = &mut self.tx
+            {
+                let (used, more, taking) = transmitted(
+                    memory,
+                    &mut tx.queue,
+                    &self.shared.connections,
+                    taking,
+                    &self.stop,
+                )?;
+                self.taking = taking;
+                spent |= more;
+                tell(memory, tx, &mut self.owed.tx, used, more);
+            }
         }
-        Ok(())
+        Ok(spent)
     }
 }
 
@@ -384,19 +475,39 @@ fn room(descriptors: &[Descriptor]) -> usize {
         .sum()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Taking {
+    Open,
+    Stopped,
+}
+
+/// Takes what the machine sent for one pass, from `taking` as the pass
+/// before left it: whether buffers were used, whether the pass spent its
+/// budget, and whether the connections take more.
 fn transmitted<M: GuestMemory>(
     memory: &M,
     queue: &mut Queue,
     connections: &Mutex<Connections>,
-) -> Result<bool, virtio_queue::Error> {
+    taking: Taking,
+    stop: &Stop,
+) -> Result<(bool, bool, Taking), virtio_queue::Error> {
     let mut used = false;
     let mut buffer = Vec::new();
-    if !super::ring::reachable(queue, memory) {
-        return Ok(false);
+    if !ring::reachable(queue, memory) {
+        return Ok((false, false, taking));
     }
-    while let Some(chain) = queue.pop_descriptor_chain(memory) {
+    let owed = usize::from(QUEUE_SIZE);
+    let mut more = taking == Taking::Open;
+    let mut pass = ring::Pass::budgeted(stop, queue);
+    while more && let Some(chain) = pass.next(queue, memory) {
         let head = chain.head_index();
-        let descriptors: Vec<_> = chain.collect();
+        let Some(descriptors) = ring::parts(chain, queue.size()) else {
+            ring::wrong(
+                queue,
+                "a request links more parts than the queue has places",
+            );
+            return Ok((used, false, taking_of(more)));
+        };
         if buffer.is_empty() {
             buffer = vec![0; HEADER + MOST_PAYLOAD];
         }
@@ -406,29 +517,53 @@ fn transmitted<M: GuestMemory>(
                 let length = usize::try_from(header.len).unwrap_or(usize::MAX);
                 let payload = &bytes[HEADER..];
                 let payload = &payload[..length.min(payload.len())];
-                lock(connections).receive(&header, payload);
+                let mut connections = lock(connections);
+                connections.receive(&header, payload);
+                more = connections.takes_more(owed);
             }
             None => tracing::debug!("a vsock packet too short for its header"),
         }
         queue.add_used(memory, head, 0)?;
         used = true;
     }
-    Ok(used)
+    Ok((used, pass.spent(), taking_of(more)))
 }
 
+fn taking_of(more: bool) -> Taking {
+    match more {
+        true => Taking::Open,
+        false => Taking::Stopped,
+    }
+}
+
+/// Gives the machine what waits for it, for one pass: whether buffers were
+/// used, whether the pass spent its budget, and whether the connections take
+/// more.
 fn received<M: GuestMemory>(
     memory: &M,
     queue: &mut Queue,
     connections: &Mutex<Connections>,
-) -> Result<bool, virtio_queue::Error> {
+    stop: &Stop,
+) -> Result<(bool, bool, Taking), virtio_queue::Error> {
     let mut used = false;
     let mut connections = lock(connections);
-    if !super::ring::reachable(queue, memory) {
-        return Ok(false);
+    let taking = |connections: &Connections| match connections.takes_more(usize::from(QUEUE_SIZE)) {
+        true => Taking::Open,
+        false => Taking::Stopped,
+    };
+    if !ring::reachable(queue, memory) {
+        return Ok((false, false, taking(&connections)));
     }
-    while let Some(chain) = queue.pop_descriptor_chain(memory) {
+    let mut pass = ring::Pass::budgeted(stop, queue);
+    while let Some(chain) = pass.next(queue, memory) {
         let head = chain.head_index();
-        let descriptors: Vec<_> = chain.collect();
+        let Some(descriptors) = ring::parts(chain, queue.size()) else {
+            ring::wrong(
+                queue,
+                "a request links more parts than the queue has places",
+            );
+            return Ok((used, false, taking(&connections)));
+        };
         let Some(payload_room) = room(&descriptors).checked_sub(HEADER) else {
             tracing::debug!("a vsock receive buffer too small for a header");
             queue.add_used(memory, head, 0)?;
@@ -443,18 +578,24 @@ fn received<M: GuestMemory>(
         queue.add_used(memory, head, u32::try_from(written).unwrap_or(u32::MAX))?;
         used = true;
     }
-    Ok(used)
+    Ok((used, pass.spent(), taking(&connections)))
 }
 
 fn announced<M: GuestMemory>(memory: &M, queue: &mut Queue) -> Result<bool, virtio_queue::Error> {
-    if !super::ring::reachable(queue, memory) {
+    if !ring::reachable(queue, memory) {
         return Ok(false);
     }
     let Some(chain) = queue.pop_descriptor_chain(memory) else {
         return Ok(false);
     };
     let head = chain.head_index();
-    let descriptors: Vec<_> = chain.collect();
+    let Some(descriptors) = ring::parts(chain, queue.size()) else {
+        ring::wrong(
+            queue,
+            "a request links more parts than the queue has places",
+        );
+        return Ok(false);
+    };
     let written = scatter(memory, &descriptors, &[&TRANSPORT_RESET.to_le_bytes()]);
     queue.add_used(memory, head, u32::try_from(written).unwrap_or(0))?;
     Ok(true)
@@ -954,6 +1095,283 @@ mod tests {
         assert_eq!(refused, Some(io::ErrorKind::ConnectionRefused));
     }
 
+    /// The guest is told of every buffer the device used, however the
+    /// device's passes fall: here a pass that fills every buffer the ring
+    /// holds, while the guest gives it more, ends on its budget, and the next
+    /// finds nothing more to give.
+    mod told {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        use virtio_queue::{Queue, QueueT};
+        use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+        use vmm_sys_util::eventfd::EventFd;
+
+        use super::super::packet::{GUEST_CID, HOST_CID, Header, Op, STREAM};
+        use super::super::{Activated, Activation, Active, Backend, VERSION_1, Vsock, lock};
+        use crate::vm::virtio::Interrupt;
+
+        const SIZE: u16 = 16;
+        const TABLE: u64 = 0x1000;
+        const AVAILABLE: u64 = 0x2000;
+        const USED: u64 = 0x3000;
+        const BUFFERS: u64 = 0x10000;
+        const ANSWERS: u16 = 16;
+
+        /// Whether vector 0 of `msix` was raised: with the table not enabled,
+        /// a raised vector is held pending.
+        fn raised(msix: &crate::vm::interrupts::Msix) -> bool {
+            let mut bits = [0u8; 8];
+            msix.read_pending(0, &mut bits);
+            bits[0] & 1 != 0
+        }
+
+        /// One round: the host owes the guest `ANSWERS` answers, the guest
+        /// keeps its receive ring full; once every answer is in a buffer and
+        /// the device is idle (or, when `stopped`, stopped at once, then set
+        /// going again from where it stopped as it says), whether the guest
+        /// was told.
+        fn told_once_all_received(stopped: Option<Activated>) -> bool {
+            let vm = crate::vm::arch::machine_for_tests();
+            let routes = Arc::new(
+                crate::vm::interrupts::Routes::new(Arc::new(vm), Default::default())
+                    .expect("routes"),
+            );
+            let msix = Arc::new(crate::vm::interrupts::Msix::new(routes, 3, 0).expect("MSI-X"));
+            let memory =
+                GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x80_0000)]).unwrap();
+            for index in 0..u64::from(SIZE) {
+                let place = GuestAddress(TABLE + index * 16);
+                memory.write_obj(BUFFERS + index * 0x1000, place).unwrap();
+                memory.write_obj(256u32, GuestAddress(place.0 + 8)).unwrap();
+                memory.write_obj(2u16, GuestAddress(place.0 + 12)).unwrap();
+            }
+            let mut queue = Queue::new(SIZE).unwrap();
+            queue.set_desc_table_address(Some(TABLE as u32), Some(0));
+            queue.set_avail_ring_address(Some(AVAILABLE as u32), Some(0));
+            queue.set_used_ring_address(Some(USED as u32), Some(0));
+            queue.set_ready(true);
+            let kick = EventFd::new(vmm_sys_util::eventfd::EFD_NONBLOCK).unwrap();
+            let kicking = kick.try_clone().unwrap();
+            let mut vsock = Vsock::new().unwrap();
+            vsock
+                .activate(Activation {
+                    activated: Activated::ByDriver,
+                    memory: memory.clone(),
+                    features: VERSION_1,
+                    queues: vec![
+                        Some(Active {
+                            queue,
+                            kick,
+                            interrupt: Interrupt {
+                                msix: msix.clone(),
+                                vector: 0,
+                            },
+                        }),
+                        None,
+                        None,
+                    ],
+                })
+                .expect("activated");
+            let refilling = Arc::new(AtomicBool::new(true));
+            let refiller = std::thread::spawn({
+                let (memory, refilling) = (memory.clone(), refilling.clone());
+                move || {
+                    let mut given = 0u16;
+                    while refilling.load(Ordering::SeqCst) {
+                        let used: u16 = memory.read_obj(GuestAddress(USED + 2)).unwrap();
+                        let refilled = given.wrapping_sub(used) < SIZE;
+                        while given.wrapping_sub(used) < SIZE {
+                            memory
+                                .write_obj(
+                                    given % SIZE,
+                                    GuestAddress(AVAILABLE + 4 + u64::from(given % SIZE) * 2),
+                                )
+                                .unwrap();
+                            given = given.wrapping_add(1);
+                            memory
+                                .write_obj(given, GuestAddress(AVAILABLE + 2))
+                                .unwrap();
+                        }
+                        if refilled {
+                            let _ = kicking.write(1);
+                        }
+                        std::hint::spin_loop();
+                    }
+                }
+            });
+            {
+                let mut connections = lock(&vsock.shared.connections);
+                for port in 0..u32::from(ANSWERS) {
+                    connections.receive(
+                        &Header {
+                            src_cid: GUEST_CID,
+                            dst_cid: HOST_CID,
+                            src_port: 5000 + port,
+                            dst_port: 99,
+                            kind: STREAM,
+                            op: Op::Request as u16,
+                            buf_alloc: 1 << 16,
+                            ..Header::default()
+                        },
+                        &[],
+                    );
+                }
+            }
+            vsock.shared.signal();
+            let since = Instant::now();
+            while memory.read_obj::<u16>(GuestAddress(USED + 2)).unwrap() < ANSWERS {
+                assert!(
+                    since.elapsed() < Duration::from_secs(5),
+                    "every answer is given: {} used, {} offered, owed {}",
+                    memory.read_obj::<u16>(GuestAddress(USED + 2)).unwrap(),
+                    memory.read_obj::<u16>(GuestAddress(AVAILABLE + 2)).unwrap(),
+                    !lock(&vsock.shared.connections).takes_more(1)
+                );
+                std::thread::sleep(Duration::from_micros(100));
+            }
+            if let Some(again) = stopped {
+                let positions = vsock.quiesce().expect("quiet");
+                let told = raised(&msix);
+                let at = positions[0].expect("the receive queue's position");
+                let mut queue = Queue::new(SIZE).unwrap();
+                queue.set_desc_table_address(Some(TABLE as u32), Some(0));
+                queue.set_avail_ring_address(Some(AVAILABLE as u32), Some(0));
+                queue.set_used_ring_address(Some(USED as u32), Some(0));
+                queue.set_next_avail(at.next_avail);
+                queue.set_next_used(at.next_used);
+                queue.set_ready(true);
+                if again == Activated::FromState {
+                    vsock = Vsock::new().unwrap();
+                }
+                vsock
+                    .activate(Activation {
+                        activated: again,
+                        memory: memory.clone(),
+                        features: VERSION_1,
+                        queues: vec![
+                            Some(Active {
+                                queue,
+                                kick: EventFd::new(vmm_sys_util::eventfd::EFD_NONBLOCK).unwrap(),
+                                interrupt: Interrupt {
+                                    msix: msix.clone(),
+                                    vector: 0,
+                                },
+                            }),
+                            None,
+                            None,
+                        ],
+                    })
+                    .expect("set going again");
+                std::thread::sleep(Duration::from_millis(20));
+                refilling.store(false, Ordering::SeqCst);
+                refiller.join().unwrap();
+                drop(vsock);
+                return told;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            let told = raised(&msix);
+            refilling.store(false, Ordering::SeqCst);
+            refiller.join().unwrap();
+            drop(vsock);
+            told
+        }
+
+        #[test]
+        #[ignore = "needs /dev/kvm"]
+        fn a_guest_is_told_of_every_buffer_given_though_the_pass_that_gave_it_spent_its_budget() {
+            let untold = (0..30).filter(|_| !told_once_all_received(None)).count();
+            assert_eq!(
+                untold, 0,
+                "{untold} of 30 rounds gave buffers the guest was not told of"
+            );
+        }
+
+        /// The device is stopped the moment the last answer is in a buffer,
+        /// maybe right after the pass that gave it spent its budget: the
+        /// guest is told as the device stops, and the device set going again
+        /// (a resume in place, or a restore into a fresh one) owes nothing.
+        #[test]
+        #[ignore = "needs /dev/kvm"]
+        fn a_guest_is_told_of_every_buffer_given_before_a_stop_after_a_pause_and_a_restore() {
+            for again in [Activated::AfterPause, Activated::FromState] {
+                let untold = (0..30)
+                    .filter(|_| !told_once_all_received(Some(again)))
+                    .count();
+                assert_eq!(
+                    untold, 0,
+                    "{untold} of 30 stops left buffers the guest was not told of"
+                );
+            }
+        }
+
+        /// A device that stops right after a pass that spent its budget,
+        /// with buffers used and not yet told of, tells the guest as it stops.
+        #[test]
+        #[ignore = "needs /dev/kvm"]
+        fn a_device_stopped_with_buffers_untold_tells_them_as_it_stops() {
+            let vm = crate::vm::arch::machine_for_tests();
+            let routes = Arc::new(
+                crate::vm::interrupts::Routes::new(Arc::new(vm), Default::default())
+                    .expect("routes"),
+            );
+            let msix = Arc::new(crate::vm::interrupts::Msix::new(routes, 3, 0).expect("MSI-X"));
+            let memory =
+                GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x80_0000)]).unwrap();
+            let mut queue = Queue::new(SIZE).unwrap();
+            queue.set_desc_table_address(Some(TABLE as u32), Some(0));
+            queue.set_avail_ring_address(Some(AVAILABLE as u32), Some(0));
+            queue.set_used_ring_address(Some(USED as u32), Some(0));
+            queue.set_ready(true);
+            let vsock = Vsock::new().unwrap();
+            let mut device = super::super::Device {
+                memory: memory.clone(),
+                rx: Some(Active {
+                    queue,
+                    kick: EventFd::new(vmm_sys_util::eventfd::EFD_NONBLOCK).unwrap(),
+                    interrupt: Interrupt {
+                        msix: msix.clone(),
+                        vector: 0,
+                    },
+                }),
+                tx: None,
+                event: None,
+                shared: vsock.shared.clone(),
+                stop: super::super::Stop::new().unwrap(),
+                announce: super::super::Announce::Nothing,
+                taking: super::super::Taking::Open,
+                owed: super::super::Owed {
+                    tx: false,
+                    rx: true,
+                },
+            };
+            assert!(!raised(&msix));
+            device.tell_owed();
+            assert!(raised(&msix), "the guest is told as the device stops");
+        }
+
+        /// What a pass tells: what it and the passes before it used, once it
+        /// ends without spending its budget, and never anything else.
+        #[test]
+        fn a_pass_tells_what_it_and_the_spent_passes_before_it_used() {
+            use super::super::tells;
+            let mut owed = false;
+            // Receive: a pass fills every buffer and spends its budget, the
+            // next finds nothing more to give.
+            assert!(!tells(&mut owed, true, true));
+            assert!(tells(&mut owed, false, false), "told by the pass after");
+            // Transmit: a pass that spent its budget, then one the answers
+            // owed keep from taking anything.
+            assert!(!tells(&mut owed, true, true));
+            assert!(tells(&mut owed, false, false));
+            // Nothing used: nothing told, however the passes end.
+            assert!(!tells(&mut owed, false, false));
+            assert!(!tells(&mut owed, false, true));
+            assert!(tells(&mut owed, true, false));
+        }
+    }
+
     mod queues {
         use virtio_queue::QueueT;
         use virtio_queue::desc::RawDescriptor;
@@ -962,7 +1380,7 @@ mod tests {
         use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
         use super::super::packet::{GUEST_CID, HEADER, HOST_CID, Header, Op, STREAM};
-        use super::super::{Connections, Mutex, announced, received, transmitted};
+        use super::super::{Connections, Mutex, Taking, announced, received, transmitted};
 
         const NEXT: u16 = 1;
         const WRITE: u16 = 2;
@@ -988,9 +1406,64 @@ mod tests {
         }
 
         #[test]
+        fn the_machine_s_packets_are_taken_until_the_answers_owed_fill_its_queue_and_stay_untaken_across_passes()
+         {
+            let memory = memory();
+            let connections = Mutex::new(Connections::default());
+            let stop = super::super::Stop::new().expect("a stop");
+            connections.lock().expect("unpoisoned").ready();
+            let tx = MockSplitQueue::create(&memory, GuestAddress(0), 1024);
+            let chains: Vec<RawDescriptor> = (0..600u16)
+                .map(|port| {
+                    let at = BUFFER + u64::from(port) * 64;
+                    let request = Header {
+                        src_cid: GUEST_CID,
+                        dst_cid: HOST_CID,
+                        src_port: 5000 + u32::from(port),
+                        dst_port: 99,
+                        kind: STREAM,
+                        op: Op::Request as u16,
+                        buf_alloc: 1 << 16,
+                        ..Header::default()
+                    };
+                    memory
+                        .write_slice(&request.bytes(), GuestAddress(at))
+                        .expect("room");
+                    RawDescriptor::from(Split::new(at, HEADER as u32, 0, 0))
+                })
+                .collect();
+            tx.add_desc_chains(&chains, 0).expect("the chains");
+            let mut tx_queue = tx.create_queue().expect("a queue");
+            let owed = usize::from(super::super::QUEUE_SIZE);
+
+            let (used, _, taking) =
+                transmitted(&memory, &mut tx_queue, &connections, Taking::Open, &stop)
+                    .expect("served");
+            assert!(used);
+            assert_eq!(taking, Taking::Stopped);
+            assert_eq!(usize::from(tx_queue.next_avail()), owed);
+
+            let (used, _, taking) =
+                transmitted(&memory, &mut tx_queue, &connections, taking, &stop).expect("served");
+            assert!(
+                !used,
+                "nothing more is taken while the answers owed fill the queue"
+            );
+            assert_eq!(taking, Taking::Stopped);
+            assert_eq!(usize::from(tx_queue.next_avail()), owed);
+
+            let (_, _, taking) =
+                transmitted(&memory, &mut tx_queue, &connections, Taking::Open, &stop)
+                    .expect("served");
+            assert_eq!(taking, Taking::Stopped);
+            assert_eq!(usize::from(tx_queue.next_avail()), owed + 1);
+        }
+
+        #[test]
         fn a_request_from_the_machine_is_answered_with_a_reset_in_its_receive_buffers() {
             let memory = memory();
             let connections = Mutex::new(Connections::default());
+            let stop = super::super::Stop::new().expect("a stop");
             connections.lock().expect("unpoisoned").ready();
 
             let tx = MockSplitQueue::create(&memory, GuestAddress(0), 16);
@@ -1013,12 +1486,20 @@ mod tests {
             )
             .expect("a chain");
             let mut tx_queue = tx.create_queue().expect("a queue");
-            assert!(transmitted(&memory, &mut tx_queue, &connections).expect("served"));
+            assert!(
+                transmitted(&memory, &mut tx_queue, &connections, Taking::Open, &stop)
+                    .expect("served")
+                    .0
+            );
             assert_eq!(used(&tx), vec![0]);
 
             let rx = MockSplitQueue::create(&memory, GuestAddress(0x1_0000), 16);
             let mut rx_queue = rx.create_queue().expect("a queue");
-            assert!(!received(&memory, &mut rx_queue, &connections).expect("served"));
+            assert!(
+                !received(&memory, &mut rx_queue, &connections, &stop)
+                    .expect("served")
+                    .0
+            );
             rx.add_desc_chains(
                 &[
                     RawDescriptor::from(Split::new(BUFFER + 0x1000, 20, WRITE | NEXT, 1)),
@@ -1028,7 +1509,11 @@ mod tests {
             )
             .expect("a chain");
             let mut rx_queue = rx.create_queue().expect("a queue");
-            assert!(received(&memory, &mut rx_queue, &connections).expect("served"));
+            assert!(
+                received(&memory, &mut rx_queue, &connections, &stop)
+                    .expect("served")
+                    .0
+            );
             assert_eq!(used(&rx), vec![HEADER as u32]);
             let mut bytes = [0u8; HEADER];
             memory
@@ -1041,7 +1526,11 @@ mod tests {
             assert_eq!(reset.op, Op::Rst as u16);
             assert_eq!((reset.src_cid, reset.dst_cid), (HOST_CID, GUEST_CID));
             assert_eq!((reset.src_port, reset.dst_port), (99, 4321));
-            assert!(!received(&memory, &mut rx_queue, &connections).expect("served"));
+            assert!(
+                !received(&memory, &mut rx_queue, &connections, &stop)
+                    .expect("served")
+                    .0
+            );
             assert_eq!(rx_queue.next_avail(), 1);
         }
 

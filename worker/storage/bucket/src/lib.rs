@@ -8,17 +8,21 @@ mod client;
 mod counted;
 mod credentials;
 mod fetch;
+pub mod google;
+mod google_token;
 mod host;
 mod layout;
 mod memory;
 mod objects;
 mod open;
+mod open_gcs;
 mod pool;
 mod probe;
 mod remote;
 pub mod sign;
 mod transport;
 pub mod xml;
+pub mod zonal;
 
 use std::fmt;
 use std::time::Duration;
@@ -27,13 +31,15 @@ pub use client::{Addressing, Client, Config, Endpoint, ReadTimes, Traffic};
 pub use counted::{Counts as BucketCounts, Failures};
 pub use credentials::{BucketKey, provider};
 pub use fetch::{Counts, Failed, FetchSettings, Fetcher, Hedge, InFlight, Retried, Want};
+pub use google_token::{GOOGLE_METADATA, MetadataToken, NoGoogleToken};
 pub use host::{HostCredentials, METADATA, NoHostKey};
 pub use layout::{Found, LINE as LAYOUT_LINE, LayoutRefusal, MARKER as LAYOUT_MARKER, layout};
 pub use memory::MemoryObjects;
 pub use objects::{
-    Condition, DeleteAnswer, ETag, Failure, Objects, Read, ReadAnswer, Tried, WriteAnswer,
+    Condition, DeleteAnswer, ETag, Failure, Objects, Read, ReadAnswer, Shape, Tried, WriteAnswer,
 };
 pub use open::{Source, open, service};
+pub use open_gcs::{GcsSource, Reach, gcs_at_risk, gcs_prefix, open_gcs, open_gcs_at};
 pub use pool::{
     BucketError, BucketPool, HEADER, Holding, Holds, LAYOUT, PIECE, ReadDone, Settings, object_of,
     of_layout,

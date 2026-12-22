@@ -6,10 +6,10 @@ use std::thread::JoinHandle;
 use virtax_machine::BlockName;
 use virtio_queue::{Queue, QueueT};
 use vm_memory::{Address, Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
-use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
+use super::ring::{self, Stop};
 use super::{
-    Activation, Active, Backend, Interrupt, Position, Positions, RING_EVENT_IDX,
+    Activation, Active, Backend, Ending, Interrupt, Position, Positions, RING_EVENT_IDX,
     RING_INDIRECT_DESC, VERSION_1,
 };
 
@@ -51,7 +51,7 @@ enum Status {
 
 struct Worker {
     index: usize,
-    stop: EventFd,
+    stop: Stop,
     thread: JoinHandle<Queue>,
 }
 
@@ -117,18 +117,18 @@ impl Backend for Block {
     }
 
     fn activate(&mut self, activation: Activation) -> anyhow::Result<()> {
-        self.reset();
+        self.reset().end();
         for (index, active) in activation.queues.into_iter().enumerate() {
             let Some(active) = active else {
                 continue;
             };
-            let stop = EventFd::new(EFD_NONBLOCK)?;
+            let stop = Stop::new()?;
             let serving = Serving {
                 memory: activation.memory.clone(),
                 file: self.file.clone(),
                 sectors: self.sectors,
                 id: self.id,
-                stop: stop.try_clone()?,
+                stop: stop.clone(),
                 active,
             };
             let thread = std::thread::Builder::new()
@@ -146,7 +146,7 @@ impl Backend for Block {
     fn quiesce(&mut self) -> anyhow::Result<Positions> {
         let mut positions = vec![None; usize::from(self.queues)];
         for worker in self.workers.drain(..) {
-            worker.stop.write(1)?;
+            worker.stop.set();
             let queue = worker
                 .thread
                 .join()
@@ -158,17 +158,19 @@ impl Backend for Block {
         Ok(positions)
     }
 
-    fn reset(&mut self) {
+    fn reset(&mut self) -> Ending {
+        let mut ending = Ending::default();
         for worker in self.workers.drain(..) {
-            let _ = worker.stop.write(1);
-            let _ = worker.thread.join();
+            worker.stop.set();
+            ending.join(worker.thread);
         }
+        ending
     }
 }
 
 impl Drop for Block {
     fn drop(&mut self) {
-        self.reset();
+        self.reset().end();
     }
 }
 
@@ -177,7 +179,7 @@ struct Serving {
     file: Arc<File>,
     sectors: u64,
     id: [u8; ID_BYTES],
-    stop: EventFd,
+    stop: Stop,
     active: Active,
 }
 
@@ -194,7 +196,7 @@ impl Serving {
                     revents: 0,
                 },
                 libc::pollfd {
-                    fd: self.stop.as_raw_fd(),
+                    fd: self.stop.fd(),
                     events: libc::POLLIN,
                     revents: 0,
                 },
@@ -226,14 +228,24 @@ impl Serving {
         let queue: &mut Queue = &mut self.active.queue;
         loop {
             queue.disable_notification(memory)?;
-            if !super::ring::reachable(queue, memory) {
+            if !ring::reachable(queue, memory) {
                 return Ok(());
             }
-            while let Some(chain) = queue.pop_descriptor_chain(memory) {
+            let mut pass = ring::Pass::new(&self.stop);
+            while let Some(chain) = pass.next(queue, memory) {
                 let head = chain.head_index();
-                let descriptors: Vec<_> = chain.collect();
+                let Some(descriptors) = ring::parts(chain, queue.size()) else {
+                    ring::wrong(
+                        queue,
+                        "a request links more parts than the queue has places",
+                    );
+                    return Ok(());
+                };
                 let written = handle(memory, &self.file, self.sectors, &self.id, &descriptors);
                 queue.add_used(memory, head, written)?;
+            }
+            if self.stop.is_set() {
+                break;
             }
             if !queue.enable_notification(memory)? {
                 break;

@@ -682,6 +682,9 @@ impl Engine {
             return Ok(());
         };
         if let Some(live) = disk.chain().live.clone() {
+            // Taken back by the worker it came from, with no one having
+            // written it since: what lies past its end is no one's.
+            live.unwritten_past_end();
             live.resume();
             tracing::info!(%volume, live = %live.name, "a released volume is taken back and goes on here");
         }
@@ -761,7 +764,7 @@ impl Engine {
             .filter(|segment| !set_aside.contains(&(segment.on.clone(), segment.at)))
             .cloned()
             .collect();
-        let found = self.shared.pools.find(&any, &mine)?;
+        let found = self.shared.find(&any, &mine)?;
         if let Some(by) = found.map_writers.values().next() {
             return Err(EngineError::FrozenInPool {
                 layer: live.clone(),
@@ -833,8 +836,8 @@ impl Engine {
             return Ok((Vec::new(), Vec::new()));
         }
         let (found, settled) = match writing {
-            true => self.shared.pools.find_writing(&any, &new)?,
-            false => (self.shared.pools.find(&any, &new)?, Vec::new()),
+            true => self.shared.find_writing(&any, &new)?,
+            false => (self.shared.find(&any, &new)?, Vec::new()),
         };
         if let Some(by) = found.map_writers.values().next() {
             return Err(EngineError::FrozenInPool {

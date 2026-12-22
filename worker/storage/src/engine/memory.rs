@@ -307,6 +307,7 @@ impl Engine {
                 tracing::info!(%layer, "a layer of memory is whole in the pool already; it is not saved again");
                 let any = AnyLayer::Memory(layer.clone());
                 self.give_back_unused(&any, &strays);
+                self.shared.kept_gone_before(&any, "whole")?;
                 self.shared.tell(Told::Whole {
                     layer: any,
                     of: None,
@@ -337,7 +338,6 @@ impl Engine {
         };
         let found = self
             .shared
-            .pools
             .find(&AnyLayer::Memory(layer.clone()), &segments)?;
         let strays = found.stray_places(&self.shared.pools)?;
         if !strays.is_empty() {
@@ -444,7 +444,6 @@ impl Engine {
                         let granted = self.shared.pools.place(&segment)?;
                         match self
                             .shared
-                            .pools
                             .take(segment, SegmentKind::Memory, ordinal, &any)
                         {
                             Ok(place) => place,
@@ -600,7 +599,7 @@ impl Engine {
             pages: runs.pages.clone(),
             crcs,
         };
-        layout.write(&places, 0, &index.encode())?;
+        layout.write(&places, 0, &index.encode(), SegmentKind::Memory)?;
         flush_all(&places.values().collect::<Vec<_>>(), mark)?;
         if let Err(error) = fs::remove_file(self.saving_path(layer)) {
             tracing::warn!(%layer, %error, "the record of a saved layer of memory was not removed");
@@ -630,6 +629,7 @@ impl Engine {
                 .map(|place| (place.name.clone(), place.at))
                 .collect()
         });
+        self.shared.kept_gone_before(&any, "whole")?;
         self.shared.tell(Told::Whole { layer: any, of });
         Ok(())
     }
@@ -668,7 +668,7 @@ impl Engine {
         }
         let any = AnyLayer::Memory(layer.clone());
         let segments = self.shared.cluster.layer(layer)?;
-        let places = self.shared.pools.find(&any, &segments)?.memory;
+        let places = self.shared.find(&any, &segments)?.memory;
         let (header, index) = self.whole_index(layer, &places)?;
         self.bring_from(layer, sink, &places, header, index, "the pool", started)
     }
@@ -982,7 +982,7 @@ impl Engine {
     fn copy_pinned_memory(&self, layer: &MemoryLayerName) -> Result<Said, EngineError> {
         let any = AnyLayer::Memory(layer.clone());
         let segments = self.shared.cluster.layer(layer)?;
-        let places = self.shared.pools.find(&any, &segments)?.memory;
+        let places = self.shared.find(&any, &segments)?.memory;
         self.whole_index(layer, &places)?;
         let segment = self.shared.segment;
         let len = places

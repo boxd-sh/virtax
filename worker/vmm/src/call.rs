@@ -11,6 +11,10 @@ use tonic::{Response, Status};
 use crate::proto::{CallRequest, Characters};
 use crate::vm::virtio::vsock::Connector;
 
+// One message each way, as the worker's client to the vmm and the vmm's
+// orders server take (tonic's default): no honest call carries more.
+const MOST_MESSAGE: usize = 4 * 1024 * 1024;
+
 pub const PORT: u32 = 7410;
 const FRAME: u32 = 256 * 1024;
 
@@ -143,8 +147,8 @@ pub async fn call_with_parent(
             )
             .map(|characters| Bytes::from(characters.bytes));
         let mut client = tonic::client::Grpc::new(channel)
-            .max_decoding_message_size(usize::MAX)
-            .max_encoding_message_size(usize::MAX);
+            .max_decoding_message_size(MOST_MESSAGE)
+            .max_encoding_message_size(MOST_MESSAGE);
         client.ready().await.map_err(|error| {
             Status::unavailable(format!("the machine cannot be reached: {error}"))
         })?;
@@ -201,5 +205,102 @@ mod tests {
         ] {
             assert!(method(wrong).is_err(), "{wrong}");
         }
+    }
+
+    struct Long(usize);
+
+    #[tonic::async_trait]
+    impl virtax_init_proto::init::root_server::Root for Long {
+        async fn which(
+            &self,
+            _request: tonic::Request<virtax_init_proto::init::WhichRequest>,
+        ) -> Result<tonic::Response<virtax_init_proto::init::WhichAnswer>, Status> {
+            Ok(tonic::Response::new(virtax_init_proto::init::WhichAnswer {
+                library: "l".repeat(self.0),
+            }))
+        }
+
+        async fn replace(
+            &self,
+            request: tonic::Request<virtax_init_proto::init::ReplaceRequest>,
+        ) -> Result<tonic::Response<virtax_init_proto::init::ReplaceAnswer>, Status> {
+            Ok(tonic::Response::new(
+                virtax_init_proto::init::ReplaceAnswer {
+                    library: request.into_inner().library,
+                },
+            ))
+        }
+    }
+
+    async fn answering(long: usize) -> Channel {
+        let (ours, theirs) = tokio::io::duplex(1 << 20);
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(virtax_init_proto::init::root_server::RootServer::new(Long(
+                    long,
+                )))
+                .serve_with_incoming(tokio_stream::once(Ok::<_, std::io::Error>(theirs))),
+        );
+        let ours = std::sync::Arc::new(std::sync::Mutex::new(Some(ours)));
+        Endpoint::from_static("http://machine")
+            .connect_with_connector(tower::service_fn(move |_: Uri| {
+                let taken = ours.lock().ok().and_then(|mut held| held.take());
+                async move {
+                    taken
+                        .map(TokioIo::new)
+                        .ok_or_else(|| std::io::Error::other("one connection only"))
+                }
+            }))
+            .await
+            .expect("an in-memory connection")
+    }
+
+    async fn asked(channel: Channel, method: &str, said: Vec<u8>) -> Result<Vec<u8>, Status> {
+        let request = CallRequest {
+            method: method.into(),
+            said: Some(Characters { bytes: said }),
+        };
+        let answers = call(channel, tokio_stream::once(Ok(request))).await?;
+        let mut answers = answers.into_inner();
+        let mut bytes = Vec::new();
+        while let Some(answer) = answers.next().await {
+            bytes.extend(answer?.bytes);
+        }
+        Ok(bytes)
+    }
+
+    #[tokio::test]
+    async fn a_message_init_sends_is_taken_up_to_the_bound_and_one_past_it_fails_the_call() {
+        use prost::Message;
+        let which = virtax_init_proto::init::WhichRequest {}.encode_to_vec();
+        let within = asked(
+            answering(1 << 20).await,
+            "/virtax.init.Root/Which",
+            which.clone(),
+        )
+        .await
+        .expect("an answer within the bound comes back");
+        assert!(within.len() > 1 << 20);
+        let past = asked(
+            answering(MOST_MESSAGE).await,
+            "/virtax.init.Root/Which",
+            which,
+        )
+        .await
+        .expect_err("an answer past the bound fails the call");
+        assert_ne!(past.code(), tonic::Code::Ok, "{past:?}");
+    }
+
+    #[tokio::test]
+    async fn a_message_to_init_past_the_bound_is_not_sent() {
+        use prost::Message;
+        let replace = virtax_init_proto::init::ReplaceRequest {
+            library: "l".repeat(MOST_MESSAGE),
+        }
+        .encode_to_vec();
+        let past = asked(answering(0).await, "/virtax.init.Root/Replace", replace)
+            .await
+            .expect_err("a message past the bound fails the call");
+        assert_ne!(past.code(), tonic::Code::Ok, "{past:?}");
     }
 }

@@ -1,0 +1,2 @@
+googleapis/googleapis ced9c4c7b26edbb89e9adca8002d39629554071c
+files: google/storage/v2/storage.proto, google/rpc/error_details.proto and what they import, unchanged
