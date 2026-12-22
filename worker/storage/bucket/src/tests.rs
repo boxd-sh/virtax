@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::*;
@@ -215,10 +215,11 @@ impl Objects for Refusing {
         data: bytes::Bytes,
         condition: Condition,
         tried: crate::objects::Tried,
+        shape: crate::objects::Shape,
         by: Instant,
         done: crate::objects::WriteAnswer,
     ) {
-        self.0.write(key, data, condition, tried, by, done);
+        self.0.write(key, data, condition, tried, shape, by, done);
     }
 
     fn delete(
@@ -629,6 +630,35 @@ fn a_bucket_says_it_wants_more_writes_in_flight_than_a_disk() {
 }
 
 #[test]
+fn a_give_back_in_a_life_before_lets_go_of_nothing_of_the_segments_life_since() {
+    let objects = Arc::new(MemoryObjects::default());
+    let pool = pool(&objects);
+    pool.held_by(holding());
+    let given_in = pool.life(SEGMENT);
+    // Granted again: a new life, written and not yet put.
+    pool.fresh(SEGMENT, SEGMENT);
+    assert_ne!(pool.life(SEGMENT), given_in);
+    pool.write(SEGMENT + 4096, &pattern(1, 4096)).unwrap();
+    assert_eq!(
+        pool.give_back_in(SEGMENT, SEGMENT, given_in).unwrap(),
+        None,
+        "nothing of the life since is let go of"
+    );
+    pool.flush().unwrap();
+    let kept = objects.piece("cluster/pool-a/00000001/00").unwrap();
+    assert_eq!(differs(&kept[4096..8192], &pattern(1, 4096)), None);
+    // Found as another layer's: a new life too.
+    let now = pool.life(SEGMENT);
+    pool.new_life(SEGMENT, SEGMENT);
+    assert_eq!(pool.give_back_in(SEGMENT, SEGMENT, now).unwrap(), None);
+    let current = pool.life(SEGMENT);
+    assert_eq!(
+        pool.give_back_in(SEGMENT, SEGMENT, current).unwrap(),
+        Some(true)
+    );
+}
+
+#[test]
 fn a_first_write_into_a_fresh_segment_reads_nothing_from_the_bucket() {
     let objects = Arc::new(MemoryObjects::default());
     let pool = pool(&objects);
@@ -663,6 +693,46 @@ fn a_first_write_into_a_fresh_segment_reads_nothing_from_the_bucket() {
     assert!(kept[..4096].iter().all(|byte| *byte == 5));
     assert_eq!(differs(&kept[4096..8192], &pattern(2, 4096)), None);
     assert!(kept[8192..].iter().all(|byte| *byte == 5));
+}
+
+#[test]
+fn past_a_layers_end_an_earlier_life_is_taken_as_none_only_where_a_growing_object_is_rewritten_held()
+ {
+    for (objects, held) in [
+        (MemoryObjects::default(), false),
+        (MemoryObjects::appending(), false),
+        (MemoryObjects::appending_held(), true),
+    ] {
+        let objects = Arc::new(objects);
+        let pool = pool(&objects);
+        pool.held_by(holding());
+        let piece = Settings::new("cluster/pool-a", 4 * SEGMENT, SEGMENT).piece;
+        // An earlier life's piece, past the layer's end.
+        objects.put_piece(
+            "cluster/pool-a/00000001/01",
+            bytes::Bytes::from(vec![7u8; 8192]),
+        );
+        pool.unwritten(SEGMENT + 4096, SEGMENT - 4096);
+        let asked = objects.gets();
+        pool.write(SEGMENT + piece, &pattern(1, 4096)).unwrap();
+        pool.flush().unwrap();
+        let kept = objects.piece("cluster/pool-a/00000001/01").unwrap();
+        assert_eq!(differs(&kept[..4096], &pattern(1, 4096)), None);
+        match held {
+            true => assert_eq!(objects.gets(), asked, "nothing read before the write"),
+            false => {
+                assert_eq!(
+                    objects.gets(),
+                    asked + 1,
+                    "filled from the bucket, as released"
+                );
+                assert!(
+                    kept[4096..].iter().all(|byte| *byte == 7),
+                    "the rest kept in place"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -726,6 +796,7 @@ fn write_on(
         bytes::Bytes::from_static(data),
         condition,
         tried,
+        crate::objects::Shape::Grows,
         Instant::now() + Duration::from_secs(5),
         Box::new(move |written| {
             let _ = sent.send(written);
@@ -785,13 +856,25 @@ fn an_append_asked_again_after_an_answer_lost_is_taken_if_it_is_there() {
     );
     assert_eq!(
         append(3, b"def", Tried::Again),
-        Ok(taken),
+        Ok(taken.clone()),
         "its own earlier try, taken"
     );
     assert_eq!(
         append(3, b"xyz", Tried::Again),
         Err(Failure::Refused),
         "other bytes there"
+    );
+    let grown = append(3, b"defgh", Tried::Again).expect("the rest appended");
+    assert_ne!(grown, taken, "a new writing of it");
+    assert_eq!(
+        objects.get("k").as_deref(),
+        Some(&b"abcdefgh"[..]),
+        "its earlier try's bytes held once, the rest after them"
+    );
+    assert_eq!(
+        append(3, b"dxxxxxxx", Tried::Again),
+        Err(Failure::Refused),
+        "a first byte that is there but others that are not"
     );
 }
 
@@ -1129,10 +1212,11 @@ impl Objects for Unsettled {
         data: bytes::Bytes,
         condition: Condition,
         tried: crate::objects::Tried,
+        shape: crate::objects::Shape,
         by: Instant,
         done: crate::objects::WriteAnswer,
     ) {
-        self.0.write(key, data, condition, tried, by, done);
+        self.0.write(key, data, condition, tried, shape, by, done);
     }
 
     fn delete(
@@ -1592,6 +1676,7 @@ fn a_late_put_and_delete_of_a_life_before_never_take_the_next_holders_same_bytes
             object_of(&pattern(6, piece)),
             Condition::IfMatch(old.clone()),
             Tried::First,
+            crate::objects::Shape::Grows,
             by(),
             done,
         )
@@ -1684,6 +1769,381 @@ fn a_piece_without_a_header_is_refused_not_misread() {
     );
 }
 
+/// A store that keeps, for each write, its key, how it was tried and its
+/// shape, in order.
+struct Asking {
+    objects: Arc<MemoryObjects>,
+    appends: bool,
+    asked: Mutex<Vec<(String, crate::objects::Tried, crate::objects::Shape)>>,
+    appended: Mutex<Vec<(String, crate::objects::Tried)>>,
+}
+
+impl Asking {
+    fn new(objects: &Arc<MemoryObjects>, appends: bool) -> Arc<Self> {
+        Arc::new(Self {
+            objects: Arc::clone(objects),
+            appends,
+            asked: Mutex::new(Vec::new()),
+            appended: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn asked(&self) -> Vec<(String, crate::objects::Tried, crate::objects::Shape)> {
+        self.asked.lock().expect("the asked").clone()
+    }
+
+    /// The appends asked, in order: each key and how it was tried.
+    fn appends_asked(&self) -> Vec<(String, crate::objects::Tried)> {
+        self.appended.lock().expect("the asked").clone()
+    }
+}
+
+impl Objects for Asking {
+    fn read(
+        &self,
+        key: &str,
+        from: u64,
+        into: Vec<u8>,
+        by: Instant,
+        done: crate::objects::ReadAnswer,
+    ) {
+        self.objects.read(key, from, into, by, done);
+    }
+
+    fn read_if(
+        &self,
+        key: &str,
+        from: u64,
+        into: Vec<u8>,
+        tag: ETag,
+        by: Instant,
+        done: crate::objects::ReadAnswer,
+    ) {
+        self.objects.read_if(key, from, into, tag, by, done);
+    }
+
+    fn write(
+        &self,
+        key: &str,
+        data: bytes::Bytes,
+        condition: Condition,
+        tried: crate::objects::Tried,
+        shape: crate::objects::Shape,
+        by: Instant,
+        done: crate::objects::WriteAnswer,
+    ) {
+        self.asked
+            .lock()
+            .expect("the asked")
+            .push((key.to_owned(), tried, shape));
+        self.objects
+            .write(key, data, condition, tried, shape, by, done);
+    }
+
+    fn delete(
+        &self,
+        key: &str,
+        tag: Option<ETag>,
+        by: Instant,
+        done: crate::objects::DeleteAnswer,
+    ) {
+        self.objects.delete(key, tag, by, done);
+    }
+
+    fn appends(&self) -> bool {
+        self.appends
+    }
+
+    fn append(
+        &self,
+        key: &str,
+        offset: u64,
+        data: bytes::Bytes,
+        condition: Condition,
+        tried: crate::objects::Tried,
+        by: Instant,
+        done: crate::objects::WriteAnswer,
+    ) {
+        self.appended
+            .lock()
+            .expect("the asked")
+            .push((key.to_owned(), tried));
+        self.objects
+            .append(key, offset, data, condition, tried, by, done);
+    }
+
+    fn head(&self, key: &str, by: Instant, done: crate::objects::HeadAnswer) {
+        self.objects.head(key, by, done);
+    }
+}
+
+/// A put the store refused, written again on the tag there because the
+/// record says this worker holds the place, is asked as held: the first try
+/// as first.
+#[test]
+fn a_put_written_over_on_the_tag_there_for_the_holder_is_asked_as_held() {
+    let objects = Arc::new(MemoryObjects::default());
+    let piece = usize::try_from(PIECE).expect("fits");
+    objects.put_piece(
+        "cluster/pool-a/00000001/00",
+        bytes::Bytes::from(pattern(9, piece)),
+    );
+    let asking = Asking::new(&objects, false);
+    let pool = BucketPool::new(
+        Arc::clone(&asking) as Arc<dyn Objects>,
+        Settings::new("cluster/pool-a", 4 * SEGMENT, SEGMENT),
+    );
+    pool.held_by(holding());
+    pool.fresh(SEGMENT, SEGMENT);
+    pool.write(SEGMENT, &pattern(1, piece)).expect("written");
+    pool.flush().expect("flushed, not fenced");
+    let tries: Vec<crate::objects::Tried> = asking
+        .asked()
+        .into_iter()
+        .filter(|(key, ..)| key == "cluster/pool-a/00000001/00")
+        .map(|(_, tried, _)| tried)
+        .collect();
+    assert_eq!(
+        tries,
+        [crate::objects::Tried::First, crate::objects::Tried::Held]
+    );
+}
+
+/// The pieces of a segment the engine said it writes whole are put in that
+/// shape, the others as pieces that grow; a segment given back, forgotten
+/// or granted afresh is one that grows again until it is said once more.
+#[test]
+fn a_segment_said_to_be_of_a_shape_is_put_in_it_until_its_life_here_ends() {
+    use crate::objects::Shape;
+    let objects = Arc::new(MemoryObjects::appending());
+    let asking = Asking::new(&objects, true);
+    let pool = BucketPool::new(
+        Arc::clone(&asking) as Arc<dyn Objects>,
+        Settings::new("cluster/pool-a", 4 * SEGMENT, SEGMENT),
+    );
+    let shapes = |asking: &Asking| -> Vec<(String, Shape)> {
+        asking
+            .asked()
+            .into_iter()
+            .map(|(key, _, shape)| (key, shape))
+            .collect()
+    };
+    pool.held_by(holding());
+    pool.fresh(0, 2 * SEGMENT);
+    pool.shaped(SEGMENT, SEGMENT, crate::objects::Shape::Whole);
+    pool.write(0, &pattern(1, 4096)).expect("written");
+    pool.write(SEGMENT, &pattern(2, 4096)).expect("written");
+    pool.flush().expect("flushed");
+    let asked: std::collections::BTreeMap<String, Shape> = shapes(&asking).into_iter().collect();
+    assert_eq!(asked.get("cluster/pool-a/00000000/00"), Some(&Shape::Grows));
+    assert_eq!(asked.get("cluster/pool-a/00000001/00"), Some(&Shape::Whole));
+    assert!(pool.give_back(SEGMENT, SEGMENT).expect("given back"));
+    pool.fresh(SEGMENT, SEGMENT);
+    pool.write(SEGMENT, &pattern(3, 4096)).expect("written");
+    pool.flush().expect("flushed");
+    assert_eq!(
+        shapes(&asking).last(),
+        Some(&(String::from("cluster/pool-a/00000001/00"), Shape::Grows)),
+        "given back and granted afresh, it grows until said again"
+    );
+}
+
+/// A pool on an appending store whose requests are answered within
+/// `patience`, its writes counted whole or appended.
+fn impatient_pool(objects: &Arc<MemoryObjects>) -> (BucketPool, Arc<Asking>) {
+    let asking = Asking::new(objects, true);
+    let pool = BucketPool::new(
+        Arc::clone(&asking) as Arc<dyn Objects>,
+        Settings {
+            request: Duration::from_millis(300),
+            patience: Duration::from_secs(1),
+            ..Settings::new("cluster/pool-a", 4 * SEGMENT, SEGMENT)
+        },
+    );
+    (pool, asking)
+}
+
+/// An append the store took but whose answer was lost, and then could not
+/// be asked again within the volume's patience, fails its flush. The next
+/// flush appends again from where the bucket last said the tail ends, as
+/// one that may have been taken: the store settles what it holds, and the
+/// rest goes on after it. The tail holds each byte once, and nothing of it
+/// is put whole again.
+#[test]
+fn an_append_lost_past_the_patience_is_settled_by_the_next_flush_not_put_whole() {
+    let objects = Arc::new(MemoryObjects::appending());
+    let (pool, asking) = impatient_pool(&objects);
+    pool.write(0, &pattern(1, 8192)).expect("written");
+    pool.flush().expect("put whole, first");
+    pool.write(8192, &pattern(2, 8192)).expect("written");
+    objects.take_and_answer_late(1);
+    let breaking = {
+        let objects = Arc::clone(&objects);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            objects.set_broken(true);
+        })
+    };
+    assert!(pool.flush().is_err(), "the append was not answered in time");
+    breaking.join().expect("broken");
+    assert_eq!(objects.appended(), 1, "the store took it all the same");
+    objects.set_broken(false);
+    pool.write(16384, &pattern(3, 8192)).expect("written");
+    pool.flush().expect("settled and the rest appended");
+    let mut expected = pattern(1, 8192);
+    expected.extend_from_slice(&pattern(2, 8192));
+    expected.extend_from_slice(&pattern(3, 8192));
+    assert_eq!(
+        differs(&objects.piece(TAIL).expect("the tail"), &expected),
+        None
+    );
+    assert_eq!(asking.asked().len(), 1, "put whole only at first");
+}
+
+/// The same where the append never reached the store: the next flush
+/// appends it and the rest from where the tail ends, nothing put whole.
+#[test]
+fn an_append_that_never_landed_is_appended_by_the_next_flush_not_put_whole() {
+    let objects = Arc::new(MemoryObjects::appending());
+    let (pool, asking) = impatient_pool(&objects);
+    pool.write(0, &pattern(1, 8192)).expect("written");
+    pool.flush().expect("put whole, first");
+    pool.write(8192, &pattern(2, 8192)).expect("written");
+    objects.set_broken(true);
+    assert!(pool.flush().is_err(), "the store out of reach");
+    objects.set_broken(false);
+    pool.write(16384, &pattern(3, 8192)).expect("written");
+    pool.flush().expect("appended");
+    let mut expected = pattern(1, 8192);
+    expected.extend_from_slice(&pattern(2, 8192));
+    expected.extend_from_slice(&pattern(3, 8192));
+    assert_eq!(
+        differs(&objects.piece(TAIL).expect("the tail"), &expected),
+        None
+    );
+    assert_eq!(asking.asked().len(), 1, "put whole only at first");
+}
+
+/// A worker that took a tail over (or started again) writes again bytes the
+/// bucket already has, as a push behind a lost mark does: the same bytes
+/// change nothing, and only what is new is appended; one byte that differs
+/// is a change, and the piece is put whole.
+#[test]
+fn bytes_written_again_the_same_below_the_end_are_not_put_whole() {
+    let objects = Arc::new(MemoryObjects::appending());
+    let first = appending_pool(Arc::new(Arc::clone(&objects)));
+    first.write(0, &pattern(1, 8192)).expect("written");
+    first.flush().expect("put");
+    drop(first);
+    let asking = Asking::new(&objects, true);
+    let again = appending_pool(Arc::clone(&asking) as Arc<dyn Objects>);
+    let appended = objects.appended();
+    again.write(0, &pattern(1, 8192)).expect("the same bytes");
+    again.write(8192, &pattern(2, 4096)).expect("new ones");
+    again.flush().expect("appended");
+    assert!(
+        asking.asked().is_empty(),
+        "nothing put whole: {:?}",
+        asking.asked()
+    );
+    assert_eq!(objects.appended(), appended + 1, "the new bytes appended");
+    let mut expected = pattern(1, 8192);
+    expected.extend_from_slice(&pattern(2, 4096));
+    assert_eq!(
+        differs(&objects.piece(TAIL).expect("the tail"), &expected),
+        None
+    );
+    let mut changed = pattern(1, 4096);
+    changed[100] ^= 1;
+    again.write(0, &changed).expect("a byte that differs");
+    again.flush().expect("put whole");
+    assert_eq!(
+        asking.asked().len(),
+        1,
+        "put whole for a change below the end"
+    );
+}
+
+/// A whole piece written again with the bytes the bucket has puts nothing.
+#[test]
+fn a_whole_piece_written_again_the_same_puts_nothing() {
+    let objects = Arc::new(MemoryObjects::appending());
+    let piece = usize::try_from(PIECE).expect("fits");
+    let first = appending_pool(Arc::new(Arc::clone(&objects)));
+    first.write(0, &pattern(1, piece)).expect("written");
+    first.flush().expect("put");
+    drop(first);
+    let asking = Asking::new(&objects, true);
+    let again = appending_pool(Arc::clone(&asking) as Arc<dyn Objects>);
+    let appended = objects.appended();
+    again.write(0, &pattern(1, piece)).expect("the same bytes");
+    again.flush().expect("nothing to put");
+    assert!(asking.asked().is_empty(), "nothing put whole");
+    assert_eq!(objects.appended(), appended, "nothing appended");
+}
+
+/// A store that refuses an append though the tail is still the writing it
+/// was asked on (a condition refused wrongly): the record says this worker
+/// holds the place, the HEAD gives the same tag, and the same append is asked
+/// again, held. It is appended, nothing is put whole, nothing fenced.
+#[test]
+fn a_refusal_where_the_tag_there_is_ours_is_asked_again_held_not_put_whole() {
+    use crate::objects::Tried;
+    let objects = Arc::new(MemoryObjects::appending());
+    let asking = Asking::new(&objects, true);
+    let pool = appending_pool(Arc::clone(&asking) as Arc<dyn Objects>);
+    pool.held_by(holding());
+    pool.write(0, &pattern(1, 8192)).expect("written");
+    pool.flush().expect("put whole, first");
+    pool.write(8192, &pattern(2, 8192)).expect("written");
+    objects.refuse_next(1);
+    pool.flush().expect("appended, not fenced");
+    assert_eq!(asking.asked().len(), 1, "put whole only at first");
+    assert_eq!(
+        asking.appends_asked(),
+        [
+            (String::from(TAIL), Tried::First),
+            (String::from(TAIL), Tried::Held)
+        ]
+    );
+    let mut expected = pattern(1, 8192);
+    expected.extend_from_slice(&pattern(2, 8192));
+    assert_eq!(
+        differs(&objects.piece(TAIL).expect("the tail"), &expected),
+        None
+    );
+    assert_eq!(pool.counts().failed.refused, 1, "the one refusal");
+}
+
+/// A piece this worker let go, whose tag it kept, found missing as it fills
+/// it to write into it, is filled once it is there again, not taken as
+/// empty: what the bucket had of it is kept.
+#[test]
+fn a_fill_under_a_known_tag_waits_for_the_object_not_empty() {
+    let objects = Arc::new(MemoryObjects::appending());
+    let pool = BucketPool::new(
+        Arc::new(Arc::clone(&objects)),
+        Settings {
+            request: Duration::from_millis(300),
+            patience: Duration::from_secs(3),
+            tails_kept: 0,
+            ..Settings::new("cluster/pool-a", 4 * SEGMENT, SEGMENT)
+        },
+    );
+    pool.write(0, &pattern(1, 8192)).expect("written");
+    pool.flush().expect("put and let go");
+    objects.missing_next(1);
+    pool.write(4096, &pattern(2, 4096))
+        .expect("filled, then written");
+    pool.flush().expect("put");
+    let mut expected = pattern(1, 8192);
+    expected[4096..].copy_from_slice(&pattern(2, 4096));
+    assert_eq!(
+        differs(&objects.piece(TAIL).expect("the tail"), &expected),
+        None
+    );
+}
+
 /// A segment the cluster freed of the layer it was made the place of here,
 /// with no give-back of this worker's (a removed disk's or point's): written
 /// here in this life, its tail still kept, it is deleted all the same when
@@ -1772,4 +2232,188 @@ fn a_freed_layers_piece_written_and_never_put_is_let_go_of_with_it() {
     );
     assert!(objects.keys().is_empty(), "every piece of it deleted");
     pool.flush().expect("nothing of it is left to put");
+}
+
+/// A read of a piece whose tag this worker knows, kept or let go, that finds
+/// the object missing (moved onto its key, or written again in place) asks
+/// again and reads its bytes; missing for good, the read fails, never
+/// zeroes. A pool that knows no tag of it reads zeroes, as before.
+#[test]
+fn a_read_of_a_piece_whose_tag_is_known_found_missing_is_asked_again_never_zeroes() {
+    let objects = Arc::new(MemoryObjects::appending());
+    let settings = Settings {
+        request: Duration::from_millis(300),
+        patience: Duration::from_secs(2),
+        tails_kept: 0,
+        ..Settings::new("cluster/pool-a", 4 * SEGMENT, SEGMENT)
+    };
+    let pool = BucketPool::new(Arc::new(Arc::clone(&objects)), settings.clone());
+    pool.write(0, &pattern(1, 8192)).expect("written");
+    pool.flush().expect("put and let go");
+    let mut read = vec![0; 8192];
+    objects.missing_next(1);
+    pool.read(0, &mut read).expect("asked again");
+    assert_eq!(
+        differs(&read, &pattern(1, 8192)),
+        None,
+        "the bytes, not zeroes"
+    );
+    objects.missing_next(1000);
+    assert!(
+        pool.read(0, &mut read).is_err(),
+        "missing for good: a failure, not zeroes"
+    );
+    objects.missing_next(0);
+    let other = BucketPool::new(Arc::new(Arc::clone(&objects)), settings);
+    objects.missing_next(1);
+    let mut unknown = vec![1; 8192];
+    other.read(0, &mut unknown).expect("read");
+    assert!(
+        unknown.iter().all(|byte| *byte == 0),
+        "no tag known: zeroes"
+    );
+}
+
+/// A store whose next append fails as it is told, taking nothing; and how
+/// each append was asked.
+struct FailingOnce {
+    objects: Arc<MemoryObjects>,
+    failures: Mutex<Vec<Failure>>,
+    asked: Mutex<Vec<crate::objects::Tried>>,
+}
+
+impl Objects for FailingOnce {
+    fn read(
+        &self,
+        key: &str,
+        from: u64,
+        into: Vec<u8>,
+        by: Instant,
+        done: crate::objects::ReadAnswer,
+    ) {
+        self.objects.read(key, from, into, by, done);
+    }
+
+    fn write(
+        &self,
+        key: &str,
+        data: bytes::Bytes,
+        condition: Condition,
+        tried: crate::objects::Tried,
+        shape: crate::objects::Shape,
+        by: Instant,
+        done: crate::objects::WriteAnswer,
+    ) {
+        self.objects
+            .write(key, data, condition, tried, shape, by, done);
+    }
+
+    fn delete(
+        &self,
+        key: &str,
+        tag: Option<ETag>,
+        by: Instant,
+        done: crate::objects::DeleteAnswer,
+    ) {
+        self.objects.delete(key, tag, by, done);
+    }
+
+    fn appends(&self) -> bool {
+        true
+    }
+
+    fn head(&self, key: &str, by: Instant, done: crate::objects::HeadAnswer) {
+        self.objects.head(key, by, done);
+    }
+
+    fn append(
+        &self,
+        key: &str,
+        offset: u64,
+        data: bytes::Bytes,
+        condition: Condition,
+        tried: crate::objects::Tried,
+        by: Instant,
+        done: crate::objects::WriteAnswer,
+    ) {
+        self.asked.lock().expect("asked").push(tried);
+        let failure = self.failures.lock().expect("failures").pop();
+        if let Some(failure) = failure {
+            return done(Err(failure));
+        }
+        self.objects
+            .append(key, offset, data, condition, tried, by, done);
+    }
+}
+
+/// An append that failed having sent nothing (the client had no token) is
+/// asked again, within the patience and after it, as a first one, as nothing
+/// of it can have landed; one that failed Gone, as one that may have.
+#[test]
+fn an_append_that_sent_nothing_is_asked_next_as_a_first_one() {
+    for (failure, next) in [
+        (
+            Failure::Unsent(String::from("no token")),
+            crate::objects::Tried::First,
+        ),
+        (
+            Failure::Gone(String::from("cut")),
+            crate::objects::Tried::Again,
+        ),
+    ] {
+        let objects = Arc::new(MemoryObjects::appending());
+        let failing = Arc::new(FailingOnce {
+            objects: Arc::clone(&objects),
+            failures: Mutex::new(Vec::new()),
+            asked: Mutex::new(Vec::new()),
+        });
+        let pool = BucketPool::new(
+            Arc::clone(&failing) as Arc<dyn Objects>,
+            Settings {
+                request: Duration::from_millis(200),
+                patience: Duration::from_millis(300),
+                ..Settings::new("cluster/pool-a", 4 * SEGMENT, SEGMENT)
+            },
+        );
+        pool.write(0, &pattern(1, 8192)).expect("written");
+        pool.flush().expect("put");
+        // Failed twice: asked again within the patience, then past it.
+        *failing.failures.lock().expect("failures") = vec![failure.clone(), failure.clone()];
+        pool.write(8192, &pattern(2, 8192)).expect("written");
+        assert!(pool.flush().is_err(), "{failure:?}: the flush fails");
+        // A failure past a flush's return fails the next one, once.
+        let flushed = (0..3).any(|_| pool.flush().is_ok());
+        assert!(flushed, "{failure:?}: asked again and appended");
+        let asked = failing.asked.lock().expect("asked").clone();
+        // Its first try, its try within the patience, the next flush's.
+        assert_eq!(
+            asked,
+            [crate::objects::Tried::First, next, next],
+            "{failure:?}: {asked:?}"
+        );
+        let mut expected = pattern(1, 8192);
+        expected.extend_from_slice(&pattern(2, 8192));
+        assert_eq!(
+            differs(&objects.piece(TAIL).expect("the tail"), &expected),
+            None
+        );
+    }
+}
+
+/// An S3 pool volume's keys begin with its prefix exactly as written, a
+/// trailing slash included (`p/` gives `p//…`): its layout is released, and
+/// only a zonal volume's prefix drops its trailing slashes.
+#[test]
+fn an_s3_pools_keys_keep_its_prefix_as_written() {
+    let objects = Arc::new(MemoryObjects::default());
+    let pool = BucketPool::new(
+        Arc::new(Arc::clone(&objects)),
+        Settings::new("cluster/b/", 4 * SEGMENT, SEGMENT),
+    );
+    assert_eq!(pool.key(0), "cluster/b//00000000/00");
+    let pool = BucketPool::new(
+        Arc::new(Arc::clone(&objects)),
+        Settings::new("cluster/b", 4 * SEGMENT, SEGMENT),
+    );
+    assert_eq!(pool.key(0), "cluster/b/00000000/00");
 }

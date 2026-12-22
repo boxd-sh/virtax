@@ -5,7 +5,7 @@ use std::sync::{Arc, mpsc};
 use super::EngineError;
 use super::cluster::{AnyLayer, NodeName, PoolName, Segment, Use};
 use super::format::{BLOCK, BLOCK_U64, PIECE, SegmentHeader, SegmentKind};
-use super::pool::{PoolFailure, PoolIo};
+use super::pool::{LetGo, PoolFailure, PoolIo};
 
 #[derive(Clone)]
 pub struct PoolPlace {
@@ -167,6 +167,37 @@ impl Pools {
     /// same, as what is left of it is written over when it is used again.
     /// Answers the segments of `segments` a pool could not let go of yet,
     /// a write of them still on its way: kept, to be given back later.
+    /// The life `segment` has in its pool now (see [`PoolIo::life`]).
+    pub fn life(&self, segment: &(PoolName, u64)) -> u64 {
+        self.pools
+            .get(&segment.0)
+            .map_or(0, |pool| pool.life(segment.1))
+    }
+
+    /// Begins a new life of `segment` in its pool (see [`PoolIo::new_life`]).
+    pub fn new_life(&self, segment: &(PoolName, u64)) {
+        if let Some(pool) = self.pools.get(&segment.0) {
+            pool.new_life(segment.1, self.segment);
+        }
+    }
+
+    /// Lets the pool of `segment`, given back in `life`, go of it: whether
+    /// it did (or could not, said as in [`Pools::give_back`]), could not yet,
+    /// or the place has begun another life since (None: nothing of it is let
+    /// go of, and nothing is to be told).
+    pub fn give_back_in(&self, segment: &(PoolName, u64), life: u64) -> Option<LetGo> {
+        let Some(pool) = self.pools.get(&segment.0) else {
+            return Some(LetGo::Done);
+        };
+        match pool.give_back_in(segment.1, self.segment, life) {
+            Ok(answer) => answer,
+            Err(failure) => {
+                tracing::warn!(pool = %segment.0, at = segment.1, %failure, "a segment given back is not let go of in its pool: what is left of it is written over when it is used again");
+                Some(LetGo::Done)
+            }
+        }
+    }
+
     pub fn give_back(&self, segments: &[(PoolName, u64)]) -> Vec<(PoolName, u64)> {
         let mut kept = Vec::new();
         for (name, at) in segments {
@@ -239,6 +270,15 @@ impl Pools {
 
     pub fn mark(&self) -> Mark {
         Mark(self.losses.load(Ordering::Acquire))
+    }
+
+    /// The least time apart a layer's checkpoints should be, by the pool
+    /// that asks the longest; none where no pool asks.
+    pub fn checkpoints_apart(&self) -> Option<std::time::Duration> {
+        self.pools
+            .values()
+            .filter_map(|pool| pool.checkpoints_apart())
+            .max()
     }
 
     /// Each pool volume, by name.
@@ -343,6 +383,7 @@ impl Pools {
         ordinal: u32,
         layer: &AnyLayer,
     ) -> Result<PoolPlace, EngineError> {
+        place.pool.shaped(place.at, self.segment, shape_of(kind));
         let header = self.header(kind, ordinal, layer, &place)?;
         // The place is the layer's from its header on: what is written there
         // is the layer's, deleted with it once the cluster frees it.
@@ -542,6 +583,18 @@ pub fn readability(
     }
 }
 
+/// What becomes of the objects of a segment of `kind` in a pool whose store
+/// appends: a log's grow; a checkpoint slot's is written whole again in place,
+/// its readers taking the newer slot that reads whole; the others' are
+/// written whole once.
+pub fn shape_of(kind: SegmentKind) -> virtax_bucket::Shape {
+    match kind {
+        SegmentKind::Log => virtax_bucket::Shape::Grows,
+        SegmentKind::Checkpoint => virtax_bucket::Shape::Slot,
+        SegmentKind::Map | SegmentKind::Memory | SegmentKind::State => virtax_bucket::Shape::Whole,
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Stream {
     pub segment: u64,
@@ -612,11 +665,13 @@ impl Stream {
         Ok(())
     }
 
+    /// Writes `data` at `from` of the stream of `kind` held in `places`.
     pub fn write(
         &self,
         places: &BTreeMap<u32, PoolPlace>,
         from: u64,
         data: &[u8],
+        kind: SegmentKind,
     ) -> Result<(), EngineError> {
         let (sender, receiver) = mpsc::channel();
         let spans = self.spans(from, data.len() as u64);
@@ -630,6 +685,7 @@ impl Stream {
                     "no segment {ordinal} to write {len} bytes into"
                 )));
             };
+            place.pool.shaped(place.at, self.segment, shape_of(kind));
             issued += 1;
             let piece: Arc<[u8]> = Arc::from(&data[offset..offset + len as usize]);
             offset += len as usize;
