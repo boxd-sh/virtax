@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""The nightly's Google Cloud stage: a pool that is a ZONAL bucket of Google Cloud Storage, proven on hosts made for it.
+
+The runner's file (--gcp FILE or --aws FILE, aws.py's shape, with "cloud": "gcp") gives three x86-64 hosts in one
+zone: a `control` host with a `second` address (the instance's alias address, where the ingress node is) and two
+workers, `worker-0` and `worker-1` (nested virtualization, no pool disk); the run's zonal bucket as
+`"bucket": {"bucket": NAME, "prefix": P, "size": S}`, with no endpoint, region or key: each host reaches it under the
+service account the run made for its hosts; and `project`, `zone`. Nothing of it is kept in the repository.
+
+1. Whether the build knows the store: hosts-proof's gcs stage in --dry-run writes the cluster file (store = "gcs") and
+   asks the release's virtax-install to check it. A build that does not know store = "gcs" refuses it: the stage is
+   then skipped, its words in the notes, and nothing is made.
+2. The proof: hosts-proof's gcs stage brings the cluster up from the release with Google's recipe (rp_filter 2 on the
+   workers, the alias address on the control host as a /32, the host module built by DKMS on Google's kernel), its pool
+   the bucket, and proves it: the pool is the bucket; a machine with a disk on it (exec, names, the outside, a public
+   port); the hosts' metadata server not reached from inside (by address, by a TCP connection, by name); 1 GiB written
+   with fsync and read back with the guest's caches dropped; 16 MiB read back after a stop and a start; hibernate and
+   wake under a counter; a point and a machine from it reading the same file; two live moves between the workers, the
+   file read after each; 1 GiB rewritten at full speed over a 64 MiB file of a small disk (what rewriting the same
+   objects costs); the storage server of the machine's worker killed three times under a writer, every line it said
+   synced in the log, in order. Then it takes the hosts down and looks at them again. Each "ok:" and "FAILED:" line is
+   a check.
+
+Figures (judged night to night), named zonal_NAME beside the bucket stage's express_NAME and standard_NAME:
+zonal_up_seconds, zonal_cold_boot_ms, zonal_stop_start_ms, zonal_wake_ms, zonal_write_1gib_ms, zonal_read_1gib_ms,
+zonal_move_1_ms, zonal_move_2_ms, zonal_rewrite_1gib_small_disk_ms, zonal_storage_kills_survived, zonal_writes_synced.
+
+    gcs --out DIR --budget SECONDS --run RUN --gcp FILE
+    gcs --cleanup --run RUN --gcp FILE     takes the hosts down when a run stopped before hosts-proof did
+"""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import aws  # noqa: E402
+import nightly  # noqa: E402
+
+FIGURES = {
+    "up_seconds": ("zonal_up_seconds", "s", "lower"),
+    "cold_boot_ms": ("zonal_cold_boot_ms", "ms", "lower"),
+    "stop_start_ms": ("zonal_stop_start_ms", "ms", "lower"),
+    "wake_ms_a_running_machine": ("zonal_wake_ms", "ms", "lower"),
+    "write_1gib_ms": ("zonal_write_1gib_ms", "ms", "lower"),
+    "read_1gib_ms": ("zonal_read_1gib_ms", "ms", "lower"),
+    "move_1_ms": ("zonal_move_1_ms", "ms", "lower"),
+    "move_2_ms": ("zonal_move_2_ms", "ms", "lower"),
+    "rewrite_1gib_small_disk_ms": ("zonal_rewrite_1gib_small_disk_ms", "ms", "lower"),
+    "storage_kills_survived": ("zonal_storage_kills_survived", "kills", "higher"),
+    "writes_synced": ("zonal_writes_synced", "lines", "higher"),
+}
+NAMES = ("CONTROL", "W1", "W2")
+
+
+def prepared(stage, name="proof.env"):
+    """hosts-proof's FILE for the runner's hosts and bucket, checked for what this stage needs."""
+    file = aws.given(stage)
+    if file.get("cloud") != "gcp":
+        said = file.get("cloud") or "AWS"
+        raise nightly.Failed(f"the runner's file is for {said}, not for Google Cloud (cloud: gcp)")
+    control, first, second = (aws.role(file, role) for role in ("control", "worker-0", "worker-1"))
+    if not control or not control.get("second"):
+        raise nightly.Failed("the runner's file wants a control host with a second address (its alias) for ingress")
+    if not first or not second or first["arch"] != "amd64" or second["arch"] != "amd64":
+        raise nightly.Failed("the runner's file wants two x86-64 workers, worker-0 and worker-1")
+    bucket = file.get("bucket") or {}
+    if not all(bucket.get(key) for key in ("bucket", "prefix", "size")):
+        raise nightly.Failed("the runner's file says no bucket with a bucket, a prefix and a size")
+    path = aws.proof_file(stage, file, {"CONTROL": control, "W1": first, "W2": second},
+                          {"PROOF_GCS_BUCKET": bucket["bucket"], "PROOF_GCS_PREFIX": bucket["prefix"],
+                           "PROOF_GCS_SIZE": str(bucket["size"]), "PROOF_DIR": str(stage.out / "proof")})
+    path.rename(stage.out / name)
+    return stage.out / name, file, (control, first, second), bucket
+
+
+def body(stage):
+    path, file, (control, first, _), bucket = prepared(stage)
+    where = f"{file.get('project') or '?'} {file.get('zone') or '?'}"
+    stage.notes.append(f"release {aws.release(file)}; {where}: control {control.get('type')} with ingress at its "
+                       f"alias, workers {first.get('type')}; the zonal bucket {bucket['bucket']} under "
+                       f"{bucket['prefix']}.")
+    _, _, refused = aws.run(stage, ["gcs", str(path), "--dry-run"], max(60, min(stage.left(), 300)), checks=False)
+    if refused:
+        stage.notes.append(f"Skipped: this build does not know store = \"gcs\": {refused}")
+        stage.say(f"skipped: the build does not know store = gcs: {refused}")
+        return {"skipped": f"the build does not know store = \"gcs\": {refused}"}
+    figures, verdict, _ = aws.run(stage, ["gcs", str(path)], max(60, stage.left()))
+    aws.keep(stage, figures, FIGURES)
+    aws.finish(stage, path, NAMES, verdict)
+    return None
+
+
+def cleanup(stage):
+    aws.cleanup_out(stage)
+    try:
+        path, _, _, _ = prepared(stage)
+    except nightly.Failed as error:
+        print(f"nothing to take down: {error}")
+        return []
+    return aws.down(stage, path, NAMES)
+
+
+nightly.main("gcs", 600, body, cleanup, staging=False)

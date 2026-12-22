@@ -56,6 +56,10 @@ pub enum Failure {
     Denied(String),
     #[error("the store cannot be reached or keeps failing: {0}")]
     Gone(String),
+    /// Nothing was asked of the store (the client had no token to send):
+    /// asked again as `Gone` is, but nothing of it can have landed.
+    #[error("nothing was asked of the store: {0}")]
+    Unsent(String),
 }
 
 pub type ReadAnswer = Box<dyn FnOnce(Result<(Vec<u8>, Read), Failure>) + Send>;
@@ -72,11 +76,33 @@ pub type HeadAnswer = Box<dyn FnOnce(Result<Option<(u64, Option<ETag>)>, Failure
 /// try of the same bytes was answered `Late` or `Gone` and may have been
 /// taken. Asked again, a refused condition (another writing there, or an
 /// append's wrong offset) is settled by reading back: taken if the object
-/// holds exactly these bytes, answered with its tag; refused otherwise.
+/// holds exactly these bytes, answered with its tag; an append whose first
+/// bytes are what the object holds from its offset on goes on with the rest
+/// from where the object ends; refused otherwise.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tried {
     First,
     Again,
+    /// Asked again on the tag there after the cluster's record said this
+    /// worker holds the place, where the store refused it: a store whose
+    /// writer may be displaced (a zonal bucket's open) may then take the
+    /// object back. As `First` to every other store.
+    Held,
+}
+
+/// What becomes of the object a write makes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shape {
+    /// Added to by appends after (a log's piece).
+    Grows,
+    /// Written whole (a map, memory, state, the layout's marker), growing
+    /// while it is written: a store that appends writes it again over bytes
+    /// it holds only in one step no reader sees half done.
+    Whole,
+    /// Written whole and never appended to, and written again in place, its
+    /// readers checking that it reads whole (a checkpoint slot: the newer of
+    /// two that decodes whole is taken): a half-written one is passed over.
+    Slot,
 }
 
 pub trait Objects: Send + Sync + 'static {
@@ -102,13 +128,19 @@ pub trait Objects: Send + Sync + 'static {
         ))));
     }
 
-    /// Writes `data` as the whole object `key`, on `condition`, by `by`.
+    /// Writes `data` as the whole object `key`, on `condition`, by `by`; an
+    /// object of `shape`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a write is its key, bytes, condition, try and shape, with its deadline and answer"
+    )]
     fn write(
         &self,
         key: &str,
         data: bytes::Bytes,
         condition: Condition,
         tried: Tried,
+        shape: Shape,
         by: Instant,
         done: WriteAnswer,
     );
@@ -130,6 +162,23 @@ pub trait Objects: Send + Sync + 'static {
     /// offset): where it does, a tail grown is written by its new bytes alone.
     fn appends(&self) -> bool {
         false
+    }
+
+    /// Whether the store writes an object that grows by appends whole again
+    /// only on the word that its writer still holds it (a zonal bucket of
+    /// Google Cloud Storage): where it does, what an earlier life left past a
+    /// layer's end is taken as none, so that it is written over on that word.
+    /// Elsewhere it is filled from and put on the fill's tag.
+    fn whole_over_grows_needs_held(&self) -> bool {
+        false
+    }
+
+    /// The least time apart two whole writings of one name should be for the
+    /// store to take them all, where it holds each name to a count of
+    /// writings in a window (a zonal bucket of Google Cloud Storage: ten in
+    /// ten seconds); none where it holds no such count.
+    fn rewrites_apart(&self) -> Option<std::time::Duration> {
+        None
     }
 
     /// Appends `data` to `key`, which is `offset` bytes long, on

@@ -129,6 +129,7 @@ pub fn layout(objects: &dyn Objects, prefix: &str) -> Result<Found, LayoutRefusa
             bytes::Bytes::from_static(LINE.as_bytes()),
             Condition::IfAbsent,
             Tried::First,
+            crate::objects::Shape::Whole,
             Instant::now() + ASKED,
             done,
         )

@@ -20,7 +20,8 @@ const STOPPING: Duration = Duration::from_secs(15);
 const FIRST_PAUSE: Duration = Duration::from_millis(50);
 /// How long one try of begin may take before it is taken as failed and tried
 /// again: a connection to init that went dead without a word never answers.
-const TRY: Duration = Duration::from_secs(20);
+pub(crate) const TRY: Duration = Duration::from_secs(20);
+pub(crate) const MOST_ANSWER: usize = 4 * 1024 * 1024;
 const LONGEST: Duration = Duration::from_secs(60);
 /// The longest pause before a change init refused for now (a disk still in
 /// use inside the machine) is asked again: it may be free any moment.
@@ -135,9 +136,27 @@ pub fn told(begin: &[u8], nets: Vec<init::NetSettings>) -> anyhow::Result<init::
     Ok(told)
 }
 
+/// The whole of `answer`, failing as `wrong` says once it would hold more
+/// than [`MOST_ANSWER`]: no answer of init or of its root is longer.
+pub(crate) async fn gathered(
+    mut answer: impl tokio_stream::Stream<Item = Result<vmm::Characters, tonic::Status>> + Unpin,
+    wrong: impl FnOnce() -> String,
+) -> anyhow::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = answer.next().await {
+        let chunk = chunk?.bytes;
+        if bytes.len() + chunk.len() > MOST_ANSWER {
+            anyhow::bail!("{}: it is longer than {MOST_ANSWER} bytes", wrong());
+        }
+        bytes.extend(chunk);
+    }
+    Ok(bytes)
+}
+
 async fn called(
     socket: &std::path::Path,
     method: &str,
+    answer: &str,
     request: Vec<u8>,
 ) -> anyhow::Result<Vec<u8>> {
     let mut orders = crate::vmm::orders(socket);
@@ -153,16 +172,15 @@ async fn called(
         let cx = tracing::Span::current().context();
         virtax_program::telemetry::propagate::inject_grpc(&cx, req.metadata_mut());
     }
-    let mut answer = orders.call(req).await?.into_inner();
-    let mut bytes = Vec::new();
-    while let Some(chunk) = answer.next().await {
-        bytes.extend(chunk?.bytes);
-    }
-    Ok(bytes)
+    let answered = orders.call(req).await?.into_inner();
+    gathered(answered, || {
+        format!("init answered something that is no {answer}")
+    })
+    .await
 }
 
 async fn once(socket: &std::path::Path, begin: &[u8]) -> anyhow::Result<init::BeginAnswer> {
-    let bytes = called(socket, BEGIN, begin.to_vec()).await?;
+    let bytes = called(socket, BEGIN, "BeginAnswer", begin.to_vec()).await?;
     init::BeginAnswer::decode(bytes.as_slice())
         .context("init answered something that is no BeginAnswer")
 }
@@ -172,9 +190,12 @@ pub async fn stop(socket: &std::path::Path, grace: Duration) -> anyhow::Result<(
         grace: grace.as_secs_f64(),
     }
     .encode_to_vec();
-    let answered = tokio::time::timeout(grace + STOPPING, called(socket, STOP, request))
-        .await
-        .context("init did not say it stopped in time")??;
+    let answered = tokio::time::timeout(
+        grace + STOPPING,
+        called(socket, STOP, "StopAnswer", request),
+    )
+    .await
+    .context("init did not say it stopped in time")??;
     let answer = init::StopAnswer::decode(answered.as_slice())
         .context("init answered something that is no StopAnswer")?;
     match answer.stopped {
@@ -623,5 +644,35 @@ mod tests {
         let last = asks[asks.len() - 1] - asks[asks.len() - 2];
         assert_eq!(last, LONGEST, "it waits a minute between tries by then");
         assert!(asks.len() < 30, "asked {} times in ten minutes", asks.len());
+    }
+
+    fn chunks(
+        count: usize,
+        each: usize,
+    ) -> impl tokio_stream::Stream<Item = Result<vmm::Characters, tonic::Status>> + Unpin {
+        tokio_stream::iter((0..count).map(move |_| {
+            Ok(vmm::Characters {
+                bytes: vec![1; each],
+            })
+        }))
+    }
+
+    #[tokio::test]
+    async fn an_answer_of_init_is_gathered_up_to_the_bound_and_one_past_it_fails_in_init_s_words() {
+        let whole = gathered(chunks(64, MOST_ANSWER / 64), || String::from("wrong"))
+            .await
+            .expect("an answer at the bound is whole");
+        assert_eq!(whole.len(), MOST_ANSWER);
+        let past = gathered(chunks(usize::MAX, 64 * 1024), || {
+            String::from("init answered something that is no BeginAnswer")
+        })
+        .await
+        .expect_err("an answer that never ends fails at the bound");
+        assert_eq!(
+            past.to_string(),
+            format!(
+                "init answered something that is no BeginAnswer: it is longer than {MOST_ANSWER} bytes"
+            )
+        );
     }
 }

@@ -194,6 +194,7 @@ fn a_delete_on_a_tag_no_longer_the_objects_is_refused() {
                     Bytes::from_static(data),
                     condition,
                     virtax_bucket::Tried::First,
+                    virtax_bucket::Shape::Grows,
                     by(),
                     done,
                 )
@@ -209,6 +210,172 @@ fn a_delete_on_a_tag_no_longer_the_objects_is_refused() {
         assert_eq!(right, Ok(()), "directory {directory}");
         assert!(rig.store.object("p/d").is_none(), "deleted");
     }
+}
+
+/// An append asked again for the holder after the record said so is asked
+/// as for the first time: refused at an offset no longer the object's end,
+/// even where its own bytes are there, where one asked again after a lost
+/// answer is settled by reading back.
+#[test]
+fn an_append_asked_as_held_is_refused_as_a_first_one_is() {
+    let rig = rig(true);
+    let by = || Instant::now() + Duration::from_secs(5);
+    let first = wait(|done| {
+        rig.objects.write(
+            "p/x",
+            Bytes::from_static(b"head"),
+            Condition::IfAbsent,
+            virtax_bucket::Tried::First,
+            virtax_bucket::Shape::Grows,
+            by(),
+            done,
+        )
+    })
+    .expect("written");
+    let append = |tried| {
+        wait(|done| {
+            rig.objects.append(
+                "p/x",
+                4,
+                Bytes::from_static(b"more"),
+                Condition::IfMatch(first.clone()),
+                tried,
+                by(),
+                done,
+            )
+        })
+    };
+    let grown = append(virtax_bucket::Tried::First).expect("appended");
+    assert_eq!(append(virtax_bucket::Tried::Held), Err(Failure::Refused));
+    assert_eq!(
+        append(virtax_bucket::Tried::Again),
+        Ok(grown),
+        "asked again after a lost answer, its bytes there: taken"
+    );
+}
+
+/// An append asked again after a lost answer, carrying more than the try
+/// that landed (the next flush's bytes after it), is settled by what the
+/// directory bucket holds from its offset: the landed bytes are its first,
+/// the rest is appended after them, each byte once.
+#[test]
+fn an_append_asked_again_with_more_than_landed_appends_the_rest() {
+    let rig = rig(true);
+    let by = || Instant::now() + Duration::from_secs(5);
+    let first = wait(|done| {
+        rig.objects.write(
+            "p/y",
+            Bytes::from_static(b"head"),
+            Condition::IfAbsent,
+            virtax_bucket::Tried::First,
+            virtax_bucket::Shape::Grows,
+            by(),
+            done,
+        )
+    })
+    .expect("written");
+    let append = |data: &'static [u8], tried| {
+        wait(|done| {
+            rig.objects.append(
+                "p/y",
+                4,
+                Bytes::from_static(data),
+                Condition::IfMatch(first.clone()),
+                tried,
+                by(),
+                done,
+            )
+        })
+    };
+    append(b"more", virtax_bucket::Tried::First).expect("the try that landed");
+    append(b"moreover", virtax_bucket::Tried::Again).expect("settled, the rest appended");
+    assert_eq!(
+        rig.store.object("p/y").as_deref(),
+        Some(&b"headmoreover"[..])
+    );
+    assert_eq!(
+        append(b"mxreover", virtax_bucket::Tried::Again),
+        Err(Failure::Refused),
+        "other bytes there than these' first"
+    );
+}
+
+/// A directory bucket that refuses an append though the tail is still the
+/// writing it was asked on: the holder's HEAD gives the same tag, the same
+/// append is asked again and taken; the tail is put whole only once, at its
+/// first writing, and nothing is fenced.
+#[test]
+fn a_refusal_on_the_tag_still_there_is_appended_again_not_put_whole() {
+    let rig = rig(true);
+    let key = "p/00000000/00";
+    let first = pool(&rig, Holding::Holds);
+    first.fresh(0, SEGMENT);
+    first.write(0, &pattern(1, 8192)).expect("written");
+    first.flush().expect("put whole");
+    first.write(8192, &pattern(2, 8192)).expect("written");
+    rig.store.refuse_next(1);
+    first.flush().expect("appended, not fenced");
+    let whole = rig
+        .store
+        .landings()
+        .iter()
+        .filter(|landing| landing.key == key && landing.what == "put")
+        .filter(|landing| !landing.condition.contains("append@"))
+        .count();
+    assert_eq!(
+        whole,
+        1,
+        "put whole only at first: {:?}",
+        rig.store.landings()
+    );
+    let grown = rig.store.object(key).expect("the tail");
+    assert!(grown[virtax_bucket::HEADER..][..8192] == pattern(1, 8192)[..]);
+    assert!(grown[virtax_bucket::HEADER..][8192..] == pattern(2, 8192)[..]);
+}
+
+/// A piece let go whose tag the worker kept, which the directory bucket
+/// answers 404 a while as while an object is moved onto its key, is filled
+/// once it is there again: what the bucket had is kept, not put over from
+/// zeroes.
+#[test]
+fn a_fill_under_a_known_tag_answered_missing_waits_through_the_store() {
+    let rig = rig(true);
+    let key = "p/00000000/00";
+    let mut settings = Settings::new("p", 4 * SEGMENT, SEGMENT);
+    settings.patience = Duration::from_secs(3);
+    settings.tails_kept = 0;
+    let pool = BucketPool::new(Arc::clone(&rig.objects) as Arc<dyn Objects>, settings);
+    pool.held_by(Arc::new(|_| Holding::Holds));
+    pool.fresh(0, SEGMENT);
+    pool.write(0, &pattern(1, 8192)).expect("written");
+    pool.flush().expect("put and let go");
+    rig.store.missing_next(1);
+    pool.write(8192, &pattern(2, 8192))
+        .expect("filled, then written");
+    pool.flush().expect("put");
+    let grown = rig.store.object(key).expect("the tail");
+    assert!(grown[virtax_bucket::HEADER..][..8192] == pattern(1, 8192)[..]);
+    assert!(grown[virtax_bucket::HEADER..][8192..16384] == pattern(2, 8192)[..]);
+}
+
+/// A read through the store of a piece whose tag the pool knows, answered
+/// 404 a while as while an object is moved onto its key, is asked again and
+/// reads the bytes; never zeroes.
+#[test]
+fn a_read_on_a_known_tag_answered_missing_is_asked_again_through_the_store() {
+    let rig = rig(true);
+    let mut settings = Settings::new("p", 4 * SEGMENT, SEGMENT);
+    settings.patience = Duration::from_secs(3);
+    settings.tails_kept = 0;
+    let pool = BucketPool::new(Arc::clone(&rig.objects) as Arc<dyn Objects>, settings);
+    pool.held_by(Arc::new(|_| Holding::Holds));
+    pool.fresh(0, SEGMENT);
+    pool.write(0, &pattern(1, 8192)).expect("written");
+    pool.flush().expect("put and let go");
+    rig.store.missing_next(1);
+    let mut read = vec![0; 8192];
+    pool.read(0, &mut read).expect("asked again");
+    assert!(read == pattern(1, 8192), "the bytes, not zeroes");
 }
 
 /// The probe serves both kinds of store, and says the kind of tags each

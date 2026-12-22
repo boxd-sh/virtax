@@ -87,12 +87,46 @@ fn flags(control: &OwnedFd, net: &Net) -> io::Result<c_short> {
     Ok(unsafe { request.ifr_ifru.ifru_flags })
 }
 
+pub fn is_up(net: &Net) -> io::Result<bool> {
+    let control = control()?;
+    Ok(flags(&control, net)? & c_short::try_from(libc::IFF_UP).unwrap_or(1) != 0)
+}
+
 pub fn up(net: &Net) -> io::Result<()> {
     let control = control()?;
     let mut request = named(net)?;
     let flags = flags(&control, net)?;
     request.ifr_ifru.ifru_flags = flags | c_short::try_from(libc::IFF_UP).unwrap_or(1);
     ask(&control, libc::SIOCSIFFLAGS, &mut request)
+}
+
+/// The name of the driver behind `net`, as the kernel tells it (ethtool's
+/// driver information): `virtio_net` for one of the machine's own nets.
+pub fn driver(net: &Net) -> io::Result<String> {
+    const SIOCETHTOOL: c_ulong = 0x8946;
+    const ETHTOOL_GDRVINFO: u32 = 0x3;
+    /// struct ethtool_drvinfo.
+    #[repr(C)]
+    struct DriverInfo {
+        cmd: u32,
+        driver: [u8; 32],
+        rest: [u8; 160],
+    }
+    let control = control()?;
+    let mut info = DriverInfo {
+        cmd: ETHTOOL_GDRVINFO,
+        driver: [0; 32],
+        rest: [0; 160],
+    };
+    let mut request = named(net)?;
+    request.ifr_ifru.ifru_data = std::ptr::from_mut(&mut info).cast();
+    ask(&control, SIOCETHTOOL, &mut request)?;
+    let end = info
+        .driver
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(info.driver.len());
+    Ok(String::from_utf8_lossy(&info.driver[..end]).into_owned())
 }
 
 pub fn loopback() -> io::Result<()> {
