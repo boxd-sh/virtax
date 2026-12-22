@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::{NonZeroU16, NonZeroU64, NonZeroUsize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -584,11 +584,79 @@ pub struct IngressDnsSpec {
     pub name: String,
 }
 
+/// Where a run's cluster file comes from: a file by its path, or, given as `-`, standard input (always: a file on disk
+/// named `-` is given as `./-`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClusterSource {
+    File(PathBuf),
+    Stdin,
+}
+
+impl ClusterSource {
+    pub fn of(path: &Path) -> Self {
+        match path == Path::new("-") {
+            true => Self::Stdin,
+            false => Self::File(path.to_path_buf()),
+        }
+    }
+}
+
+impl std::fmt::Display for ClusterSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::File(path) => write!(f, "{}", path.display()),
+            Self::Stdin => f.write_str("standard input"),
+        }
+    }
+}
+
+/// The most standard input is read for a cluster file: far past any, so that input without an end is refused.
+pub const STANDARD_INPUT_MOST: u64 = 8 << 20;
+
+/// Everything `input` holds until it ends, as the cluster file: refused at once when it is a terminal (nothing is
+/// asked on standard input, so a run would wait for typing), and when it holds nothing.
+pub fn from_standard_input(input: impl std::io::Read, terminal: bool) -> Result<String> {
+    use std::io::Read as _;
+    if terminal {
+        bail!(
+            "the cluster file is read from standard input when its path is -, and standard input is a terminal: pipe the file in (virtax-install up - < cluster.toml), or give its path"
+        );
+    }
+    let mut bytes = Vec::new();
+    input
+        .take(STANDARD_INPUT_MOST + 1)
+        .read_to_end(&mut bytes)
+        .context("failed to read the cluster file from standard input")?;
+    if bytes.len() as u64 > STANDARD_INPUT_MOST {
+        bail!(
+            "standard input holds more than {} MiB, which no cluster file does",
+            STANDARD_INPUT_MOST >> 20
+        );
+    }
+    let text = String::from_utf8(bytes).map_err(|_| {
+        anyhow::anyhow!("standard input is not text: a cluster file is TOML, in UTF-8")
+    })?;
+    if text.trim().is_empty() {
+        bail!(
+            "standard input held nothing: the cluster file is read from it whole when its path is -"
+        );
+    }
+    Ok(text)
+}
+
 impl ClusterSpec {
-    pub fn load(path: &Path) -> Result<Self> {
-        let text = std::fs::read_to_string(path)
-            .with_context(|| format!("failed to read {}", path.display()))?;
-        Self::parse(&text).with_context(|| format!("invalid cluster spec in {}", path.display()))
+    pub fn load(source: &ClusterSource) -> Result<Self> {
+        let text = match source {
+            ClusterSource::File(path) => std::fs::read_to_string(path)
+                .with_context(|| format!("failed to read {}", path.display()))?,
+            ClusterSource::Stdin => {
+                use std::io::IsTerminal as _;
+                let stdin = std::io::stdin();
+                let terminal = stdin.is_terminal();
+                from_standard_input(stdin.lock(), terminal)?
+            }
+        };
+        Self::parse(&text).with_context(|| format!("invalid cluster spec in {source}"))
     }
 
     pub fn parse(text: &str) -> Result<Self> {

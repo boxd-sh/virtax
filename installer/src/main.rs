@@ -160,9 +160,9 @@ enum Command {
     /// Install or converge a Virtax cluster from cluster.toml (idempotent)
     #[command(after_help = UP_AFTER_HELP)]
     Up {
-        /// Path to the cluster specification TOML file
+        /// Path to the cluster specification TOML file, or - to read it from standard input (- is always standard input: give a file named - as ./-)
         cluster: PathBuf,
-        /// Directory for generated cluster secrets and operator API key (defaults to .virtax-state/ beside cluster.toml)
+        /// Directory for generated cluster secrets and operator API key (defaults to .virtax-state/ beside cluster.toml, or in the current directory when the file comes from standard input)
         #[arg(long)]
         state: Option<PathBuf>,
         /// Validate cluster.toml, initialize state, and render node configs without touching remote hosts
