@@ -81,7 +81,7 @@ impl Kept {
 fn written_len(said: &Written) -> usize {
     match said {
         Written::Output(bytes) | Written::Errors(bytes) => bytes.len(),
-        Written::Exited(_) | Written::Taken | Written::Unavailable(_) => 0,
+        Written::Exited(_) | Written::Taken | Written::Unavailable => 0,
     }
 }
 

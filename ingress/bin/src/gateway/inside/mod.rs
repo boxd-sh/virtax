@@ -63,15 +63,20 @@ pub enum Exited {
 #[derive(Debug, Clone, PartialEq, Eq)]
 /// What a command writes, ending with how it ended; or, said last to the
 /// caller a join took it from, that it was taken; or that the call to the
-/// machine's worker broke before either, the worker unavailable for the
-/// reason given, and the command can be joined again.
+/// machine's worker broke before either, and the command can be joined
+/// again.
 pub enum Written {
     Output(Bytes),
     Errors(Bytes),
     Exited(Exited),
     Taken,
-    Unavailable(String),
+    Unavailable,
 }
+
+/// What a caller is told when the worker its machine is on stops answering,
+/// in the words the control API has for it.
+pub const WORKER_DOES_NOT_ANSWER: &str =
+    "the machine's worker, or init in the machine, does not answer";
 
 /// A user no machine has: a name with a control character in it.
 pub const PROBE_USER: &str = "\u{1}virtax-probe";

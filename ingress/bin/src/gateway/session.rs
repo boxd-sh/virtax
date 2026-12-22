@@ -8,7 +8,9 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::forward;
-use super::inside::{Exec, ExecFailed, Exited, JoinFailed, Signal, Size, Typed, Written};
+use super::inside::{
+    Exec, ExecFailed, Exited, JoinFailed, Signal, Size, Typed, WORKER_DOES_NOT_ANSWER, Written,
+};
 use super::scp::{self, Scp};
 use super::server::Signed;
 use super::sftp;
@@ -307,8 +309,8 @@ async fn exec(
     let id = writing.id();
     loop {
         let broke = match written.recv().await {
-            None => None,
-            Some(Written::Unavailable(why)) => Some(why),
+            None => false,
+            Some(Written::Unavailable) => true,
             Some(Written::Output(bytes)) => {
                 if writing.data_bytes(bytes).await.is_err() {
                     break;
@@ -346,13 +348,9 @@ async fn exec(
         match rejoin(&signed, &name, &target).await {
             Ok(again) => written = again,
             Err(why) => {
-                let said = match broke {
-                    Some(broke) => {
-                        format!("the machine's worker is unavailable: {broke}\r\n{why}\r\n")
-                    }
-                    None => format!("{why}\r\n"),
-                };
-                let _ = writing.extended_data_bytes(ERRORS, Bytes::from(said)).await;
+                let _ = writing
+                    .extended_data_bytes(ERRORS, Bytes::from(not_joined(broke, &why)))
+                    .await;
                 break;
             }
         }
@@ -360,6 +358,17 @@ async fn exec(
     typing.abort();
     pumping.abort();
     end(&writing, None).await;
+}
+
+/// What a person is told when their command's call broke, or ended with no
+/// word, and it could not be joined again for `why`: that the machine's
+/// worker does not answer when it is so, then why.
+fn not_joined(broke: bool, why: &str) -> String {
+    if broke {
+        format!("{WORKER_DOES_NOT_ANSWER}\r\n{why}\r\n")
+    } else {
+        format!("{why}\r\n")
+    }
 }
 
 /// Passes what the person types to whichever call has the command now.
@@ -512,6 +521,21 @@ mod keeping {
         assert_eq!(
             started(&Asked::Command("ls".to_owned())),
             Some(vec!["/bin/sh".to_owned(), "-c".to_owned(), "ls".to_owned()])
+        );
+    }
+}
+
+#[cfg(test)]
+mod broke {
+    #[test]
+    fn a_person_is_told_the_worker_does_not_answer_and_then_why_in_those_words() {
+        assert_eq!(
+            super::not_joined(true, "the machine m is not running"),
+            "the machine's worker, or init in the machine, does not answer\r\nthe machine m is not running\r\n"
+        );
+        assert_eq!(
+            super::not_joined(false, "the machine m is not running"),
+            "the machine m is not running\r\n"
         );
     }
 }

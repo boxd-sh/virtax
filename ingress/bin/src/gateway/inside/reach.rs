@@ -159,28 +159,29 @@ fn wire_typed(said: Typed) -> wire::Typed {
     wire::Typed { typed: Some(typed) }
 }
 
-/// What a command writes, as init says it, until it ends or is taken; a
-/// call that breaks before either ends with the worker unavailable, so that
-/// the command can be joined again.
-fn relayed(mut answers: Streaming<Chunk>) -> mpsc::Receiver<Written> {
+/// What a command of `machine`, called on the worker `worker`, writes, as
+/// init says it, until it ends or is taken; a call that breaks before either
+/// ends with the worker unavailable, so that the command can be joined
+/// again, and how it broke goes to the log.
+fn relayed(
+    mut answers: Streaming<Chunk>,
+    machine: MachineId,
+    worker: String,
+) -> mpsc::Receiver<Written> {
     let (written, out) = mpsc::channel(SAID_WAITING);
     tokio::spawn(async move {
         loop {
             let chunk = match answers.message().await {
                 Ok(Some(chunk)) => chunk,
                 Ok(None) => {
-                    let _ = written
-                        .send(Written::Unavailable(String::from(
-                            "the machine's worker ended the call before the command ended",
-                        )))
-                        .await;
+                    tracing::warn!(%machine, %worker, "the worker ended a command's call before the command ended");
+                    let _ = written.send(Written::Unavailable).await;
                     return;
                 }
                 Err(status) => {
                     let status = virtax_program::unavailable_when_gone(status);
-                    let _ = written
-                        .send(Written::Unavailable(status.message().to_owned()))
-                        .await;
+                    tracing::warn!(%machine, %worker, why = status.message(), "a command's call to its worker broke");
+                    let _ = written.send(Written::Unavailable).await;
                     return;
                 }
             };
@@ -257,10 +258,19 @@ impl Reach {
         method: Method,
         said: mpsc::Receiver<Bytes>,
     ) -> Result<Streaming<Chunk>, Status> {
+        Ok(self.called(method, said).await?.0)
+    }
+
+    /// A call into the machine, with the worker it was made to.
+    async fn called(
+        &self,
+        method: Method,
+        said: mpsc::Receiver<Bytes>,
+    ) -> Result<(Streaming<Chunk>, String), Status> {
         let at = self
             .worker()
             .map_err(|Unreachable(reason)| Status::unavailable(reason))?;
-        let channel = worker_channel(at).await?;
+        let channel = worker_channel(at.clone()).await?;
         let mut client = ReachClient::new(channel);
         let start = CallRequest {
             request: Some(call_request::Request::Start(CallStart {
@@ -277,7 +287,10 @@ impl Reach {
         let proof = self.proof.carry().call(Request::new(()))?;
         let mut request = Request::new(requests);
         *request.metadata_mut() = proof.into_parts().0;
-        Ok(client.call(request).await.map_err(refused)?.into_inner())
+        Ok((
+            client.call(request).await.map_err(refused)?.into_inner(),
+            at,
+        ))
     }
 
     async fn once<A: Message + Default>(
@@ -322,13 +335,13 @@ impl Reach {
             }
         });
         let answers =
-            self.call(Method::Exec, said)
+            self.called(Method::Exec, said)
                 .await
                 .map_err(|status| match status.code() {
                     Code::InvalidArgument => ExecFailed::NoSuchUser(user.unwrap_or_default()),
                     _ => ExecFailed::Unreachable(unreachable(&status)),
                 })?;
-        Ok(relayed(answers))
+        Ok(relayed(answers.0, self.machine.clone(), answers.1))
     }
 
     /// Takes up again the kept command of this name where the machine is
@@ -360,14 +373,14 @@ impl Reach {
             }
         });
         let answers =
-            self.call(Method::Join, said)
+            self.called(Method::Join, said)
                 .await
                 .map_err(|status| match status.code() {
                     Code::NotFound => JoinFailed::NoSuchExec(name.to_owned()),
                     Code::Unimplemented => JoinFailed::Unknown,
                     _ => JoinFailed::Unreachable(unreachable(&status)),
                 })?;
-        Ok(relayed(answers))
+        Ok(relayed(answers.0, self.machine.clone(), answers.1))
     }
 
     async fn piped<M: Message + 'static>(
@@ -881,7 +894,11 @@ mod gone {
             .await
             .expect("the call is taken")
             .into_inner();
-        let mut written = super::relayed(answers);
+        let mut written = super::relayed(
+            answers,
+            virtax_machine::MachineId::from("mch_a"),
+            relay.at.to_string(),
+        );
         assert_eq!(
             written.recv().await,
             Some(super::Written::Output(bytes::Bytes::from_static(b"first")))
@@ -891,10 +908,7 @@ mod gone {
         let last = tokio::time::timeout(Duration::from_secs(20), written.recv())
             .await
             .expect("the command's stream ends within seconds of the worker going silent");
-        assert!(
-            matches!(last, Some(super::Written::Unavailable(_))),
-            "{last:?}"
-        );
+        assert_eq!(last, Some(super::Written::Unavailable));
         assert!(
             silenced.elapsed() < Duration::from_secs(12),
             "it ended after {:?}",
