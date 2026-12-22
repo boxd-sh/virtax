@@ -2770,6 +2770,11 @@ fn the_log_kept_for_a_follower_is_given_back_once_the_keep_lapses() {
     scribble(&mut model, &disk, 5, 100);
     disk.flush().expect("a flush");
     settle(&source);
+    // The log grows here by the test's own writes alone: the cleaner, whose
+    // copies follow the host's pace and not the test's, is held. Writing
+    // over the same bytes leaves whole segments dead, given back (or kept
+    // for the follower) with no cleaning.
+    source.hold_cleaning(true);
     let from = pushed(&place, "v-0");
     let within = |at: u64| {
         at.saturating_sub(from) / SEGMENT
@@ -2777,9 +2782,10 @@ fn the_log_kept_for_a_follower_is_given_back_once_the_keep_lapses() {
     };
     // A write of 2 MiB may carry the log's end further than its own bytes:
     // one that does not fit what is left of its segment begins the next,
-    // behind a header, and the cleaner may copy as much as was written. So
-    // the test writes on only while two segments more stay within.
-    const MARGIN: u64 = 2 * SEGMENT;
+    // behind a header. A round of two such writes moves the end by less than
+    // three segments, so the test writes on only while three more stay
+    // within.
+    const MARGIN: u64 = 3 * SEGMENT;
     let kept_at = Instant::now();
     assert!(source.keep_log_for(&volume, &LayerName::from("v-0"), from, KEPT));
     let kept_for_it = |stats: &virtax_storage::engine::LogStats| {
@@ -2822,9 +2828,13 @@ fn the_log_kept_for_a_follower_is_given_back_once_the_keep_lapses() {
         "nothing from where the follower read is given back while the keep holds: {kept:?}"
     );
     thread::sleep(KEPT.saturating_sub(kept_at.elapsed()) + Duration::from_millis(100));
+    // After the lapse, a write of a block now and then makes the push look
+    // again and give back what is no longer kept, the log hardly growing: a
+    // block moves the end by itself, or into the next segment, so one
+    // segment more within is margin enough.
     let lapsed = tokio_free_until(Duration::from_secs(20), || {
-        if within(pushed(&place, "v-0") + MARGIN) {
-            overwrite(&mut model, &disk, 1, 2 * MIB);
+        if within(pushed(&place, "v-0") + SEGMENT) {
+            overwrite(&mut model, &disk, 1, 4096);
             disk.flush().expect("a flush");
         }
         settle(&source);
