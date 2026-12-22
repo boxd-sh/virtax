@@ -30,6 +30,7 @@ class Channel:
 
     def __init__(self, target: str, credentials: grpc.ChannelCredentials | None) -> None:
         self.target = target
+        self._loop = asyncio.get_running_loop()
         if credentials is None:
             self._channel = grpc.aio.insecure_channel(target, options=OPTIONS)
         else:
@@ -88,6 +89,12 @@ class Channel:
 
     async def close(self) -> None:
         await self._channel.close()
+
+    def abandon(self) -> None:
+        """Lets the channel go for one made on the loop that runs now: it is closed on its own loop when that loop
+        still runs, and otherwise goes with its loop."""
+        if self._loop.is_running() and not self._loop.is_closed() and self._loop is not _running():
+            asyncio.run_coroutine_threadsafe(self._channel.close(), self._loop)
 
 
 class Streaming(Generic[Answer]):
@@ -148,6 +155,58 @@ async def _started(call: grpc.aio.Call, within: float | None) -> bool:
                 code, await call.initial_metadata(), await call.trailing_metadata(), await call.details()
             )
     return True
+
+
+TIMED_OUT = object()
+"""What Pending.next gives when nothing came within the time it was given."""
+
+Item = TypeVar("Item")
+
+
+class Pending(Generic[Item]):
+    """The next item of a stream, waited for at most a while: a read that has not come yet stays pending for the
+    next wait, so that nothing is lost and the call is not cancelled."""
+
+    def __init__(self, items: AsyncIterator[Item]) -> None:
+        self._items = items
+        self._reading: asyncio.Task[tuple[bool, Item | None]] | None = None
+
+    async def _one(self) -> tuple[bool, Item | None]:
+        try:
+            return (True, await self._items.__anext__())
+        except StopAsyncIteration:
+            return (False, None)
+
+    async def next(self, within: float | None) -> Item | object:
+        """The next item; TIMED_OUT when none came within WITHIN seconds; StopAsyncIteration at the end."""
+        if self._reading is None:
+            self._reading = asyncio.ensure_future(self._one())
+        done, _ = await asyncio.wait({self._reading}, timeout=within)
+        if not done:
+            return TIMED_OUT
+        reading, self._reading = self._reading, None
+        more, item = reading.result()
+        if not more:
+            raise StopAsyncIteration
+        return item
+
+    def cancel(self) -> None:
+        if self._reading is not None:
+            self._reading.cancel()
+            self._reading = None
+
+
+def _running() -> asyncio.AbstractEventLoop | None:
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+
+
+def loop() -> object:
+    """The event loop the call runs on: a client's channels serve the loop they were made on alone, and are made again
+    for another (asyncio.run twice, or a test runner's loop for each test)."""
+    return asyncio.get_running_loop()
 
 
 def lock() -> asyncio.Lock:

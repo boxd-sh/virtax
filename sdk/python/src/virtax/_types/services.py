@@ -39,14 +39,18 @@ class HostService:
 @dataclass(frozen=True, slots=True, kw_only=True)
 class GuestService:
     """A gRPC server inside an oci machine; virtax carries its calls between the machine and its host, so it opens
-    no network port of its own."""
+    no network port of its own.
+
+    A word of the API this SDK does not know, as a newer cluster may send, is given as the number it is sent as,
+    in text ("7"); the wire's first value, where the wire names it so, as "unspecified".
+    """
 
     name: ServiceName
     image: ImageName
     """Where its program and its files come from."""
     command: tuple[str, ...]
     """What init runs."""
-    hooks: tuple[Hook, ...]
+    hooks: tuple[Hook | str, ...]
     keeps: str | None
     """A directory inside the machine where the service may keep data. It is on the machine's boot disk, so it is in
     every point of the machine and goes wherever the machine goes."""

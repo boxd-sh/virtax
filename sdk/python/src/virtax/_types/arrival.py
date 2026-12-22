@@ -23,10 +23,14 @@ class Arrived:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class CalledOff:
-    """What was asked was called off: the machine is where it was, and the cluster says why in its own words."""
+    """What was asked was called off: the machine is where it was, and the cluster says why in its own words.
+
+    A word of the API this SDK does not know, as a newer cluster may send, is given as the number it is sent as,
+    in text ("7"); the wire's first value, where the wire names it so, as "unspecified".
+    """
 
     machine: Placed
-    doing: Doing
+    doing: Doing | str
     why: str
 
 

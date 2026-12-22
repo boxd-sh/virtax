@@ -38,7 +38,11 @@ Rejection = Literal[
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class License:
-    """What a license names, read from its text and believed only once the text's signature holds."""
+    """What a license names, read from its text and believed only once the text's signature holds.
+
+    A word of the API this SDK does not know, as a newer cluster may send, is given as the number it is sent as,
+    in text ("7"); the wire's first value, where the wire names it so, as "unspecified".
+    """
 
     id: LicenseId
     licensee: str
@@ -48,10 +52,10 @@ class License:
     """The last instant the license stands as it was issued: it has expired from the instant after."""
     grace: int
     """For how many days after it expires the license still stands as before; none when 0, and never more than 30."""
-    terms: Terms | None
+    terms: Terms | str | None
     cluster: ClusterId | None
     """The one cluster the license is for, when boxd bound it to one; it is for any cluster when not there."""
-    features: tuple[Feature, ...]
+    features: tuple[Feature | str, ...]
     """The features it names that this build knows."""
 
 
@@ -64,18 +68,26 @@ class LicenseNone:
 class LicenseHeld:
     """A license is installed and its text holds: valid, when it expires in more than 30 days; expiring-soon, when
     within 30 days (a license issued for 30 days or fewer is so from its first day); grace, when it has expired and its
-    days of grace have not passed; expired, when they have."""
+    days of grace have not passed; expired, when they have.
 
-    state: Literal["valid", "expiring-soon", "grace", "expired"]
+    A word of the API this SDK does not know, as a newer cluster may send, is given as the number it is sent as,
+    in text ("7"); the wire's first value, where the wire names it so, as "unspecified".
+    """
+
+    state: Literal["valid", "expiring-soon", "grace", "expired"] | str
     license: License
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class LicenseRejected:
     """A license is installed, and the build of the node that answers does not take its text. Nothing the text names
-    is believed then."""
+    is believed then.
 
-    why: Rejection
+    A word of the API this SDK does not know, as a newer cluster may send, is given as the number it is sent as,
+    in text ("7"); the wire's first value, where the wire names it so, as "unspecified".
+    """
+
+    why: Rejection | str
 
 
 Licensed = LicenseNone | LicenseHeld | LicenseRejected

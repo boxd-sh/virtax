@@ -41,14 +41,18 @@ CertificateSource = FromSecrets | FromIssuer
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Certificate:
-    """What an ingress node shows for a host's name when it ends TLS; never its key."""
+    """What an ingress node shows for a host's name when it ends TLS; never its key.
+
+    A word of the API this SDK does not know, as a newer cluster may send, is given as the number it is sent as,
+    in text ("7"); the wire's first value, where the wire names it so, as "unspecified".
+    """
 
     id: CertificateId
     hostnames: tuple[HostName, ...]
     """The names in DNS it covers; it covers a host when it has the host's name in DNS, or a wildcard that covers
     it."""
     source: CertificateSource = field(metadata={"oneof": "source"})
-    state: CertificateState
+    state: CertificateState | str
     why: str | None
     """Why it failed, in the authority's words where it gave any."""
     expires: datetime | None

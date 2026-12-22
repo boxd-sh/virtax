@@ -1046,7 +1046,9 @@ def a_machine() -> None:
         nosuch = "nightly-no-such-service"
         refused("machine.add_service", lambda: c.machine.add_service(mid, virtax.UsesService(service=nosuch)))
         refused("inside.services", lambda: c.inside.services(mid, [virtax.UsesService(service=nosuch, config={})]))
-        refused("machine.remove_service", lambda: c.machine.remove_service(mid, nosuch))
+        # Neither the SDK nor control refuses a service the machine does not have: its services are as they were.
+        step("machine.remove_service", lambda: c.machine.remove_service(mid, nosuch),
+             lambda m: "used" if nosuch in services_of(m) else None)
 
     # A call of a guest service the machine does not have, by a method of the right form: NoSuchService.
     def call_no_such() -> bytes:

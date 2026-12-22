@@ -48,7 +48,11 @@ class Disk:
     """A disk.
 
     A machine's flush of it is answered as soon as the storage server on its worker has the write, in memory, and the
-    worker pushes it to the pool in the background."""
+    worker pushes it to the pool in the background.
+
+    A word of the API this SDK does not know, as a newer cluster may send, is given as the number it is sent as,
+    in text ("7"); the wire's first value, where the wire names it so, as "unspecified".
+    """
 
     id: DiskId
     size: int
@@ -79,7 +83,7 @@ class Disk:
     """Why what the disk holds cannot be vouched for: a layer it shares was told whole naming a place in the pool that
     another layer holds, so what that layer wrote there may be another layer's. Such a disk is not copied and no machine
     is started from it (DiskInDoubt). From rules 5."""
-    architecture: Architecture | None
+    architecture: Architecture | str | None
     """For a disk made from an OCI image: the architecture of the image's variant it was made of, and so of the
     programs it holds; kept with every copy of it. A disk made empty or from a URL has none. From rules 8."""
     pinned: Pinned | None

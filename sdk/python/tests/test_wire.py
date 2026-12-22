@@ -147,3 +147,20 @@ def test_nothing_is_called_until_the_first_call() -> None:
         virtax.Client(at)
         virtax.AsyncClient(at)
         assert fake.calls == []
+
+
+def test_one_asyncio_client_serves_one_event_loop_after_another() -> None:
+    with serving() as (fake, at):
+        fake.answer(GET, _disk())
+        client = virtax.AsyncClient(at)
+
+        async def get() -> str:
+            return (await client.disk.get("dsk_1")).id
+
+        assert asyncio.run(get()) == "dsk_1"
+        assert asyncio.run(get()) == "dsk_1"
+
+        async def close() -> None:
+            await client.aclose()
+
+        asyncio.run(close())

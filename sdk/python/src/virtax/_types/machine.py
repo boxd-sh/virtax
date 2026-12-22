@@ -104,11 +104,15 @@ class MostGiven:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Rule:
-    """Judges what a machine sends to the outside, by where it goes."""
+    """Judges what a machine sends to the outside, by where it goes.
 
-    action: Literal["allow", "deny"]
+    A word of the API this SDK does not know, as a newer cluster may send, is given as the number it is sent as,
+    in text ("7"); the wire's first value, where the wire names it so, as "unspecified".
+    """
+
+    action: Literal["allow", "deny"] | str
     to: AddressBlock | str
-    protocol: Literal["tcp", "udp", "icmp"] | None = None
+    protocol: Literal["tcp", "udp", "icmp"] | str | None = None
     ports: tuple[int | PortRange, ...] = ()
     """Every port unless given."""
 
@@ -152,48 +156,64 @@ Device = BlockDevice | NetDevice
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Shape:
-    """What a machine is made of."""
+    """What a machine is made of.
+
+    A word of the API this SDK does not know, as a newer cluster may send, is given as the number it is sent as,
+    in text ("7"); the wire's first value, where the wire names it so, as "unspecified".
+    """
 
     cpus: int
     memory: int
     """In bytes."""
     most: Most | None
     """The most it may be grown to while it runs."""
-    kind: Kind
+    kind: Kind | str
     devices: tuple[Device, ...]
     """Every device, each with a name of its own, the boot disk among them."""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Needs:
-    """What a machine needs of the worker it runs on, key by key."""
+    """What a machine needs of the worker it runs on, key by key.
 
-    architecture: Architecture
+    A word of the API this SDK does not know, as a newer cluster may send, is given as the number it is sent as,
+    in text ("7"); the wire's first value, where the wire names it so, as "unspecified".
+    """
+
+    architecture: Architecture | str
     """The architecture of what the machine is made from: an oci machine's is its boot disk's, an efi machine's is said
     outright when it is made; a machine made from a point needs what the point's machine needed. Fixed when the machine
     is made, never changed."""
-    interrupt_controller: InterruptController | None
+    interrupt_controller: InterruptController | str | None
     """For an arm64 machine, the interrupt controller it has, fixed when it is made; not there for an x86-64 machine,
     which needs none."""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ArchitectureLacking:
-    """A worker of another architecture than the machine needs."""
+    """A worker of another architecture than the machine needs.
+
+    A word of the API this SDK does not know, as a newer cluster may send, is given as the number it is sent as,
+    in text ("7"); the wire's first value, where the wire names it so, as "unspecified".
+    """
 
     wire: ClassVar[str] = "architecture"
-    has: Architecture
-    needs: Architecture
+    has: Architecture | str
+    needs: Architecture | str
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Has:
     """What a worker has of what a machine can need, key by key, in the shape of Needs: what the worker says of itself
-    with its usage."""
+    with its usage.
 
-    architecture: Architecture
+    A word of the API this SDK does not know, as a newer cluster may send, is given as the number it is sent as,
+    in text ("7"); the wire's first value, where the wire names it so, as "unspecified".
+    """
+
+    architecture: Architecture | str
     """The architecture of the worker's host, as the worker's program was built for and runs on."""
-    interrupt_controllers: tuple[InterruptController, ...]
+    interrupt_controllers: tuple[InterruptController | str, ...]
     """For an arm64 worker, every interrupt controller its host's KVM gives a machine, as the worker finds it when it
     starts: gic-v3 when it gives a GICv3 with its ITS, gic-v2 when it gives a GICv2, and both when it gives both. None
     for an x86-64 worker, which says nothing of it."""
@@ -201,11 +221,15 @@ class Has:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class InterruptControllerLacking:
-    """A worker that gives none of the interrupt controller the machine needs."""
+    """A worker that gives none of the interrupt controller the machine needs.
+
+    A word of the API this SDK does not know, as a newer cluster may send, is given as the number it is sent as,
+    in text ("7"); the wire's first value, where the wire names it so, as "unspecified".
+    """
 
     wire: ClassVar[str] = "interrupt_controller"
-    has: tuple[InterruptController, ...]
-    needs: InterruptController
+    has: tuple[InterruptController | str, ...]
+    needs: InterruptController | str
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -240,7 +264,11 @@ class UsesService:
 @dataclass(frozen=True, slots=True, kw_only=True)
 class MachineInside:
     """What an oci machine runs and is given; whatever was left out comes from its boot disk's image. A secret shows as
-    the reference to it, never as its value."""
+    the reference to it, never as its value.
+
+    A word of the API this SDK does not know, as a newer cluster may send, is given as the number it is sent as,
+    in text ("7"); the wire's first value, where the wire names it so, as "unspecified".
+    """
 
     command: tuple[str, ...]
     """In place of what the image says to run first."""
@@ -251,7 +279,7 @@ class MachineInside:
     """The user the command runs as, by name or number; else the user the image names, and root when neither does."""
     stop_signal: str | None
     """The signal that asks the command to end when the machine is stopped, by its name, such as TERM or RTMIN+3."""
-    when_it_ends: Literal["stop", "restart", "restart-on-failure"] | None
+    when_it_ends: Literal["stop", "restart", "restart-on-failure"] | str | None
     """What happens when the command ends: the machine stops, unless said; or init starts the command again in the
     same machine, always or only when it failed."""
     env: dict[str, str | SecretRef]
@@ -291,9 +319,13 @@ class Arriving:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class LastCalledOff:
-    """The last move, hibernation or start of a machine that was called off, why, and when."""
+    """The last move, hibernation or start of a machine that was called off, why, and when.
 
-    doing: Literal["move", "hibernation", "start"]
+    A word of the API this SDK does not know, as a newer cluster may send, is given as the number it is sent as,
+    in text ("7"); the wire's first value, where the wire names it so, as "unspecified".
+    """
+
+    doing: Literal["move", "hibernation", "start"] | str
     why: str
     at: datetime
 
@@ -301,7 +333,11 @@ class LastCalledOff:
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Placed:
     """A machine as the cluster knows it: what it is made of, the worker it is on, what it is doing, and what it has
-    been asked to be doing."""
+    been asked to be doing.
+
+    A word of the API this SDK does not know, as a newer cluster may send, is given as the number it is sent as,
+    in text ("7"); the wire's first value, where the wire names it so, as "unspecified".
+    """
 
     id: MachineId
     needs: Needs
@@ -336,8 +372,8 @@ class Placed:
     from_: PointId | None
     """The point the machine carries on from when it next starts: the one it was made from until it has started once,
     and its own while it is hibernated."""
-    phase: Phase
-    wanted: Phase
+    phase: Phase | str
+    wanted: Phase | str
     name: str | None
     """What a person calls the thing. Any number of things can have the same name: only the id tells them apart."""
     labels: dict[str, str]
@@ -348,10 +384,14 @@ class Placed:
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Wanted:
     """What is wanted of a machine from now on: a call such as start changes it at once, and the machine's worker then
-    brings its phase to it."""
+    brings its phase to it.
+
+    A word of the API this SDK does not know, as a newer cluster may send, is given as the number it is sent as,
+    in text ("7"); the wire's first value, where the wire names it so, as "unspecified".
+    """
 
     machine: MachineId
-    wanted: Phase
+    wanted: Phase | str
     gently: timedelta | None = field(metadata={"unit": "seconds"})
     """With a stop that is not forced: how long a running machine is given to shut down by itself before it is
     ended."""
@@ -359,12 +399,16 @@ class Wanted:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class MoveProgress:
-    """How a move is going, as the worker the machine is leaving tells it."""
+    """How a move is going, as the worker the machine is leaving tells it.
+
+    A word of the API this SDK does not know, as a newer cluster may send, is given as the number it is sent as,
+    in text ("7"); the wire's first value, where the wire names it so, as "unspecified".
+    """
 
     machine: MachineId
     from_: NodeName
     to: NodeName
-    step: Literal["preparing", "copying-memory", "switching-over", "done", "failed"]
+    step: Literal["preparing", "copying-memory", "switching-over", "done", "failed"] | str
     round: int | None
     """Which round of its memory has just been sent, from 0."""
     remaining: int | None
@@ -379,11 +423,15 @@ class MoveProgress:
 @dataclass(frozen=True, slots=True, kw_only=True)
 class FromOci:
     """An oci machine, booted from its boot disk, which holds an OCI image's files; the machine is of its boot disk's
-    architecture."""
+    architecture.
+
+    A word of the API this SDK does not know, as a newer cluster may send, is given as the number it is sent as,
+    in text ("7"); the wire's first value, where the wire names it so, as "unspecified".
+    """
 
     disk: Disk | DiskId | str
     """The boot disk."""
-    interrupt_controller: InterruptController | None = None
+    interrupt_controller: InterruptController | str | None = None
     """For an arm64 machine: its interrupt controller, for life; when not said, what the cluster chooses. Refused for an
     x86-64 machine (NoInterruptControllerThere), and a gic-v2 for more than 8 processors (GicV2Processors)."""
     says: ImageSays | None = None
@@ -392,11 +440,15 @@ class FromOci:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class FromEfi:
-    """An efi machine, started through firmware from a boot disk that brings its own system."""
+    """An efi machine, started through firmware from a boot disk that brings its own system.
+
+    A word of the API this SDK does not know, as a newer cluster may send, is given as the number it is sent as,
+    in text ("7"); the wire's first value, where the wire names it so, as "unspecified".
+    """
 
     disk: Disk | DiskId | str
     """The boot disk."""
-    architecture: Architecture | None = None
+    architecture: Architecture | str | None = None
     """The architecture of the system on the disk, said outright, since a disk that brings its own system does not say
     it; when not given, the cluster's default."""
 
@@ -476,9 +528,9 @@ def _rule_of(message: model_pb2.Rule) -> Rule:
         else:
             ports.append(port.port)
     return Rule(
-        action=word(_enum(message, "action"), message.action),  # type: ignore[arg-type]
+        action=word(_enum(message, "action"), message.action),
         to=AddressBlock(message.to),
-        protocol=word(_enum(message, "protocol"), message.protocol) if message.HasField("protocol") else None,  # type: ignore[arg-type]
+        protocol=word(_enum(message, "protocol"), message.protocol) if message.HasField("protocol") else None,
         ports=tuple(ports),
     )
 
@@ -502,7 +554,7 @@ def shape_of(message: model_pb2.Shape) -> Shape:
         cpus=message.cpus,
         memory=message.memory,
         most=decode(Most, message.most) if message.HasField("most") else None,
-        kind=word(_enum(message, "kind"), message.kind),  # type: ignore[arg-type]
+        kind=word(_enum(message, "kind"), message.kind),
         devices=tuple(device_of(device) for device in message.devices),
     )
 
@@ -530,7 +582,7 @@ def inside_of(message: model_pb2.Inside) -> MachineInside:
         workdir=_said(run, "workdir"),
         user=_said(run, "user"),
         stop_signal=_said(run, "stop_signal"),
-        when_it_ends=word(_enum(run, "when_it_ends"), run.when_it_ends) if run.HasField("when_it_ends") else None,  # type: ignore[arg-type]
+        when_it_ends=word(_enum(run, "when_it_ends"), run.when_it_ends) if run.HasField("when_it_ends") else None,
         env=env,
         env_from=tuple(StoreId(store) for store in environment.env_from),
         files=tuple(
@@ -574,8 +626,8 @@ def placed_of(message: cluster_pb2.Placed) -> Placed:
         arriving=decode(Arriving, message.arriving) if message.HasField("arriving") else None,
         called_off=decode(LastCalledOff, message.called_off) if message.HasField("called_off") else None,
         from_=PointId(getattr(message, "from")) if message.HasField("from") else None,
-        phase=word(_enum(message, "phase"), message.phase),  # type: ignore[arg-type]
-        wanted=word(_enum(message, "wanted"), message.wanted),  # type: ignore[arg-type]
+        phase=word(_enum(message, "phase"), message.phase),
+        wanted=word(_enum(message, "wanted"), message.wanted),
         name=message.name or None,
         labels=dict(message.labels),
         tags=tuple(message.tags),
@@ -612,11 +664,11 @@ def _rule_into(message: model_pb2.Rule, rule: object, at: str) -> None:
     if not isinstance(rule, Rule):
         raise TypeError(f"{at} must be a Rule, not {rule!r}")
     action = number(_enum(message, "action"), _given.text(f"{at}.action", rule.action), f"{at}.action")
-    message.action = action  # type: ignore[assignment]
+    setattr(message, "action", action)  # noqa: B010
     message.to = _given.text(f"{at}.to", rule.to)
     if rule.protocol is not None:
         protocol = number(_enum(message, "protocol"), _given.text(f"{at}.protocol", rule.protocol), f"{at}.protocol")
-        message.protocol = protocol  # type: ignore[assignment]
+        setattr(message, "protocol", protocol)  # noqa: B010
     if isinstance(rule.ports, (str, bytes)) or not isinstance(rule.ports, (list, tuple)):
         raise TypeError(f"{at}.ports must be a list, not {rule.ports!r}")
     for index, port in enumerate(rule.ports):
@@ -680,7 +732,7 @@ def inside_into(
         run.stop_signal = _given.text("stop_signal", stop_signal)
     if when_it_ends is not None:
         ends = number(_enum(run, "when_it_ends"), _given.text("when_it_ends", when_it_ends), "when_it_ends")
-        run.when_it_ends = ends  # type: ignore[assignment]
+        setattr(run, "when_it_ends", ends)  # noqa: B010
     environment = message.environment
     if env is not None:
         if not isinstance(env, Mapping):

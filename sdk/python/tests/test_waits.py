@@ -11,10 +11,10 @@ import grpc
 import pytest
 
 import virtax
-from virtax._async import _waits as asyncio_waits
+from virtax._async import _following as asyncio_following
 from virtax._proto.virtax.cluster import cluster_pb2 as cluster_model
 from virtax._proto.virtax.machine import machine_pb2 as machine_model
-from virtax._sync import _waits as blocking_waits
+from virtax._sync import _following as blocking_following
 
 from .fake import serving
 
@@ -109,7 +109,7 @@ def test_the_asyncio_client_waits_too(control: str) -> None:
 
 
 def test_a_wait_whose_events_do_not_start_asks_for_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(blocking_waits, "STARTED_WITHIN", 0.3)
+    monkeypatch.setattr(blocking_following, "STARTED_WITHIN", 0.3)
     with serving() as (fake, at), virtax.Client(at) as client:
 
         def never(request: bytes, context: grpc.ServicerContext) -> list[object]:
@@ -121,7 +121,7 @@ def test_a_wait_whose_events_do_not_start_asks_for_nothing(monkeypatch: pytest.M
             client.machine.start("mch_1", wait=True)
         assert isinstance(raised.value.failure, virtax.TimedOut)
         assert fake.called("virtax.control.machine.Machine/Start") == []
-    assert asyncio_waits.STARTED_WITHIN == 10.0
+    assert asyncio_following.STARTED_WITHIN == 10.0
 
 
 def test_the_events_are_followed_before_anything_is_asked() -> None:
@@ -191,3 +191,52 @@ def test_a_move_called_off_ends_with_the_workers_words_once_it_is_known_to_be_th
         arrival = client.machine.move("mch_1", to="worker-2", wait=True)
         assert isinstance(arrival, virtax.CalledOff)
         assert arrival.doing == "move" and arrival.why == "worker-2 did not take the machine in time"
+
+
+def _stopped_then_running() -> tuple[cluster_model.Placed, cluster_model.Placed]:
+    stopped = _placed(on="worker-1")
+    stopped.phase = machine_model.PHASE_STOPPED
+    return stopped, _placed(on="worker-1")
+
+
+def test_a_wait_reads_the_machine_every_three_seconds_beside_its_events() -> None:
+    with serving() as (fake, at), virtax.Client(at) as client:
+
+        def quiet(request: bytes, context: grpc.ServicerContext) -> list[object]:
+            context.send_initial_metadata(())
+            time.sleep(8)
+            return []
+
+        fake.answer("virtax.control.cluster.Cluster/Events", quiet)
+        fake.answer(
+            "virtax.control.machine.Machine/Start",
+            cluster_model.Wanted(machine="mch_1", wanted=machine_model.PHASE_RUNNING),
+        )
+        fake.answer("virtax.control.machine.Machine/Get", *_stopped_then_running())
+        started = time.monotonic()
+        arrival = client.machine.start("mch_1", wait=True)
+        took = time.monotonic() - started
+        assert isinstance(arrival, virtax.Arrived) and arrival.machine.phase == "running"
+        assert 2.5 < took < 6, took
+
+
+def test_a_wait_whose_events_cannot_be_followed_again_goes_on_by_reading() -> None:
+    from .fake import Failing
+
+    with serving() as (fake, at), virtax.Client(at) as client:
+
+        def ended(request: bytes, context: grpc.ServicerContext) -> list[object]:
+            context.send_initial_metadata(())
+            return []
+
+        refused = Failing(grpc.StatusCode.FAILED_PRECONDITION, "not now", name="virtax.machine.NotNow")
+        fake.answer("virtax.control.cluster.Cluster/Events", ended, refused)
+        fake.answer(
+            "virtax.control.machine.Machine/Start",
+            cluster_model.Wanted(machine="mch_1", wanted=machine_model.PHASE_RUNNING),
+        )
+        stopped, running = _stopped_then_running()
+        fake.answer("virtax.control.machine.Machine/Get", stopped, stopped, running)
+        arrival = client.machine.start("mch_1", wait=True)
+        assert isinstance(arrival, virtax.Arrived) and arrival.machine.phase == "running"
+        assert len(fake.called("virtax.control.cluster.Cluster/Events")) >= 2

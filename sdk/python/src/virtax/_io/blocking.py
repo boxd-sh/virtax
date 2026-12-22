@@ -83,6 +83,9 @@ class Channel:
         call = self._channel.stream_stream(path, request_serializer=serialize, response_deserializer=deserialize)
         return Duplex(lambda requests: call(requests, metadata=metadata))
 
+    def abandon(self) -> None:
+        self.close()
+
     def close(self) -> None:
         # gRPC polls a channel's state on a thread of its own for up to 0.2 s after the last wait for it to be ready,
         # and a channel closed under it says so on that thread: the close waits for it to have stopped, a moment.
@@ -157,6 +160,52 @@ def _started(call: object, within: float | None) -> bool:
     if future.done() and answered.code() != grpc.StatusCode.OK:
         raise cast(grpc.RpcError, call)
     return True
+
+
+TIMED_OUT = object()
+
+Item = TypeVar("Item")
+
+
+class Pending(Generic[Item]):
+    """The next item of a stream, waited for at most a while: a thread of its own reads the stream, and an item that
+    has not come yet is there for the next wait."""
+
+    def __init__(self, items: Iterator[Item]) -> None:
+        self._items = items
+        self._read: queue.Queue[tuple[bool, Item | None] | BaseException] = queue.Queue()
+        self._reader: threading.Thread | None = None
+
+    def _reading(self) -> None:
+        try:
+            for item in self._items:
+                self._read.put((True, item))
+            self._read.put((False, None))
+        except BaseException as failed:
+            self._read.put(failed)
+
+    def next(self, within: float | None) -> Item | object:
+        if self._reader is None:
+            self._reader = threading.Thread(target=self._reading, daemon=True)
+            self._reader.start()
+        try:
+            got = self._read.get(timeout=within)
+        except queue.Empty:
+            return TIMED_OUT
+        if isinstance(got, BaseException):
+            raise got
+        more, item = got
+        if not more:
+            raise StopIteration
+        return item
+
+    def cancel(self) -> None:
+        return None
+
+
+def loop() -> object:
+    """None: a blocking client's channels serve every call, from any thread."""
+    return None
 
 
 def lock() -> threading.Lock:

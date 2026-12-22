@@ -98,7 +98,11 @@ class EndpointSeen:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Control:
-    """A control node: votes on changes and is the only kind that writes them; the leader is always one of these."""
+    """A control node: votes on changes and is the only kind that writes them; the leader is always one of these.
+
+    A word of the API this SDK does not know, as a newer cluster may send, is given as the number it is sent as,
+    in text ("7"); the wire's first value, where the wire names it so, as "unspecified".
+    """
 
     kind: ClassVar[str] = "control"
     name: NodeName
@@ -112,7 +116,7 @@ class Control:
     """How many processors the node's host has, once the node has said."""
     memory_total: int | None
     """How much memory the node's host has, in bytes, once the node has said."""
-    architecture: Architecture | None
+    architecture: Architecture | str | None
     """The architecture of the node's host, as the node last said; not there before rules 8, nor for a node that has
     not said."""
     held: str | None
@@ -121,7 +125,11 @@ class Control:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Worker:
-    """A worker that is a member: runs the machines."""
+    """A worker that is a member: runs the machines.
+
+    A word of the API this SDK does not know, as a newer cluster may send, is given as the number it is sent as,
+    in text ("7"); the wire's first value, where the wire names it so, as "unspecified".
+    """
 
     kind: ClassVar[str] = "worker"
     name: NodeName
@@ -164,9 +172,9 @@ class Worker:
     has: Has | None
     """What the worker has of what a machine can need, its architecture first, as the worker last said. From rules 8;
     a worker that has not said is x86-64."""
-    membership: Membership
-    placement: Placement
-    health: Health
+    membership: Membership | str
+    placement: Placement | str
+    health: Health | str
     build: Build | None
     """The build the node runs, as it last said with what it sends the control nodes."""
     applies: Applies | None
@@ -179,7 +187,11 @@ class Worker:
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Ingress:
     """An ingress node that is a member: where the outside reaches virtax. It is serving for as long as it is a member:
-    only a worker drains."""
+    only a worker drains.
+
+    A word of the API this SDK does not know, as a newer cluster may send, is given as the number it is sent as,
+    in text ("7"); the wire's first value, where the wire names it so, as "unspecified".
+    """
 
     kind: ClassVar[str] = "ingress"
     name: NodeName
@@ -189,11 +201,11 @@ class Ingress:
     """How many processors the node's host has, once the node has said."""
     memory_total: int | None
     """How much memory the node's host has, once the node has said."""
-    architecture: Architecture | None
+    architecture: Architecture | str | None
     """The architecture of the node's host, as the node last said; not there before rules 8, nor for a node that has
     not said."""
-    membership: Literal["serving"]
-    health: Health
+    membership: Literal["serving"] | str
+    health: Health | str
     build: Build | None
     """The build the node runs, as it last said with what it sends the control nodes."""
     applies: Applies | None
@@ -219,7 +231,7 @@ class Learner:
     """Where the control nodes can reach the node: a host name or an IP address, with no port."""
 
 
-def _architecture(message: Any) -> Architecture | None:
+def _architecture(message: Any) -> Architecture | str | None:
     if not message.HasField("has"):
         return None
     return decode(Has, message.has).architecture
@@ -329,7 +341,10 @@ class PoolAnswer:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ArchitectureTotals:
-    architecture: Architecture
+    """A word of the API this SDK does not know, as a newer cluster may send, is given as the number it is sent
+    as, in text ("7"); the wire's first value, where the wire names it so, as "unspecified"."""
+
+    architecture: Architecture | str
     workers: int
     machines: int
     """The machines of that architecture, in any phase."""
@@ -382,10 +397,13 @@ class MachineRemoved(_Happened):
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class MachinePhase(_Happened):
+    """A word of the API this SDK does not know, as a newer cluster may send, is given as the number it is sent
+    as, in text ("7"); the wire's first value, where the wire names it so, as "unspecified"."""
+
     wire: ClassVar[str] = "machine_phase"
     machine: MachineId
-    from_: Phase
-    to: Phase
+    from_: Phase | str
+    to: Phase | str
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -399,11 +417,15 @@ class MachineMoved(_Happened):
 @dataclass(frozen=True, slots=True, kw_only=True)
 class MachineCalledOff(_Happened):
     """A move, a hibernation or a start of a machine was called off: the machine is where it was and as it was, and
-    the reason in plain words, the worker's for a move or a hibernation and the cluster's for a start."""
+    the reason in plain words, the worker's for a move or a hibernation and the cluster's for a start.
+
+    A word of the API this SDK does not know, as a newer cluster may send, is given as the number it is sent as,
+    in text ("7"); the wire's first value, where the wire names it so, as "unspecified".
+    """
 
     wire: ClassVar[str] = "machine_called_off"
     machine: MachineId
-    doing: Literal["move", "hibernation", "start"]
+    doing: Literal["move", "hibernation", "start"] | str
     why: str
 
 
@@ -482,23 +504,32 @@ class NodeLeft(_Happened):
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class NodeMembership(_Happened):
+    """A word of the API this SDK does not know, as a newer cluster may send, is given as the number it is sent
+    as, in text ("7"); the wire's first value, where the wire names it so, as "unspecified"."""
+
     wire: ClassVar[str] = "node_membership"
     node: NodeName
-    to: Membership
+    to: Membership | str
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class NodeHealth(_Happened):
+    """A word of the API this SDK does not know, as a newer cluster may send, is given as the number it is sent
+    as, in text ("7"); the wire's first value, where the wire names it so, as "unspecified"."""
+
     wire: ClassVar[str] = "node_health"
     node: NodeName
-    to: Health
+    to: Health | str
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class NodePlacement(_Happened):
+    """A word of the API this SDK does not know, as a newer cluster may send, is given as the number it is sent
+    as, in text ("7"); the wire's first value, where the wire names it so, as "unspecified"."""
+
     wire: ClassVar[str] = "node_placement"
     node: NodeName
-    to: Placement
+    to: Placement | str
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -510,23 +541,30 @@ class LeaderElected(_Happened):
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Changed(_Happened):
     """A thing was made, changed or removed in a way no other event says; a reader that shows the thing gets it
-    again."""
+    again.
+
+    A word of the API this SDK does not know, as a newer cluster may send, is given as the number it is sent as,
+    in text ("7"); the wire's first value, where the wire names it so, as "unspecified".
+    """
 
     wire: ClassVar[str] = "changed"
-    of: Literal[
-        "machine",
-        "disk",
-        "point",
-        "network",
-        "port",
-        "gateway",
-        "host",
-        "zone",
-        "certificate",
-        "store",
-        "node",
-        "credential",
-    ]
+    of: (
+        Literal[
+            "machine",
+            "disk",
+            "point",
+            "network",
+            "port",
+            "gateway",
+            "host",
+            "zone",
+            "certificate",
+            "store",
+            "node",
+            "credential",
+        ]
+        | str
+    )
     id: str
     gone: bool
 
