@@ -951,6 +951,8 @@ struct Held {
     /// The vmm refuses to plug or unplug while its machine runs, as an arm64
     /// vmm does (NoPlugThere).
     refuses_plugs: bool,
+    /// Init refuses every begin for now (FailedPrecondition), in these words.
+    refuses_begin: Option<String>,
     /// The vmm answers an unplug NotGivenUp and its machine lets the device
     /// go late, as an arm64 machine whose guest is slow to let go: the device
     /// is gone, and a later unplug of it finds no such device.
@@ -1787,6 +1789,10 @@ impl Vmm for FakeVmm {
             .ok_or_else(|| Status::invalid_argument("init is asked nothing it knows"))?;
         let begun = init::BeginRequest::decode(said.bytes.as_slice())
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        let refused = self.0.lock().unwrap().refuses_begin.clone();
+        if let Some(words) = refused {
+            return Err(Status::failed_precondition(words));
+        }
         let answer = init::BeginAnswer {
             began: begun.machine.clone(),
             unset: Vec::new(),
