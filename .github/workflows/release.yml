@@ -17,8 +17,11 @@
 # - only its publish job, on main, attests, tags and makes a GitHub release,
 #   and only for a version N.N.N that has been released nowhere before;
 # - only its registries job, after publish, for that same version N.N.N,
-#   publishes the SDKs to crates.io and npm, by trusted publishing alone,
-#   with no stored token;
+#   publishes the SDKs to crates.io, npm and PyPI, by trusted publishing
+#   alone, with no stored token; and only its python-for job, on main, run
+#   alone (input python_for) for a release already published without a
+#   Python package, publishes that package to PyPI, the same way, changing
+#   nothing of the release;
 # - nothing a run off main can write is read by a release's build: a run on
 #   main, and a preview, mounts no sticky disk and restores no cache, and
 #   builds from nothing.
@@ -54,6 +57,11 @@ on:
         required: false
         type: boolean
         default: false
+      python_for:
+        description: Only the Python package, to PyPI, for this release that is already published without one (X.Y.Z); nothing else runs
+        required: false
+        type: string
+        default: ""
 
 concurrency:
   group: release-main
@@ -62,7 +70,11 @@ concurrency:
 permissions: {}
 
 jobs:
+  # Every job of a release follows this one, directly or through another: with
+  # python_for given it is skipped, and so is each of them (none runs whatever
+  # its needs did); with python_for empty it runs as it always has.
   version:
+    if: inputs.python_for == ''
     runs-on: blacksmith-4vcpu-ubuntu-2404
     permissions:
       contents: read
@@ -930,3 +942,54 @@ jobs:
             echo "### PyPI: skipped"
             echo "The repository variable PYPI_PUBLISH is not on. On pypi.org, project virtax, Publishing, add a trusted publisher (GitHub: owner boxd-sh, repository virtax, workflow release.yml, environment release), then set PYPI_PUBLISH to on. To publish by hand, from the release's wheel and sdist in the bucket: \`uv publish\` of both."
           } | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # Alone, with python_for: the Python package of a release published before the
+  # Python SDK, which its own registries job could not send (the release's files
+  # in the bucket hold none). Built from the run's commit on main, which must
+  # speak the very control API the release's tag speaks, tested, and published
+  # to PyPI by its own action and trusted publishing, as the registries job
+  # does: no token. Nothing of the release changes: not its files in the bucket,
+  # its sums, its manifest or its GitHub release. Refused off main, for a version
+  # that is not X.Y.Z, for one that is no published release, and for one PyPI
+  # has already (release/python-for).
+  python-for:
+    if: inputs.python_for != ''
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Refuse what is not a published release that PyPI lacks
+        env:
+          VERSION: ${{ inputs.python_for }}
+        run: release/python-for check "$VERSION"
+
+      - name: Install uv, bun and the oldest Python, as setup pins them
+        run: release/python-for tools
+
+      - name: Refuse a commit that does not speak the release's control API
+        env:
+          VERSION: ${{ inputs.python_for }}
+        run: release/python-for same "$VERSION"
+
+      - name: Build the wheel and the sdist, once the package's tests pass
+        env:
+          VERSION: ${{ inputs.python_for }}
+        run: release/python-for build "$VERSION" dist/pypi
+
+      - name: Publish the Python package
+        if: vars.PYPI_PUBLISH == 'on'
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist/pypi
+
+      - name: Say that PyPI is not published to
+        if: vars.PYPI_PUBLISH != 'on'
+        run: |
+          echo "### PyPI: skipped: the repository variable PYPI_PUBLISH is not on" | tee -a "$GITHUB_STEP_SUMMARY"

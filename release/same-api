@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+# Whether two trees of the repository describe the same control API: its .proto files (every file of
+# control/api/proto/virtax/control, virtax/not_given.proto, and every file they import, from control/api/proto,
+# machine/proto and cluster/proto) compiled by protoc into descriptor sets, and every service, method, message,
+# field, number, type, label, oneof and enum value of both listed with each name resolved as protoc resolves it, so
+# that a name written in full or not is the same. It exits 0 and says so when they are the same, and 1 naming every
+# difference when they are not. A service whose method names a message as one of its methods is also named (Totals
+# returns Totals) is read as the other compilers read it, the message, by naming the message in full in a scratch copy
+# before protoc reads it, as the repository's own files have it since; so the tree of a release from before that and
+# this one compare as the API they are. Run with a Python that has grpcio-tools (sdk/python's environment):
+#
+#   uv run --frozen --project sdk/python python release/same-api TREE TREE
+#   uv run --frozen --project sdk/python python release/same-api --ref REF     (REF's tree, against this checkout's)
+
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+from google.protobuf import descriptor_pb2
+from grpc_tools import protoc
+
+ROOTS = ("control/api/proto", "machine/proto", "cluster/proto")
+IMPORT = re.compile(r'^import\s+(?:public\s+)?"([^"]+)";', re.M)
+FieldType = descriptor_pb2.FieldDescriptorProto
+
+
+def files(tree: str) -> list[str]:
+    """The control API's .proto files in TREE and every file they import, as protoc names them."""
+    roots = [os.path.join(tree, root) for root in ROOTS]
+
+    def found(name: str) -> str | None:
+        return next((os.path.join(root, name) for root in roots if os.path.isfile(os.path.join(root, name))), None)
+
+    control = os.path.join(roots[0], "virtax", "control")
+    wanted = [f"virtax/control/{name}" for name in sorted(os.listdir(control)) if name.endswith(".proto")]
+    if found("virtax/not_given.proto"):
+        wanted.append("virtax/not_given.proto")
+    seen: set[str] = set()
+    while wanted:
+        name = wanted.pop()
+        if name in seen or name.startswith("google/protobuf/"):
+            continue
+        path = found(name)
+        if path is None:
+            raise SystemExit(f"same-api: {name} is imported but in none of {', '.join(ROOTS)} of {tree}")
+        seen.add(name)
+        with open(path, encoding="utf-8") as f:
+            wanted.extend(IMPORT.findall(f.read()))
+    return sorted(seen)
+
+
+SERVICE = re.compile(r"service\s+\w+\s*\{.*?\n\}", re.S)
+RPC = re.compile(r"(rpc\s+\w+\s*\(\s*(?:stream\s+)?)([\w.]+)(\s*\)\s*returns\s*\(\s*(?:stream\s+)?)([\w.]+)(\s*\))")
+PACKAGE = re.compile(r"^package\s+([\w.]+);", re.M)
+
+
+def qualified(text: str) -> str:
+    """TEXT with a message that a service also names as one of its methods named in full."""
+    package = PACKAGE.search(text)
+    if package is None:
+        return text
+
+    def service(found: re.Match[str]) -> str:
+        methods = set(re.findall(r"rpc\s+(\w+)", found.group(0)))
+
+        def named(name: str) -> str:
+            return f".{package.group(1)}.{name}" if name in methods else name
+
+        return RPC.sub(lambda m: m.group(1) + named(m.group(2)) + m.group(3) + named(m.group(4)) + m.group(5), found.group(0))
+
+    return SERVICE.sub(service, text)
+
+
+def described(tree: str) -> descriptor_pb2.FileDescriptorSet:
+    with tempfile.TemporaryDirectory() as scratch:
+        copy = os.path.join(scratch, "proto")
+        names = files(tree)
+        for name in names:
+            source = next(os.path.join(tree, r, name) for r in ROOTS if os.path.isfile(os.path.join(tree, r, name)))
+            os.makedirs(os.path.dirname(os.path.join(copy, name)), exist_ok=True)
+            with open(source, encoding="utf-8") as f, open(os.path.join(copy, name), "w", encoding="utf-8") as g:
+                g.write(qualified(f.read()))
+        out = os.path.join(scratch, "set.pb")
+        include = os.path.join(os.path.dirname(protoc.__file__), "_proto")
+        args = ["protoc", f"-I{include}", f"-I{copy}", f"--descriptor_set_out={out}", "--include_imports", *names]
+        if protoc.main(args) != 0:
+            raise SystemExit(f"same-api: protoc refuses the .proto files of {tree}")
+        found = descriptor_pb2.FileDescriptorSet()
+        with open(out, "rb") as f:
+            found.ParseFromString(f.read())
+        return found
+
+
+def field(prefix: str, one: FieldType, oneofs: list[str]) -> str:
+    kind = FieldType.Type.Name(one.type)
+    label = FieldType.Label.Name(one.label)
+    named = f" {one.type_name}" if one.type_name else ""
+    oneof = f" in {oneofs[one.oneof_index]}" if one.HasField("oneof_index") and not one.proto3_optional else ""
+    optional = " optional" if one.proto3_optional else ""
+    return f"field {prefix}.{one.name} = {one.number}: {label}{optional} {kind}{named}{oneof}"
+
+
+def message(prefix: str, one: descriptor_pb2.DescriptorProto, said: set[str]) -> None:
+    name = f"{prefix}.{one.name}"
+    said.add(f"message {name}")
+    oneofs = [f"{name}.{o.name}" for o in one.oneof_decl]
+    for o in one.oneof_decl:
+        said.add(f"oneof {name}.{o.name}")
+    for f in one.field:
+        said.add(field(name, f, oneofs))
+    for nested in one.nested_type:
+        if not nested.options.map_entry:
+            message(name, nested, said)
+        else:
+            said.add(f"map entry {name}.{nested.name}: " + ", ".join(field(name, f, []) for f in nested.field))
+    for e in one.enum_type:
+        enum(name, e, said)
+
+
+def enum(prefix: str, one: descriptor_pb2.EnumDescriptorProto, said: set[str]) -> None:
+    name = f"{prefix}.{one.name}"
+    said.add(f"enum {name}")
+    for value in one.value:
+        said.add(f"enum value {name}.{value.name} = {value.number}")
+
+
+def listed(found: descriptor_pb2.FileDescriptorSet) -> set[str]:
+    said: set[str] = set()
+    for file in found.file:
+        if file.package.startswith("google.protobuf"):
+            continue
+        prefix = f".{file.package}" if file.package else ""
+        for one in file.message_type:
+            message(prefix, one, said)
+        for e in file.enum_type:
+            enum(prefix, e, said)
+        for service in file.service:
+            said.add(f"service {prefix}.{service.name}")
+            for m in service.method:
+                streams = ("stream " if m.client_streaming else "", "stream " if m.server_streaming else "")
+                said.add(
+                    f"method {prefix}.{service.name}.{m.name}: ({streams[0]}{m.input_type}) -> {streams[1]}{m.output_type}"
+                )
+    return said
+
+
+def compare(first: str, second: str, names: tuple[str, str]) -> int:
+    one, other = listed(described(first)), listed(described(second))
+    if one == other:
+        print(f"same-api: {names[0]} and {names[1]} describe the same control API ({len(one)} parts)")
+        return 0
+    for line in sorted(one - other):
+        print(f"same-api: only in {names[0]}: {line}", file=sys.stderr)
+    for line in sorted(other - one):
+        print(f"same-api: only in {names[1]}: {line}", file=sys.stderr)
+    return 1
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    here = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+    if len(args) == 2 and args[0] == "--ref":
+        with tempfile.TemporaryDirectory() as scratch:
+            archive = subprocess.run(
+                ["git", "-C", here, "archive", "--format=tar", args[1], *ROOTS], check=True, stdout=subprocess.PIPE
+            ).stdout
+            subprocess.run(["tar", "-xf", "-", "-C", scratch], input=archive, check=True)
+            return compare(scratch, here, (args[1], "this checkout"))
+    if len(args) == 2:
+        return compare(args[0], args[1], (args[0], args[1]))
+    print("usage: release/same-api TREE TREE | --ref REF", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

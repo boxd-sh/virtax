@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# release/python-for's refusals, against a made-up bucket and a made-up PyPI served here: a run off main, a version
+# that is not X.Y.Z, one that is no published release and one PyPI has are refused, each in its words; a published
+# release PyPI lacks passes; a version with no tag in the checkout is refused before anything is compared.
+set -euo pipefail
+
+script="$(cd "$(dirname "$0")" && pwd)/python-for"
+work=$(mktemp -d)
+mkdir -p "$work/served/releases/0.1.18" "$work/served/releases/0.1.17" "$work/served/pypi/virtax/0.1.17"
+echo '{}' >"$work/served/releases/0.1.18/manifest.json"
+echo '{}' >"$work/served/releases/0.1.17/manifest.json"
+echo '{}' >"$work/served/pypi/virtax/0.1.17/json"
+port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+python3 -m http.server --bind 127.0.0.1 --directory "$work/served" "$port" >/dev/null 2>&1 &
+server=$!
+trap 'kill "$server" 2>/dev/null; rm -rf "$work"' EXIT
+for _ in $(seq 50); do
+    curl -fs -o /dev/null "http://127.0.0.1:$port/releases/0.1.18/manifest.json" && break
+    sleep 0.1
+done
+export VIRTAX_RELEASES_URL="http://127.0.0.1:$port" VIRTAX_PYPI_URL="http://127.0.0.1:$port"
+
+refused() { # what is said, the ref, the version, what it must say
+    if GITHUB_REF=$2 "$script" check "$3" >/dev/null 2>"$work/said"; then
+        echo "python-for-test: FAILED: $1, but it passed" >&2
+        exit 1
+    fi
+    grep -qF -- "$4" "$work/said" || { echo "python-for-test: FAILED: $1, not in its words: $(cat "$work/said")" >&2; exit 1; }
+}
+
+refused "a run off main" refs/heads/python-sdk 0.1.18 "published from main alone, not from refs/heads/python-sdk"
+refused "a version that is not X.Y.Z" refs/heads/main 0.1.18-rc.1 "0.1.18-rc.1 is not a release's version, X.Y.Z"
+refused "a version that is no published release" refs/heads/main 0.1.99 "0.1.99 is no published release"
+refused "a version PyPI has" refs/heads/main 0.1.17 "PyPI has virtax 0.1.17 already"
+GITHUB_REF=refs/heads/main "$script" check 0.1.18 >/dev/null || { echo "python-for-test: FAILED: a published release PyPI lacks is refused" >&2; exit 1; }
+
+if "$script" same 9.9.9 >/dev/null 2>"$work/said"; then
+    echo "python-for-test: FAILED: a version with no tag is compared" >&2
+    exit 1
+fi
+grep -qF "this checkout has no tag v9.9.9" "$work/said" || { echo "python-for-test: FAILED: a missing tag is not said: $(cat "$work/said")" >&2; exit 1; }
+
+echo "python-for-test: passed: off main, not X.Y.Z, no published release, on PyPI already and no tag are refused; a published release PyPI lacks passes"
