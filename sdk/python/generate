@@ -15,14 +15,13 @@ if [ "${1:-}" = --sources ]; then
     exit 0
 fi
 
-copied=$(mktemp -d)
-trap 'rm -rf "$copied"' EXIT
-files=$(python3 tools/protos.py --copy "$copied" $(for root in $roots; do printf '%s ' "$repository/$root"; done))
+files=$(python3 tools/protos.py $(for root in $roots; do printf '%s ' "$repository/$root"; done))
 out=src/virtax/_proto
 rm -rf "$out"
 mkdir -p "$out"
+includes=$(for root in $roots; do printf -- '-I%s ' "$repository/$root"; done)
 # shellcheck disable=SC2086
-uv run --frozen --group dev python -m grpc_tools.protoc -I"$copied" --python_out="$out" --pyi_out="$out" $files
+uv run --frozen --group dev python -m grpc_tools.protoc $includes --python_out="$out" --pyi_out="$out" $files
 python3 tools/protos.py --rewrite "$out"
 
 rm -rf src/virtax/_sync

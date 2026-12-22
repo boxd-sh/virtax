@@ -345,11 +345,7 @@ class AsyncInside:
     async def _read(self, machine: MachineRef) -> cluster_pb2.Placed:
         return await self._wire.unary(MACHINE_GET, machine_pb2.GetRequest(machine=ref(machine, "machine")))
 
-    async def set_env(self, machine: MachineRef, name: str, value: str | SecretRef | None) -> Placed:
-        """The machine's environment with one variable more, or set anew, or, given None for VALUE, without it; the
-        rest as it is. It reads the machine (client.machine.get) and then asks for the result through
-        `environment`: two calls, so two callers changing the same machine at the same moment can undo one
-        another."""
+    async def _set_env(self, machine: MachineRef, name: str, value: str | SecretRef | None) -> Placed:
         _given.text("name", name)
         change = None if value is None else _env_value(name, value)
         placed = await self._read(machine)
@@ -362,19 +358,13 @@ class AsyncInside:
             environment.env[name].CopyFrom(change)
         return await self._environment(placed.id, environment)
 
-    async def add_service(self, machine: MachineRef, service: UsesService) -> Placed:
-        """The machine's guest services with one more, or with that one's config given anew; the rest as they are. It
-        reads the machine (client.machine.get) and then asks for the result through `services`: two calls, so two
-        callers changing the same machine at the same moment can undo one another."""
+    async def _add_service(self, machine: MachineRef, service: UsesService) -> Placed:
         added = _uses_service("service", service)
         placed = await self._read(machine)
         kept = [one for one in placed.inside.services if one.service != added.service]
         return await self._services(placed.id, [*kept, added])
 
-    async def remove_service(self, machine: MachineRef, service: ServiceName | str) -> Placed:
-        """The machine's guest services without SERVICE; the rest as they are. It reads the machine
-        (client.machine.get) and then asks for the result through `services`: two calls, so two callers changing the
-        same machine at the same moment can undo one another."""
+    async def _remove_service(self, machine: MachineRef, service: ServiceName | str) -> Placed:
         _given.text("service", service)
         placed = await self._read(machine)
         kept = [one for one in placed.inside.services if one.service != service]

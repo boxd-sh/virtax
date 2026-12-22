@@ -12,7 +12,7 @@ from virtax import _given
 from virtax._common import GiB, describe, matching, ref
 from virtax._convert import decode, given
 from virtax._failures import raised
-from virtax._ids import DiskId, MachineId, NetworkId, NodeName
+from virtax._ids import DiskId, MachineId, NetworkId, NodeName, ServiceName
 from virtax._proto.virtax.cluster import cluster_pb2
 from virtax._proto.virtax.control import disk_pb2, machine_pb2, point_pb2
 from virtax._proto.virtax.machine import model_pb2
@@ -52,7 +52,7 @@ from . import _waits
 from . import disk as _disk
 from . import point as _point
 from ._wire import AsyncStream, AsyncWire, Method
-from .inside import AsyncChunks
+from .inside import AsyncChunks, AsyncInside
 
 _MACHINE = "virtax.control.machine.Machine"
 CREATE = Method(_MACHINE, "Create", machine_pb2.CreateRequest, cluster_pb2.Placed)
@@ -466,6 +466,24 @@ class AsyncMachines:
             return (placed.on, placed.moving) if placed.moving is not None else (None, None)
 
         return arrival(await _waits.move(self._wire, ref(machine, "machine"), ask))
+
+    async def set_env(self, machine: MachineRef, name: str, value: str | SecretRef | None) -> Placed:
+        """The machine's environment with one variable more, or set anew, or, given None for VALUE, without it; the
+        rest as it is. It reads the machine (get) and then asks for the result (client.inside.environment): two calls,
+        so two callers changing the same machine at the same moment can undo one another."""
+        return await AsyncInside(self._wire)._set_env(machine, name, value)
+
+    async def add_service(self, machine: MachineRef, service: UsesService) -> Placed:
+        """The machine's guest services with one more, or with that one's config given anew; the rest as they are. It
+        reads the machine (get) and then asks for the result (client.inside.services): two calls, so two callers
+        changing the same machine at the same moment can undo one another."""
+        return await AsyncInside(self._wire)._add_service(machine, service)
+
+    async def remove_service(self, machine: MachineRef, service: ServiceName | str) -> Placed:
+        """The machine's guest services without SERVICE; the rest as they are. It reads the machine (get) and then asks
+        for the result (client.inside.services): two calls, so two callers changing the same machine at the same
+        moment can undo one another."""
+        return await AsyncInside(self._wire)._remove_service(machine, service)
 
     async def watch(self, machine: MachineRef) -> _waits.AsyncWatch[Placed]:
         """MACHINE as it changes: the machine as it is now, then again each time something of it has changed, until it

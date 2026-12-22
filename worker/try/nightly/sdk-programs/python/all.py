@@ -1029,7 +1029,7 @@ def a_machine() -> None:
     def services_of(m: virtax.Placed) -> list[str]:
         return [one.service for one in m.inside.services] if m.inside is not None else []
 
-    step("inside.set_env", lambda: c.inside.set_env(mid, "SET_ONE", "1"),
+    step("machine.set_env", lambda: c.machine.set_env(mid, "SET_ONE", "1"),
          lambda m: None if env_of(m).get("SET_ONE") == "1" else repr(env_of(m)))
     step("inside.environment", lambda: c.inside.environment(
         mid, env={"SET_ALL": "2", "FROM_CREATE": "yes"}, env_from=[sid], files=[secret_file]),
@@ -1038,17 +1038,15 @@ def a_machine() -> None:
         service = guests[0].name
         step("inside.services", lambda: c.inside.services(mid, [virtax.UsesService(service=service, config={})]),
              lambda m: None if service in services_of(m) else "not used")
-        step("inside.remove_service", lambda: c.inside.remove_service(mid, service),
+        step("machine.remove_service", lambda: c.machine.remove_service(mid, service),
              lambda m: "still used" if service in services_of(m) else None)
-        step("inside.add_service", lambda: c.inside.add_service(mid, virtax.UsesService(service=service)),
+        step("machine.add_service", lambda: c.machine.add_service(mid, virtax.UsesService(service=service)),
              lambda m: None if service in services_of(m) else "not used")
     else:
         nosuch = "nightly-no-such-service"
-        refused("inside.add_service", lambda: c.inside.add_service(mid, virtax.UsesService(service=nosuch)))
+        refused("machine.add_service", lambda: c.machine.add_service(mid, virtax.UsesService(service=nosuch)))
         refused("inside.services", lambda: c.inside.services(mid, [virtax.UsesService(service=nosuch, config={})]))
-        # Without a service it does not have, the machine is as it was: remove_service asks for what it has.
-        step("inside.remove_service", lambda: c.inside.remove_service(mid, nosuch),
-             lambda m: "used" if nosuch in services_of(m) else None)
+        refused("machine.remove_service", lambda: c.machine.remove_service(mid, nosuch))
 
     # A call of a guest service the machine does not have, by a method of the right form: NoSuchService.
     def call_no_such() -> bytes:
