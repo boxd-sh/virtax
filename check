@@ -152,6 +152,11 @@ release/assemble-test
 (cd ingress/ebpf/single-node && cargo fmt --check && cargo clippy --release)
 (cd console/spa && bun install --frozen-lockfile && bun run check)
 (cd sdk/typescript && bun install --frozen-lockfile && bun run check && bun test --timeout 120000 && bun run build && node test/node.mjs)
+# The Python SDK: its generated parts made, its formatter's and linter's checks, its types (mypy, strict), its tests (on
+# the fake of control the TypeScript SDK's tests use) on the system's Python and on the oldest it takes.
+(cd sdk/python && uv sync --frozen --quiet && ./generate && uv run --frozen ruff format --check src tests tools \
+    && uv run --frozen ruff check src tests tools && uv run --frozen mypy && uv run --frozen pytest -q \
+    && UV_PROJECT_ENVIRONMENT=.venv-oldest uv run --frozen --python "$(sed -n 's/^uv_python=//p' ../../setup)" pytest -q)
 # Every file a published package carries is from a directory under the Apache license by REUSE.toml.
 release/published-files-test
 release/published-files

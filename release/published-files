@@ -2,9 +2,10 @@
 # Every file a published package carries comes from a directory under the Apache license by REUSE.toml: each file of
 # the TypeScript SDK's packed tarball, the protocol definitions it copies traced to the directories they are copied
 # from, and each file of the five crates release/build-rust-sdk makes, by the path in the repository it says each is
-# made from. A file traced to nothing is refused as well. With --sources it prints, as JSON, what it found: for each
-# package, under "npm <name>" or "crate <name>", each file's paths in the repository and their licenses, which
-# release/carries-licenses holds the very packages a release publishes to.
+# made from, and each file of the Python SDK's wheel and sdist release/build-python-sdk makes, by what each is made
+# from. A file traced to nothing is refused as well. With --sources it prints, as JSON, what it found: for each
+# package, under "npm <name>", "crate <name>", "wheel <name>" or "sdist <name>", each file's paths in the repository
+# and their licenses, which release/carries-licenses holds the very packages a release publishes to.
 #
 # usage: release/published-files [--sources]
 #        release/published-files --root DIR --packages FILE [--sources]   (a made-up repository and its packages, for
@@ -18,6 +19,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import zipfile
 
 sys.dont_write_bytecode = True
 here = os.path.dirname(os.path.abspath(__file__))
@@ -78,6 +80,73 @@ def crates(root: str) -> dict:
         return packages
 
 
+def python(root: str) -> dict:
+    """The wheel and the sdist release/build-python-sdk makes, each file traced: the package's own files to
+    sdk/python, the blocking client to the asyncio module it is written from, the wire's messages to the .proto file
+    each is generated from, and the metadata to what it is made of."""
+    package = os.path.join(root, "sdk", "python")
+    roots = subprocess.run(
+        [os.path.join(package, "generate"), "--sources"], check=True, stdout=subprocess.PIPE, text=True
+    ).stdout.split()
+
+    def traced(path: str) -> list[str]:
+        """PATH, as the package's src/ has it, to the files of the repository it is made from."""
+        if path.startswith("virtax/_sync/"):
+            return [os.path.join("sdk", "python", "src", "virtax", "_async", path[len("virtax/_sync/") :])]
+        if path.startswith("virtax/_proto/"):
+            inner = path[len("virtax/_proto/") :]
+            if os.path.basename(inner) == "__init__.py":
+                return [os.path.join("sdk", "python", "tools", "protos.py")]
+            stem = inner.removesuffix(".pyi").removesuffix(".py").removesuffix("_pb2") + ".proto"
+            return [os.path.join(source, stem) for source in roots if os.path.isfile(os.path.join(root, source, stem))]
+        return [os.path.join("sdk", "python", "src", path)]
+
+    made = {"METADATA", "PKG-INFO"}
+    with tempfile.TemporaryDirectory() as out:
+        subprocess.run(
+            [os.path.join(root, "release", "build-python-sdk"), "0.0.0-published.files"],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            env={**os.environ, "VIRTAX_PYTHON_SDK_OUT": out},
+        )
+        with open(os.path.join(out, "virtax-python-sdk.meta.json"), encoding="utf-8") as f:
+            meta = json.load(f)
+        name, version = meta["name"], meta["version"]
+        packages = {}
+        for entry in meta["files"]:
+            file = entry["file"]
+            files = {}
+            if file.endswith(".whl"):
+                with zipfile.ZipFile(os.path.join(out, file)) as wheel:
+                    for member in wheel.namelist():
+                        info = f"{name}-{version}.dist-info/"
+                        if member.startswith(info):
+                            rest = member[len(info) :]
+                            if rest == "licenses/LICENSE":
+                                files[member] = [os.path.join("sdk", "python", "LICENSE")]
+                            elif rest in made:
+                                files[member] = [os.path.join("sdk", "python", "pyproject.toml"), os.path.join("sdk", "python", "README.md")]
+                            else:
+                                files[member] = [os.path.join("sdk", "python", "pyproject.toml")]
+                        else:
+                            files[member] = traced(member)
+                packages[f"wheel {name}"] = files
+            else:
+                with tarfile.open(os.path.join(out, file)) as sdist:
+                    for member in sdist.getmembers():
+                        if not member.isfile():
+                            continue
+                        inner = member.name.split("/", 1)[1]
+                        if inner in made:
+                            files[inner] = [os.path.join("sdk", "python", "pyproject.toml"), os.path.join("sdk", "python", "README.md")]
+                        elif inner.startswith("src/"):
+                            files[inner] = traced(inner[len("src/") :])
+                        else:
+                            files[inner] = [os.path.join("sdk", "python", inner)]
+                packages[f"sdist {name}"] = files
+        return packages
+
+
 def main() -> int:
     args = sys.argv[1:]
     show = "--sources" in args
@@ -91,7 +160,7 @@ def main() -> int:
             }
     elif not args:
         root = os.path.abspath(os.path.join(here, ".."))
-        packages = {**typescript(root), **crates(root)}
+        packages = {**typescript(root), **crates(root), **python(root)}
     else:
         print(__doc__ if __doc__ else "usage: release/published-files [--root DIR --packages FILE]", file=sys.stderr)
         return 2

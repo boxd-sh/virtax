@@ -1,0 +1,119 @@
+"""What client.inside takes and answers."""
+
+from __future__ import annotations
+
+import builtins
+from dataclasses import dataclass
+from datetime import datetime
+from typing import ClassVar, Literal
+
+__all__ = [
+    "Chunk",
+    "End",
+    "Errors",
+    "Exited",
+    "Line",
+    "Output",
+    "Resize",
+    "Signal",
+    "SignalName",
+    "Signalled",
+    "Taken",
+    "Terminal",
+    "Typed",
+    "Written",
+]
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Chunk:
+    """Bytes, as a stream carries them."""
+
+    wire: ClassVar[str] = "bytes"
+    bytes: builtins.bytes
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Terminal:
+    """A terminal the command is given; what it writes as errors then comes with its output."""
+
+    columns: int
+    rows: int
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Resize:
+    """The command's terminal is now this large."""
+
+    wire: ClassVar[str] = "resize"
+    columns: int
+    rows: int
+
+
+SignalName = Literal["int", "term", "kill", "hup"]
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Signal:
+    """A signal sent to the command."""
+
+    wire: ClassVar[str] = "signal"
+    signal: SignalName
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class End:
+    """Nothing more will be typed."""
+
+    wire: ClassVar[str] = "end"
+
+
+Typed = Chunk | Resize | Signal | End
+"""What is sent to a command: its input, its terminal's size, a signal, or that nothing more will be typed."""
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Output:
+    """What the command wrote on its output."""
+
+    bytes: builtins.bytes
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Errors:
+    """What the command wrote on its errors."""
+
+    bytes: builtins.bytes
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Exited:
+    """The command ended with this code: the last thing said."""
+
+    code: int
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Signalled:
+    """The command was ended by this signal: the last thing said."""
+
+    signal: str
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Taken:
+    """Another caller joined the command, which runs on: the last thing said to the caller that had it, so that it
+    can tell being taken over from a call that broke."""
+
+
+Written = Output | Errors | Exited | Signalled | Taken
+"""What a command says as it runs, ending with how it ended (Exited or Signalled) or that another caller took it."""
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Line:
+    """A line the machine's command wrote."""
+
+    at: datetime
+    stream: Literal["output", "errors"]
+    line: str

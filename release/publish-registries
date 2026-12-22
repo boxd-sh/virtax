@@ -8,6 +8,10 @@
 #   release/publish-registries crates <directory>            CRATES_TRUSTED_TOKEN, crates.io's trusted publishing;
 #                                                            without one, skipped
 #   release/publish-registries npm <directory>               npm publish by trusted publishing; without it, skipped
+#   release/publish-registries pypi <directory> <into>       the wheel and the sdist, checked, put in <into> for PyPI's
+#                                                            own action to publish by trusted publishing, unless PyPI
+#                                                            has the version already; says which in $GITHUB_OUTPUT
+#                                                            (publish=yes or publish=no)
 #
 # Neither registry is given a stored token: both publish by trusted publishing alone. Where a registry refuses for want
 # of a credential, nothing fails: the summary says what to set up and how to publish by hand. What each did goes to
@@ -15,7 +19,7 @@
 set -euo pipefail
 
 usage() {
-    echo "usage: release/publish-registries fetch <version> <directory> | crates|npm <directory>" >&2
+    echo "usage: release/publish-registries fetch <version> <directory> | crates|npm <directory> | pypi <directory> <into>" >&2
     exit 2
 }
 
@@ -43,7 +47,9 @@ import json, sys
 for crate in json.load(open(sys.argv[1]))["crates"]:
     print(crate["crate_file"])
 print(json.load(open(sys.argv[2]))["tarball"])
-' "$dir/virtax-rust-sdk.meta.json" "$dir/virtax-typescript-sdk.meta.json"
+for file in json.load(open(sys.argv[3]))["files"]:
+    print(file["file"])
+' "$dir/virtax-rust-sdk.meta.json" "$dir/virtax-typescript-sdk.meta.json" "$dir/virtax-python-sdk.meta.json"
 }
 
 # From the bucket, not the run's artifacts, which last a day: a run of the job long after the release still finishes
@@ -51,7 +57,7 @@ print(json.load(open(sys.argv[2]))["tarball"])
 fetch() {
     local file
     curl -fsSL --retry 3 -o "$dir/SHA256SUMS" "$releases/releases/$version/SHA256SUMS"
-    for file in virtax-rust-sdk.meta.json virtax-typescript-sdk.meta.json; do
+    for file in virtax-rust-sdk.meta.json virtax-typescript-sdk.meta.json virtax-python-sdk.meta.json; do
         curl -fsSL --retry 3 -o "$dir/$file" "$releases/releases/$version/$file"
         checked "$file"
     done
@@ -146,7 +152,41 @@ npm_published() {
     exit 1
 }
 
+# The wheel and the sdist, each the file the release's SHA256SUMS lists, put alone into a directory of their own for
+# PyPI's action, which publishes every file of the directory it is given; or nothing, when PyPI has the version.
+pypi() {
+    local into=$1 name version files file code
+    read -r name version < <(python3 -c 'import json, sys; m = json.load(open(sys.argv[1])); print(m["name"], m["version"])' "$dir/virtax-python-sdk.meta.json")
+    files=$(python3 -c 'import json, sys; print("\n".join(f["file"] for f in json.load(open(sys.argv[1]))["files"]))' "$dir/virtax-python-sdk.meta.json")
+    code=$(curl -s -o /dev/null -w '%{http_code}' --retry 3 "https://pypi.org/pypi/$name/$version/json")
+    case "$code" in
+    200)
+        said "### PyPI: $name $version is on PyPI already, skipped"
+        echo "publish=no" >>"${GITHUB_OUTPUT:-/dev/null}"
+        return 0
+        ;;
+    404) ;;
+    *)
+        echo "release/publish-registries: PyPI answered $code when asked for $name $version" >&2
+        exit 1
+        ;;
+    esac
+    rm -rf "$into"
+    mkdir -p "$into"
+    while read -r file; do
+        checked "$file"
+        cp "$dir/$file" "$into/$file"
+    done <<<"$files"
+    said "### PyPI: $name $version is to be published: $(tr '\n' ' ' <<<"$files")"
+    echo "publish=yes" >>"${GITHUB_OUTPUT:-/dev/null}"
+}
+
 case "${1:-}" in
+pypi)
+    [ $# -eq 3 ] && [ -d "$2" ] || usage
+    dir=$(cd "$2" && pwd)
+    pypi "$3"
+    ;;
 fetch)
     [ $# -eq 3 ] || usage
     version=$2

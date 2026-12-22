@@ -6,3 +6,7 @@ node_modules/
 dist/
 .virtax-state/
 __pycache__/
+/sdk/python/.venv
+/sdk/python/.venv-oldest
+/sdk/python/src/virtax/_proto
+/sdk/python/src/virtax/_sync
