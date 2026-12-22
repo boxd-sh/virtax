@@ -272,7 +272,8 @@ fn init_writes_valid_template_and_guards_existing_file() {
     let path = temp.path().join("cluster.toml");
 
     write_starter_config(&path, false).expect("first init should succeed");
-    ClusterSpec::load(&path).expect("generated starter config should validate");
+    ClusterSpec::load(&crate::spec::ClusterSource::of(&path))
+        .expect("generated starter config should validate");
 
     let error = write_starter_config(&path, false).expect_err("second init without force fails");
     assert!(error.to_string().contains("already exists"));
@@ -1262,4 +1263,24 @@ fn the_cluster_file_turns_usage_reports_off_in_every_node_as_given() {
             toml::from_str(&rendered.controls[0].control_toml).expect("valid control.toml");
         assert_eq!(cfg.common.usage_reports, said, "{cluster}");
     }
+}
+
+/// Nothing is asked on standard input: a terminal there is refused at once, before anything is read.
+#[test]
+fn a_terminal_for_standard_input_is_refused_at_once() {
+    let said = crate::spec::from_standard_input(std::io::empty(), true)
+        .expect_err("a terminal")
+        .to_string();
+    assert_eq!(
+        said,
+        "the cluster file is read from standard input when its path is -, and standard input is a terminal: pipe the file in (virtax-install up - < cluster.toml), or give its path"
+    );
+    assert_eq!(
+        crate::spec::ClusterSource::of(std::path::Path::new("./-")),
+        crate::spec::ClusterSource::File("./-".into())
+    );
+    assert_eq!(
+        crate::spec::ClusterSource::of(std::path::Path::new("-")),
+        crate::spec::ClusterSource::Stdin
+    );
 }

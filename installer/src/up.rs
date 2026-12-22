@@ -404,14 +404,19 @@ pub async fn run(
     drain_timeout: Duration,
     license: Option<&str>,
 ) -> Result<()> {
-    let mut spec = ClusterSpec::load(cluster_path)?;
+    let source = crate::spec::ClusterSource::of(cluster_path);
+    let mut spec = ClusterSpec::load(&source)?;
     for warning in spec.example_name_warnings() {
         println!("virtax-install: warning: {warning}");
     }
     let state_path = match state_dir {
         Some(path) => path.to_path_buf(),
-        None => default_state_dir(cluster_path),
+        None => default_state_dir(&source),
     };
+    println!(
+        "virtax-install: the cluster file is {source}, and its state is in {}",
+        state_path.display()
+    );
 
     let need_default_ca = spec.cluster.issuers.is_empty();
     let mut state = ClusterState::load_or_init(&state_path, need_default_ca)?;
@@ -617,12 +622,17 @@ pub async fn run(
     }
 }
 
-fn default_state_dir(cluster_path: &Path) -> PathBuf {
-    cluster_path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-        .join(".virtax-state")
+/// The state's directory when `--state` names none: beside the file, or, for a file from standard input, which is
+/// beside nothing, in the directory the installer was run in.
+pub(crate) fn default_state_dir(source: &crate::spec::ClusterSource) -> PathBuf {
+    let beside = match source {
+        crate::spec::ClusterSource::File(path) => path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new(".")),
+        crate::spec::ClusterSource::Stdin => Path::new("."),
+    };
+    beside.join(".virtax-state")
 }
 
 async fn fetch_manifest(base_url: &str, requested_version: &str) -> Result<ReleaseManifest> {
