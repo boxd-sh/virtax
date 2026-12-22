@@ -221,6 +221,18 @@ fn refused(error: &anyhow::Error) -> Option<&str> {
         .map(tonic::Status::message)
 }
 
+/// Whether init refused the change for a disk still in use inside the
+/// machine (its DiskBusy).
+fn disk_busy(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<tonic::Status>())
+        .and_then(|status| {
+            virtax_program::failure_detail::<init::DiskBusy>(status, "virtax.init.DiskBusy")
+        })
+        .is_some()
+}
+
 /// Asks init to begin until it has, each try bounded by [`TRY`], whether the
 /// machine has just booted or was carried on from a point.
 async fn keep_asking<F, Asked>(machine: String, begun: bool, ask: F)
@@ -252,11 +264,14 @@ where
             }
             Err(error) if begun && refused(&error).is_some() => {
                 let said = refused(&error).unwrap_or_default();
-                waiting::says(
-                    &MachineId::from(machine.as_str()),
-                    waiting::Source::Begin,
-                    said,
-                );
+                let id = MachineId::from(machine.as_str());
+                // A disk in use inside is said already, in the worker's own
+                // words (DiskInUse); any other change init refuses for now
+                // is said in init's.
+                match disk_busy(&error) {
+                    true => waiting::over(&id, waiting::Source::Begin),
+                    false => waiting::says(&id, waiting::Source::Begin, said),
+                }
                 match tries {
                     1 => tracing::info!(%machine, "init refuses the change for now: {said}"),
                     _ => {
@@ -492,17 +507,28 @@ mod tests {
     async fn a_change_init_refuses_for_now_says_why_the_machine_waits_until_init_takes_it() {
         let id = MachineId::from("mch_refused");
         let taking = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let takes = Arc::clone(&taking);
+        let busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (takes, busied) = (Arc::clone(&taking), Arc::clone(&busy));
         let ask = move || {
             let takes = takes.load(std::sync::atomic::Ordering::SeqCst);
+            let busied = busied.load(std::sync::atomic::Ordering::SeqCst);
             async move {
-                match takes {
-                    true => Ok(init::BeginAnswer {
+                match (takes, busied) {
+                    (true, _) => Ok(init::BeginAnswer {
                         began: "mch_refused".into(),
                         unset: Vec::new(),
                     }),
-                    false => Err(anyhow::Error::from(tonic::Status::failed_precondition(
+                    (false, false) => Err(anyhow::Error::from(tonic::Status::failed_precondition(
                         "the machine has no interface for the net eth1 yet",
+                    ))),
+                    (false, true) => Err(anyhow::Error::from(virtax_program::failure(
+                        tonic::Code::FailedPrecondition,
+                        "the disk data at /data is in use inside the machine",
+                        "virtax.init.DiskBusy",
+                        &init::DiskBusy {
+                            block: "data".into(),
+                            at: "/data".into(),
+                        },
                     ))),
                 }
             }
@@ -512,6 +538,13 @@ mod tests {
         assert_eq!(
             waiting::reason(&id, waiting::Source::Begin).as_deref(),
             Some("the machine has no interface for the net eth1 yet")
+        );
+        busy.store(true, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(
+            waiting::reason(&id, waiting::Source::Begin),
+            None,
+            "a disk in use inside is the worker's to say, in its own words"
         );
         taking.store(true, std::sync::atomic::Ordering::SeqCst);
         tokio::time::timeout(Duration::from_secs(5), asking)
