@@ -378,8 +378,9 @@ impl Fetcher {
 
     /// `body` at the end of `key`, which is `offset` bytes long, by `by`
     /// (S3 Express One Zone's write offset). A try cut after the store may
-    /// have taken it is settled by reading back: ours if the object is now
-    /// `offset` and `body` long and ends with `body`.
+    /// have taken it is settled by reading back: ours if what the object
+    /// holds from `offset` is `body`, or its first bytes, the rest then
+    /// appended from where the object ends.
     ///
     /// # Errors
     ///
@@ -457,14 +458,39 @@ impl Fetcher {
             .map_err(|_| late())?
             .map_err(Failed::Refused)?;
         let end = offset + len(body);
-        let Some(head) = head.filter(|head| head.size == end) else {
+        let Some(head) = head.filter(|head| head.size > offset && head.size <= end) else {
             return Err(Failed::Refused(Error::WrongOffset));
         };
-        let mut there = vec![0; body.len()];
+        // What the object holds from `offset` must be the first of these
+        // bytes: all of them (the try was taken), or some (an earlier try of
+        // fewer was), the rest then appended from where it ends.
+        let landed = usize::try_from(head.size - offset).unwrap_or(usize::MAX);
+        let mut there = vec![0; landed];
         let count = self.fetch_whole(key, offset, &mut there, by).await?;
-        match count == body.len() && there == body[..] {
-            true => head.etag.ok_or(Failed::Refused(Error::WrongOffset)),
-            false => Err(Failed::Refused(Error::WrongOffset)),
+        if count != landed || there != body[..landed] {
+            return Err(Failed::Refused(Error::WrongOffset));
+        }
+        let Some(tag) = head.etag else {
+            return Err(Failed::Refused(Error::WrongOffset));
+        };
+        if landed == body.len() {
+            return Ok(tag);
+        }
+        let rest = body.slice(landed..);
+        match timeout_at(by, self.inner.client.append_if(key, head.size, rest, &tag)).await {
+            Err(_) => {
+                // Cut while on its way: it may still land.
+                self.inner.cut_try(key);
+                Err(late())
+            }
+            Ok(Ok(tag)) => Ok(tag),
+            Ok(Err(Error::WrongOffset | Error::PreconditionFailed)) => {
+                Err(Failed::Refused(Error::WrongOffset))
+            }
+            Ok(Err(error)) => Err(Failed::Deadline {
+                tries: 1,
+                last: Some(error),
+            }),
         }
     }
 

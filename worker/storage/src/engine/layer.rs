@@ -289,6 +289,13 @@ pub struct ReleasedLog {
 
 #[derive(Debug, Default)]
 struct Checkpoints {
+    /// When the newest checkpoint's writing began: the next is written no
+    /// sooner than the pools' least time apart.
+    begun: Option<Instant>,
+    /// A checkpoint is due, or taken and waiting to be written, and held
+    /// back for that time: the push's idle look asks again, so that it is
+    /// written, never dropped.
+    held_back: bool,
     next_slot: u8,
     at: u64,
     replayed_from: u64,
@@ -1382,7 +1389,10 @@ impl Layer {
 
     /// Whether a write has waited at least `long` for the log to come within
     /// its bound in the pool, and waits still: not while room granted for it
-    /// is being taken, which ends its wait.
+    /// is being taken, which ends its wait. On a pool whose store asks
+    /// checkpoints apart (a zonal bucket), a short pool's room, which
+    /// checkpoints give back, comes up to that much later: a write there
+    /// waits longer, and is said waiting more often, without being stalled.
     pub fn waiting_for(&self, long: Duration) -> bool {
         if self.room_taking.load(std::sync::atomic::Ordering::Acquire) {
             return false;
@@ -2280,6 +2290,50 @@ impl Layer {
         self.changed.notify_all();
     }
 
+    /// Tells the pools that the parts of this layer's log places wholly past
+    /// its log's end, their headers apart, hold nothing of this life: a
+    /// released layer taken back by the worker it came from, which no one
+    /// wrote since.
+    pub fn unwritten_past_end(&self) {
+        let end = self.log().end;
+        self.unwritten_past(end);
+    }
+
+    /// Tells the pools that the parts of this layer's log places wholly past
+    /// what its push has pushed, their headers apart, hold nothing of this
+    /// life: the layer opened for writing, before its push begins. What
+    /// lies there is an earlier life's, a deposed writer's, or this life's
+    /// pushed again from the local copy from its first byte; none is read as
+    /// the layer's.
+    pub fn unwritten_past_pushed(&self) {
+        let pushed = self.log().pushed;
+        self.unwritten_past(pushed);
+    }
+
+    /// Tells the pools that what lies past `boundary` in this layer's log
+    /// places, a segment's header block apart, holds nothing of this life. A
+    /// bucket that keeps nothing of those places would otherwise read what an
+    /// earlier life left there as this one's and write over it in place; told
+    /// so, it writes there as on a fresh place, over an earlier life only on
+    /// the record's word. The piece holding the boundary keeps what it has.
+    fn unwritten_past(&self, boundary: u64) {
+        let segment = self.store.segment_size();
+        let tail = self.store.ordinal(boundary);
+        // Every place past it, a segment not placed between them passed
+        // over: room placed ahead of one the log has not reached yet.
+        for (ordinal, place) in self.store.placed_from(tail) {
+            // A segment's first block is its header, written once at the
+            // grant and never by the push: it is this life's, and kept.
+            let from = match ordinal == tail {
+                true => (boundary % segment).max(BLOCK_U64),
+                false => BLOCK_U64,
+            };
+            if from < segment {
+                place.pool.unwritten(place.at + from, segment - from);
+            }
+        }
+    }
+
     /// Lets a released layer take writes again, clean and checkpoint.
     pub fn resume(&self) {
         {
@@ -2856,10 +2910,23 @@ fn checkpoint(shared: &Arc<Shared>, layer: &Arc<Layer>, pushed: u64) {
         // guest's writes wait for, and what repays a loan: due at once.
         // So is one that repays what the layer was lent.
         let short = layer.is_short() || layer.owed.load(std::sync::atomic::Ordering::Acquire) > 0;
+        // Where a pool's store holds a name to a count of writings in a
+        // window, the writing waits until it asks after the last, deferred
+        // to the first look after, never dropped (a short or owing layer
+        // looks again at every idle round, with no push needed). The
+        // snapshot does not wait: taken when due, at an end the push can
+        // reach, so that a push stalled at a short pool for room still
+        // passes it, and the dead segments it reaches are given back. The
+        // spacing is the layer's, both slots together: the two slots are two
+        // names written in turn, so each is written at most every twice
+        // `apart`. That is the safe reading of a store's count: one per name
+        // has room to spare, and one per prefix or bucket is kept too.
         // Only a layer that wrote since: a fresh one that wrote nothing has
         // nothing to give back.
-        let due = log.end.saturating_sub(held.at) >= gap
+        let wanted = log.end.saturating_sub(held.at) >= gap
             || ((throttled || short) && log.end > held.at.max(BLOCK_U64));
+        let due = wanted;
+        held.held_back = soon(shared, &held) && (wanted || held.pending.is_some());
         match (held.pending.is_none() && due, throttled) {
             (true, true) => {
                 held.pending = Some(Snapshot {
@@ -2886,8 +2953,13 @@ fn checkpoint(shared: &Arc<Shared>, layer: &Arc<Layer>, pushed: u64) {
     }
     let due = {
         let mut held = layer.checkpoints();
+        let soon = soon(shared, &held);
+        held.held_back = soon && held.pending.is_some();
         match &held.pending {
-            Some(snapshot) if snapshot.safe <= pushed => held.pending.take(),
+            Some(snapshot) if snapshot.safe <= pushed && !soon => {
+                held.begun = Some(Instant::now());
+                held.pending.take()
+            }
             Some(_) | None => None,
         }
     };
@@ -2905,12 +2977,25 @@ fn checkpoint(shared: &Arc<Shared>, layer: &Arc<Layer>, pushed: u64) {
                 at: snapshot.end,
                 ordinals,
             });
+            // Where checkpoints are held apart, the log may have grown past
+            // this one while it waited: the idle look asks once more, and the
+            // next is taken, or said not wanted.
+            held.held_back = shared.pools.checkpoints_apart().is_some();
         }
         Err(error) => {
             tracing::warn!(layer = %layer.name, %error, "a checkpoint of the layer's log was not written; trying again later");
             layer.checkpoints().pending = Some(snapshot);
         }
     }
+}
+
+/// Whether the pools' least time apart has not passed since the newest
+/// checkpoint's writing began.
+fn soon(shared: &Shared, held: &Checkpoints) -> bool {
+    shared
+        .pools
+        .checkpoints_apart()
+        .is_some_and(|apart| held.begun.is_some_and(|begun| begun.elapsed() < apart))
 }
 
 fn write_checkpoint(
@@ -2969,7 +3054,7 @@ fn write_checkpoint(
         layer.checkpoints().places[usize::from(other)].insert(0, place);
     }
     let places = layer.checkpoints().places[usize::from(slot)].clone();
-    layout.write(&places, 0, &stream)?;
+    layout.write(&places, 0, &stream, SegmentKind::Checkpoint)?;
     let all: Vec<&PoolPlace> = places.values().collect();
     flush_all(&all, mark)?;
     let path = local_slot(layer.store.dir(), slot);
@@ -3037,7 +3122,27 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
                 let throttled = layer.throttled.load(std::sync::atomic::Ordering::Acquire);
                 let short =
                     layer.is_short() || layer.owed.load(std::sync::atomic::Ordering::Acquire) > 0;
-                if (throttled || short) && !log.released {
+                // A checkpoint held back by the pools' least time apart is
+                // asked for again at each idle look until it is taken, the
+                // look no later than when the time apart has passed.
+                let (held_back, left) = {
+                    let held = layer.checkpoints();
+                    let left = shared
+                        .pools
+                        .checkpoints_apart()
+                        .zip(held.begun)
+                        .map(|(apart, begun)| apart.saturating_sub(begun.elapsed()));
+                    (held.held_back, left)
+                };
+                // A segment given back while a put of it was on its way goes
+                // back once that put has landed, at the first idle look after:
+                // a quiet layer tells nothing more that would hand it back.
+                if shared.keeps_any() {
+                    drop(log);
+                    hand_back_kept(shared, layer);
+                    log = layer.log();
+                }
+                if (throttled || short || held_back) && !log.released {
                     let pushed = log.pushed;
                     drop(log);
                     checkpoint(shared, layer, pushed);
@@ -3052,6 +3157,10 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
                     // than this: a pool with nothing to give does not spin.
                     (false, true) => Duration::from_millis(100),
                     (false, false) => Duration::from_secs(1),
+                };
+                let idle = match (held_back, left) {
+                    (true, Some(left)) => idle.min(left.max(Duration::from_millis(1))),
+                    _ => idle,
                 };
                 // A segment pushed through by a jump is said before the
                 // loop idles, with the log let go of, not once it breaks.
@@ -3242,9 +3351,7 @@ fn taken(
     ordinal: u32,
 ) -> Result<PoolPlace, EngineError> {
     let (on, at) = (segment.on.clone(), segment.at);
-    let made = shared
-        .pools
-        .take(segment, kind, ordinal, &AnyLayer::Disk(layer.clone()));
+    let made = shared.take(segment, kind, ordinal, &AnyLayer::Disk(layer.clone()));
     if let Err(error) = &made {
         tracing::warn!(%layer, %on, at, %error, "a place granted to the layer was not made its own; it is given back");
         shared.tell(Told::GivenBack {
@@ -4130,6 +4237,21 @@ fn borrow(shared: &Shared, layer: &Layer, ordinal: u32) -> Result<Option<PoolPla
     Ok(layer.store.place(ordinal))
 }
 
+/// Hands back what was kept for a put on its way, now landed. A place so
+/// given back is room in the pool: a write of this layer's that waits for
+/// room asks for it at once, not after the backoff the pool's refusals ran
+/// up.
+fn hand_back_kept(shared: &Shared, layer: &Layer) {
+    if shared.give_back_later() && layer.room_wanted.load(std::sync::atomic::Ordering::Acquire) != 0
+    {
+        *layer
+            .room_asked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            (Instant::now(), ROOM_ASKED_FIRST);
+    }
+}
+
 /// Asks again, without waiting, for room a guest's write waits for at a
 /// short pool: a place for each segment it needs, from the one the log ends
 /// in. What the layer gave back meanwhile is among what the pool has.
@@ -4138,16 +4260,7 @@ fn room_for_waiting(shared: &Shared, layer: &Layer) {
     if wanted == 0 {
         return;
     }
-    // A place kept back for a put on its way, given back now that it has
-    // landed, is room in the pool: asked for at once, not after the backoff
-    // the pool's refusals ran up.
-    if shared.give_back_later() {
-        *layer
-            .room_asked
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            (Instant::now(), ROOM_ASKED_FIRST);
-    }
+    hand_back_kept(shared, layer);
     let first = {
         let log = layer.log();
         if log.phase != Phase::Live || log.released || log.dropped {
@@ -4326,7 +4439,7 @@ fn finish(shared: &Arc<Shared>, layer: &Arc<Layer>) -> Result<(), EngineError> {
             layer.set_map_places(places.clone());
         }
     }
-    layout.write(&places, 0, &stream)?;
+    layout.write(&places, 0, &stream, SegmentKind::Map)?;
     let all: Vec<&PoolPlace> = places.values().collect();
     flush_all(&all, mark)?;
     give_back_unreached(shared, layer);
@@ -4337,6 +4450,10 @@ fn finish(shared: &Arc<Shared>, layer: &Arc<Layer>) -> Result<(), EngineError> {
     if let Some(of) = &of {
         layer.found_whole_at(of.clone());
     }
+    // Told only once its give-backs kept for a put have gone back, as a
+    // let-go and a drop wait: past the bound, the layer is finished again at
+    // its next look.
+    shared.kept_gone_before(&any, "whole")?;
     tracing::info!(layer = %layer.name, extents = extents.len(), end, places = of.as_ref().map(Vec::len), "a frozen layer is whole in the pool");
     shared.tell(Told::Whole { layer: any, of });
     layer.log().phase = Phase::Whole;

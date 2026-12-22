@@ -14,6 +14,11 @@ use virtax_storage::engine::{
     Told, Use, Volume, VolumeName, WriteDone, readability,
 };
 
+#[macro_use]
+#[path = "engine/through.rs"]
+mod through;
+use through::Through;
+
 const MIB: u64 = 1 << 20;
 
 struct State {
@@ -382,12 +387,58 @@ struct Place {
     /// has a pool volume of, each worker its own: a bucket held in memory,
     /// with `VIRTAX_TEST_BUCKET_MS` of latency a request.
     bucket: Option<(TestBucket, virtax_storage::bucket::Settings)>,
+    /// With `VIRTAX_TEST_TALLY` set and a bucket: what the place's workers
+    /// asked of it, by object, printed when the place ends; with it `strict`,
+    /// the shapes' rules asserted then too.
+    tally: Option<Arc<tally::Tally>>,
     record: Record,
     segment: u64,
     chunk: u64,
 }
 
-/// The bucket a place's workers share when the suite runs on a bucket pool:
+impl Drop for Place {
+    fn drop(&mut self) {
+        // On the zonal stand-in: nothing a client of the store must never do
+        // (a write handle sent), in any test.
+        if let Some((TestBucket::Zonal(zonal), _)) = &self.bucket
+            && !thread::panicking()
+        {
+            let violations = zonal.stand_in.violations();
+            assert!(
+                violations.is_empty(),
+                "the zonal client did what a client of the store must never do: {violations:?}"
+            );
+        }
+        if let Some(tally) = &self.tally {
+            println!(
+                "what {} asked of its bucket:",
+                thread::current().name().unwrap_or("a test")
+            );
+            tally.print();
+            // With VIRTAX_TEST_TALLY=strict, the shapes hold in every test: no
+            // checkpoint slot appended to, no piece that grows put whole over
+            // a writing there on the tag the pool kept.
+            if std::env::var("VIRTAX_TEST_TALLY").is_ok_and(|tally| tally == "strict")
+                && !thread::panicking()
+            {
+                let (appended, rewritten) = tally.shapes_broken();
+                assert!(
+                    appended.is_empty(),
+                    "a checkpoint slot appended to: {appended:?}"
+                );
+                assert!(
+                    rewritten.is_empty(),
+                    "a piece that grows put whole over a writing there: {rewritten:?}"
+                );
+            }
+        }
+    }
+}
+
+/// The bucket a place's workers share when the suite runs on a bucket pool
+/// (`VIRTAX_TEST_POOL`: `bucket`, held in memory, appending with
+/// `VIRTAX_TEST_BUCKET_APPENDS`; `remote`, the S3 client over the S3
+/// stand-in; `zonal`, the zonal client over the zonal stand-in; `real`):
 /// pieces of a quarter of the place's segment, so that a segment has several.
 fn bucket_for(size: u64, segment: u64) -> Option<(TestBucket, virtax_storage::bucket::Settings)> {
     let pool = std::env::var("VIRTAX_TEST_POOL");
@@ -395,16 +446,7 @@ fn bucket_for(size: u64, segment: u64) -> Option<(TestBucket, virtax_storage::bu
         .ok()
         .and_then(|ms| ms.parse().ok())
         .map_or(Duration::ZERO, Duration::from_millis);
-    let mut settings = virtax_storage::bucket::Settings::new("test/pool-a", size, segment);
-    settings.piece = (segment / 4).max(4096);
-    // A store broken on purpose fails what waits on it soon, as a file pool
-    // broken on purpose does at once.
-    settings.request = Duration::from_secs(5);
-    settings.patience = Duration::from_secs(2);
-    // A save flushes as often as on a disk, so that the suite's saves that
-    // fail and carry on find what they flushed (a bucket's own 256 MiB is
-    // the pool's tests' and the bench's).
-    settings.writes_in_flight = 64 << 20;
+    let settings = suite_settings(size, segment);
     let bucket = match pool.as_deref() {
         Ok("bucket") => {
             let objects = match std::env::var_os("VIRTAX_TEST_BUCKET_APPENDS") {
@@ -415,6 +457,11 @@ fn bucket_for(size: u64, segment: u64) -> Option<(TestBucket, virtax_storage::bu
             TestBucket::Memory(Arc::new(objects))
         }
         Ok("remote") => TestBucket::remote(latency),
+        Ok("zonal") => {
+            let zonal = TestBucket::zonal();
+            zonal.set_latency(latency);
+            zonal
+        }
         Ok("real") => {
             let (bucket, prefix) = TestBucket::real();
             let mut settings =
@@ -427,6 +474,21 @@ fn bucket_for(size: u64, segment: u64) -> Option<(TestBucket, virtax_storage::bu
     Some((bucket, settings))
 }
 
+/// The settings of the pool volume a place's workers have of its bucket.
+fn suite_settings(size: u64, segment: u64) -> virtax_storage::bucket::Settings {
+    let mut settings = virtax_storage::bucket::Settings::new("test/pool-a", size, segment);
+    settings.piece = (segment / 4).max(4096);
+    // A store broken on purpose fails what waits on it soon, as a file pool
+    // broken on purpose does at once.
+    settings.request = Duration::from_secs(5);
+    settings.patience = Duration::from_secs(2);
+    // A save flushes as often as on a disk, so that the suite's saves that
+    // fail and carry on find what they flushed (a bucket's own 256 MiB is
+    // the pool's tests' and the bench's).
+    settings.writes_in_flight = 64 << 20;
+    settings
+}
+
 /// The bucket of a place's workers: held in memory, or with
 /// `VIRTAX_TEST_POOL=remote` the client's `Remote` over a local S3 server
 /// behind the fault proxy, its standing faults from `VIRTAX_TEST_FAULTS`
@@ -437,6 +499,59 @@ enum TestBucket {
     /// With `VIRTAX_TEST_POOL=real`: the store `VIRTAX_REAL_POOL_*` names,
     /// for the bench only; it is not slowed or broken on purpose.
     Real(Arc<virtax_storage::bucket::Remote>),
+    /// With `VIRTAX_TEST_POOL=zonal`: the zonal client over the zonal
+    /// stand-in, its limits as measured on the store (ten mutations of a
+    /// name in ten seconds; moves onto a key ten at once, then two and a half
+    /// a second).
+    Zonal(Box<ZonalBucket>),
+}
+
+struct ZonalBucket {
+    stand_in: virtax_bucket_store::zonal::Zonal,
+    objects: Arc<virtax_storage::bucket::zonal::Zonal>,
+    _runtime: tokio::runtime::Runtime,
+}
+
+impl ZonalBucket {
+    fn traffic(&self) -> virtax_storage::bucket::Traffic {
+        virtax_storage::bucket::Objects::traffic(self.objects.as_ref())
+            .expect("the zonal client counts its traffic")
+    }
+}
+
+/// `bytes` written at `at` straight into the zonal stand-in's objects, piece
+/// by piece: each piece's bytes as they are with `bytes` laid over them, kept
+/// as a new writing of its key.
+fn forge_on_zonal(
+    stand_in: &virtax_bucket_store::zonal::Zonal,
+    settings: &virtax_storage::bucket::Settings,
+    at: u64,
+    bytes: &[u8],
+) {
+    let pieces = settings.segment / settings.piece;
+    let mut done = 0;
+    while done < bytes.len() {
+        let place = at + done as u64;
+        let id = place / settings.piece;
+        let within = (place % settings.piece) as usize;
+        let len = (bytes.len() - done).min(settings.piece as usize - within);
+        let key = format!(
+            "{}/{:08x}/{:02x}",
+            settings.prefix,
+            id / pieces,
+            id % pieces
+        );
+        let mut piece = stand_in
+            .object(&key)
+            .map(|kept| kept.data[virtax_storage::bucket::HEADER..].to_vec())
+            .unwrap_or_default();
+        if piece.len() < within + len {
+            piece.resize(within + len, 0);
+        }
+        piece[within..within + len].copy_from_slice(&bytes[done..done + len]);
+        stand_in.put(&key, &virtax_storage::bucket::object_of(&piece));
+        done += len;
+    }
 }
 
 struct RemoteBucket {
@@ -521,6 +636,46 @@ impl TestBucket {
         }))
     }
 
+    fn zonal() -> Self {
+        use virtax_storage::bucket::zonal as client;
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        let stand_in = virtax_bucket_store::zonal::Zonal::new();
+        // As from outside the bucket's zone, every new stream is redirected
+        // once; with VIRTAX_TEST_ZONAL_LIMITS=off, a name's mutations and a
+        // key's moves are not limited (the store's limits are the default).
+        stand_in.switch(|switches| {
+            switches.redirect = true;
+            if std::env::var("VIRTAX_TEST_ZONAL_LIMITS").is_ok_and(|limits| limits == "off") {
+                switches.mutations = None;
+            }
+        });
+        let at = runtime.block_on(async {
+            let (at, task) = stand_in.serve().await.expect("the stand-in serves");
+            std::mem::forget(task);
+            at
+        });
+        let objects = client::Zonal::start(
+            client::Config {
+                bucket: virtax_bucket_store::zonal::BUCKET
+                    .trim_start_matches("projects/_/buckets/")
+                    .to_owned(),
+                host: String::from("127.0.0.1"),
+                port: at.port(),
+                address: Some(at),
+                wire: virtax_storage::bucket::Wire::Plain,
+                bearer: Arc::new(client::NoToken),
+                settings: client::Settings::default(),
+            },
+            std::num::NonZeroUsize::new(4).expect("not 0"),
+        )
+        .expect("the client starts");
+        Self::Zonal(Box::new(ZonalBucket {
+            stand_in,
+            objects: Arc::new(objects),
+            _runtime: runtime,
+        }))
+    }
+
     fn real() -> (Self, String) {
         let (config, prefix) =
             virtax_bucket_harness::real::store_from_env("pool").expect("the real store's settings");
@@ -548,6 +703,9 @@ impl TestBucket {
             Self::Remote(remote) => {
                 Arc::clone(&remote.objects) as Arc<dyn virtax_storage::bucket::Objects>
             }
+            Self::Zonal(zonal) => {
+                Arc::clone(&zonal.objects) as Arc<dyn virtax_storage::bucket::Objects>
+            }
         }
     }
 
@@ -559,6 +717,9 @@ impl TestBucket {
                 first_byte: virtax_bucket_harness::Latency::Fixed(latency),
                 ..remote.faults
             }),
+            Self::Zonal(zonal) => zonal
+                .stand_in
+                .switch(|switches| switches.latency = (!latency.is_zero()).then_some(latency)),
         }
     }
 
@@ -573,6 +734,11 @@ impl TestBucket {
                 },
                 false => remote.faults,
             }),
+            // Every stream's first message answered UNAVAILABLE: the client
+            // asks again until it gives up, as on a store that is down.
+            Self::Zonal(zonal) => zonal
+                .stand_in
+                .switch(|switches| switches.unavailable = if broken { 1000 } else { 0 }),
         }
     }
 
@@ -581,6 +747,7 @@ impl TestBucket {
             Self::Real(remote) => remote.client().traffic().received,
             Self::Memory(objects) => objects.read_bytes(),
             Self::Remote(remote) => remote.store.read_bytes(),
+            Self::Zonal(zonal) => zonal.traffic().received,
         }
     }
 
@@ -589,6 +756,15 @@ impl TestBucket {
             Self::Real(_) => panic!("a real store is not listed whole"),
             Self::Memory(objects) => objects.snapshot(),
             Self::Remote(remote) => remote.store.snapshot(),
+            Self::Zonal(zonal) => zonal
+                .stand_in
+                .keys()
+                .into_iter()
+                .filter_map(|key| {
+                    let kept = zonal.stand_in.object(&key)?;
+                    Some((key, bytes::Bytes::from(kept.data)))
+                })
+                .collect(),
         }
     }
 
@@ -597,6 +773,7 @@ impl TestBucket {
             Self::Real(remote) => remote.client().traffic().requests,
             Self::Memory(objects) => objects.requests(),
             Self::Remote(remote) => remote.store.requests(),
+            Self::Zonal(zonal) => zonal.traffic().requests,
         }
     }
 }
@@ -607,11 +784,17 @@ impl Place {
         let pool = Arc::new(
             FilePool::create(&dir.path().join("pool"), pool_size, 512).expect("a file pool"),
         );
+        let bucket = bucket_for(pool_size, segment);
+        let tally = bucket
+            .as_ref()
+            .filter(|_| std::env::var_os("VIRTAX_TEST_TALLY").is_some())
+            .map(|(objects, _)| Arc::new(tally::Tally::new(objects.objects())));
         Self {
             record: Record::new("pool-a", pool_size, segment),
             dir,
             pool,
-            bucket: bucket_for(pool_size, segment),
+            bucket,
+            tally,
             segment,
             chunk,
         }
@@ -619,6 +802,20 @@ impl Place {
 
     fn small() -> Self {
         Self::new(512 * MIB, 4 * MIB, 2 * MIB)
+    }
+
+    /// As [`Place::small`], its pool on the zonal client over the zonal
+    /// stand-in whatever `VIRTAX_TEST_POOL` says: for the tests of what the
+    /// zonal store itself does.
+    fn small_on_zonal() -> Self {
+        let mut place = Self::small();
+        let mut settings = suite_settings(512 * MIB, place.segment);
+        // A request's own deadline as in production: the store's tests wait
+        // out its limits as a worker would, past the suite's shorter one.
+        settings.request = virtax_storage::bucket::Settings::new("", 0, 1).request;
+        place.bucket = Some((TestBucket::zonal(), settings));
+        place.tally = None;
+        place
     }
 
     fn worker(&self, node: &str) -> Arc<Engine> {
@@ -649,7 +846,10 @@ impl Place {
     fn base(&self) -> Arc<dyn PoolIo> {
         match &self.bucket {
             Some((objects, settings)) => Arc::new(virtax_storage::bucket::BucketPool::new(
-                objects.objects(),
+                match &self.tally {
+                    Some(tally) => Arc::clone(tally) as Arc<dyn virtax_storage::bucket::Objects>,
+                    None => objects.objects(),
+                },
                 settings.clone(),
             )),
             None => Arc::clone(&self.pool) as Arc<dyn PoolIo>,
@@ -676,8 +876,11 @@ impl Place {
         }
     }
 
-    /// Writes `bytes` into the pool at `at`, past any worker.
+    /// Writes `bytes` into the pool at `at`, past any worker: a test making
+    /// a state, which the tally does not hold to the shapes' rules.
     fn pool_write(&self, at: u64, bytes: &[u8]) {
+        tally::FORGING.with(|forging| forging.set(true));
+        let _done = Forged;
         match &self.bucket {
             None => {
                 use std::os::unix::fs::FileExt;
@@ -687,6 +890,12 @@ impl Place {
                     .expect("the pool's file")
                     .write_all_at(bytes, at)
                     .expect("a write to the pool's file");
+            }
+            // The zonal client writes over a piece only as the store allows
+            // (a piece that grows on the record's word): what a test forges,
+            // the stand-in keeps at once, as another writer's whole write.
+            Some((TestBucket::Zonal(zonal), settings)) => {
+                forge_on_zonal(&zonal.stand_in, settings, at, bytes);
             }
             Some(_) => {
                 let pool = self.base();
@@ -797,7 +1006,11 @@ impl Gated {
     }
 }
 
-impl PoolIo for Gated {
+impl Through for Gated {
+    fn inner(&self) -> &dyn PoolIo {
+        &*self.pool
+    }
+
     fn held_by(&self, holds: virtax_storage::bucket::Holds) {
         self.pool.held_by(holds);
     }
@@ -860,6 +1073,18 @@ impl PoolIo for Gated {
         self.pool.fresh(at, len);
     }
 
+    fn unwritten(&self, at: u64, len: u64) {
+        self.pool.unwritten(at, len);
+    }
+
+    fn shaped(&self, at: u64, len: u64, shape: virtax_storage::bucket::Shape) {
+        self.pool.shaped(at, len, shape);
+    }
+
+    fn checkpoints_apart(&self) -> Option<std::time::Duration> {
+        self.pool.checkpoints_apart()
+    }
+
     fn give_back(
         &self,
         at: u64,
@@ -872,6 +1097,8 @@ impl PoolIo for Gated {
         self.pool.forget(at, len);
     }
 }
+
+through!(Gated);
 
 /// A write the pool holds: where, what, and whom to answer.
 type HeldWrite = (u64, Arc<[u8]>, WriteDone);
@@ -892,12 +1119,29 @@ struct WritesHeld {
     /// Places answered not let go of yet, and still so until let go of
     /// (`let_held_give_backs_go`), whether or not new ones are held.
     held_give_backs: Mutex<std::collections::BTreeSet<u64>>,
+    /// While set, a flush waits before it reaches the pool, and is counted
+    /// among `flushes_waiting`: what was written before it is in the pool,
+    /// not yet put.
+    flushes_held: AtomicBool,
+    flushes_waiting: AtomicU64,
+    /// Once set, the next give-back let go of in a life (a kept one tried
+    /// again) waits before it reaches the pool, said by `give_back_paused`,
+    /// until `give_back_resumed`: the window between a retry's copy of what
+    /// is kept and its try.
+    give_back_pause: AtomicBool,
+    give_back_paused: AtomicBool,
+    give_back_resumed: AtomicBool,
 }
 
 impl WritesHeld {
     fn new(pool: Arc<dyn PoolIo>) -> Self {
         Self {
             give_backs_held: AtomicBool::new(false),
+            flushes_held: AtomicBool::new(false),
+            flushes_waiting: AtomicU64::new(0),
+            give_back_pause: AtomicBool::new(false),
+            give_back_paused: AtomicBool::new(false),
+            give_back_resumed: AtomicBool::new(false),
             held_give_backs: Mutex::new(std::collections::BTreeSet::new()),
             pool,
             held: Mutex::new(Some(Vec::new())),
@@ -986,7 +1230,11 @@ impl WritesHeld {
     }
 }
 
-impl PoolIo for WritesHeld {
+impl Through for WritesHeld {
+    fn inner(&self) -> &dyn PoolIo {
+        &*self.pool
+    }
+
     fn held_by(&self, holds: virtax_storage::bucket::Holds) {
         self.pool.held_by(holds);
     }
@@ -1015,6 +1263,13 @@ impl PoolIo for WritesHeld {
         self.pool.write_zeroes(at, len)
     }
     fn flush(&self) -> Result<(), PoolFailure> {
+        if self.flushes_held.load(Ordering::SeqCst) {
+            self.flushes_waiting.fetch_add(1, Ordering::SeqCst);
+            while self.flushes_held.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            self.flushes_waiting.fetch_sub(1, Ordering::SeqCst);
+        }
         self.pool.flush()
     }
     fn read_then(&self, at: u64, len: usize, done: ReadDone) {
@@ -1054,6 +1309,18 @@ impl PoolIo for WritesHeld {
         self.pool.fresh(at, len);
     }
 
+    fn unwritten(&self, at: u64, len: u64) {
+        self.pool.unwritten(at, len);
+    }
+
+    fn shaped(&self, at: u64, len: u64, shape: virtax_storage::bucket::Shape) {
+        self.pool.shaped(at, len, shape);
+    }
+
+    fn checkpoints_apart(&self) -> Option<std::time::Duration> {
+        self.pool.checkpoints_apart()
+    }
+
     fn give_back(
         &self,
         at: u64,
@@ -1068,10 +1335,48 @@ impl PoolIo for WritesHeld {
         self.pool.give_back(at, len)
     }
 
+    fn life(&self, at: u64) -> u64 {
+        self.pool.life(at)
+    }
+
+    fn new_life(&self, at: u64, len: u64) {
+        self.pool.new_life(at, len);
+    }
+
+    fn give_back_in(
+        &self,
+        at: u64,
+        len: u64,
+        life: u64,
+    ) -> Result<Option<virtax_storage::engine::LetGo>, virtax_storage::engine::PoolFailure> {
+        // Only the test's own retry, never a layer's idle look: those hand
+        // kept give-backs back too, and pausing one would hold its layer.
+        // It pauses before the hold is looked at, so that it may be paused
+        // while the put is on its way and go on once it has landed.
+        if thread::current().name() == Some("the-retry")
+            && self.give_back_pause.swap(false, Ordering::SeqCst)
+        {
+            self.give_back_paused.store(true, Ordering::SeqCst);
+            while !self.give_back_resumed.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        {
+            let mut held = self.held_give_backs.lock().expect("held give-backs");
+            if held.contains(&at) || self.give_backs_held.load(Ordering::SeqCst) {
+                held.insert(at);
+                return Ok(Some(virtax_storage::engine::LetGo::NotYet));
+            }
+        }
+        self.pool.give_back_in(at, len, life)
+    }
+
     fn forget(&self, at: u64, len: u64) {
         self.pool.forget(at, len);
     }
 }
+
+through!(WritesHeld);
 
 /// Fails the run, with every watched layer's state and the pool's, when a
 /// test has not ended by its limit: a stall shows what waits on what.
@@ -3080,7 +3385,11 @@ impl Limited {
     }
 }
 
-impl PoolIo for Limited {
+impl Through for Limited {
+    fn inner(&self) -> &dyn PoolIo {
+        &self.pool
+    }
+
     fn held_by(&self, holds: virtax_storage::bucket::Holds) {
         PoolIo::held_by(&self.pool, holds);
     }
@@ -3127,6 +3436,8 @@ impl PoolIo for Limited {
         }
     }
 }
+
+through!(Limited);
 
 #[test]
 #[ignore = "needs the pool: run by worker/storage/try/engine-on-worker"]
@@ -3818,7 +4129,11 @@ struct Counted {
     refreshed: std::sync::atomic::AtomicUsize,
 }
 
-impl PoolIo for Counted {
+impl Through for Counted {
+    fn inner(&self) -> &dyn PoolIo {
+        &*self.pool
+    }
+
     fn held_by(&self, holds: virtax_storage::bucket::Holds) {
         self.pool.held_by(holds);
     }
@@ -3872,6 +4187,18 @@ impl PoolIo for Counted {
         self.pool.fresh(at, len);
     }
 
+    fn unwritten(&self, at: u64, len: u64) {
+        self.pool.unwritten(at, len);
+    }
+
+    fn shaped(&self, at: u64, len: u64, shape: virtax_storage::bucket::Shape) {
+        self.pool.shaped(at, len, shape);
+    }
+
+    fn checkpoints_apart(&self) -> Option<std::time::Duration> {
+        self.pool.checkpoints_apart()
+    }
+
     fn give_back(
         &self,
         at: u64,
@@ -3884,6 +4211,8 @@ impl PoolIo for Counted {
         self.pool.forget(at, len);
     }
 }
+
+through!(Counted);
 
 #[test]
 fn a_place_past_a_pool_volume_that_did_not_grow_asks_its_size_once_however_often_it_is_tried() {
@@ -4206,6 +4535,7 @@ fn a_live_layer_whose_local_copies_are_dropped_while_reads_go_on_reads_back_whol
 /// when each worker let a volume go; a failing test prints it beside what
 /// the store applied, in order.
 mod sent {
+    use crate::through::Through;
     use std::sync::{Arc, Mutex, OnceLock};
     use std::time::Instant;
     use virtax_storage::bucket::{
@@ -4300,7 +4630,11 @@ mod sent {
 
     use virtax_storage::engine::{LetGo, PoolFailure, PoolIo, ReadDone, WriteDone};
 
-    impl PoolIo for PoolRecorded {
+    impl Through for PoolRecorded {
+        fn inner(&self) -> &dyn PoolIo {
+            &*self.inner
+        }
+
         fn size(&self) -> u64 {
             self.inner.size()
         }
@@ -4336,6 +4670,19 @@ mod sent {
             told(&self.node, "fresh", at, len);
             self.inner.fresh(at, len)
         }
+
+        fn unwritten(&self, at: u64, len: u64) {
+            told(&self.node, "unwritten", at, len);
+            self.inner.unwritten(at, len);
+        }
+
+        fn shaped(&self, at: u64, len: u64, shape: virtax_storage::bucket::Shape) {
+            self.inner.shaped(at, len, shape);
+        }
+
+        fn checkpoints_apart(&self) -> Option<std::time::Duration> {
+            self.inner.checkpoints_apart()
+        }
         fn give_back(&self, at: u64, len: u64) -> Result<LetGo, PoolFailure> {
             told(&self.node, "give back", at, len);
             self.inner.give_back(at, len)
@@ -4366,6 +4713,8 @@ mod sent {
             self.inner.write_bytes_then(at, data, done)
         }
     }
+
+    through!(PoolRecorded);
 
     fn tag(written: &Result<ETag, virtax_storage::bucket::Failure>) -> String {
         match written {
@@ -4404,18 +4753,20 @@ mod sent {
             data: bytes::Bytes,
             condition: Condition,
             tried: Tried,
+            shape: virtax_storage::bucket::Shape,
             by: std::time::Instant,
             done: WriteAnswer,
         ) {
             let at = self.sent(
                 key,
-                format!("put {condition:?} {tried:?} {} bytes", data.len()),
+                format!("put {condition:?} {tried:?} {shape:?} {} bytes", data.len()),
             );
             self.inner.write(
                 key,
                 data,
                 condition,
                 tried,
+                shape,
                 by,
                 Box::new(move |written| {
                     Self::answered(at, tag(&written));
@@ -4439,6 +4790,34 @@ mod sent {
 
         fn appends(&self) -> bool {
             self.inner.appends()
+        }
+
+        fn whole_over_grows_needs_held(&self) -> bool {
+            self.inner.whole_over_grows_needs_held()
+        }
+
+        fn rewrites_apart(&self) -> Option<std::time::Duration> {
+            self.inner.rewrites_apart()
+        }
+
+        fn traffic(&self) -> Option<virtax_storage::bucket::Traffic> {
+            self.inner.traffic()
+        }
+
+        fn retried(&self) -> Option<virtax_storage::bucket::Retried> {
+            self.inner.retried()
+        }
+
+        fn settled_by(&self, key: &str) -> Option<std::time::Instant> {
+            self.inner.settled_by(key)
+        }
+        fn list(
+            &self,
+            prefix: &str,
+            by: std::time::Instant,
+            done: Box<dyn FnOnce(Result<Vec<String>, virtax_storage::bucket::Failure>) + Send>,
+        ) {
+            self.inner.list(prefix, by, done);
         }
 
         fn append(
@@ -4594,6 +4973,9 @@ mod pin;
 
 #[path = "engine/follow.rs"]
 mod follow;
+
+#[path = "engine/zonal_store.rs"]
+mod zonal_store;
 
 #[path = "engine/warm_ahead.rs"]
 mod warm_ahead;
@@ -4966,7 +5348,11 @@ struct HeaderCrash {
     crashed: Arc<AtomicBool>,
 }
 
-impl PoolIo for HeaderCrash {
+impl Through for HeaderCrash {
+    fn inner(&self) -> &dyn PoolIo {
+        &*self.pool
+    }
+
     fn held_by(&self, holds: virtax_storage::bucket::Holds) {
         self.pool.held_by(holds);
     }
@@ -5026,6 +5412,18 @@ impl PoolIo for HeaderCrash {
         self.pool.fresh(at, len);
     }
 
+    fn unwritten(&self, at: u64, len: u64) {
+        self.pool.unwritten(at, len);
+    }
+
+    fn shaped(&self, at: u64, len: u64, shape: virtax_storage::bucket::Shape) {
+        self.pool.shaped(at, len, shape);
+    }
+
+    fn checkpoints_apart(&self) -> Option<std::time::Duration> {
+        self.pool.checkpoints_apart()
+    }
+
     fn give_back(
         &self,
         at: u64,
@@ -5038,6 +5436,8 @@ impl PoolIo for HeaderCrash {
         self.pool.forget(at, len);
     }
 }
+
+through!(HeaderCrash);
 
 struct SilentAfterCrash {
     inner: Arc<View>,
@@ -7322,7 +7722,7 @@ fn a_bucket_pool_says_what_it_asked_of_its_store() {
     let counts = pool.bucket_counts();
     match &place.bucket {
         None => assert_eq!(counts, None, "the file says nothing"),
-        Some((TestBucket::Remote(_), _)) => {
+        Some((TestBucket::Remote(_) | TestBucket::Zonal(_), _)) => {
             let traffic = counts
                 .and_then(|counts| counts.traffic)
                 .expect("the client's traffic");
@@ -7906,6 +8306,1111 @@ fn a_frozen_layer_opened_warned_learns_its_place_when_a_second_chain_names_it() 
     model.check(&first);
 }
 
+/// What a busy disk asks of a bucket that appends, object by object: its
+/// puts whole on there being none, its puts whole over a writing there, its
+/// appends and deletes, and the most of them one name takes in ten seconds.
+/// A disk written as a guest writes, in rounds each flushed, at
+/// `VIRTAX_TEST_BUSY_MIBS` a second (5 by default), is frozen once and moved
+/// once to another worker. With `VIRTAX_TEST_BUSY_SHORT` set, the pool is
+/// short: the record keeps 8 segments and another layer holds all but that
+/// many and `VIRTAX_TEST_BUSY_LEAVE` more (24 by default), and gives one
+/// back every `VIRTAX_TEST_BUSY_ROOM_EVERY_MS` if set; `VIRTAX_TEST_BUSY_POOL_MIB` is the pool's size (4096 by
+/// default). With `VIRTAX_TEST_BUSY_BUDGET` set, the store takes at
+/// most 10 whole writes and deletes of one name in 10 s, as a zonal bucket
+/// of Google Cloud Storage takes mutations, and answers the rest Throttled.
+/// It prints what the store was asked, what the guest's rounds took, and the
+/// layer's checkpoints and loans; it holds the counts to nothing.
+#[test]
+#[ignore = "a measure: run by hand, VIRTAX_TEST_BUSY_SECONDS long (20 by default)"]
+fn what_a_busy_disk_asks_of_each_object() {
+    let number = |name: &str, default: u64| -> u64 {
+        std::env::var(name)
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(default)
+    };
+    let seconds = number("VIRTAX_TEST_BUSY_SECONDS", 20);
+    let rate = number("VIRTAX_TEST_BUSY_MIBS", 5).max(1) * MIB;
+    let short = std::env::var_os("VIRTAX_TEST_BUSY_SHORT").is_some();
+    let budget = std::env::var_os("VIRTAX_TEST_BUSY_BUDGET").is_some();
+    let frozen = !short || std::env::var_os("VIRTAX_TEST_BUSY_FREEZE").is_some();
+    let pool_size = number("VIRTAX_TEST_BUSY_POOL_MIB", 4096) * MIB;
+    let (segment, chunk) = (64 * MIB, 16 * MIB);
+    let size = if short { 512 * MIB } else { 1024 * MIB };
+    let place = Place::new(pool_size, segment, chunk);
+    if short {
+        let mut state = place.record.state.lock().expect("record");
+        state.kept = 8;
+        let leave = state.kept + number("VIRTAX_TEST_BUSY_LEAVE", 24) as usize;
+        let mut free = state.free();
+        for held in &mut state.segments {
+            if free <= leave {
+                break;
+            }
+            if held.usage == Use::Free {
+                held.usage = Use::Held {
+                    by: NodeName::from("worker-9"),
+                    layer: AnyLayer::Disk(LayerName::from("other-0")),
+                };
+                free -= 1;
+            }
+        }
+    }
+    // With VIRTAX_TEST_BUSY_ROOM_EVERY_MS, the other layer gives back one
+    // of its segments that often: room that comes from outside, slowly.
+    let room_every = number("VIRTAX_TEST_BUSY_ROOM_EVERY_MS", 0);
+    if short && room_every > 0 {
+        let record = place.record.clone();
+        thread::spawn(move || {
+            loop {
+                thread::sleep(Duration::from_millis(room_every));
+                let other = AnyLayer::Disk(LayerName::from("other-0"));
+                let mut state = record.state.lock().expect("record");
+                match state
+                    .segments
+                    .iter_mut()
+                    .find(|segment| segment.layer() == Some(&other))
+                {
+                    Some(segment) => segment.usage = Use::Free,
+                    None => return,
+                }
+            }
+        });
+    }
+    let objects = Arc::new(virtax_storage::bucket::MemoryObjects::appending());
+    // With VIRTAX_TEST_BUSY_FLOOR_MS, the store asks a name's writings be
+    // that far apart, as a zonal bucket would: the engine's checkpoints are.
+    let floor = number("VIRTAX_TEST_BUSY_FLOOR_MS", 0);
+    if floor > 0 {
+        objects.set_rewrites_apart(Some(Duration::from_millis(floor)));
+    }
+    let tally = Arc::new(tally::Tally::new(Arc::new(objects)));
+    if budget {
+        tally.hold_to(10, Duration::from_secs(10));
+    }
+    let pool = || -> Arc<dyn PoolIo> {
+        let mut settings = virtax_storage::bucket::Settings::new("test/pool-a", pool_size, segment);
+        settings.piece = virtax_storage::bucket::PIECE;
+        Arc::new(virtax_storage::bucket::BucketPool::new(
+            Arc::clone(&tally) as Arc<dyn virtax_storage::bucket::Objects>,
+            settings,
+        ))
+    };
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-0"));
+    let mut written: HashMap<u64, u64> = HashMap::new();
+    let mut seed = 7u64;
+    let mut rounds: Vec<Duration> = Vec::new();
+    let sequential = if rate > 16 * MIB { MIB } else { 64 << 10 };
+    let started = Instant::now();
+    let mut bytes = 0u64;
+    let mut busy = |disk: &Disk, until: Instant, written: &mut HashMap<u64, u64>| {
+        let mut along = 0u64;
+        while Instant::now() < until {
+            let round = Instant::now();
+            for _ in 0..8 {
+                seed = next(seed);
+                let at = (seed >> 16) % (size / 4096) * 4096;
+                disk.write(at, &counted(seed, 4096)).expect("a write");
+                written.insert(at, seed);
+            }
+            let at = along % size;
+            seed = next(seed);
+            for block in 0..sequential / 4096 {
+                written.remove(&(at + block * 4096));
+            }
+            disk.write(at, &counted(seed, sequential as usize))
+                .expect("a write");
+            along += sequential;
+            disk.flush().expect("a flush");
+            rounds.push(round.elapsed());
+            bytes += 8 * 4096 + sequential;
+            let due = Duration::from_secs_f64(bytes as f64 / rate as f64);
+            if let Some(ahead) = due.checked_sub(started.elapsed()) {
+                thread::sleep(ahead);
+            }
+        }
+    };
+    // The layer as it goes, a second apart: where its checkpoint is, what
+    // it owes and borrowed, whether a guest's write waits for room.
+    let watched = Arc::new(Mutex::new(Vec::<(
+        Duration,
+        String,
+        virtax_storage::engine::LogStats,
+    )>::new()));
+    let watching = Arc::new(AtomicBool::new(true));
+    let watch = |engine: &Arc<Engine>, layer: &'static str| {
+        let (engine, watched, watching) = (
+            Arc::clone(engine),
+            Arc::clone(&watched),
+            Arc::clone(&watching),
+        );
+        thread::spawn(move || {
+            while watching.load(Ordering::SeqCst) {
+                if let Some(now) = engine.log_stats(&LayerName::from(layer)) {
+                    watched.lock().expect("the watch").push((
+                        started.elapsed(),
+                        layer.to_owned(),
+                        now,
+                    ));
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        })
+    };
+    let half = Duration::from_secs(seconds) / 2;
+    // A run that stops (a guest's write waiting for room that never comes)
+    // says what it saw and ends, rather than hang.
+    let finished = Arc::new(AtomicBool::new(false));
+    {
+        let (finished, watched, tally) = (
+            Arc::clone(&finished),
+            Arc::clone(&watched),
+            Arc::clone(&tally),
+        );
+        thread::spawn(move || {
+            let until = started + 2 * half + Duration::from_secs(180);
+            while Instant::now() < until {
+                if finished.load(Ordering::SeqCst) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(500));
+            }
+            println!("STALLED: the run did not end within 180 s of its time");
+            if let Some((at, layer, now)) = watched.lock().expect("the watch").last() {
+                println!(
+                    "at {at:?}, {layer}: pool short {}, owed {}, borrowed {}, waiting since {}, starved {}, room wanted {}",
+                    now.pool_short,
+                    now.owed,
+                    now.borrowed,
+                    now.waiting_since,
+                    now.starved,
+                    now.room_wanted
+                );
+            }
+            tally.print();
+            std::process::exit(3);
+        });
+    }
+    {
+        let first = place.worker_on("worker-0", pool());
+        let disk = first.warm(&VolumeName::from("v")).expect("warm");
+        watching.store(true, Ordering::SeqCst);
+        let watcher = watch(&first, "v-0");
+        busy(&disk, started + half / 2, &mut written);
+        // At a short pool a frozen layer would hold places the guest then
+        // lacks: there it is frozen only when asked.
+        if frozen {
+            first
+                .freeze(&VolumeName::from("v"), LayerName::from("v-1"))
+                .expect("freeze");
+            watching.store(false, Ordering::SeqCst);
+            watcher.join().expect("the watch");
+            watching.store(true, Ordering::SeqCst);
+            let watcher = watch(&first, "v-1");
+            busy(&disk, started + half, &mut written);
+            disk.flush().expect("a flush");
+            settle(&first);
+            watching.store(false, Ordering::SeqCst);
+            watcher.join().expect("the watch");
+        } else {
+            busy(&disk, started + half, &mut written);
+            disk.flush().expect("a flush");
+            settle(&first);
+            watching.store(false, Ordering::SeqCst);
+            watcher.join().expect("the watch");
+        }
+        let _ = first.stop();
+    }
+    let moved = started.elapsed();
+    let live = if frozen { "v-1" } else { "v-0" };
+    let below: &[&str] = if frozen { &["v-0"] } else { &[] };
+    place
+        .record
+        .put("v", size, below, Some(live), Some("worker-1"));
+    let second = place.worker_on("worker-1", pool());
+    let disk = second
+        .warm(&VolumeName::from("v"))
+        .expect("warm on another worker");
+    watching.store(true, Ordering::SeqCst);
+    let watcher = watch(&second, live);
+    busy(&disk, started + 2 * half, &mut written);
+    disk.flush().expect("a flush");
+    settle(&second);
+    watching.store(false, Ordering::SeqCst);
+    watcher.join().expect("the watch");
+    finished.store(true, Ordering::SeqCst);
+    let mut checked = 0;
+    for (at, seed) in written.iter().take(500) {
+        let mut read = vec![0; 4096];
+        disk.read(*at, &mut read).expect("a read");
+        assert!(read == counted(*seed, 4096), "the block at {at} reads back");
+        checked += 1;
+    }
+    println!(
+        "a busy disk of {} MiB for {seconds} s at {} MiB/s asked, {} pool, store {}: frozen {frozen} at {:?}, moved at {moved:?}; {} MiB written in {:?} ({:.1} MiB/s); {checked} blocks read back",
+        size / MIB,
+        rate / MIB,
+        if short { "a short" } else { "a roomy" },
+        match (budget, floor) {
+            (true, 0) => String::from("holding one name to 10 whole writes or deletes in 10 s"),
+            (true, floor) => format!(
+                "holding one name to 10 whole writes or deletes in 10 s, checkpoints {floor} ms apart"
+            ),
+            (false, 0) => String::from("unlimited"),
+            (false, floor) => format!("unlimited, checkpoints {floor} ms apart"),
+        },
+        half / 2,
+        bytes / MIB,
+        started.elapsed(),
+        bytes as f64 / MIB as f64 / started.elapsed().as_secs_f64(),
+    );
+    rounds.sort();
+    let at = |share: f64| rounds[((rounds.len() as f64 * share) as usize).min(rounds.len() - 1)];
+    println!(
+        "the guest's rounds (writes and a flush): {}; median {:?}, p99 {:?}, slowest {:?}",
+        rounds.len(),
+        at(0.5),
+        at(0.99),
+        rounds.last().copied().unwrap_or_default()
+    );
+    let watched = watched.lock().expect("the watch");
+    for layer in ["v-0", "v-1"] {
+        let seen: Vec<&(Duration, String, virtax_storage::engine::LogStats)> = watched
+            .iter()
+            .filter(|(_, name, _)| name == layer)
+            .collect();
+        let moves = seen
+            .windows(2)
+            .filter(|pair| pair[0].2.checkpoint != pair[1].2.checkpoint)
+            .count();
+        let waiting = seen
+            .iter()
+            .filter(|(_, _, now)| now.waiting_since != 0)
+            .count();
+        let short_seen = seen.iter().filter(|(_, _, now)| now.pool_short).count();
+        let owed_most = seen.iter().map(|(_, _, now)| now.owed).max().unwrap_or(0);
+        if let Some((_, _, last)) = seen.last() {
+            println!(
+                "{layer}: {} looks 100 ms apart; its checkpoint moved at {moves} of them; the pool short at {short_seen}, a guest's write waiting for room at {waiting}; owed at most {owed_most}, borrowed {} ({} for checkpoints), short spells {}, escapes {}; the push spent {:?} pushing, {:?} on checkpoints, {:?} giving back, {:?} cleaning",
+                seen.len(),
+                last.borrowed,
+                last.borrowed_for_checkpoints,
+                last.short_spells,
+                last.escapes,
+                last.spent[0],
+                last.spent[1],
+                last.spent[2],
+                last.spent[3],
+            );
+        }
+    }
+    tally.print();
+}
+
+/// Where the pool's store asks a name's writings be far apart, a layer's
+/// checkpoints are begun no sooner than that after the last, and a
+/// checkpoint so held back is taken once the time has passed, not dropped:
+/// a layer written fast, then left, ends checkpointed within a segment of
+/// its end.
+#[test]
+fn checkpoints_are_held_apart_as_the_store_asks_and_none_is_dropped() {
+    const APART: Duration = Duration::from_millis(500);
+    let place = Place::small();
+    let objects = Arc::new(virtax_storage::bucket::MemoryObjects::appending());
+    objects.set_rewrites_apart(Some(APART));
+    let tally = Arc::new(tally::Tally::new(Arc::new(objects)));
+    let mut settings =
+        virtax_storage::bucket::Settings::new("test/pool-a", 512 * MIB, place.segment);
+    settings.piece = place.segment / 4;
+    let pool: Arc<dyn PoolIo> = Arc::new(virtax_storage::bucket::BucketPool::new(
+        Arc::clone(&tally) as Arc<dyn virtax_storage::bucket::Objects>,
+        settings,
+    ));
+    let size = 32 * MIB;
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-0"));
+    let engine = place.worker_on("worker-0", pool);
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    let mut model = Model::new(size);
+    for round in 0..8 {
+        model.write(&disk, 0, &pattern(round + 1, (6 * MIB) as usize));
+        disk.flush().expect("a flush");
+    }
+    for (key, at) in tally.slot_writes() {
+        // A slot piece's first writing is its header at the grant, its next
+        // the checkpoint's own: the ones after are a checkpoint each.
+        for pair in at.windows(2).skip(1) {
+            assert!(
+                pair[1] - pair[0] >= APART - Duration::from_millis(50),
+                "{key} written again {:?} after its last",
+                pair[1] - pair[0]
+            );
+        }
+    }
+    let left = Instant::now();
+    loop {
+        let now = stats(&engine, "v-0");
+        if now.end.saturating_sub(now.checkpoint) < place.segment {
+            break;
+        }
+        assert!(
+            left.elapsed() < APART * 4 + Duration::from_secs(5),
+            "a checkpoint held back was never taken: {} short of the end",
+            now.end - now.checkpoint
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    model.check(&disk);
+}
+
+/// A pool whose push writes fail once told, as a worker's that crashes
+/// with its push behind: a grant's header, written by itself, still lands.
+struct PushesFail {
+    pool: Arc<dyn PoolIo>,
+    failing: Arc<AtomicBool>,
+}
+
+impl Through for PushesFail {
+    fn inner(&self) -> &dyn PoolIo {
+        &*self.pool
+    }
+
+    fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone) {
+        match self.failing.load(Ordering::Acquire) {
+            true => done(Err(PoolFailure(String::from("the worker crashed")))),
+            false => self.pool.write_then(at, data, done),
+        }
+    }
+}
+
+through!(PushesFail);
+
+/// A live layer whose worker went with its push behind, its log already in
+/// a place granted past what was pushed (that place's header in the pool,
+/// nothing of the log after it), opened for writing again: what lies past
+/// what its push had pushed is no one's, so a bucket whose pieces all hold
+/// an earlier life never takes one as this life's. The push writes there
+/// as on a fresh place, no piece that grows put whole without Held, and the
+/// place's header stands: the layer opens again, on another worker, as it
+/// was written.
+#[test]
+fn a_layer_opened_again_writes_past_what_it_pushed_as_on_a_fresh_place() {
+    let place = Place::small();
+    let objects = Arc::new(virtax_storage::bucket::MemoryObjects::appending_held());
+    let piece = place.segment / 4;
+    for segment in 0..512 * MIB / place.segment {
+        for at in 0..4 {
+            objects.put_piece(
+                &format!("test/pool-a/{segment:08x}/{at:02x}"),
+                pattern(9, usize::try_from(piece).expect("fits")),
+            );
+        }
+    }
+    let tally = Arc::new(tally::Tally::new(Arc::new(objects)));
+    let bucket = || -> Arc<dyn PoolIo> {
+        let mut settings =
+            virtax_storage::bucket::Settings::new("test/pool-a", 512 * MIB, place.segment);
+        settings.piece = piece;
+        settings.patience = Duration::from_secs(1);
+        Arc::new(virtax_storage::bucket::BucketPool::new(
+            Arc::clone(&tally) as Arc<dyn virtax_storage::bucket::Objects>,
+            settings,
+        ))
+    };
+    let size = 32 * MIB;
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(size);
+    let failing = Arc::new(AtomicBool::new(false));
+    {
+        let engine = place.worker_on(
+            "worker-0",
+            Arc::new(PushesFail {
+                pool: bucket(),
+                failing: Arc::clone(&failing),
+            }),
+        );
+        let disk = engine.warm(&volume).expect("warm");
+        model.write(&disk, 0, &pattern(1, (3 * MIB) as usize));
+        disk.flush().expect("a flush");
+        settle(&engine);
+        failing.store(true, Ordering::Release);
+        // Past the first segment: the next is granted, its header written.
+        model.write(&disk, 3 * MIB, &pattern(2, (3 * MIB) as usize));
+        let _ = engine.stop_within(Duration::from_secs(2));
+    }
+    {
+        let engine = place.worker_on("worker-0", bucket());
+        let disk = engine.warm(&volume).expect("warm again");
+        model.check(&disk);
+        model.write(&disk, 6 * MIB, &pattern(3, (3 * MIB) as usize));
+        disk.flush().expect("a flush");
+        settle(&engine);
+        model.check(&disk);
+        let _ = engine.stop();
+    }
+    let (_, rewritten) = tally.shapes_broken();
+    assert!(
+        rewritten.is_empty(),
+        "a piece that grows put whole over a writing there: {rewritten:?}"
+    );
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-1"));
+    let other = place.worker_on("worker-1", bucket());
+    model.check(&other.warm(&volume).expect("opened again as the layer's"));
+}
+
+/// A released volume taken back by the worker it came from: what lies past
+/// its log's end in its places is no one's, so a bucket that let go of its
+/// copies at the release does not take an earlier life left there as this
+/// one's. Every piece of the bucket holds such a life (never deleted); the
+/// disk is written to the middle of a segment, released, taken back, and
+/// written on. No piece that grows is put whole over a writing there on the
+/// tag the pool kept, and the disk reads back as written.
+#[test]
+fn a_volume_taken_back_writes_past_its_end_as_on_a_fresh_place() {
+    let place = Place::small();
+    let objects = Arc::new(virtax_storage::bucket::MemoryObjects::appending_held());
+    let piece = place.segment / 4;
+    for segment in 0..512 * MIB / place.segment {
+        for at in 0..4 {
+            objects.put_piece(
+                &format!("test/pool-a/{segment:08x}/{at:02x}"),
+                pattern(9, usize::try_from(piece).expect("fits")),
+            );
+        }
+    }
+    let tally = Arc::new(tally::Tally::new(Arc::new(objects)));
+    let mut settings =
+        virtax_storage::bucket::Settings::new("test/pool-a", 512 * MIB, place.segment);
+    settings.piece = piece;
+    let pool: Arc<dyn PoolIo> = Arc::new(virtax_storage::bucket::BucketPool::new(
+        Arc::clone(&tally) as Arc<dyn virtax_storage::bucket::Objects>,
+        settings,
+    ));
+    let size = 32 * MIB;
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-0"));
+    let engine = place.worker_on("worker-0", pool);
+    let disk = engine.warm(&volume).expect("warm");
+    let mut model = Model::new(size);
+    model.write(&disk, 0, &pattern(1, (512 << 10) as usize));
+    disk.flush().expect("a flush");
+    engine
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release");
+    engine.resume(&volume).expect("taken back");
+    for round in 0..4 {
+        model.write(
+            &disk,
+            round * 3 * MIB,
+            &pattern(round + 2, (3 * MIB) as usize),
+        );
+        disk.flush().expect("a flush");
+    }
+    settle(&engine);
+    model.check(&disk);
+    let (_, rewritten) = tally.shapes_broken();
+    assert!(
+        rewritten.is_empty(),
+        "a piece that grows put whole over a writing there: {rewritten:?}"
+    );
+    // Every place keeps its header: the layer opens again, on another
+    // worker, as it was written.
+    let _ = engine.stop();
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-1"));
+    let mut settings =
+        virtax_storage::bucket::Settings::new("test/pool-a", 512 * MIB, place.segment);
+    settings.piece = piece;
+    let other = place.worker_on(
+        "worker-1",
+        Arc::new(virtax_storage::bucket::BucketPool::new(
+            Arc::clone(&tally) as Arc<dyn virtax_storage::bucket::Objects>,
+            settings,
+        )),
+    );
+    model.check(&other.warm(&volume).expect("opened again as the layer's"));
+}
+
+/// On a bucket that appends, each place's objects go in the shape the engine
+/// said: a log's grow, a freeze's map is written whole, a checkpoint's slot
+/// is written whole in place and never appended to; no place that grows (a
+/// log's) is put whole over a writing there on the tag the pool kept. A disk
+/// is written, checkpointed and frozen, and read back.
+#[test]
+fn each_place_s_objects_go_in_the_shape_the_engine_said() {
+    let place = Place::small();
+    let objects = Arc::new(virtax_storage::bucket::MemoryObjects::appending());
+    let tally = Arc::new(tally::Tally::new(Arc::new(objects)));
+    let mut settings =
+        virtax_storage::bucket::Settings::new("test/pool-a", 512 * MIB, place.segment);
+    settings.piece = place.segment / 4;
+    let pool: Arc<dyn PoolIo> = Arc::new(virtax_storage::bucket::BucketPool::new(
+        Arc::clone(&tally) as Arc<dyn virtax_storage::bucket::Objects>,
+        settings,
+    ));
+    let size = 32 * MIB;
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-0"));
+    let engine = place.worker_on("worker-0", pool);
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    let mut model = Model::new(size);
+    for round in 0..6 {
+        scribble(&mut model, &disk, 40 + round, 300);
+        disk.flush().expect("a flush");
+    }
+    engine
+        .freeze(&VolumeName::from("v"), LayerName::from("v-1"))
+        .expect("freeze");
+    for round in 0..3 {
+        scribble(&mut model, &disk, 60 + round, 300);
+        disk.flush().expect("a flush");
+    }
+    settle(&engine);
+    model.check(&disk);
+    let (appended, rewritten) = tally.shapes_broken();
+    assert!(
+        appended.is_empty(),
+        "a checkpoint slot appended to: {appended:?}"
+    );
+    assert!(
+        rewritten.is_empty(),
+        "a piece that grows put whole over a writing there: {rewritten:?}"
+    );
+    let shaped = tally.shaped();
+    assert!(
+        ["Grows", "Slot", "Whole"]
+            .iter()
+            .all(|shape| shaped.get(*shape).is_some_and(|count| *count > 0)),
+        "a log's, a checkpoint's and a freeze's map's shapes are all put: {shaped:?}"
+    );
+}
+
+/// Ends a test's forging of the pool's state when it goes.
+struct Forged;
+
+impl Drop for Forged {
+    fn drop(&mut self) {
+        tally::FORGING.with(|forging| forging.set(false));
+    }
+}
+
+/// Every write, append and delete a pool asks of its store, by key, as the
+/// store answered it.
+mod tally {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use virtax_storage::bucket::{
+        Condition, DeleteAnswer, ETag, Failure, HEADER, Objects, ReadAnswer, Shape, Tried,
+        WriteAnswer,
+    };
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    pub enum Asked {
+        /// Whole, on there being none.
+        First,
+        /// Whole, over a writing there, its piece's bytes those there and
+        /// more (or the same): a put an append could have made.
+        OverGrown,
+        /// Whole, over a writing there, some of the bytes there changed, on
+        /// the tag the pool kept: a piece written again below its end.
+        OverChanged,
+        /// Whole, over a writing there, on the tag a HEAD just gave: a life
+        /// before written over, or a piece taken over.
+        OverHeaded,
+        /// Whole, on no condition.
+        Always,
+        Append,
+        Delete,
+    }
+
+    thread_local! {
+        /// Set while a test writes into the pool past any worker.
+        pub static FORGING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// What each key took, and when.
+    type Taken = BTreeMap<String, Vec<(Instant, Asked)>>;
+
+    pub struct Tally {
+        inner: Arc<dyn Objects>,
+        taken: Arc<Mutex<Taken>>,
+        refused: Arc<Mutex<u64>>,
+        /// The length and crc32c of the piece's bytes of each object's last
+        /// writing taken: enough to tell a writing that only grew.
+        held: Arc<Mutex<BTreeMap<String, (usize, u32)>>>,
+        /// The tag a HEAD last gave each key.
+        headed: Arc<Mutex<BTreeMap<String, ETag>>>,
+        /// The shape each key's last whole writing was put in.
+        shapes: Arc<Mutex<BTreeMap<String, Shape>>>,
+        /// When each checkpoint slot's piece was written whole, by key.
+        slots: Arc<Mutex<BTreeMap<String, Vec<Instant>>>>,
+        /// Keys appended to after a checkpoint slot's writing.
+        appended_whole: Mutex<Vec<String>>,
+        /// Keys of pieces that grow, written whole over a writing there
+        /// without Held, and taken.
+        grown_rewritten: Arc<Mutex<Vec<String>>>,
+        /// The most whole writes and deletes of one name a window, as a
+        /// zonal bucket holds a name's mutations; none, no limit.
+        budget: Mutex<Option<(u32, Duration)>>,
+        /// Each name's window and its mutations in it.
+        windows: Mutex<BTreeMap<String, (u128, u32)>>,
+        /// The whole writes and deletes answered Throttled, by key.
+        throttled: Mutex<BTreeMap<String, u64>>,
+        epoch: Instant,
+    }
+
+    impl Tally {
+        pub fn new(inner: Arc<dyn Objects>) -> Self {
+            Self {
+                inner,
+                taken: Arc::default(),
+                refused: Arc::default(),
+                held: Arc::default(),
+                headed: Arc::default(),
+                shapes: Arc::default(),
+                slots: Arc::default(),
+                appended_whole: Mutex::new(Vec::new()),
+                grown_rewritten: Arc::default(),
+                budget: Mutex::new(None),
+                windows: Mutex::new(BTreeMap::new()),
+                throttled: Mutex::new(BTreeMap::new()),
+                epoch: Instant::now(),
+            }
+        }
+
+        /// From now on, at most `most` whole writes and deletes of one name
+        /// a `window`; the rest are answered Throttled.
+        pub fn hold_to(&self, most: u32, window: Duration) {
+            *self.budget.lock().expect("the tally") = Some((most, window));
+        }
+
+        /// Whether one more whole write or delete of `key` is within its
+        /// window's budget: counted if it is.
+        fn within(&self, key: &str) -> bool {
+            let Some((most, window)) = *self.budget.lock().expect("the tally") else {
+                return true;
+            };
+            let at = self.epoch.elapsed().as_nanos() / window.as_nanos().max(1);
+            let mut windows = self.windows.lock().expect("the tally");
+            let entry = windows.entry(key.to_owned()).or_insert((at, 0));
+            if entry.0 != at {
+                *entry = (at, 0);
+            }
+            if entry.1 >= most {
+                *self
+                    .throttled
+                    .lock()
+                    .expect("the tally")
+                    .entry(key.to_owned())
+                    .or_default() += 1;
+                return false;
+            }
+            entry.1 += 1;
+            true
+        }
+
+        fn note<T: Send + 'static>(
+            &self,
+            key: &str,
+            asked: Asked,
+            done: Box<dyn FnOnce(Result<T, Failure>) + Send>,
+        ) -> Box<dyn FnOnce(Result<T, Failure>) + Send> {
+            let (taken, refused, key) = (
+                Arc::clone(&self.taken),
+                Arc::clone(&self.refused),
+                key.to_owned(),
+            );
+            Box::new(move |answer| {
+                match &answer {
+                    Ok(_) => taken
+                        .lock()
+                        .expect("the tally")
+                        .entry(key)
+                        .or_default()
+                        .push((Instant::now(), asked)),
+                    Err(_) => *refused.lock().expect("the tally") += 1,
+                }
+                done(answer);
+            })
+        }
+
+        /// The most of `counted` one name took within any ten seconds.
+        fn most_in_ten(times: &[(Instant, Asked)], counted: &dyn Fn(Asked) -> bool) -> usize {
+            let times: Vec<Instant> = times
+                .iter()
+                .filter(|(_, asked)| counted(*asked))
+                .map(|(at, _)| *at)
+                .collect();
+            let mut most = 0;
+            let mut from = 0;
+            for to in 0..times.len() {
+                while times[to] - times[from] >= Duration::from_secs(10) {
+                    from += 1;
+                }
+                most = most.max(to + 1 - from);
+            }
+            most
+        }
+
+        /// The keys appended to though a slot's, and the keys of pieces that
+        /// grow written whole over a writing there on a kept tag.
+        pub fn shapes_broken(&self) -> (Vec<String>, Vec<String>) {
+            (
+                self.appended_whole.lock().expect("the tally").clone(),
+                self.grown_rewritten.lock().expect("the tally").clone(),
+            )
+        }
+
+        /// How many whole writings were taken in each shape.
+        /// When each checkpoint slot's piece was written whole, by key.
+        pub fn slot_writes(&self) -> BTreeMap<String, Vec<Instant>> {
+            self.slots.lock().expect("the tally").clone()
+        }
+
+        pub fn shaped(&self) -> BTreeMap<String, usize> {
+            let mut shaped = BTreeMap::new();
+            for shape in self.shapes.lock().expect("the tally").values() {
+                *shaped.entry(format!("{shape:?}")).or_default() += 1;
+            }
+            shaped
+        }
+
+        pub fn print(&self) {
+            let taken = self.taken.lock().expect("the tally");
+            let mut totals: BTreeMap<Asked, u64> = BTreeMap::new();
+            for asked in taken.values().flatten().map(|(_, asked)| *asked) {
+                *totals.entry(asked).or_default() += 1;
+            }
+            println!(
+                "objects {}; taken by kind {totals:?}; refused or failed {}",
+                taken.len(),
+                *self.refused.lock().expect("the tally")
+            );
+            let throttled = self.throttled.lock().expect("the tally");
+            if !throttled.is_empty() {
+                println!(
+                    "answered Throttled for the budget: {} times, on {} names: {:?}",
+                    throttled.values().sum::<u64>(),
+                    throttled.len(),
+                    throttled.iter().take(8).collect::<Vec<_>>()
+                );
+            }
+            let whole = |asked: Asked| !matches!(asked, Asked::Append);
+            let over = |asked: Asked| {
+                matches!(
+                    asked,
+                    Asked::OverGrown | Asked::OverChanged | Asked::OverHeaded
+                )
+            };
+            let any = |_: Asked| true;
+            let mut by_name: Vec<(&String, usize, usize, usize, usize)> = taken
+                .iter()
+                .map(|(key, times)| {
+                    (
+                        key,
+                        times.iter().filter(|(_, asked)| over(*asked)).count(),
+                        Self::most_in_ten(times, &over),
+                        Self::most_in_ten(times, &whole),
+                        Self::most_in_ten(times, &any),
+                    )
+                })
+                .collect();
+            let worst = |pick: fn(&(&String, usize, usize, usize, usize)) -> usize| {
+                by_name.iter().map(pick).max().unwrap_or(0)
+            };
+            let most_of = |kind: Asked| {
+                taken
+                    .values()
+                    .map(|times| Self::most_in_ten(times, &|asked| asked == kind))
+                    .max()
+                    .unwrap_or(0)
+            };
+            println!(
+                "one name's most in ten seconds: whole over a writing {} (grown {}, changed on a kept tag {}, on a HEAD's tag {}), whole or delete (a zonal store's opens) {}, any put {}",
+                worst(|row| row.2),
+                most_of(Asked::OverGrown),
+                most_of(Asked::OverChanged),
+                most_of(Asked::OverHeaded),
+                worst(|row| row.3),
+                worst(|row| row.4)
+            );
+            let names_over = by_name.iter().filter(|row| row.1 > 0).count();
+            println!("names written whole over a writing at least once: {names_over}");
+            by_name.sort_by_key(|row| std::cmp::Reverse((row.1, row.4)));
+            for (key, over, over_ten, whole_ten, any_ten) in by_name.iter().take(12) {
+                let kinds: BTreeMap<Asked, usize> =
+                    taken[*key]
+                        .iter()
+                        .fold(BTreeMap::new(), |mut kinds, (_, asked)| {
+                            *kinds.entry(*asked).or_default() += 1;
+                            kinds
+                        });
+                println!(
+                    "  {key}: over a writing {over} (most in 10 s {over_ten}), whole or delete most in 10 s {whole_ten}, any put most in 10 s {any_ten}; {kinds:?}"
+                );
+            }
+        }
+    }
+
+    impl Objects for Tally {
+        fn read(&self, key: &str, from: u64, into: Vec<u8>, by: Instant, done: ReadAnswer) {
+            self.inner.read(key, from, into, by, done);
+        }
+
+        fn read_if(
+            &self,
+            key: &str,
+            from: u64,
+            into: Vec<u8>,
+            tag: ETag,
+            by: Instant,
+            done: ReadAnswer,
+        ) {
+            self.inner.read_if(key, from, into, tag, by, done);
+        }
+
+        fn write(
+            &self,
+            key: &str,
+            data: bytes::Bytes,
+            condition: Condition,
+            tried: Tried,
+            shape: Shape,
+            by: Instant,
+            done: WriteAnswer,
+        ) {
+            if !self.within(key) {
+                return done(Err(Failure::Throttled));
+            }
+            let piece = data.get(HEADER..).unwrap_or_default();
+            let asked = match &condition {
+                Condition::IfAbsent => Asked::First,
+                Condition::Always => Asked::Always,
+                Condition::IfMatch(tag)
+                    if self.headed.lock().expect("the tally").remove(key).as_ref() == Some(tag) =>
+                {
+                    Asked::OverHeaded
+                }
+                Condition::IfMatch(_) => match self.held.lock().expect("the tally").get(key) {
+                    Some(&(len, crc))
+                        if piece.len() >= len && crc32c::crc32c(&piece[..len]) == crc =>
+                    {
+                        Asked::OverGrown
+                    }
+                    _ => Asked::OverChanged,
+                },
+            };
+            let held = Arc::clone(&self.held);
+            let (kept, owned) = ((piece.len(), crc32c::crc32c(piece)), key.to_owned());
+            let done: WriteAnswer = Box::new(move |answer| {
+                if answer.is_ok() {
+                    held.lock().expect("the tally").insert(owned, kept);
+                }
+                done(answer);
+            });
+            // A piece that grows, written whole over a writing there (on any
+            // tag, kept or a HEAD's) without the record's Holds behind it, and
+            // taken: what a zonal store's client refuses to do.
+            let grown_rewritten = (matches!(condition, Condition::IfMatch(_))
+                && shape == Shape::Grows
+                && tried != Tried::Held
+                && !FORGING.with(std::cell::Cell::get))
+            .then(|| {
+                let there = self
+                    .held
+                    .lock()
+                    .expect("the tally")
+                    .get(key)
+                    .map_or(0, |(len, _)| *len);
+                // What the store holds now, read back, to say where it
+                // and the put differ.
+                let (sent, came) = std::sync::mpsc::channel();
+                self.inner.read(
+                    key,
+                    HEADER as u64,
+                    vec![0; piece.len()],
+                    Instant::now() + Duration::from_secs(5),
+                    Box::new(move |read| {
+                        let _ = sent.send(read);
+                    }),
+                );
+                let first = match came.recv() {
+                    Ok(Ok((bytes, _))) => bytes
+                        .iter()
+                        .zip(piece)
+                        .position(|(was, now)| was != now)
+                        .map_or(String::from("none"), |at| at.to_string()),
+                    _ => String::from("unread"),
+                };
+                let from = std::backtrace::Backtrace::force_capture().to_string();
+                let from: Vec<&str> = from
+                    .lines()
+                    .filter(|line| line.contains("virtax_storage::engine::"))
+                    .map(str::trim)
+                    .take(6)
+                    .collect();
+                format!(
+                    "{key}: {there} bytes there, {} put, first differing at {first}, from {from:?}",
+                    piece.len()
+                )
+            });
+            let rewritten = Arc::clone(&self.grown_rewritten);
+            let done: WriteAnswer = Box::new(move |answer| {
+                if answer.is_ok()
+                    && let Some(grown) = grown_rewritten
+                {
+                    rewritten.lock().expect("the tally").push(grown);
+                }
+                done(answer);
+            });
+            let (shapes, slots) = (Arc::clone(&self.shapes), Arc::clone(&self.slots));
+            let shaped = key.to_owned();
+            let done: WriteAnswer = Box::new(move |answer| {
+                if answer.is_ok() {
+                    if shape == Shape::Slot {
+                        slots
+                            .lock()
+                            .expect("the tally")
+                            .entry(shaped.clone())
+                            .or_default()
+                            .push(Instant::now());
+                    }
+                    shapes.lock().expect("the tally").insert(shaped, shape);
+                }
+                done(answer);
+            });
+            let done = self.note(key, asked, done);
+            self.inner
+                .write(key, data, condition, tried, shape, by, done);
+        }
+
+        fn delete(&self, key: &str, tag: Option<ETag>, by: Instant, done: DeleteAnswer) {
+            if !self.within(key) {
+                return done(Err(Failure::Throttled));
+            }
+            self.held.lock().expect("the tally").remove(key);
+            let done = self.note(key, Asked::Delete, done);
+            self.inner.delete(key, tag, by, done);
+        }
+
+        fn settled_by(&self, key: &str) -> Option<Instant> {
+            self.inner.settled_by(key)
+        }
+
+        fn appends(&self) -> bool {
+            self.inner.appends()
+        }
+
+        fn whole_over_grows_needs_held(&self) -> bool {
+            self.inner.whole_over_grows_needs_held()
+        }
+
+        fn rewrites_apart(&self) -> Option<std::time::Duration> {
+            self.inner.rewrites_apart()
+        }
+
+        fn traffic(&self) -> Option<virtax_storage::bucket::Traffic> {
+            self.inner.traffic()
+        }
+
+        fn retried(&self) -> Option<virtax_storage::bucket::Retried> {
+            self.inner.retried()
+        }
+
+        fn append(
+            &self,
+            key: &str,
+            offset: u64,
+            data: bytes::Bytes,
+            condition: Condition,
+            tried: Tried,
+            by: Instant,
+            done: WriteAnswer,
+        ) {
+            let held = Arc::clone(&self.held);
+            let (added, owned, at) = (
+                (data.len(), crc32c::crc32c(&data)),
+                key.to_owned(),
+                offset as usize - HEADER,
+            );
+            let done: WriteAnswer = Box::new(move |answer| {
+                if answer.is_ok() {
+                    let mut held = held.lock().expect("the tally");
+                    // An append at the end grows what is known; anywhere else
+                    // what is there is no longer known.
+                    match held.get(&owned).copied() {
+                        Some((len, crc)) if len == at => {
+                            let grown = crc32c::crc32c_combine(crc, added.1, added.0);
+                            held.insert(owned, (len + added.0, grown));
+                        }
+                        _ => {
+                            held.remove(&owned);
+                        }
+                    }
+                }
+                done(answer);
+            });
+            if self
+                .shapes
+                .lock()
+                .expect("the tally")
+                .get(key)
+                .is_some_and(|shape| *shape == Shape::Slot)
+            {
+                self.appended_whole
+                    .lock()
+                    .expect("the tally")
+                    .push(key.to_owned());
+            }
+            let done = self.note(key, Asked::Append, done);
+            self.inner
+                .append(key, offset, data, condition, tried, by, done);
+        }
+
+        fn head(
+            &self,
+            key: &str,
+            by: Instant,
+            done: Box<dyn FnOnce(Result<Option<(u64, Option<ETag>)>, Failure>) + Send>,
+        ) {
+            let (headed, owned) = (Arc::clone(&self.headed), key.to_owned());
+            self.inner.head(
+                key,
+                by,
+                Box::new(move |answer| {
+                    if let Ok(Some((_, Some(tag)))) = &answer {
+                        headed.lock().expect("the tally").insert(owned, tag.clone());
+                    }
+                    done(answer);
+                }),
+            );
+        }
+
+        fn list(
+            &self,
+            prefix: &str,
+            by: Instant,
+            done: Box<dyn FnOnce(Result<Vec<String>, Failure>) + Send>,
+        ) {
+            self.inner.list(prefix, by, done);
+        }
+    }
+}
+
 /// A volume whose record is gone is let go with nothing of it frozen or
 /// pushed after, and told let go only once no write of its live layer is on
 /// its way to the pool: while a push's writes are held by the pool, the
@@ -8028,7 +9533,7 @@ fn a_stopped_save_returns_only_once_every_write_it_issued_has_answered() {
         .passes_headers_of
         .store(place.segment, Ordering::SeqCst);
     let engine = place.worker_on("worker-0", Arc::clone(&gated) as Arc<dyn PoolIo>);
-    let size = (2 * gated.writes_in_flight()).max(32 * MIB);
+    let size = (2 * PoolIo::writes_in_flight(gated.as_ref())).max(32 * MIB);
     let source = Source {
         pages: vec![Pages {
             from: Bytes(0),
@@ -8096,22 +9601,25 @@ fn a_volume_is_let_go_only_once_its_give_backs_kept_for_a_put_have_gone_back() {
 }
 
 /// The same for a drop: the volume is told dropped only once its layers'
-/// give-backs kept for a put on their way have gone back; within the drop's
-/// bound it fails and nothing is told.
+/// give-backs kept for a put on their way have gone back. The drop makes its
+/// live layer whole first, which waits for them too: while the put is on its
+/// way nothing is told, whole or dropped; once it lands, the drop ends.
 #[test]
 fn a_volume_is_told_dropped_only_once_its_give_backs_kept_for_a_put_have_gone_back() {
     let (place, engine, gated, volume) = with_a_give_back_kept();
     engine.kept_waits_most(Duration::from_millis(300));
-    assert!(
-        engine.drop_volume(&volume).is_err(),
-        "dropped while a give-back of its layer is kept for a put on its way"
-    );
+    let dropping = {
+        let (engine, volume) = (Arc::clone(&engine), volume.clone());
+        thread::spawn(move || engine.drop_volume(&volume))
+    };
+    thread::sleep(Duration::from_secs(1));
     assert!(!told_dropped(&place, &volume), "nothing told dropped");
     assert!(engine.kept_back() > 0, "the give-back is still kept");
     gated.let_held_give_backs_go();
     engine.kept_waits_most(Duration::from_secs(10));
-    engine
-        .drop_volume(&volume)
+    dropping
+        .join()
+        .expect("the drop ran")
         .expect("dropped once the put has landed");
     assert!(told_dropped(&place, &volume));
     assert_eq!(engine.kept_back(), 0, "the give-back went back first");
@@ -8153,6 +9661,558 @@ fn with_a_give_back_kept() -> (Place, Arc<Engine>, Arc<WritesHeld>, VolumeName) 
     gated.hold_give_backs(false);
     drop(disk);
     (place, engine, gated, volume)
+}
+
+/// A live layer that writes nothing more once a segment it gave back is kept
+/// for a put on its way: once the put lands (the double lets the pool's
+/// give-back go), the segment goes back to the cluster by itself, told and
+/// free again, with nothing else told by the layer and no write of the
+/// guest's waiting. A store's latency cannot hold such a put past the
+/// give-back (the checkpoint before it lands after every put issued before
+/// it): only a put asked again later can, so the double holds it.
+#[test]
+fn a_quiet_layers_give_back_kept_for_a_put_goes_back_once_the_put_lands() {
+    let (place, engine, gated, _volume) = with_a_give_back_kept();
+    let free = || place.record.state.lock().expect("record").free();
+    let kept = engine.kept_back();
+    assert!(kept > 0, "a give-back is kept");
+    let before = free();
+    let told = place.record.told().len();
+    // Quiet: nothing more is written, so nothing more is told.
+    thread::sleep(Duration::from_millis(1500));
+    assert_eq!(engine.kept_back(), kept, "kept while its put is on its way");
+    gated.let_held_give_backs_go();
+    let until = Instant::now() + Duration::from_secs(5);
+    while engine.kept_back() > 0 {
+        assert!(
+            Instant::now() < until,
+            "a quiet layer's kept give-back goes back once its put has landed: {} still kept, {} told since",
+            engine.kept_back(),
+            place.record.told().len() - told
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(free() >= before + kept, "the segments are free again");
+}
+
+/// A bucket pool place for the tests of places kept for a put: a memory
+/// bucket, whatever `VIRTAX_TEST_POOL` says, so that the bucket pool's own
+/// pieces are what is let go of.
+fn on_a_memory_bucket() -> Place {
+    let mut place = Place::small();
+    let mut settings =
+        virtax_storage::bucket::Settings::new("test/pool-a", 512 * MIB, place.segment);
+    settings.piece = place.segment / 4;
+    settings.request = Duration::from_secs(5);
+    settings.patience = Duration::from_secs(2);
+    place.bucket = Some((
+        TestBucket::Memory(Arc::new(virtax_storage::bucket::MemoryObjects::default())),
+        settings,
+    ));
+    // The tally was made of the bucket the suite runs on: these tests' own
+    // bucket is not that one.
+    place.tally = None;
+    place
+}
+
+/// Writes `disk` over its first segment until a checkpoint gives a segment
+/// of `layer` back while the double answers that a put of it is on its way:
+/// kept by the engine. Answers the place kept.
+fn a_give_back_kept_of(engine: &Engine, gated: &WritesHeld, disk: &Disk, model: &mut Model) -> u64 {
+    for at in 0..4u64 {
+        model.write(disk, at * 2 * MIB, &pattern(at + 1, (2 * MIB) as usize));
+    }
+    disk.flush().expect("a flush");
+    settle(engine);
+    gated.hold_give_backs(true);
+    let until = Instant::now() + Duration::from_secs(60);
+    let mut round = 0u64;
+    while engine.kept_back() == 0 {
+        assert!(Instant::now() < until, "a segment given back is kept");
+        round += 1;
+        model.write(disk, 0, &pattern(round + 100, (4 * MIB) as usize));
+        disk.flush().expect("a flush");
+        thread::sleep(Duration::from_millis(50));
+    }
+    gated.hold_give_backs(false);
+    *gated
+        .held_give_backs
+        .lock()
+        .expect("held give-backs")
+        .iter()
+        .next()
+        .expect("a place held")
+}
+
+/// Waits until `layer` is told whole, and answers what it named.
+fn told_whole(place: &Place, layer: &AnyLayer, within: Duration) -> Option<Vec<(PoolName, u64)>> {
+    let until = Instant::now() + within;
+    loop {
+        let found = place.record.told().iter().find_map(|told| match told {
+            Told::Whole { layer: whole, of } if whole == layer => Some(of.clone()),
+            _ => None,
+        });
+        if let Some(of) = found {
+            return of;
+        }
+        assert!(Instant::now() < until, "{layer:?} told whole");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A live layer begun here (as every one after a volume's first), frozen
+/// while a segment it gave back is kept for a put on its way, is told whole
+/// only once that segment has gone back to the cluster: whole frees every
+/// place this worker holds for it that it does not name, and would free that
+/// one under its put.
+#[test]
+fn a_frozen_layer_is_told_whole_only_once_its_give_backs_kept_for_a_put_have_gone_back() {
+    let place = on_a_memory_bucket();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", 64 * MIB, &[], Some("v-0"), Some("worker-0"));
+    let gated = Arc::new(WritesHeld::new(place.base()));
+    gated.let_go();
+    let engine = place.worker_on("worker-0", Arc::clone(&gated) as Arc<dyn PoolIo>);
+    let disk = engine.warm(&volume).expect("warm");
+    let mut model = Model::new(64 * MIB);
+    engine
+        .freeze(&volume, LayerName::from("v-1"))
+        .expect("v-1 begun here");
+    let a = AnyLayer::Disk(LayerName::from("v-1"));
+    let s = a_give_back_kept_of(&engine, &gated, &disk, &mut model);
+    engine
+        .freeze(&volume, LayerName::from("v-2"))
+        .expect("v-1 frozen");
+    thread::sleep(Duration::from_millis(1500));
+    assert!(
+        !place
+            .record
+            .told()
+            .iter()
+            .any(|told| matches!(told, Told::Whole { layer, .. } if *layer == a)),
+        "told whole while a give-back of it is kept for a put on its way"
+    );
+    assert!(engine.kept_back() > 0, "the give-back is still kept");
+    gated.let_held_give_backs_go();
+    let named = told_whole(&place, &a, Duration::from_secs(30)).expect("naming its places");
+    assert!(!named.iter().any(|(_, at)| *at == s), "S is not named");
+    let told = place.record.told();
+    let whole_at = told
+        .iter()
+        .position(|told| matches!(told, Told::Whole { layer, .. } if *layer == a))
+        .expect("told whole");
+    let given_at = told
+        .iter()
+        .position(|told| {
+            matches!(told, Told::GivenBack { layer, segments } if *layer == a && segments.iter().any(|(_, at)| *at == s))
+        })
+        .expect("S told given back");
+    assert!(given_at < whole_at, "S is told given back before whole");
+    assert_eq!(engine.kept_back(), 0);
+    model.check(&disk);
+}
+
+/// A segment a live layer gave back while a put of it was on its way, kept
+/// by the engine, that the record frees all the same (by any way it frees a
+/// place: as a restart's would, never told it given back), granted again on
+/// this worker to another volume's layer B. B writes there, its write in the
+/// pool and not yet put when the put of the place's life before lands and a
+/// tell of another layer's follows: what B wrote, answered and flushed,
+/// reads back as written on another worker.
+#[test]
+fn a_place_kept_for_a_put_and_granted_again_here_keeps_what_its_new_holder_wrote() {
+    let place = on_a_memory_bucket();
+    place
+        .record
+        .put("v", 64 * MIB, &[], Some("v-0"), Some("worker-0"));
+    let gated = Arc::new(WritesHeld::new(place.base()));
+    gated.let_go();
+    let engine = place.worker_on("worker-0", Arc::clone(&gated) as Arc<dyn PoolIo>);
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    let mut model = Model::new(64 * MIB);
+    let s = a_give_back_kept_of(&engine, &gated, &disk, &mut model);
+    // The record frees S, held here for v-0 and kept by the engine; what is
+    // free below S is taken, so that the next grant is S.
+    {
+        let mut state = place.record.state.lock().expect("record");
+        for segment in &mut state.segments {
+            if segment.at == s {
+                segment.usage = Use::Free;
+            } else if segment.usage == Use::Free && segment.at < s {
+                segment.usage = Use::Held {
+                    by: NodeName::from("worker-9"),
+                    layer: AnyLayer::Disk(LayerName::from("other-0")),
+                };
+            }
+        }
+    }
+    // B, of another volume here: granted S at its first write, which is
+    // pushed and put, its header with it.
+    let size = 16 * MIB;
+    place
+        .record
+        .put("w", size, &[], Some("w-0"), Some("worker-0"));
+    let b_disk = engine.warm(&VolumeName::from("w")).expect("warm w");
+    let mut b_model = Model::new(size);
+    let b = AnyLayer::Disk(LayerName::from("w-0"));
+    b_model.write(&b_disk, 0, &pattern(200, 4096));
+    let pushed_into_s = |place: &Place| {
+        let granted = place
+            .record
+            .state
+            .lock()
+            .expect("record")
+            .segments
+            .iter()
+            .any(|segment| segment.at == s && segment.layer() == Some(&b));
+        let now = stats(&engine, "w-0");
+        granted && now.pushed >= now.end
+    };
+    let until = Instant::now() + Duration::from_secs(30);
+    while !pushed_into_s(&place) {
+        assert!(Instant::now() < until, "S granted to B, its write pushed");
+        thread::sleep(Duration::from_millis(5));
+    }
+    // B writes again into S's first piece, not yet full; its flush is held,
+    // so the piece is in the pool, written and not yet put.
+    gated.flushes_held.store(true, Ordering::SeqCst);
+    let written = pattern(201, 256 * 1024);
+    b_model.write(&b_disk, 4096, &written);
+    let until = Instant::now() + Duration::from_secs(30);
+    while gated.flushes_waiting.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < until, "B's push at its flush");
+        thread::sleep(Duration::from_millis(5));
+    }
+    // The put of S's life before lands, and a tell that needs no flush
+    // follows (another volume frozen).
+    gated.let_held_give_backs_go();
+    place
+        .record
+        .put("u", size, &[], Some("u-0"), Some("worker-0"));
+    let _u = engine.warm(&VolumeName::from("u")).expect("warm u");
+    engine
+        .freeze(&VolumeName::from("u"), LayerName::from("u-1"))
+        .expect("u frozen");
+    thread::sleep(Duration::from_millis(200));
+    gated.flushes_held.store(false, Ordering::SeqCst);
+    b_disk.flush().expect("B's flush");
+    settle(&engine);
+    engine
+        .freeze(&VolumeName::from("w"), LayerName::from("w-1"))
+        .expect("B frozen");
+    let _ = told_whole(&place, &b, Duration::from_secs(30));
+    place
+        .record
+        .put("copy", size, &["w-0"], Some("copy-0"), Some("worker-1"));
+    let reader = place.worker("worker-1");
+    let copy = reader
+        .warm(&VolumeName::from("copy"))
+        .expect("warm the copy");
+    let mut read = vec![0; written.len()];
+    copy.read(4096, &mut read).expect("a read");
+    assert!(
+        read == written,
+        "what B wrote into the place granted again reads back as written"
+    );
+    b_model.check(&copy);
+}
+
+/// A drop of a volume whose live layer has a give-back kept for a put on its
+/// way, while another thread hands kept give-backs back on end, as the tells
+/// of other layers do: the segment stays kept while it is tried, so neither
+/// wait (the frozen layer's before whole, the drop's before dropped) finds
+/// it gone while its put is still on its way. Nothing is told whole or
+/// dropped until it lands; then the give-back, whole and dropped, in order.
+#[test]
+fn a_drop_waiting_for_a_kept_give_back_is_not_told_while_another_hand_back_tries_it() {
+    let (place, engine, gated, volume) = with_a_give_back_kept();
+    let v0 = AnyLayer::Disk(LayerName::from("v-0"));
+    let stop = Arc::new(AtomicBool::new(false));
+    let looping = {
+        let (engine, stop) = (Arc::clone(&engine), Arc::clone(&stop));
+        thread::spawn(move || {
+            while !stop.load(Ordering::Acquire) {
+                let _ = engine.give_back_kept();
+            }
+        })
+    };
+    let dropping = {
+        let (engine, volume) = (Arc::clone(&engine), volume.clone());
+        thread::spawn(move || engine.drop_volume(&volume))
+    };
+    thread::sleep(Duration::from_secs(2));
+    let whole = |told: &Told| matches!(told, Told::Whole { layer, .. } if *layer == v0);
+    assert!(
+        !place.record.told().iter().any(whole),
+        "told whole while a give-back of it is kept for a put on its way"
+    );
+    assert!(!told_dropped(&place, &volume), "nothing told dropped");
+    assert!(engine.kept_back() > 0, "the give-back is still kept");
+    gated.let_held_give_backs_go();
+    dropping
+        .join()
+        .expect("the drop ran")
+        .expect("dropped once the put has landed");
+    stop.store(true, Ordering::Release);
+    looping.join().expect("the loop ends");
+    let told = place.record.told();
+    let given = told
+        .iter()
+        .position(|told| matches!(told, Told::GivenBack { layer, .. } if *layer == v0))
+        .expect("the kept give-back told");
+    let whole_at = told.iter().position(whole).expect("told whole");
+    let dropped_at = told
+        .iter()
+        .position(|told| matches!(told, Told::Dropped(of) if *of == volume))
+        .expect("told dropped");
+    assert!(
+        given < whole_at && whole_at < dropped_at,
+        "given back, whole, dropped"
+    );
+    assert_eq!(engine.kept_back(), 0);
+}
+
+/// A retry of kept give-backs that copied what is kept, its try still to
+/// come, while the record frees the place and grants it here to another
+/// volume's layer B, which writes there: the try lets go of nothing of B's
+/// life, its writes in the pool and not yet put, and tells nothing; what B
+/// wrote reads back as written on another worker.
+#[test]
+fn a_kept_give_back_tried_after_its_place_was_granted_again_lets_go_of_nothing_of_the_new_life() {
+    let place = on_a_memory_bucket();
+    place
+        .record
+        .put("v", 64 * MIB, &[], Some("v-0"), Some("worker-0"));
+    let gated = Arc::new(WritesHeld::new(place.base()));
+    gated.let_go();
+    let engine = place.worker_on("worker-0", Arc::clone(&gated) as Arc<dyn PoolIo>);
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    let mut model = Model::new(64 * MIB);
+    let s = a_give_back_kept_of(&engine, &gated, &disk, &mut model);
+    let size = 16 * MIB;
+    place
+        .record
+        .put("w", size, &[], Some("w-0"), Some("worker-0"));
+    let b_disk = engine.warm(&VolumeName::from("w")).expect("warm w");
+    settle(&engine);
+    // A retry copies what is kept and waits before its try, the put of S's
+    // life before still on its way.
+    gated.give_back_pause.store(true, Ordering::SeqCst);
+    let retry = {
+        let engine = Arc::clone(&engine);
+        thread::Builder::new()
+            .name(String::from("the-retry"))
+            .spawn(move || engine.give_back_kept())
+            .expect("the retry's thread")
+    };
+    let until = Instant::now() + Duration::from_secs(10);
+    while !gated.give_back_paused.load(Ordering::SeqCst) {
+        assert!(Instant::now() < until, "the retry at its try");
+        thread::sleep(Duration::from_millis(5));
+    }
+    // Meanwhile the record frees S, and grants it here to B.
+    {
+        let mut state = place.record.state.lock().expect("record");
+        for segment in &mut state.segments {
+            if segment.at == s {
+                segment.usage = Use::Free;
+            } else if segment.usage == Use::Free && segment.at < s {
+                segment.usage = Use::Held {
+                    by: NodeName::from("worker-9"),
+                    layer: AnyLayer::Disk(LayerName::from("other-0")),
+                };
+            }
+        }
+    }
+    let b = AnyLayer::Disk(LayerName::from("w-0"));
+    let mut b_model = Model::new(size);
+    b_model.write(&b_disk, 0, &pattern(200, 4096));
+    let until = Instant::now() + Duration::from_secs(30);
+    loop {
+        let granted = place
+            .record
+            .state
+            .lock()
+            .expect("record")
+            .segments
+            .iter()
+            .any(|segment| segment.at == s && segment.layer() == Some(&b));
+        let now = stats(&engine, "w-0");
+        if granted && now.pushed >= now.end {
+            break;
+        }
+        assert!(Instant::now() < until, "S granted to B, its write pushed");
+        thread::sleep(Duration::from_millis(5));
+    }
+    // Before the grant, the life before was S's: a tell meanwhile may have
+    // told it given back. From the grant on, nothing is told of it.
+    let told_at_grant = place.record.told().len();
+    gated.flushes_held.store(true, Ordering::SeqCst);
+    let written = pattern(201, 256 * 1024);
+    b_model.write(&b_disk, 4096, &written);
+    let until = Instant::now() + Duration::from_secs(30);
+    while gated.flushes_waiting.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < until, "B's push at its flush");
+        thread::sleep(Duration::from_millis(5));
+    }
+    // The put of S's life before lands, and the retry tries its copy now,
+    // B's piece written and not yet put.
+    gated.let_held_give_backs_go();
+    gated.give_back_resumed.store(true, Ordering::SeqCst);
+    // It may hand back another kept segment of v-0's, whose put landed
+    // too: of S, nothing (below).
+    let _ = retry.join().expect("the retry ran");
+    assert!(
+        !place.record.told()[told_at_grant..].iter().any(|told| {
+            matches!(told, Told::GivenBack { layer, segments } if *layer == AnyLayer::Disk(LayerName::from("v-0")) && segments.iter().any(|(_, at)| *at == s))
+        }),
+        "the place is not told given back for the life before"
+    );
+    gated.flushes_held.store(false, Ordering::SeqCst);
+    b_disk.flush().expect("B's flush");
+    settle(&engine);
+    engine
+        .freeze(&VolumeName::from("w"), LayerName::from("w-1"))
+        .expect("B frozen");
+    let _ = told_whole(&place, &b, Duration::from_secs(30));
+    place
+        .record
+        .put("copy", size, &["w-0"], Some("copy-0"), Some("worker-1"));
+    let reader = place.worker("worker-1");
+    let copy = reader
+        .warm(&VolumeName::from("copy"))
+        .expect("warm the copy");
+    let mut read = vec![0; written.len()];
+    copy.read(4096, &mut read).expect("a read");
+    assert!(
+        read == written,
+        "what B wrote into the place granted again reads back as written"
+    );
+    b_model.check(&copy);
+}
+
+/// A place kept here for a put of its life before, freed by the record and
+/// granted on another worker to a layer C, which then comes here: its open
+/// finds the place as C's, with no grant made here. What was kept of it is
+/// let go of then, so that the kept give-back, once its put lands, lets go
+/// of nothing of C's writes there, in the pool and not yet put.
+#[test]
+fn a_place_kept_for_a_put_and_found_here_as_another_layers_keeps_what_that_layer_writes() {
+    let place = on_a_memory_bucket();
+    place
+        .record
+        .put("v", 64 * MIB, &[], Some("v-0"), Some("worker-0"));
+    let gated = Arc::new(WritesHeld::new(place.base()));
+    gated.let_go();
+    let engine = place.worker_on("worker-0", Arc::clone(&gated) as Arc<dyn PoolIo>);
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    let mut model = Model::new(64 * MIB);
+    let s = a_give_back_kept_of(&engine, &gated, &disk, &mut model);
+    {
+        let mut state = place.record.state.lock().expect("record");
+        for segment in &mut state.segments {
+            if segment.at == s {
+                segment.usage = Use::Free;
+            } else if segment.usage == Use::Free && segment.at < s {
+                segment.usage = Use::Held {
+                    by: NodeName::from("worker-9"),
+                    layer: AnyLayer::Disk(LayerName::from("other-0")),
+                };
+            }
+        }
+    }
+    // C, on worker-1, is granted S and writes there, all of it pushed.
+    let size = 16 * MIB;
+    let c = AnyLayer::Disk(LayerName::from("c-0"));
+    place
+        .record
+        .put("c", size, &[], Some("c-0"), Some("worker-1"));
+    let mut c_model = Model::new(size);
+    {
+        let other = place.worker("worker-1");
+        let c_disk = other.warm(&VolumeName::from("c")).expect("warm c there");
+        c_model.write(&c_disk, 0, &pattern(200, 4096));
+        c_disk.flush().expect("a flush there");
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
+            let granted = place
+                .record
+                .state
+                .lock()
+                .expect("record")
+                .segments
+                .iter()
+                .any(|segment| segment.at == s && segment.layer() == Some(&c));
+            let now = stats(&other, "c-0");
+            if granted && now.pushed >= now.end {
+                break;
+            }
+            assert!(
+                Instant::now() < until,
+                "S granted to C there, its write pushed"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        settle(&other);
+        let _ = other.stop();
+    }
+    // C comes here: what worker-1 held for it, worker-0 holds.
+    {
+        let mut state = place.record.state.lock().expect("record");
+        for segment in &mut state.segments {
+            if let Use::Held { by, layer } = &mut segment.usage
+                && by.as_str() == "worker-1"
+                && *layer == c
+            {
+                *by = NodeName::from("worker-0");
+            }
+        }
+        if let Some(volume) = state.volumes.get_mut(&VolumeName::from("c")) {
+            volume.open = Some(NodeName::from("worker-0"));
+        }
+    }
+    let kept_before = engine.kept_back();
+    let c_disk = engine.warm(&VolumeName::from("c")).expect("warm c here");
+    assert_eq!(
+        engine.kept_back(),
+        kept_before - 1,
+        "what was kept of the place found as C's, and that alone, is let go of"
+    );
+    // C writes into S here, its flush held; the put of S's life before
+    // lands, and a retry runs.
+    gated.flushes_held.store(true, Ordering::SeqCst);
+    let written = pattern(201, 256 * 1024);
+    c_model.write(&c_disk, 4096, &written);
+    let until = Instant::now() + Duration::from_secs(30);
+    while gated.flushes_waiting.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < until, "C's push at its flush");
+        thread::sleep(Duration::from_millis(5));
+    }
+    gated.let_held_give_backs_go();
+    let _ = engine.give_back_kept();
+    gated.flushes_held.store(false, Ordering::SeqCst);
+    c_disk.flush().expect("C's flush");
+    settle(&engine);
+    engine
+        .freeze(&VolumeName::from("c"), LayerName::from("c-1"))
+        .expect("C frozen");
+    let _ = told_whole(&place, &c, Duration::from_secs(30));
+    place
+        .record
+        .put("copy", size, &["c-0"], Some("copy-0"), Some("worker-2"));
+    let reader = place.worker("worker-2");
+    let copy = reader
+        .warm(&VolumeName::from("copy"))
+        .expect("warm the copy");
+    let mut read = vec![0; written.len()];
+    copy.read(4096, &mut read).expect("a read");
+    assert!(
+        read == written,
+        "what C wrote into the place found here reads back as written"
+    );
+    c_model.check(&copy);
 }
 
 /// The same for a volume given up once another worker has it: released for
