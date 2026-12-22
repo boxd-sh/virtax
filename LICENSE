@@ -9,8 +9,8 @@ own LICENSE file. The full text of the core license follows this summary.
    clients (control/api/, client/), the protocol and model crates with their
    .proto files (cluster/protocol/, cluster/proto/, machine/), the names a
    fabric gives what it carries (fabric/names/), the shared
-   program helpers (program/, guest/program/), the dashboards (monitoring/),
-   the Terraform provider (terraform/) and README.md and CONTRIBUTING.md.
+   program helpers (program/, guest/program/), the dashboards (monitoring/)
+   and README.md and CONTRIBUTING.md.
 
    License: LICENSES/Apache-2.0.txt
 
