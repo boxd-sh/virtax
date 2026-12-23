@@ -1,6 +1,7 @@
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Write as _};
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -45,6 +46,7 @@ pub struct Disk;
 
 /// A new file that only its owner can read or write, from the moment it is
 /// there.
+#[cfg(unix)]
 pub(crate) fn private_file(path: &Path) -> io::Result<fs::File> {
     fs::OpenOptions::new()
         .write(true)
@@ -53,25 +55,65 @@ pub(crate) fn private_file(path: &Path) -> io::Result<fs::File> {
         .open(path)
 }
 
+/// On Windows the file is made empty and given its access list before a
+/// byte is written to it.
+#[cfg(windows)]
+pub(crate) fn private_file(path: &Path) -> io::Result<fs::File> {
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    crate::alone::own_alone(path, crate::alone::Kind::File)?;
+    Ok(file)
+}
+
 impl Steps for Disk {
+    #[cfg(unix)]
     fn create_dir(&self, path: &Path) -> io::Result<()> {
         fs::DirBuilder::new().mode(0o700).create(path)
+    }
+
+    #[cfg(windows)]
+    fn create_dir(&self, path: &Path) -> io::Result<()> {
+        fs::create_dir(path)?;
+        crate::alone::own_alone(path, crate::alone::Kind::Directory)
     }
 
     fn create_file(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
         private_file(path)?.write_all(bytes)
     }
 
+    #[cfg(unix)]
     fn sync_file(&self, path: &Path) -> io::Result<()> {
         fs::File::open(path)?.sync_all()
     }
 
+    /// Windows flushes a file only through a handle that may write it.
+    #[cfg(windows)]
+    fn sync_file(&self, path: &Path) -> io::Result<()> {
+        fs::OpenOptions::new().write(true).open(path)?.sync_all()
+    }
+
+    #[cfg(unix)]
     fn sync_dir(&self, path: &Path) -> io::Result<()> {
         fs::File::open(path)?.sync_all()
     }
 
+    /// Windows has no directory to sync: each rename is on disk before it
+    /// returns ([`crate::alone::rename`]).
+    #[cfg(windows)]
+    fn sync_dir(&self, _: &Path) -> io::Result<()> {
+        Ok(())
+    }
+
+    #[cfg(unix)]
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         fs::rename(from, to)
+    }
+
+    #[cfg(windows)]
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        crate::alone::rename(from, to)
     }
 }
 
@@ -111,10 +153,25 @@ fn followed(dir: &Path) -> Result<PathBuf> {
     anyhow::bail!("{} is a link that leads to no end", dir.display())
 }
 
+#[cfg(unix)]
+fn open_directory(path: &Path) -> io::Result<fs::File> {
+    fs::File::open(path)
+}
+
+/// Windows opens a directory only when asked with backup semantics.
+#[cfg(windows)]
+fn open_directory(path: &Path) -> io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+}
+
 /// The lock every run takes on the directory a state is made in, from before
 /// the state is looked at until it is whole or refused: a second run waits.
 fn hold(parent: &Path) -> Result<fs::File> {
-    let held = fs::File::open(parent)
+    let held = open_directory(parent)
         .with_context(|| format!("failed to open directory {}", parent.display()))?;
     match held.try_lock() {
         Ok(()) => {}

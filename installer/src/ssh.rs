@@ -6,7 +6,8 @@ use anyhow::{Context, Result, bail};
 use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, Command};
 
-const SSH_BASE_ARGS: &[&str] = &[
+#[cfg(unix)]
+pub(crate) const SSH_BASE_ARGS: &[&str] = &[
     "-o",
     "BatchMode=yes",
     "-o",
@@ -21,6 +22,20 @@ const SSH_BASE_ARGS: &[&str] = &[
     "ControlPersist=60",
     "-o",
     "ControlPath=/tmp/virtax-ssh-%C",
+];
+
+/// Windows' OpenSSH client cannot share one connection between calls (it has
+/// no ControlMaster): each call makes its own.
+#[cfg(windows)]
+pub(crate) const SSH_BASE_ARGS: &[&str] = &[
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "ConnectTimeout=15",
+    "-o",
+    "ServerAliveInterval=15",
+    "-o",
+    "ServerAliveCountMax=3",
 ];
 
 pub struct CommandOutput {

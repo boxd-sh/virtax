@@ -1,3 +1,5 @@
+#[cfg(windows)]
+mod alone;
 #[cfg(test)]
 mod answers_tests;
 #[cfg(test)]
@@ -22,7 +24,7 @@ mod firewall;
 mod firewall_tests;
 #[cfg(test)]
 mod follows_tests;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod forward_tests;
 #[cfg(test)]
 mod join_tests;

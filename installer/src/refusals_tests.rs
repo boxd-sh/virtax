@@ -206,8 +206,10 @@ fn a_port_the_ingress_node_takes_for_itself_where_the_host_listens_already_is_na
 
 /// Runs the preflight's check of the host's distribution on a host whose /etc/os-release is `said` (none when empty),
 /// with the package tools `tools`: whether it passed, and what it said.
+#[cfg(unix)]
 const APT_TOOLS: &[&str] = &["apt-get", "dpkg"];
 
+#[cfg(unix)]
 fn distribution(said: &str, tools: &[&str]) -> (bool, String) {
     let dir = TempDir::new().expect("a directory");
     let bin = dir.path().join("bin");
@@ -241,6 +243,7 @@ fn distribution(said: &str, tools: &[&str]) -> (bool, String) {
     )
 }
 
+#[cfg(unix)]
 #[test]
 fn a_host_of_debian_s_family_or_fedora_is_known_by_what_it_says_of_itself_and_another_is_named() {
     const DNF: &[&str] = &["dnf", "rpm"];
