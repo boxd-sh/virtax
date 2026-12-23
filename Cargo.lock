@@ -5593,6 +5593,7 @@ dependencies = [
  "tonic",
  "tonic-prost",
  "tracing",
+ "tracing-subscriber",
  "url",
  "virtax-cluster",
  "virtax-cluster-proto",

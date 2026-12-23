@@ -209,21 +209,12 @@ pub fn observe(raft: &Raft, controls: &[Control], repository: Arc<Repository>) -
             .u64_observable_gauge(metric_names::REPLICATION_LAG)
             .with_unit("{entry}")
             .with_callback(move |observer| {
-                let (me, head, replication) = {
-                    let m = rx.borrow_watched();
-                    if m.state != ServerState::Leader {
-                        return;
-                    }
-                    let Some(replication) = m.replication.clone() else {
-                        return;
-                    };
-                    (m.id, m.last_log_index.unwrap_or(0), replication)
-                };
+                let lags = super::lags(&rx.borrow_watched());
+                if lags.is_empty() {
+                    return;
+                }
                 let (_, state) = repository.agreed();
-                for (&peer_id, matched) in &replication {
-                    if peer_id == me {
-                        continue;
-                    }
+                for (peer_id, lag) in lags {
                     let peer_name = control_names.get(&peer_id).cloned().or_else(|| {
                         state
                             .table::<crate::state::Members>()
@@ -242,7 +233,6 @@ pub fn observe(raft: &Raft, controls: &[Control], repository: Arc<Repository>) -
                     let Some(peer_name) = peer_name else {
                         continue;
                     };
-                    let lag = head.saturating_sub(matched.map_or(0, |log_id| log_id.index));
                     observer.observe(lag, &[KeyValue::new("virtax.peer.name", peer_name)]);
                 }
             })

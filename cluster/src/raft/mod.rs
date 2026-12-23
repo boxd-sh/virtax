@@ -40,7 +40,7 @@ use crate::node::NodeName;
 pub use log::Log;
 pub(crate) use machine::receiving_place;
 pub use machine::{Current, Machine, Shared, Snapshot};
-pub use network::Network;
+pub use network::{Network, NotFollowing, Silence};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TraceEnvelope {
@@ -324,6 +324,34 @@ async fn started(
         .await
         .map_err(|error| Unstarted::Raft(error.into()))?;
     Ok((raft, shared))
+}
+
+/// How many entries each node is behind the leader `metrics` are of, by its
+/// id: none when they are not a leader's.
+pub(crate) fn lags(metrics: &openraft::RaftMetrics<Types>) -> Vec<(u64, u64)> {
+    if metrics.state != openraft::ServerState::Leader {
+        return Vec::new();
+    }
+    let Some(replication) = metrics.replication.as_ref() else {
+        return Vec::new();
+    };
+    let head = metrics.last_log_index.unwrap_or(0);
+    replication
+        .iter()
+        .filter(|(peer, _)| **peer != metrics.id)
+        .map(|(peer, matched)| {
+            (
+                *peer,
+                head.saturating_sub(matched.as_ref().map_or(0, |log_id| log_id.index)),
+            )
+        })
+        .collect()
+}
+
+/// [`lags`] of `raft` now.
+pub fn lag(raft: &Raft) -> Vec<(u64, u64)> {
+    use openraft::async_runtime::watch::WatchReceiver;
+    lags(&raft.metrics().borrow_watched())
 }
 
 pub(crate) fn io(error: impl std::error::Error + Send + Sync + 'static) -> std::io::Error {
