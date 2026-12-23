@@ -456,6 +456,11 @@ jobs:
       run:
         shell: bash
     steps:
+      # The commit's bytes, as on Linux and macOS: Windows' git ends a text's
+      # lines in CR LF otherwise, in what is built and in the license texts.
+      - name: Check out without changing line ends
+        run: git config --global core.autocrlf false
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
