@@ -7951,6 +7951,125 @@ async fn a_disk_removed_while_it_is_made_gives_its_places_back_only_once_its_mak
     );
 }
 
+/// A make that has its place and then writes until it is no longer wanted,
+/// and ends well all the same.
+#[derive(Default)]
+struct EndsWellUnwanted {
+    granted: std::sync::atomic::AtomicBool,
+    returned: std::sync::atomic::AtomicBool,
+}
+
+impl Maker for EndsWellUnwanted {
+    fn resolve(&self, _: &Image) -> anyhow::Result<ImageDigest> {
+        Ok(DIGEST.into())
+    }
+
+    fn make(
+        &self,
+        _: &Source,
+        layer: &LayerName,
+        hooks: Arc<dyn Hooks>,
+    ) -> anyhow::Result<MadeDisk> {
+        hooks.grant(layer)?;
+        self.granted
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let since = std::time::Instant::now();
+        while hooks.wanted() && since.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.returned
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(MadeDisk {
+            size: 64 * MIB,
+            says: None,
+            settled: true,
+        })
+    }
+
+    fn readability(
+        &self,
+        _: &LayerName,
+        _: &[crate::state::Placed],
+    ) -> anyhow::Result<Readability> {
+        Ok(Readability::Readable)
+    }
+}
+
+/// A disk from an image removed while it is made, whose make ends well all
+/// the same, the agreed record no longer making it: it goes the removal's
+/// way, not as a layer named anew. Nothing is said of it, and another make
+/// here still writing the layer keeps its places.
+#[tokio::test]
+async fn a_disk_from_an_image_removed_while_it_is_made_goes_the_removal_s_way() {
+    use crate::cluster::ImageAgreed;
+    let directory = tempfile::tempdir().unwrap();
+    let cluster = recorded(directory.path());
+    cluster
+        .ninth
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let maker = Arc::new(EndsWellUnwanted::default());
+    let mut worker = maker_worker(directory.path(), cluster.clone(), maker.clone());
+    let disk = VolumeName::from("dsk_a");
+    let (viewed, layer) = resolved_disk(&cluster, &disk);
+    *cluster.agreed_image.lock().unwrap() = VecDeque::from([
+        ImageAgreed::Named {
+            layer: layer.clone(),
+            maker: true,
+        },
+        ImageAgreed::Unresolved,
+    ]);
+    worker.make_disks(&viewed);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !maker.granted.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the make has its place");
+    let any = crate::state::AnyLayer::Disk(layer.clone());
+    let held = cluster.held_here(&any);
+    assert!(!held.is_empty());
+    let heard = &worker.shared.parts.link.heard;
+    heard.writes(any.clone());
+
+    cluster
+        .local
+        .change(|state| state.making.remove(&disk))
+        .unwrap();
+    worker.make_disks(&cluster.state());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while lock(&worker.making).contains_key(&disk) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the make ends");
+    assert!(maker.returned.load(std::sync::atomic::Ordering::SeqCst));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let said: Vec<Change> = cluster
+        .registered
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|change| {
+            matches!(
+                change,
+                Change::DiskReady { .. } | Change::DiskFailed { .. } | Change::GivenBack { .. }
+            )
+        })
+        .cloned()
+        .collect();
+    assert!(
+        said.is_empty(),
+        "nothing is said of a disk removed: {said:?}"
+    );
+    assert_eq!(
+        cluster.held_here(&any),
+        held,
+        "the places stay held while another make here writes the layer"
+    );
+}
+
 #[tokio::test]
 async fn below_the_ninth_rules_a_disk_removed_while_it_is_made_is_made_to_its_end_as_before() {
     let directory = tempfile::tempdir().unwrap();

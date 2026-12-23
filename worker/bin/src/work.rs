@@ -4898,11 +4898,22 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 if settled {
                     heard.wrote(&any);
                 }
-                let renamed = made.is_ok()
+                let removed = gone || !wanted.load(Ordering::Acquire);
+                let renamed = !removed
+                    && made.is_ok()
                     && digest.as_ref().is_some_and(|digest| {
                         !still_agreed(&cluster.image_as_agreed(&disk, digest), &layer)
                     });
-                if renamed {
+                if cluster.rules() >= 9 && removed {
+                    let own = std::mem::take(
+                        &mut *hooks
+                            .granted
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner),
+                    );
+                    let another = settled && heard.written_here().contains(&any);
+                    give_back_unmade(cluster.as_ref(), &disk, &layer, settled, &own, another).await;
+                } else if renamed {
                     tracing::warn!(%disk, %layer, "the cluster renamed the disk's image's layer while it was made: it is not said ready under the old name");
                     if cluster.rules() >= 9 {
                         let own = std::mem::take(
@@ -4918,15 +4929,6 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                         disk: disk.clone(),
                         why: String::from(RENAMED_WHY),
                     });
-                } else if cluster.rules() >= 9 && (gone || !wanted.load(Ordering::Acquire)) {
-                    let own = std::mem::take(
-                        &mut *hooks
-                            .granted
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner),
-                    );
-                    let another = settled && heard.written_here().contains(&any);
-                    give_back_unmade(cluster.as_ref(), &disk, &layer, settled, &own, another).await;
                 } else {
                     cluster.register(match made {
                         Ok(made) => Change::DiskReady {
