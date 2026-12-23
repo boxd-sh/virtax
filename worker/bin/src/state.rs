@@ -181,6 +181,12 @@ pub struct Taken {
     pub state: Saved,
     pub memory: Vec<Region>,
     pub disks: Vec<Disk>,
+    /// From the tenth rules, of a capture a worker held the machine still
+    /// for: the frozen layer that heads each of the point's disks, by the
+    /// disk's name. That is the layer the disk was frozen out of while it
+    /// was held, or the disk's top frozen layer for one left as it is.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tops: BTreeMap<BlockName, LayerName>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -581,10 +587,19 @@ pub enum Change {
         layer: MemoryLayerName,
         on: NodeName,
     },
+    /// From the tenth rules: a whole frozen disk layer this worker's storage
+    /// server found holds nothing; the record takes it out of every chain.
+    HoldsNothing {
+        layer: LayerName,
+    },
     DiskReady {
         disk: VolumeName,
         size: u64,
         says: Option<virtax_machine::proto::ImageSays>,
+        /// The layer the disk was made into: from the tenth rules, the
+        /// record takes a disk made from an image as ready only over its
+        /// image's layer.
+        layer: Option<LayerName>,
     },
     DiskFailed {
         disk: VolumeName,
@@ -1532,6 +1547,12 @@ impl State {
                 }
                 Ok(())
             }
+            Change::HoldsNothing { layer } => {
+                for volume in self.volumes.values_mut() {
+                    volume.frozen.retain(|frozen| frozen != layer);
+                }
+                Ok(())
+            }
             Change::DiskReady { disk, size, .. } => {
                 let layer = self.made_into(disk)?;
                 self.making.remove(disk);
@@ -1757,6 +1778,18 @@ impl State {
             .clone();
         for (disk, frozen) in source.iter().zip(&taken.disks) {
             self.frozen_disk(&disk.volume, frozen.volume.clone())?;
+            // From the tenth rules a capture names each disk's top: the point's
+            // disk names the frozen layers up to it, and one that is not in the
+            // disk's chain is refused.
+            if let Some(top) = taken.tops.get(&frozen.name)
+                && let Some(made) = self.volumes.get_mut(&frozen.volume)
+            {
+                let Some(at) = made.frozen.iter().position(|layer| layer == top) else {
+                    self.volumes.remove(&frozen.volume);
+                    return Err(Refused::NoSuchLayer(top.clone()));
+                };
+                made.frozen.truncate(at + 1);
+            }
         }
         for region in &taken.memory {
             for layer in &region.layers {
@@ -2434,6 +2467,7 @@ mod tests {
                 name: "root".into(),
                 volume: "p.root".into(),
             }],
+            tops: std::collections::BTreeMap::new(),
         };
         state
             .apply(&Change::Taken {
@@ -2588,6 +2622,7 @@ mod tests {
                         name: "root".into(),
                         volume: "m.sleep.root".into(),
                     }],
+                    tops: std::collections::BTreeMap::new(),
                 },
             })
             .unwrap();

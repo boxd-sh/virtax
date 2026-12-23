@@ -1856,6 +1856,18 @@ async fn hear<C: Cluster>(
                     tracing::info!(layers = layers.len(), "told the layers kept locally");
                     heard.change(|heard| heard.local = Some(layers));
                 }
+                T::Empty(empty) if cluster.rules() >= 10 => {
+                    for layer in empty.layers {
+                        tracing::info!(%layer, "told it holds nothing: the record takes it out of every chain");
+                        register_unless_known(
+                            cluster,
+                            heard,
+                            Change::HoldsNothing {
+                                layer: LayerName::from(layer),
+                            },
+                        );
+                    }
+                }
                 T::Frozen(frozen) => {
                     let (volume, live) = (
                         VolumeName::from(frozen.volume),

@@ -2010,6 +2010,12 @@ struct FakeStorage {
 #[derive(Default)]
 struct Here {
     local: Vec<wire::AnyLayer>,
+    /// The volumes written since they were last frozen, as a disk's log
+    /// says it: a freeze ordered only if written leaves the others as they
+    /// are, frozen layers or none.
+    written: BTreeSet<String>,
+    /// The Unchain orders come: volume, and the layers named.
+    unchained: Vec<(String, Vec<String>)>,
     /// Says it takes LetGo.
     lets_go: bool,
     /// The LetGo orders come: volume, and the layers named with it.
@@ -2298,10 +2304,17 @@ impl FakeStorage {
                     volume: resume.volume,
                 }))]
             }
-            O::Unchain(unchain) => vec![told(wire::told::Told::Unchained(wire::TellUnchained {
-                volume: unchain.volume,
-                layers: unchain.layers,
-            }))],
+            O::Unchain(unchain) => {
+                self.here
+                    .lock()
+                    .unwrap()
+                    .unchained
+                    .push((unchain.volume.clone(), unchain.layers.clone()));
+                vec![told(wire::told::Told::Unchained(wire::TellUnchained {
+                    volume: unchain.volume,
+                    layers: unchain.layers,
+                }))]
+            }
             O::LetGo(let_go) => {
                 let mut here = self.here.lock().unwrap();
                 here.disks.push(("let go", let_go.volume.clone()));
@@ -2527,8 +2540,35 @@ impl FakeStorage {
                     ..Default::default()
                 }))]
             }
+            O::Freeze(freeze)
+                if freeze.if_written
+                    && !self.here.lock().unwrap().written.contains(&freeze.volume) =>
+            {
+                let live = self
+                    .lives
+                    .lock()
+                    .unwrap()
+                    .get(&freeze.volume)
+                    .cloned()
+                    .or_else(|| {
+                        self.cluster
+                            .state()
+                            .volumes
+                            .get(&VolumeName::from(freeze.volume.as_str()))
+                            .and_then(|volume| volume.live.clone())
+                            .map(|live| live.0)
+                    })
+                    .unwrap_or_default();
+                vec![told(wire::told::Told::Unwritten(wire::TellUnwritten {
+                    volume: freeze.volume,
+                    live,
+                }))]
+            }
             O::Freeze(freeze) => {
-                self.here.lock().unwrap().freezes += 1;
+                let mut here = self.here.lock().unwrap();
+                here.freezes += 1;
+                here.written.remove(&freeze.volume);
+                drop(here);
                 let old = self
                     .lives
                     .lock()

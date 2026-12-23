@@ -66,6 +66,15 @@ async fn captured(bench: &Bench, machine: &str, point: &str) {
     .await;
 }
 
+/// Has the storage server say `machine`'s disks were written, as a guest
+/// writing them would make it.
+fn written(bench: &Bench, machine: &str) {
+    let mut here = bench.here.lock().unwrap();
+    for name in ["root", "data"] {
+        here.written.insert(format!("{machine}.{name}"));
+    }
+}
+
 fn frozen(bench: &Bench, volume: &str) -> usize {
     bench.local.state().volumes[&VolumeName::from(volume)]
         .frozen
@@ -90,4 +99,155 @@ async fn before_the_tenth_rules_a_machine_captured_a_hundred_times_freezes_its_i
         "the idle disk is frozen at every capture, as before the tenth rules"
     );
     bench.end().await;
+}
+
+fn chain(bench: &Bench, volume: &str) -> Vec<LayerName> {
+    bench.local.state().volumes[&VolumeName::from(volume)]
+        .frozen
+        .clone()
+}
+
+/// From the tenth rules a disk not written since it was last frozen is not
+/// frozen again: a machine captured a hundred times whose root disk is
+/// written before each capture and whose second disk never is freezes the
+/// root at every capture, and the second disk never, whether or not it has
+/// a frozen layer; the newest point's disks name the disks' chains as they
+/// are.
+#[tokio::test]
+async fn from_the_tenth_rules_a_machine_captured_a_hundred_times_freezes_an_unwritten_disk_at_most_once()
+ {
+    let bench = Bench::new().await;
+    bench.local.at_the_tenth_rules();
+    create_with_idle_disk(&bench, "m-ten", "10.64.0.4").await;
+    let (root, data) = (frozen(&bench, "m-ten.root"), frozen(&bench, "m-ten.data"));
+    for round in 0..100 {
+        bench
+            .here
+            .lock()
+            .unwrap()
+            .written
+            .insert(String::from("m-ten.root"));
+        captured(&bench, "m-ten", &format!("p-ten-{round}")).await;
+    }
+    assert_eq!(
+        frozen(&bench, "m-ten.root"),
+        root + 100,
+        "the disk written before each capture is frozen at each"
+    );
+    assert_eq!(
+        frozen(&bench, "m-ten.data"),
+        data,
+        "the idle disk is never frozen, frozen layers or none"
+    );
+    let newest = &bench.local.state().points[&PointId::from("p-ten-99")];
+    for disk in &newest.disks {
+        let source = format!("m-ten.{}", disk.name);
+        assert_eq!(
+            chain(&bench, disk.volume.0.as_str()),
+            chain(&bench, &source),
+            "the newest point's disk {} names its disk's chain as it is",
+            disk.name
+        );
+    }
+    bench.end().await;
+}
+
+/// Hibernates `machine` and wakes it again, waiting for each.
+async fn hibernated_and_woken(bench: &Bench, machine: &str) {
+    for wanted in [Phase::Hibernated, Phase::Running] {
+        want(
+            &bench.local,
+            Want::Want {
+                machine: machine.into(),
+                phase: wanted,
+            },
+        )
+        .await;
+        want(&bench.local, phase_of(machine, wanted)).await;
+    }
+}
+
+/// From the tenth rules a hibernation and its wake freeze no disk that was
+/// not written since it was last frozen; before them each hibernation
+/// freezes every disk.
+#[tokio::test]
+async fn a_hibernation_freezes_an_unwritten_disk_before_the_tenth_rules_and_not_from_them() {
+    for tenth in [false, true] {
+        let bench = Bench::new().await;
+        if tenth {
+            bench.local.at_the_tenth_rules();
+        }
+        let machine = if tenth { "m-sleep-10" } else { "m-sleep-9" };
+        create_with_idle_disk(&bench, machine, "10.64.0.5").await;
+        written(&bench, machine);
+        captured(&bench, machine, &format!("{machine}-first")).await;
+        let before: Vec<usize> = ["root", "data"]
+            .map(|name| frozen(&bench, &format!("{machine}.{name}")))
+            .to_vec();
+        hibernated_and_woken(&bench, machine).await;
+        let after: Vec<usize> = ["root", "data"]
+            .map(|name| frozen(&bench, &format!("{machine}.{name}")))
+            .to_vec();
+        match tenth {
+            true => assert_eq!(
+                after, before,
+                "nothing is frozen again from the tenth rules"
+            ),
+            false => assert_eq!(
+                after,
+                before.iter().map(|n| n + 1).collect::<Vec<_>>(),
+                "every disk is frozen at a hibernation before the tenth rules"
+            ),
+        }
+        bench.end().await;
+    }
+}
+
+/// From the tenth rules, a frozen layer the record takes out of the chain
+/// of a disk open here (one that holds nothing) is taken out of that chain
+/// by this worker's storage server too; before them nothing is ordered.
+#[tokio::test]
+async fn a_layer_the_record_takes_out_of_a_chain_here_is_unchained_from_the_tenth_rules() {
+    for tenth in [false, true] {
+        let bench = Bench::new().await;
+        if tenth {
+            bench.local.at_the_tenth_rules();
+        }
+        let machine = if tenth { "m-out-10" } else { "m-out-9" };
+        create_with_idle_disk(&bench, machine, "10.64.0.6").await;
+        written(&bench, machine);
+        captured(&bench, machine, &format!("{machine}-first")).await;
+        let volume = VolumeName::from(format!("{machine}.data").as_str());
+        let empty = chain(&bench, &volume.0)
+            .first()
+            .cloned()
+            .expect("the disk has a frozen layer");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        bench
+            .local
+            .change(|state| {
+                if let Some(found) = state.volumes.get_mut(&volume) {
+                    found.frozen.retain(|layer| *layer != empty);
+                }
+            })
+            .unwrap();
+        let ordered =
+            || -> Vec<(String, Vec<String>)> { bench.here.lock().unwrap().unchained.clone() };
+        let since = std::time::Instant::now();
+        while ordered().is_empty() && since.elapsed() < Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        match tenth {
+            true => assert_eq!(
+                ordered(),
+                [(volume.0.clone(), vec![empty.0.clone()])],
+                "the layer the record took out is taken out here"
+            ),
+            false => assert!(
+                ordered().is_empty(),
+                "nothing is unchained before the tenth rules"
+            ),
+        }
+        bench.end().await;
+    }
 }

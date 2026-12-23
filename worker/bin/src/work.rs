@@ -1260,6 +1260,10 @@ pub struct Worker<C, P> {
     /// give what this worker's view gives, each with whether it still waits
     /// and whether its waiting reason says so.
     agreeing: BTreeMap<VolumeName, Arc<Agreeing>>,
+    /// The frozen layers this worker's view last had of each volume open or
+    /// followed here: from the tenth rules, a layer the record takes out of
+    /// a chain (one that holds nothing) is taken out here too.
+    chains: BTreeMap<VolumeName, Vec<LayerName>>,
     captured: BTreeSet<PointId>,
     asked: Option<tokio::sync::mpsc::Receiver<crate::peers::Asking>>,
     asked_local: Instant,
@@ -2910,6 +2914,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             making: Arc::default(),
             unmade: Started::default(),
             agreeing: BTreeMap::new(),
+            chains: BTreeMap::new(),
             captured: BTreeSet::new(),
             asked: None,
             asked_local: Instant::now(),
@@ -4367,6 +4372,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         self.drop_idle_volumes(&state);
         self.drop_removed_not_served(&state);
         self.freeze_what_the_state_froze(&state);
+        self.unchain_what_the_state_dropped(&state);
         self.make_disks(&state);
         self.route();
         self.shared
@@ -4437,6 +4443,54 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     /// Nothing is ordered for the disks of a machine whose work is under way
     /// here: a capture or a hibernation orders the freezes it needs itself,
     /// stepping through the same layers first.
+    /// From the tenth rules: orders the storage server to take out of the
+    /// chain of each volume open or followed here the frozen layers the
+    /// record took out of it, which hold nothing. Forget then lets them go
+    /// as it lets go of any layer nothing names. The storage server refuses
+    /// any that is not a whole frozen layer holding nothing, and takes one
+    /// it no longer has as done.
+    fn unchain_what_the_state_dropped(&mut self, state: &State) {
+        if self.shared.parts.cluster.rules() < 10 {
+            self.chains.clear();
+            return;
+        }
+        let here: BTreeSet<VolumeName> = {
+            let warm: BTreeSet<VolumeName> = self
+                .shared
+                .parts
+                .link
+                .heard
+                .read(|heard| heard.warm.difference(&heard.dropped).cloned().collect());
+            let coming = lock(&self.shared.coming_disks);
+            warm.into_iter().chain(coming.keys().cloned()).collect()
+        };
+        self.chains.retain(|volume, _| here.contains(volume));
+        for volume in here {
+            let Some(now) = state.volumes.get(&volume).map(|found| found.frozen.clone()) else {
+                continue;
+            };
+            let dropped: Vec<LayerName> = self
+                .chains
+                .get(&volume)
+                .map(|before| {
+                    before
+                        .iter()
+                        .filter(|layer| !now.contains(layer))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !dropped.is_empty() {
+                tracing::info!(%volume, ?dropped, "the record took layers that hold nothing out of a chain here: they are taken out here too");
+                self.shared.parts.link.order(Order::Unchain {
+                    volume: volume.clone(),
+                    layers: dropped,
+                });
+            }
+            self.chains.insert(volume, now);
+        }
+    }
+
     fn freeze_what_the_state_froze(&self, state: &State) {
         let node = self.shared.node();
         let ours: BTreeSet<VolumeName> = self
@@ -4797,6 +4851,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 says: says.as_deref().and_then(|says| {
                     <virtax_machine::proto::ImageSays as prost::Message>::decode(says).ok()
                 }),
+                layer: Some(layer.clone()),
             }),
             Before::Unsized => Some(Change::DiskFailed {
                 disk: disk.clone(),
@@ -4946,6 +5001,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                             disk: disk.clone(),
                             size: made.size,
                             says: made.says,
+                            layer: Some(layer.clone()),
                         },
                         Err(error) => Change::DiskFailed {
                             disk: disk.clone(),
@@ -9481,7 +9537,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .disks
             .iter()
             .map(|disk| {
-                let named = match made.is_empty() {
+                // From the tenth rules the record names no new live layer at
+                // a capture's ask: this worker names it, for the disks it
+                // freezes.
+                let named = match made.is_empty() || self.parts.cluster.rules() >= 10 {
                     true => None,
                     false => state
                         .volumes
@@ -9628,6 +9687,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let now = self.parts.cluster.state();
         let tenth = self.parts.cluster.rules() >= 10;
         let mut ordered: Vec<LayerName> = Vec::new();
+        // The live layer each disk had as it was held: what a freeze makes
+        // the top of the point's disk.
+        let mut before: BTreeMap<VolumeName, LayerName> = BTreeMap::new();
         for (volume, live) in &lives {
             let here = self.parts.link.heard.read(|heard| {
                 heard
@@ -9636,6 +9698,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     .or_else(|| heard.lives.get(volume))
                     .cloned()
             });
+            if let Some(was) = here
+                .clone()
+                .or_else(|| now.volumes.get(volume).and_then(|found| found.live.clone()))
+            {
+                before.insert(volume.clone(), was);
+            }
             let through = match now.volumes.get(volume) {
                 Some(found) => held_steps(&found.frozen, found.live.as_ref(), here.as_ref(), live),
                 None => vec![live.clone()],
@@ -9694,6 +9762,26 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             false => BTreeMap::new(),
         };
         tracing::info!(%id, disks = lives.len(), kept = unfrozen.len(), tenth, frozen_us = freezing.elapsed().as_micros(), "the disks of a machine held still are frozen, those not written since kept as they are");
+        // The top of each of a capture's disks, from the tenth rules: the
+        // layer a frozen disk was frozen out of, or the top frozen layer of
+        // one left as it is.
+        let tops: BTreeMap<BlockName, LayerName> = match tenth && *kept == Kept::ForCallers {
+            true => found
+                .disks
+                .iter()
+                .filter_map(|disk| {
+                    let top = match unfrozen.contains_key(&disk.volume) {
+                        true => now
+                            .volumes
+                            .get(&disk.volume)
+                            .and_then(|volume| volume.frozen.last().cloned()),
+                        false => before.get(&disk.volume).cloned(),
+                    }?;
+                    Some((disk.name.clone(), top))
+                })
+                .collect(),
+            false => BTreeMap::new(),
+        };
         if waited.is_err() || resume(kept) {
             let running = self
                 .running
@@ -9750,6 +9838,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         ),
                 })
                 .collect(),
+            tops,
         };
         self.parts.cluster.register(Change::Taken {
             point: point.clone(),
