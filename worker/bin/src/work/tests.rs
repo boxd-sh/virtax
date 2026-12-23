@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -3332,9 +3332,26 @@ struct Recorded {
     full: std::sync::atomic::AtomicBool,
     no_piece: Mutex<Option<String>>,
     ninth: std::sync::atomic::AtomicBool,
+    /// What the agreed state says of a disk's image, when a test sets it,
+    /// answer after answer, the last again and again: the view's own
+    /// otherwise.
+    agreed_image: Mutex<VecDeque<crate::cluster::ImageAgreed>>,
 }
 
 impl Cluster for Recorded {
+    fn image_as_agreed(
+        &self,
+        _: &VolumeName,
+        _: &crate::names::ImageDigest,
+    ) -> crate::cluster::ImageAgreed {
+        let mut answers = self.agreed_image.lock().unwrap();
+        match answers.len() {
+            0 => crate::cluster::ImageAgreed::AsViewed,
+            1 => answers[0].clone(),
+            _ => answers.pop_front().expect("an answer"),
+        }
+    }
+
     fn node(&self) -> &NodeName {
         self.local.node()
     }
@@ -3431,6 +3448,7 @@ fn recorded(directory: &Path) -> Arc<Recorded> {
         full: std::sync::atomic::AtomicBool::new(false),
         no_piece: Mutex::new(None),
         ninth: std::sync::atomic::AtomicBool::new(false),
+        agreed_image: Mutex::new(VecDeque::new()),
     })
 }
 
@@ -3593,6 +3611,247 @@ async fn an_image_is_resolved_first_and_made_from_its_digest_once_the_state_says
         std::slice::from_ref(layer)
     );
     assert_eq!(cluster.state().volumes[&disk].size, 1 << 30);
+}
+
+/// The layer a view gives an image while this worker's report of it is on
+/// its way is a guess: the cluster names it when it applies the report, by
+/// its count of names, which another node's change or this worker's other
+/// reports may have moved. Nothing is written under it until the agreed
+/// state names it so, with this disk as its maker.
+#[tokio::test]
+async fn an_image_s_layer_is_made_only_under_the_name_and_by_the_maker_the_agreed_state_gives() {
+    use crate::cluster::ImageAgreed;
+    let directory = tempfile::tempdir().unwrap();
+    let cluster = recorded(directory.path());
+    let maker = Arc::new(CountingMaker::default());
+    let mut worker = maker_worker(directory.path(), cluster.clone(), maker.clone());
+    let disk = VolumeName::from("dsk_a");
+    cluster
+        .local
+        .change(|state| state.make(disk.clone(), Wanted::Image(alpine()), "worker-0".into()))
+        .unwrap()
+        .unwrap();
+    cluster.local.register(Change::Resolved {
+        disk: disk.clone(),
+        digest: DIGEST.into(),
+    });
+    let viewed = cluster.state();
+    let Step::Make { layer, .. } = &viewed.making[&disk].step else {
+        panic!("the view has the disk made once it is resolved");
+    };
+    let layer = layer.clone();
+
+    for agreed in [
+        ImageAgreed::Unresolved,
+        ImageAgreed::Named {
+            layer: LayerName::from(format!("{layer}-otherwise").as_str()),
+            maker: true,
+        },
+        ImageAgreed::Named {
+            layer: layer.clone(),
+            maker: false,
+        },
+    ] {
+        *cluster.agreed_image.lock().unwrap() = VecDeque::from([agreed.clone()]);
+        worker.make_disks(&viewed);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(maker.made().is_empty(), "nothing is made while {agreed:?}");
+    }
+
+    *cluster.agreed_image.lock().unwrap() = VecDeque::from([ImageAgreed::Named {
+        layer: layer.clone(),
+        maker: true,
+    }]);
+    worker.make_disks(&viewed);
+    until_state(&cluster, |state| state.volumes.contains_key(&disk)).await;
+    assert_eq!(
+        maker.made(),
+        [(
+            Source::Image {
+                image: alpine(),
+                digest: DIGEST.into(),
+            },
+            layer
+        )],
+        "it is made once the agreed state names its layer so"
+    );
+}
+
+/// A disk whose image's layer waits for the agreed record says so, once it
+/// has waited a while, and says it no longer does once it is made.
+#[tokio::test(start_paused = true)]
+async fn a_disk_whose_image_s_layer_waits_long_for_the_agreed_record_says_so() {
+    use crate::cluster::ImageAgreed;
+    let directory = tempfile::tempdir().unwrap();
+    let cluster = recorded(directory.path());
+    let maker = Arc::new(CountingMaker::default());
+    let mut worker = maker_worker(directory.path(), cluster.clone(), maker.clone());
+    let disk = VolumeName::from("dsk_a");
+    cluster
+        .local
+        .change(|state| state.make(disk.clone(), Wanted::Image(alpine()), "worker-0".into()))
+        .unwrap()
+        .unwrap();
+    cluster.local.register(Change::Resolved {
+        disk: disk.clone(),
+        digest: DIGEST.into(),
+    });
+    let viewed = cluster.state();
+    let Step::Make { layer, .. } = &viewed.making[&disk].step else {
+        panic!("the view has the disk made once it is resolved");
+    };
+    let layer = layer.clone();
+    let said = |cluster: &Recorded| -> Vec<Option<String>> {
+        cluster
+            .registered
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|change| match change {
+                Change::DiskWaiting { disk: of, why } if *of == disk => Some(why.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    *cluster.agreed_image.lock().unwrap() = VecDeque::from([ImageAgreed::Unresolved]);
+    worker.make_disks(&viewed);
+    tokio::time::sleep(super::AGREEING_SAID / 2).await;
+    worker.make_disks(&viewed);
+    assert!(said(&cluster).is_empty(), "a short wait is not said");
+    tokio::time::sleep(super::AGREEING_SAID).await;
+    assert_eq!(
+        said(&cluster),
+        [Some(String::from(
+            "the cluster has not agreed yet on the name of its image's layer"
+        ))],
+        "a long one is, once"
+    );
+
+    *cluster.agreed_image.lock().unwrap() = VecDeque::from([ImageAgreed::Named {
+        layer: layer.clone(),
+        maker: true,
+    }]);
+    worker.make_disks(&viewed);
+    assert_eq!(
+        said(&cluster).last(),
+        Some(&None),
+        "it no longer waits for the record once it is made"
+    );
+}
+
+/// A disk from an image, resolved, as the view and the stand-in's record
+/// have it, with the layer the view names.
+fn resolved_disk(cluster: &Recorded, disk: &VolumeName) -> (Arc<State>, LayerName) {
+    cluster
+        .local
+        .change(|state| state.make(disk.clone(), Wanted::Image(alpine()), "worker-0".into()))
+        .unwrap()
+        .unwrap();
+    cluster.local.register(Change::Resolved {
+        disk: disk.clone(),
+        digest: DIGEST.into(),
+    });
+    let viewed = cluster.state();
+    let Step::Make { layer, .. } = &viewed.making[disk].step else {
+        panic!("the view has the disk made once it is resolved");
+    };
+    let layer = layer.clone();
+    (viewed, layer)
+}
+
+/// The cluster names an image's layer anew after the make began (settle's
+/// re-name of a stuck old-form name): the make goes on, and the disk is not
+/// said ready under the old name.
+#[tokio::test]
+async fn a_disk_whose_image_s_layer_is_named_anew_while_it_is_made_is_not_said_ready() {
+    use crate::cluster::ImageAgreed;
+    let directory = tempfile::tempdir().unwrap();
+    let cluster = recorded(directory.path());
+    let maker = Arc::new(CountingMaker::default());
+    let mut worker = maker_worker(directory.path(), cluster.clone(), maker.clone());
+    let disk = VolumeName::from("dsk_a");
+    let (viewed, layer) = resolved_disk(&cluster, &disk);
+    *cluster.agreed_image.lock().unwrap() = VecDeque::from([
+        ImageAgreed::Named {
+            layer: layer.clone(),
+            maker: true,
+        },
+        ImageAgreed::Named {
+            layer: LayerName::from(format!("{layer}-anew").as_str()),
+            maker: true,
+        },
+    ]);
+    worker.make_disks(&viewed);
+    let said = || -> Vec<Change> {
+        cluster
+            .registered
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|change| matches!(change, Change::DiskReady { .. } | Change::DiskFailed { .. }))
+            .cloned()
+            .collect()
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while said().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the make ends");
+    assert_eq!(maker.made().len(), 1, "the make went on");
+    assert_eq!(
+        said(),
+        [Change::DiskFailed {
+            disk: disk.clone(),
+            why: String::from(
+                "the cluster named its image's layer anew while it was made; remove the disk and make it again"
+            ),
+        }],
+        "it is not said ready under the old name"
+    );
+}
+
+/// A disk whose image's layer waited long for the agreed record, and said
+/// so, whose step then waits for another disk to make the layer, no longer
+/// says it waits for the record.
+#[tokio::test(start_paused = true)]
+async fn a_disk_that_waits_for_another_maker_does_not_say_it_waits_for_the_record() {
+    use crate::cluster::ImageAgreed;
+    let directory = tempfile::tempdir().unwrap();
+    let cluster = recorded(directory.path());
+    let maker = Arc::new(CountingMaker::default());
+    let mut worker = maker_worker(directory.path(), cluster.clone(), maker.clone());
+    let disk = VolumeName::from("dsk_a");
+    let (viewed, layer) = resolved_disk(&cluster, &disk);
+    *cluster.agreed_image.lock().unwrap() = VecDeque::from([ImageAgreed::Named {
+        layer,
+        maker: false,
+    }]);
+    worker.make_disks(&viewed);
+    tokio::time::sleep(super::AGREEING_SAID * 2).await;
+    let mut waiting = State::clone(&viewed);
+    if let Some(making) = waiting.making.get_mut(&disk) {
+        making.step = Step::Wait;
+    }
+    worker.make_disks(&waiting);
+    let said: Vec<Option<String>> = cluster
+        .registered
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|change| match change {
+            Change::DiskWaiting { disk: of, why } if *of == disk => Some(why.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        said.last(),
+        Some(&None),
+        "the reason goes once the step waits for another maker: {said:?}"
+    );
+    assert!(maker.made().is_empty());
 }
 
 #[tokio::test]
@@ -7690,6 +7949,125 @@ async fn a_disk_removed_while_it_is_made_gives_its_places_back_only_once_its_mak
             segments: held,
             by: "worker-0".into(),
         }]
+    );
+}
+
+/// A make that has its place and then writes until it is no longer wanted,
+/// and ends well all the same.
+#[derive(Default)]
+struct EndsWellUnwanted {
+    granted: std::sync::atomic::AtomicBool,
+    returned: std::sync::atomic::AtomicBool,
+}
+
+impl Maker for EndsWellUnwanted {
+    fn resolve(&self, _: &Image) -> anyhow::Result<ImageDigest> {
+        Ok(DIGEST.into())
+    }
+
+    fn make(
+        &self,
+        _: &Source,
+        layer: &LayerName,
+        hooks: Arc<dyn Hooks>,
+    ) -> anyhow::Result<MadeDisk> {
+        hooks.grant(layer)?;
+        self.granted
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let since = std::time::Instant::now();
+        while hooks.wanted() && since.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.returned
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(MadeDisk {
+            size: 64 * MIB,
+            says: None,
+            settled: true,
+        })
+    }
+
+    fn readability(
+        &self,
+        _: &LayerName,
+        _: &[crate::state::Placed],
+    ) -> anyhow::Result<Readability> {
+        Ok(Readability::Readable)
+    }
+}
+
+/// A disk from an image removed while it is made, whose make ends well all
+/// the same, the agreed record no longer making it: it goes the removal's
+/// way, not as a layer named anew. Nothing is said of it, and another make
+/// here still writing the layer keeps its places.
+#[tokio::test]
+async fn a_disk_from_an_image_removed_while_it_is_made_goes_the_removal_s_way() {
+    use crate::cluster::ImageAgreed;
+    let directory = tempfile::tempdir().unwrap();
+    let cluster = recorded(directory.path());
+    cluster
+        .ninth
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let maker = Arc::new(EndsWellUnwanted::default());
+    let mut worker = maker_worker(directory.path(), cluster.clone(), maker.clone());
+    let disk = VolumeName::from("dsk_a");
+    let (viewed, layer) = resolved_disk(&cluster, &disk);
+    *cluster.agreed_image.lock().unwrap() = VecDeque::from([
+        ImageAgreed::Named {
+            layer: layer.clone(),
+            maker: true,
+        },
+        ImageAgreed::Unresolved,
+    ]);
+    worker.make_disks(&viewed);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !maker.granted.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the make has its place");
+    let any = crate::state::AnyLayer::Disk(layer.clone());
+    let held = cluster.held_here(&any);
+    assert!(!held.is_empty());
+    let heard = &worker.shared.parts.link.heard;
+    heard.writes(any.clone());
+
+    cluster
+        .local
+        .change(|state| state.making.remove(&disk))
+        .unwrap();
+    worker.make_disks(&cluster.state());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while lock(&worker.making).contains_key(&disk) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the make ends");
+    assert!(maker.returned.load(std::sync::atomic::Ordering::SeqCst));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let said: Vec<Change> = cluster
+        .registered
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|change| {
+            matches!(
+                change,
+                Change::DiskReady { .. } | Change::DiskFailed { .. } | Change::GivenBack { .. }
+            )
+        })
+        .cloned()
+        .collect();
+    assert!(
+        said.is_empty(),
+        "nothing is said of a disk removed: {said:?}"
+    );
+    assert_eq!(
+        cluster.held_here(&any),
+        held,
+        "the places stay held while another make here writes the layer"
     );
 }
 

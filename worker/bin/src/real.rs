@@ -120,6 +120,9 @@ pub struct Real {
     fitted: Fitted,
     changed: watch::Sender<u64>,
     reports: tokio::sync::mpsc::UnboundedSender<Queue>,
+    /// Held while a report is put into this worker's view and into its
+    /// queue to the cluster, so that both take its reports in one order.
+    in_order: InOrder,
     switching: Arc<std::sync::atomic::AtomicBool>,
     /// Whether a batch of this worker's reports is being proposed right now.
     proposing: Arc<std::sync::atomic::AtomicBool>,
@@ -507,6 +510,7 @@ impl Real {
             );
         }
         let outrun_said = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let in_order = InOrder::default();
         tokio::spawn(report_in_order(
             Arc::clone(&cluster),
             name.clone(),
@@ -517,6 +521,7 @@ impl Real {
             Arc::clone(&held_back),
             Arc::clone(&switching),
             Arc::clone(&proposing),
+            Arc::clone(&in_order),
         ));
         let real = Arc::new(Self {
             node: name,
@@ -527,6 +532,7 @@ impl Real {
             fitted,
             changed,
             reports,
+            in_order,
             switching,
             proposing,
             granting: tokio::sync::Mutex::new(()),
@@ -766,17 +772,15 @@ impl Real {
         let change = cluster::Change {
             change: Some(cluster::change::Change::Reported(reported.clone())),
         };
-        self.cluster.repository().register(change.clone());
-        self.changed.send_modify(|generation| *generation += 1);
-        let queued = Queued {
+        proposed_in_order(
+            &self.in_order,
+            self.cluster.repository(),
+            &self.changed,
+            &self.reports,
             reported,
-            registered: vec![change],
-            done: None,
-            trace: virtax_program::telemetry::propagate::current_trace_context(),
-        };
-        if self.reports.send(Queue::Report(Box::new(queued))).is_err() {
-            tracing::error!("the worker's reports are no longer proposed");
-        }
+            change,
+            || {},
+        );
     }
 }
 
@@ -1270,6 +1274,7 @@ async fn report_in_order(
     held_back: Arc<std::sync::atomic::AtomicBool>,
     switching: Arc<std::sync::atomic::AtomicBool>,
     proposing: Arc<std::sync::atomic::AtomicBool>,
+    in_order: InOrder,
 ) {
     let mut sequence: u64 = 0;
     let repository = Arc::clone(cluster.repository());
@@ -1376,16 +1381,19 @@ async fn report_in_order(
             };
             if let Some(follow) = after_refusal(&unordered, outcome.as_ref()) {
                 tracing::warn!(refused = ?unordered, then = ?follow, "the cluster refused a report");
-                repository.register(follow.clone());
-                changed.send_modify(|generation| *generation += 1);
-                if let Some(cluster::change::Change::Reported(reported)) = follow.change.clone() {
-                    follows.push(Queued {
-                        reported,
-                        registered: vec![follow],
-                        done: None,
-                        trace: report.trace.clone(),
-                    });
-                }
+                followed_in_order(
+                    &in_order,
+                    &repository,
+                    &changed,
+                    &mut queued,
+                    Waiting {
+                        pending: &mut pending,
+                        barrier: &mut barrier,
+                        settled: &mut settled,
+                    },
+                    follow,
+                    report.trace.clone(),
+                );
             }
             if let Some(done) = report.done {
                 let decided = match (&outcome, &held) {
@@ -1404,6 +1412,87 @@ async fn report_in_order(
             pending.push_front(follow);
         }
     }
+}
+
+/// Held while a report is put into this worker's view and into its queue
+/// to the cluster, so that both take its reports in one order.
+type InOrder = Arc<Mutex<()>>;
+
+/// Puts `change`, the report `reported`, into this worker's view and into
+/// its queue to the cluster, under `in_order`: so that the queue takes this
+/// worker's reports in the order its view took them. `between` runs between
+/// the two, under the lock, for a test to come in there.
+fn proposed_in_order(
+    in_order: &InOrder,
+    repository: &virtax_cluster::Repository,
+    changed: &watch::Sender<u64>,
+    reports: &tokio::sync::mpsc::UnboundedSender<Queue>,
+    reported: cluster::Reported,
+    change: cluster::Change,
+    between: impl FnOnce(),
+) {
+    let _in_order = in_order
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    repository.register(change.clone());
+    changed.send_modify(|generation| *generation += 1);
+    between();
+    let queued = Queued {
+        reported,
+        registered: vec![change],
+        done: None,
+        trace: virtax_program::telemetry::propagate::current_trace_context(),
+    };
+    if reports.send(Queue::Report(Box::new(queued))).is_err() {
+        tracing::error!("the worker's reports are no longer proposed");
+    }
+}
+
+/// What the queue of reports holds that is not sent yet.
+struct Waiting<'a> {
+    pending: &'a mut std::collections::VecDeque<Queued>,
+    barrier: &'a mut Option<tokio::sync::oneshot::Sender<(u64, u64)>>,
+    settled: &'a mut Vec<tokio::sync::oneshot::Sender<()>>,
+}
+
+/// Puts `follow`, which a refusal calls for, into this worker's view and
+/// into its queue under `in_order`, behind every report the view took
+/// before it: those still on their way to the queue (`queued`) are taken
+/// into it first, up to a barrier or a wait for the reports to settle,
+/// which no report after it may pass.
+fn followed_in_order(
+    in_order: &InOrder,
+    repository: &virtax_cluster::Repository,
+    changed: &watch::Sender<u64>,
+    queued: &mut tokio::sync::mpsc::UnboundedReceiver<Queue>,
+    waiting: Waiting<'_>,
+    follow: cluster::Change,
+    trace: Option<virtax_program::TraceContext>,
+) {
+    let Some(cluster::change::Change::Reported(reported)) = follow.change.clone() else {
+        return;
+    };
+    let _in_order = in_order
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    while waiting.barrier.is_none() && waiting.settled.is_empty() {
+        match queued.try_recv() {
+            Ok(Queue::Report(next)) => {
+                coalesce(waiting.pending, *next, &|change| repository.forget(change));
+            }
+            Ok(Queue::Barrier(answer)) => *waiting.barrier = Some(answer),
+            Ok(Queue::Settled(answer)) => waiting.settled.push(answer),
+            Err(_) => break,
+        }
+    }
+    repository.register(follow.clone());
+    changed.send_modify(|generation| *generation += 1);
+    waiting.pending.push_back(Queued {
+        reported,
+        registered: vec![follow],
+        done: None,
+        trace,
+    });
 }
 
 /// What a report waiting to be sent says it is the latest of: a machine's
@@ -2262,6 +2351,25 @@ impl Cluster for Real {
 
     fn node(&self) -> &NodeName {
         &self.node
+    }
+
+    fn image_as_agreed(
+        &self,
+        disk: &VolumeName,
+        digest: &ImageDigest,
+    ) -> crate::cluster::ImageAgreed {
+        let (_, agreed) = self.cluster.repository().agreed();
+        let resolved = agreed
+            .table::<Makings>()
+            .get(&disk.0)
+            .is_some_and(|making| making.digest == digest.0);
+        match agreed.table::<Images>().get(&digest.0) {
+            Some(image) if resolved => crate::cluster::ImageAgreed::Named {
+                layer: LayerName::from(image.layer.as_str()),
+                maker: image.maker == disk.0,
+            },
+            _ => crate::cluster::ImageAgreed::Unresolved,
+        }
     }
 
     fn state(&self) -> Arc<State> {
@@ -3544,6 +3652,10 @@ mod unnamed_tests;
 #[cfg(test)]
 #[path = "real_held_tests.rs"]
 mod held_tests;
+
+#[cfg(test)]
+#[path = "real_resolved_tests.rs"]
+mod resolved_tests;
 
 #[cfg(test)]
 #[allow(deprecated, reason = "tests build and read agreed states whole")]

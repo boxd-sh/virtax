@@ -1409,6 +1409,14 @@ mod slowed {
             self.0.register(change)
         }
 
+        fn image_as_agreed(
+            &self,
+            disk: &crate::names::VolumeName,
+            digest: &crate::names::ImageDigest,
+        ) -> crate::cluster::ImageAgreed {
+            self.0.image_as_agreed(disk, digest)
+        }
+
         fn decide(&self, change: Change) -> impl Future<Output = Result<(), String>> + Send {
             self.0.decide(change)
         }

@@ -1207,6 +1207,47 @@ struct Shared<C, P> {
     gate: Arc<stopping::Gate>,
 }
 
+/// How long a disk's image's layer may wait for the agreed record to give
+/// what this worker's view gives before the disk's waiting reason says so.
+const AGREEING_SAID: Duration = Duration::from_secs(5);
+
+/// The waiting reason of a disk whose image's layer waits so.
+const AGREEING_WHY: &str = "the cluster has not agreed yet on the name of its image's layer";
+
+/// Why a disk from an image fails whose image's layer the cluster named
+/// anew while it was made: what was made is under a name the cluster no
+/// longer has.
+const RENAMED_WHY: &str =
+    "the cluster named its image's layer anew while it was made; remove the disk and make it again";
+
+/// Whether what the agreed record says of a disk's image still lets its
+/// layer be made, or said ready, under `layer`: the same name, with the disk
+/// as its maker; or there is no agreed record apart from the view.
+fn still_agreed(agreed: &crate::cluster::ImageAgreed, layer: &LayerName) -> bool {
+    match agreed {
+        crate::cluster::ImageAgreed::AsViewed => true,
+        crate::cluster::ImageAgreed::Named {
+            layer: named,
+            maker,
+        } => *maker && named == layer,
+        crate::cluster::ImageAgreed::Unresolved => false,
+    }
+}
+
+/// A disk whose image's layer waits for the agreed record: whether it still
+/// waits, and whether its waiting reason says so.
+#[derive(Default)]
+struct Agreeing(Mutex<(bool, bool)>);
+
+impl Agreeing {
+    /// It no longer waits: whether its waiting reason said it did.
+    fn ends(&self) -> bool {
+        let mut waits = lock(&self.0);
+        waits.0 = false;
+        waits.1
+    }
+}
+
 pub struct Worker<C, P> {
     shared: Arc<Shared<C, P>>,
     slots: BTreeMap<MachineId, Slot>,
@@ -1215,6 +1256,10 @@ pub struct Worker<C, P> {
     /// pass clears it once the disk is gone, and its make then ends.
     making: Arc<Mutex<BTreeMap<VolumeName, Arc<AtomicBool>>>>,
     unmade: Started,
+    /// The disks from an image whose layer waits for the agreed record to
+    /// give what this worker's view gives, each with whether it still waits
+    /// and whether its waiting reason says so.
+    agreeing: BTreeMap<VolumeName, Arc<Agreeing>>,
     captured: BTreeSet<PointId>,
     asked: Option<tokio::sync::mpsc::Receiver<crate::peers::Asking>>,
     asked_local: Instant,
@@ -2864,6 +2909,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             asks: BTreeMap::new(),
             making: Arc::default(),
             unmade: Started::default(),
+            agreeing: BTreeMap::new(),
             captured: BTreeSet::new(),
             asked: None,
             asked_local: Instant::now(),
@@ -4603,6 +4649,18 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
 
     fn make_disks(&mut self, state: &State) {
         self.unmade.keep_only(state.making.keys());
+        let cluster = &self.shared.parts.cluster;
+        self.agreeing.retain(|disk, agreeing| {
+            let making = state.making.get(disk);
+            let kept = making.is_some_and(|making| matches!(making.step, Step::Make { .. }));
+            if !kept && agreeing.ends() && making.is_some() {
+                cluster.register(Change::DiskWaiting {
+                    disk: disk.clone(),
+                    why: None,
+                });
+            }
+            kept
+        });
         let ninth = self.shared.parts.cluster.rules() >= 9;
         for (disk, wanted) in lock(&self.making).iter().filter(|_| ninth) {
             if !state.making.contains_key(disk)
@@ -4681,6 +4739,44 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         layer: &LayerName,
         before: &Before,
     ) {
+        if let Source::Image { digest, .. } = source {
+            match self.shared.parts.cluster.image_as_agreed(disk, digest) {
+                agreed if still_agreed(&agreed, layer) => {}
+                agreed => {
+                    tracing::debug!(%disk, %layer, ?agreed, "the disk's image's layer waits for the cluster to agree on it before it is made");
+                    self.agreeing.entry(disk.clone()).or_insert_with(|| {
+                        let agreeing = Arc::new(Agreeing(Mutex::new((true, false))));
+                        let (cluster, disk, waiting) = (
+                            self.shared.parts.cluster.clone(),
+                            disk.clone(),
+                            Arc::clone(&agreeing),
+                        );
+                        tokio::spawn(async move {
+                            tokio::time::sleep(AGREEING_SAID).await;
+                            let mut waits = lock(&waiting.0);
+                            if waits.0 {
+                                tracing::info!(%disk, "the disk's image's layer still waits for the cluster to agree on its name");
+                                waits.1 = true;
+                                cluster.register(Change::DiskWaiting {
+                                    disk,
+                                    why: Some(String::from(AGREEING_WHY)),
+                                });
+                            }
+                        });
+                        agreeing
+                    });
+                    return;
+                }
+            }
+            if let Some(agreeing) = self.agreeing.remove(disk)
+                && agreeing.ends()
+            {
+                self.shared.parts.cluster.register(Change::DiskWaiting {
+                    disk: disk.clone(),
+                    why: None,
+                });
+            }
+        }
         let unfrozen = state
             .volumes
             .get(disk)
@@ -4742,6 +4838,10 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             Source::Url { .. } => "url",
         };
         let is_image = matches!(source, Source::Image { .. });
+        let digest = match &source {
+            Source::Image { digest, .. } => Some(digest.clone()),
+            Source::Empty { .. } | Source::Url { .. } => None,
+        };
         tokio::spawn(async move {
             use tracing::Instrument;
             let triggered = cluster
@@ -4805,7 +4905,13 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 if settled {
                     heard.wrote(&any);
                 }
-                if cluster.rules() >= 9 && (gone || !wanted.load(Ordering::Acquire)) {
+                let removed = gone || !wanted.load(Ordering::Acquire);
+                let renamed = !removed
+                    && made.is_ok()
+                    && digest.as_ref().is_some_and(|digest| {
+                        !still_agreed(&cluster.image_as_agreed(&disk, digest), &layer)
+                    });
+                if cluster.rules() >= 9 && removed {
                     let own = std::mem::take(
                         &mut *hooks
                             .granted
@@ -4814,6 +4920,22 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                     );
                     let another = settled && heard.written_here().contains(&any);
                     give_back_unmade(cluster.as_ref(), &disk, &layer, settled, &own, another).await;
+                } else if renamed {
+                    tracing::warn!(%disk, %layer, "the cluster renamed the disk's image's layer while it was made: it is not said ready under the old name");
+                    if cluster.rules() >= 9 {
+                        let own = std::mem::take(
+                            &mut *hooks
+                                .granted
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner),
+                        );
+                        give_back_unmade(cluster.as_ref(), &disk, &layer, settled, &own, false)
+                            .await;
+                    }
+                    cluster.register(Change::DiskFailed {
+                        disk: disk.clone(),
+                        why: String::from(RENAMED_WHY),
+                    });
                 } else {
                     cluster.register(match made {
                         Ok(made) => Change::DiskReady {
