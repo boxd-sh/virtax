@@ -25,10 +25,16 @@ echo "CONFIG_ONE=y" >"$repo/guest/linux/configs/1.0/x86-64.delta"
 printf 'CONFIG_ONE=y\nCONFIG_TWO=y\n' >"$repo/guest/linux/configs/1.0/x86-64.config"
 # The open parts' license, and each part's LICENSE (the Rust SDK's is its parent's, sdk/LICENSE).
 echo "the apache text" >"$repo/LICENSES/Apache-2.0.txt"
-for part in sdk/typescript sdk client cluster/protocol control/api machine; do
+for part in sdk/typescript sdk/python sdk client cluster/protocol control/api machine; do
     mkdir -p "$repo/$part"
     cp "$repo/LICENSES/Apache-2.0.txt" "$repo/$part/LICENSE"
 done
+# The Python SDK's files a wheel and an sdist carry: a module named like a license, the message generated from the
+# control API's license.proto, and its project.
+mkdir -p "$repo/sdk/python/src/virtax/_types" "$repo/control/api/proto/virtax/control"
+echo "# the license's types" >"$repo/sdk/python/src/virtax/_types/license.py"
+echo 'syntax = "proto3";' >"$repo/control/api/proto/virtax/control/license.proto"
+echo "[project]" >"$repo/sdk/python/pyproject.toml"
 # Which license each part is under, as release/published-files reads it, and where each package's files come from.
 cat >"$repo/REUSE.toml" <<'TOML'
 version = 1
@@ -48,7 +54,19 @@ cat >"$scratch/packages.json" <<'JSON'
  "crate virtax-client": {"LICENSE": "client/LICENSE"},
  "crate virtax-cluster-proto": {"LICENSE": "cluster/protocol/LICENSE"},
  "crate virtax-control-api": {"LICENSE": "control/api/LICENSE"},
- "crate virtax-machine": {"LICENSE": "machine/LICENSE"}
+ "crate virtax-machine": {"LICENSE": "machine/LICENSE"},
+ "wheel virtax": {
+  "virtax-0.0.0.dev0+published.files.dist-info/licenses/LICENSE": "sdk/python/LICENSE",
+  "virtax-0.0.0.dev0+published.files.dist-info/METADATA": "sdk/python/pyproject.toml",
+  "virtax/_types/license.py": "sdk/python/src/virtax/_types/license.py",
+  "virtax/_proto/virtax/control/license_pb2.py": "control/api/proto/virtax/control/license.proto"
+ },
+ "sdist virtax": {
+  "LICENSE": "sdk/python/LICENSE",
+  "pyproject.toml": "sdk/python/pyproject.toml",
+  "src/virtax/_types/license.py": "sdk/python/src/virtax/_types/license.py",
+  "src/virtax/_proto/virtax/control/license_pb2.py": "control/api/proto/virtax/control/license.proto"
+ }
 }
 JSON
 # A made-up snapshot, served from a directory: a source package's two files, and a binary package with a library.
@@ -109,6 +127,36 @@ for crate in virtax:sdk virtax-client:client virtax-cluster-proto:cluster/protoc
     tar -C "$scratch/crates" -czf "$whole/$name-1.0.crate" "$name-1.0"
 done
 
+# The Python SDK's wheel and sdist of VERSION into DIR, each with its part's LICENSE (the wheel's under its
+# .dist-info/licenses, as a wheel holds a license) and modules named like a license, which are no license.
+python_packages() {
+    local version=$1 dir=$2
+    python3 - "$repo" "$version" "$dir" <<'PYTHON'
+import io
+import os
+import sys
+import tarfile
+import zipfile
+
+repo, version, out = sys.argv[1:4]
+license_text = open(os.path.join(repo, "sdk/python/LICENSE"), "rb").read()
+module = open(os.path.join(repo, "sdk/python/src/virtax/_types/license.py"), "rb").read()
+with zipfile.ZipFile(os.path.join(out, f"virtax-{version}-py3-none-any.whl"), "w") as wheel:
+    wheel.writestr(f"virtax-{version}.dist-info/licenses/LICENSE", license_text)
+    wheel.writestr(f"virtax-{version}.dist-info/METADATA", f"Name: virtax\nVersion: {version}\n")
+    wheel.writestr("virtax/_types/license.py", module)
+    wheel.writestr("virtax/_proto/virtax/control/license_pb2.py", b"# generated\n")
+with tarfile.open(os.path.join(out, f"virtax-{version}.tar.gz"), "w:gz") as sdist:
+    for name, data in (("LICENSE", license_text), ("pyproject.toml", b"[project]\n"),
+                       ("src/virtax/_types/license.py", module),
+                       ("src/virtax/_proto/virtax/control/license_pb2.py", b"# generated\n")):
+        info = tarfile.TarInfo(f"virtax-{version}/{name}")
+        info.size = len(data)
+        sdist.addfile(info, io.BytesIO(data))
+PYTHON
+}
+python_packages 1.0 "$whole"
+
 deb="$scratch/deb"
 mkdir -p "$deb/DEBIAN" "$deb/usr/share/doc/virtax-host-dkms" "$deb/usr/src/virtax-host-1.0"
 printf 'Package: virtax-host-dkms\nVersion: 1.0\nArchitecture: all\nMaintainer: test <test@example.invalid>\nDescription: made up\n' >"$deb/DEBIAN/control"
@@ -168,6 +216,15 @@ check() {
 check "$whole" >"$scratch/out" 2>&1 || { cat "$scratch/out" >&2; echo "carries-licenses-test: a whole release was refused" >&2; exit 1; }
 echo "ok: a whole release passes"
 
+# A dated build's release, whose Python packages are of a version made for it: the same.
+dated="$scratch/dated"
+cp -R "$whole" "$dated"
+rm "$dated"/virtax-1.0-py3-none-any.whl "$dated"/virtax-1.0.tar.gz
+python_packages 0.0.0.dev0+20261223.g0123456789ab "$dated"
+(cd "$dated" && sha256sum -- $(ls | grep -v '^SHA256SUMS$') >SHA256SUMS)
+check "$dated" >"$scratch/out" 2>&1 || { cat "$scratch/out" >&2; echo "carries-licenses-test: a dated build's release was refused" >&2; exit 1; }
+echo "ok: a dated build's release passes, its Python packages of the version made for it"
+
 failed=0
 # refused NAME WANTED CHANGE: a copy of the whole release, changed by CHANGE (run in it), is refused with WANTED said.
 refused() {
@@ -221,6 +278,12 @@ refused "a kernel's source whose delta is not the commit's" "has a guest/linux/c
     'dir=$(mktemp -d); tar -xf virtax-guest-linux-source.tar -C $dir; echo CONFIG_MORE=y >>$dir/guest/linux/configs/1.0/x86-64.delta; tar -C $dir -cf virtax-guest-linux-source.tar linux-1.0.tar.xz guest'
 
 # The open parts' packages.
+refused "a wheel without its LICENSE" "virtax-1.0-py3-none-any.whl has no virtax-1.0.dist-info/licenses/LICENSE" \
+    "python3 -c 'import zipfile,shutil; src=zipfile.ZipFile(\"virtax-1.0-py3-none-any.whl\"); out=zipfile.ZipFile(\"new.whl\",\"w\"); [out.writestr(n, src.read(n)) for n in src.namelist() if not n.endswith(\"licenses/LICENSE\")]; out.close(); shutil.move(\"new.whl\",\"virtax-1.0-py3-none-any.whl\")'"
+refused "a wheel whose LICENSE is not its part's" "virtax-1.0-py3-none-any.whl has a virtax-1.0.dist-info/licenses/LICENSE that is not the commit's sdk/python/LICENSE" \
+    "python3 -c 'import zipfile,shutil; src=zipfile.ZipFile(\"virtax-1.0-py3-none-any.whl\"); out=zipfile.ZipFile(\"new.whl\",\"w\"); [out.writestr(n, b\"another text\" if n.endswith(\"licenses/LICENSE\") else src.read(n)) for n in src.namelist()]; out.close(); shutil.move(\"new.whl\",\"virtax-1.0-py3-none-any.whl\")'"
+refused "an sdist without its LICENSE" "virtax-1.0.tar.gz has no virtax-1.0/LICENSE" \
+    'repack virtax-1.0.tar.gz "rm virtax-1.0/LICENSE"'
 refused "a package of an open part without its LICENSE" "virtax-1.0.tgz has no package/LICENSE" \
     'repack virtax-1.0.tgz "rm package/LICENSE"'
 refused "a crate whose LICENSE is not its part's" "virtax-client-1.0.crate has a virtax-client-1.0/LICENSE that is not the commit's client/LICENSE" \

@@ -228,7 +228,7 @@ fi
 mkdir -p "$scratch/reuse"
 git -C "$repo" show HEAD:REUSE.toml >"$scratch/reuse/REUSE.toml"
 python3 - "$here/open-all-the-way" "$scratch/reuse" "$scratch/sources.json" >"$scratch/licensed" 2>"$scratch/err" <<'PYTHON' ||
-import importlib.machinery, importlib.util, json, sys
+import importlib.machinery, importlib.util, json, re, sys
 sys.dont_write_bytecode = True
 loader = importlib.machinery.SourceFileLoader("open_all_the_way", sys.argv[1])
 module = importlib.util.module_from_spec(importlib.util.spec_from_loader("open_all_the_way", loader))
@@ -236,7 +236,9 @@ loader.exec_module(module)
 of, core = module.licenses(sys.argv[2])
 for package, files in sorted(json.load(open(sys.argv[3])).items()):
     licenses = {of(source["path"]) for sources in files.values() for source in sources}
-    traced = files.get("LICENSE", [])
+    # A package's LICENSE is at its top, but a wheel's is in its .dist-info, under licenses/, as a wheel holds one.
+    held = [file for file in files if file == "LICENSE" or (package.startswith("wheel ") and re.fullmatch(r"[^/]+\.dist-info/licenses/LICENSE", file))]
+    traced = files[held[0]] if len(held) == 1 else []
     text = traced[0]["path"] if len(traced) == 1 else "-"
     wrong = ""
     if len(licenses) != 1:
