@@ -44,6 +44,13 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         id: &MachineId,
         wanted: &Machine,
     ) -> anyhow::Result<bool> {
+        // Brought back by the cluster: its switch is settled, and a move asked
+        // since is a move of its own, which nothing of this one calls off.
+        if super::lock(&self.shared.brought_back).remove(id) {
+            self.take_back(id, wanted).await?;
+            tracing::info!(%id, "a machine brought back is taken back: its disks and packets are here again, and a move asked since goes on");
+            return Ok(true);
+        }
         let (stayed, placement) = self
             .parts
             .cluster
@@ -81,19 +88,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             tracing::info!(%id, on = ?on, "a machine paused here whose switch was cut short is on another worker now: it is the still copy, and nothing is taken back");
             return Ok(false);
         }
-        let disks: Vec<VolumeName> = wanted
-            .disks
-            .iter()
-            .map(|disk| disk.volume.clone())
-            .collect();
-        if !disks.is_empty() {
-            self.resume_disks(&disks).await?;
-        }
-        for (tap, address, scope) in self.nets_of(id, wanted) {
-            if let Err(error) = self.point(id, scope, address, &Toward::Tap(tap)) {
-                tracing::warn!(%id, %address, "the net's packets do not come here again: {error:#}");
-            }
-        }
+        let disks = self.take_back(id, wanted).await?;
         if let Some(to) = wanted.moving.clone().filter(|to| *to != node)
             && let Some(mut peer) = self.parts.cluster.peer(&to)
         {
@@ -114,5 +109,29 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         crate::waiting::over(id, crate::waiting::Source::Moved);
         tracing::info!(%id, disks = disks.len(), "a switch cut short is undone: its disks are taken back and its packets come here; it runs on here");
         Ok(true)
+    }
+
+    /// Takes the machine's disks back as they were let go and has its nets'
+    /// packets come here again: what it had before its switch. Answers the
+    /// disks.
+    async fn take_back(
+        &mut self,
+        id: &MachineId,
+        wanted: &Machine,
+    ) -> anyhow::Result<Vec<VolumeName>> {
+        let disks: Vec<VolumeName> = wanted
+            .disks
+            .iter()
+            .map(|disk| disk.volume.clone())
+            .collect();
+        if !disks.is_empty() {
+            self.resume_disks(&disks).await?;
+        }
+        for (tap, address, scope) in self.nets_of(id, wanted) {
+            if let Err(error) = self.point(id, scope, address, &Toward::Tap(tap)) {
+                tracing::warn!(%id, %address, "the net's packets do not come here again: {error:#}");
+            }
+        }
+        Ok(disks)
     }
 }

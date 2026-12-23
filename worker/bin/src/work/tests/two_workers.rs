@@ -1246,25 +1246,8 @@ async fn a_move_undone_is_followed_at_once_by_a_move_to_the_same_worker_that_is_
     bench
         .until_on(&moved, "worker-0", model::Phase::Running)
         .await;
-    // The undone move is called off twice: once as worker-1 says it cannot
-    // run the machine, and again as worker-0 has taken it back. The next
-    // move is asked after the second, which would call it off too.
-    let taken_back = tokio::time::timeout(PATIENCE, async {
-        while !bench.placed(&moved).is_some_and(|placed| {
-            placed
-                .called_off
-                .is_some_and(|off| off.why.contains("it is taken back here"))
-        }) {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await;
-    if taken_back.is_err() {
-        bench.fail(&format!(
-            "worker-0 does not say it took the machine back: {:?}",
-            bench.placed(&moved)
-        ));
-    }
+    // Asked at once, as the record has the machine back: nothing that
+    // belongs to the undone move calls this one off.
     // Only what is called off after this move is asked counts.
     let asked = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

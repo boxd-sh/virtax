@@ -1093,6 +1093,11 @@ struct Shared<C, P> {
     /// switch is agreed is never started from its disks for want of what was
     /// sent, which a restart loses.
     arriving: Mutex<BTreeSet<MachineId>>,
+    /// The machines the cluster brought back here from a worker that did not
+    /// run them, whose disks and packets are still to be taken back: their
+    /// switch is settled already, by the bringing back, so nothing of the
+    /// move before is called off any more, whatever move is asked since.
+    brought_back: Mutex<BTreeSet<MachineId>>,
     /// The machines moved here whose disks this worker could not open, while
     /// the cluster still has them on their way here.
     unopened: Mutex<BTreeMap<MachineId, Unopened>>,
@@ -2879,6 +2884,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 arrivals: Mutex::default(),
                 unsettled: Mutex::new(arriving.clone()),
                 arriving: Mutex::new(arriving),
+                brought_back: Mutex::default(),
                 unopened: Mutex::default(),
                 unsettled_said: Mutex::default(),
                 landing: Arc::default(),
