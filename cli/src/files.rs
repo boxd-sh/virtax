@@ -321,17 +321,32 @@ impl Read {
     }
 
     async fn open(&self, to: &Path, received: &Received) -> Result<Saving, Failure> {
-        let own = received
-            .entry
-            .as_ref()
-            .map(|entry| entry.name.clone())
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| crate::system::machine_name(&self.file).unwrap_or_default());
         let target = if tokio::fs::metadata(to)
             .await
             .is_ok_and(|metadata| metadata.is_dir())
         {
-            to.join(crate::system::local_name(&own)?)
+            let own = received
+                .entry
+                .as_ref()
+                .map(|entry| entry.name.clone())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| {
+                    self.file
+                        .trim_end_matches('/')
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or_default()
+                        .as_bytes()
+                        .to_vec()
+                });
+            to.join(plain_name(&own, System::HERE).ok_or_else(|| {
+                Failure::invalid(format!(
+                    "the file's name in the machine, {}, is not one plain name, so it is not saved in {}: name the file to save it in with --output",
+                    written(&own),
+                    to.display()
+                ))
+                .detail("name", written(&own))
+            })?)
         } else {
             to.to_path_buf()
         };
@@ -339,11 +354,82 @@ impl Read {
         part_name.push(target.file_name().unwrap_or(OsStr::new("vx")));
         part_name.push(format!(".vx-{}", std::process::id()));
         let part = target.with_file_name(part_name);
-        let file = tokio::fs::File::create(&part)
+        let file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&part)
             .await
             .map_err(|error| unreadable_here(&target, &error))?;
         Ok(Saving { target, part, file })
     }
+}
+
+/// The systems whose rule for a file's name in a directory vx knows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum System {
+    Unix,
+    Windows,
+}
+
+impl System {
+    const HERE: Self = if cfg!(windows) {
+        Self::Windows
+    } else {
+        Self::Unix
+    };
+}
+
+/// A file read into a directory is named by one plain name of the machine's: one name of a file in that directory on
+/// this computer, with no separator of paths in it, neither the machine's nor this computer's, and not . or ..; on
+/// Windows, also no drive or stream (:) and no name Windows keeps for a device.
+fn plain_name(name: &[u8], system: System) -> Option<OsString> {
+    if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') || name.contains(&0)
+    {
+        return None;
+    }
+    if system == System::Windows {
+        let text = std::str::from_utf8(name).ok()?;
+        let device = text
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches(' ')
+            .to_ascii_uppercase();
+        let numbered = device
+            .strip_prefix("COM")
+            .or_else(|| device.strip_prefix("LPT"))
+            .is_some_and(|number| {
+                matches!(
+                    number,
+                    "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"
+                ) || matches!(number, "\u{b9}" | "\u{b2}" | "\u{b3}")
+            });
+        let kept = numbered
+            || matches!(
+                device.as_str(),
+                "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+            );
+        if text.contains(['\\', ':']) || text.ends_with(['.', ' ']) || kept {
+            return None;
+        }
+    }
+    let own = local(name)?;
+    let mut parts = Path::new(&own).components();
+    match (parts.next(), parts.next()) {
+        (Some(std::path::Component::Normal(part)), None) if part == own.as_os_str() => Some(own),
+        _ => None,
+    }
+}
+
+#[cfg(unix)]
+fn local(name: &[u8]) -> Option<OsString> {
+    use std::os::unix::ffi::OsStrExt;
+    Some(OsStr::from_bytes(name).to_os_string())
+}
+
+#[cfg(not(unix))]
+fn local(name: &[u8]) -> Option<OsString> {
+    std::str::from_utf8(name).ok().map(OsString::from)
 }
 
 #[derive(Args)]
@@ -611,5 +697,81 @@ impl Realpath {
         cx.out
             .answer(json::of(&answer, "virtax.control.fs.RealpathAnswer"), view);
         Ok(0)
+    }
+}
+
+#[cfg(test)]
+mod plain_names {
+    use super::{System, plain_name};
+
+    fn taken(name: &str, system: System) -> bool {
+        plain_name(name.as_bytes(), system).is_some()
+    }
+
+    #[test]
+    fn one_plain_name_is_taken_on_both_systems() {
+        for name in [
+            "hello.txt",
+            "a b",
+            ".hidden",
+            "..x",
+            "naïve.txt",
+            "CONTRACT.txt",
+            "com10",
+        ] {
+            assert!(taken(name, System::Unix), "{name}");
+            assert!(taken(name, System::Windows), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_name_that_is_not_one_plain_name_is_refused_on_both_systems() {
+        for name in ["", ".", "..", "a/b", "../x", "/x", "x/", "a/../b", "x\0y"] {
+            assert!(!taken(name, System::Unix), "{name:?}");
+            assert!(!taken(name, System::Windows), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn on_windows_its_own_separators_drives_streams_and_devices_are_refused_too() {
+        for name in [
+            "a\\b",
+            "..\\x",
+            "\\x",
+            "C:x",
+            "C:\\x",
+            "\\\\host\\share\\x",
+            "x:stream",
+            "x.",
+            "x..",
+            "x ",
+            "CON",
+            "con.txt",
+            "NUL",
+            "Aux.log",
+            "PRN",
+            "COM1",
+            "lpt9.txt",
+            "COM\u{b9}",
+            "CONIN$",
+            "CONOUT$",
+        ] {
+            assert!(!taken(name, System::Windows), "{name:?}");
+        }
+    }
+
+    /// On Unix, where \ and : are bytes of a name like any other.
+    #[cfg(unix)]
+    #[test]
+    fn on_unix_a_backslash_and_a_colon_are_of_the_name() {
+        assert!(taken("a\\b", System::Unix));
+        assert!(taken("x:stream", System::Unix));
+    }
+
+    #[test]
+    fn a_name_that_is_not_text_is_taken_only_where_names_are_bytes() {
+        assert!(plain_name(b"caf\xe9", System::Windows).is_none());
+        #[cfg(unix)]
+        assert!(plain_name(b"caf\xe9", System::Unix).is_some());
     }
 }
