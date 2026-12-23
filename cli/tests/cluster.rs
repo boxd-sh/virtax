@@ -178,6 +178,7 @@ async fn an_answer_into_a_closed_pipe_ends_quietly() {
     assert!(output.stderr.is_empty(), "{}", text(&output.stderr));
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn leader_goes_on_until_interrupted() {
     use tokio::io::AsyncBufReadExt;
