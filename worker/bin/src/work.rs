@@ -4465,6 +4465,45 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             warm.into_iter().chain(coming.keys().cloned()).collect()
         };
         self.chains.retain(|volume, _| here.contains(volume));
+        // A volume this worker has not seen here before, as after its start
+        // or a take-over, may have open here a layer the record took out
+        // before: what the storage server keeps of disk layers that no
+        // chain of the record names is taken out of its chain too, once the
+        // storage server has said what it keeps on this conversation. An
+        // Unchain takes a layer the chain does not have as done, so the
+        // layers of other disks cost nothing.
+        let first_seen: Vec<VolumeName> = here
+            .iter()
+            .filter(|volume| {
+                !self.chains.contains_key(*volume) && state.volumes.contains_key(*volume)
+            })
+            .cloned()
+            .collect();
+        if !first_seen.is_empty() {
+            let Some(kept) = self.shared.parts.link.heard.kept_disk_layers() else {
+                // Asked again at the next pass, once the storage server has
+                // said what it keeps.
+                return;
+            };
+            let named: BTreeSet<&LayerName> = state
+                .volumes
+                .values()
+                .flat_map(|volume| volume.frozen.iter().chain(volume.live.as_ref()))
+                .collect();
+            let left: Vec<LayerName> = kept
+                .into_iter()
+                .filter(|layer| !named.contains(layer))
+                .collect();
+            if !left.is_empty() {
+                for volume in &first_seen {
+                    tracing::info!(%volume, layers = ?left, "a volume first seen here since this worker started or took it over may have open layers the record took out before: they are taken out of its chain, and those it does not have are taken as done");
+                    self.shared.parts.link.order(Order::Unchain {
+                        volume: volume.clone(),
+                        layers: left.clone(),
+                    });
+                }
+            }
+        }
         for volume in here {
             let Some(now) = state.volumes.get(&volume).map(|found| found.frozen.clone()) else {
                 continue;

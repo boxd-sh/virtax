@@ -251,3 +251,46 @@ async fn a_layer_the_record_takes_out_of_a_chain_here_is_unchained_from_the_tent
         bench.end().await;
     }
 }
+
+/// From the tenth rules a worker that starts again does not keep open a
+/// layer the record took out of a chain before it started: the storage
+/// server still keeps it, no chain of the record names it, and the worker
+/// has it taken out of the chain of each volume it first sees here.
+/// Before them nothing is ordered.
+#[tokio::test]
+async fn a_layer_the_record_took_out_before_this_worker_started_is_unchained_at_its_first_sight() {
+    for tenth in [false, true] {
+        let bench = Bench::new().await;
+        if tenth {
+            bench.local.at_the_tenth_rules();
+        }
+        let orphan = "dsk-taken-out-before";
+        bench.here.lock().unwrap().local.push(wire::AnyLayer {
+            kind: Some(wire::any_layer::Kind::Disk(orphan.to_owned())),
+        });
+        let machine = if tenth { "m-start-10" } else { "m-start-9" };
+        create_with_idle_disk(&bench, machine, "10.64.0.7").await;
+        let ordered =
+            || -> Vec<(String, Vec<String>)> { bench.here.lock().unwrap().unchained.clone() };
+        let since = std::time::Instant::now();
+        while ordered().len() < 2 && since.elapsed() < Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let mut said = ordered();
+        said.sort();
+        match tenth {
+            true => assert_eq!(
+                said,
+                ["data", "root"]
+                    .map(|name| (format!("{machine}.{name}"), vec![orphan.to_owned()]))
+                    .to_vec(),
+                "each volume first seen here has the orphan taken out of its chain"
+            ),
+            false => assert!(
+                said.is_empty(),
+                "nothing is unchained before the tenth rules"
+            ),
+        }
+        bench.end().await;
+    }
+}
