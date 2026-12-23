@@ -1207,6 +1207,26 @@ const AGREEING_SAID: Duration = Duration::from_secs(5);
 /// The waiting reason of a disk whose image's layer waits so.
 const AGREEING_WHY: &str = "the cluster has not agreed yet on the name of its image's layer";
 
+/// Why a disk from an image fails whose image's layer the cluster named
+/// anew while it was made: what was made is under a name the cluster no
+/// longer has.
+const RENAMED_WHY: &str =
+    "the cluster named its image's layer anew while it was made; remove the disk and make it again";
+
+/// Whether what the agreed record says of a disk's image still lets its
+/// layer be made, or said ready, under `layer`: the same name, with the disk
+/// as its maker; or there is no agreed record apart from the view.
+fn still_agreed(agreed: &crate::cluster::ImageAgreed, layer: &LayerName) -> bool {
+    match agreed {
+        crate::cluster::ImageAgreed::AsViewed => true,
+        crate::cluster::ImageAgreed::Named {
+            layer: named,
+            maker,
+        } => *maker && named == layer,
+        crate::cluster::ImageAgreed::Unresolved => false,
+    }
+}
+
 /// A disk whose image's layer waits for the agreed record: whether it still
 /// waits, and whether its waiting reason says so.
 #[derive(Default)]
@@ -4622,10 +4642,15 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
 
     fn make_disks(&mut self, state: &State) {
         self.unmade.keep_only(state.making.keys());
+        let cluster = &self.shared.parts.cluster;
         self.agreeing.retain(|disk, agreeing| {
-            let kept = state.making.contains_key(disk);
-            if !kept {
-                agreeing.ends();
+            let making = state.making.get(disk);
+            let kept = making.is_some_and(|making| matches!(making.step, Step::Make { .. }));
+            if !kept && agreeing.ends() && making.is_some() {
+                cluster.register(Change::DiskWaiting {
+                    disk: disk.clone(),
+                    why: None,
+                });
             }
             kept
         });
@@ -4708,13 +4733,8 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         before: &Before,
     ) {
         if let Source::Image { digest, .. } = source {
-            use crate::cluster::ImageAgreed;
             match self.shared.parts.cluster.image_as_agreed(disk, digest) {
-                ImageAgreed::AsViewed => {}
-                ImageAgreed::Named {
-                    layer: agreed,
-                    maker: true,
-                } if agreed == *layer => {}
+                agreed if still_agreed(&agreed, layer) => {}
                 agreed => {
                     tracing::debug!(%disk, %layer, ?agreed, "the disk's image's layer waits for the cluster to agree on it before it is made");
                     self.agreeing.entry(disk.clone()).or_insert_with(|| {
@@ -4811,6 +4831,10 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             Source::Url { .. } => "url",
         };
         let is_image = matches!(source, Source::Image { .. });
+        let digest = match &source {
+            Source::Image { digest, .. } => Some(digest.clone()),
+            Source::Empty { .. } | Source::Url { .. } => None,
+        };
         tokio::spawn(async move {
             use tracing::Instrument;
             let triggered = cluster
@@ -4874,7 +4898,27 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 if settled {
                     heard.wrote(&any);
                 }
-                if cluster.rules() >= 9 && (gone || !wanted.load(Ordering::Acquire)) {
+                let renamed = made.is_ok()
+                    && digest.as_ref().is_some_and(|digest| {
+                        !still_agreed(&cluster.image_as_agreed(&disk, digest), &layer)
+                    });
+                if renamed {
+                    tracing::warn!(%disk, %layer, "the cluster renamed the disk's image's layer while it was made: it is not said ready under the old name");
+                    if cluster.rules() >= 9 {
+                        let own = std::mem::take(
+                            &mut *hooks
+                                .granted
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner),
+                        );
+                        give_back_unmade(cluster.as_ref(), &disk, &layer, settled, &own, false)
+                            .await;
+                    }
+                    cluster.register(Change::DiskFailed {
+                        disk: disk.clone(),
+                        why: String::from(RENAMED_WHY),
+                    });
+                } else if cluster.rules() >= 9 && (gone || !wanted.load(Ordering::Acquire)) {
                     let own = std::mem::take(
                         &mut *hooks
                             .granted

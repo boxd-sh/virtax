@@ -121,3 +121,186 @@ fn another_node_s_image_resolved_first_moves_the_name_a_view_gave_the_layer() {
         "the name the view gave is not the one the cluster records"
     );
 }
+
+/// A worker's cluster with no control node to reach, whose view takes its
+/// reports as a worker's does.
+fn alone() -> virtax_cluster::Cluster {
+    let common: virtax_cluster::Common = toml::from_str(
+        "controls = [{ name = \"ctl-0\", at = \"192.0.2.10\" }]\nkek = \"kek\"\nnode_key = \"node key\"",
+    )
+    .expect("the configuration reads");
+    virtax_cluster::Cluster::new(
+        virtax_cluster::Node::Learner(virtax_cluster::Learner::Worker(virtax_cluster::Worker {
+            name: virtax_cluster::NodeName::from("worker-0".to_owned()),
+            at: virtax_cluster::NodeAddress::from("192.0.2.20".to_owned()),
+        })),
+        common,
+    )
+    .expect("the cluster is made")
+}
+
+fn waiting(disk: &str) -> (cluster::Reported, cluster::Change) {
+    let reported = cluster::Reported {
+        reported: Some(cluster::reported::Reported::DiskWaiting(
+            cluster::reported::DiskWaiting {
+                disk: disk.to_owned(),
+                why: Some(String::from("fetching its image")),
+            },
+        )),
+        ..Default::default()
+    };
+    let change = change(cluster::change::Change::Reported(reported.clone()));
+    (reported, change)
+}
+
+fn disk_of(reported: &cluster::Reported) -> String {
+    match &reported.reported {
+        Some(cluster::reported::Reported::DiskWaiting(waiting)) => waiting.disk.clone(),
+        Some(cluster::reported::Reported::Failed(failed)) => failed.failed.clone(),
+        other => panic!("not a report of these tests: {other:?}"),
+    }
+}
+
+/// The disks of this node's own reports, in the order its view took them.
+fn viewed(cluster: &virtax_cluster::Cluster) -> Vec<String> {
+    cluster
+        .repository()
+        .agreed_and_own()
+        .1
+        .iter()
+        .map(|own| match &own.change {
+            Some(cluster::change::Change::Reported(reported)) => disk_of(reported),
+            other => panic!("not a report: {other:?}"),
+        })
+        .collect()
+}
+
+/// Two reports proposed at once, the second while the first is between the
+/// view and the queue: the queue takes them in the order the view did.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_reports_proposed_at_once_reach_the_view_and_the_queue_in_one_order() {
+    let cluster = alone();
+    let in_order = super::InOrder::default();
+    let (changed, _) = tokio::sync::watch::channel(0);
+    let (reports, mut queued) = tokio::sync::mpsc::unbounded_channel();
+    let (between, came_in) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| {
+            let (reported, change) = waiting("dsk_first");
+            super::proposed_in_order(
+                &in_order,
+                cluster.repository(),
+                &changed,
+                &reports,
+                reported,
+                change,
+                || {
+                    between.send(()).expect("the second is told");
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                },
+            );
+        });
+        came_in
+            .recv()
+            .expect("the first is between the view and the queue");
+        let (reported, change) = waiting("dsk_second");
+        super::proposed_in_order(
+            &in_order,
+            cluster.repository(),
+            &changed,
+            &reports,
+            reported,
+            change,
+            || {},
+        );
+        first.join().expect("the first proposes");
+    });
+    let mut sent = Vec::new();
+    while let Ok(super::Queue::Report(report)) = queued.try_recv() {
+        sent.push(disk_of(&report.reported));
+    }
+    assert_eq!(viewed(&cluster), ["dsk_first", "dsk_second"]);
+    assert_eq!(sent, viewed(&cluster), "the queue's order is the view's");
+}
+
+fn failed(disk: &str) -> cluster::Change {
+    change(cluster::change::Change::Reported(cluster::Reported {
+        reported: Some(cluster::reported::Reported::Failed(
+            cluster::reported::Failed {
+                failed: disk.to_owned(),
+                why: String::from("refused"),
+            },
+        )),
+        ..Default::default()
+    }))
+}
+
+/// A refusal's follow-up goes behind every report the view took before it,
+/// those still on their way to the queue too; and no report passes a
+/// barrier.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_s_follow_up_is_queued_behind_what_the_view_took_before_it_and_no_barrier_is_passed()
+ {
+    let cluster = alone();
+    let in_order = super::InOrder::default();
+    let (changed, _) = tokio::sync::watch::channel(0);
+    let (reports, mut queued) = tokio::sync::mpsc::unbounded_channel();
+    let propose = |disk: &str| {
+        let (reported, change) = waiting(disk);
+        super::proposed_in_order(
+            &in_order,
+            cluster.repository(),
+            &changed,
+            &reports,
+            reported,
+            change,
+            || {},
+        );
+    };
+    let mut pending = std::collections::VecDeque::new();
+    let (mut barrier, mut settled) = (None, Vec::new());
+    propose("dsk_before");
+    super::followed_in_order(
+        &in_order,
+        cluster.repository(),
+        &changed,
+        &mut queued,
+        super::Waiting {
+            pending: &mut pending,
+            barrier: &mut barrier,
+            settled: &mut settled,
+        },
+        failed("dsk_refused"),
+        None,
+    );
+    let order: Vec<String> = pending
+        .iter()
+        .map(|report: &super::Queued| disk_of(&report.reported))
+        .collect();
+    assert_eq!(order, ["dsk_before", "dsk_refused"]);
+    assert_eq!(order, viewed(&cluster), "the queue's order is the view's");
+
+    let (answer, _) = tokio::sync::oneshot::channel();
+    reports
+        .send(super::Queue::Barrier(answer))
+        .expect("the barrier is queued");
+    propose("dsk_after_the_barrier");
+    super::followed_in_order(
+        &in_order,
+        cluster.repository(),
+        &changed,
+        &mut queued,
+        super::Waiting {
+            pending: &mut pending,
+            barrier: &mut barrier,
+            settled: &mut settled,
+        },
+        failed("dsk_refused_again"),
+        None,
+    );
+    assert!(barrier.is_some(), "the barrier is taken");
+    assert!(
+        matches!(queued.try_recv(), Ok(super::Queue::Report(report)) if disk_of(&report.reported) == "dsk_after_the_barrier"),
+        "the report after the barrier waits for it, still on its way"
+    );
+}
