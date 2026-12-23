@@ -901,11 +901,14 @@ fn many_runs_at_once_on_an_empty_directory_end_with_one_state_they_all_hold() {
     }
 }
 
+/// What `dir` holds, but for the file a run locks on Windows, which stays
+/// there by design.
 fn names(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(dir)
         .expect("it reads")
         .flatten()
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| !(cfg!(windows) && name == crate::state::LOCK_FILE))
         .collect();
     names.sort();
     names
@@ -1335,12 +1338,11 @@ fn a_run_waits_while_another_holds_the_state_s_lock_and_makes_nothing_meanwhile(
             .is_err(),
         "the run waits while the lock is held"
     );
-    // On Windows, which locks no directory, the lock is a file there while a run holds it.
-    let made: Vec<String> = names(parent.path())
-        .into_iter()
-        .filter(|name| !(cfg!(windows) && name == ".virtax-install.lock"))
-        .collect();
-    assert_eq!(made, Vec::<String>::new(), "nothing is made meanwhile");
+    assert_eq!(
+        names(parent.path()),
+        Vec::<String>::new(),
+        "nothing is made meanwhile"
+    );
     drop(held);
     let state = waiting
         .join()
@@ -1414,4 +1416,52 @@ fn the_authority_s_pem_ends_its_lines_with_lf_alone_on_every_system() {
         let bytes = std::fs::read(dir.join(name)).expect("there");
         assert!(!bytes.contains(&b'\r'), "{name}");
     }
+}
+
+/// A third run that comes while a second holds the lock, the first having let
+/// it go, waits for as long as the second holds it, and takes the same state:
+/// on Windows as on Unix, however long the second holds it.
+#[test]
+fn a_third_run_waits_while_a_second_holds_the_lock_the_first_let_go() {
+    let parent = TempDir::new().expect("a directory");
+    let dir = parent.path().join("state");
+    let first = crate::stubs::hold_the_lock_of(parent.path());
+    let (taken, second_holds) = std::sync::mpsc::channel();
+    let second = {
+        let parent = parent.path().to_owned();
+        std::thread::spawn(move || {
+            let held = crate::stubs::hold_the_lock_of(&parent);
+            let _ = taken.send(());
+            std::thread::sleep(std::time::Duration::from_secs(6));
+            drop(held);
+        })
+    };
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    drop(first);
+    second_holds
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the second takes the lock the first let go");
+    let (done, finished) = std::sync::mpsc::channel();
+    let third = {
+        let dir = dir.clone();
+        std::thread::spawn(move || {
+            let state = ClusterState::load_or_init(&dir, true);
+            let _ = done.send(());
+            state
+        })
+    };
+    assert!(
+        finished
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .is_err(),
+        "the third waits while the second holds the lock"
+    );
+    assert_eq!(names(parent.path()), Vec::<String>::new());
+    second.join().expect("the second lets go");
+    let state = third
+        .join()
+        .expect("the third ends")
+        .expect("it makes the state once the lock is let go");
+    let again = ClusterState::load_or_init(&dir, true).expect("whole");
+    assert!(again.kek == state.kek);
 }

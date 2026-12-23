@@ -152,7 +152,15 @@ fn a_host_is_reached_with_the_computer_s_ssh() {
             cfg!(unix) && !args.iter().any(|arg| arg == "-N"),
             "a connection is shared where the client can: {args:?}"
         );
-        assert!(args.iter().any(|arg| arg == "c1"), "{args:?}");
+        let at = args
+            .iter()
+            .position(|arg| arg == "c1")
+            .unwrap_or_else(|| panic!("the host is named: {args:?}"));
+        assert_eq!(
+            args[at - 1],
+            "--",
+            "the target, which the cluster file gives, follows the end of the options: {args:?}"
+        );
         assert!(
             !input.contains(&b'\r') && !args.iter().any(|arg| arg.contains('\r')),
             "nothing sent holds a carriage return: {args:?}"

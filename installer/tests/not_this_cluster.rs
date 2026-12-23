@@ -68,6 +68,10 @@ struct Run {
     certificate: String,
 }
 
+/// The file a run locks on Windows, which stays in the directory by design.
+#[cfg(windows)]
+const LOCK_FILE: &str = ".virtax-install.lock";
+
 /// Holds the lock a run takes on `dir`, as a run that stopped part way would:
 /// the directory itself on Unix, and on Windows, which locks no directory, the
 /// file a run locks in it.
@@ -77,19 +81,13 @@ fn hold_the_lock_of(dir: &Path) -> std::fs::File {
     #[cfg(windows)]
     let held = {
         use std::os::windows::fs::OpenOptionsExt as _;
-        const DELETE: u32 = 0x0001_0000;
-        const GENERIC_READ: u32 = 0x8000_0000;
-        const GENERIC_WRITE: u32 = 0x4000_0000;
-        const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
         std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE)
             .share_mode(7)
-            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
-            .open(dir.join(".virtax-install.lock"))
+            .open(dir.join(LOCK_FILE))
             .expect("the lock opens")
     };
     held.lock().expect("a run that stopped holds the lock");
@@ -242,7 +240,7 @@ const THEIR_NODE_KEY: &str = "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6
 
 #[cfg_attr(
     windows,
-    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+    ignore = "up end to end and the computer's own refusal, but its stand-in hosts run the run's look at their keys through sh"
 )]
 #[test]
 fn a_host_running_with_other_keys_refuses_the_whole_run_before_any_host_is_changed() {
@@ -290,7 +288,7 @@ fn a_host_running_with_other_keys_refuses_the_whole_run_before_any_host_is_chang
 
 #[cfg_attr(
     windows,
-    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+    ignore = "up end to end and the computer's own refusal, but its stand-in hosts run the run's look at their keys through sh"
 )]
 #[test]
 fn another_cluster_s_configuration_under_another_node_s_file_refuses_the_run() {
@@ -311,7 +309,7 @@ fn another_cluster_s_configuration_under_another_node_s_file_refuses_the_run() {
 
 #[cfg_attr(
     windows,
-    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+    ignore = "up end to end and the computer's own refusal, but its stand-in hosts run the run's look at their keys through sh"
 )]
 #[test]
 fn a_host_with_the_state_s_keys_and_another_authority_refuses_the_run() {
@@ -333,7 +331,7 @@ fn a_host_with_the_state_s_keys_and_another_authority_refuses_the_run() {
 
 #[cfg_attr(
     windows,
-    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+    ignore = "up end to end and the computer's own refusal, but its stand-in hosts run the run's look at their keys through sh"
 )]
 #[test]
 fn a_host_with_the_state_s_keys_and_no_certificate_is_this_cluster() {
@@ -373,7 +371,7 @@ fn salts(sent: &str) -> Vec<(String, String)> {
 
 #[cfg_attr(
     windows,
-    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+    ignore = "up end to end and the computer's own refusal, but its stand-in hosts run the run's look at their keys through sh"
 )]
 #[test]
 fn each_host_is_asked_with_a_salt_of_its_own_fresh_for_each_run() {
@@ -444,6 +442,8 @@ fn a_state_given_as_a_link_is_made_where_the_link_leads_and_nothing_is_left_besi
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .collect();
         beside.sort();
+        #[cfg(windows)]
+        beside.retain(|name| name != LOCK_FILE);
         assert_eq!(beside, ["cluster.toml", "kept", "state"]);
         for name in ["kek", "node-key", "ca.pem", "ca-key.pem"] {
             assert!(target.join(name).exists(), "{name}");

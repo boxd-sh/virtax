@@ -159,38 +159,28 @@ pub(crate) fn lockable(parent: &Path) -> io::Result<fs::File> {
     fs::File::open(parent)
 }
 
-/// Windows locks no directory, so a run locks a file in it, there only while
-/// a run holds the lock or waits for it: each opens it to be deleted when
-/// the last of them closes it. One found while it is being deleted is opened
-/// again once it is gone.
+/// Windows locks no directory, so a run locks a file in it instead: one that
+/// stays there, hidden, so that every run that comes while another holds it
+/// opens it and waits on its lock, as a run on Unix waits on the directory's.
 #[cfg(windows)]
 pub(crate) fn lockable(parent: &Path) -> io::Result<fs::File> {
     use std::os::windows::fs::OpenOptionsExt as _;
-    use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
     use windows_sys::Win32::Storage::FileSystem::{
-        DELETE, FILE_FLAG_DELETE_ON_CLOSE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_ATTRIBUTE_HIDDEN, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
-    let path = parent.join(".virtax-install.lock");
-    let mut tries = 0;
-    loop {
-        match fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
-            .open(&path)
-        {
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied && tries < 200 => {
-                tries += 1;
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            }
-            opened => return opened,
-        }
-    }
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .attributes(FILE_ATTRIBUTE_HIDDEN)
+        .open(parent.join(LOCK_FILE))
 }
+
+/// The file a run locks on Windows, in the directory the state is made in.
+#[cfg(any(windows, test))]
+pub(crate) const LOCK_FILE: &str = ".virtax-install.lock";
 
 /// The lock every run takes on the directory a state is made in, from before
 /// the state is looked at until it is whole or refused: a second run waits.
