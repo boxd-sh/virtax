@@ -58,34 +58,6 @@ pub fn own_file(path: &Path) -> io::Result<fs::File> {
     }
 }
 
-/// A file's name, which a machine keeps as bytes, as a name on this computer: any bytes on Unix; on Windows text,
-/// which Windows' names are, or a failure that says so.
-pub fn local_name(name: &[u8]) -> Result<std::ffi::OsString, Failure> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        Ok(std::ffi::OsStr::from_bytes(name).to_os_string())
-    }
-    #[cfg(windows)]
-    {
-        String::from_utf8(name.to_vec())
-            .map(Into::into)
-            .map_err(|_| {
-                Failure::invalid(
-                    "the file's name in the machine is not text, which a name on Windows has to be",
-                )
-                .detail("name", String::from_utf8_lossy(name).into_owned())
-            })
-    }
-}
-
-/// The last part of a path inside a machine, as the machine has it (parts end at `/`, whatever this computer's
-/// own paths use): none for a path that ends in `.`, `..` or nothing.
-pub fn machine_name(path: &str) -> Option<Vec<u8>> {
-    let last = path.trim_end_matches('/').rsplit('/').next()?;
-    (!matches!(last, "" | "." | "..")).then(|| last.as_bytes().to_vec())
-}
-
 /// Whatever the program's own terminal needs before vx writes to it: on Windows, the console told to read the
 /// colours and moves vx writes (virtual terminal processing), on each of standard output and error that is one.
 pub fn prepare() {
