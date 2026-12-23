@@ -38,6 +38,7 @@ const LEAVE: u8 = 0x1d;
 const WITHIN: Duration = Duration::from_secs(10);
 const PARENT: &str = "VX_TEST_CONSOLE_PARENT";
 const WORDS: &str = "\u{1f}";
+const KILL: &str = "VX_TEST_CONSOLE_PARENT_KILLS";
 
 struct Terminal {
     console: HPCON,
@@ -90,16 +91,21 @@ fn environment(given: &[(&str, OsString)]) -> Vec<u16> {
 
 impl Terminal {
     fn open(api: Ipv4Addr, words: &[&str], columns: u16, rows: u16) -> Self {
-        Self::start(api, words, columns, rows, false)
+        Self::start(api, words, columns, rows, None)
     }
 
     /// vx started by a parent in the same pseudo console, which says the console's modes before vx, while it runs and
     /// after it ends (as_a_console_parent).
     fn under_parent(api: Ipv4Addr, words: &[&str], columns: u16, rows: u16) -> Self {
-        Self::start(api, words, columns, rows, true)
+        Self::start(api, words, columns, rows, Some(false))
     }
 
-    fn start(api: Ipv4Addr, words: &[&str], columns: u16, rows: u16, parent: bool) -> Self {
+    /// As under_parent, with the parent killing vx outright once vx has changed the console's modes.
+    fn under_killing_parent(api: Ipv4Addr, words: &[&str], columns: u16, rows: u16) -> Self {
+        Self::start(api, words, columns, rows, Some(true))
+    }
+
+    fn start(api: Ipv4Addr, words: &[&str], columns: u16, rows: u16, parent: Option<bool>) -> Self {
         // A program started in a process group of its own, as a runner starts each step, ignores Ctrl-C, and so does
         // all it starts; a terminal's programs do not. vx is started as a terminal starts it.
         // SAFETY: with no handler, the call only sets whether this process and what it starts ignore Ctrl-C
@@ -143,7 +149,7 @@ impl Terminal {
                 0
             );
         }
-        let mut line = if parent {
+        let mut line = if parent.is_some() {
             let this = std::env::current_exe().expect("this test's program");
             wide(format!(
                 "\"{}\" --exact as_a_console_parent --nocapture --test-threads 1 --quiet",
@@ -165,8 +171,11 @@ impl Terminal {
             ("LOCALAPPDATA", home.into()),
             ("NO_COLOR", "1".into()),
         ];
-        if parent {
+        if let Some(kills) = parent {
             given.push((PARENT, words.join(WORDS).into()));
+            if kills {
+                given.push((KILL, "1".into()));
+            }
         }
         let mut environment = environment(&given);
         // SAFETY: STARTUPINFOEXW and PROCESS_INFORMATION are plain C structs, for which all zeros is a valid value
@@ -429,6 +438,9 @@ fn as_a_console_parent() {
         if now != before && !said {
             println!("<<during {} {}>>", now.0, now.1);
             said = true;
+            if std::env::var_os(KILL).is_some() {
+                vx.kill().expect("vx is killed");
+            }
         }
         std::thread::sleep(Duration::from_millis(5));
     };
@@ -472,6 +484,7 @@ impl Terminal {
     /// The modes vx put the console in while it ran: raw.
     fn raw_while_running(&self) {
         let during = self.said("during");
+        println!("the console's modes (input, output) while vx runs: {during:?}");
         let (input, output) = (
             u32::try_from(during[0]).expect("a mode"),
             u32::try_from(during[1]).expect("a mode"),
@@ -551,4 +564,18 @@ async fn the_console_s_modes_are_kept_when_vx_loses_its_connection() {
     terminal.raw_while_running();
     cut.send(true).expect("the cut");
     assert_ne!(terminal.modes_kept(), 0);
+}
+
+/// That the check above sees a console left raw: vx killed outright, with no way to put the modes back, leaves them as
+/// it set them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_vx_killed_outright_leaves_the_console_raw_which_the_check_sees() {
+    let (api, _) = serve(20).await;
+    let terminal = Terminal::under_killing_parent(api, &["machine", "exec", "m-1", "sh"], 80, 24);
+    let before = terminal.said("before");
+    let during = terminal.said("during");
+    let after = terminal.said("after");
+    println!("killed: before {before:?}, while raw {during:?}, after {after:?}");
+    assert_ne!(before, after);
+    assert_eq!(during, after);
 }
