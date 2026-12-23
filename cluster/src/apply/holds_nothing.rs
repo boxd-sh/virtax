@@ -1,0 +1,79 @@
+//! From the tenth rules, a frozen layer that holds nothing is taken out of
+//! every chain: a disk reads the same without it, and a worker need not open,
+//! follow or keep it. A worker says so from its storage server's word, and
+//! at the raise the record takes out the layers it knows were never written.
+//! A layer an image names stays, since the image names it to its next disk.
+//! Nothing is freed here: a layer no chain names any more is given back as
+//! any layer is once no worker's storage keeps it.
+
+use super::{Applied, disk_layer, given, malformed, noted, proto, settle_points, whole_layer};
+use crate::state::{Images, State, VolumeByLayer, Volumes};
+use proto::chain_layer::Is;
+use std::collections::BTreeSet;
+
+/// A worker's word that the frozen layer `layer` holds nothing.
+pub fn said(state: &mut State, layer: &str) -> Applied {
+    given(layer, "the layer that holds nothing")?;
+    let key = String::from(layer);
+    let live = state
+        .table::<Volumes>()
+        .by::<VolumeByLayer>(key.clone()..=key.clone())
+        .any(|volume| {
+            volume
+                .chain
+                .iter()
+                .any(|known| known.layer == layer && known.is() == Is::Live)
+        });
+    if live {
+        return Err(malformed("a layer that no volume has as its live layer"));
+    }
+    taken_out(state, &BTreeSet::from([key]));
+    noted()
+}
+
+/// At the raise to the tenth rules: every frozen layer that is whole with no
+/// place in the pool, so was never written, is taken out of every chain.
+pub fn at_the_raise(state: &mut State) {
+    let never_written: BTreeSet<String> = state
+        .table::<Volumes>()
+        .scan(..)
+        .flat_map(|volume| volume.chain.iter())
+        .filter(|layer| layer.is() == Is::Frozen)
+        .map(|layer| layer.layer.clone())
+        .filter(|layer| {
+            let name = disk_layer(layer);
+            whole_layer(state, &name) && !super::pool::has_segments(state, &name)
+        })
+        .collect();
+    taken_out(state, &never_written);
+}
+
+/// Takes each of `layers` out of every chain that has it frozen, but for a
+/// layer an image names.
+fn taken_out(state: &mut State, layers: &BTreeSet<String>) {
+    let images = state.table::<Images>();
+    let layers: BTreeSet<&String> = layers.iter().filter(|layer| !images.names(layer)).collect();
+    let mut volumes: BTreeSet<String> = BTreeSet::new();
+    for layer in &layers {
+        volumes.extend(
+            state
+                .table::<Volumes>()
+                .by::<VolumeByLayer>((*layer).clone()..=(*layer).clone())
+                .map(|volume| volume.name.clone()),
+        );
+    }
+    if volumes.is_empty() {
+        return;
+    }
+    for volume in &volumes {
+        state.update::<Volumes, _>(volume, |volume| {
+            volume
+                .chain
+                .retain(|known| known.is() != Is::Frozen || !layers.contains(&known.layer));
+        });
+    }
+    settle_points(state);
+}
+
+#[cfg(test)]
+mod tests;
