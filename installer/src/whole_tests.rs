@@ -1382,3 +1382,20 @@ fn a_cut_authority_is_finished_with_the_aside_that_belongs_and_the_others_are_re
     );
     assert_eq!(names(&dir), ["ca-key.pem", "ca.pem", "kek", "node-key"]);
 }
+
+/// A state made on any system is the state made on any other: the authority's PEMs end their lines with LF alone,
+/// as a host keeps them, even where rcgen would write CRLF (Windows).
+#[test]
+fn the_authority_s_pem_ends_its_lines_with_lf_alone_on_every_system() {
+    let (certificate, key) = crate::state::generate_default_ca().expect("an authority");
+    for pem in [&certificate, &key] {
+        assert!(!pem.contains('\r') && pem.ends_with('\n'), "{pem:?}");
+    }
+    let parent = TempDir::new().expect("a directory");
+    let dir = parent.path().join("state");
+    ClusterState::load_or_init(&dir, true).expect("made");
+    for name in ["ca.pem", "ca-key.pem", "kek", "node-key"] {
+        let bytes = std::fs::read(dir.join(name)).expect("there");
+        assert!(!bytes.contains(&b'\r'), "{name}");
+    }
+}

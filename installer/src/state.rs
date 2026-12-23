@@ -591,7 +591,7 @@ fn random_hex(bytes: usize) -> Result<String> {
     Ok(out)
 }
 
-fn generate_default_ca() -> Result<(String, String)> {
+pub(crate) fn generate_default_ca() -> Result<(String, String)> {
     let mut params = CertificateParams::default();
     let mut dn = DistinguishedName::new();
     dn.push(DnType::CommonName, "Virtax Cluster CA");
@@ -603,5 +603,8 @@ fn generate_default_ca() -> Result<(String, String)> {
     let cert = params
         .self_signed(&key_pair)
         .context("failed to self-sign default cluster CA")?;
-    Ok((cert.pem(), key_pair.serialize_pem()))
+    // rcgen ends a PEM's lines with CRLF on Windows: the state, and every host's copy of it, is the same on every
+    // system, and a run compares the two.
+    let lf = |pem: String| pem.replace("\r\n", "\n");
+    Ok((lf(cert.pem()), lf(key_pair.serialize_pem())))
 }
