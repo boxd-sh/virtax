@@ -336,6 +336,53 @@ mod tests {
         );
     }
 
+    /// From the tenth rules a capture's word names each disk's top as the
+    /// record reads it (#1959): the layer a frozen disk was frozen out of,
+    /// the top frozen layer of one left as it is, and none for a disk with
+    /// no frozen layer, whose point disk then names no layer.
+    #[test]
+    fn a_capture_s_word_names_each_disk_s_top_and_none_for_a_disk_with_no_frozen_layer() {
+        let disk = |name: &str| crate::state::Disk {
+            name: name.into(),
+            volume: format!("p1.{name}").as_str().into(),
+        };
+        let Reporting::Reported(reported) = reporting(&Change::Taken {
+            point: "p1".into(),
+            machine: "m1".into(),
+            taken: crate::state::Taken {
+                on: "worker-0".into(),
+                state: crate::state::Saved(Vec::new()),
+                memory: Vec::new(),
+                disks: vec![disk("boot"), disk("idle"), disk("fresh")],
+                tops: std::collections::BTreeMap::from([
+                    ("boot".into(), "d1-live".into()),
+                    ("idle".into(), "d2-base".into()),
+                ]),
+            },
+        }) else {
+            panic!("a taken point is reported");
+        };
+        let Some(cluster::reported::Reported::Taken(taken)) = reported.reported else {
+            panic!("as taken");
+        };
+        let tops: Vec<(String, String)> = taken
+            .of
+            .expect("what was taken")
+            .disks
+            .into_iter()
+            .map(|disk| (disk.name, disk.top))
+            .collect();
+        assert_eq!(
+            tops,
+            [
+                (String::from("boot"), String::from("d1-live")),
+                (String::from("idle"), String::from("d2-base")),
+                (String::from("fresh"), String::new()),
+            ],
+            "the top read by name, absent for a disk with no frozen layer"
+        );
+    }
+
     #[test]
     fn a_ready_disk_says_the_layer_it_was_made_into() {
         let Reporting::Reported(reported) = reporting(&Change::DiskReady {
