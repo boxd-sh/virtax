@@ -145,7 +145,7 @@ try {
     New-Item -ItemType Directory -Path $stuck | Out-Null
     $acl = Get-Acl -LiteralPath $stuck
     $me = [Security.Principal.WindowsIdentity]::GetCurrent().User
-    $denied = New-Object Security.AccessControl.FileSystemAccessRule($me, 'Delete', 'ContainerInherit, ObjectInherit', 'InheritOnly', 'Deny')
+    $denied = New-Object Security.AccessControl.FileSystemAccessRule($me, 'Delete, DeleteSubdirectoriesAndFiles', 'ContainerInherit, ObjectInherit', 'None', 'Deny')
     $acl.AddAccessRule($denied)
     Set-Acl -LiteralPath $stuck -AclObject $acl
     try {
