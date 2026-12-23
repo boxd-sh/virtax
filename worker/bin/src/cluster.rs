@@ -487,10 +487,11 @@ pub struct Local {
     /// `arriving` does.
     #[cfg(test)]
     dropping_transitions: std::sync::atomic::AtomicBool,
-    /// Whether a test's cluster is at the ninth rules, where a place is free
-    /// again only once its holder gives it back.
+    /// The rules a test's cluster is at: from the ninth a place is free
+    /// again only once its holder gives it back, from the tenth a disk not
+    /// written since it was last frozen is not frozen again.
     #[cfg(test)]
-    ninth: std::sync::atomic::AtomicBool,
+    rules: std::sync::atomic::AtomicU32,
 }
 
 impl Local {
@@ -520,14 +521,20 @@ impl Local {
             #[cfg(test)]
             dropping_transitions: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
-            ninth: std::sync::atomic::AtomicBool::new(false),
+            rules: std::sync::atomic::AtomicU32::new(0),
         })
     }
 
     /// Has the cluster at the ninth rules from now on.
     #[cfg(test)]
     pub fn at_the_ninth_rules(&self) {
-        self.ninth.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.rules.store(9, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Has the cluster at the tenth rules from now on.
+    #[cfg(test)]
+    pub fn at_the_tenth_rules(&self) {
+        self.rules.store(10, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Has the cluster drop every machine's transition registered from now
@@ -590,7 +597,7 @@ impl Local {
             #[cfg(test)]
             dropping_transitions: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
-            ninth: std::sync::atomic::AtomicBool::new(false),
+            rules: std::sync::atomic::AtomicU32::new(0),
         }
     }
 
@@ -681,11 +688,7 @@ impl Cluster for Local {
 
     #[cfg(test)]
     fn rules(&self) -> u32 {
-        if self.ninth.load(std::sync::atomic::Ordering::SeqCst) {
-            9
-        } else {
-            0
-        }
+        self.rules.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     #[cfg(test)]

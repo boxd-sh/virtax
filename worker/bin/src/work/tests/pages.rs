@@ -424,6 +424,7 @@ async fn the_pages_sent_straight_stand_in_place_of_the_layer_they_were_sent_from
                             layers: vec!["m.base".into(), "m.l0".into(), "m.last".into()],
                         }],
                         disks: Vec::new(),
+                        tops: std::collections::BTreeMap::new(),
                     }),
                     kept_in_pool: true,
                     segments: Vec::new(),

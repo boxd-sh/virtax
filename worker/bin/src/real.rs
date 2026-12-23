@@ -3294,6 +3294,12 @@ fn made_of(found: &cluster::Taken) -> Taken {
                 volume: disk.volume.as_str().into(),
             })
             .collect(),
+        tops: found
+            .disks
+            .iter()
+            .filter(|disk| !disk.top.is_empty())
+            .map(|disk| (disk.name.as_str().into(), disk.top.as_str().into()))
+            .collect(),
     }
 }
 

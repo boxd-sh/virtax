@@ -101,12 +101,21 @@ pub fn reporting(change: &Change) -> Reporting {
             sequence: agreed.1,
             ..Default::default()
         }),
-        Change::DiskReady { disk, size, says } => R::Ready(cluster::ReadyDisk {
+        Change::DiskReady {
+            disk,
+            size,
+            says,
+            layer,
+        } => R::Ready(cluster::ReadyDisk {
             disk: disk.0.clone(),
             size: *size,
             says: says.clone(),
-            layer: String::new(),
+            layer: layer
+                .as_ref()
+                .map(|layer| layer.0.clone())
+                .unwrap_or_default(),
         }),
+        Change::HoldsNothing { layer } => R::HoldsNothing(layer.0.clone()),
         Change::DiskFailed { disk, why } => R::Failed(cluster::reported::Failed {
             failed: disk.0.clone(),
             why: why.clone(),
@@ -165,7 +174,11 @@ pub fn reporting(change: &Change) -> Reporting {
                     .map(|disk| cluster::TakenDisk {
                         name: disk.name.0.clone(),
                         volume: disk.volume.0.clone(),
-                        top: String::new(),
+                        top: taken
+                            .tops
+                            .get(&disk.name)
+                            .map(|top| top.0.clone())
+                            .unwrap_or_default(),
                     })
                     .collect(),
             }),
@@ -324,6 +337,22 @@ mod tests {
     }
 
     #[test]
+    fn a_ready_disk_says_the_layer_it_was_made_into() {
+        let Reporting::Reported(reported) = reporting(&Change::DiskReady {
+            disk: "dsk_a".into(),
+            size: 1 << 30,
+            says: None,
+            layer: Some("image-aa0fa572d0630601cc88d8f4-n9".into()),
+        }) else {
+            panic!("a ready disk is reported");
+        };
+        let Some(cluster::reported::Reported::Ready(ready)) = reported.reported else {
+            panic!("as ready");
+        };
+        assert_eq!(ready.layer, "image-aa0fa572d0630601cc88d8f4-n9");
+    }
+
+    #[test]
     fn a_point_taken_names_the_machine_it_was_taken_of() {
         let Reporting::Reported(reported) = reporting(&Change::Taken {
             point: "m.sleep".into(),
@@ -333,6 +362,7 @@ mod tests {
                 state: crate::state::Saved(Vec::new()),
                 memory: Vec::new(),
                 disks: Vec::new(),
+                tops: std::collections::BTreeMap::new(),
             },
         }) else {
             panic!("a taken point is reported");
