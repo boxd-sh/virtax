@@ -92,6 +92,13 @@ try {
 
     $other = Join-Path $scratch 'arm'
     New-Item -ItemType Directory -Path $other | Out-Null
+    $here2 = Join-Path $scratch 'no-architecture'
+    New-Item -ItemType Directory -Path $here2 | Out-Null
+    $passed, $said = Invoke-Script $here2 @{ PROCESSOR_ARCHITECTURE = $null; PROCESSOR_ARCHITEW6432 = $null }
+    if ($passed -and (Get-Content -Raw (Join-Path $here2 'virtax-install.exe')) -eq "virtax-install 9.9.2`n") {
+        Ok "a shell started without PROCESSOR_ARCHITECTURE is told the system's architecture by .NET"
+    } else { Bad "a shell started without PROCESSOR_ARCHITECTURE: $said" }
+
     # As a 32-bit PowerShell on Windows on ARM64 is told: Windows sets PROCESSOR_ARCHITECTURE itself for each process.
     $passed, $said = Invoke-Script $other @{ PROCESSOR_ARCHITEW6432 = 'ARM64' }
     if ($passed) { Bad "Windows on ARM64 was taken" }
