@@ -22,6 +22,19 @@ use crate::state::{Machine, Released};
 /// the switch that much is pushed and read while the machine is held still.
 pub const DISK_TAIL: u64 = 4 << 20;
 
+/// `bytes` as a person reads a size: in MiB, to one place.
+fn mib(bytes: u64) -> String {
+    format!("{:.1} MiB", bytes as f64 / f64::from(1u32 << 20))
+}
+
+/// How far behind what it has read a test's worker whose held file is the
+/// key says it reads a disk, while the rounds run: a receiver always more
+/// than [`DISK_TAIL`] behind, whatever a writer on a loaded host manages.
+#[cfg(test)]
+pub(crate) static ANSWERS_PUSHED_BEHIND: std::sync::LazyLock<
+    Mutex<BTreeMap<std::path::PathBuf, u64>>,
+> = std::sync::LazyLock::new(Mutex::default);
+
 /// How often the worker a machine leaves looks for how far its disks are in
 /// the pool while the rounds run.
 const TELLING_EVERY: Duration = Duration::from_millis(50);
@@ -157,7 +170,8 @@ impl DisksTold {
             let unpushed = end.saturating_sub(through);
             if unpushed > DISK_TAIL {
                 return Err(format!(
-                    "disk {volume} has {unpushed} bytes not yet in the pool"
+                    "disk {volume} has {} not yet in the pool",
+                    mib(unpushed)
                 ));
             }
             let Some((followed, ready)) = disk.followed else {
@@ -171,7 +185,8 @@ impl DisksTold {
             let behind = through.saturating_sub(followed);
             if behind > DISK_TAIL {
                 return Err(format!(
-                    "disk {volume} is read there {behind} bytes behind the pool"
+                    "disk {volume} is read there {} behind the pool",
+                    mib(behind)
                 ));
             }
         }
@@ -674,6 +689,21 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 newest: left.newest_slot.zip(left.newest_at),
             });
         }
+        // A test's receiver that reads a disk a set amount behind what it
+        // has, as one does that is answered later than the disk is written.
+        #[cfg(test)]
+        let followed = crate::state::Followed {
+            at: match request.left.is_none() {
+                true => followed.at.saturating_sub(
+                    lock(&ANSWERS_PUSHED_BEHIND)
+                        .get(&self.parts.paths.held)
+                        .copied()
+                        .unwrap_or(0),
+                ),
+                false => followed.at,
+            },
+            ..followed
+        };
         Ok(wire::PushedAnswer {
             volume: volume.0,
             followed: followed.at,
@@ -840,5 +870,14 @@ mod ready_tests {
             Ok(()),
             "a position older than the one told counts for nothing"
         );
+    }
+}
+
+#[cfg(test)]
+mod said {
+    #[test]
+    fn a_size_behind_is_said_in_mib_to_one_place() {
+        assert_eq!(super::mib(31_309_824), "29.9 MiB");
+        assert_eq!(super::mib(4 << 20), "4.0 MiB");
     }
 }

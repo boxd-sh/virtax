@@ -1098,6 +1098,10 @@ struct Shared<C, P> {
     /// switch is settled already, by the bringing back, so nothing of the
     /// move before is called off any more, whatever move is asked since.
     brought_back: Mutex<BTreeSet<MachineId>>,
+    /// The machines still arriving here whose last this run of the program
+    /// took to start them: one that then does not run had what came of it
+    /// given up here after its start failed, not lost to a restart.
+    taken_here: Mutex<BTreeSet<MachineId>>,
     /// The machines moved here whose disks this worker could not open, while
     /// the cluster still has them on their way here.
     unopened: Mutex<BTreeMap<MachineId, Unopened>>,
@@ -2439,7 +2443,10 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let mut kept = lock(&self.arriving);
         let changed = match arriving {
             true => kept.insert(id.clone()),
-            false => kept.remove(id),
+            false => {
+                lock(&self.taken_here).remove(id);
+                kept.remove(id)
+            }
         };
         if !changed {
             return;
@@ -2885,6 +2892,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 unsettled: Mutex::new(arriving.clone()),
                 arriving: Mutex::new(arriving),
                 brought_back: Mutex::default(),
+                taken_here: Mutex::default(),
                 unopened: Mutex::default(),
                 unsettled_said: Mutex::default(),
                 landing: Arc::default(),
@@ -9011,6 +9019,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             waits = waited;
             mapped = Some(mapping);
             tracing::info!(%id, "the machine was switched here with no point: it is carried on from what came straight");
+            lock(&self.shared.taken_here).insert(id.clone());
             adopted = Some(self.adopt(id, wanted, regions, keeping, &mut waits)?);
             prepared = Some(ready);
             switched = Some(last);
@@ -9020,6 +9029,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             self.settle(id, wanted).await?;
         }
         if wanted.from.is_none() && switched.is_none() && lock(&self.arriving).contains(id) {
+            if lock(&self.taken_here).contains(id) {
+                bail!(
+                    "it moved here, and what came of it was given up after its start here failed: it is not started from its disks; the worker it moved from keeps it held still"
+                );
+            }
             bail!(
                 "it moved here and its memory did not come with it (this worker started again after its last came): it is not started from its disks; the worker it moved from keeps it held still"
             );
@@ -10773,6 +10787,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         // the other worker or the disks: the rounds sent meanwhile are not the
         // rule's to slow the machine or call the move off by.
         let mut switching: Option<&'static str> = None;
+        // What the switch last waited for, while the rounds went on for it.
+        let mut waited_for: Option<String> = None;
         let mut carrying: Option<redirect::Carrying> = None;
         let rounds_ended: Instant;
         let still = straight::aim(self.shared.still, wanted.held_still_at_most);
@@ -10783,6 +10799,17 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             let units = straight::units(&runs);
             let bytes: u64 = units.iter().map(|unit| unit.len).sum();
             let bound = straight::round_bound(bytes, rounds_began.elapsed());
+            // The round has less than its own bound: what is left of the
+            // rounds' is all it may take.
+            let budget_cut = bound < straight::round_bound(bytes, Duration::ZERO);
+            if bound.is_zero()
+                && let Some(waits) = &waited_for
+            {
+                bail!(
+                    "the switch waited {:.0} s, as long as a move's rounds may take, and was still not ready: {waits}",
+                    rounds_began.elapsed().as_secs_f64()
+                );
+            }
             tracing::info!(%id, %to, round, units = units.len(), bytes, bound_s = bound.as_secs(), again = self.again, "a round of the move begins");
             let round_began = Instant::now();
             // When the round's last attempt began: a stall excuses only the time
@@ -10804,11 +10831,15 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     ),
                 )
                 .await
-                .map_err(|_| {
-                    anyhow!(
+                .map_err(|_| match waited_for.as_ref().filter(|_| budget_cut) {
+                    Some(waits) => anyhow!(
+                        "the switch waited {:.0} s, as long as a move's rounds may take, and was still not ready: {waits}",
+                        rounds_began.elapsed().as_secs_f64()
+                    ),
+                    None => anyhow!(
                         "round {round} of the machine's memory did not reach {to} within {:.0} s",
                         bound.as_secs_f64()
-                    )
+                    ),
                 })?;
                 match sending {
                     Ok(sent) => break sent,
@@ -10910,6 +10941,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     remaining: left,
                 },
             );
+            waited_for = None;
             match next {
                 straight::Next::Round => {
                     before = Some(left);
@@ -10983,6 +11015,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     };
                     if let Some(waits) = waits {
                         tracing::info!(%id, %to, round, waits, "the rounds would end, and go on while the switch is not ready");
+                        waited_for = Some(waits.clone());
                         switching = Some(why);
                         before = Some(left);
                         round += 1;

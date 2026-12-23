@@ -221,6 +221,11 @@ impl Guest {
         self.in_flight.insert(head, what);
     }
 
+    /// How many writes were handed over in all.
+    pub(super) fn handed(&self) -> u64 {
+        self.next_write
+    }
+
     /// Hands writes over until `DEPTH` are in flight or `until` writes in
     /// all are handed over, and kicks.
     pub(super) fn write_on(&mut self, session: &Session, until: u64) {
