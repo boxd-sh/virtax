@@ -68,6 +68,34 @@ struct Run {
     certificate: String,
 }
 
+/// Holds the lock a run takes on `dir`, as a run that stopped part way would:
+/// the directory itself on Unix, and on Windows, which locks no directory, the
+/// file a run locks in it.
+fn hold_the_lock_of(dir: &Path) -> std::fs::File {
+    #[cfg(unix)]
+    let held = std::fs::File::open(dir).expect("the directory opens");
+    #[cfg(windows)]
+    let held = {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const DELETE: u32 = 0x0001_0000;
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE)
+            .share_mode(7)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+            .open(dir.join(".virtax-install.lock"))
+            .expect("the lock opens")
+    };
+    held.lock().expect("a run that stopped holds the lock");
+    held
+}
+
 const INSTALLER: &str = env!("CARGO_BIN_EXE_virtax-install");
 
 fn cluster_file(dir: &Path) -> std::path::PathBuf {
@@ -212,6 +240,10 @@ esac
 const THEIR_KEK: &str = "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5";
 const THEIR_NODE_KEY: &str = "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6";
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_host_running_with_other_keys_refuses_the_whole_run_before_any_host_is_changed() {
     let run = made();
@@ -256,6 +288,10 @@ fn a_host_running_with_other_keys_refuses_the_whole_run_before_any_host_is_chang
     }
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn another_cluster_s_configuration_under_another_node_s_file_refuses_the_run() {
     let run = made();
@@ -273,6 +309,10 @@ fn another_cluster_s_configuration_under_another_node_s_file_refuses_the_run() {
     assert!(!run.changes().exists(), "no host is changed");
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_host_with_the_state_s_keys_and_another_authority_refuses_the_run() {
     let run = made();
@@ -291,6 +331,10 @@ fn a_host_with_the_state_s_keys_and_another_authority_refuses_the_run() {
     assert!(!run.changes().exists(), "no host is changed");
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_host_with_the_state_s_keys_and_no_certificate_is_this_cluster() {
     let run = made();
@@ -327,6 +371,10 @@ fn salts(sent: &str) -> Vec<(String, String)> {
     found
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn each_host_is_asked_with_a_salt_of_its_own_fresh_for_each_run() {
     let run = made();
@@ -408,8 +456,7 @@ fn a_run_says_it_waits_for_another_that_holds_the_state_and_goes_on_once_it_lets
     use std::io::BufRead;
     let dir = tempfile::tempdir().expect("a directory");
     let cluster = cluster_file(dir.path());
-    let held = std::fs::File::open(dir.path()).expect("the directory opens");
-    held.lock().expect("a run that stopped holds the lock");
+    let held = hold_the_lock_of(dir.path());
     let mut run = Command::new(INSTALLER)
         .args(["up", "--dry-run"])
         .arg(&cluster)

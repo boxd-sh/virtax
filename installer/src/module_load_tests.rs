@@ -381,6 +381,10 @@ fn package_then(host: Host, then: &str) -> Ran {
     }
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn the_package_path_decides_the_keep_before_the_package_replaces_the_file() {
     let ran = package(Host {
@@ -405,6 +409,10 @@ fn the_package_path_decides_the_keep_before_the_package_replaces_the_file() {
     assert_eq!(ran.loaded.as_deref(), Some("built"));
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_failed_build_leaves_the_module_loaded_and_says_so() {
     let ran = package(Host {
@@ -420,6 +428,10 @@ fn a_failed_build_leaves_the_module_loaded_and_says_so() {
     assert_eq!(ran.loaded.as_deref(), Some("old"));
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_half_configured_package_is_configured_again() {
     let ran = package(Host {
@@ -437,6 +449,10 @@ fn a_half_configured_package_is_configured_again() {
     assert_eq!(ran.loaded.as_deref(), Some("rebuilt"));
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_module_dkms_built_that_does_not_load_puts_the_very_file_before_back() {
     let ran = package(Host {
@@ -460,6 +476,10 @@ fn a_module_dkms_built_that_does_not_load_puts_the_very_file_before_back() {
     );
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn dkms_s_module_takes_the_place_of_a_module_built_ahead_of_time() {
     let ran = package(Host {
@@ -491,6 +511,10 @@ fn a_package_swap_refused_after_the_stop_leaves_the_earlier_releases_module_on_d
     assert_eq!(ran.loaded.as_deref(), Some("old"));
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_module_dkms_kept_that_is_not_ours_stays_where_dkms_kept_it() {
     let ran = package(Host {
@@ -507,6 +531,10 @@ fn a_module_dkms_kept_that_is_not_ours_stays_where_dkms_kept_it() {
     );
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_module_an_earlier_release_built_ahead_of_time_is_another_source_though_it_recorded_the_releases()
  {
@@ -540,6 +568,10 @@ fn a_module_an_earlier_release_built_ahead_of_time_is_another_source_though_it_r
     );
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn dkms_s_module_of_another_source_is_swapped_with_the_spare_vmms_ended_first_and_loaded_at_once() {
     let ran = package(Host {
@@ -567,6 +599,10 @@ fn dkms_s_module_of_another_source_is_swapped_with_the_spare_vmms_ended_first_an
     assert_eq!(ran.loaded.as_deref(), Some("rebuilt"));
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_host_module_that_cannot_be_unloaded_leaves_the_worker_running_as_it_was() {
     let ran = package(Host {
@@ -589,6 +625,10 @@ fn a_host_module_that_cannot_be_unloaded_leaves_the_worker_running_as_it_was() {
     );
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_failure_before_the_workers_programs_are_installed_puts_the_module_and_the_programs_before_back()
  {
@@ -631,6 +671,10 @@ fn a_failure_before_the_workers_programs_are_installed_puts_the_module_and_the_p
     );
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_loaded_module_whose_file_cannot_be_told_is_not_swapped_and_nothing_is_changed() {
     let ran = package(Host {
@@ -649,6 +693,10 @@ fn a_loaded_module_whose_file_cannot_be_told_is_not_swapped_and_nothing_is_chang
     assert!(ran.dkms_left);
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_host_with_a_higher_dated_package_takes_the_releases_package() {
     let ran = package(Host {
@@ -678,6 +726,10 @@ fn a_host_with_a_higher_dated_package_takes_the_releases_package() {
     assert_eq!(ran.loaded.as_deref(), Some("rebuilt"));
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_host_with_a_higher_dated_package_takes_the_releases_package_by_apt_3s_plan_too() {
     let ran = package(Host {
@@ -693,6 +745,10 @@ fn a_host_with_a_higher_dated_package_takes_the_releases_package_by_apt_3s_plan_
     assert_eq!(ran.loaded.as_deref(), Some("rebuilt"));
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_held_package_is_said_held_with_how_to_release_it_and_nothing_changes() {
     for plan in [
@@ -722,6 +778,10 @@ fn a_held_package_is_said_held_with_how_to_release_it_and_nothing_changes() {
     }
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_package_install_that_would_downgrade_or_remove_another_package_changes_nothing() {
     for plan in [
@@ -754,6 +814,10 @@ fn a_package_install_that_would_downgrade_or_remove_another_package_changes_noth
     }
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_module_loaded_while_its_package_installs_is_the_new_one_and_nothing_is_swapped() {
     let ran = package(Host {

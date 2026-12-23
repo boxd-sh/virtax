@@ -94,6 +94,10 @@ fn checked(scripts: &[String]) -> (Vec<String>, Vec<String>) {
     (files, units)
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn two_arm64_hosts_with_control_beside_a_worker_and_no_ingress_node_are_two_hosts_each_with_its_own_files()
  {

@@ -3044,6 +3044,10 @@ mod way_back_tests {
             .collect()
     }
 
+    #[cfg_attr(
+        windows,
+        ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+    )]
     #[test]
     fn a_worker_host_whose_check_for_every_device_is_strict_is_warned_of_by_name() {
         let said = said_for("1");

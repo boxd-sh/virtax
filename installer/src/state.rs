@@ -155,7 +155,7 @@ fn followed(dir: &Path) -> Result<PathBuf> {
 
 /// What a run locks: the directory itself.
 #[cfg(unix)]
-fn lockable(parent: &Path) -> io::Result<fs::File> {
+pub(crate) fn lockable(parent: &Path) -> io::Result<fs::File> {
     fs::File::open(parent)
 }
 
@@ -164,7 +164,7 @@ fn lockable(parent: &Path) -> io::Result<fs::File> {
 /// the last of them closes it. One found while it is being deleted is opened
 /// again once it is gone.
 #[cfg(windows)]
-fn lockable(parent: &Path) -> io::Result<fs::File> {
+pub(crate) fn lockable(parent: &Path) -> io::Result<fs::File> {
     use std::os::windows::fs::OpenOptionsExt as _;
     use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
     use windows_sys::Win32::Storage::FileSystem::{

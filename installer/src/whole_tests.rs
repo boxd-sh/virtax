@@ -411,6 +411,10 @@ fn the_node_writer_syncs_the_file_before_it_is_put_in_place_and_the_directory_af
     assert!(!log.exists(), "a file that is already so is left alone");
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn the_script_syncs_each_file_before_it_is_put_in_place_and_its_directory_after() {
     let dir = TempDir::new().expect("a directory");
@@ -549,6 +553,10 @@ fn probed(record: &Path) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_host_whose_program_is_empty_beside_a_good_record_is_installed_again() {
     let dir = TempDir::new().expect("a directory");
@@ -572,6 +580,10 @@ fn a_host_whose_program_is_empty_beside_a_good_record_is_installed_again() {
     );
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_record_of_the_build_before_names_no_file_and_is_installed_once_more() {
     let dir = TempDir::new().expect("a directory");
@@ -586,6 +598,10 @@ fn a_record_of_the_build_before_names_no_file_and_is_installed_once_more() {
     assert_eq!(probed(&whole), "", "once installed again it has its sums");
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_record_is_written_only_once_every_file_it_names_is_the_release_s_own() {
     let dir = TempDir::new().expect("a directory");
@@ -1303,8 +1319,7 @@ fn a_reason_two_records_give_is_said_once() {
 fn a_run_waits_while_another_holds_the_state_s_lock_and_makes_nothing_meanwhile() {
     let parent = TempDir::new().expect("a directory");
     let dir = parent.path().join("state");
-    let held = std::fs::File::open(parent.path()).expect("the parent opens");
-    held.lock().expect("a run that stopped holds the lock");
+    let held = crate::stubs::hold_the_lock_of(parent.path());
     let (done, finished) = std::sync::mpsc::channel();
     let waiting = {
         let dir = dir.clone();
@@ -1320,11 +1335,12 @@ fn a_run_waits_while_another_holds_the_state_s_lock_and_makes_nothing_meanwhile(
             .is_err(),
         "the run waits while the lock is held"
     );
-    assert_eq!(
-        names(parent.path()),
-        Vec::<String>::new(),
-        "nothing is made meanwhile"
-    );
+    // On Windows, which locks no directory, the lock is a file there while a run holds it.
+    let made: Vec<String> = names(parent.path())
+        .into_iter()
+        .filter(|name| !(cfg!(windows) && name == ".virtax-install.lock"))
+        .collect();
+    assert_eq!(made, Vec::<String>::new(), "nothing is made meanwhile");
     drop(held);
     let state = waiting
         .join()
