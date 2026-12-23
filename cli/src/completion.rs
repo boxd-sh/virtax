@@ -21,7 +21,7 @@ const PATIENCE: Duration = Duration::from_secs(1);
 
 static STARTED: OnceLock<Instant> = OnceLock::new();
 
-const SHELLS: Shells<'static> = Shells(&[&Bash, &Keeping, &Fish]);
+const SHELLS: Shells<'static> = Shells(&[&Bash, &Keeping, &Fish, &Asking]);
 
 struct Keeping;
 
@@ -84,16 +84,131 @@ impl EnvCompleter for Keeping {
     }
 }
 
+/// PowerShell's completer, given each word as PowerShell has parsed it and where the word being completed is. clap's own
+/// writes the line back into a command for Invoke-Expression, whose empty last word PowerShell 5.1 never passes on, so
+/// that it completes the word before; this one passes the words as they are, and says the word's place in a variable.
+struct Asking;
+
+const POWERSHELL: &str = r#"
+Register-ArgumentCompleter -Native -CommandName {names} -ScriptBlock {
+    param($wordToComplete, $commandAst, $cursorPosition)
+    $words = @()
+    $at = $null
+    foreach ($element in $commandAst.CommandElements) {
+        $extent = $element.Extent
+        if ($extent.StartOffset -gt $cursorPosition) { break }
+        if ($extent.EndOffset -lt $cursorPosition) {
+            if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+                $words += $element.Value
+            } else {
+                $words += $extent.Text
+            }
+        } else {
+            $at = $words.Count
+            $words += $extent.Text.Substring(0, $cursorPosition - $extent.StartOffset).TrimStart("'", '"')
+            break
+        }
+    }
+    if ($null -eq $at) { $at = $words.Count }
+    $shell = $env:{var}
+    $index = $env:{index}
+    $encoding = [Console]::OutputEncoding
+    $lines = @()
+    try {
+        $env:{var} = 'powershell'
+        $env:{index} = "$at"
+        try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch {}
+        $lines = @(& {completer} -- @words 2>$null)
+    } catch {
+    } finally {
+        $env:{var} = $shell
+        $env:{index} = $index
+        try { [Console]::OutputEncoding = $encoding } catch {}
+    }
+    foreach ($line in $lines) {
+        if (-not $line) { continue }
+        $value, $help = "$line" -split "`t", 2
+        if (-not $help) { $help = $value }
+        $text = $value
+        if ($value -match '[\s''"`$;,(){}|&<>]|^[@#]') { $text = "'" + ($value -replace "'", "''") + "'" }
+        [System.Management.Automation.CompletionResult]::new($text, $value, 'ParameterValue', $help)
+    }
+}
+"#;
+
+fn quoted(word: &str) -> String {
+    format!("'{}'", word.replace('\'', "''"))
+}
+
+impl EnvCompleter for Asking {
+    fn name(&self) -> &'static str {
+        "powershell"
+    }
+
+    fn is(&self, name: &str) -> bool {
+        matches!(name, "powershell" | "pwsh" | "powershell_ise")
+    }
+
+    fn write_registration(
+        &self,
+        var: &str,
+        _name: &str,
+        bin: &str,
+        completer: &str,
+        buf: &mut dyn std::io::Write,
+    ) -> std::io::Result<()> {
+        let names = format!("{}, {}", quoted(bin), quoted(&format!("{bin}.exe")));
+        let script = POWERSHELL
+            .trim_start()
+            .replace("{names}", &names)
+            .replace("{var}", var)
+            .replace("{index}", INDEX)
+            .replace("{completer}", &quoted(completer));
+        buf.write_all(script.as_bytes())
+    }
+
+    fn write_complete(
+        &self,
+        cmd: &mut clap::Command,
+        mut args: Vec<std::ffi::OsString>,
+        current_dir: Option<&std::path::Path>,
+        buf: &mut dyn std::io::Write,
+    ) -> std::io::Result<()> {
+        let index = std::env::var(INDEX)
+            .ok()
+            .and_then(|index| index.parse().ok())
+            .unwrap_or(args.len().saturating_sub(1));
+        if args.len() <= index {
+            args.resize(index + 1, std::ffi::OsString::new());
+        }
+        for candidate in clap_complete::engine::complete(cmd, args, index, current_dir)? {
+            write!(buf, "{}", candidate.get_value().to_string_lossy())?;
+            if let Some(help) = candidate.get_help() {
+                let help = help.to_string();
+                write!(buf, "\t{}", help.lines().next().unwrap_or_default())?;
+            }
+            writeln!(buf)?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Args)]
 #[command(
     long_about = "Print the script that teaches a shell to complete vx\n\n\
                   Turn completion on by having the shell read the script each time it starts:\n  \
                   bash: source <(vx completion bash)\n  \
                   zsh:  source <(vx completion zsh)\n  \
-                  fish: vx completion fish | source"
+                  fish: vx completion fish | source\n  \
+                  powershell: vx completion powershell | Out-String | Invoke-Expression\n\n\
+                  PowerShell reads its line from the profile, the file that $PROFILE names"
 )]
 pub struct Completion {
-    #[arg(value_enum, hide_possible_values = true, help = "bash, zsh or fish")]
+    #[arg(
+        value_enum,
+        hide_possible_values = true,
+        help = "bash, zsh, fish or powershell"
+    )]
     shell: Shell,
 }
 
@@ -102,6 +217,7 @@ enum Shell {
     Bash,
     Zsh,
     Fish,
+    Powershell,
 }
 
 impl Shell {
@@ -110,6 +226,7 @@ impl Shell {
             Self::Bash => &Bash,
             Self::Zsh => &Keeping,
             Self::Fish => &Fish,
+            Self::Powershell => &Asking,
         }
     }
 }

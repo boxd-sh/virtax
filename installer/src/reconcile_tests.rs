@@ -533,6 +533,10 @@ fn install_node_does_not_restart_active_unchanged_worker_services() {
     );
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn install_node_restarts_only_worker_when_storage_is_unchanged() {
     let (ok, calls) = run_service_convergence(
@@ -551,6 +555,10 @@ fn install_node_restarts_only_worker_when_storage_is_unchanged() {
     );
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn install_node_stops_worker_before_restarting_storage_without_double_restart() {
     let (ok, calls) = run_service_convergence(
@@ -576,6 +584,10 @@ fn install_node_stops_worker_before_restarting_storage_without_double_restart() 
     );
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn install_node_starts_inactive_services_on_fresh_install() {
     let (ok, calls) = run_service_convergence("worker", &[], &["virtax-storage.service"], true);
@@ -633,6 +645,10 @@ fn worker_systemd_unit_preserves_running_vmms_across_worker_restarts() {
     );
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn install_node_refreshes_spare_vmms_only_when_drained_and_vmm_changed() {
     // Undrained worker with vmm_changed=1 must NEVER kill VMMs.
@@ -724,6 +740,10 @@ fn worker_holds_here(dir: &std::path::Path, argv: &str, device: &str) -> String 
     String::from_utf8(output.stdout).expect("worker_holds says text")
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn the_installer_reads_a_drained_worker_holding_a_machine_still_as_not_drained() {
     let dir = TempDir::new().expect("temp dir");
@@ -780,6 +800,10 @@ fn the_installer_reads_a_drained_worker_holding_a_machine_still_as_not_drained()
     );
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn install_node_refuses_a_drained_worker_that_still_holds_a_machine_before_changing_it() {
     let start = INSTALL_NODE
@@ -874,6 +898,10 @@ fn swap_refused(loaded: bool, kept: bool, holds: &str) -> (bool, String) {
     )
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn the_host_module_is_replaced_only_when_the_loaded_one_holds_nothing_unloading_destroys() {
     assert!(
@@ -961,6 +989,10 @@ fn module_holds_here(loaded: bool, device: &std::path::Path) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_loaded_host_module_without_its_device_cannot_say_what_it_holds() {
     let dir = TempDir::new().expect("temp dir");
@@ -1079,6 +1111,10 @@ fn kvm_reload(
     )
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_failure_after_the_worker_is_stopped_to_reload_kvm_starts_it_again() {
     for (function, module, param, cpu) in [
@@ -1164,6 +1200,10 @@ fn swap_waited_from(
     )
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_module_built_ahead_of_time_that_still_holds_something_is_refused_with_why_it_is_replaced() {
     let (swaps, said, refused) = swap_waited_from(true, "", &["2 0 0"], 0);
@@ -1176,6 +1216,10 @@ fn a_module_built_ahead_of_time_that_still_holds_something_is_refused_with_why_i
     assert!(!refused.contains("names no source"), "{refused}");
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_drained_worker_s_host_module_is_waited_for_until_it_holds_nothing() {
     let (swaps, said, _) = swap_waited(true, &["0 1 0", "0 1 0", "0 0 0"], 30);
@@ -1186,6 +1230,10 @@ fn a_drained_worker_s_host_module_is_waited_for_until_it_holds_nothing() {
     );
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_host_module_that_still_holds_something_when_the_wait_ends_is_not_drained() {
     let (swaps, said, refused) = swap_waited(true, &["2 0 0"], 0);
@@ -1198,6 +1246,10 @@ fn a_host_module_that_still_holds_something_when_the_wait_ends_is_not_drained() 
     );
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_new_worker_with_no_host_module_loaded_waits_for_nothing() {
     let (swaps, said, _) = swap_waited(false, &["?"], 0);

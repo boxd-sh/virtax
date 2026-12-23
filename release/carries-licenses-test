@@ -114,6 +114,10 @@ for archive in virtax-server-linux-x86_64 virtax-guest-x86_64 vx-linux-x86_64 vx
     fi
     tar -C "$stage" -czf "$whole/$archive.tar.gz" .
 done
+mkdir -p "$scratch/stage-windows"
+echo "a program" >"$scratch/stage-windows/vx.exe"
+cp -R "$texts"/. "$scratch/stage-windows/"
+(cd "$scratch/stage-windows" && python3 -I -m zipfile -c "$whole/vx-windows-x86_64.zip" vx.exe LICENSE LICENSES NOTICE)
 
 # The open parts' packages: the TypeScript SDK's and the five crates, each with its part's LICENSE alone.
 mkdir -p "$scratch/npm/package"
@@ -194,7 +198,7 @@ SPEC
 marked=$(cd "$module" && find . -type f -printf '%%license /usr/share/licenses/virtax-host-dkms/%P\n' | LC_ALL=C sort)
 rpm_with "$marked" "$whole/virtax-host-dkms-1.0.noarch.rpm"
 
-for system in linux-x86_64 darwin-arm64; do
+for system in linux-x86_64 darwin-arm64 windows-x86_64.exe; do
     echo "an installer" >"$whole/virtax-install-$system"
 done
 cp "$repo/LICENSE" "$repo/NOTICE" "$whole/"
@@ -253,6 +257,19 @@ repack() {
 }
 
 refused "an archive without NOTICE" "vx-darwin-arm64.tar.gz has no NOTICE" 'repack vx-darwin-arm64.tar.gz "rm NOTICE"'
+# rezip ARCHIVE COMMAND: as repack, for a zip.
+rezip() {
+    local dir
+    dir=$(mktemp -d "$scratch/rezip.XXXX")
+    python3 -I -m zipfile -e "$1" "$dir"
+    (cd "$dir" && eval "$2")
+    rm "$1"
+    (cd "$dir" && python3 -I -m zipfile -c "$OLDPWD/$1" ./*)
+}
+refused "a Windows zip without NOTICE" "vx-windows-x86_64.zip has no NOTICE" 'rezip vx-windows-x86_64.zip "rm NOTICE"'
+refused "a Windows zip whose LICENSE is not the commit's" "vx-windows-x86_64.zip has a LICENSE that is not the commit's" \
+    'rezip vx-windows-x86_64.zip "echo changed >>LICENSE"'
+refused "a Windows zip that does not unpack" "vx-windows-x86_64.zip does not unpack" 'echo broken >vx-windows-x86_64.zip'
 refused "an archive without a file of LICENSES" "virtax-server-linux-x86_64.tar.gz has no LICENSES/Two.txt" \
     'repack virtax-server-linux-x86_64.tar.gz "rm LICENSES/Two.txt"'
 refused "an archive without a text of release/licenses" "vx-linux-x86_64.tar.gz has no LICENSES/Third.txt" \
@@ -264,7 +281,7 @@ refused "a .deb without the module's Zig license" "has no zig/LICENSE" \
     'dir=$(mktemp -d); dpkg-deb -R virtax-host-dkms_1.0_all.deb $dir; rm $dir/usr/src/virtax-host-1.0/zig/LICENSE; dpkg-deb --root-owner-group --build $dir virtax-host-dkms_1.0_all.deb >/dev/null'
 refused "a .rpm that does not mark its license files" "does not mark /usr/share/licenses/virtax-host-dkms/NOTICE" \
     'rpm_with /usr/share/licenses/virtax-host-dkms virtax-host-dkms-1.0.noarch.rpm'
-refused "a release without NOTICE beside its bare files" "beside 2 published bare, has no NOTICE" 'rm NOTICE'
+refused "a release without NOTICE beside its bare files" "beside 3 published bare, has no NOTICE" 'rm NOTICE'
 refused "a LICENSES.tar.gz without a file" "has no LICENSES/One.txt" \
     'dir=$(mktemp -d); tar -xzf LICENSES.tar.gz -C $dir; rm $dir/LICENSES/One.txt; tar -C $dir -czf LICENSES.tar.gz LICENSES'
 refused "a release whose SHA256SUMS does not list LICENSES.tar.gz" "SHA256SUMS does not list LICENSES.tar.gz" \

@@ -1,5 +1,6 @@
 use std::io;
 use std::net::SocketAddr;
+#[cfg(unix)]
 use std::path::Path;
 use std::time::Duration;
 
@@ -10,9 +11,22 @@ use tokio_stream::wrappers::TcpListenerStream;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::server::Router;
 use tonic::transport::{Channel, Endpoint, Server, Uri};
+#[cfg(unix)]
 use virtax_guest_program::{GRACE, within_grace};
+#[cfg(windows)]
+use windows::{GRACE, within_grace};
 
+#[cfg(windows)]
+pub use status::{failure, failure_detail};
+#[cfg(unix)]
 pub use virtax_guest_program::{failure, failure_detail, logs, unix_channel};
+#[cfg(windows)]
+pub use windows::logs;
+
+#[cfg(any(windows, test))]
+mod status;
+#[cfg(windows)]
+mod windows;
 
 pub const BUILD: &str = env!("VIRTAX_PROGRAM_BUILD");
 
@@ -42,6 +56,7 @@ pub enum Error {
     Address(String),
 }
 
+#[cfg(unix)]
 impl From<virtax_guest_program::Error> for Error {
     fn from(error: virtax_guest_program::Error) -> Self {
         match error {
@@ -52,8 +67,14 @@ impl From<virtax_guest_program::Error> for Error {
     }
 }
 
+#[cfg(unix)]
 pub fn stop_on_signals() -> Result<CancellationToken, Error> {
     Ok(virtax_guest_program::stop_on_signals()?)
+}
+
+#[cfg(windows)]
+pub fn stop_on_signals() -> Result<CancellationToken, Error> {
+    windows::stop_on_signals().map_err(Error::Signals)
 }
 
 pub async fn serve_tcp(
@@ -121,6 +142,7 @@ pub async fn serve_tcp_watched(
         })
 }
 
+#[cfg(unix)]
 pub async fn serve_unix(router: Router, at: &Path, stop: CancellationToken) -> Result<(), Error> {
     Ok(virtax_guest_program::serve_unix(router, at, stop).await?)
 }
@@ -176,30 +198,31 @@ pub const WATCH_RECEIVE_BUFFER: usize = 64 << 20;
 /// left out, since its number there means something else or nothing.
 #[cfg(target_os = "linux")]
 const TCP_RTO_MIN_US: Option<libc::c_int> = Some(45);
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 const TCP_RTO_MIN_US: Option<libc::c_int> = None;
 /// `TCP_DELACK_MAX_US` (Linux 6.15 on): the longest one socket holds back an
 /// acknowledgement, in microseconds.
 #[cfg(target_os = "linux")]
 const TCP_DELACK_MAX_US: Option<libc::c_int> = Some(46);
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 const TCP_DELACK_MAX_US: Option<libc::c_int> = None;
 /// `TCP_USER_TIMEOUT` (Linux).
 #[cfg(target_os = "linux")]
 const TCP_USER_TIMEOUT: Option<libc::c_int> = Some(libc::TCP_USER_TIMEOUT);
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 const TCP_USER_TIMEOUT: Option<libc::c_int> = None;
 /// `TCP_KEEPIDLE` (Linux).
 #[cfg(target_os = "linux")]
 const TCP_KEEPIDLE: Option<libc::c_int> = Some(libc::TCP_KEEPIDLE);
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 const TCP_KEEPIDLE: Option<libc::c_int> = None;
 /// `SO_RCVBUFFORCE` (Linux).
 #[cfg(target_os = "linux")]
 const SO_RCVBUFFORCE: Option<libc::c_int> = Some(libc::SO_RCVBUFFORCE);
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 const SO_RCVBUFFORCE: Option<libc::c_int> = None;
 
+#[cfg(unix)]
 /// Sets an integer socket option, answering the kernel's refusal.
 fn set_int(
     stream: &impl std::os::fd::AsRawFd,
@@ -223,6 +246,7 @@ fn set_int(
     }
 }
 
+#[cfg(unix)]
 /// Reads an integer socket option back; none when the kernel refuses.
 fn get_int(
     stream: &impl std::os::fd::AsRawFd,
@@ -272,6 +296,7 @@ fn say_once(option: &'static str, end: End, took: bool, said: impl FnOnce()) {
     }
 }
 
+#[cfg(unix)]
 /// Sets one option best-effort: a refusal is said once, at WARN, and the
 /// socket kept; what the kernel took is read back and said once, at INFO.
 fn try_option(
@@ -302,6 +327,7 @@ fn try_option(
 /// retransmission timeout of [`WATCH_RTO_MIN`]; at the taken end a receive
 /// buffer of [`WATCH_RECEIVE_BUFFER`]. An option the kernel refuses is left
 /// out; the socket is kept.
+#[cfg(unix)]
 fn watch_socket(stream: &tokio::net::TcpStream, end: End) {
     if let Err(error) = stream.set_nodelay(true) {
         say_once("TCP_NODELAY", end, false, || {
@@ -356,10 +382,14 @@ fn watch_socket(stream: &tokio::net::TcpStream, end: End) {
 /// unanswered asks end it: a host gone without a word is let go in about two
 /// minutes; a caller whose process is only paused answers from its kernel and
 /// is never cut.
+#[cfg(unix)]
 const KEEPALIVE_IDLE: libc::c_int = 60;
+#[cfg(unix)]
 const KEEPALIVE_INTERVAL: libc::c_int = 10;
+#[cfg(unix)]
 const KEEPALIVE_COUNT: libc::c_int = 6;
 
+#[cfg(unix)]
 /// Has the kernel ask after an idle connection's other host, best-effort.
 fn keep_alive(socket: &impl std::os::fd::AsRawFd, end: End) {
     try_option(
@@ -397,6 +427,7 @@ fn keep_alive(socket: &impl std::os::fd::AsRawFd, end: End) {
 /// each connection agrees at its start covers the whole buffer. When the
 /// kernel refuses the forced size nothing is set, so that the connections
 /// keep the kernel's own autotuning, and that is said.
+#[cfg(unix)]
 fn watched_listener(at: SocketAddr) -> io::Result<TcpListener> {
     let socket = match at {
         SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
@@ -411,6 +442,37 @@ fn watched_listener(at: SocketAddr) -> io::Result<TcpListener> {
             tracing::warn!(%error, wanted = WATCH_RECEIVE_BUFFER, "the kernel refuses a watched listener's receive buffer; its connections keep the kernel's own");
         });
     }
+    socket.bind(at)?;
+    socket.listen(1024)
+}
+
+/// [`watch_socket`] on Windows: no Nagle; at the taken end the kernel's keepalive, as on Unix. The other options are
+/// Linux's alone, and are left out as they are on macOS.
+#[cfg(windows)]
+fn watch_socket(stream: &tokio::net::TcpStream, end: End) {
+    if let Err(error) = stream.set_nodelay(true) {
+        say_once("TCP_NODELAY", end, false, || {
+            tracing::warn!(?end, %error, "a watched socket keeps Nagle's algorithm");
+        });
+    }
+    if end == End::Taken
+        && let Err(error) =
+            windows::keep_alive(stream, Duration::from_secs(60), Duration::from_secs(10))
+    {
+        say_once("SO_KEEPALIVE", end, false, || {
+            tracing::warn!(?end, %error, "the kernel refuses a watched socket's keepalive; its sockets go on without it");
+        });
+    }
+}
+
+/// [`watched_listener`] on Windows: the forced receive buffer is Linux's, so the connections keep the kernel's own.
+#[cfg(windows)]
+fn watched_listener(at: SocketAddr) -> io::Result<TcpListener> {
+    let socket = match at {
+        SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
+        SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
+    };
+    socket.set_reuseaddr(true)?;
     socket.bind(at)?;
     socket.listen(1024)
 }

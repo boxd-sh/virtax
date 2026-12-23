@@ -24,6 +24,7 @@ mod secrets;
 mod services;
 mod shown;
 mod storage;
+mod system;
 mod version;
 mod words;
 
@@ -41,6 +42,7 @@ pub type Ran = Result<u8, Failure>;
 #[derive(Parser)]
 #[command(
     name = "vx",
+    bin_name = "vx",
     about = "Use a virtax cluster's control API",
     disable_help_flag = true,
     disable_help_subcommand = true,
@@ -196,6 +198,7 @@ fn read(words: &[String]) -> Read {
 fn main() -> ExitCode {
     completion::complete();
     virtax_program::logs();
+    system::prepare();
     let words: Vec<String> = std::env::args().collect();
     let json = words
         .iter()

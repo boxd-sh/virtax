@@ -1,7 +1,6 @@
 use std::io::{IsTerminal, Write as _};
 
 use clap::{Args, Subcommand, ValueEnum};
-use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use virtax::{CalledOff, Device, Ended, Machine as Placed, Wanted};
@@ -1256,8 +1255,7 @@ async fn console(id: Id, cx: &mut Cx) -> Ran {
         .await?
         .into_inner();
     let terminal = std::io::stdin().is_terminal();
-    let mut interrupt = signal(SignalKind::interrupt())
-        .map_err(|_| Failure::unavailable("vx cannot be interrupted"))?;
+    let mut interrupt = crate::system::Interrupt::listen()?;
     if terminal {
         cx.out.status(
             Status::Doing,

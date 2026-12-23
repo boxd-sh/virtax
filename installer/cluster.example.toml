@@ -14,7 +14,7 @@
 #     passwordless sudo (`ssh <target> 'sudo -n true'`).
 #   - Cluster secrets (`kek`, `node-key`, default self-signed CA, and the minted
 #     operator `api-key`) are created once and saved in `.virtax-state/` next to
-#     this file (mode 0700/0600; keep it private and out of git).
+#     this file, readable by you alone (keep it out of git).
 #   - Re-running `virtax-install up cluster.toml` is idempotent: use it to apply
 #     config changes, add nodes, or roll out a newer release version.
 #
@@ -309,8 +309,9 @@ at = "192.0.2.10"
 # -----------------------------------------------------------------------------
 # Worker nodes (optional — omit to test a control-only cluster first)
 # -----------------------------------------------------------------------------
-# Debian-based x86_64 hosts, such as Ubuntu 24.04 or later or Debian 13, with
-# KVM (/dev/kvm) and a generic kernel of 6.17 or later.
+# Linux hosts of Debian's family, such as Ubuntu 24.04 or later or Debian 13, or
+# of Fedora's and RHEL's, on x86_64 or aarch64, with KVM (/dev/kvm) and a
+# generic kernel of 6.17 or later.
 # The host module is built on the worker by DKMS from the release's package of
 # its source, whatever the kernel, and `up` adds the kernel's headers and its
 # compiler when they are not there. Checked in preflight.

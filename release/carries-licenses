@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # A release's own check of what it is about to publish, run on the very files, every archive and every package among
 # them. It fails, saying each fault, on any release that lacks any of this:
-# - every archive (.tar.gz) and the host module's .deb and .rpm hold the repository's LICENSE, every file of its
+# - every archive (.tar.gz, and vx's .zip for Windows) and the host module's .deb and .rpm hold the repository's LICENSE, every file of its
 #   LICENSES/ and its NOTICE, the same in content as at the commit the release is built from; the module's packages
 #   hold, besides, the module's own (c/LICENSE, zig/LICENSE), in the package's place for them and beside the source
 #   under /usr/src, and the .rpm marks the former as license files;
@@ -18,7 +18,7 @@
 # - no license file is a link, and no link in an archive or package points outside it: a link is never taken for the
 #   file it points at;
 # - SHA256SUMS lists the release's own license files and source files by their sums.
-# Read with dpkg-deb, rpm2cpio, cpio, rpm and curl.
+# Read with dpkg-deb, rpm2cpio, cpio, rpm, curl and Python's zipfile.
 #
 #   release/carries-licenses [--repository DIRECTORY [--packages FILE]] [--sources FILE] <release directory>
 #
@@ -165,6 +165,18 @@ for archive in "${archives[@]}"; do
         guests[${arch%.tar.gz}]=$dir
         ;;
     esac
+done
+
+# vx for Windows is a zip, as Windows opens one. Python's zipfile unpacks it, which writes no link.
+for archive in "$release"/*.zip; do
+    name=$(basename "$archive")
+    dir=$(unpack)
+    if ! python3 -I -m zipfile -e "$archive" "$dir" 2>"$scratch/err"; then
+        fault "$name does not unpack: $(tail -n 1 "$scratch/err")"
+        continue
+    fi
+    links "$name" "$dir"
+    holds "$name" repository "$dir"
 done
 
 debs=("$release"/virtax-host-dkms_*_all.deb)

@@ -144,6 +144,7 @@ release/carries-licenses-test
 release/preview-test
 release/glibc-needed-test
 release/assemble-test
+release/install-virtax-install-test
 (cd worker/ebpf && cargo fmt --check && cargo clippy --release)
 (cd ingress/ebpf && cargo fmt --check && cargo clippy --release)
 (cd ingress/ebpf/single-node && cargo fmt --check && cargo clippy --release)
@@ -178,6 +179,11 @@ cargo clippy --package virtax-cluster --features counted --all-targets
 cargo clippy --package virtax-install --features try --all-targets
 CC_aarch64_apple_darwin="$PWD/release/zig-macos-cc" AR_aarch64_apple_darwin="$PWD/release/zig-macos-ar" \
     cargo clippy --target aarch64-apple-darwin --package virtax-cli --package virtax-install
+# vx and the installer for Windows, as macOS above: what the release builds natively for x86_64-pc-windows-msvc on a
+# Windows runner, cross-checked here for x86_64-pc-windows-gnu (the same cfg(windows), with Zig's MinGW headers for its
+# C parts), their tests among it, so that a change that breaks the Windows build fails here and not first in a release.
+CC_x86_64_pc_windows_gnu="$PWD/release/zig-windows-cc" AR_x86_64_pc_windows_gnu="$PWD/release/zig-windows-ar" \
+    cargo clippy --target x86_64-pc-windows-gnu --package virtax-cli --package virtax-install --all-targets
 # shellcheck disable=SC2086
 cargo test --workspace $on_this
 built=$(cargo test --package virtax-network --no-run --message-format=json)

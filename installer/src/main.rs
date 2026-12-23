@@ -1,3 +1,5 @@
+#[cfg(windows)]
+mod alone;
 #[cfg(test)]
 mod answers_tests;
 #[cfg(test)]
@@ -22,7 +24,7 @@ mod firewall;
 mod firewall_tests;
 #[cfg(test)]
 mod follows_tests;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod forward_tests;
 #[cfg(test)]
 mod join_tests;
@@ -106,7 +108,8 @@ Quickstart:
        virtax-install up cluster.toml
 
 Requirements:
-  - Target hosts: a Debian-based Linux on x86_64 with systemd, such as Ubuntu 24.04 or later or Debian
+  - Target hosts: a Linux with systemd of Debian's family (Debian, Ubuntu 24.04 or later) or of
+    Fedora's and RHEL's, on an architecture the release carries (x86_64, aarch64)
   - Access: non-interactive SSH (~/.ssh/config, ssh-agent, ProxyJump) and passwordless sudo
   - Workers: /dev/kvm, NVMe-oF storage (a file pool only in a cluster of one worker), and a
     kernel of 6.17 or later the host module is built for on the worker (a distribution's
@@ -114,7 +117,7 @@ Requirements:
 
 State & Releases:
   - Generated cluster secrets (kek, node-key, default CA, operator api-key) are saved in
-    .virtax-state/ next to cluster.toml (mode 0700/0600; keep out of git).
+    .virtax-state/ next to cluster.toml, readable by you alone (keep out of git).
   - Prebuilt server and guest bundles default to https://storage.googleapis.com/virtax-releases.";
 
 const UP_AFTER_HELP: &str = "\
@@ -135,7 +138,8 @@ drained first, added nodes are joined, and removed nodes are drained and left cl
 #[derive(Parser)]
 #[command(
     name = "virtax-install",
-    about = "Install and configure a Virtax cluster on Debian-based servers over SSH",
+    bin_name = "virtax-install",
+    about = "Install and configure a Virtax cluster on Linux servers over SSH",
     after_help = ROOT_AFTER_HELP
 )]
 struct Flags {

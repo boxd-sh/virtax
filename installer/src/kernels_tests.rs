@@ -154,6 +154,10 @@ pub(crate) fn changed(calls: &[String]) -> Vec<&String> {
         .collect()
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_worker_below_6_17_is_refused_before_anything_is_fetched_or_changed() {
     let (code, said, calls) =
@@ -166,6 +170,10 @@ fn a_worker_below_6_17_is_refused_before_anything_is_fetched_or_changed() {
     assert!(calls.is_empty(), "{calls:?}");
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_worker_given_a_release_without_the_modules_package_is_refused_before_anything_is_changed() {
     let (code, said, calls) = install_node_as_worker("7.0.0-44-generic", None);
@@ -183,6 +191,10 @@ fn a_worker_given_a_release_without_the_modules_package_is_refused_before_anythi
     );
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_worker_the_module_cannot_be_built_on_is_refused_before_anything_is_changed() {
     // No configuration of the kernel here (neither its build directory nor

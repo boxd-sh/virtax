@@ -5,7 +5,8 @@
 
 use std::collections::BTreeMap;
 use std::io;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
@@ -37,7 +38,7 @@ fn install_node_function(name: &str) -> &'static str {
 
 /// Every file under `dir`: its bytes, mode and time of change, compared
 /// without ever being printed.
-fn files(dir: &Path) -> BTreeMap<PathBuf, (Vec<u8>, u32, i64, i64)> {
+fn files(dir: &Path) -> BTreeMap<PathBuf, (Vec<u8>, bool, std::time::SystemTime)> {
     let mut found = BTreeMap::new();
     for entry in std::fs::read_dir(dir).expect("the state reads") {
         let entry = entry.expect("an entry");
@@ -46,9 +47,8 @@ fn files(dir: &Path) -> BTreeMap<PathBuf, (Vec<u8>, u32, i64, i64)> {
             entry.path(),
             (
                 std::fs::read(entry.path()).unwrap_or_default(),
-                meta.mode(),
-                meta.mtime(),
-                meta.mtime_nsec(),
+                crate::stubs::its_owner_s_alone(&entry.path()),
+                meta.modified().expect("its time"),
             ),
         );
     }
@@ -160,11 +160,7 @@ fn the_authority_is_made_only_when_neither_of_its_files_is_there_and_the_cluster
     assert!(second.ca_cert_pem.is_some() && second.ca_key_pem.is_some());
     assert!(first.kek == second.kek && first.node_key == second.node_key);
     for name in ["ca.pem", "ca-key.pem"] {
-        let mode = std::fs::metadata(dir.join(name))
-            .expect("made")
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o777, 0o600, "{name}");
+        assert!(crate::stubs::its_owner_s_alone(&dir.join(name)), "{name}");
     }
     let third = ClusterState::load_or_init(&dir, true).expect("the same state");
     assert!(
@@ -282,10 +278,9 @@ fn an_empty_state_directory_is_made_whole_aside_and_put_in_place_as_one() {
             Step::SyncDir(parent.path().to_owned()),
         ]
     );
-    let mode = |path: &Path| std::fs::metadata(path).expect("there").permissions().mode() & 0o777;
-    assert_eq!(mode(&dir), 0o700);
+    assert!(crate::stubs::its_owner_s_alone(&dir));
     for name in ["kek", "node-key", "ca.pem", "ca-key.pem"] {
-        assert_eq!(mode(&dir.join(name)), 0o600, "{name}");
+        assert!(crate::stubs::its_owner_s_alone(&dir.join(name)), "{name}");
     }
     let again = ClusterState::load_or_init(&dir, true).expect("whole");
     assert!(again.kek == state.kek && again.node_key == state.node_key);
@@ -365,6 +360,7 @@ fn path_with(bin: &Path) -> String {
     )
 }
 
+#[cfg(unix)]
 #[test]
 fn the_node_writer_syncs_the_file_before_it_is_put_in_place_and_the_directory_after() {
     let dir = TempDir::new().expect("a directory");
@@ -415,6 +411,10 @@ fn the_node_writer_syncs_the_file_before_it_is_put_in_place_and_the_directory_af
     assert!(!log.exists(), "a file that is already so is left alone");
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn the_script_syncs_each_file_before_it_is_put_in_place_and_its_directory_after() {
     let dir = TempDir::new().expect("a directory");
@@ -553,6 +553,10 @@ fn probed(record: &Path) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_host_whose_program_is_empty_beside_a_good_record_is_installed_again() {
     let dir = TempDir::new().expect("a directory");
@@ -576,6 +580,10 @@ fn a_host_whose_program_is_empty_beside_a_good_record_is_installed_again() {
     );
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_record_of_the_build_before_names_no_file_and_is_installed_once_more() {
     let dir = TempDir::new().expect("a directory");
@@ -590,6 +598,10 @@ fn a_record_of_the_build_before_names_no_file_and_is_installed_once_more() {
     assert_eq!(probed(&whole), "", "once installed again it has its sums");
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_record_is_written_only_once_every_file_it_names_is_the_release_s_own() {
     let dir = TempDir::new().expect("a directory");
@@ -889,11 +901,14 @@ fn many_runs_at_once_on_an_empty_directory_end_with_one_state_they_all_hold() {
     }
 }
 
+/// What `dir` holds, but for the file a run locks on Windows, which stays
+/// there by design.
 fn names(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(dir)
         .expect("it reads")
         .flatten()
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| !(cfg!(windows) && name == crate::state::LOCK_FILE))
         .collect();
     names.sort();
     names
@@ -991,7 +1006,7 @@ fn a_state_given_as_a_link_is_made_where_the_link_leads() {
             std::fs::create_dir(&target).unwrap();
         }
         let link = parent.path().join("state");
-        std::os::unix::fs::symlink("kept", &link).unwrap();
+        crate::stubs::link_dir(Path::new("kept"), &link);
         let state = ClusterState::load_or_init(&link, true).expect("made where the link leads");
         assert!(
             std::fs::symlink_metadata(&link)
@@ -1014,7 +1029,7 @@ fn a_file_the_disk_creates_is_its_owner_s_alone_before_a_byte_is_written() {
     let file = private_file(&path).expect("created");
     let meta = file.metadata().expect("its metadata");
     assert_eq!(meta.len(), 0, "nothing is written yet");
-    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    assert!(crate::stubs::its_owner_s_alone(&path));
     assert!(
         private_file(&path).is_err(),
         "a file that is there is not opened"
@@ -1027,11 +1042,14 @@ fn the_disk_s_syncs_ask_the_kernel_to_sync() {
     let path = dir.path().join("file");
     Disk.create_file(&path, b"bytes").expect("created");
     assert!(Disk.sync_file(&path).is_ok() && Disk.sync_dir(dir.path()).is_ok());
-    let device = Path::new("/dev/null");
-    assert!(
-        Disk.sync_file(device).is_err() && Disk.sync_dir(device).is_err(),
-        "a device that cannot be synced says so: the sync reaches the kernel"
-    );
+    #[cfg(unix)]
+    {
+        let device = Path::new("/dev/null");
+        assert!(
+            Disk.sync_file(device).is_err() && Disk.sync_dir(device).is_err(),
+            "a device that cannot be synced says so: the sync reaches the kernel"
+        );
+    }
 }
 
 #[test]
@@ -1067,6 +1085,7 @@ fn write_whole_writes_aside_syncs_and_puts_in_place() {
     assert_eq!(names(dir.path()), ["api-key"]);
 }
 
+#[cfg(unix)]
 fn called(log: &Path) -> Vec<String> {
     std::fs::read_to_string(log)
         .unwrap_or_default()
@@ -1075,6 +1094,7 @@ fn called(log: &Path) -> Vec<String> {
         .collect()
 }
 
+#[cfg(unix)]
 #[test]
 fn the_record_is_written_aside_synced_and_put_in_place() {
     let dir = TempDir::new().expect("a directory");
@@ -1121,6 +1141,7 @@ fn the_record_is_written_aside_synced_and_put_in_place() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn the_module_s_load_and_options_files_are_put_whole() {
     for written_in_place in [
@@ -1301,8 +1322,7 @@ fn a_reason_two_records_give_is_said_once() {
 fn a_run_waits_while_another_holds_the_state_s_lock_and_makes_nothing_meanwhile() {
     let parent = TempDir::new().expect("a directory");
     let dir = parent.path().join("state");
-    let held = std::fs::File::open(parent.path()).expect("the parent opens");
-    held.lock().expect("a run that stopped holds the lock");
+    let held = crate::stubs::hold_the_lock_of(parent.path());
     let (done, finished) = std::sync::mpsc::channel();
     let waiting = {
         let dir = dir.clone();
@@ -1379,4 +1399,69 @@ fn a_cut_authority_is_finished_with_the_aside_that_belongs_and_the_others_are_re
         "the aside that belongs is put in place"
     );
     assert_eq!(names(&dir), ["ca-key.pem", "ca.pem", "kek", "node-key"]);
+}
+
+/// A state made on any system is the state made on any other: the authority's PEMs end their lines with LF alone,
+/// as a host keeps them, even where rcgen would write CRLF (Windows).
+#[test]
+fn the_authority_s_pem_ends_its_lines_with_lf_alone_on_every_system() {
+    let (certificate, key) = crate::state::generate_default_ca().expect("an authority");
+    for pem in [&certificate, &key] {
+        assert!(!pem.contains('\r') && pem.ends_with('\n'), "{pem:?}");
+    }
+    let parent = TempDir::new().expect("a directory");
+    let dir = parent.path().join("state");
+    ClusterState::load_or_init(&dir, true).expect("made");
+    for name in ["ca.pem", "ca-key.pem", "kek", "node-key"] {
+        let bytes = std::fs::read(dir.join(name)).expect("there");
+        assert!(!bytes.contains(&b'\r'), "{name}");
+    }
+}
+
+/// A third run that comes while a second holds the lock, the first having let
+/// it go, waits for as long as the second holds it, and takes the same state:
+/// on Windows as on Unix, however long the second holds it.
+#[test]
+fn a_third_run_waits_while_a_second_holds_the_lock_the_first_let_go() {
+    let parent = TempDir::new().expect("a directory");
+    let dir = parent.path().join("state");
+    let first = crate::stubs::hold_the_lock_of(parent.path());
+    let (taken, second_holds) = std::sync::mpsc::channel();
+    let second = {
+        let parent = parent.path().to_owned();
+        std::thread::spawn(move || {
+            let held = crate::stubs::hold_the_lock_of(&parent);
+            let _ = taken.send(());
+            std::thread::sleep(std::time::Duration::from_secs(6));
+            drop(held);
+        })
+    };
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    drop(first);
+    second_holds
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the second takes the lock the first let go");
+    let (done, finished) = std::sync::mpsc::channel();
+    let third = {
+        let dir = dir.clone();
+        std::thread::spawn(move || {
+            let state = ClusterState::load_or_init(&dir, true);
+            let _ = done.send(());
+            state
+        })
+    };
+    assert!(
+        finished
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .is_err(),
+        "the third waits while the second holds the lock"
+    );
+    assert_eq!(names(parent.path()), Vec::<String>::new());
+    second.join().expect("the second lets go");
+    let state = third
+        .join()
+        .expect("the third ends")
+        .expect("it makes the state once the lock is let go");
+    let again = ClusterState::load_or_init(&dir, true).expect("whole");
+    assert!(again.kek == state.kek);
 }

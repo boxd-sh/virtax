@@ -659,7 +659,11 @@ impl ClusterSpec {
         Self::parse(&text).with_context(|| format!("invalid cluster spec in {source}"))
     }
 
+    /// A file saved on Windows ends its lines with CR LF, and TOML keeps them
+    /// inside a multi-line string: they are made LF first, on every system, so
+    /// that what reaches a host is the same bytes whichever editor wrote it.
     pub fn parse(text: &str) -> Result<Self> {
+        let text = &text.replace("\r\n", "\n");
         let mut file: toml::Table = toml::from_str(text).context("failed to parse TOML")?;
         let spec: Self = match crate::cluster_part::says_any(&file) {
             false => toml::from_str(text).context("failed to parse TOML")?,
@@ -753,7 +757,7 @@ impl ClusterSpec {
                     anyhow::anyhow!("worker '{}' put_away.file must be valid UTF-8", node.name)
                 })?;
                 check_non_empty(file, "worker.put_away.file", &node.name)?;
-                if !put_away.file.is_absolute() {
+                if !file.starts_with('/') {
                     bail!(
                         "worker '{}' put_away.file = {file:?} is not an absolute path: a worker's file to put memory away in is named from /, as the worker reads it, never from a home or a working directory",
                         node.name

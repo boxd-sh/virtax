@@ -5534,6 +5534,7 @@ dependencies = [
  "virtax-fabric-names",
  "virtax-machine",
  "virtax-program",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5946,6 +5947,7 @@ dependencies = [
  "virtax-fabric-endpoint",
  "virtax-license",
  "virtax-program",
+ "windows-sys 0.61.2",
  "x509-parser",
 ]
 
@@ -6057,6 +6059,7 @@ dependencies = [
  "reqwest",
  "rustls",
  "serde",
+ "socket2",
  "thiserror",
  "tokio",
  "tokio-stream",

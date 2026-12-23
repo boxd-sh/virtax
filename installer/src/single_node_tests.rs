@@ -62,6 +62,10 @@ fn functions() -> String {
 /// What a node's unit checks before it starts on a single node: the network is made, or it says where to look.
 const NOT_MADE: &str = "ExecStartPre=/bin/sh -c 'systemctl is-active --quiet virtax-single-node.service || { echo \"the network of this single node is not made, so this node has no address of its own to listen at: systemctl status virtax-single-node.service says why\" >&2; exit 1; }'";
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn the_single_node_s_network_runs_its_set_up_after_the_host_s_network_and_takes_it_off_when_stopped()
  {
@@ -142,6 +146,10 @@ fn calls(root: &Path) -> String {
     calls
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn the_network_is_made_once_made_again_when_what_it_is_given_changes_and_taken_off_whole() {
     let (root, prefix) = host();
@@ -209,6 +217,10 @@ fn the_network_is_made_once_made_again_when_what_it_is_given_changes_and_taken_o
     assert_eq!(calls(root.path()), "");
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn the_network_made_by_another_program_is_made_again_in_place_by_the_release_s() {
     let (root, prefix) = host();
@@ -337,6 +349,10 @@ fn judged(stands: Stands) -> (String, String) {
     (said, probed)
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_service_is_started_again_by_what_it_runs_not_by_whether_its_run_changed_the_file() {
     assert_eq!(
@@ -363,6 +379,10 @@ fn a_service_is_started_again_by_what_it_runs_not_by_whether_its_run_changed_the
     );
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_service_whose_file_was_replaced_by_the_same_bytes_or_that_is_stopped_is_left_alone() {
     assert_eq!(
@@ -396,6 +416,10 @@ fn judged_by_role(role: &str) -> String {
     ))
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn each_role_judges_its_own_services_by_the_program_each_runs() {
     assert_eq!(
@@ -579,6 +603,10 @@ fn packages_for(role: &str, single_node: bool) -> String {
     ))
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn on_a_single_node_the_control_node_s_run_brings_nft_which_makes_the_network() {
     assert_eq!(packages_for("control", false), "ca-certificates curl\n");
@@ -597,6 +625,10 @@ fn on_a_single_node_the_control_node_s_run_brings_nft_which_makes_the_network() 
     );
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_host_that_takes_the_rpm_has_its_missing_packages_installed_by_dnf() {
     let root = TempDir::new().expect("a directory");
@@ -630,6 +662,10 @@ fn packages_after_update(refused: &str) -> (bool, String) {
     )
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn the_packages_are_asked_again_after_apt_s_update_and_nothing_is_installed_when_they_would_bring_an_upgrade()
  {
@@ -709,6 +745,10 @@ fn configurations_read(help: Help, storage_unread: bool) -> (bool, String) {
     )
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn the_release_s_program_reads_storage_s_and_the_worker_s_configurations_before_anything_is_stopped()
  {

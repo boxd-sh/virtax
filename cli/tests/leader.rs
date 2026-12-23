@@ -95,6 +95,7 @@ async fn vx_says_it_waits_for_a_leader_and_then_answers() {
         .env("VIRTAX_API", at)
         .env("VIRTAX_API_KEY", "a-key")
         .env("HOME", &home)
+        .env("LOCALAPPDATA", &home)
         .env_remove("XDG_CONFIG_HOME")
         .output()
         .await
@@ -110,8 +111,12 @@ async fn vx_says_it_waits_for_a_leader_and_then_answers() {
     assert_eq!(asked.load(Ordering::SeqCst), 3);
 }
 
+/// The API comes up only once vx has said it waits for it: a refused connection takes vx a while on Windows, which
+/// tries a refused one again for two seconds before it gives up, and a few milliseconds elsewhere.
 #[tokio::test(flavor = "multi_thread")]
 async fn vx_says_it_waits_for_the_api_and_then_answers() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+
     let at = "127.42.0.22";
     let address: SocketAddr = format!("{at}:7400").parse().expect("an address");
     let asked = Arc::new(AtomicUsize::new(0));
@@ -119,27 +124,39 @@ async fn vx_says_it_waits_for_the_api_and_then_answers() {
         refusals: 0,
         asked: Arc::clone(&asked),
     };
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-        let listener = TcpListener::bind(address).await.expect("a free address");
-        Server::builder()
-            .add_service(ClusterServer::new(fake))
-            .serve_with_incoming(TcpListenerStream::new(listener))
-            .await
-    });
     let home = std::env::temp_dir().join(format!("vx-api-{}", std::process::id()));
-    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_vx"))
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_vx"))
         .args(["node", "list"])
         .env("VIRTAX_API", at)
         .env("VIRTAX_API_KEY", "a-key")
         .env("HOME", &home)
+        .env("LOCALAPPDATA", &home)
         .env_remove("XDG_CONFIG_HOME")
-        .output()
-        .await
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .expect("vx runs");
-    let stderr = String::from_utf8(output.stderr).expect("text");
-    assert_eq!(output.status.code(), Some(0), "{stderr}");
-    assert_eq!(stderr, "│ Waiting for the API…\n");
+    let mut said = tokio::io::BufReader::new(child.stderr.take().expect("its errors"));
+    let mut first = String::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        said.read_line(&mut first),
+    )
+    .await
+    .expect("vx says it waits within ten seconds")
+    .expect("a line");
+    assert_eq!(first, "│ Waiting for the API…\n");
+    let listener = TcpListener::bind(address).await.expect("a free address");
+    tokio::spawn(
+        Server::builder()
+            .add_service(ClusterServer::new(fake))
+            .serve_with_incoming(TcpListenerStream::new(listener)),
+    );
+    let mut rest = String::new();
+    said.read_to_string(&mut rest).await.expect("the rest");
+    let output = child.wait_with_output().await.expect("vx ends");
+    assert_eq!(output.status.code(), Some(0), "{rest}");
+    assert_eq!(rest, "");
     assert!(
         String::from_utf8(output.stdout)
             .expect("text")

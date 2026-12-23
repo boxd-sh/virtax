@@ -63,6 +63,10 @@ fn outside_named(
     )
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_worker_s_card_to_the_outside_that_the_host_does_not_have_is_refused_with_the_ones_it_has() {
     let cards = [
@@ -206,8 +210,10 @@ fn a_port_the_ingress_node_takes_for_itself_where_the_host_listens_already_is_na
 
 /// Runs the preflight's check of the host's distribution on a host whose /etc/os-release is `said` (none when empty),
 /// with the package tools `tools`: whether it passed, and what it said.
+#[cfg(unix)]
 const APT_TOOLS: &[&str] = &["apt-get", "dpkg"];
 
+#[cfg(unix)]
 fn distribution(said: &str, tools: &[&str]) -> (bool, String) {
     let dir = TempDir::new().expect("a directory");
     let bin = dir.path().join("bin");
@@ -241,6 +247,7 @@ fn distribution(said: &str, tools: &[&str]) -> (bool, String) {
     )
 }
 
+#[cfg(unix)]
 #[test]
 fn a_host_of_debian_s_family_or_fedora_is_known_by_what_it_says_of_itself_and_another_is_named() {
     const DNF: &[&str] = &["dnf", "rpm"];
@@ -342,6 +349,10 @@ fn glibc(needed: Option<&str>, said: &str) -> (bool, String) {
     )
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_host_whose_c_library_is_older_than_the_programs_need_is_refused_in_words() {
     assert_eq!(
@@ -429,6 +440,10 @@ fn what_a_run_would_install_is_refused_when_it_brings_a_kernel_or_a_newer_c_libr
     );
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_kernel_too_old_is_told_where_its_own_distribution_has_a_newer_one() {
     let told = |said: &str| {
@@ -500,6 +515,10 @@ fn dnf_judged(plan: &str) -> (bool, String) {
     )
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_dry_run_that_does_not_complete_is_refused_not_taken_for_nothing_to_refuse() {
     assert_eq!(
@@ -518,6 +537,10 @@ fn a_dry_run_that_does_not_complete_is_refused_not_taken_for_nothing_to_refuse()
     );
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn the_family_the_check_finds_decides_how_packages_are_installed() {
     let kind = |said: &str| {
@@ -573,6 +596,10 @@ fn carried_by(manifest: &str, machine: &str, glibc: &str) -> (bool, String) {
     )
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_host_of_an_architecture_the_release_does_not_carry_is_refused_in_words() {
     let before = r#"{"version":"0.1.15","guest_library":"g","glibc":"2.34"}"#;
@@ -654,6 +681,10 @@ fn put_away(file: &str, kind: &str) -> (bool, String, String, String) {
     )
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_file_to_put_memory_away_in_on_a_file_system_in_memory_is_refused_before_anything_is_made() {
     let as_root = "sh -c\nstat -f".to_owned();
@@ -679,6 +710,10 @@ fn a_file_to_put_memory_away_in_on_a_file_system_in_memory_is_refused_before_any
     }
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_file_to_put_memory_away_in_whose_file_system_cannot_be_told_is_refused() {
     assert_eq!(

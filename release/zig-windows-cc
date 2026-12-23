@@ -1,0 +1,12 @@
+#!/bin/sh
+# The C compiler ./check gives cargo for x86_64-pc-windows-gnu: Zig's clang with the MinGW headers Zig carries, as
+# Linux has no Windows SDK. Drops the target flag cc-rs adds: Zig takes its own.
+set -eu
+for arg do
+    shift
+    case "$arg" in
+    --target=*) ;;
+    *) set -- "$@" "$arg" ;;
+    esac
+done
+exec zig cc -target x86_64-windows-gnu "$@"

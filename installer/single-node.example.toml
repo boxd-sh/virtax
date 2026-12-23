@@ -12,10 +12,11 @@
 #   - machines' disks are kept in one file on this host, with no second copy:
 #     if the host's disk is lost, they are lost.
 #
-# The host needs a Debian-based Linux on x86_64, such as Ubuntu 24.04 or later
-# or Debian 13, with KVM (/dev/kvm), a generic kernel of 6.17 or later (some
-# cloud flavours lack what the host module needs), and an ssh user with
-# passwordless sudo (`ssh <host> 'sudo -n true'`).
+# The host needs a Linux of Debian's family, such as Ubuntu 24.04 or later or
+# Debian 13, or of Fedora's and RHEL's, on x86_64 or aarch64, with KVM
+# (/dev/kvm), a generic kernel of 6.17 or later (some cloud flavours lack what
+# the host module needs), and an ssh user with passwordless sudo
+# (`ssh <host> 'sudo -n true'`).
 #
 # Then, from your own computer:
 #   virtax-install up cluster.toml --dry-run   (checks this file and reaches no host)

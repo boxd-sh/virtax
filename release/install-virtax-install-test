@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+# install-virtax-install.sh against a directory served as a release is: it leaves the release's file for this system as
+# ./virtax-install, mode 755, replacing one that is there; it takes the newest release unless told a version; a file
+# whose sum is not the release's stops it with the older installer left as it was; another system's name or an
+# architecture the release has no file for stops it before anything is fetched.
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+script="$here/install-virtax-install.sh"
+scratch=$(mktemp -d)
+server=""
+trap '[ -z "$server" ] || kill "$server" 2>/dev/null; rm -rf "$scratch"' EXIT
+failed=0
+
+ok() { printf 'ok: %s\n' "$1"; }
+bad() {
+    printf 'FAILED: %s\n' "$1" >&2
+    failed=1
+}
+
+# A release 9.9.1 and a newer 9.9.2, each with an installer for every system that is a script saying its name.
+served="$scratch/served"
+for version in 9.9.1 9.9.2; do
+    dir="$served/releases/$version"
+    mkdir -p "$dir"
+    for system in linux-x86_64 linux-aarch64 darwin-arm64; do
+        printf '#!/bin/sh\necho "virtax-install %s %s"\n' "$version" "$system" >"$dir/virtax-install-$system"
+    done
+    (cd "$dir" && sha256sum virtax-install-* >SHA256SUMS)
+done
+printf '9.9.2\n' >"$served/releases/latest"
+# 9.9.3's sums are not its file's.
+mkdir -p "$served/releases/9.9.3"
+cp "$served/releases/9.9.2/"virtax-install-* "$served/releases/9.9.3/"
+awk '{ print "0000000000000000000000000000000000000000000000000000000000000000", $2 }' \
+    "$served/releases/9.9.2/SHA256SUMS" >"$served/releases/9.9.3/SHA256SUMS"
+
+port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+python3 -m http.server "$port" --bind 127.0.0.1 --directory "$served" >/dev/null 2>&1 &
+server=$!
+for _ in $(seq 50); do
+    curl -fsS "http://127.0.0.1:$port/releases/latest" >/dev/null 2>&1 && break
+    sleep 0.1
+done
+base="http://127.0.0.1:$port"
+
+# system OS ARCH: a PATH whose uname says OS and ARCH.
+system() {
+    local bin="$scratch/uname-$1-$2"
+    mkdir -p "$bin"
+    printf '#!/bin/sh\ncase "$1" in -s) echo %s ;; -m) echo %s ;; esac\n' "$1" "$2" >"$bin/uname"
+    chmod 755 "$bin/uname"
+    printf '%s:%s' "$bin" "$PATH"
+}
+
+# run DIR OS ARCH [VAR=VALUE...]: the script run in DIR, as a computer of OS and ARCH would run it.
+run() {
+    local dir=$1 os=$2 arch=$3
+    shift 3
+    (cd "$dir" && env PATH="$(system "$os" "$arch")" VIRTAX_BASE_URL="$base" "$@" sh "$script") >"$scratch/out" 2>&1
+}
+
+here_dir="$scratch/cluster"
+mkdir -p "$here_dir"
+if run "$here_dir" Linux x86_64 &&
+    [ "$("$here_dir/virtax-install")" = "virtax-install 9.9.2 linux-x86_64" ] &&
+    [ "$(stat -c %a "$here_dir/virtax-install")" = 755 ] &&
+    grep -qxF "Installed virtax-install 9.9.2 to $here_dir/virtax-install" "$scratch/out"; then
+    ok "the newest release's file for this system is left here as ./virtax-install, mode 755, and said"
+else
+    bad "the newest release's installer: $(cat "$scratch/out")"
+fi
+if [ "$(ls -A "$here_dir")" = virtax-install ]; then
+    ok "nothing else is left in the directory"
+else
+    bad "the directory holds $(ls -A "$here_dir" | tr '\n' ' ')"
+fi
+
+if run "$here_dir" Linux x86_64 VIRTAX_VERSION=9.9.1 &&
+    [ "$("$here_dir/virtax-install")" = "virtax-install 9.9.1 linux-x86_64" ]; then
+    ok "a version asked for replaces the installer that is there"
+else
+    bad "a version asked for: $(cat "$scratch/out")"
+fi
+
+before=$(sha256sum "$here_dir/virtax-install")
+if run "$here_dir" Linux x86_64 VIRTAX_VERSION=9.9.3; then
+    bad "a file whose sum is not the release's was taken"
+elif ! grep -qF "checksum mismatch for" "$scratch/out"; then
+    bad "a wrong sum stops it without saying so: $(cat "$scratch/out")"
+elif [ "$(sha256sum "$here_dir/virtax-install")" != "$before" ] || [ "$(ls -A "$here_dir")" != virtax-install ]; then
+    bad "a wrong sum left the installer that was there changed"
+else
+    ok "a file whose sum is not the release's stops it, and the older installer is left as it was"
+fi
+
+elsewhere="$scratch/elsewhere/bin"
+if run "$here_dir" Linux aarch64 VIRTAX_INSTALL_DIR="$elsewhere" &&
+    [ "$("$elsewhere/virtax-install")" = "virtax-install 9.9.2 linux-aarch64" ] &&
+    [ "$("$here_dir/virtax-install")" = "virtax-install 9.9.1 linux-x86_64" ]; then
+    ok "VIRTAX_INSTALL_DIR names another directory, and an aarch64 computer gets its own file"
+else
+    bad "VIRTAX_INSTALL_DIR: $(cat "$scratch/out")"
+fi
+
+mac="$scratch/mac"
+mkdir -p "$mac"
+if run "$mac" Darwin arm64 && [ "$("$mac/virtax-install")" = "virtax-install 9.9.2 darwin-arm64" ]; then
+    ok "a Mac on arm64 gets the darwin-arm64 file"
+else
+    bad "a Mac: $(cat "$scratch/out")"
+fi
+
+for case in "FreeBSD amd64:unsupported operating system: freebsd" \
+    "Darwin x86_64:unsupported architecture: x86_64" \
+    "Linux riscv64:unsupported architecture: riscv64"; do
+    read -r os arch <<<"${case%%:*}"
+    wanted=${case#*:}
+    other="$scratch/other-$os-$arch"
+    mkdir -p "$other"
+    if run "$other" "$os" "$arch"; then
+        bad "$os on $arch was taken"
+    elif ! grep -qxF "$wanted" "$scratch/out"; then
+        bad "$os on $arch stops without saying '$wanted': $(cat "$scratch/out")"
+    elif [ -n "$(ls -A "$other")" ]; then
+        bad "$os on $arch left something behind"
+    else
+        ok "$os on $arch is refused: $wanted"
+    fi
+done
+
+exit "$failed"

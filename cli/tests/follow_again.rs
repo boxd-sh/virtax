@@ -114,6 +114,7 @@ fn vx(api: Ipv4Addr, words: &[&str]) -> tokio::process::Command {
         .env("VIRTAX_API", api.to_string())
         .env("VIRTAX_API_KEY", "secret")
         .env("HOME", std::env::temp_dir().join("vx-follow-again"))
+        .env("LOCALAPPDATA", std::env::temp_dir().join("vx-follow-again"))
         .env_remove("NO_COLOR")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

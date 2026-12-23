@@ -6,7 +6,8 @@ use anyhow::{Context, Result, bail};
 use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, Command};
 
-const SSH_BASE_ARGS: &[&str] = &[
+#[cfg(unix)]
+pub(crate) const SSH_BASE_ARGS: &[&str] = &[
     "-o",
     "BatchMode=yes",
     "-o",
@@ -23,13 +24,68 @@ const SSH_BASE_ARGS: &[&str] = &[
     "ControlPath=/tmp/virtax-ssh-%C",
 ];
 
+/// Windows' OpenSSH client cannot share one connection between calls (it has
+/// no ControlMaster): each call makes its own.
+#[cfg(windows)]
+pub(crate) const SSH_BASE_ARGS: &[&str] = &[
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "ConnectTimeout=15",
+    "-o",
+    "ServerAliveInterval=15",
+    "-o",
+    "ServerAliveCountMax=3",
+];
+
+/// The computer's own ssh client. On Unix, `ssh` as PATH finds it.
+#[cfg(unix)]
+pub(crate) fn client() -> std::path::PathBuf {
+    std::path::PathBuf::from("ssh")
+}
+
+/// The computer's own ssh client. On Windows a program named bare is looked
+/// for in the installer's own directory and in System32 before PATH, and the
+/// installer is kept in a cluster's directory: so ssh.exe is found through
+/// PATH alone, leaving out any directory that is relative, the installer's own
+/// or the current one, and called by its path; else Windows' own OpenSSH.
+#[cfg(windows)]
+pub(crate) fn client() -> std::path::PathBuf {
+    let own = |path: Option<std::path::PathBuf>| path.and_then(|path| path.canonicalize().ok());
+    let left_out = [
+        own(std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf))),
+        own(std::env::current_dir().ok()),
+    ];
+    std::env::var_os("PATH")
+        .into_iter()
+        .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+        .filter(|dir| dir.is_absolute())
+        .filter(|dir| {
+            let dir = dir.canonicalize().ok();
+            dir.is_some() && !left_out.contains(&dir)
+        })
+        .map(|dir| dir.join("ssh.exe"))
+        .find(|candidate| candidate.is_file())
+        .unwrap_or_else(|| {
+            std::path::PathBuf::from(
+                std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()),
+            )
+            .join("System32")
+            .join("OpenSSH")
+            .join("ssh.exe")
+        })
+}
+
 pub struct CommandOutput {
     pub stdout: String,
 }
 
 pub async fn run(target: &str, remote_cmd: &str) -> Result<CommandOutput> {
-    let output = Command::new("ssh")
+    let output = Command::new(client())
         .args(SSH_BASE_ARGS)
+        .arg("--")
         .arg(target)
         .arg(remote_cmd)
         .output()
@@ -50,8 +106,9 @@ pub async fn run(target: &str, remote_cmd: &str) -> Result<CommandOutput> {
 }
 
 pub async fn run_stdin(target: &str, remote_cmd: &str, stdin_data: &[u8]) -> Result<CommandOutput> {
-    let mut child = Command::new("ssh")
+    let mut child = Command::new(client())
         .args(SSH_BASE_ARGS)
+        .arg("--")
         .arg(target)
         .arg(remote_cmd)
         .stdin(Stdio::piped())
@@ -121,7 +178,7 @@ impl Tunnel {
         let local_port = free_local_port()?;
         let forward = format!("127.0.0.1:{local_port}:{remote_host}:{remote_port}");
 
-        let mut child = Command::new("ssh")
+        let mut child = Command::new(client())
             .args([
                 "-N",
                 "-o",
@@ -136,6 +193,7 @@ impl Tunnel {
                 "ServerAliveCountMax=3",
                 "-L",
                 &forward,
+                "--",
                 ssh_target,
             ])
             .stdin(Stdio::null())

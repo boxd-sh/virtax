@@ -22,13 +22,18 @@ fi
 mkdir -p "$1"
 out=$(cd "$1" && pwd)
 repo=$(cd "$(dirname "$0")/.." && pwd)
+# The commit's bytes: git archive writes text as the checkout would, so with Windows' core.autocrlf a text's lines end
+# in CR LF, and the texts would not be the commit's.
+archive() {
+    git -C "$repo" -c core.autocrlf=false -c core.eol=lf archive "$@"
+}
 
 # licenses_into DIRECTORY: DIRECTORY/LICENSES, from both directories of the commit; a name in both is refused.
 licenses_into() {
     local into=$1 own
     own=$(mktemp -d)
-    git -C "$repo" archive --format=tar HEAD LICENSES | tar -x -C "$into"
-    git -C "$repo" archive --format=tar HEAD release/licenses | tar -x -C "$own"
+    archive --format=tar HEAD LICENSES | tar -x -C "$into"
+    archive --format=tar HEAD release/licenses | tar -x -C "$own"
     for file in "$own"/release/licenses/*; do
         if [ -e "$into/LICENSES/$(basename "$file")" ]; then
             echo "release/license-files: $(basename "$file") is in both LICENSES/ and release/licenses/" >&2
@@ -53,7 +58,7 @@ if [ "$bare" = yes ]; then
 fi
 
 # From the commit, not the working tree: what is published is what the release's commit says.
-git -C "$repo" archive --format=tar HEAD LICENSE NOTICE | tar -x -m -C "$out" --no-same-owner
+archive --format=tar HEAD LICENSE NOTICE | tar -x -m -C "$out" --no-same-owner
 licenses_into "$out"
 if [ "$module" = yes ]; then
     mkdir -p "$out/c" "$out/zig"

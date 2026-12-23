@@ -8,6 +8,10 @@ fn vx(words: &[&str]) -> Output {
         .env_remove("VIRTAX_API")
         .env_remove("VIRTAX_API_KEY")
         .env("HOME", std::env::temp_dir().join("vx-cluster-tests"))
+        .env(
+            "LOCALAPPDATA",
+            std::env::temp_dir().join("vx-cluster-tests"),
+        )
         .env_remove("XDG_CONFIG_HOME")
         .output()
         .expect("vx runs")
@@ -174,6 +178,7 @@ async fn an_answer_into_a_closed_pipe_ends_quietly() {
     assert!(output.stderr.is_empty(), "{}", text(&output.stderr));
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn leader_goes_on_until_interrupted() {
     use tokio::io::AsyncBufReadExt;
