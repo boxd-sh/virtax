@@ -179,6 +179,8 @@ pub fn configured(view: View, ranges: &[RangeConfig]) -> View {
     View { ranges, ..view }
 }
 
+/// The view of the state this node holds, made again each time the state
+/// moves on, a move made while the first view is being made included.
 pub fn learn(
     repository: Arc<Repository>,
     kek: Option<SecretKey>,
@@ -186,13 +188,14 @@ pub fn learn(
     stop: CancellationToken,
 ) -> Learned {
     let mut made = Made::default();
+    let moves = repository.moves();
     let (send, learned) = watch::channel(Arc::new(current(
         &repository,
         kek.as_ref(),
         &ranges,
         &mut made,
     )));
-    let Some(mut moves) = repository.moves() else {
+    let Some(mut moves) = moves else {
         return learned;
     };
     tokio::spawn(async move {
