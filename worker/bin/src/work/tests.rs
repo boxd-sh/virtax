@@ -2014,6 +2014,9 @@ struct Here {
     /// says it: a freeze ordered only if written leaves the others as they
     /// are, frozen layers or none.
     written: BTreeSet<String>,
+    /// A storage server of a build before rules 10: it does not read a
+    /// freeze's if_written, and freezes whatever was written.
+    freezes_whatever: bool,
     /// The Unchain orders come: volume, and the layers named.
     unchained: Vec<(String, Vec<String>)>,
     /// Says it takes LetGo.
@@ -2542,6 +2545,7 @@ impl FakeStorage {
             }
             O::Freeze(freeze)
                 if freeze.if_written
+                    && !self.here.lock().unwrap().freezes_whatever
                     && !self.here.lock().unwrap().written.contains(&freeze.volume) =>
             {
                 let live = self

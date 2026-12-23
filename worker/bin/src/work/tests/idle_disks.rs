@@ -294,3 +294,46 @@ async fn a_layer_the_record_took_out_before_this_worker_started_is_unchained_at_
         bench.end().await;
     }
 }
+
+/// A worker at the tenth rules whose storage server is of a build before
+/// them, which reads no freeze's if_written, freezes the idle disk at each
+/// capture as before them: the server answers frozen, the point names the
+/// layer frozen as its disk's top, and nothing is refused. Once the server is
+/// of this build, the idle disk is frozen no more.
+#[tokio::test]
+async fn at_the_tenth_rules_a_storage_server_of_an_older_build_freezes_as_before_and_nothing_is_refused()
+ {
+    let bench = Bench::new().await;
+    bench.local.at_the_tenth_rules();
+    create_with_idle_disk(&bench, "m-old", "10.64.0.6").await;
+    bench.here.lock().unwrap().freezes_whatever = true;
+    let data = frozen(&bench, "m-old.data");
+    for round in 0..3 {
+        captured(&bench, "m-old", &format!("p-old-{round}")).await;
+    }
+    assert_eq!(
+        frozen(&bench, "m-old.data"),
+        data + 3,
+        "an older server freezes the idle disk at each capture"
+    );
+    let newest = &bench.local.state().points[&PointId::from("p-old-2")];
+    for disk in &newest.disks {
+        let source = format!("m-old.{}", disk.name);
+        assert_eq!(
+            chain(&bench, disk.volume.0.as_str()),
+            chain(&bench, &source),
+            "the newest point's disk {} names its disk's chain, the layer just frozen at its top",
+            disk.name
+        );
+    }
+    bench.here.lock().unwrap().freezes_whatever = false;
+    for round in 3..6 {
+        captured(&bench, "m-old", &format!("p-old-{round}")).await;
+    }
+    assert_eq!(
+        frozen(&bench, "m-old.data"),
+        data + 3,
+        "a server of this build leaves the idle disk as it is"
+    );
+    bench.end().await;
+}

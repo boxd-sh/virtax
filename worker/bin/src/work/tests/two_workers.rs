@@ -1606,3 +1606,64 @@ fn the_bench_s_view_forwards_every_method_of_the_cluster() {
         "the bench's view does not forward {missing:?}"
     );
 }
+
+/// From the tenth rules, with real storage servers and the cluster's own
+/// record: a running machine's disk made "empty" is made over a base that
+/// holds something (a made disk is formatted), so no storage server says it
+/// holds nothing, and the record keeps it in the chain while the guest writes
+/// and the machine moves to the other worker and back; every read is the
+/// same, and the record holds what the pool does after every step.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "runs once virtax_cluster::APPLIES reaches 10: rules 10's last pull request takes this out"]
+async fn from_the_tenth_rules_a_running_disk_keeps_a_base_that_holds_something_as_it_moves() {
+    let bench = Bench::up(10, None).await;
+    assert!(
+        virtax_cluster::rules_of(&bench.agreed()) >= 10,
+        "the bench starts at the tenth rules"
+    );
+    let machine = "mch-e";
+    let disk = format!("dsk-{machine}");
+    let base = format!("{disk}-base");
+    bench.machine(machine, "worker-0").await;
+    assert!(
+        bench.layers_of(&disk).contains(&base),
+        "{:?}",
+        bench.layers_of(&disk)
+    );
+    let serves = bench.serves();
+    let writing = Writing::start(machine, &disk, &serves);
+    bench.ok("the first writes", writing.until_written(LEG).await);
+    bench.ok("the first read back", writing.read_back().await);
+    bench.check("the first writes", &[]);
+    let mut on = "worker-0";
+    for n in 0..2 {
+        let to = if on == "worker-0" {
+            "worker-1"
+        } else {
+            "worker-0"
+        };
+        if let Err(why) = bench.move_to(machine, to).await {
+            bench.fail(&format!("move {n} to {to} is refused: {why}"));
+        }
+        bench.until_on(machine, to, model::Phase::Running).await;
+        on = to;
+        let step = format!("move {n} to {to} at the tenth rules");
+        bench.check(&step, &[&disk]);
+        bench.ok(
+            &format!("the writes after {step}"),
+            writing.until_written(LEG).await,
+        );
+        bench.ok(
+            &format!("the read back after {step}"),
+            writing.read_back().await,
+        );
+        assert!(
+            bench.layers_of(&disk).contains(&base),
+            "a base that holds something stays in the chain after {step}: {:?}",
+            bench.layers_of(&disk)
+        );
+    }
+    let said = writing.end();
+    tracing::info!(sessions = ?said.sessions, answered = said.answered, "the writes at the tenth rules are done");
+    bench.down().await;
+}
