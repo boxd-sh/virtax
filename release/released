@@ -29,11 +29,13 @@ for pattern in \
     virtax-install-darwin-arm64 \
     virtax-install-linux-aarch64 \
     virtax-install-linux-x86_64 \
+    virtax-install-windows-x86_64.exe \
     virtax-server-linux-aarch64.tar.gz \
     virtax-server-linux-x86_64.tar.gz \
     vx-darwin-arm64.tar.gz \
     vx-linux-aarch64.tar.gz \
-    vx-linux-x86_64.tar.gz; do
+    vx-linux-x86_64.tar.gz \
+    vx-windows-x86_64.zip; do
     # Word splitting and globbing on purpose: the pattern is matched against the directory.
     # shellcheck disable=SC2206
     found=($pattern)
