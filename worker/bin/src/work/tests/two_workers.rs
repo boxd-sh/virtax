@@ -1614,7 +1614,6 @@ fn the_bench_s_view_forwards_every_method_of_the_cluster() {
 /// and the machine moves to the other worker and back; every read is the
 /// same, and the record holds what the pool does after every step.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "runs once virtax_cluster::APPLIES reaches 10: rules 10's last pull request takes this out"]
 async fn from_the_tenth_rules_a_running_disk_keeps_a_base_that_holds_something_as_it_moves() {
     let bench = Bench::up(10, None).await;
     assert!(
