@@ -67,11 +67,13 @@ while ($true) {
     }
 }
 
-function Install($version, $into, [switch]$NoArchitecture) {
+function Install($version, $into, [switch]$NoArchitecture, [string]$Temporary) {
     $env:VIRTAX_BASE_URL = $base
     $env:VIRTAX_VERSION = $version
     $env:VIRTAX_INSTALL_DIR = $into
     $architecture = $env:PROCESSOR_ARCHITECTURE, $env:PROCESSOR_ARCHITEW6432
+    $temporaries = $env:TEMP, $env:TMP
+    if ($Temporary) { $env:TEMP = $Temporary; $env:TMP = $Temporary }
     if ($NoArchitecture) { Remove-Item Env:\PROCESSOR_ARCHITECTURE, Env:\PROCESSOR_ARCHITEW6432 -ErrorAction SilentlyContinue }
     # Windows PowerShell 5.1 turns what a program writes to its errors into an error, which Stop would throw.
     $ErrorActionPreference = 'Continue'
@@ -81,6 +83,7 @@ function Install($version, $into, [switch]$NoArchitecture) {
     } finally {
         Remove-Item Env:\VIRTAX_BASE_URL, Env:\VIRTAX_VERSION, Env:\VIRTAX_INSTALL_DIR -ErrorAction SilentlyContinue
         $env:PROCESSOR_ARCHITECTURE, $env:PROCESSOR_ARCHITEW6432 = $architecture
+        $env:TEMP, $env:TMP = $temporaries
     }
 }
 
@@ -132,6 +135,31 @@ try {
     if ($ran.Code -ne 0) { Fault "a shell started without PROCESSOR_ARCHITECTURE was refused: $($ran.Said)" }
     if (-not (Test-Path -LiteralPath (Join-Path $bare 'vx.exe') -PathType Leaf)) { Fault "a shell started without PROCESSOR_ARCHITECTURE left no vx.exe" }
     Remove-Item -LiteralPath $bare -Recurse -Force -ErrorAction SilentlyContinue
+
+    # The last move failing: the vx that was there is put back. The script's scratch is in a directory whose files may
+    # not be deleted, so the new vx.exe cannot be moved out of it, while the old one can still be moved aside.
+    $kept = Join-Path ([IO.Path]::GetTempPath()) ("vx-into-" + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $kept | Out-Null
+    [IO.File]::WriteAllText((Join-Path $kept 'vx.exe'), "the vx that was there`n", $ascii)
+    $stuck = Join-Path ([IO.Path]::GetTempPath()) ("vx-stuck-" + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $stuck | Out-Null
+    $acl = Get-Acl -LiteralPath $stuck
+    $me = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    $denied = New-Object Security.AccessControl.FileSystemAccessRule($me, 'Delete, DeleteSubdirectoriesAndFiles', 'ContainerInherit, ObjectInherit', 'None', 'Deny')
+    $acl.AddAccessRule($denied)
+    Set-Acl -LiteralPath $stuck -AclObject $acl
+    try {
+        $ran = Install $version $kept -Temporary $stuck
+        if ($ran.Code -eq 0) { Fault "an install whose last move cannot be made passed" }
+        if ($ran.Said -notmatch 'the vx that was there is left as it was') { Fault "a failed last move was not said: $($ran.Said)" }
+        $left = Get-Content -Raw -LiteralPath (Join-Path $kept 'vx.exe') -ErrorAction SilentlyContinue
+        if ($left -ne "the vx that was there`n") { Fault "a failed last move did not put the old vx back: $left" }
+        if (Test-Path -LiteralPath (Join-Path $kept 'vx.exe.old')) { Fault "a failed last move left vx.exe.old" }
+    } finally {
+        $acl.RemoveAccessRule($denied) | Out-Null
+        Set-Acl -LiteralPath $stuck -AclObject $acl
+        Remove-Item -LiteralPath $stuck, $kept -Recurse -Force -ErrorAction SilentlyContinue
+    }
 
     # Again, over the vx it put there: the path still names the place once.
     $ran = Install $version ''

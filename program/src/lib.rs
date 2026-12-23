@@ -16,11 +16,15 @@ use virtax_guest_program::{GRACE, within_grace};
 #[cfg(windows)]
 use windows::{GRACE, within_grace};
 
+#[cfg(windows)]
+pub use status::{failure, failure_detail};
 #[cfg(unix)]
 pub use virtax_guest_program::{failure, failure_detail, logs, unix_channel};
 #[cfg(windows)]
-pub use windows::{failure, failure_detail, logs};
+pub use windows::logs;
 
+#[cfg(any(windows, test))]
+mod status;
 #[cfg(windows)]
 mod windows;
 

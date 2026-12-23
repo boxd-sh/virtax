@@ -15,6 +15,10 @@ $DefaultInstallDir = '%LOCALAPPDATA%\Programs\virtax'
 & {
     $ErrorActionPreference = 'Stop'
     $ProgressPreference = 'SilentlyContinue'
+    # PowerShell 7 runs on Linux and macOS too, where install-vx.sh is the script to use.
+    if ($PSVersionTable.PSEdition -eq 'Core' -and -not $IsWindows) {
+        throw "unsupported operating system: $([System.Runtime.InteropServices.RuntimeInformation]::OSDescription) (install-vx.ps1 installs vx on Windows; elsewhere, install-vx.sh does)"
+    }
     # Windows PowerShell 5.1 may offer only older TLS than the bucket takes.
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
@@ -76,7 +80,13 @@ $DefaultInstallDir = '%LOCALAPPDATA%\Programs\virtax'
         Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
         # A vx that is running cannot be written over, but it can be moved aside.
         if (Test-Path -LiteralPath $vx) { Move-Item -LiteralPath $vx -Destination $old -Force }
-        Move-Item -LiteralPath $new -Destination $vx -Force
+        try {
+            Move-Item -LiteralPath $new -Destination $vx -Force
+        } catch {
+            # The vx that was there is put back, so that a failed install leaves the person the program they had.
+            if (Test-Path -LiteralPath $old) { Move-Item -LiteralPath $old -Destination $vx -Force }
+            throw "vx.exe could not be put in ${into}, and the vx that was there is left as it was: $_"
+        }
         Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
     } finally {
         Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue
