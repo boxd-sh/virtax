@@ -144,6 +144,13 @@ pub enum Order {
     /// the layer the cluster freed it of, where no give-back of this worker's
     /// freed it, for the storage server to delete what it wrote for it.
     Delete(Vec<(PoolVolumeName, u64, Option<AnyLayer>)>),
+    /// From the tenth rules: take `layers`, frozen, whole and holding
+    /// nothing, out of the volume's chain here, as the record did. A layer
+    /// the chain no longer names is taken as done.
+    Unchain {
+        volume: VolumeName,
+        layers: Vec<LayerName>,
+    },
 }
 
 impl From<Order> for wire::Ordered {
@@ -249,6 +256,10 @@ fn ordered_wire(order: Order, trace: Option<virtax_program::TraceContext>) -> wi
                 live: live.0,
                 from,
             }),
+            Order::Unchain { volume, layers } => O::Unchain(wire::OrderUnchain {
+                volume: volume.0,
+                layers: layers.into_iter().map(|layer| layer.0).collect(),
+            }),
             Order::Delete(segments) => O::Delete(wire::OrderDelete {
                 segments: segments
                     .into_iter()
@@ -327,9 +338,10 @@ impl TryFrom<wire::Ordered> for Order {
                 volume: let_go.volume.into(),
                 layers: let_go.layers.into_iter().map(LayerName::from).collect(),
             },
-            // Rules 10's unchain: this worker's own order of it is the
-            // worker's builder's to shape; none is read back here yet.
-            O::Unchain(_) => return Err(()),
+            O::Unchain(unchain) => Order::Unchain {
+                volume: unchain.volume.into(),
+                layers: unchain.layers.into_iter().map(LayerName::from).collect(),
+            },
             O::Follow(follow) => Order::Follow {
                 volume: follow.volume.into(),
                 through: None,
@@ -484,6 +496,9 @@ pub struct Heard {
     /// Each volume whose storage server said, to a freeze ordered only if
     /// it was written, that it was not: the live layer that goes on.
     pub unwritten: BTreeMap<VolumeName, LayerName>,
+    /// The layers each volume's storage server said are out of its chain
+    /// here, as the record took them out (from the tenth rules).
+    pub unchained: BTreeMap<VolumeName, BTreeSet<LayerName>>,
     /// The layer each warm volume's writes went to when its storage server
     /// last said it was warm; a freeze since is in `frozen`, which a warm
     /// that names its layer clears, so the storage server's last word wins.
@@ -684,7 +699,8 @@ impl Order {
             | Order::GiveUp(_)
             | Order::LetGo { .. }
             | Order::Follow { .. }
-            | Order::TakeOver { .. } => true,
+            | Order::TakeOver { .. }
+            | Order::Unchain { .. } => true,
             Order::Grow { .. }
             | Order::KnownStore { .. }
             | Order::Forget(_)
@@ -718,6 +734,7 @@ impl Order {
             | Order::Pin { .. }
             | Order::Unpin { .. }
             | Order::KeepLog { .. }
+            | Order::Unchain { .. }
             | Order::Delete(_) => true,
             Order::Freeze { .. }
             | Order::Save(_)
@@ -1225,6 +1242,7 @@ impl Link {
             | Order::Unpin { .. }
             | Order::Local
             | Order::KeepLog { .. }
+            | Order::Unchain { .. }
             | Order::Delete(_) => {}
         }
         match &order {
@@ -1856,6 +1874,18 @@ async fn hear<C: Cluster>(
                     );
                     heard.change(|heard| {
                         heard.frozen.insert(volume, live);
+                    });
+                }
+                T::Unchained(unchained) => {
+                    let volume = VolumeName::from(unchained.volume);
+                    let layers: BTreeSet<LayerName> =
+                        unchained.layers.into_iter().map(LayerName::from).collect();
+                    tracing::info!(%volume, ?layers, "told unchained: the empty layers are out of the volume's chain here");
+                    heard.answered(|order| {
+                        matches!(order, Order::Unchain { volume: ordered, layers: asked } if *ordered == volume && asked.iter().all(|layer| layers.contains(layer)))
+                    });
+                    heard.change(|heard| {
+                        heard.unchained.entry(volume).or_default().extend(layers);
                     });
                 }
                 T::Unwritten(unwritten) => {
