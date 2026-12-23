@@ -374,7 +374,7 @@ impl Image {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Wanted {
     Empty { size: u64 },
@@ -382,12 +382,44 @@ pub enum Wanted {
     Url { url: String },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// A URL said without its query, which may carry a secret.
+impl std::fmt::Debug for Wanted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty { size } => f.debug_struct("Empty").field("size", size).finish(),
+            Self::Image(image) => f.debug_tuple("Image").field(image).finish(),
+            Self::Url { url } => f
+                .debug_struct("Url")
+                .field("url", &virtax_images::shown_url(url))
+                .finish(),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Source {
     Empty { size: u64 },
     Image { image: Image, digest: ImageDigest },
     Url { url: String },
+}
+
+/// A URL said without its query, which may carry a secret.
+impl std::fmt::Debug for Source {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty { size } => f.debug_struct("Empty").field("size", size).finish(),
+            Self::Image { image, digest } => f
+                .debug_struct("Image")
+                .field("image", image)
+                .field("digest", digest)
+                .finish(),
+            Self::Url { url } => f
+                .debug_struct("Url")
+                .field("url", &virtax_images::shown_url(url))
+                .finish(),
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

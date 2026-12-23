@@ -168,6 +168,10 @@ pub struct Converted {
 pub enum ImageError {
     #[error("no such image: {image}: {reason}")]
     NoSuchImage { image: ImageName, reason: String },
+    /// The registry answered what may change when asked again: too many
+    /// requests, an error of its own, a timeout, a cut connection.
+    #[error("the registry of {image} answered: {reason}")]
+    Busy { image: ImageName, reason: String },
     #[error("the sink refused a write")]
     Sink(#[source] io::Error),
 }
@@ -176,6 +180,9 @@ pub enum ImageError {
 pub enum UrlError {
     #[error("{url} could not be read: {reason}")]
     Unreadable { url: String, reason: String },
+    /// The server answered what may change when asked again.
+    #[error("{url} is not served now: {reason}")]
+    Busy { url: String, reason: String },
     #[error("the sink refused a write")]
     Sink(#[source] io::Error),
 }
@@ -326,6 +333,10 @@ pub fn resolve_for(
             image: image.clone(),
             reason,
         }),
+        go::Resolved::Busy(reason) => Err(ImageError::Busy {
+            image: image.clone(),
+            reason,
+        }),
     }
 }
 
@@ -381,6 +392,10 @@ pub fn convert_for(
             })
         }
         go::Outcome::Unusable(reason) => Err(no_such(reason)),
+        go::Outcome::Busy(reason) => Err(ImageError::Busy {
+            image: image.clone(),
+            reason,
+        }),
         go::Outcome::Refused(error) => Err(ImageError::Sink(error)),
     }
 }
@@ -389,19 +404,65 @@ pub fn convert_for(
 pub fn empty(sink: &mut dyn Sink) -> Result<Written, EmptyError> {
     match go::empty(sink) {
         go::Outcome::Done { bytes, .. } => Ok(Written { bytes }),
-        go::Outcome::Unusable(reason) => Err(EmptyError::Unwritten { reason }),
+        go::Outcome::Unusable(reason) | go::Outcome::Busy(reason) => {
+            Err(EmptyError::Unwritten { reason })
+        }
         go::Outcome::Refused(error) => Err(EmptyError::Sink(error)),
     }
+}
+
+/// What a disk that waits on a busy registry or server says beside its
+/// answer: how many times it was asked, since when, and when it is asked
+/// next, as "asked 3 times since 14:02 UTC, again in 4s".
+pub fn asked_again(times: u32, since: std::time::SystemTime, pause: std::time::Duration) -> String {
+    let of_day = since
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs() % 86_400);
+    let times = match times {
+        1 => String::from("once"),
+        times => format!("{times} times"),
+    };
+    let next = match pause.as_secs() {
+        0 => format!("{}ms", pause.as_millis()),
+        seconds if seconds % 60 == 0 => format!("{}m", seconds / 60),
+        seconds => format!("{seconds}s"),
+    };
+    format!(
+        "asked {times} since {:02}:{:02} UTC, again in {next}",
+        of_day / 3600,
+        of_day % 3600 / 60
+    )
+}
+
+/// `url` as reasons and logs say it: its scheme, host and path, without its
+/// user, query or fragment, which may carry a secret (a presigned URL's
+/// signature).
+pub fn shown_url(url: &str) -> String {
+    let url = url.split(['?', '#']).next().unwrap_or_default();
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return String::from("the URL");
+    };
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    format!("{scheme}://{host}{path}")
 }
 
 /// Writes, byte for byte, what `url` serves with status 200, and returns how
 /// many bytes there were: a URL is fetched from a public address only.
 pub fn from_url(url: &str, public: &Public, sink: &mut dyn Sink) -> Result<u64, UrlError> {
+    let shown = shown_url(url);
+    let unnamed = |reason: String| reason.replace(url, &shown);
     match go::from_url(url, &public.told_for_a_url(), sink) {
         go::Outcome::Done { bytes, .. } => Ok(bytes),
         go::Outcome::Unusable(reason) => Err(UrlError::Unreadable {
-            url: url.to_owned(),
-            reason,
+            reason: unnamed(reason),
+            url: shown,
+        }),
+        go::Outcome::Busy(reason) => Err(UrlError::Busy {
+            reason: unnamed(reason),
+            url: shown,
         }),
         go::Outcome::Refused(error) => Err(UrlError::Sink(error)),
     }
