@@ -1,0 +1,93 @@
+#!/bin/bash
+# Tests what worker/try/nightly/swap's cell b reads of the move back from its source's log, on this computer: a
+# stand-in ssh runs the stage's own command on a log written here, as a real worker's is (its colours included). The
+# move's first round is far ahead of its last: more than 200 other lines naming the machine come between, as when
+# rounds are sent again on fresh connections. Checked: every round and the last are counted (the bytes, and no
+# round missing), the hold is read; and a read that loses the first round is seen to lack it, so that its bytes are
+# not given as the move's.
+#
+#   worker/try/nightly/swap-test
+set -uo pipefail
+stage=$(cd "$(dirname "$0")" && pwd)
+here=$(mktemp -d)
+trap '[ -n "${KEEP:-}" ] || rm -rf "$here"' EXIT
+
+mkdir -p "$here/bin"
+cat >"$here/bin/ssh" <<'SSH'
+#!/bin/bash
+for command; do :; done
+exec bash -c "$command"
+SSH
+cat >"$here/bin/sudo" <<'SUDO'
+#!/bin/bash
+[ "$1" = -n ] && shift
+exec "$@"
+SUDO
+chmod +x "$here/bin/ssh" "$here/bin/sudo"
+
+PATH="$here/bin:$PATH" python3 - "$stage" "$here" <<'PY'
+import importlib.machinery
+import importlib.util
+import sys
+
+stage, here = sys.argv[1], sys.argv[2]
+loader = importlib.machinery.SourceFileLoader("swap", f"{stage}/swap")
+spec = importlib.util.spec_from_loader("swap", loader)
+swap = importlib.util.module_from_spec(spec)
+loader.exec_module(swap)
+nightly = swap.nightly
+nightly.SSH = ["ssh"]
+
+machine = "mch_aa0a521adf717775641a"
+E = "\x1b[2m", "\x1b[0m"
+
+
+def line(at, said, **fields):
+    named = " ".join(f"\x1b[3m{name}\x1b[0m\x1b[2m=\x1b[0m{value}" for name, value in fields.items())
+    return (f"{E[0]}2026-12-23T04:35:{at:09.6f}Z{E[1]} \x1b[32m INFO\x1b[0m virtax_worker::work: {said} "
+            f"id={machine} {named}\n")
+
+
+sent = [13976862720, 3578019840, 1298956288, 960229376, 857600000, 629862400, 1309241344, 633344000, 585474048,
+        384159744, 514482176, 208879616, 157208576, 58617856, 33013760]
+log = [line(9.0, "a line of another machine").replace(machine, "mch_other")]
+log.append(line(10.0, swap.ROUND, to="worker-1", round=0, sent_bytes=sent[0], mb_per_s='"2149"'))
+for step in range(230):
+    log.append(line(11 + step / 100, "a step of a round lasts: call 0 waits for the other worker to take a chunk",
+                    round=3))
+for number, count in enumerate(sent[1:], start=1):
+    log.append(line(14 + number / 10, swap.ROUND, to="worker-1", round=number, sent_bytes=count,
+                    mb_per_s='"1200"'))
+log.append(line(33.629730, "the last of the machine is on the other worker", last_bytes=17645568))
+log.append(line(33.693208, nightly.SWITCH, last_bytes=17645568, held_us=72437, still_us=72330))
+path = f"{here}/worker.log"
+with open(path, "w") as out:
+    out.write("before the move\n")
+    out.writelines(log)
+
+bad = 0
+
+
+def check(what, ok, said=""):
+    global bad
+    print(f"{'ok' if ok else 'FAILED'}: {what}{'' if ok else f' ({said})'}")
+    bad += 0 if ok else 1
+
+
+since = len("before the move\n")
+lines = nightly.log_lines("worker-0", path, since, machine,
+                          holding=(swap.ROUND, nightly.SWITCH, swap.STALLED))
+counted, rates, missing = swap.sent_by(lines)
+check("every round and the last are counted", counted == sum(sent) + 17645568, counted)
+check("no round is missing", missing == [], missing)
+check("each round's rate is read", len(rates) == len(sent), rates)
+switched = [found for found in lines if nightly.SWITCH in found]
+check("the hold is read", switched and swap.nightly_field(switched[-1], "held_us") == "72437", switched)
+check("no other machine's line is read", not any("mch_other" in found for found in lines))
+
+unnarrowed = nightly.log_lines("worker-0", path, since, machine)
+lost, _, lacking = swap.sent_by(unnarrowed)
+check("a read of the last 200 lines naming the machine loses round 0", lacking == [0], lacking)
+check("and what it counts is less than half the move", lost < counted / 2, lost)
+sys.exit(1 if bad else 0)
+PY

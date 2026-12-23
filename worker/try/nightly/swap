@@ -49,6 +49,8 @@ MIB = 1 << 20
 OVER = 8 * MIB
 MARGIN = 512 * MIB
 WAIT = 300
+ROUND = "a round of the move went straight to the other worker"
+STALLED = "a round of the move stalled"
 
 
 def look(worker, what="held"):
@@ -239,16 +241,12 @@ class Swap:
         stop.set()
         sampler.join()
         on, phase = self.where(moving)
-        lines = nightly.log_lines(self.other, log, since, moving) if log and since is not None else []
-        rounds = [line for line in lines if "a round of the move went straight to the other worker" in line]
-        rates = [float(nightly_field(line, "mb_per_s")) for line in rounds
-                 if (nightly_field(line, "mb_per_s") or "").replace(".", "").isdigit()]
-        switched = [line for line in lines if "the move's switch, step by step" in line]
+        lines = (nightly.log_lines(self.other, log, since, moving, holding=(ROUND, nightly.SWITCH, STALLED))
+                 if log and since is not None else [])
+        sent, rates, missing = sent_by(lines)
+        switched = [line for line in lines if nightly.SWITCH in line]
         held_us = nightly_field(switched[-1], "held_us") if switched else None
-        counts = [nightly_field(line, "sent_bytes") for line in rounds]
-        counts.append(nightly_field(switched[-1], "last_bytes") if switched else None)
-        sent = sum(int(count) for count in counts if count and count.isdigit())
-        stalled = any("a round of the move stalled" in line for line in lines)
+        stalled = any(STALLED in line for line in lines)
         over = [n for n in samples if n > self.keep + OVER]
         bad = []
         if on != self.worker or phase != "running":
@@ -261,6 +259,9 @@ class Swap:
             bad.append(f"{len(over)} samples over keep + 8 MiB (most {max(over)})")
         if stalled:
             bad.append("a round stalled")
+        if missing:
+            bad.append(f"the source's log read lacks rounds {' '.join(map(str, missing))}: "
+                       "the bytes sent are not known")
         s.check("cell b: a move back onto the worker at keep", not bad,
                 f"moved back in {seconds:.1f} s, {sent / MIB:.0f} MiB sent, rounds "
                 f"{' '.join(f'{r:.0f}' for r in rates) or '-'} MB/s, held "
@@ -268,7 +269,7 @@ class Swap:
                 f"in_memory {max(samples) / GIB if samples else 0:.2f} GiB{'; ' if bad else ''}{'; '.join(bad)}")
         if ok and seconds > 0:
             s.figure("move_back_s", seconds, "s", "lower")
-            if switched and sent:
+            if switched and sent and not missing:
                 s.figure("move_back_mib_s", sent / MIB / seconds, "MiB/s", "higher")
         if held_us and held_us.isdigit():
             s.figure("held_ms_at_keep", int(held_us) / 1000, "ms", "lower")
@@ -402,6 +403,21 @@ def beside_the_run(stage, worker, mine, before):
     stage.check("nothing of a machine beside the run was put away", not grew,
                 "; ".join(f"{m}: away {before.get(m, 0) / GIB:.2f} GiB before, {after.get(m, 0) / GIB:.2f} after"
                           for m in others) or f"no other machine on {worker}")
+
+
+def sent_by(lines):
+    """What a move's source says in LINES of its log: (the bytes its rounds and its last sent, each round's MB/s, the
+    rounds from 0 to the last one it names that it does not name)."""
+    rounds = [line for line in lines if ROUND in line]
+    rates = [float(nightly_field(line, "mb_per_s")) for line in rounds
+             if (nightly_field(line, "mb_per_s") or "").replace(".", "").isdigit()]
+    switched = [line for line in lines if nightly.SWITCH in line]
+    counts = [nightly_field(line, "sent_bytes") for line in rounds]
+    counts.append(nightly_field(switched[-1], "last_bytes") if switched else None)
+    sent = sum(int(count) for count in counts if count and count.isdigit())
+    named = {int(number) for number in (nightly_field(line, "round") for line in rounds) if number and number.isdigit()}
+    missing = sorted(set(range(max(named) + 1)) - named) if named else []
+    return sent, rates, missing
 
 
 def nightly_field(line, name):

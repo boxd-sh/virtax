@@ -383,10 +383,14 @@ def log_size(worker, path):
     return int(out.strip()) if status == 0 and out.strip().isdigit() else None
 
 
-def log_lines(worker, path, since_byte, needle, most=8 << 20):
-    """The lines holding NEEDLE that WORKER's log gained from byte SINCE_BYTE on, reading at most MOST bytes."""
+def log_lines(worker, path, since_byte, needle, most=8 << 20, holding=()):
+    """The lines holding NEEDLE that WORKER's log gained from byte SINCE_BYTE on, reading at most MOST bytes; the
+    last 200 of them. With HOLDING, only those of them that also hold one of its phrases, so that a caller counting
+    certain lines gets all of them however many other lines name NEEDLE."""
+    narrowed = "".join(f" -e {shlex.quote(phrase)}" for phrase in holding)
     command = (f"sudo -n tail -c +{since_byte + 1} {shlex.quote(path)} | head -c {most} | "
-               f"grep -a -F {shlex.quote(needle)} | sed -E 's/\\x1b\\[[0-9;]*m//g' | tail -n 200")
+               f"grep -a -F {shlex.quote(needle)} | sed -E 's/\\x1b\\[[0-9;]*m//g'"
+               f"{f' | grep -a -F{narrowed}' if holding else ''} | tail -n 200")
     status, out, _ = ssh(worker, command, timeout=60)
     return out.splitlines() if status in (0, 1) else []
 
