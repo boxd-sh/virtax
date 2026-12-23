@@ -23,7 +23,11 @@ $DefaultInstallDir = '%LOCALAPPDATA%\Programs\virtax'
     $base = $base.TrimEnd('/')
     $into = if ($env:VIRTAX_INSTALL_DIR) { $env:VIRTAX_INSTALL_DIR } else { [Environment]::ExpandEnvironmentVariables($DefaultInstallDir) }
 
-    $arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+    # A process may be started without PROCESSOR_ARCHITECTURE (Windows PowerShell 5.1 started from PowerShell 7 can
+    # be): .NET's own word for the system's architecture is asked then.
+    $arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 }
+    elseif ($env:PROCESSOR_ARCHITECTURE) { $env:PROCESSOR_ARCHITECTURE }
+    else { "$([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture)".ToUpperInvariant() -replace '^X64$', 'AMD64' }
     if ($arch -ne 'AMD64') { throw "unsupported architecture: $arch (vx is built for Windows on x86-64)" }
     $archive = 'vx-windows-x86_64.zip'
 

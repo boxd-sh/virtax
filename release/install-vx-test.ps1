@@ -67,10 +67,12 @@ while ($true) {
     }
 }
 
-function Install($version, $into) {
+function Install($version, $into, [switch]$NoArchitecture) {
     $env:VIRTAX_BASE_URL = $base
     $env:VIRTAX_VERSION = $version
     $env:VIRTAX_INSTALL_DIR = $into
+    $architecture = $env:PROCESSOR_ARCHITECTURE, $env:PROCESSOR_ARCHITEW6432
+    if ($NoArchitecture) { Remove-Item Env:\PROCESSOR_ARCHITECTURE, Env:\PROCESSOR_ARCHITEW6432 -ErrorAction SilentlyContinue }
     # Windows PowerShell 5.1 turns what a program writes to its errors into an error, which Stop would throw.
     $ErrorActionPreference = 'Continue'
     try {
@@ -78,6 +80,7 @@ function Install($version, $into) {
         [pscustomobject]@{ Code = $LASTEXITCODE; Said = $said }
     } finally {
         Remove-Item Env:\VIRTAX_BASE_URL, Env:\VIRTAX_VERSION, Env:\VIRTAX_INSTALL_DIR -ErrorAction SilentlyContinue
+        $env:PROCESSOR_ARCHITECTURE, $env:PROCESSOR_ARCHITEW6432 = $architecture
     }
 }
 
@@ -121,6 +124,14 @@ try {
     if ($LASTEXITCODE -ne 0) { Fault "vx.exe did not start: $started" }
     Write-Host "vx.exe version: $started"
     if ((Get-Scratch).Count -ne $scratchBefore) { Fault "a good install left its scratch" }
+
+    # A shell started without PROCESSOR_ARCHITECTURE, as Windows PowerShell 5.1 started from PowerShell 7 can be: .NET
+    # says the system's architecture.
+    $bare = Join-Path ([IO.Path]::GetTempPath()) ("vx-into-" + [Guid]::NewGuid().ToString('N'))
+    $ran = Install $version $bare -NoArchitecture
+    if ($ran.Code -ne 0) { Fault "a shell started without PROCESSOR_ARCHITECTURE was refused: $($ran.Said)" }
+    if (-not (Test-Path -LiteralPath (Join-Path $bare 'vx.exe') -PathType Leaf)) { Fault "a shell started without PROCESSOR_ARCHITECTURE left no vx.exe" }
+    Remove-Item -LiteralPath $bare -Recurse -Force -ErrorAction SilentlyContinue
 
     # Again, over the vx it put there: the path still names the place once.
     $ran = Install $version ''
