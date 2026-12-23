@@ -360,7 +360,8 @@ fn pinned_memory_dir(place: &Place, node: &str) -> std::path::PathBuf {
 
 /// A pinned layer of memory that this worker is told to forget, as a merge of
 /// the layers of a machine's memory has it forget those it merged away, keeps
-/// its pin's copy here: a start from the pinned point is still brought from
+/// its pin's copy here: the pin stays whole here, nothing of it is fetched
+/// from the pool again, and a start from the pinned point is brought from
 /// this worker, with the pool gone.
 #[test]
 fn a_pinned_layer_of_memory_told_forgotten_keeps_its_copy_here() {
@@ -372,9 +373,22 @@ fn a_pinned_layer_of_memory_told_forgotten_keeps_its_copy_here() {
     until("the pinned layer of memory is told whole", || {
         pinned(&place, &pinned_memory()).last() == Some(&(true, 0))
     });
+    let reads = pool.reads.load(Ordering::SeqCst);
     engine
         .forget(&[LocalLayer::Memory(memory_layer())])
         .expect("forgotten");
+    // Past the time the pinner looks again at a pin.
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    assert_eq!(
+        pinned(&place, &pinned_memory()).last(),
+        Some(&(true, 0)),
+        "the pin is still whole here"
+    );
+    assert_eq!(
+        pool.reads.load(Ordering::SeqCst),
+        reads,
+        "nothing of it is fetched from the pool again"
+    );
     assert!(
         on_disk(&pinned_memory_dir(&place, "worker-1")) >= MEMORY,
         "the pin's copy stays"

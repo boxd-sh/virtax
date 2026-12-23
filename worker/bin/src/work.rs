@@ -242,9 +242,10 @@ const MERGE_AGAIN: Duration = Duration::from_secs(60);
 /// that is whole in the pool and that no other machine, nor a point of
 /// another machine, has, up while the next one is so too; nothing when no
 /// two such lie one on the other. A point of the machine's own holds its
-/// layers back only while the region has at most half of [`MOST_LAYERS`]:
-/// past that they are merged too, and the point goes on naming the layers
-/// it had, which stay in the pool while it names them.
+/// layers back only while the region, its own layer counted, has at most
+/// half of [`MOST_LAYERS`], that is while `under` has fewer: past that they
+/// are merged too, and the point goes on naming the layers it had, which
+/// stay in the pool while it names them.
 fn mergeable(state: &State, id: &MachineId, under: &[MemoryLayerName]) -> Vec<MemoryLayerName> {
     let own_points_hold = under.len() < MOST_LAYERS / 2;
     let elsewhere: BTreeSet<&MemoryLayerName> = state
