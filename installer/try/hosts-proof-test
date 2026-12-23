@@ -271,7 +271,7 @@ check "each has its own vx and virtax-install" "for d in '$here'/twice/*; do [ -
 # A fetch or an unpack that fails says which, in curl's or tar's own words.
 sed "s|^PROOF_RELEASE=.*|PROOF_RELEASE=http://127.0.0.1:9/releases/0.0.0-none|; s|^PROOF_DIR=.*|PROOF_DIR=$here/failing|" "$here/proof.env" >"$here/unreached.env"
 "$tool" single "$here/unreached.env" --dry-run >"$here/unreached.out" 2>&1
-check "a fetch that fails says which file and curl's words" "grep -q '^hosts-proof: fetching http://127.0.0.1:9/releases/0.0.0-none/virtax-install-linux-$(uname -m) failed: curl: (7) ' '$here/unreached.out' && ! grep -q 'has no' '$here/unreached.out'"
+check "a fetch that fails says which file and curl's words" "grep -q '^hosts-proof: fetching http://127.0.0.1:9/releases/0.0.0-none/virtax-install-linux-$(uname -m) to .*/bin/virtax-install failed: curl: (7) ' '$here/unreached.out' && ! grep -q 'has no' '$here/unreached.out'"
 mkdir -p "$here/bad-release"
 cp "$PROOF_RELEASE/manifest.json" "$PROOF_RELEASE/virtax-install-linux-$(uname -m)" "$here/bad-release/"
 echo "not an archive" >"$here/bad-release/vx-linux-$(uname -m).tar.gz"

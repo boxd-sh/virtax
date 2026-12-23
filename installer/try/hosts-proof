@@ -192,7 +192,7 @@ vx=$run/bin/vx
 fetch() {
     local url=$1 to=$2
     curl -fsSL -o "$to" "$url" 2>"$run/fetch.err" ||
-        { echo "hosts-proof: fetching $url failed: $(tr '\n' ' ' <"$run/fetch.err")" >&2; exit 2; }
+        { echo "hosts-proof: fetching $url to $to failed: $(tr '\n' ' ' <"$run/fetch.err")" >&2; exit 2; }
 }
 unpack_vx() {
     tar -xzf "$1" -C "$run/bin" vx 2>"$run/fetch.err" ||
