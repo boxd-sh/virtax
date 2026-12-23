@@ -42,6 +42,7 @@ pub type Ran = Result<u8, Failure>;
 #[derive(Parser)]
 #[command(
     name = "vx",
+    bin_name = "vx",
     about = "Use a virtax cluster's control API",
     disable_help_flag = true,
     disable_help_subcommand = true,
