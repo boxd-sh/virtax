@@ -206,3 +206,23 @@ async fn what_is_still_being_deleted_is_seen_untaken_and_taken_once() {
     assert_eq!(heard.take_deleting(), vec![place]);
     assert_eq!(heard.deleting_untaken(), Vec::new());
 }
+
+/// The tenth rules' orders go to the storage server and come back as they
+/// were: a freeze only if written, and the taking out of empty layers.
+#[test]
+fn a_freeze_only_if_written_and_an_unchain_cross_the_link_as_they_are() {
+    for order in [
+        Order::Freeze {
+            volume: VolumeName::from("dsk_a"),
+            live: LayerName::from("dsk_a-2"),
+            if_written: true,
+        },
+        Order::Unchain {
+            volume: VolumeName::from("dsk_a"),
+            layers: vec![LayerName::from("dsk_a-0"), LayerName::from("dsk_a-1")],
+        },
+    ] {
+        let wire = wire::Ordered::from(order.clone());
+        assert_eq!(Order::try_from(wire).ok(), Some(order));
+    }
+}
