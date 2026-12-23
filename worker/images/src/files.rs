@@ -73,7 +73,7 @@ pub fn unpack_for(
         &mut tar,
     ) {
         go::Outcome::Done { text, .. } => text,
-        go::Outcome::Unusable(reason) => {
+        go::Outcome::Unusable(reason) | go::Outcome::Busy(reason) => {
             return Err(UnpackError::NoSuchImage {
                 image: image.clone(),
                 reason,
