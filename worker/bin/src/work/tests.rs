@@ -8498,10 +8498,11 @@ async fn a_registry_that_answers_too_many_requests_is_asked_again_and_the_disk_s
         })
         .collect();
     assert_eq!(whys.len(), 3, "{registered:?}");
-    for why in &whys[..2] {
+    for (why, times, next) in [(&whys[0], "once", "50ms"), (&whys[1], "2 times", "100ms")] {
         let why = why.as_deref().expect("the disk says why it waits");
         assert!(
-            why.contains("the registry of registry.test/alpine:latest answered: the server answered 429 Too Many Requests; asked again in"),
+            why.starts_with("the registry of registry.test/alpine:latest answered: the server answered 429 Too Many Requests; asked ")
+                && says_asked(why, times, next),
             "{why}"
         );
     }
@@ -8543,4 +8544,92 @@ async fn a_registry_without_the_tag_fails_the_disk_at_once_in_its_words() {
         ),
         "{registered:?}"
     );
+}
+
+/// Whether `why` ends as a disk that waits says it: "; asked {times} since
+/// HH:MM UTC, again in {next}".
+fn says_asked(why: &str, times: &str, next: &str) -> bool {
+    let Some((_, after)) = why.rsplit_once(&format!("; asked {times} since ")) else {
+        return false;
+    };
+    let Some(clock) = after.strip_suffix(&format!(" UTC, again in {next}")) else {
+        return false;
+    };
+    let bytes = clock.as_bytes();
+    bytes.len() == 5
+        && bytes[2] == b':'
+        && [0, 1, 3, 4].iter().all(|at| bytes[*at].is_ascii_digit())
+}
+
+#[tokio::test]
+async fn a_resolve_whose_making_moves_to_another_worker_stops_asking_and_takes_its_reason_away() {
+    let directory = tempfile::tempdir().unwrap();
+    let cluster = recorded(directory.path());
+    let maker = resolving(usize::MAX, true);
+    let mut worker = maker_worker(directory.path(), cluster.clone(), maker.clone());
+    let disk = VolumeName::from("dsk_a");
+    cluster
+        .local
+        .change(|state| state.make(disk.clone(), Wanted::Image(alpine()), "worker-0".into()))
+        .unwrap()
+        .unwrap();
+    worker.make_disks(&cluster.state());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !cluster
+            .registered
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|change| matches!(change, Change::DiskWaiting { why: Some(_), .. }))
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the disk says why it waits");
+    cluster
+        .local
+        .change(|state| {
+            if let Some(making) = state.making.get_mut(&disk) {
+                making.on = "worker-1".into();
+            }
+        })
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let asked = maker.asked.load(std::sync::atomic::Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    assert_eq!(
+        maker.asked.load(std::sync::atomic::Ordering::SeqCst),
+        asked,
+        "a making on another worker is not asked for here"
+    );
+    let registered = cluster.registered.lock().unwrap().clone();
+    assert!(
+        matches!(
+            registered.last(),
+            Some(Change::DiskWaiting { why: None, .. })
+        ),
+        "{registered:?}"
+    );
+    assert!(
+        !registered
+            .iter()
+            .any(|change| matches!(change, Change::Resolved { .. } | Change::DiskFailed { .. })),
+        "{registered:?}"
+    );
+}
+
+#[test]
+fn a_disk_from_a_url_is_logged_without_its_query() {
+    let url = String::from("https://bucket.example/a.raw?X-Amz-Signature=SECRET");
+    for logged in [
+        format!("{:?}", Source::Url { url: url.clone() }),
+        format!("{:?}", Wanted::Url { url }),
+    ] {
+        assert!(
+            !logged.contains("SECRET") && logged.contains("https://bucket.example/a.raw"),
+            "{logged}"
+        );
+    }
 }

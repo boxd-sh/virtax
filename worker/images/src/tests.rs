@@ -363,6 +363,131 @@ fn a_file_system_larger_than_the_size_asked_for_is_too_small() {
     );
 }
 
+#[test]
+fn a_wait_says_how_often_it_was_asked_since_when_and_when_next() {
+    let since = std::time::UNIX_EPOCH
+        + std::time::Duration::from_secs(2 * 86_400 + 14 * 3600 + 2 * 60 + 30);
+    assert_eq!(
+        crate::asked_again(3, since, std::time::Duration::from_secs(60)),
+        "asked 3 times since 14:02 UTC, again in 1m"
+    );
+    assert_eq!(
+        crate::asked_again(1, since, std::time::Duration::from_secs(4)),
+        "asked once since 14:02 UTC, again in 4s"
+    );
+}
+
+#[test]
+fn a_url_is_shown_by_its_scheme_host_and_path_alone() {
+    assert_eq!(
+        crate::shown_url(
+            "https://user:pw@bucket.s3.example:443/disks/a.raw?X-Amz-Signature=SECRET#part"
+        ),
+        "https://bucket.s3.example:443/disks/a.raw"
+    );
+    assert_eq!(crate::shown_url("not a url?SECRET"), "the URL");
+}
+
+/// A query in a URL, as a presigned URL carries its signature.
+const SIGNED: &str = "?X-Amz-Credential=KEY&X-Amz-Signature=SECRET";
+
+#[test]
+fn a_url_s_query_is_in_no_reason_however_it_fails() {
+    let refused = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+    let closed = format!(
+        "http://{}/disk.raw{SIGNED}",
+        refused.local_addr().expect("an address")
+    );
+    drop(refused);
+    let failures = [
+        from_url(
+            &format!("{}{SIGNED}", serve("404 Not Found", Vec::new())),
+            &here(),
+            &mut Memory(Vec::new()),
+        ),
+        from_url(
+            &format!("{}{SIGNED}", serve("503 Service Unavailable", Vec::new())),
+            &here(),
+            &mut Memory(Vec::new()),
+        ),
+        from_url(&closed, &here(), &mut Memory(Vec::new())),
+        from_url(
+            &format!("{}{SIGNED}", serve_cut()),
+            &here(),
+            &mut Memory(Vec::new()),
+        ),
+    ];
+    for failed in failures {
+        let said = format!(
+            "{:?} {}",
+            failed,
+            failed
+                .as_ref()
+                .map_or_else(ToString::to_string, |_| String::new())
+        );
+        assert!(failed.is_err(), "{said}");
+        assert!(!said.contains("SECRET") && !said.contains("KEY"), "{said}");
+        assert!(said.contains("/disk.raw"), "{said}");
+    }
+}
+
+/// Serves on 127.0.0.1 a body cut short of the length its head says: the URL.
+fn serve_cut() -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+    let address = listener.local_addr().expect("an address");
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("a connection");
+        let mut request = [0u8; 4096];
+        let _ = stream.read(&mut request);
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\nsome",
+            )
+            .expect("a head");
+    });
+    format!("http://{address}/disk.raw")
+}
+
+#[test]
+fn a_url_whose_body_is_cut_short_of_its_length_is_busy() {
+    let failed = from_url(&serve_cut(), &here(), &mut Memory(Vec::new()));
+    assert!(
+        matches!(&failed, Err(UrlError::Busy { reason, .. }) if reason.contains("the body ended before its length")),
+        "{failed:?}"
+    );
+}
+
+#[test]
+fn a_source_from_a_url_is_logged_without_its_query() {
+    let source = Source::Url {
+        url: format!("https://bucket.example/a.raw{SIGNED}"),
+    };
+    let logged = format!("{source:?}");
+    assert!(
+        !logged.contains("SECRET") && logged.contains("https://bucket.example/a.raw"),
+        "{logged}"
+    );
+}
+
+/// Whether `why` ends as a disk that waits says it: "; asked {times} since
+/// HH:MM UTC, again in {next}".
+fn says_asked(why: &str, times: &str, next: &str) -> bool {
+    let Some((_, after)) = why.rsplit_once(&format!("; asked {times} since ")) else {
+        return false;
+    };
+    let Some(clock) = after.strip_suffix(&format!(" UTC, again in {next}")) else {
+        return false;
+    };
+    let bytes = clock.as_bytes();
+    bytes.len() == 5
+        && bytes[2] == b':'
+        && [0, 1, 3, 4].iter().all(|at| bytes[*at].is_ascii_digit())
+}
+
+/// The first pause of a make asked again, in milliseconds, in tests.
+const FIRST_PAUSE_IN_TESTS: u64 = 50;
+
 mod made {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
@@ -740,12 +865,18 @@ mod made {
             panic!("no waits: {waits:?}");
         };
         assert!(!whys.is_empty(), "the make waited: {waits:?}");
-        for why in whys {
+        let mut next = super::FIRST_PAUSE_IN_TESTS;
+        for (times, why) in whys.iter().enumerate() {
             let why = why.as_deref().expect("a reason");
+            let times = match times {
+                0 => String::from("once"),
+                more => format!("{} times", more + 1),
+            };
             assert!(
-                why.contains(words) && why.contains("asked again in"),
+                why.contains(words) && says_asked(why, &times, &format!("{}ms", next)),
                 "{why}"
             );
+            next *= 2;
         }
         assert_eq!(*last, None, "{waits:?}");
     }
@@ -796,16 +927,142 @@ mod made {
         assert!(
             first
                 .as_deref()
-                .is_some_and(|why| why.contains("503 Service Unavailable")),
+                .is_some_and(|why| why.contains("503 Service Unavailable")
+                    && says_asked(why, "once", "50ms")),
             "{first:?}"
         );
         assert!(
             second
                 .as_deref()
-                .is_some_and(|why| why.contains("429 Too Many Requests")),
+                .is_some_and(|why| why.contains("429 Too Many Requests")
+                    && says_asked(why, "2 times", "100ms")),
             "{second:?}"
         );
         assert_eq!(*last, None);
+    }
+
+    #[derive(Clone, Default)]
+    struct Kept(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Kept {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .expect("not poisoned")
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Kept {
+        type Writer = Kept;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    #[test]
+    fn a_url_s_query_reaches_neither_the_disk_s_waiting_nor_the_log() {
+        let kept = Kept::default();
+        let _logs = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(kept.clone())
+                .finish(),
+        );
+        let _not_alone = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let url = serve_each(vec![
+            ("503 Service Unavailable", Vec::new()),
+            ("200 OK", vec![7; 4096]),
+        ]);
+
+        let made = made(&Source::Url {
+            url: format!("{url}{SIGNED}"),
+        });
+
+        let logged = String::from_utf8(kept.0.lock().expect("not poisoned").clone()).expect("text");
+        assert!(logged.contains("it is asked again"), "{logged}");
+        assert!(
+            !logged.contains("SECRET") && !logged.contains("KEY"),
+            "{logged}"
+        );
+        let said = format!("{:?}", made.waits);
+        assert!(
+            said.contains("/disk.raw") && !said.contains("SECRET"),
+            "{said}"
+        );
+    }
+
+    /// A cluster whose disk is removed once the make says it waits.
+    #[derive(Default)]
+    struct RemovedWhileWaiting {
+        removed: std::sync::atomic::AtomicBool,
+        waits: Mutex<Vec<Option<String>>>,
+    }
+
+    impl ClusterHooks for RemovedWhileWaiting {
+        fn grant(&self, _layer: &LayerName) -> Result<Granted, NotGranted> {
+            unreachable!("nothing is granted to a make that never wrote")
+        }
+
+        fn whole(&self, _layer: &LayerName) {}
+
+        fn wanted(&self) -> bool {
+            !self.removed.load(Ordering::Acquire)
+        }
+
+        fn waiting(&self, why: Option<&str>) {
+            self.removed.store(true, Ordering::Release);
+            self.waits
+                .lock()
+                .expect("not poisoned")
+                .push(why.map(str::to_owned));
+        }
+
+        fn place(&self, _on: &PoolName, _at: u64) -> Result<Vec<Segment>, String> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn a_make_whose_disk_is_removed_while_it_waits_ends_and_takes_its_reason_away() {
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let pools = open_pools(
+            &[(
+                POOL.to_owned(),
+                virtax_storage::config::PoolSource::File {
+                    path: directory.path().join(POOL),
+                    size: GIB,
+                },
+            )]
+            .into(),
+        )
+        .expect("the pool volume opens");
+        let cluster = Arc::new(RemovedWhileWaiting::default());
+        let ended = make(
+            &Source::Url {
+                url: serve("503 Service Unavailable", Vec::new()),
+            },
+            &LayerName::from("base"),
+            &Making {
+                node: NodeName::from(NODE),
+                pools: &pools,
+                scratch: directory.path(),
+                public: &here(),
+            },
+            cluster.clone(),
+        );
+        assert!(
+            matches!(ended, Err(MakeError::NotWanted { settled: true })),
+            "{ended:?}"
+        );
+        let waits = cluster.waits.lock().expect("not poisoned").clone();
+        assert!(matches!(&waits[..], [Some(_), None]), "{waits:?}");
     }
 
     #[test]

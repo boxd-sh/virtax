@@ -4724,22 +4724,32 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         let Some(maker) = self.maker(disk, Stage::Resolve) else {
             return;
         };
-        let (cluster, disk, image) = (
+        let (cluster, disk, image, node) = (
             self.shared.parts.cluster.clone(),
             disk.clone(),
             image.clone(),
+            self.shared.node(),
         );
         tokio::spawn(async move {
             tracing::info!(%disk, image = image.image, "resolving the disk's image");
+            // Still this worker's to resolve: the maker is the first worker
+            // by name, so a making moves when another comes before this one.
             let resolving = || {
-                cluster
-                    .state()
-                    .making
-                    .get(&disk)
-                    .is_some_and(|making| matches!(making.step, Step::Resolve(_)))
+                cluster.state().making.get(&disk).is_some_and(|making| {
+                    making.on == node && matches!(making.step, Step::Resolve(_))
+                })
             };
             let mut pause = RESOLVE_FIRST_PAUSE;
             let mut waited = false;
+            let (mut times, mut since) = (0, None);
+            let ended = |waited: bool| {
+                if waited {
+                    cluster.register(Change::DiskWaiting {
+                        disk: disk.clone(),
+                        why: None,
+                    });
+                }
+            };
             loop {
                 let (asking, asked) = (Arc::clone(&maker), image.clone());
                 let resolved = tokio::task::spawn_blocking(move || asking.resolve(&asked))
@@ -4749,27 +4759,27 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 match resolved {
                     Err(error) if registry_busy(&error) => {
                         if !resolving() {
-                            return;
+                            return ended(waited);
                         }
+                        times += 1;
+                        let since = *since.get_or_insert_with(std::time::SystemTime::now);
                         tracing::warn!(%disk, pause = ?pause, "the disk's image's registry answered what may change: it is asked again: {error:#}");
                         waited = true;
                         cluster.register(Change::DiskWaiting {
                             disk: disk.clone(),
-                            why: Some(format!("{error:#}; asked again in {pause:?}")),
+                            why: Some(format!(
+                                "{error:#}; {}",
+                                virtax_images::asked_again(times, since, pause)
+                            )),
                         });
                         tokio::time::sleep(pause).await;
                         if !resolving() {
-                            return;
+                            return ended(true);
                         }
                         pause = (pause * 2).min(RESOLVE_LONGEST_PAUSE);
                     }
                     resolved => {
-                        if waited {
-                            cluster.register(Change::DiskWaiting {
-                                disk: disk.clone(),
-                                why: None,
-                            });
-                        }
+                        ended(waited);
                         cluster.register(match resolved {
                             Ok(digest) => {
                                 tracing::info!(%disk, %digest, "the disk's image is resolved");
@@ -4924,6 +4934,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                     disk: disk.clone(),
                     meanwhile: crate::maker::meanwhile(&source),
                     short: std::sync::atomic::AtomicBool::new(false),
+                    asked_again: std::sync::atomic::AtomicBool::new(false),
                     granted: std::sync::Mutex::default(),
                 });
                 if hooks.meanwhile.is_some() {

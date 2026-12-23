@@ -5826,6 +5826,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tracing",
+ "tracing-subscriber",
  "virtax-bucket",
  "virtax-pool",
  "virtax-storage",

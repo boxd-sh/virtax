@@ -22,6 +22,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	neturl "net/url"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -127,6 +128,10 @@ func passing(err error) bool {
 	var status *statusError
 	if errors.As(err, &status) {
 		return passingStatus(status.code)
+	}
+	var cut *cutShort
+	if errors.As(err, &cut) {
+		return true
 	}
 	var stall *stalled
 	if errors.As(err, &stall) {
@@ -470,11 +475,11 @@ func virtax_images_from_url(url, reachText *C.char, stallMillis C.uint64_t, writ
 	defer stalling.stop()
 	request, err := http.NewRequestWithContext(stalling.ctx, http.MethodGet, C.GoString(url), nil)
 	if err != nil {
-		return into.failed(err, reason)
+		return into.failed(unnamed(err), reason)
 	}
 	answer, err := (&http.Client{Transport: r.transport()}).Do(request)
 	if err != nil {
-		return into.failed(stalling.why(err), reason)
+		return into.failed(unnamed(stalling.why(err)), reason)
 	}
 	defer answer.Body.Close()
 	if answer.StatusCode != http.StatusOK {
@@ -482,10 +487,44 @@ func virtax_images_from_url(url, reachText *C.char, stallMillis C.uint64_t, writ
 	}
 	body := &watched{from: answer.Body, stalling: stalling}
 	if _, err := io.CopyBuffer(into, body, make([]byte, 1<<20)); err != nil {
-		return into.failed(stalling.why(err), reason)
+		err = stalling.why(err)
+		if errors.Is(err, io.ErrUnexpectedEOF) {
+			err = &cutShort{err}
+		}
+		return into.failed(unnamed(err), reason)
 	}
 	*size = C.uint64_t(into.end)
 	return done
+}
+
+// cutShort is a body that ended before its Content-Length: the connection
+// was cut, which asking again may mend.
+type cutShort struct{ err error }
+
+func (c *cutShort) Error() string {
+	return "the body ended before its length: " + c.err.Error()
+}
+
+func (c *cutShort) Unwrap() error { return c.err }
+
+// unnamed is err with the URL it names, if any, said as shown says it: a
+// URL's query may carry a signature, and a reason is kept on the record.
+func unnamed(err error) error {
+	var named *neturl.Error
+	if errors.As(err, &named) {
+		named.URL = shown(named.URL)
+	}
+	return err
+}
+
+// shown is raw without its user, query and fragment: its scheme, host and
+// path alone.
+func shown(raw string) string {
+	parsed, err := neturl.Parse(raw)
+	if err != nil {
+		return "the URL"
+	}
+	return (&neturl.URL{Scheme: parsed.Scheme, Host: parsed.Host, Path: parsed.Path}).String()
 }
 
 //export virtax_images_free

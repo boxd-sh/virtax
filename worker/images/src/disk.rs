@@ -16,7 +16,7 @@ use crate::{
     Reach, Sink, UrlError, convert_for, empty, finish, from_url,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Source {
     Empty {
         size: u64,
@@ -33,6 +33,33 @@ pub enum Source {
     Url {
         url: String,
     },
+}
+
+/// A URL said without its query, which may carry a secret.
+impl std::fmt::Debug for Source {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty { size } => f.debug_struct("Empty").field("size", size).finish(),
+            Self::Image {
+                image,
+                digest,
+                credentials,
+                size,
+                architecture,
+            } => f
+                .debug_struct("Image")
+                .field("image", image)
+                .field("digest", digest)
+                .field("credentials", credentials)
+                .field("size", size)
+                .field("architecture", architecture)
+                .finish(),
+            Self::Url { url } => f
+                .debug_struct("Url")
+                .field("url", &crate::shown_url(url))
+                .finish(),
+        }
+    }
 }
 
 pub type Pools = HashMap<PoolName, Arc<dyn PoolIo>>;
@@ -276,12 +303,15 @@ fn written_while_wanted(
 ) -> Result<(Option<ImageSays>, u64), MakeError> {
     let mut pause = FIRST_PAUSE;
     let mut waited = false;
+    let (mut times, mut since) = (0, None);
     loop {
         match write(source, public, path) {
             Err(error) if passing(&error) => {
-                let why = error.to_string();
-                tracing::warn!(%why, pause = ?pause, "what a disk is made of is not served now: it is asked again");
-                hooks.waiting(Some(&format!("{why}; asked again in {pause:?}")));
+                times += 1;
+                let since = *since.get_or_insert_with(std::time::SystemTime::now);
+                let why = format!("{error}; {}", crate::asked_again(times, since, pause));
+                tracing::warn!(%why, "what a disk is made of is not served now: it is asked again");
+                hooks.waiting(Some(&why));
                 waited = true;
                 match std::fs::remove_file(path) {
                     Ok(()) => {}
@@ -291,6 +321,7 @@ fn written_while_wanted(
                 let until = std::time::Instant::now() + pause;
                 while std::time::Instant::now() < until {
                     if !hooks.wanted() {
+                        hooks.waiting(None);
                         return Err(MakeError::NotWanted { settled: true });
                     }
                     std::thread::sleep(pause.min(std::time::Duration::from_millis(100)));
