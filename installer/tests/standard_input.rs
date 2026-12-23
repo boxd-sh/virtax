@@ -76,9 +76,13 @@ fn a_file_piped_in_gives_the_dry_run_of_the_same_file_by_its_path_its_state_wher
             &beside.path().join(".virtax-state").display().to_string(),
             "STATE",
         );
-    let piped = said(&piped)
-        .replace("standard input", "FILE")
-        .replace("./.virtax-state", "STATE");
+    let piped = said(&piped).replace("standard input", "FILE").replace(
+        &std::path::Path::new(".")
+            .join(".virtax-state")
+            .display()
+            .to_string(),
+        "STATE",
+    );
     assert_eq!(
         by_path, piped,
         "the same run but for the file's name and the state's place"

@@ -214,3 +214,35 @@ pub fn access_list(path: &Path) -> io::Result<(String, String)> {
         _ => Ok((taken(text), sid)),
     }
 }
+
+/// A SID as SDDL writes it, an alias such as LA or SY included, in its full
+/// S-1-… form.
+#[cfg(test)]
+pub fn full_sid(written: &str) -> io::Result<String> {
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSidToSidW,
+    };
+    let name: Vec<u16> = written.encode_utf16().chain([0]).collect();
+    let mut sid: *mut core::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: a NUL-ended wide string; the SID is allocated by the call and freed below.
+    if unsafe { ConvertStringSidToSidW(name.as_ptr(), &raw mut sid) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut text: *mut u16 = std::ptr::null_mut();
+    // SAFETY: the SID made above; the string is allocated by the call and freed below.
+    let converted = unsafe { ConvertSidToStringSidW(sid, &raw mut text) };
+    let error = io::Error::last_os_error();
+    // SAFETY: allocated by ConvertStringSidToSidW.
+    unsafe { LocalFree(sid) };
+    if converted == 0 {
+        return Err(error);
+    }
+    // SAFETY: a NUL-ended wide string the system allocated, read up to its end, then freed.
+    let full = unsafe {
+        let length = (0..).take_while(|at| *text.add(*at) != 0).count();
+        String::from_utf16_lossy(std::slice::from_raw_parts(text, length))
+    };
+    // SAFETY: allocated by ConvertSidToStringSidW.
+    unsafe { LocalFree(text.cast()) };
+    Ok(full)
+}

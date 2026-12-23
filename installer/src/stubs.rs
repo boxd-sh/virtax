@@ -33,7 +33,8 @@ pub fn executable(path: &Path, text: &str) {
 /// Whether nobody but its owner may read or write `path`: on Unix its mode is
 /// 0700 for a directory and 0600 for a file; on Windows its access list is
 /// protected from its directory's and has one entry, which allows the person
-/// running the test everything.
+/// running the test everything (a directory's may be two entries, one for it
+/// and one that what it holds inherits, both the person's).
 pub fn its_owner_s_alone(path: &Path) -> bool {
     #[cfg(unix)]
     {
@@ -45,12 +46,27 @@ pub fn its_owner_s_alone(path: &Path) -> bool {
     #[cfg(windows)]
     {
         let (list, sid) = crate::alone::access_list(path).expect("its access list reads");
-        let inherited = if path.is_dir() { "OICI" } else { "" };
-        [
-            format!("D:P(A;{inherited};FA;;;{sid})"),
-            format!("D:P(A;{inherited};GA;;;{sid})"),
-        ]
-        .contains(&list)
+        let alone = list.strip_prefix("D:").and_then(|rest| {
+            let (flags, entries) = rest.split_at(rest.find('(')?);
+            let entries: Vec<&str> = entries
+                .strip_prefix('(')?
+                .strip_suffix(')')?
+                .split(")(")
+                .collect();
+            Some(
+                flags.contains('P')
+                    && entries.iter().all(|entry| {
+                        let fields: Vec<&str> = entry.split(';').collect();
+                        fields.len() == 6
+                            && fields[0] == "A"
+                            && crate::alone::full_sid(fields[5]).is_ok_and(|full| full == sid)
+                    }),
+            )
+        });
+        if alone != Some(true) {
+            eprintln!("{}: {list}, not {sid}'s alone", path.display());
+        }
+        alone == Some(true)
     }
 }
 
@@ -60,4 +76,12 @@ pub fn link_dir(target: &Path, link: &Path) {
     std::os::unix::fs::symlink(target, link).expect("the link is made");
     #[cfg(windows)]
     std::os::windows::fs::symlink_dir(target, link).expect("the link is made");
+}
+
+/// Holds the lock a run of the installer takes on `dir`, as a run that stopped
+/// part way would.
+pub fn hold_the_lock_of(dir: &Path) -> std::fs::File {
+    let held = crate::state::lockable(dir).expect("the lock opens");
+    held.lock().expect("a run that stopped holds the lock");
+    held
 }

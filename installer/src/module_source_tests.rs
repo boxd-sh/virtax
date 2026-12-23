@@ -180,6 +180,10 @@ fn preflight_package_reaching(
     )
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_kernel_the_module_can_be_built_for_passes_the_preflight() {
     let (ok, said) = preflight_package(
@@ -191,6 +195,10 @@ fn a_kernel_the_module_can_be_built_for_passes_the_preflight() {
     assert!(ok, "{said}");
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_kernel_whose_headers_or_compiler_cannot_be_had_is_refused_in_words_that_name_them() {
     let (ok, said) = preflight_package("7.0.0-44-generic-other", 15, &["gcc-15"], &[]);
@@ -236,6 +244,10 @@ fn a_release_without_the_modules_package_is_refused_for_every_worker_in_words() 
     );
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_kernel_below_6_17_is_refused_though_the_release_carries_the_package() {
     let (ok, said) = preflight_package(
@@ -251,6 +263,10 @@ fn a_kernel_below_6_17_is_refused_though_the_release_carries_the_package() {
     );
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn dkms_counts_installed_or_from_apt_and_the_refusal_names_both() {
     let gcc15 = "CONFIG_CC_VERSION_TEXT=\"gcc-15 (Ubuntu) 15.2.0\"\nCONFIG_GCC_VERSION=150200\nCONFIG_CC_IS_GCC=y\nCONFIG_MAPPING_DIRTY_HELPERS=y\n";
@@ -279,6 +295,10 @@ fn dkms_counts_installed_or_from_apt_and_the_refusal_names_both() {
     );
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_kernel_built_by_clang_is_refused_until_the_package_is_tried_with_one() {
     let (ok, said) = preflight_package_with(
@@ -296,6 +316,10 @@ fn a_kernel_built_by_clang_is_refused_until_the_package_is_tried_with_one() {
     );
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_host_whose_archive_does_not_answer_apt_is_refused_before_anything_is_changed() {
     let gcc15 = "CONFIG_CC_VERSION_TEXT=\"gcc-15 (Ubuntu) 15.2.0\"\nCONFIG_GCC_VERSION=150200\nCONFIG_CC_IS_GCC=y\nCONFIG_MAPPING_DIRTY_HELPERS=y\n";
@@ -388,6 +412,10 @@ fn a_host_whose_archive_does_not_answer_apt_is_refused_before_anything_is_change
     assert!(asked.is_empty());
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_kernel_built_without_the_helpers_for_dirty_shared_mappings_is_refused_before_anything_is_changed()
  {
@@ -427,6 +455,10 @@ fn raspberry_pi(running: &str, pages: &str, helpers: bool) -> (bool, String) {
     )
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_raspberry_pi_s_kernel_is_taken_with_4_kib_pages_and_the_helpers_and_refused_in_words_otherwise()
  {

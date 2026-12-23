@@ -57,6 +57,10 @@ fn run(apt: &str, others: &str, script: &str) -> (String, String, Vec<String>) {
     )
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn apt_waits_for_the_dpkg_lock_and_says_once_for_which_program() {
     let (said, _, asked) = run(
@@ -89,6 +93,10 @@ fn apt_waits_for_the_dpkg_lock_and_says_once_for_which_program() {
     assert_eq!(said, "", "nothing is said when nothing else runs");
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn update_is_tried_again_while_the_lists_are_locked_and_ends_at_once_on_anything_else() {
     let locked = "n=$(wc -l < \"$(dirname \"$0\")/asked\"); if [ \"$n\" -lt 3 ]; then echo 'E: Could not get lock /var/lib/apt/lists/lock. It is held by process 99 (unattended-upgr)' >&2; exit 100; fi";
@@ -116,6 +124,10 @@ fn update_is_tried_again_while_the_lists_are_locked_and_ends_at_once_on_anything
     assert!(told.contains("Could not get lock"), "{told}");
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn apt_that_still_finds_the_locks_held_after_the_wait_says_it_gave_up() {
     for (asked, lock) in [
@@ -155,6 +167,10 @@ fn apt_that_still_finds_the_locks_held_after_the_wait_says_it_gave_up() {
     }
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn apt_s_own_words_for_a_dpkg_lock_still_held_are_given_up_on_too() {
     let (said, told, _) = run(
