@@ -509,11 +509,12 @@ jobs:
         run: release/install-vx-test.ps1 "dist/${{ needs.version.outputs.version }}/vx-windows-x86_64.zip"
 
       - name: install-virtax-install.ps1 in both PowerShells
+        shell: pwsh
         run: |
-          set -euo pipefail
-          for shell in powershell pwsh; do
-            "$shell" -NoProfile -ExecutionPolicy Bypass -File release/install-virtax-install-test.ps1 "$shell"
-          done
+          ./release/install-virtax-install-test.ps1 -Shell pwsh
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./release/install-virtax-install-test.ps1 -Shell powershell
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload Windows release artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
