@@ -317,6 +317,7 @@ async fn files_and_the_console_reach_a_machine_through_its_worker() {
             .unwrap()
             .into_inner();
         report(reported::Reported::Ready(ReadyDisk {
+            layer: String::new(),
             disk: made.id.clone(),
             size: 0,
             says: None,

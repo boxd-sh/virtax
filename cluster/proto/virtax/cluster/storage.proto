@@ -77,6 +77,14 @@ message MemoryRegion {
 message TakenDisk {
   string name = 1;
   string volume = 2;
+  // From rules 10, of a capture that a worker held the machine still for:
+  // the frozen layer that is the top of the point's disk. It is the layer
+  // the machine's disk was frozen into while it was held (told before this
+  // in a Frozen report), or, for a disk not written to since it was last
+  // frozen, the top frozen layer the disk has, left as it is. The point's
+  // disk names the disk's frozen layers up to it. Not set below rules 10,
+  // nor for a hibernation, whose disks are the machine's own.
+  string top = 3;
 }
 
 message Taken {

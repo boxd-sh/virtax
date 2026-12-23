@@ -115,6 +115,7 @@ fn hibernating(state: &mut State, machines: &[(&str, &str)]) {
         done::<model::Disk>(report(
             state,
             Reported::Ready(proto::ReadyDisk {
+                layer: String::new(),
                 disk: format!("{machine}-disk"),
                 size: 0,
                 says: None,

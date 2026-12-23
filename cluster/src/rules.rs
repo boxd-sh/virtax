@@ -104,6 +104,22 @@ pub fn ninth_number(rules: u32) -> bool {
     rules >= NINTH
 }
 
+/// The number of the tenth rules: a disk not written to since it was last
+/// frozen is not frozen again, a frozen layer that holds nothing is in no
+/// chain, and a disk made from an image is ready only over the layer the
+/// image has.
+pub const TENTH: u32 = 10;
+
+/// Whether `state` applies changes by the tenth rules or newer.
+pub fn tenth(state: &crate::state::State) -> bool {
+    tenth_number(crate::rules_of(state))
+}
+
+/// [`tenth`] for a number of rules that no state holds yet.
+pub fn tenth_number(rules: u32) -> bool {
+    rules >= TENTH
+}
+
 /// Whether a node whose build said `applies` can apply `rules`: one that
 /// said nothing cannot.
 pub fn can(applies: Option<Applies>, rules: u32) -> bool {

@@ -73,6 +73,7 @@ fn moving() -> State {
     done::<model::Disk>(report(
         &mut state,
         Reported::Ready(proto::ReadyDisk {
+            layer: String::new(),
             disk: String::from("d1"),
             size: 0,
             says: None,
