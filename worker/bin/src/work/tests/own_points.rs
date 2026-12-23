@@ -177,9 +177,9 @@ async fn a_merge_past_half_takes_nothing_another_machine_here_has() {
 /// The layers of memory something in the cluster's record names (a region or
 /// a point), and those the host module here holds: what the pool must keep,
 /// and what this worker keeps.
-fn kept(bench: &Bench) -> (usize, usize) {
+fn kept(bench: &Bench) -> (BTreeSet<MemoryLayerName>, BTreeSet<MemoryLayerName>) {
     let state = bench.local.state();
-    let named: BTreeSet<&MemoryLayerName> = state
+    let named: BTreeSet<MemoryLayerName> = state
         .points
         .values()
         .flat_map(|point| point.memory())
@@ -189,17 +189,28 @@ fn kept(bench: &Bench) -> (usize, usize) {
                 .values()
                 .flat_map(|machine| machine.regions.iter().flat_map(|region| &region.layers)),
         )
+        .cloned()
         .collect();
     let module = bench.memory.0.lock().unwrap();
-    (named.len(), module.layers.len())
+    (named, module.layers.clone())
 }
 
 /// Two hundred rounds of capturing a machine and taking out the point
 /// before: the region never reaches the most a region may have, and the
 /// layers of memory the record names, and those the host module here holds,
 /// come back to a steady number.
+///
+/// How high either climbs between two merges is the host's: a merge is made
+/// beside the captures, and on a loaded host more of them come before it
+/// lands. What a leak would change is where they come back to: so each
+/// stretch of [`MOST_LAYERS`] rounds of the later hundred, two merges' worth,
+/// comes back as low as the earlier hundred did after its first merge, give
+/// or take the layer of a forget still on its way; and once the rounds end
+/// and the worker is left be, the host module holds nothing the record does
+/// not name.
 #[tokio::test]
 async fn a_machine_captured_two_hundred_times_with_its_newest_point_kept_stays_short() {
+    const MOST_LAYERS: usize = super::super::MOST_LAYERS;
     let bench = Bench::new().await;
     bench.create("m-loop", "10.64.0.3").await;
     want(&bench.local, phase_of("m-loop", Phase::Running)).await;
@@ -213,25 +224,49 @@ async fn a_machine_captured_two_hundred_times_with_its_newest_point_kept_stays_s
             removed(&bench, &before);
         }
         deepest = deepest.max(layers_of(&bench, "m-loop").len());
-        known.push(kept(&bench));
+        let (named, held) = kept(&bench);
+        known.push((named.len(), held.len()));
     }
     assert!(
-        deepest <= super::super::MOST_LAYERS / 2 + 2,
+        deepest <= MOST_LAYERS / 2 + 2,
         "the region stays short of the most a region may have: {deepest}"
     );
     assert!(
         merges(&bench) >= 5,
         "the region was made short again and again"
     );
-    let most = |rounds: &[(usize, usize)]| {
-        rounds.iter().fold((0, 0), |(named, held), (n, h)| {
-            (named.max(*n), held.max(*h))
-        })
+    let low = |rounds: &[(usize, usize)]| {
+        rounds
+            .iter()
+            .fold((usize::MAX, usize::MAX), |(named, held), (n, h)| {
+                (named.min(*n), held.min(*h))
+            })
     };
-    let (early, late) = (most(&known[..100]), most(&known[100..]));
+    let steady = low(&known[MOST_LAYERS / 2..100]);
+    for from in 100..=known.len() - MOST_LAYERS {
+        let back = low(&known[from..from + MOST_LAYERS]);
+        assert!(
+            back.0 <= steady.0 + 1 && back.1 <= steady.1 + 1,
+            "the layers named, and those held here, come back as low as before within {MOST_LAYERS} rounds: {steady:?} then {back:?} from round {}",
+            from + 1
+        );
+    }
+    let unnamed = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let (named, held) = kept(&bench);
+            let unnamed: Vec<MemoryLayerName> = held.difference(&named).cloned().collect();
+            if unnamed.is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    let (named, held) = kept(&bench);
     assert!(
-        late.0 <= early.0 && late.1 <= early.1,
-        "the layers named, and those held here, stay as many as before: {early:?} then {late:?}"
+        unnamed.is_ok(),
+        "the host module holds layers nothing names: {:?}",
+        held.difference(&named).collect::<Vec<_>>()
     );
     bench.end().await;
 }
