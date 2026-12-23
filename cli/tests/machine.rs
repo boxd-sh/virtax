@@ -724,13 +724,15 @@ impl f::fs_server::Fs for Fake {
         &self,
         request: Request<f::ReadRequest>,
     ) -> Result<Response<BoxStream<f::Read>>, Status> {
-        let short = request.into_inner().path == b"short.txt";
+        let path = request.into_inner().path;
+        let short = path == b"short.txt";
+        let name = match path.strip_prefix(b"named:") {
+            Some(name) => String::from_utf8(name.to_vec()).expect("a name"),
+            None if path.starts_with(b"unnamed/") => String::new(),
+            None => "hello.txt".to_owned(),
+        };
         let mut answers = vec![
-            read(f::read::Read::Entry(entry(
-                "hello.txt",
-                f::EntryType::File,
-                11,
-            ))),
+            read(f::read::Read::Entry(entry(&name, f::EntryType::File, 11))),
             read(f::read::Read::Bytes(b"hello ".to_vec())),
         ];
         if !short {
@@ -1306,6 +1308,97 @@ async fn fs_reads_lists_and_saves() {
     assert_eq!(
         text(&output.stdout),
         "NAME   TYPE       SIZE   MODE  MODIFIED\na      directory  4 KiB  0644  2026-12-01 00:00:00Z\nb.txt  file       2 KiB  0644  2026-12-01 00:00:00Z\n"
+    );
+}
+
+/// A file read into a directory is named by one plain name of the machine's; any other name is refused, named, and
+/// nothing is written.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_read_into_a_directory_is_named_by_one_plain_name() {
+    let api = serve(73).await;
+    let directory = home("plain-names");
+    std::fs::create_dir_all(&directory).unwrap();
+    let to = directory.to_str().unwrap();
+    let mut refused = vec![".", "..", "a/b", "../x", "/x", "x/"];
+    if cfg!(windows) {
+        refused.extend([
+            "a\\b", "..\\x", "C:x", "C:\\x", "x:stream", "x.", "CON", "nul.txt", "COM1",
+        ]);
+    }
+    for name in refused {
+        let asked = format!("named:{name}");
+        let output = vx(
+            api,
+            &["machine", "fs", "read", "m-1", &asked, "--output", to],
+            b"",
+        )
+        .await;
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{name:?}: {}",
+            text(&output.stderr)
+        );
+        assert!(
+            text(&output.stderr).contains(name),
+            "{name:?}: {}",
+            text(&output.stderr)
+        );
+        assert!(
+            text(&output.stderr).contains("not one plain name"),
+            "{name:?}"
+        );
+        let left: Vec<_> = std::fs::read_dir(&directory).unwrap().collect();
+        assert!(left.is_empty(), "{name:?} left {left:?}");
+        assert!(!directory.parent().unwrap().join("x").exists(), "{name:?}");
+    }
+    // A machine that gives no name: the last part of the path asked for, under the same rule.
+    let output = vx(
+        api,
+        &["machine", "fs", "read", "m-1", "unnamed/..", "--output", to],
+        b"",
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(2), "{}", text(&output.stderr));
+    assert!(text(&output.stderr).contains("not one plain name"));
+    assert!(std::fs::read_dir(&directory).unwrap().next().is_none());
+    let output = vx(
+        api,
+        &[
+            "machine",
+            "fs",
+            "read",
+            "m-1",
+            "unnamed/given.txt",
+            "--output",
+            to,
+        ],
+        b"",
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_eq!(
+        std::fs::read(directory.join("given.txt")).unwrap(),
+        b"hello world"
+    );
+    let output = vx(
+        api,
+        &[
+            "machine",
+            "fs",
+            "read",
+            "m-1",
+            "named:plain.txt",
+            "--output",
+            to,
+        ],
+        b"",
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_eq!(
+        std::fs::read(directory.join("plain.txt")).unwrap(),
+        b"hello world"
     );
 }
 
