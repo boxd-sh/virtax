@@ -21,6 +21,10 @@ pub trait Hooks: Send + Sync {
         true
     }
 
+    /// Why the disk waits while what it is made of is asked again (`why`),
+    /// or that it no longer does.
+    fn waiting_for(&self, _why: Option<String>) {}
+
     /// Who holds `on:at` by the record, with this worker's grants still on
     /// their way, as the storage server reads a segment: asked where a put
     /// of the layer being made there was refused.
@@ -86,6 +90,9 @@ pub struct ClusterHooks<C> {
     pub disk: VolumeName,
     pub meanwhile: Option<String>,
     pub short: std::sync::atomic::AtomicBool,
+    /// Whether the disk was said to wait on its registry or its URL's
+    /// server, which asked again later.
+    pub asked_again: std::sync::atomic::AtomicBool,
     /// Every place this make was granted: what it gives back, and nothing
     /// another make of the layer was granted.
     pub granted: std::sync::Mutex<Vec<(crate::names::PoolVolumeName, u64)>>,
@@ -95,7 +102,10 @@ impl<C: Cluster> ClusterHooks<C> {
     /// Takes away what was said of the disk's waiting, once it is made or
     /// cannot be.
     pub fn done(&self) {
-        if self.meanwhile.is_some() || self.short.load(std::sync::atomic::Ordering::Acquire) {
+        if self.meanwhile.is_some()
+            || self.short.load(std::sync::atomic::Ordering::Acquire)
+            || self.asked_again.load(std::sync::atomic::Ordering::Acquire)
+        {
             self.waiting(None);
         }
     }
@@ -134,6 +144,14 @@ pub fn registry(image: &str) -> &str {
 }
 
 impl<C: Cluster> Hooks for ClusterHooks<C> {
+    fn waiting_for(&self, why: Option<String>) {
+        if why.is_some() {
+            self.asked_again
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        self.waiting(why.or_else(|| self.meanwhile.clone()));
+    }
+
     fn grant(&self, layer: &LayerName) -> Result<Placed, Refused> {
         use std::sync::atomic::Ordering;
         let granted = self
@@ -277,6 +295,10 @@ impl virtax_images::ClusterHooks for Bridge {
 
     fn wanted(&self) -> bool {
         self.0.wanted()
+    }
+
+    fn waiting(&self, why: Option<&str>) {
+        self.0.waiting_for(why.map(str::to_owned));
     }
 }
 

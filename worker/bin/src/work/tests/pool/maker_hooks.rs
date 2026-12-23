@@ -42,6 +42,7 @@ async fn each_hook_of_the_maker_answers_from_a_thread_that_is_no_runtimes() {
         disk: VolumeName::from("dsk-h"),
         meanwhile: None,
         short: std::sync::atomic::AtomicBool::new(false),
+        asked_again: std::sync::atomic::AtomicBool::new(false),
         granted: std::sync::Mutex::default(),
     });
     // These workers' own reports are not agreed, so a place waits for the

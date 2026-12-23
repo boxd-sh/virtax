@@ -56,6 +56,7 @@ async fn a_place_held_for_a_delete_is_not_granted_through_the_makers_hook() {
         disk: VolumeName::from("dsk-d"),
         meanwhile: None,
         short: std::sync::atomic::AtomicBool::new(false),
+        asked_again: std::sync::atomic::AtomicBool::new(false),
         granted: std::sync::Mutex::default(),
     });
     let layer = LayerName::from(LIVE);
@@ -121,6 +122,7 @@ async fn a_program_started_again_grants_none_of_what_its_storage_server_still_de
         disk: VolumeName::from("dsk-d"),
         meanwhile: None,
         short: std::sync::atomic::AtomicBool::new(false),
+        asked_again: std::sync::atomic::AtomicBool::new(false),
         granted: std::sync::Mutex::default(),
     });
     crate::link::heard_for_test(
