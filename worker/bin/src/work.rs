@@ -1200,6 +1200,27 @@ struct Shared<C, P> {
     gate: Arc<stopping::Gate>,
 }
 
+/// How long a disk's image's layer may wait for the agreed record to give
+/// what this worker's view gives before the disk's waiting reason says so.
+const AGREEING_SAID: Duration = Duration::from_secs(5);
+
+/// The waiting reason of a disk whose image's layer waits so.
+const AGREEING_WHY: &str = "the cluster has not agreed yet on the name of its image's layer";
+
+/// A disk whose image's layer waits for the agreed record: whether it still
+/// waits, and whether its waiting reason says so.
+#[derive(Default)]
+struct Agreeing(Mutex<(bool, bool)>);
+
+impl Agreeing {
+    /// It no longer waits: whether its waiting reason said it did.
+    fn ends(&self) -> bool {
+        let mut waits = lock(&self.0);
+        waits.0 = false;
+        waits.1
+    }
+}
+
 pub struct Worker<C, P> {
     shared: Arc<Shared<C, P>>,
     slots: BTreeMap<MachineId, Slot>,
@@ -1208,6 +1229,10 @@ pub struct Worker<C, P> {
     /// pass clears it once the disk is gone, and its make then ends.
     making: Arc<Mutex<BTreeMap<VolumeName, Arc<AtomicBool>>>>,
     unmade: Started,
+    /// The disks from an image whose layer waits for the agreed record to
+    /// give what this worker's view gives, each with whether it still waits
+    /// and whether its waiting reason says so.
+    agreeing: BTreeMap<VolumeName, Arc<Agreeing>>,
     captured: BTreeSet<PointId>,
     asked: Option<tokio::sync::mpsc::Receiver<crate::peers::Asking>>,
     asked_local: Instant,
@@ -2857,6 +2882,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             asks: BTreeMap::new(),
             making: Arc::default(),
             unmade: Started::default(),
+            agreeing: BTreeMap::new(),
             captured: BTreeSet::new(),
             asked: None,
             asked_local: Instant::now(),
@@ -4596,6 +4622,13 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
 
     fn make_disks(&mut self, state: &State) {
         self.unmade.keep_only(state.making.keys());
+        self.agreeing.retain(|disk, agreeing| {
+            let kept = state.making.contains_key(disk);
+            if !kept {
+                agreeing.ends();
+            }
+            kept
+        });
         let ninth = self.shared.parts.cluster.rules() >= 9;
         for (disk, wanted) in lock(&self.making).iter().filter(|_| ninth) {
             if !state.making.contains_key(disk)
@@ -4674,6 +4707,49 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         layer: &LayerName,
         before: &Before,
     ) {
+        if let Source::Image { digest, .. } = source {
+            use crate::cluster::ImageAgreed;
+            match self.shared.parts.cluster.image_as_agreed(disk, digest) {
+                ImageAgreed::AsViewed => {}
+                ImageAgreed::Named {
+                    layer: agreed,
+                    maker: true,
+                } if agreed == *layer => {}
+                agreed => {
+                    tracing::debug!(%disk, %layer, ?agreed, "the disk's image's layer waits for the cluster to agree on it before it is made");
+                    self.agreeing.entry(disk.clone()).or_insert_with(|| {
+                        let agreeing = Arc::new(Agreeing(Mutex::new((true, false))));
+                        let (cluster, disk, waiting) = (
+                            self.shared.parts.cluster.clone(),
+                            disk.clone(),
+                            Arc::clone(&agreeing),
+                        );
+                        tokio::spawn(async move {
+                            tokio::time::sleep(AGREEING_SAID).await;
+                            let mut waits = lock(&waiting.0);
+                            if waits.0 {
+                                tracing::info!(%disk, "the disk's image's layer still waits for the cluster to agree on its name");
+                                waits.1 = true;
+                                cluster.register(Change::DiskWaiting {
+                                    disk,
+                                    why: Some(String::from(AGREEING_WHY)),
+                                });
+                            }
+                        });
+                        agreeing
+                    });
+                    return;
+                }
+            }
+            if let Some(agreeing) = self.agreeing.remove(disk)
+                && agreeing.ends()
+            {
+                self.shared.parts.cluster.register(Change::DiskWaiting {
+                    disk: disk.clone(),
+                    why: None,
+                });
+            }
+        }
         let unfrozen = state
             .volumes
             .get(disk)

@@ -120,6 +120,9 @@ pub struct Real {
     fitted: Fitted,
     changed: watch::Sender<u64>,
     reports: tokio::sync::mpsc::UnboundedSender<Queue>,
+    /// Held while a report is put into this worker's view and into its
+    /// queue to the cluster, so that both take its reports in one order.
+    in_order: Mutex<()>,
     switching: Arc<std::sync::atomic::AtomicBool>,
     /// Whether a batch of this worker's reports is being proposed right now.
     proposing: Arc<std::sync::atomic::AtomicBool>,
@@ -527,6 +530,7 @@ impl Real {
             fitted,
             changed,
             reports,
+            in_order: Mutex::new(()),
             switching,
             proposing,
             granting: tokio::sync::Mutex::new(()),
@@ -766,6 +770,10 @@ impl Real {
         let change = cluster::Change {
             change: Some(cluster::change::Change::Reported(reported.clone())),
         };
+        let _in_order = self
+            .in_order
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.cluster.repository().register(change.clone());
         self.changed.send_modify(|generation| *generation += 1);
         let queued = Queued {
@@ -2264,6 +2272,25 @@ impl Cluster for Real {
         &self.node
     }
 
+    fn image_as_agreed(
+        &self,
+        disk: &VolumeName,
+        digest: &ImageDigest,
+    ) -> crate::cluster::ImageAgreed {
+        let (_, agreed) = self.cluster.repository().agreed();
+        let resolved = agreed
+            .table::<Makings>()
+            .get(&disk.0)
+            .is_some_and(|making| making.digest == digest.0);
+        match agreed.table::<Images>().get(&digest.0) {
+            Some(image) if resolved => crate::cluster::ImageAgreed::Named {
+                layer: LayerName::from(image.layer.as_str()),
+                maker: image.maker == disk.0,
+            },
+            _ => crate::cluster::ImageAgreed::Unresolved,
+        }
+    }
+
     fn state(&self) -> Arc<State> {
         let (light, lineage) = self.cluster.repository().merged_light_followed();
         self.view_of(&self.views, light, &lineage)
@@ -3544,6 +3571,10 @@ mod unnamed_tests;
 #[cfg(test)]
 #[path = "real_held_tests.rs"]
 mod held_tests;
+
+#[cfg(test)]
+#[path = "real_resolved_tests.rs"]
+mod resolved_tests;
 
 #[cfg(test)]
 #[allow(deprecated, reason = "tests build and read agreed states whole")]

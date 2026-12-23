@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 use virtax_cluster::Usage;
 
-use crate::names::{MachineId, NodeName};
+use crate::names::{ImageDigest, LayerName, MachineId, NodeName, VolumeName};
 use crate::reported::{self, Reporting};
 use crate::state::{AnyLayer, Change, Placed, Refused, State, Stretch, Switch};
 
@@ -66,6 +66,19 @@ pub enum Unbrought {
     NotArriving,
     /// The cluster did not take the change, or refused it otherwise.
     Refused(String),
+}
+
+/// What the agreed state says of the image a disk is being made of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImageAgreed {
+    /// There is no agreed state apart from the view: the view is the
+    /// cluster's.
+    AsViewed,
+    /// The disk's image is not resolved to that digest there yet, or the
+    /// disk is no longer being made.
+    Unresolved,
+    /// Its layer there, and whether the disk makes it.
+    Named { layer: LayerName, maker: bool },
 }
 
 pub trait Cluster: Send + Sync + 'static {
@@ -249,6 +262,15 @@ pub trait Cluster: Send + Sync + 'static {
     }
 
     fn register(&self, change: Change);
+
+    /// The layer the agreed state names for the image `digest` that the
+    /// disk `disk` is made of, and whether the disk is the one that makes
+    /// it: what an image's layer is written under, which a view holding this
+    /// worker's reports not yet agreed may name otherwise. Where there is no
+    /// agreed state apart from the view, the view's own.
+    fn image_as_agreed(&self, _disk: &VolumeName, _digest: &ImageDigest) -> ImageAgreed {
+        ImageAgreed::AsViewed
+    }
 
     fn decide(&self, change: Change) -> impl Future<Output = Result<(), String>> + Send;
 
