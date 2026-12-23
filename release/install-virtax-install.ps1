@@ -24,7 +24,11 @@ $DefaultBaseUrl = "https://storage.googleapis.com/virtax-releases"
     if ($PSVersionTable.PSEdition -eq 'Core' -and -not $IsWindows) {
         throw "unsupported operating system: $([System.Runtime.InteropServices.RuntimeInformation]::OSDescription)"
     }
-    $arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+    # A process may be started without PROCESSOR_ARCHITECTURE (Windows PowerShell 5.1 started from PowerShell 7 can
+    # be): .NET's own word for the system's architecture is asked then.
+    $arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 }
+    elseif ($env:PROCESSOR_ARCHITECTURE) { $env:PROCESSOR_ARCHITECTURE }
+    else { "$([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture)".ToUpperInvariant() -replace '^X64$', 'AMD64' }
     if ($arch -ne 'AMD64') { throw "unsupported architecture: $arch (virtax-install is built for Windows on x86-64)" }
     $program = 'virtax-install-windows-x86_64.exe'
 
