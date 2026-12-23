@@ -2163,7 +2163,11 @@ fn raise_rules(state: &mut State, raise: &proto::RaiseRules) -> Applied {
             "rules every control node and every member can apply, as the state says",
         ));
     }
+    let below_the_tenth = !crate::rules::tenth(state);
     crate::rules::fifth::raised_to(state, raise.to);
+    if below_the_tenth && crate::rules::tenth(state) {
+        holds_nothing::at_the_raise(state);
+    }
     noted()
 }
 
@@ -4742,6 +4746,9 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
             machine.set_wanted(Phase::Stopped);
             Ok(Answer::of(&*machine))
         })?,
+        Some(Reported::HoldsNothing(layer)) if crate::rules::tenth(state) => {
+            holds_nothing::said(state, &layer)
+        }
         Some(Reported::HoldsNothing(_)) | None => Err(malformed("what was reported")),
     }
 }
@@ -5410,6 +5417,7 @@ fn transitioned(state: &mut State, transition: proto::Transition) -> Applied {
 mod collect_tests;
 #[cfg(test)]
 mod granted_set_tests;
+mod holds_nothing;
 pub(crate) mod images;
 mod order;
 #[cfg(test)]
