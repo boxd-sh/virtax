@@ -343,3 +343,61 @@ async fn a_dropped_told_for_a_disk_not_served_whose_machine_is_removed_lets_it_g
     assert!(told_cluster);
     assert!(failed.is_empty(), "{failed:?}");
 }
+
+/// A volume given up and then ordered warm again, as a start tried again
+/// orders it, is no longer given up, whether or not the storage server ever
+/// says it is warm: the next letting go gives it up again and waits for its
+/// dropped, instead of waiting for a dropped the warm cleared and nothing
+/// says again.
+#[tokio::test]
+async fn a_volume_given_up_and_ordered_warm_again_is_to_be_given_up_again() {
+    let directory = tempfile::tempdir().unwrap();
+    let cluster = Arc::new(
+        Local::open(
+            "worker-0".into(),
+            directory.path().join("record.json"),
+            || State::new(64 << 20, Vec::new()),
+        )
+        .unwrap(),
+    );
+    let link = Link::open(directory.path().join("nobody.sock"), cluster.clone());
+    let told =
+        |told: wire::told::Told| wire::talk_answer::Said::Told(wire::Told { told: Some(told) });
+    let volume = VolumeName::from("dsk_a");
+    let state = |link: &Link| {
+        link.heard.read(|heard| {
+            (
+                heard.giving_up.contains(&volume) || heard.given_up.contains(&volume),
+                heard.dropped.contains(&volume),
+            )
+        })
+    };
+    link.order(Order::GiveUp(volume.clone()));
+    hear(
+        cluster.as_ref(),
+        &link.heard,
+        told(wire::told::Told::Dropped(wire::TellDropped {
+            volume: "dsk_a".into(),
+        })),
+    )
+    .await;
+    assert_eq!(state(&link), (true, true), "given up and dropped");
+    for warm in [Order::WarmHeld(volume.clone()), Order::Warm(volume.clone())] {
+        link.order(warm);
+        assert_eq!(
+            state(&link),
+            (false, false),
+            "ordered warm again, never told so: neither given up nor dropped, to be given up again"
+        );
+        link.order(Order::GiveUp(volume.clone()));
+        hear(
+            cluster.as_ref(),
+            &link.heard,
+            told(wire::told::Told::Dropped(wire::TellDropped {
+                volume: "dsk_a".into(),
+            })),
+        )
+        .await;
+        assert_eq!(state(&link), (true, true), "given up and dropped again");
+    }
+}
