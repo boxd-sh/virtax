@@ -666,6 +666,7 @@ async fn a_freeze_is_told_frozen_and_what_was_told_is_told_again_on_a_new_link()
     worker.order(ordered::Order::Freeze(virtax_storage::OrderFreeze {
         volume: "disk-c".to_owned(),
         live: "disk-c-live-2".to_owned(),
+        if_written: false,
     }));
     let frozen = told::Told::Frozen(virtax_storage::TellFrozen {
         volume: "disk-c".to_owned(),
@@ -1499,6 +1500,7 @@ async fn a_layer_of_memory_and_a_frozen_layer_of_a_disk_go_into_the_pool_and_mem
             worker.order(ordered::Order::Freeze(virtax_storage::OrderFreeze {
                 volume: volume.clone(),
                 live: format!("{volume}-live-2"),
+                if_written: false,
             }));
             let mut frozen = false;
             let mut whole = false;
@@ -1550,6 +1552,7 @@ async fn an_order_that_cannot_be_carried_out_is_told_failed_and_not_again_on_a_n
         order: Some(ordered::Order::Freeze(virtax_storage::OrderFreeze {
             volume: "never-warmed".to_owned(),
             live: "never-live".to_owned(),
+            if_written: false,
         })),
         trace: None,
     };
@@ -1960,6 +1963,7 @@ async fn a_layer_whose_forget_is_refused_as_in_use_is_told_whole_again() {
     worker.order(ordered::Order::Freeze(virtax_storage::OrderFreeze {
         volume: "disk-u".to_owned(),
         live: "disk-u-live-2".to_owned(),
+        if_written: false,
     }));
     let frozen = disk("disk-u-live");
     let whole_of = |told: &told::Told| matches!(told, told::Told::Whole(virtax_storage::TellWhole { layer: Some(layer), .. }) if *layer == frozen);

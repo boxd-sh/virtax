@@ -196,6 +196,14 @@ message TellFrozen {
   string live = 2;
 }
 
+// An OrderFreeze with if_written whose volume's live layer was not written
+// since it was made, and which has a frozen layer already: nothing is
+// frozen, and `live` is the live layer that goes on as it is.
+message TellUnwritten {
+  string volume = 1;
+  string live = 2;
+}
+
 message TellWarm {
   string volume = 1;
   // The layer this storage server writes the volume's writes to; empty from
@@ -312,6 +320,7 @@ message Told {
     TellDeleted deleted = 21;
     TellLetGo let_go = 22;
     TellDeleting deleting = 23;
+    TellUnwritten unwritten = 24;
   }
 }
 
@@ -462,6 +471,12 @@ message OrderWarm {
 message OrderFreeze {
   string volume = 1;
   string live = 2;
+  // Freeze the volume's live layer only if it was written since it was made
+  // (its log, so the same after a restart or a move), or if the volume has
+  // no frozen layer yet: answered TellFrozen when frozen into `live`, and
+  // TellUnwritten when the live layer is left as it is. False: frozen
+  // whatever it holds, answered TellFrozen, as before.
+  bool if_written = 3;
 }
 
 message OrderSave {

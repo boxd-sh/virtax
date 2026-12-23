@@ -182,11 +182,14 @@ impl Said {
             Told::Pinned { of, whole, lacks } => {
                 self.pinned.insert(of.clone(), (*whole, *lacks));
             }
+            // Answered again from the disk's own log if the worker orders it
+            // again on a new conversation: nothing to remember.
             Told::Local(_)
             | Told::Disk(_)
             | Told::Waiting(_)
             | Told::Deleted(_)
-            | Told::Deleting(_) => {}
+            | Told::Deleting(_)
+            | Told::Unwritten { .. } => {}
         }
     }
 

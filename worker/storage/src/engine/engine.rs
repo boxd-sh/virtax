@@ -2436,6 +2436,36 @@ impl Engine {
         Ok(Layer::new(name.clone(), store, ExtentMap::default(), log))
     }
 
+    /// Freezes `volume`'s live layer into `live` as [`Engine::freeze`] does,
+    /// but only if it was written since it was made (said by its own log,
+    /// so the same after a restart of this program or on the worker the
+    /// volume has just moved to), or if the volume has no frozen layer yet.
+    /// Else nothing is frozen: the live layer goes on as it is, told so,
+    /// and a capture or a hibernation names the volume's layers as they are.
+    /// A live layer frozen into `live` already is told frozen again.
+    pub fn freeze_if_written(
+        &self,
+        volume: &VolumeName,
+        live: LayerName,
+    ) -> Result<(), EngineError> {
+        let disk = self
+            .disk(volume)
+            .ok_or_else(|| EngineError::NotWarm(volume.clone()))?;
+        let chain = disk.chain();
+        let Some(old) = chain.live.clone() else {
+            return Err(EngineError::NoLiveLayer(volume.clone()));
+        };
+        if old.is_released() || old.name == live || old.written() || chain.frozen.is_empty() {
+            return self.freeze(volume, live);
+        }
+        tracing::info!(%volume, live = %old.name, "a volume's live layer was not written since it was made: it is not frozen, and goes on as it is");
+        self.shared.tell(Told::Unwritten {
+            volume: volume.clone(),
+            live: old.name.clone(),
+        });
+        Ok(())
+    }
+
     pub fn freeze(&self, volume: &VolumeName, live: LayerName) -> Result<(), EngineError> {
         let _opening = self.forgetting.read().map_err(|_| EngineError::Stopped)?;
         let disk = self

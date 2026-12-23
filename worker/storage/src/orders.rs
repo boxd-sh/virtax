@@ -57,6 +57,7 @@ enum Job {
     Freeze {
         volume: VolumeName,
         live: LayerName,
+        if_written: bool,
     },
     Save(MemoryLayerName),
     Bring(MemoryLayerName),
@@ -148,12 +149,15 @@ impl Job {
                     volume: volume.as_str().to_owned(),
                     until_resumed: *until_resumed,
                 }),
-                Self::Freeze { volume, live } => {
-                    crate::ordered::Order::Freeze(crate::OrderFreeze {
-                        volume: volume.as_str().to_owned(),
-                        live: live.as_str().to_owned(),
-                    })
-                }
+                Self::Freeze {
+                    volume,
+                    live,
+                    if_written,
+                } => crate::ordered::Order::Freeze(crate::OrderFreeze {
+                    volume: volume.as_str().to_owned(),
+                    live: live.as_str().to_owned(),
+                    if_written: *if_written,
+                }),
                 Self::Save(layer) => crate::ordered::Order::Save(crate::OrderSave {
                     layer: layer.as_str().to_owned(),
                 }),
@@ -369,7 +373,15 @@ impl Orders {
                 volume,
                 until_resumed,
             }],
-            Order::Freeze { volume, live } => vec![Job::Freeze { volume, live }],
+            Order::Freeze {
+                volume,
+                live,
+                if_written,
+            } => vec![Job::Freeze {
+                volume,
+                live,
+                if_written,
+            }],
             Order::Save(layer) => vec![Job::Save(layer)],
             Order::Bring(layers) => layers.into_iter().map(Job::Bring).collect(),
             Order::Keep { point, state, seen } => {
@@ -600,8 +612,19 @@ impl Orders {
                     self.blocks.grown(volume);
                 }
             }
-            Job::Freeze { volume, live } => {
+            Job::Freeze {
+                volume,
+                live,
+                if_written: false,
+            } => {
                 self.engine.freeze(volume, live.clone())?;
+            }
+            Job::Freeze {
+                volume,
+                live,
+                if_written: true,
+            } => {
+                self.engine.freeze_if_written(volume, live.clone())?;
             }
             Job::Release(volume) => {
                 let serving = || -> Result<(), Failed> {
