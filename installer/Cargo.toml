@@ -9,6 +9,10 @@ publish.workspace = true
 name = "virtax-install"
 path = "src/main.rs"
 
+[[test]]
+name = "the_computer_s_ssh"
+harness = false
+
 [features]
 # The test cluster's own `endpoint` command (installer/try/endpoint builds with it): never in a release, which builds
 # virtax-install without features (release/build), so the released command line is the spec's alone.
