@@ -5,9 +5,12 @@
 #   irm https://storage.googleapis.com/virtax-releases/install-vx.ps1 | iex
 #
 # VIRTAX_BASE_URL is where releases are taken from, VIRTAX_VERSION the release, and VIRTAX_INSTALL_DIR the directory
-# vx.exe goes into (by default %LOCALAPPDATA%\Programs\virtax).
+# vx.exe goes into (by default $DefaultInstallDir, below).
 
 $DefaultBaseUrl = "https://storage.googleapis.com/virtax-releases"
+# Where vx.exe goes unless VIRTAX_INSTALL_DIR says otherwise, with Windows' %NAME% for a variable. The one place it is
+# written: install-vx-test.ps1 reads it from this line.
+$DefaultInstallDir = '%LOCALAPPDATA%\Programs\virtax'
 
 & {
     $ErrorActionPreference = 'Stop'
@@ -18,7 +21,7 @@ $DefaultBaseUrl = "https://storage.googleapis.com/virtax-releases"
     $base = if ($env:VIRTAX_BASE_URL) { $env:VIRTAX_BASE_URL } else { $DefaultBaseUrl }
     if (-not $base) { throw "VIRTAX_BASE_URL cannot be empty" }
     $base = $base.TrimEnd('/')
-    $into = if ($env:VIRTAX_INSTALL_DIR) { $env:VIRTAX_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA 'Programs\virtax' }
+    $into = if ($env:VIRTAX_INSTALL_DIR) { $env:VIRTAX_INSTALL_DIR } else { [Environment]::ExpandEnvironmentVariables($DefaultInstallDir) }
 
     $arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
     if ($arch -ne 'AMD64') { throw "unsupported architecture: $arch (vx is built for Windows on x86-64)" }

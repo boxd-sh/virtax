@@ -89,7 +89,10 @@ Write-Host "install-vx-test: what Invoke-WebRequest fetched carries: $(if ($stre
 
 $pathBefore = Get-UserPath
 $scratchBefore = (Get-Scratch).Count
-$default = Join-Path $env:LOCALAPPDATA 'Programs\virtax'
+# Where the script puts vx by default, read from its one line that says it.
+$placed = Select-String -LiteralPath $script -Pattern "^\`$DefaultInstallDir = '(.+)'$"
+if (-not $placed) { throw "install-vx.ps1 has no `$DefaultInstallDir line" }
+$default = [Environment]::ExpandEnvironmentVariables($placed.Matches[0].Groups[1].Value)
 try {
     # A wrong sum: stopped, and nothing left.
     $into = Join-Path ([IO.Path]::GetTempPath()) ("vx-into-" + [Guid]::NewGuid().ToString('N'))
