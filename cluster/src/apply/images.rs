@@ -344,8 +344,40 @@ fn waiting(state: &State, digest: &str) -> Vec<String> {
         .collect()
 }
 
+/// Why a disk made from an image is not taken as ready from the tenth rules
+/// on: its worker made another layer than the one the image has, or did not
+/// say which.
+fn not_the_image_s(made: &str, image: &str) -> String {
+    match made {
+        "" => format!(
+            "the worker did not say which layer it made the disk into, and the image's layer is {image}: no disk is ready over a layer that was never written"
+        ),
+        made => format!(
+            "the disk was made into the layer {made}, and the image's layer is {image}: no disk is ready over a layer that was never written"
+        ),
+    }
+}
+
 pub fn disk_ready(state: &mut State, made: proto::ReadyDisk) -> Applied {
     let digest = digest_of(state, &made.disk);
+    if crate::rules::tenth(state)
+        && let Some(digest) = &digest
+    {
+        let image = state
+            .table::<Images>()
+            .get(digest)
+            .map(|image| image.layer.clone())
+            .unwrap_or_default();
+        if made.layer != image {
+            return disk_failed(
+                state,
+                proto::reported::Failed {
+                    failed: made.disk,
+                    why: not_the_image_s(&made.layer, &image),
+                },
+            );
+        }
+    }
     let answer = ready(state, &made.disk, made.size, made.says.clone())?;
     let Some(digest) = digest else {
         return Ok(answer);
@@ -449,3 +481,6 @@ pub fn removed_disk(state: &mut State, disk: &str) {
         .unwrap_or_default();
     state.update::<Images, _>(&digest, |image| image.maker = next);
 }
+
+#[cfg(test)]
+mod ready_layer_tests;
