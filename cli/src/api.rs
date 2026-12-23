@@ -1,6 +1,5 @@
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -51,10 +50,7 @@ fn variable(name: &str) -> Option<String> {
 }
 
 fn file() -> Option<PathBuf> {
-    let base = variable("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| variable("HOME").map(|home| PathBuf::from(home).join(".config")))?;
-    Some(base.join("virtax").join("session.json"))
+    Some(crate::system::own_directory()?.join("session.json"))
 }
 
 pub fn remembered() -> Option<Remembered> {
@@ -71,21 +67,12 @@ pub fn remember(remembered: &Remembered) -> Result<(), Failure> {
             .detail("file", path.display().to_string())
     };
     if let Some(directory) = path.parent() {
-        fs::create_dir_all(directory).map_err(cannot)?;
-        let _ = fs::set_permissions(directory, fs::Permissions::from_mode(0o700));
+        crate::system::own_directory_made(directory).map_err(cannot)?;
     }
     let text = serde_json::to_vec_pretty(remembered)
         .map_err(|_| Failure::unavailable("the session cannot be remembered"))?;
     let temporary = path.with_extension("json.new");
-    let mut out = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&temporary)
-        .map_err(cannot)?;
-    out.set_permissions(fs::Permissions::from_mode(0o600))
-        .map_err(cannot)?;
+    let mut out = crate::system::own_file(&temporary).map_err(cannot)?;
     out.write_all(&text).map_err(cannot)?;
     fs::rename(&temporary, &path).map_err(cannot)?;
     Ok(())

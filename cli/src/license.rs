@@ -3,7 +3,6 @@ use std::path::Path;
 use std::time::SystemTime;
 
 use clap::{Args, Subcommand};
-use nix::sys::termios::{self, LocalFlags, SetArg};
 use virtax::{LicenseSeen, Licensed, NodeSize, ReportLicense, Reporting, UsageReport};
 
 use crate::Ran;
@@ -73,17 +72,9 @@ fn from_file(path: &str) -> Result<String, Failure> {
 }
 
 async fn asked(cx: &Cx) -> Result<Text, Failure> {
-    let stdin = std::io::stdin();
-    let unread = |error: nix::Error| {
-        Failure::invalid("standard input cannot be read").detail("error", error.to_string())
-    };
-    let before = termios::tcgetattr(&stdin).map_err(unread)?;
-    let mut hidden = before.clone();
-    hidden.local_flags.remove(LocalFlags::ECHO);
-    hidden.local_flags.insert(LocalFlags::ECHONL);
     cx.out
         .status(Status::Doing, "Paste the license, then press Enter");
-    termios::tcsetattr(&stdin, SetArg::TCSANOW, &hidden).map_err(unread)?;
+    let hidden = crate::system::Hidden::enter()?;
     let (sender, line) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
         let mut text = String::new();
@@ -94,7 +85,7 @@ async fn asked(cx: &Cx) -> Result<Text, Failure> {
         line = line => Some(line),
         _ = tokio::signal::ctrl_c() => None,
     };
-    let _ = termios::tcsetattr(&stdin, SetArg::TCSANOW, &before);
+    drop(hidden);
     match read {
         None => Ok(Text::Interrupted),
         Some(Ok(Ok(text))) => Ok(Text::Read(text)),

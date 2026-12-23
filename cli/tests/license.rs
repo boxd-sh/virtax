@@ -234,6 +234,7 @@ async fn vx(api: Ipv4Addr, words: &[&str], input: &[u8]) -> Output {
         .env("VIRTAX_API", api.to_string())
         .env("VIRTAX_API_KEY", "secret")
         .env("HOME", std::env::temp_dir().join("vx-license"))
+        .env("LOCALAPPDATA", std::env::temp_dir().join("vx-license"))
         .env("NO_COLOR", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

@@ -1,3 +1,6 @@
+//! Unix only: a pseudo-terminal of its own (openpty) drives vx; Windows has its own test of the same (ConPTY).
+#![cfg(unix)]
+
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -172,6 +175,7 @@ impl Terminal {
             .env("VIRTAX_API", api.to_string())
             .env("VIRTAX_API_KEY", "secret")
             .env("HOME", home())
+            .env("LOCALAPPDATA", home())
             .env("NO_COLOR", "1")
             .stdin(end(&pty.slave))
             .stdout(end(&pty.slave))

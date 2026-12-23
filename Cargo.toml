@@ -160,6 +160,7 @@ virtio-queue = "0.18"
 vm-memory = { version = "0.18", features = ["backend-mmap"] }
 vm-superio = "0.8"
 vmm-sys-util = "0.15"
+windows-sys = "0.61"
 x509-parser = "0.18"
 zerocopy = "0.8"
 

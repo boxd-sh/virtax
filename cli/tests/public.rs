@@ -533,6 +533,7 @@ async fn vx_at(api: Option<&Api>, home: &PathBuf, words: &[&str], input: &[u8]) 
     command
         .args(words)
         .env("HOME", home)
+        .env("LOCALAPPDATA", home)
         .env("XDG_CONFIG_HOME", home.join("config"))
         .env_remove("NO_COLOR")
         .stdin(Stdio::piped())

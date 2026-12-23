@@ -2,10 +2,8 @@ use std::io::{IsTerminal, Read, Write as _};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use clap::Args;
-use nix::sys::termios::{self, SetArg, Termios};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use virtax_client::Link;
@@ -20,6 +18,7 @@ use crate::inert::{Kept, inert};
 use crate::json;
 use crate::making;
 use crate::out::{self, Out, Passed, Side, Status, Terminal, View};
+use crate::system::{Interrupt, Signal, Signals};
 use crate::words::{self, Inner, Services};
 
 pub const EXEC_FAILED: u8 = 125;
@@ -28,10 +27,6 @@ const CHUNK: usize = 64 * 1024;
 
 pub fn lost() -> Failure {
     Failure::unavailable("the connection to the machine was lost")
-}
-
-pub fn listen_for(kind: SignalKind) -> Result<Signal, Failure> {
-    signal(kind).map_err(|_| Failure::unavailable("vx cannot listen for signals"))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,29 +45,7 @@ pub fn window() -> Option<Window> {
     Some(Window { columns, rows })
 }
 
-pub struct Raw {
-    saved: Termios,
-}
-
-impl Raw {
-    pub fn enter() -> Result<Self, Failure> {
-        let stdin = std::io::stdin();
-        let unset = |error: nix::Error| {
-            Failure::unavailable(format!("the terminal cannot be set: {error}"))
-        };
-        let saved = termios::tcgetattr(&stdin).map_err(unset)?;
-        let mut raw = saved.clone();
-        termios::cfmakeraw(&mut raw);
-        termios::tcsetattr(&stdin, SetArg::TCSANOW, &raw).map_err(unset)?;
-        Ok(Self { saved })
-    }
-}
-
-impl Drop for Raw {
-    fn drop(&mut self) {
-        let _ = termios::tcsetattr(std::io::stdin(), SetArg::TCSANOW, &self.saved);
-    }
-}
+pub use crate::system::Raw;
 
 pub fn stdin() -> mpsc::Receiver<Vec<u8>> {
     let (sender, receiver) = mpsc::channel(16);
@@ -207,10 +180,7 @@ impl Exec {
             .exec(ReceiverStream::new(receiver))
             .await?
             .into_inner();
-        let mut interrupt = listen_for(SignalKind::interrupt())?;
-        let mut terminate = listen_for(SignalKind::terminate())?;
-        let mut hangup = listen_for(SignalKind::hangup())?;
-        let mut resized = listen_for(SignalKind::window_change())?;
+        let mut signals = Signals::listen(window)?;
         let raw = window.map(|_| Raw::enter()).transpose()?;
         let terminal = raw.is_some();
         let passing = if terminal {
@@ -240,33 +210,36 @@ impl Exec {
                     };
                     let _ = sender.send(sent).await;
                 }
-                _ = interrupt.recv() => {
-                    if terminal {
+                signal = signals.next() => match signal {
+                    Signal::Interrupt if terminal => {
                         drop(raw);
                         return Ok(INTERRUPTED);
                     }
-                    let _ = sender.send(sent_signal(api::Signal::Int)).await;
-                }
-                _ = terminate.recv() => {
-                    if terminal {
+                    Signal::Interrupt => {
+                        let _ = sender.send(sent_signal(api::Signal::Int)).await;
+                    }
+                    Signal::Terminate if terminal => {
                         drop(raw);
                         return Ok(signalled("TERM"));
                     }
-                    let _ = sender.send(sent_signal(api::Signal::Term)).await;
-                }
-                _ = hangup.recv() => {
-                    if terminal {
+                    Signal::Terminate => {
+                        let _ = sender.send(sent_signal(api::Signal::Term)).await;
+                    }
+                    Signal::Hangup if terminal => {
                         drop(raw);
                         return Ok(signalled("HUP"));
                     }
-                    let _ = sender.send(sent_signal(api::Signal::Hup)).await;
-                }
-                _ = resized.recv(), if terminal => {
-                    if let Some(now) = self::window() {
-                        let resize = api::Resize { columns: now.columns.into(), rows: now.rows.into() };
-                        let _ = sender.send(typed(api::typed::Typed::Resize(resize))).await;
+                    Signal::Hangup => {
+                        let _ = sender.send(sent_signal(api::Signal::Hup)).await;
                     }
-                }
+                    Signal::Resized if terminal => {
+                        if let Some(now) = self::window() {
+                            let resize = api::Resize { columns: now.columns.into(), rows: now.rows.into() };
+                            let _ = sender.send(typed(api::typed::Typed::Resize(resize))).await;
+                        }
+                    }
+                    Signal::Resized => {}
+                },
                 answer = answers.message() => {
                     let written = match answer {
                         Ok(Some(written)) => written,
@@ -315,7 +288,7 @@ impl Logs {
             follow: self.follow.then_some(true),
             tail: self.tail,
         };
-        let mut interrupt = listen_for(SignalKind::interrupt())?;
+        let mut interrupt = Interrupt::listen()?;
         let mut lines = cx
             .control()
             .await?
@@ -446,7 +419,7 @@ impl Tunnel {
             .send(tunnel_start(&self.machine, self.port))
             .await
             .map_err(|_| lost())?;
-        let mut interrupt = listen_for(SignalKind::interrupt())?;
+        let mut interrupt = Interrupt::listen()?;
         let mut answers = cx
             .control()
             .await?
@@ -481,7 +454,7 @@ impl Tunnel {
                 .detail("listen", at.to_string())
         })?;
         let bound = listener.local_addr().unwrap_or(at);
-        let mut interrupt = listen_for(SignalKind::interrupt())?;
+        let mut interrupt = Interrupt::listen()?;
         let client = cx.control().await?.inside.clone();
         let out: Out = cx.out;
         out.status(
@@ -537,7 +510,7 @@ impl Call {
         };
         let (sender, receiver) = mpsc::channel(16);
         sender.send(start).await.map_err(|_| lost())?;
-        let mut interrupt = listen_for(SignalKind::interrupt())?;
+        let mut interrupt = Interrupt::listen()?;
         let mut keys = stdin();
         tokio::spawn(async move {
             while let Some(bytes) = keys.recv().await {
