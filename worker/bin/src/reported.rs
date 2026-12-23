@@ -105,6 +105,7 @@ pub fn reporting(change: &Change) -> Reporting {
             disk: disk.0.clone(),
             size: *size,
             says: says.clone(),
+            layer: String::new(),
         }),
         Change::DiskFailed { disk, why } => R::Failed(cluster::reported::Failed {
             failed: disk.0.clone(),
@@ -164,6 +165,7 @@ pub fn reporting(change: &Change) -> Reporting {
                     .map(|disk| cluster::TakenDisk {
                         name: disk.name.0.clone(),
                         volume: disk.volume.0.clone(),
+                        top: String::new(),
                     })
                     .collect(),
             }),

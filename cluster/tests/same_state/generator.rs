@@ -321,6 +321,7 @@ impl Log {
             disk: disk.clone(),
             size: 0,
             says: None,
+            ..Default::default()
         }));
         let size = Some(model::Size {
             cpus: 1,
@@ -806,6 +807,7 @@ impl Log {
                     disk,
                     size: 0,
                     says: None,
+                    ..Default::default()
                 };
                 self.report(Reported::Ready(ready));
             }
@@ -1426,6 +1428,7 @@ impl Log {
                 disk,
                 size: self.dice.roll(4) << 30,
                 says: None,
+                ..Default::default()
             })),
         }
     }
@@ -2070,6 +2073,7 @@ impl Log {
                 disk: format!("d{i}"),
                 size: 0,
                 says: None,
+                ..Default::default()
             }));
             self.push(C::CreateMachine(proto::CreateMachine {
                 id: machine.clone(),
@@ -2226,6 +2230,7 @@ impl Log {
                 disk: format!("d{i}"),
                 size: 0,
                 says: None,
+                ..Default::default()
             }));
             self.push(C::CreateMachine(proto::CreateMachine {
                 id: format!("m{m}"),
@@ -2400,6 +2405,7 @@ impl Log {
                         command: vec![String::from("/bin/sh")],
                         ..Default::default()
                     }),
+                    ..Default::default()
                 }));
             }
         }
@@ -2638,6 +2644,7 @@ impl Log {
                 command: vec![String::from("/bin/sh")],
                 ..Default::default()
             }),
+            ..Default::default()
         }));
     }
 
@@ -3046,6 +3053,10 @@ fn seeded_beside(state: &mut proto::State) -> Beside {
 )]
 pub const NOT_MADE: &[(&str, &str)] = &[
     (
+        "Reported::HoldsNothing",
+        "of the tenth rules, and the fixtures are logs at rules 5: below them it is refused as a report of nothing, as by every build before",
+    ),
+    (
         "PinnedSaid",
         "of the ninth rules, and the fixtures are logs at rules 5: below them it is refused as an empty change, as by every build before; apply's pin tests apply it at 9",
     ),
@@ -3399,6 +3410,7 @@ impl Log {
             disk: String::from(disk),
             size: 0,
             says: None,
+            ..Default::default()
         }));
         i
     }
@@ -3882,6 +3894,7 @@ impl Log {
             disk: disk.clone(),
             size: 0,
             says: None,
+            ..Default::default()
         }));
         self.push(C::CreateMachine(proto::CreateMachine {
             id: machine.clone(),
@@ -3966,6 +3979,7 @@ impl Log {
             disk: disk.clone(),
             size: 0,
             says: None,
+            ..Default::default()
         }));
         self.push(C::PlugDevice(proto::PlugDevice {
             machine: m(),
@@ -4773,6 +4787,7 @@ impl Log {
                     command: vec![String::from("/bin/sh")],
                     ..Default::default()
                 }),
+                ..Default::default()
             }));
         }
         self.push(C::RemoveDisk(proto::RemoveDisk {
@@ -4803,6 +4818,7 @@ impl Log {
                 command: vec![String::from("/bin/sh")],
                 ..Default::default()
             }),
+            ..Default::default()
         }));
     }
 
@@ -5020,6 +5036,7 @@ impl Log {
                         disk,
                         size: 0,
                         says: None,
+                        ..Default::default()
                     })),
                     ..Default::default()
                 },

@@ -866,6 +866,7 @@ mod tests {
             .await;
             propose(C::Reported(proto::Reported {
                 reported: Some(proto::reported::Reported::Ready(proto::ReadyDisk {
+                    layer: String::new(),
                     disk: disk.clone(),
                     size: 0,
                     says: None,

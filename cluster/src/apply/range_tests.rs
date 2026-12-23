@@ -45,6 +45,7 @@ fn machine(state: &mut State, id: &str, network: &str, address: &str) -> Outcome
         state,
         change(Change::Reported(proto::Reported {
             reported: Some(Reported::Ready(proto::ReadyDisk {
+                layer: String::new(),
                 disk: disk.clone(),
                 size: 0,
                 says: None,

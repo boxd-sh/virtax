@@ -146,6 +146,7 @@ impl Log {
         self.grant(layer(&format!("{disk}-base")), "w1");
         self.report(Reported::Whole(layer(&format!("{disk}-base"))));
         self.report(Reported::Ready(proto::ReadyDisk {
+            layer: String::new(),
             disk: disk.clone(),
             size: 0,
             says: None,

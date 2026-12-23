@@ -107,6 +107,7 @@ async fn a_disk_is_pinned_and_unpinned_through_the_api_and_refused_as_the_spec_s
             change: Some(Change {
                 change: Some(change::Change::Reported(Reported {
                     reported: Some(reported::Reported::Ready(ReadyDisk {
+                        layer: String::new(),
                         disk: made.id.clone(),
                         size: 0,
                         says: None,

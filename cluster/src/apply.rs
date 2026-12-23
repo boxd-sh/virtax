@@ -4726,7 +4726,7 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
             machine.set_wanted(Phase::Stopped);
             Ok(Answer::of(&*machine))
         })?,
-        None => Err(malformed("what was reported")),
+        Some(Reported::HoldsNothing(_)) | None => Err(malformed("what was reported")),
     }
 }
 
@@ -5539,6 +5539,7 @@ mod tests {
             &mut state,
             change(Change::Reported(proto::Reported {
                 reported: Some(Reported::Ready(proto::ReadyDisk {
+                    layer: String::new(),
                     disk: String::from("d1"),
                     size: 0,
                     says: None,
@@ -5642,6 +5643,7 @@ mod tests {
             &mut state,
             change(Change::Reported(proto::Reported {
                 reported: Some(Reported::Ready(proto::ReadyDisk {
+                    layer: String::new(),
                     disk: String::from("d2"),
                     size: 0,
                     says: None,
@@ -5855,6 +5857,7 @@ mod tests {
             &mut state,
             change(Change::Reported(proto::Reported {
                 reported: Some(Reported::Ready(proto::ReadyDisk {
+                    layer: String::new(),
                     disk: String::from("d2"),
                     size: 0,
                     says: None,
@@ -6351,6 +6354,7 @@ mod tests {
         done::<model::Disk>(report(
             &mut state,
             Reported::Ready(proto::ReadyDisk {
+                layer: String::new(),
                 disk: String::from("d2"),
                 size: 0,
                 says: None,
@@ -6981,6 +6985,7 @@ mod tests {
             &mut state,
             change(Change::Reported(proto::Reported {
                 reported: Some(Reported::Ready(proto::ReadyDisk {
+                    layer: String::new(),
                     disk: String::from("d1"),
                     size: 4096,
                     says: Some(says.clone()),
@@ -7038,6 +7043,7 @@ mod tests {
         done(report(
             state,
             Reported::Ready(proto::ReadyDisk {
+                layer: String::new(),
                 disk: String::from(disk),
                 size: 4096,
                 says: Some(says.clone()),
