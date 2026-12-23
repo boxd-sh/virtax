@@ -29,3 +29,35 @@ pub fn executable(path: &Path, text: &str) {
         path.display()
     );
 }
+
+/// Whether nobody but its owner may read or write `path`: on Unix its mode is
+/// 0700 for a directory and 0600 for a file; on Windows its access list is
+/// protected from its directory's and has one entry, which allows the person
+/// running the test everything.
+pub fn its_owner_s_alone(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let meta = std::fs::metadata(path).expect("there");
+        let want = if meta.is_dir() { 0o700 } else { 0o600 };
+        meta.permissions().mode() & 0o777 == want
+    }
+    #[cfg(windows)]
+    {
+        let (list, sid) = crate::alone::access_list(path).expect("its access list reads");
+        let inherited = if path.is_dir() { "OICI" } else { "" };
+        [
+            format!("D:P(A;{inherited};FA;;;{sid})"),
+            format!("D:P(A;{inherited};GA;;;{sid})"),
+        ]
+        .contains(&list)
+    }
+}
+
+/// A link at `link` to the directory `target`, which may not be there.
+pub fn link_dir(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).expect("the link is made");
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(target, link).expect("the link is made");
+}

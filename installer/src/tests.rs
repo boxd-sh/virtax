@@ -1302,3 +1302,31 @@ fn standard_input_past_its_bound_is_refused() {
         "the bound itself is taken"
     );
 }
+
+/// What the installer embeds is the checkout's bytes, and every script and
+/// file of it runs or is read on a Linux host: none may have its line ends
+/// turned into CRLF, as a checkout on Windows does unless told otherwise.
+#[test]
+fn nothing_the_installer_embeds_holds_a_carriage_return() {
+    fn each(path: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+        if path.is_dir() {
+            for entry in std::fs::read_dir(path).expect("the directory reads") {
+                each(&entry.expect("an entry").path(), found);
+            }
+        } else {
+            found.push(path.to_owned());
+        }
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = vec![
+        root.join("cluster.example.toml"),
+        root.join("single-node.example.toml"),
+    ];
+    each(&root.join("node"), &mut files);
+    assert!(files.len() > 3, "{files:?}");
+    let carrying: Vec<_> = files
+        .iter()
+        .filter(|file| std::fs::read(file).expect("it reads").contains(&b'\r'))
+        .collect();
+    assert!(carrying.is_empty(), "CRLF in {carrying:?}");
+}

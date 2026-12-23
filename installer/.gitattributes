@@ -1,0 +1,3 @@
+# What the installer embeds and sends to Linux hosts is kept byte for byte as committed, on every system it is
+# checked out on: a checkout that turned line ends into CRLF would hand a host a script bash cannot run.
+* -text

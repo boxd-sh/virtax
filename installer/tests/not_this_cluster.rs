@@ -380,7 +380,10 @@ fn a_state_given_as_a_link_is_made_where_the_link_leads_and_nothing_is_left_besi
             std::fs::create_dir(&target).expect("the test is set up");
         }
         let link = dir.path().join("state");
+        #[cfg(unix)]
         std::os::unix::fs::symlink(&target, &link).expect("the test is set up");
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(&target, &link).expect("the test is set up");
         let output = dry_run(&cluster, Some(&link));
         assert!(
             output.status.success(),

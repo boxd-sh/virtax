@@ -5,7 +5,8 @@
 
 use std::collections::BTreeMap;
 use std::io;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
@@ -37,7 +38,7 @@ fn install_node_function(name: &str) -> &'static str {
 
 /// Every file under `dir`: its bytes, mode and time of change, compared
 /// without ever being printed.
-fn files(dir: &Path) -> BTreeMap<PathBuf, (Vec<u8>, u32, i64, i64)> {
+fn files(dir: &Path) -> BTreeMap<PathBuf, (Vec<u8>, bool, std::time::SystemTime)> {
     let mut found = BTreeMap::new();
     for entry in std::fs::read_dir(dir).expect("the state reads") {
         let entry = entry.expect("an entry");
@@ -46,9 +47,8 @@ fn files(dir: &Path) -> BTreeMap<PathBuf, (Vec<u8>, u32, i64, i64)> {
             entry.path(),
             (
                 std::fs::read(entry.path()).unwrap_or_default(),
-                meta.mode(),
-                meta.mtime(),
-                meta.mtime_nsec(),
+                crate::stubs::its_owner_s_alone(&entry.path()),
+                meta.modified().expect("its time"),
             ),
         );
     }
@@ -160,11 +160,7 @@ fn the_authority_is_made_only_when_neither_of_its_files_is_there_and_the_cluster
     assert!(second.ca_cert_pem.is_some() && second.ca_key_pem.is_some());
     assert!(first.kek == second.kek && first.node_key == second.node_key);
     for name in ["ca.pem", "ca-key.pem"] {
-        let mode = std::fs::metadata(dir.join(name))
-            .expect("made")
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o777, 0o600, "{name}");
+        assert!(crate::stubs::its_owner_s_alone(&dir.join(name)), "{name}");
     }
     let third = ClusterState::load_or_init(&dir, true).expect("the same state");
     assert!(
@@ -282,10 +278,9 @@ fn an_empty_state_directory_is_made_whole_aside_and_put_in_place_as_one() {
             Step::SyncDir(parent.path().to_owned()),
         ]
     );
-    let mode = |path: &Path| std::fs::metadata(path).expect("there").permissions().mode() & 0o777;
-    assert_eq!(mode(&dir), 0o700);
+    assert!(crate::stubs::its_owner_s_alone(&dir));
     for name in ["kek", "node-key", "ca.pem", "ca-key.pem"] {
-        assert_eq!(mode(&dir.join(name)), 0o600, "{name}");
+        assert!(crate::stubs::its_owner_s_alone(&dir.join(name)), "{name}");
     }
     let again = ClusterState::load_or_init(&dir, true).expect("whole");
     assert!(again.kek == state.kek && again.node_key == state.node_key);
@@ -365,6 +360,7 @@ fn path_with(bin: &Path) -> String {
     )
 }
 
+#[cfg(unix)]
 #[test]
 fn the_node_writer_syncs_the_file_before_it_is_put_in_place_and_the_directory_after() {
     let dir = TempDir::new().expect("a directory");
@@ -991,7 +987,7 @@ fn a_state_given_as_a_link_is_made_where_the_link_leads() {
             std::fs::create_dir(&target).unwrap();
         }
         let link = parent.path().join("state");
-        std::os::unix::fs::symlink("kept", &link).unwrap();
+        crate::stubs::link_dir(Path::new("kept"), &link);
         let state = ClusterState::load_or_init(&link, true).expect("made where the link leads");
         assert!(
             std::fs::symlink_metadata(&link)
@@ -1014,7 +1010,7 @@ fn a_file_the_disk_creates_is_its_owner_s_alone_before_a_byte_is_written() {
     let file = private_file(&path).expect("created");
     let meta = file.metadata().expect("its metadata");
     assert_eq!(meta.len(), 0, "nothing is written yet");
-    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    assert!(crate::stubs::its_owner_s_alone(&path));
     assert!(
         private_file(&path).is_err(),
         "a file that is there is not opened"
@@ -1027,11 +1023,14 @@ fn the_disk_s_syncs_ask_the_kernel_to_sync() {
     let path = dir.path().join("file");
     Disk.create_file(&path, b"bytes").expect("created");
     assert!(Disk.sync_file(&path).is_ok() && Disk.sync_dir(dir.path()).is_ok());
-    let device = Path::new("/dev/null");
-    assert!(
-        Disk.sync_file(device).is_err() && Disk.sync_dir(device).is_err(),
-        "a device that cannot be synced says so: the sync reaches the kernel"
-    );
+    #[cfg(unix)]
+    {
+        let device = Path::new("/dev/null");
+        assert!(
+            Disk.sync_file(device).is_err() && Disk.sync_dir(device).is_err(),
+            "a device that cannot be synced says so: the sync reaches the kernel"
+        );
+    }
 }
 
 #[test]
@@ -1067,6 +1066,7 @@ fn write_whole_writes_aside_syncs_and_puts_in_place() {
     assert_eq!(names(dir.path()), ["api-key"]);
 }
 
+#[cfg(unix)]
 fn called(log: &Path) -> Vec<String> {
     std::fs::read_to_string(log)
         .unwrap_or_default()
@@ -1075,6 +1075,7 @@ fn called(log: &Path) -> Vec<String> {
         .collect()
 }
 
+#[cfg(unix)]
 #[test]
 fn the_record_is_written_aside_synced_and_put_in_place() {
     let dir = TempDir::new().expect("a directory");
@@ -1121,6 +1122,7 @@ fn the_record_is_written_aside_synced_and_put_in_place() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn the_module_s_load_and_options_files_are_put_whole() {
     for written_in_place in [
