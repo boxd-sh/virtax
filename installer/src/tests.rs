@@ -1330,3 +1330,62 @@ fn nothing_the_installer_embeds_holds_a_carriage_return() {
         .collect();
     assert!(carrying.is_empty(), "CRLF in {carrying:?}");
 }
+
+/// A cluster file saved on Windows ends its lines with CR LF, which TOML keeps
+/// inside a multi-line string: what is rendered for every host from it is the
+/// same bytes as from the file with LF, a CA's certificate and key and a host
+/// service's configuration included, and holds no CR.
+#[test]
+fn a_cluster_file_with_crlf_line_ends_renders_what_the_lf_file_renders() {
+    let (certificate, key) = crate::state::generate_default_ca().expect("an authority");
+    let lf = format!(
+        r#"
+[cluster]
+default_issuer = "own"
+
+[[cluster.issuers]]
+kind = "ca"
+name = "own"
+certificate = """
+{certificate}"""
+key = '''
+{key}'''
+
+[[cluster.host_services]]
+name = "metadata"
+at = "10.64.0.10"
+image = "ghcr.io/example/metadata:latest"
+config = {{ text = """
+first line
+second line
+""" }}
+
+[[control]]
+name = "ctl-0"
+ssh = "ubuntu@10.0.0.1"
+at = "10.0.0.1"
+"#
+    );
+    let crlf = lf.replace('\n', "\r\n");
+    assert!(crlf.contains("\r\n") && !lf.contains('\r'));
+    let temp = TempDir::new().expect("temp dir");
+    let state = ClusterState::load_or_init(temp.path(), false).expect("init state");
+    let files = |text: &str| -> Vec<String> {
+        let spec = ClusterSpec::parse(text).expect("a valid cluster file");
+        let rendered = render_all(&spec, &state).expect("rendered");
+        let mut files = Vec::new();
+        for control in &rendered.controls {
+            files.extend([control.control_toml.clone(), control.console_env.clone()]);
+        }
+        files
+    };
+    let (from_lf, from_crlf) = (files(&lf), files(&crlf));
+    assert!(
+        from_lf
+            .iter()
+            .any(|file| file.contains("second line") && file.contains("BEGIN CERTIFICATE")),
+        "the certificate and the service's configuration are rendered for a host"
+    );
+    assert_eq!(from_crlf, from_lf, "the same bytes for every host");
+    assert!(from_crlf.iter().all(|file| !file.contains('\r')));
+}
