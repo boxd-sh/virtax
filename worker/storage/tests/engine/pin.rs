@@ -358,6 +358,34 @@ fn pinned_memory_dir(place: &Place, node: &str) -> std::path::PathBuf {
     place.dir.path().join(node).join("pinned-memory")
 }
 
+/// A pinned layer of memory that this worker is told to forget, as a merge of
+/// the layers of a machine's memory has it forget those it merged away, keeps
+/// its pin's copy here: a start from the pinned point is still brought from
+/// this worker, with the pool gone.
+#[test]
+fn a_pinned_layer_of_memory_told_forgotten_keeps_its_copy_here() {
+    let place = Place::small();
+    let memory = memory_saved(&place, MEMORY);
+    let pool = Going::new(place.base());
+    let engine = place.worker_on("worker-1", Arc::clone(&pool) as Arc<dyn PoolIo>);
+    engine.pin(std::slice::from_ref(&pinned_memory()));
+    until("the pinned layer of memory is told whole", || {
+        pinned(&place, &pinned_memory()).last() == Some(&(true, 0))
+    });
+    engine
+        .forget(&[LocalLayer::Memory(memory_layer())])
+        .expect("forgotten");
+    assert!(
+        on_disk(&pinned_memory_dir(&place, "worker-1")) >= MEMORY,
+        "the pin's copy stays"
+    );
+    pool.gone.store(true, Ordering::SeqCst);
+    assert!(
+        brought(&engine, MEMORY).expect("brought from here") == memory,
+        "what is brought is what was saved"
+    );
+}
+
 #[test]
 fn a_pinned_layer_of_memory_is_brought_from_this_worker_with_the_pool_gone_and_unpinned_from_the_pool()
  {
