@@ -474,6 +474,7 @@ impl Terminal {
     fn modes_kept(&self) -> i64 {
         let before = self.said("before");
         let after = self.said("after");
+        println!("the console's modes (input, output): before {before:?}, after {after:?}");
         assert_eq!(
             before, after,
             "the console's modes after vx (input, output)"
