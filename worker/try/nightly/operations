@@ -98,6 +98,20 @@ def logged_at(line):
         return None
 
 
+CARRIED_ON = '"virtax.machine.carry_on"'
+RUNS = "the machine runs"
+WAKE_LINES = (CARRIED_ON, RUNS)
+
+
+def wake_took(lines):
+    """The worker's own part of a wake in its log LINES, in seconds: from its first order to its storage server for
+    the machine carried on to its first "the machine runs" after; None when they do not say both."""
+    began = next((logged_at(line) for line in lines
+                  if "carry_on" in line and "ordering the storage server" in line), None)
+    ran = next((logged_at(line) for line in lines if RUNS in line), None)
+    return ran - began if began is not None and ran is not None and ran >= began else None
+
+
 class Gave(Exception):
     """An operation did not give what it should."""
 
@@ -369,12 +383,9 @@ class Operations:
         for worker, path in logs.items():
             if not path or sizes.get(worker) is None:
                 continue
-            lines = nightly.log_lines(worker, path, sizes[worker], machine)
-            began = next((logged_at(line) for line in lines
-                          if "carry_on" in line and "ordering the storage server" in line), None)
-            ran = next((logged_at(line) for line in lines if "the machine runs" in line), None)
-            if began is not None and ran is not None and ran >= began:
-                return ran - began
+            took = wake_took(nightly.log_lines(worker, path, sizes[worker], machine, holding=WAKE_LINES))
+            if took is not None:
+                return took
         return None
 
     def hibernate_2g(self):

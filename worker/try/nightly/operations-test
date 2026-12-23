@@ -1,0 +1,82 @@
+#!/bin/bash
+# Tests what worker/try/nightly/operations reads of a wake from a worker's log, on this computer: a stand-in ssh runs
+# the stage's own command on a log written here, as a real worker's is (its colours included). The wake's first line,
+# an order to the storage server for the machine carried on, is far ahead of its "the machine runs": more than 200
+# other lines naming the machine come between. Checked: the worker's part of the wake is read from both lines; and a
+# read of the last 200 lines naming the machine is seen to lose the first, so that it gives no figure.
+#
+#   worker/try/nightly/operations-test
+set -uo pipefail
+stage=$(cd "$(dirname "$0")" && pwd)
+here=$(mktemp -d)
+trap '[ -n "${KEEP:-}" ] || rm -rf "$here"' EXIT
+
+mkdir -p "$here/bin"
+cat >"$here/bin/ssh" <<'SSH'
+#!/bin/bash
+for command; do :; done
+exec bash -c "$command"
+SSH
+cat >"$here/bin/sudo" <<'SUDO'
+#!/bin/bash
+[ "$1" = -n ] && shift
+exec "$@"
+SUDO
+chmod +x "$here/bin/ssh" "$here/bin/sudo"
+
+PATH="$here/bin:$PATH" python3 - "$stage" "$here" <<'PY'
+import importlib.machinery
+import importlib.util
+import sys
+
+stage, here = sys.argv[1], sys.argv[2]
+loader = importlib.machinery.SourceFileLoader("operations", f"{stage}/operations")
+spec = importlib.util.spec_from_loader("operations", loader)
+operations = importlib.util.module_from_spec(spec)
+loader.exec_module(operations)
+nightly = operations.nightly
+nightly.SSH = ["ssh"]
+
+machine = "mch_b8cb64fe65592dd57b0b"
+D, O = "\x1b[2m", "\x1b[0m"
+
+
+def line(at, span, said):
+    return (f"{D}2026-12-23T06:43:{at:09.6f}Z{O} \x1b[32m INFO{O} {D}virtax.machine{{otel.name{O}{D}={O}"
+            f"\"virtax.machine.{span}\" virtax.machine.id{D}={O}{machine}}}: {said}\n")
+
+
+log = [line(0.5, "carry_on", "virtax_worker::link: ordering the storage server order=Bring([..])").replace(
+    machine, "mch_other")]
+log.append(line(0.604244, "carry_on", "virtax_worker::link: ordering the storage server order=Bring([..])"))
+for step in range(250):
+    log.append(line(0.7 + step / 1000, "follow",
+                    "virtax_worker::link: ordering the storage server order=Follow { .. }"))
+log.append(line(1.104244, "carry_on", f"virtax_worker::work: {operations.RUNS} id={machine}"))
+path = f"{here}/worker.log"
+with open(path, "w") as out:
+    out.write("before the wake\n")
+    out.writelines(log)
+
+bad = 0
+
+
+def check(what, ok, said=""):
+    global bad
+    print(f"{'ok' if ok else 'FAILED'}: {what}{'' if ok else f' ({said})'}")
+    bad += 0 if ok else 1
+
+
+since = len("before the wake\n")
+lines = nightly.log_lines("worker-1", path, since, machine, holding=operations.WAKE_LINES)
+took = operations.wake_took(lines)
+check("the worker's part of the wake is read from its first order to the machine running",
+      took is not None and abs(took - 0.5) < 1e-6, took)
+check("no other machine's line is read", not any("mch_other" in found for found in lines))
+check("only the wake's lines are read", len(lines) == 2, len(lines))
+
+unnarrowed = nightly.log_lines("worker-1", path, since, machine)
+check("a read of the last 200 lines naming the machine loses the first order, and gives nothing",
+      operations.wake_took(unnarrowed) is None, operations.wake_took(unnarrowed))
+sys.exit(1 if bad else 0)
+PY
