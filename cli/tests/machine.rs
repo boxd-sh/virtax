@@ -1352,16 +1352,37 @@ async fn a_file_read_into_a_directory_is_named_by_one_plain_name() {
         assert!(left.is_empty(), "{name:?} left {left:?}");
         assert!(!directory.parent().unwrap().join("x").exists(), "{name:?}");
     }
-    // A machine that gives no name: the last part of the path asked for, under the same rule.
+    // A machine that gives no name: the last part of the path asked for, past any / it ends in, under the same rule.
+    for asked in ["unnamed/..", "unnamed/x/."] {
+        let output = vx(
+            api,
+            &["machine", "fs", "read", "m-1", asked, "--output", to],
+            b"",
+        )
+        .await;
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{asked}: {}",
+            text(&output.stderr)
+        );
+        assert!(
+            text(&output.stderr).contains("not one plain name"),
+            "{asked}"
+        );
+        assert!(
+            std::fs::read_dir(&directory).unwrap().next().is_none(),
+            "{asked}"
+        );
+    }
     let output = vx(
         api,
-        &["machine", "fs", "read", "m-1", "unnamed/..", "--output", to],
+        &["machine", "fs", "read", "m-1", "unnamed/x/", "--output", to],
         b"",
     )
     .await;
-    assert_eq!(output.status.code(), Some(2), "{}", text(&output.stderr));
-    assert!(text(&output.stderr).contains("not one plain name"));
-    assert!(std::fs::read_dir(&directory).unwrap().next().is_none());
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    std::fs::remove_file(directory.join("x")).unwrap();
     let output = vx(
         api,
         &[
