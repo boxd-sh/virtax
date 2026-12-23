@@ -5957,20 +5957,40 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         if !kept.is_empty() {
             tracing::info!(%id, disks = ?kept, "disks the storage server does not serve stay held here until their machine is removed");
         }
-        self.until_heard(
+        // A machine a move to which was undone is no longer this worker's
+        // to let go of once the cluster has it on another worker: its disks
+        // are that worker's, and are not waited for here. A removal waits.
+        let node = self.node();
+        let elsewhere = || {
+            !removed
+                && self
+                    .parts
+                    .cluster
+                    .placed_where(id)
+                    .is_some_and(|(on, _)| on.is_some_and(|on| on != node))
+        };
+        let heard = &self.parts.link.heard;
+        self.waiting(
             DROPPING,
             "its disks to be let go",
             |order| {
                 matches!(order, Order::Drop { volume, .. } | Order::GiveUp(volume) | Order::LetGo { volume, .. } if volumes.contains(volume))
             },
-            |heard| {
-                volumes
-                    .iter()
-                    .filter(|volume| !kept.contains(*volume))
-                    .all(|volume| heard.dropped.contains(volume))
+            Wakes::AlsoOnTheCluster,
+            || {
+                elsewhere()
+                    || heard.read(|heard| {
+                        volumes
+                            .iter()
+                            .filter(|volume| !kept.contains(*volume))
+                            .all(|volume| heard.dropped.contains(volume))
+                    })
             },
         )
         .await?;
+        if elsewhere() {
+            tracing::info!(%id, disks = ?volumes, "the machine is on another worker now, which has its disks: they are not waited for here");
+        }
         for layer in let_go {
             give_back_held(
                 self.parts.cluster.as_ref(),
