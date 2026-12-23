@@ -19,7 +19,9 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, HANDLE, INVALID_HANDLE_VALUE, S_OK, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::System::Console::{
-    COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole,
+    COORD, ClosePseudoConsole, CreatePseudoConsole, ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT,
+    ENABLE_PROCESSED_INPUT, ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
+    GetConsoleMode, GetStdHandle, HPCON, ResizePseudoConsole, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
     SetConsoleCtrlHandler,
 };
 use windows_sys::Win32::System::Pipes::CreatePipe;
@@ -34,6 +36,8 @@ use windows_sys::Win32::System::Threading::{
 const CLI: &str = env!("CARGO_BIN_EXE_vx");
 const LEAVE: u8 = 0x1d;
 const WITHIN: Duration = Duration::from_secs(10);
+const PARENT: &str = "VX_TEST_CONSOLE_PARENT";
+const WORDS: &str = "\u{1f}";
 
 struct Terminal {
     console: HPCON,
@@ -86,6 +90,16 @@ fn environment(given: &[(&str, OsString)]) -> Vec<u16> {
 
 impl Terminal {
     fn open(api: Ipv4Addr, words: &[&str], columns: u16, rows: u16) -> Self {
+        Self::start(api, words, columns, rows, false)
+    }
+
+    /// vx started by a parent in the same pseudo console, which says the console's modes before vx, while it runs and
+    /// after it ends (as_a_console_parent).
+    fn under_parent(api: Ipv4Addr, words: &[&str], columns: u16, rows: u16) -> Self {
+        Self::start(api, words, columns, rows, true)
+    }
+
+    fn start(api: Ipv4Addr, words: &[&str], columns: u16, rows: u16, parent: bool) -> Self {
         // A program started in a process group of its own, as a runner starts each step, ignores Ctrl-C, and so does
         // all it starts; a terminal's programs do not. vx is started as a terminal starts it.
         // SAFETY: with no handler, the call only sets whether this process and what it starts ignore Ctrl-C
@@ -129,19 +143,32 @@ impl Terminal {
                 0
             );
         }
-        let mut line = wide(format!("\"{CLI}\""));
-        for word in words {
-            line.extend(wide(format!(" \"{word}\"")));
-        }
+        let mut line = if parent {
+            let this = std::env::current_exe().expect("this test's program");
+            wide(format!(
+                "\"{}\" --exact as_a_console_parent --nocapture --test-threads 1 --quiet",
+                this.display()
+            ))
+        } else {
+            let mut line = wide(format!("\"{CLI}\""));
+            for word in words {
+                line.extend(wide(format!(" \"{word}\"")));
+            }
+            line
+        };
         line.push(0);
         let home = home();
-        let mut environment = environment(&[
-            ("VIRTAX_API", api.to_string().into()),
+        let mut given = vec![
+            ("VIRTAX_API", OsString::from(api.to_string())),
             ("VIRTAX_API_KEY", "secret".into()),
             ("HOME", home.clone().into()),
             ("LOCALAPPDATA", home.into()),
             ("NO_COLOR", "1".into()),
-        ]);
+        ];
+        if parent {
+            given.push((PARENT, words.join(WORDS).into()));
+        }
+        let mut environment = environment(&given);
         // SAFETY: STARTUPINFOEXW and PROCESS_INFORMATION are plain C structs, for which all zeros is a valid value
         let mut start: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
         start.StartupInfo.cb =
@@ -366,4 +393,162 @@ async fn console_sends_the_keys_before_ctrl_right_bracket() {
     terminal.typed(b"exit\r\x1d");
     assert_eq!(terminal.exit(), Some(0));
     assert_eq!(*seen.typed.lock().expect("typed"), b"exit\r");
+}
+
+fn modes() -> (u32, u32) {
+    let (mut input, mut output) = (0, 0);
+    // SAFETY: the standard handles are this process's console's, and each mode is written to a live local
+    unsafe {
+        GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &raw mut input);
+        GetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), &raw mut output);
+    }
+    (input, output)
+}
+
+/// Not a test of its own: the parent under_parent starts in the pseudo console, which starts vx there with the words
+/// it is given and says the console's modes as <<before IN OUT>>, <<during IN OUT>> (the first that differ, while vx
+/// runs) and <<after IN OUT>>, then <<ended CODE>>. Run as a test, without its variable, it does nothing.
+#[test]
+fn as_a_console_parent() {
+    let Some(words) = std::env::var_os(PARENT) else {
+        return;
+    };
+    let words = words.into_string().expect("words");
+    let before = modes();
+    println!("<<before {} {}>>", before.0, before.1);
+    let mut vx = std::process::Command::new(CLI)
+        .args(words.split(WORDS))
+        .spawn()
+        .expect("vx starts");
+    let mut said = false;
+    let status = loop {
+        if let Some(status) = vx.try_wait().expect("vx's status") {
+            break status;
+        }
+        let now = modes();
+        if now != before && !said {
+            println!("<<during {} {}>>", now.0, now.1);
+            said = true;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let after = modes();
+    println!("<<after {} {}>>", after.0, after.1);
+    println!("<<ended {}>>", status.code().unwrap_or(-1));
+}
+
+impl Terminal {
+    /// What the parent said as <<NAME …>>, once it has said it.
+    fn said(&self, name: &str) -> Vec<i64> {
+        let start = format!("<<{name} ");
+        self.wait_for(start.as_bytes());
+        let until = Instant::now() + WITHIN;
+        loop {
+            let shown = String::from_utf8_lossy(&self.shown()).into_owned();
+            if let Some(at) = shown.find(&start)
+                && let Some(end) = shown[at..].find(">>")
+            {
+                return shown[at + start.len()..at + end]
+                    .split(' ')
+                    .map(|word| word.parse().expect("a number"))
+                    .collect();
+            }
+            assert!(Instant::now() < until, "<<{name}>> never ended");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The console's modes the parent saw before vx and after it, which must be the same, and the code vx ended with.
+    fn modes_kept(&self) -> i64 {
+        let before = self.said("before");
+        let after = self.said("after");
+        assert_eq!(
+            before, after,
+            "the console's modes after vx (input, output)"
+        );
+        self.said("ended")[0]
+    }
+
+    /// The modes vx put the console in while it ran: raw.
+    fn raw_while_running(&self) {
+        let during = self.said("during");
+        let (input, output) = (
+            u32::try_from(during[0]).expect("a mode"),
+            u32::try_from(during[1]).expect("a mode"),
+        );
+        assert_eq!(
+            input & (ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT),
+            0,
+            "input {input:#x}"
+        );
+        assert_ne!(input & ENABLE_VIRTUAL_TERMINAL_INPUT, 0, "input {input:#x}");
+        assert_ne!(
+            output & ENABLE_VIRTUAL_TERMINAL_PROCESSING,
+            0,
+            "output {output:#x}"
+        );
+    }
+}
+
+/// Between vx and the fake machine: a connection that can be cut, as a network that goes away cuts it.
+async fn cut_off(api: Ipv4Addr, last: u8) -> (Ipv4Addr, tokio::sync::watch::Sender<bool>) {
+    let at = Ipv4Addr::new(127, 79, 0, last);
+    let listener = tokio::net::TcpListener::bind((at, 7400))
+        .await
+        .expect("a loopback address to listen on");
+    let (cut, cutting) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        let mut cut_here = cutting.clone();
+        loop {
+            let mut inbound = tokio::select! {
+                accepted = listener.accept() => match accepted {
+                    Ok((inbound, _)) => inbound,
+                    Err(_) => return,
+                },
+                _ = cut_here.wait_for(|cut| *cut) => return,
+            };
+            let mut cutting = cutting.clone();
+            tokio::spawn(async move {
+                let Ok(mut outbound) = tokio::net::TcpStream::connect((api, 7400)).await else {
+                    return;
+                };
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
+                    _ = cutting.wait_for(|cut| *cut) => {}
+                }
+            });
+        }
+    });
+    (at, cut)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_console_s_modes_are_kept_when_vx_ends_as_the_command_does() {
+    let (api, _) = serve(17).await;
+    let mut terminal = Terminal::under_parent(api, &["machine", "exec", "m-1", "sh"], 80, 24);
+    terminal.wait_for(b"$");
+    terminal.raw_while_running();
+    terminal.typed(b"x");
+    assert_eq!(terminal.modes_kept(), 7);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_console_s_modes_are_kept_when_vx_leaves_on_ctrl_right_bracket() {
+    let (api, _) = serve(18).await;
+    let mut terminal = Terminal::under_parent(api, &["machine", "console", "m-1"], 80, 24);
+    terminal.wait_for(b"login:");
+    terminal.raw_while_running();
+    terminal.typed(&[LEAVE]);
+    assert_eq!(terminal.modes_kept(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_console_s_modes_are_kept_when_vx_loses_its_connection() {
+    let (machine, _) = serve(19).await;
+    let (api, cut) = cut_off(machine, 19).await;
+    let terminal = Terminal::under_parent(api, &["machine", "exec", "m-1", "sh"], 80, 24);
+    terminal.wait_for(b"$");
+    terminal.raw_while_running();
+    cut.send(true).expect("the cut");
+    assert_ne!(terminal.modes_kept(), 0);
 }
