@@ -4125,6 +4125,7 @@ fn capture(state: &mut State, change: proto::CaptureMachine) -> Applied {
                 .is_some_and(|taken| taken.kept)
         });
     fresh_id(state, &change.point)?;
+    let held = crate::rules::tenth(state) && kept_hibernation.is_none();
     let blocks: Vec<model::BlockDevice> = blocks(machine.shape.as_ref()).cloned().collect();
     let mut new = HashSet::new();
     for block in &blocks {
@@ -4151,7 +4152,11 @@ fn capture(state: &mut State, change: proto::CaptureMachine) -> Applied {
             .get(&block.disk)
             .cloned()
             .unwrap_or_default();
-        let chain = frozen_layers(state, &block.disk, &captured.live);
+        let chain = if held {
+            Vec::new()
+        } else {
+            frozen_layers(state, &block.disk, &captured.live)
+        };
         let disk = model::Disk {
             id: captured.disk.clone(),
             size: source.size,
@@ -4643,6 +4648,11 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
                 .of
                 .ok_or_else(|| malformed("what the point is made of"))?;
             let hidden = state.table::<Points>().get(&taken.point).is_none();
+            let tops = if crate::rules::tenth(state) && !hidden {
+                held_capture_chains(state, &taken.point, &of)?
+            } else {
+                Vec::new()
+            };
             let taken_of = match taken.machine.as_str() {
                 "" => taken
                     .point
@@ -4686,6 +4696,12 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
                 drop_taken_of(state, &tied, |state, known| {
                     known.point == taken.point || carries(state, &known.point)
                 });
+            }
+            for (disk, chain) in tops {
+                for layer in &chain {
+                    known_layer(state, disk_layer(&layer.layer));
+                }
+                state.update::<Volumes, _>(&disk, |volume| volume.chain = chain);
             }
             settle_points(state);
             noted()
@@ -4783,6 +4799,59 @@ fn segment_taken(segment: &proto::Segment) -> Refusal {
         at: segment.at,
     }
     .into()
+}
+
+/// From the tenth rules, the chain each disk of the point `point` takes from
+/// the worker's word that it took it: a capture of a machine a worker held
+/// names no chain at the ask, and its point's disk names the frozen layers of
+/// the machine's disk up to the one the word gives as its top. A disk whose
+/// chain is named already (asked below the tenth rules, or by an earlier
+/// word) is left as it is. A top left out says the disk holds nothing, and is
+/// taken only of a disk with no frozen layer; a top the disk's chain does not
+/// have as frozen is refused.
+fn held_capture_chains(
+    state: &State,
+    point: &str,
+    of: &proto::Taken,
+) -> Result<Vec<(String, Vec<proto::ChainLayer>)>, Refusal> {
+    let Some(point) = state.table::<Points>().get(&String::from(point)) else {
+        return Ok(Vec::new());
+    };
+    let mut chains = Vec::new();
+    for disk in &point.disks {
+        if volume(state, &disk.disk).is_none_or(|volume| !volume.chain.is_empty()) {
+            continue;
+        }
+        let Some(taken) = of.disks.iter().find(|taken| taken.name == disk.name) else {
+            continue;
+        };
+        let frozen: Vec<proto::ChainLayer> = blocks(point.shape.as_ref())
+            .find(|block| block.name == disk.name)
+            .and_then(|block| volume(state, &block.disk))
+            .into_iter()
+            .flat_map(|volume| volume.chain.iter())
+            .filter(|layer| layer.is() == Is::Frozen)
+            .cloned()
+            .collect();
+        let chain = match taken.top.as_str() {
+            "" if frozen.is_empty() => continue,
+            "" => {
+                return Err(malformed(
+                    "the top frozen layer of a captured disk that has frozen layers",
+                ));
+            }
+            top => match frozen.iter().position(|layer| layer.layer == top) {
+                Some(at) => frozen[..=at].to_vec(),
+                None => {
+                    return Err(malformed(
+                        "a top that is a frozen layer of the captured disk's chain",
+                    ));
+                }
+            },
+        };
+        chains.push((disk.disk.clone(), chain));
+    }
+    Ok(chains)
 }
 
 /// Why a worker's word that it took `point` changes nothing: the cluster has
