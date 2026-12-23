@@ -170,6 +170,11 @@ pub enum Told {
         volume: VolumeName,
         live: LayerName,
     },
+    /// An unchain done: `layers` are in the volume's chain here no more.
+    Unchained {
+        volume: VolumeName,
+        layers: Vec<LayerName>,
+    },
     Pushed {
         layer: LayerName,
         through: u64,
