@@ -170,6 +170,7 @@ fn ordered_wire(order: Order, trace: Option<virtax_program::TraceContext>) -> wi
             Order::Freeze { volume, live } => O::Freeze(wire::OrderFreeze {
                 volume: volume.0,
                 live: live.0,
+                if_written: false,
             }),
             Order::Save(layer) => O::Save(wire::OrderSave { layer: layer.0 }),
             Order::Bring(layers) => O::Bring(wire::OrderBring {
@@ -2127,6 +2128,7 @@ fn change(told: wire::told::Told, node: &NodeName) -> Option<Change> {
         | T::Disk(_)
         | T::Deleted(_)
         | T::Deleting(_)
+        | T::Unwritten(_)
         | T::Waiting(_)
         | T::Saving(_)
         | T::Released(_)

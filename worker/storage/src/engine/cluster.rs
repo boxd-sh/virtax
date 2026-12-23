@@ -163,6 +163,13 @@ pub enum Told {
         volume: VolumeName,
         live: LayerName,
     },
+    /// A freeze ordered only if the volume's live layer was written since it
+    /// was made: it was not, and the volume has a frozen layer, so `live`
+    /// goes on as it is and nothing is frozen.
+    Unwritten {
+        volume: VolumeName,
+        live: LayerName,
+    },
     Pushed {
         layer: LayerName,
         through: u64,

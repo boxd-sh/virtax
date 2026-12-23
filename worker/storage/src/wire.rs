@@ -333,6 +333,12 @@ pub fn told(told: &Told) -> crate::Told {
                 volume: volume.as_str().to_owned(),
                 live: live.as_str().to_owned(),
             }),
+            Told::Unwritten { volume, live } => {
+                crate::told::Told::Unwritten(crate::TellUnwritten {
+                    volume: volume.as_str().to_owned(),
+                    live: live.as_str().to_owned(),
+                })
+            }
             Told::Pushed {
                 layer,
                 through,
@@ -454,9 +460,13 @@ pub enum Order {
         /// Held released until the volume is resumed, if this opens it.
         until_resumed: bool,
     },
+    /// Freeze the volume's live layer into `live`; with `if_written`, only
+    /// if it was written since it was made or the volume has no frozen
+    /// layer yet, else told unwritten.
     Freeze {
         volume: VolumeName,
         live: LayerName,
+        if_written: bool,
     },
     Save(MemoryLayerName),
     Bring(Vec<MemoryLayerName>),
@@ -531,6 +541,7 @@ pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
         Some(crate::ordered::Order::Freeze(freeze)) => Ok(Order::Freeze {
             volume: volume_name(freeze.volume)?,
             live: layer_name(freeze.live)?,
+            if_written: freeze.if_written,
         }),
         Some(crate::ordered::Order::Save(save)) => memory_layer_name(save.layer).map(Order::Save),
         Some(crate::ordered::Order::Bring(bring)) => bring
@@ -685,6 +696,44 @@ mod tests {
             LocalLayer::Disk(LayerName::from("v-0")),
             LocalLayer::Memory(MemoryLayerName::try_from("m-1").expect("a name")),
         ]
+    }
+
+    /// A freeze says whether it waits on a write (rules 10), an order of a
+    /// worker before them reads as one that freezes whatever was written,
+    /// and the answer that nothing was frozen names the volume and the live
+    /// layer that goes on.
+    #[test]
+    fn a_freeze_only_if_written_and_its_answer_cross_the_wire_whole() {
+        let freeze = |if_written| crate::Ordered {
+            order: Some(crate::ordered::Order::Freeze(crate::OrderFreeze {
+                volume: String::from("v"),
+                live: String::from("v-2"),
+                if_written,
+            })),
+            trace: None,
+        };
+        for if_written in [true, false] {
+            assert_eq!(
+                order(freeze(if_written)),
+                Ok(Order::Freeze {
+                    volume: VolumeName::from("v"),
+                    live: LayerName::from("v-2"),
+                    if_written,
+                })
+            );
+        }
+        let crate::told::Told::Unwritten(unwritten) = told(&Told::Unwritten {
+            volume: VolumeName::from("v"),
+            live: LayerName::from("v-1"),
+        })
+        .told
+        .expect("a tell") else {
+            panic!("told unwritten");
+        };
+        assert_eq!(
+            (unwritten.volume.as_str(), unwritten.live.as_str()),
+            ("v", "v-1")
+        );
     }
 
     #[test]
