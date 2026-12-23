@@ -758,6 +758,12 @@ mod plain_names {
         ] {
             assert!(!taken(name, System::Windows), "{name:?}");
         }
+    }
+
+    /// On Unix, where \ and : are bytes of a name like any other.
+    #[cfg(unix)]
+    #[test]
+    fn on_unix_a_backslash_and_a_colon_are_of_the_name() {
         assert!(taken("a\\b", System::Unix));
         assert!(taken("x:stream", System::Unix));
     }
