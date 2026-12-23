@@ -117,7 +117,10 @@ else
         version=$(curl -fsSL "$release_url/releases/latest") || { echo "hosts-proof: $release_url/releases/latest says no version" >&2; exit 2; }
     fi
 fi
-run=${PROOF_DIR:-$HOME/.cache/virtax/hosts-proof}/$stage-$(date -u +%Y%m%dT%H%M%S)
+# Each call's own directory, made by mktemp: two calls in one second (a stage's dry run and its run) never share one.
+runs=${PROOF_DIR:-$HOME/.cache/virtax/hosts-proof}
+mkdir -p "$runs" && run=$(mktemp -d "$runs/$stage-$(date -u +%Y%m%dT%H%M%S)-XXXXXX") ||
+    { echo "hosts-proof: cannot make a directory of this run's own in $runs" >&2; exit 2; }
 mkdir -p "$run/bin" "$run/looks"
 failures=0
 
@@ -185,15 +188,28 @@ on_script() {
 this_arch=$(uname -m)
 install=$run/bin/virtax-install
 vx=$run/bin/vx
+# Each fetched to a file first, then unpacked: a failure says which step failed, in curl's or tar's own words.
+fetch() {
+    local url=$1 to=$2
+    curl -fsSL -o "$to" "$url" 2>"$run/fetch.err" ||
+        { echo "hosts-proof: fetching $url to $to failed: $(tr '\n' ' ' <"$run/fetch.err")" >&2; exit 2; }
+}
+unpack_vx() {
+    tar -xzf "$1" -C "$run/bin" vx 2>"$run/fetch.err" ||
+        { echo "hosts-proof: unpacking vx from $1 failed: $(tr '\n' ' ' <"$run/fetch.err")" >&2; exit 2; }
+}
 if [ -n "$release" ]; then
-    cp "$release/virtax-install-linux-$this_arch" "$install" && chmod +x "$install" || { echo "hosts-proof: the release has no virtax-install for linux-$this_arch" >&2; exit 2; }
-    tar -xzf "$release/vx-linux-$this_arch.tar.gz" -C "$run/bin" vx || { echo "hosts-proof: the release has no vx for linux-$this_arch" >&2; exit 2; }
+    cp "$release/virtax-install-linux-$this_arch" "$install" 2>"$run/fetch.err" ||
+        { echo "hosts-proof: copying the release's virtax-install for linux-$this_arch failed: $(tr '\n' ' ' <"$run/fetch.err")" >&2; exit 2; }
+    unpack_vx "$release/vx-linux-$this_arch.tar.gz"
 else
-    curl -fsSL -o "$install" "$release_url/releases/$version/virtax-install-linux-$this_arch" && chmod +x "$install" &&
-        curl -fsSL "$release_url/releases/$version/vx-linux-$this_arch.tar.gz" | tar -xz -C "$run/bin" vx ||
-        { echo "hosts-proof: $release_url/releases/$version has no virtax-install or vx for linux-$this_arch" >&2; exit 2; }
+    mkdir -p "$run/fetched"
+    fetch "$release_url/releases/$version/virtax-install-linux-$this_arch" "$install"
+    fetch "$release_url/releases/$version/vx-linux-$this_arch.tar.gz" "$run/fetched/vx-linux-$this_arch.tar.gz"
+    unpack_vx "$run/fetched/vx-linux-$this_arch.tar.gz"
 fi
-
+chmod +x "$install"
+rm -f "$run/fetch.err"
 if [ -n "${PROOF_INSTALL:-}" ]; then
     cp "$PROOF_INSTALL" "$install" && chmod +x "$install" || { echo "hosts-proof: cannot use $PROOF_INSTALL" >&2; exit 2; }
 fi

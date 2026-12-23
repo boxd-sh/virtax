@@ -1,6 +1,8 @@
 #!/bin/bash
 # Tests installer/try/hosts-proof on this computer, against no host: the scripts it sends a host (the take-down, the
-# pool, the looks) are valid shell; the writer's count written whole and read patiently after a kill; the gcs stage's cluster file and its refusal by a release without the store; the
+# pool, the looks) are valid shell; the writer's count written whole and read patiently after a kill; the gcs stage's cluster file and its refusal by a release without the store;
+# each call its own directory (two in a row, as a dry run and its run); a fetch or an unpack that fails says which, in
+# curl's or tar's words; the
 # take-down leaves a runner's own units and those there before; a look that
 # cannot be taken fails in words and is not judged; a plugged net's tap is looked for where its machine is now, and
 # its pages fetched in to its address and out from it; the looks run here (they only read) and two looks in a row are judged the same;
@@ -257,5 +259,24 @@ check "a count still empty after its tries says so" "[ \"\$(cat '$here/acked-emp
 )
 check "a kill passes when the count grows on a later read, past an empty one" "[ -e '$here/kill-ok.rc' ] && grep -q 'ok: storage server killed under the writer (3 of 3) on W1: back in .* the writer went on .* (500 -> 600)' '$here/kill-ok.out'"
 check "a kill whose count stays empty fails, saying the read was empty" "[ -e '$here/kill-empty.rc' ] && grep -q \"FAILED: storage server killed (3 of 3) on W1: the unit active after .*; the writer's count before: 500; after .*: empty: the exec answered with nothing, 2 times\" '$here/kill-empty.out'"
+
+# Two calls in one second, as a stage's dry run and its run: each its own directory, the second's programs whole.
+tool=$(dirname "$0")/hosts-proof
+sed "s|^PROOF_DIR=.*|PROOF_DIR=$here/twice|" "$here/proof.env" >"$here/twice.env"
+"$tool" single "$here/twice.env" --dry-run >"$here/twice-1.out" 2>&1
+"$tool" single "$here/twice.env" --dry-run >"$here/twice-2.out" 2>&1
+check "two calls in a row each say PASS" "tail -1 '$here/twice-1.out' | grep -q '^PASS' && tail -1 '$here/twice-2.out' | grep -q '^PASS'"
+check "two calls in a row get two directories" "[ \$(ls '$here/twice' | wc -l) = 2 ] && [ \"\$(grep -h \"run's files\" '$here/twice-1.out' | cut -d' ' -f4)\" != \"\$(grep -h \"run's files\" '$here/twice-2.out' | cut -d' ' -f4)\" ]"
+check "each has its own vx and virtax-install" "for d in '$here'/twice/*; do [ -x \"\$d/bin/vx\" ] && [ -x \"\$d/bin/virtax-install\" ] || exit 1; done"
+# A fetch or an unpack that fails says which, in curl's or tar's own words.
+sed "s|^PROOF_RELEASE=.*|PROOF_RELEASE=http://127.0.0.1:9/releases/0.0.0-none|; s|^PROOF_DIR=.*|PROOF_DIR=$here/failing|" "$here/proof.env" >"$here/unreached.env"
+"$tool" single "$here/unreached.env" --dry-run >"$here/unreached.out" 2>&1
+check "a fetch that fails says which file and curl's words" "grep -q '^hosts-proof: fetching http://127.0.0.1:9/releases/0.0.0-none/virtax-install-linux-$(uname -m) to .*/bin/virtax-install failed: curl: (7) ' '$here/unreached.out' && ! grep -q 'has no' '$here/unreached.out'"
+mkdir -p "$here/bad-release"
+cp "$PROOF_RELEASE/manifest.json" "$PROOF_RELEASE/virtax-install-linux-$(uname -m)" "$here/bad-release/"
+echo "not an archive" >"$here/bad-release/vx-linux-$(uname -m).tar.gz"
+sed "s|^PROOF_RELEASE=.*|PROOF_RELEASE=$here/bad-release|; s|^PROOF_DIR=.*|PROOF_DIR=$here/failing|" "$here/proof.env" >"$here/bad.env"
+"$tool" single "$here/bad.env" --dry-run >"$here/bad.out" 2>&1
+check "an unpack that fails says which file and tar's words" "grep -q \"^hosts-proof: unpacking vx from $here/bad-release/vx-linux-$(uname -m).tar.gz failed: .*gzip: stdin: not in gzip format\" '$here/bad.out'"
 
 if [ $bad -eq 0 ]; then echo PASS; else echo "FAIL ($bad)"; exit 1; fi
