@@ -443,6 +443,82 @@ jobs:
             dist/${{ needs.version.outputs.version }}/virtax-install-darwin-arm64
           retention-days: 1
 
+  # vx and the installer for Windows on x86-64, built natively on Windows
+  # Server 2025 with the VS Build Tools: their tests, each started once, and
+  # install-vx.ps1's test in both PowerShells, on the very archive.
+  build-windows:
+    needs: version
+    runs-on: blacksmith-16vcpu-windows-2025
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Say what the runner holds before the build
+        env:
+          ON_MAIN: ${{ github.ref == 'refs/heads/main' }}
+          PREVIEW: ${{ inputs.preview }}
+        run: |
+          set -euo pipefail
+          if [ "$ON_MAIN" = true ] || [ "$PREVIEW" = true ]; then
+            release/fresh-runner --refuse-leftovers
+          else
+            release/fresh-runner
+          fi
+
+      - name: Install Rust toolchain
+        run: |
+          channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$channel" --profile minimal
+
+      - name: Build Windows CLI and cluster installer
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: ./release/build-cli "$VERSION"
+
+      - name: Test vx and the installer on Windows
+        run: cargo test --locked --package virtax-cli --package virtax-install -- --test-threads 4
+
+      - name: Start each once
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir started
+          python -I -m zipfile -e "dist/$VERSION/vx-windows-x86_64.zip" started
+          started/vx.exe version
+          "dist/$VERSION/virtax-install-windows-x86_64.exe" --help >/dev/null
+
+      - name: install-vx.ps1 in Windows PowerShell 5.1
+        shell: powershell
+        run: release/install-vx-test.ps1 "dist/${{ needs.version.outputs.version }}/vx-windows-x86_64.zip"
+
+      - name: install-vx.ps1 in PowerShell 7
+        shell: pwsh
+        run: release/install-vx-test.ps1 "dist/${{ needs.version.outputs.version }}/vx-windows-x86_64.zip"
+
+      - name: install-virtax-install.ps1 in both PowerShells
+        run: |
+          set -euo pipefail
+          for shell in powershell pwsh; do
+            "$shell" -NoProfile -ExecutionPolicy Bypass -File release/install-virtax-install-test.ps1 "$shell"
+          done
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-windows
+          path: |
+            dist/${{ needs.version.outputs.version }}/vx-windows-x86_64.zip
+            dist/${{ needs.version.outputs.version }}/virtax-install-windows-x86_64.exe
+          retention-days: 1
+
   # On every ref, so that a run on a branch shows what a release would be made
   # of: the sums of the files that are attested and put on GitHub, kept as the
   # run's artifact release-sums.
@@ -452,6 +528,7 @@ jobs:
       - build-linux
       - build-linux-arm64
       - build-macos
+      - build-windows
     runs-on: blacksmith-4vcpu-ubuntu-2404
     permissions:
       contents: read
@@ -470,6 +547,12 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-macos
+          path: dist/release
+
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-windows
           path: dist/release
 
       - name: Download arm64's artifacts
@@ -546,6 +629,7 @@ jobs:
       - build-linux
       - build-linux-arm64
       - build-macos
+      - build-windows
       - sums
     if: github.ref == 'refs/heads/main' && needs.version.outputs.preview != 'true'
     runs-on: blacksmith-4vcpu-ubuntu-2404
@@ -576,6 +660,12 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-macos
+          path: dist/${{ needs.version.outputs.version }}
+
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-windows
           path: dist/${{ needs.version.outputs.version }}
 
       - name: Download arm64's artifacts
@@ -745,6 +835,7 @@ jobs:
       - build-linux
       - build-linux-arm64
       - build-macos
+      - build-windows
       - sums
       - preview-ready
     if: needs.version.outputs.preview == 'true' && github.ref != 'refs/heads/main'
@@ -797,6 +888,12 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-macos
+          path: dist/${{ needs.version.outputs.version }}
+
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-windows
           path: dist/${{ needs.version.outputs.version }}
 
       - name: Download arm64's artifacts

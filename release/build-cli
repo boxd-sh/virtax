@@ -23,7 +23,9 @@ arm64 | aarch64) arch=arm64 ;;
 esac
 
 case "$os" in
-darwin | linux) ;;
+darwin | linux) exe= ;;
+# Git's bash on Windows, as the release's Windows runner has it: MINGW64_NT-10.0-26100 and the like.
+mingw* | msys* | cygwin*) os=windows exe=.exe ;;
 *)
     echo "unsupported OS: $os" >&2
     exit 1
@@ -49,15 +51,26 @@ printf 'release: building vx and virtax-install for %s-%s\n' "$os" "$arch"
 VIRTAX_RELEASE=$version VIRTAX_COMMIT=$(git rev-parse HEAD) cargo build --release --locked --package virtax-cli --package virtax-install
 
 target_dir=$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
+if [ "$os" = windows ]; then
+    # JSON writes Windows' C:\\a\\virtax\\target with each backslash doubled; bash's tools take /c/a/virtax/target.
+    target_dir=$(cygpath -u "$(printf '%s' "$target_dir" | sed 's/\\\\/\\/g')")
+fi
 bin_dir="$target_dir/release"
 
-"$repo/release/takes-no-development-license" "$bin_dir/vx" "$bin_dir/virtax-install"
+"$repo/release/takes-no-development-license" "$bin_dir/vx$exe" "$bin_dir/virtax-install$exe"
 
 mkdir -p "$scratch/cli"
-install -m 0755 "$bin_dir/vx" "$scratch/cli/vx"
+install -m 0755 "$bin_dir/vx$exe" "$scratch/cli/vx$exe"
 "$repo/release/license-files" "$scratch/cli"
-COPYFILE_DISABLE=1 tar -C "$scratch/cli" -czf "$out/vx-$os-$arch.tar.gz" vx LICENSE LICENSES NOTICE
-install -m 0755 "$bin_dir/virtax-install" "$out/virtax-install-$os-$arch"
+if [ "$os" = windows ]; then
+    # A zip, which Windows opens and PowerShell unpacks (Expand-Archive) with nothing more; Python's own zipfile
+    # writes it, as the runner has no zip.
+    (cd "$scratch/cli" && python -m zipfile -c ../vx.zip vx.exe LICENSE LICENSES NOTICE)
+    mv "$scratch/vx.zip" "$out/vx-$os-$arch.zip"
+else
+    COPYFILE_DISABLE=1 tar -C "$scratch/cli" -czf "$out/vx-$os-$arch.tar.gz" vx LICENSE LICENSES NOTICE
+fi
+install -m 0755 "$bin_dir/virtax-install$exe" "$out/virtax-install-$os-$arch$exe"
 
 (
     cd "$out"
