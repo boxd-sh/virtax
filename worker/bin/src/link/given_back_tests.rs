@@ -226,3 +226,34 @@ fn a_freeze_only_if_written_and_an_unchain_cross_the_link_as_they_are() {
         assert_eq!(Order::try_from(wire).ok(), Some(order));
     }
 }
+
+/// A layer told to hold nothing, which the storage server tells again on
+/// every conversation, is reported while a chain of the view names it, and
+/// not once the record has taken it out of every chain.
+#[test]
+fn a_layer_said_to_hold_nothing_is_reported_while_a_chain_still_names_it() {
+    let mut state = crate::state::State::new(64 << 20, Vec::new());
+    let layer = LayerName::from("dsk_a-0");
+    state.volumes.insert(
+        VolumeName::from("dsk_a"),
+        crate::state::Volume {
+            size: 64 << 20,
+            frozen: vec![layer.clone()],
+            live: Some(LayerName::from("dsk_a-1")),
+            open: None,
+            held: None,
+            left: None,
+        },
+    );
+    let said = Change::HoldsNothing {
+        layer: layer.clone(),
+    };
+    assert!(!known(&state, &said), "a chain names it: it is reported");
+    if let Some(volume) = state.volumes.get_mut(&VolumeName::from("dsk_a")) {
+        volume.frozen.clear();
+    }
+    assert!(
+        known(&state, &said),
+        "no chain names it: it is not said again"
+    );
+}

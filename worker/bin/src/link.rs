@@ -804,6 +804,24 @@ impl Hearing {
             })
     }
 
+    /// The disk layers the storage server said it keeps, on its present
+    /// conversation; None before it has said so on it.
+    pub fn kept_disk_layers(&self) -> Option<BTreeSet<LayerName>> {
+        self.last_local
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .filter(|(conversation, _)| *conversation == self.conversations())
+            .map(|(_, kept)| {
+                kept.iter()
+                    .filter_map(|layer| match layer {
+                        AnyLayer::Disk(layer) => Some(layer.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+    }
+
     /// The layers this program writes to the pool itself.
     pub fn written_here(&self) -> BTreeSet<AnyLayer> {
         self.written_here
@@ -2142,6 +2160,12 @@ fn known(state: &crate::state::State, change: &Change) -> bool {
             .volumes
             .get(volume)
             .is_some_and(|known| known.live.as_ref() == Some(live)),
+        // Re-told on every conversation until it is forgotten here: said
+        // again only while a chain the view has still names it.
+        Change::HoldsNothing { layer } => !state
+            .volumes
+            .values()
+            .any(|volume| volume.frozen.contains(layer)),
         _ => false,
     }
 }
