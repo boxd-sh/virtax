@@ -543,3 +543,42 @@ fn what_is_still_being_deleted_is_said_again_while_it_runs() {
     link.still_deleting();
     assert!(heard.try_recv().is_err(), "told deleted: nothing more said");
 }
+
+/// The frozen layers a worker opening the link hears hold nothing.
+fn empties_on_open(link: &Link) -> Vec<String> {
+    let (out, mut heard) = unbounded_channel();
+    link.open(out);
+    let mut empty = Vec::new();
+    while let Ok(Ok(answer)) = heard.try_recv() {
+        if let Some(crate::talk_answer::Said::Told(crate::Told {
+            told: Some(crate::told::Told::Empty(told)),
+        })) = answer.said
+        {
+            empty.extend(told.layers);
+        }
+    }
+    empty
+}
+
+#[test]
+fn a_layer_told_to_hold_nothing_is_told_on_every_link_until_it_is_forgotten_here() {
+    let link = Link::new();
+    link.tell(Told::Empty(vec![LayerName::from("v-1")]));
+    link.tell(Told::Empty(vec![LayerName::from("w-3")]));
+    assert_eq!(
+        empties_on_open(&link),
+        vec!["v-1", "w-3"],
+        "a worker that missed it hears it"
+    );
+    assert_eq!(
+        empties_on_open(&link),
+        vec!["v-1", "w-3"],
+        "and the next one too"
+    );
+    link.forgot(&[AnyLayer::Disk(LayerName::from("v-1"))]);
+    assert_eq!(
+        empties_on_open(&link),
+        vec!["w-3"],
+        "a layer forgotten here is not told again"
+    );
+}

@@ -263,6 +263,7 @@ fn change(told: wire::told::Told) -> Option<Change> {
         | T::Deleting(_)
         | T::Unwritten(_)
         | T::Unchained(_)
+        | T::Empty(_)
         | T::Sizes(_)
         | T::Disk(_)
         | T::Released(_)

@@ -196,6 +196,15 @@ message TellFrozen {
   string live = 2;
 }
 
+// Frozen disk layers whole in the pool that hold nothing (no extent: no
+// sector written, zeroed or discarded): told once each, when one is made
+// whole and when one whole is opened, followed or taken over here, and again
+// on every conversation until it is forgotten here. From rules 10 the record
+// takes such a layer out of every chain (Reported.holds_nothing).
+message TellEmpty {
+  repeated string layers = 1;
+}
+
 // An OrderUnchain done: the layers it named are in the volume's chain here
 // no more, those taken out by this order and those out already alike.
 message TellUnchained {
@@ -204,8 +213,8 @@ message TellUnchained {
 }
 
 // An OrderFreeze with if_written whose volume's live layer was not written
-// since it was made, and which has a frozen layer already: nothing is
-// frozen, and `live` is the live layer that goes on as it is.
+// since it was made: nothing is frozen, and `live` is the live layer that
+// goes on as it is.
 message TellUnwritten {
   string volume = 1;
   string live = 2;
@@ -329,6 +338,7 @@ message Told {
     TellDeleting deleting = 23;
     TellUnwritten unwritten = 24;
     TellUnchained unchained = 25;
+    TellEmpty empty = 26;
   }
 }
 
@@ -490,10 +500,11 @@ message OrderFreeze {
   string volume = 1;
   string live = 2;
   // Freeze the volume's live layer only if it was written since it was made
-  // (its log, so the same after a restart or a move), or if the volume has
-  // no frozen layer yet: answered TellFrozen when frozen into `live`, and
-  // TellUnwritten when the live layer is left as it is. False: frozen
-  // whatever it holds, answered TellFrozen, as before.
+  // (its log, so the same after a restart or a move): answered TellFrozen
+  // when frozen into `live`, and TellUnwritten when the live layer is left
+  // as it is, the volume's frozen layers as they are (none, for a volume
+  // with no frozen layer). False: frozen whatever it holds, answered
+  // TellFrozen, as before.
   bool if_written = 3;
 }
 

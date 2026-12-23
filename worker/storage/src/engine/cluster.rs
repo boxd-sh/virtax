@@ -164,12 +164,15 @@ pub enum Told {
         live: LayerName,
     },
     /// A freeze ordered only if the volume's live layer was written since it
-    /// was made: it was not, and the volume has a frozen layer, so `live`
-    /// goes on as it is and nothing is frozen.
+    /// was made: it was not, so `live` goes on as it is and nothing is
+    /// frozen.
     Unwritten {
         volume: VolumeName,
         live: LayerName,
     },
+    /// Frozen disk layers whole in the pool that hold nothing: no extent at
+    /// all, so that no read of a chain changes without them.
+    Empty(Vec<LayerName>),
     /// An unchain done: `layers` are in the volume's chain here no more.
     Unchained {
         volume: VolumeName,

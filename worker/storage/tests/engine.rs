@@ -10274,10 +10274,10 @@ fn a_drop_waiting_for_its_kept_give_backs_ends_at_a_stop() {
 }
 
 /// Rules 10: a freeze ordered only if written leaves a live layer unwritten
-/// since it was made as it is, told so, and freezes it as before when it was
-/// written or when the volume has no frozen layer yet. Said by the layer's
-/// own log: the same after the program starts again. A hundred such freezes
-/// of an idle disk freeze nothing and grow neither its chain nor its places.
+/// since it was made as it is, told so, with a frozen layer under it or none,
+/// and freezes it as before when it was written. Said by the layer's own log:
+/// the same after the program starts again. A hundred such freezes of an idle
+/// disk freeze nothing and grow neither its chain nor its places.
 #[test]
 fn a_freeze_if_written_leaves_a_live_layer_unwritten_since_it_was_made_as_it_is() {
     let place = Place::small();
@@ -10301,14 +10301,20 @@ fn a_freeze_if_written_leaves_a_live_layer_unwritten_since_it_was_made_as_it_is(
     {
         let engine = place.worker("worker-0");
         let disk = engine.warm(&volume).expect("warm");
-        // No frozen layer yet: frozen, written or not.
+        // No frozen layer and nothing written: left as it is, named by nothing.
+        engine
+            .freeze_if_written(&volume, LayerName::from("v-1"))
+            .expect("a freeze left undone");
+        assert_eq!(unwritten(&place), 1);
+        assert!(!frozen_into(&place, "v-1"));
+        assert_eq!(disk.layers(), vec!["v-0"], "its live layer alone");
+        // Written: frozen.
+        scribble(&mut model, &disk, 70, 20);
+        disk.flush().expect("a flush");
         engine
             .freeze_if_written(&volume, LayerName::from("v-1"))
             .expect("freeze");
-        assert!(
-            frozen_into(&place, "v-1"),
-            "a volume with no frozen layer is frozen"
-        );
+        assert!(frozen_into(&place, "v-1"), "a written live layer is frozen");
         place.record.put("v", size, &["v-0"], Some("v-1"), None);
         // Not written since: left as it is, told so, again and again.
         settle(&engine);
@@ -10318,7 +10324,7 @@ fn a_freeze_if_written_leaves_a_live_layer_unwritten_since_it_was_made_as_it_is(
                 .freeze_if_written(&volume, LayerName::from("v-2"))
                 .expect("a freeze left undone");
         }
-        assert_eq!(unwritten(&place), 100);
+        assert_eq!(unwritten(&place), 101);
         assert!(!frozen_into(&place, "v-2"));
         assert!(
             place.record.told()[told_before..]
@@ -10431,4 +10437,92 @@ fn an_empty_frozen_layer_is_taken_out_of_a_running_disks_chain_and_no_read_chang
     assert!(refused.is_empty(), "{refused:?}");
     model.check(&disk);
     let _ = engine.stop();
+}
+
+/// A volume whose chain has no layer at all (a point's disk the record's
+/// sweep left with none) opens and reads as zeroes; one with its live layer
+/// alone (a fresh disk) opens, is written and reads back.
+#[test]
+fn a_volume_with_no_layer_or_its_live_layer_alone_opens() {
+    let place = Place::small();
+    let size = 16 * MIB;
+    place.record.put("bare", size, &[], None, None);
+    place.record.put("fresh", size, &[], Some("fresh-0"), None);
+    let engine = place.worker("worker-0");
+    let bare = engine
+        .warm(&VolumeName::from("bare"))
+        .expect("warm a volume with no layer");
+    let mut read = vec![1u8; 64 * 1024];
+    bare.read(0, &mut read).expect("read");
+    assert!(
+        read.iter().all(|byte| *byte == 0),
+        "no layer reads as zeroes"
+    );
+    assert!(bare.layers().is_empty());
+    let mut model = Model::new(size);
+    let fresh = engine
+        .warm(&VolumeName::from("fresh"))
+        .expect("warm a live layer alone");
+    scribble(&mut model, &fresh, 91, 50);
+    fresh.flush().expect("a flush");
+    model.check(&fresh);
+    let _ = engine.stop();
+}
+
+/// Rules 10: a frozen layer made whole holding nothing is said to hold
+/// nothing, once; one that holds something is not; and the same layer opened
+/// whole by another worker's storage server is said so there too.
+#[test]
+fn a_frozen_layer_whole_and_holding_nothing_is_said_so_where_it_is_made_and_where_it_is_opened() {
+    let place = Place::small();
+    let size = 16 * MIB;
+    let volume = VolumeName::from("v");
+    place.record.put("v", size, &[], Some("v-0"), None);
+    let mut model = Model::new(size);
+    let empties = |place: &Place| -> Vec<LayerName> {
+        place
+            .record
+            .told()
+            .iter()
+            .filter_map(|told| match told {
+                Told::Empty(layers) => Some(layers.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    };
+    {
+        let engine = place.worker("worker-0");
+        let disk = engine.warm(&volume).expect("warm");
+        scribble(&mut model, &disk, 91, 100);
+        engine
+            .freeze(&volume, LayerName::from("v-1"))
+            .expect("freeze");
+        place.record.put("v", size, &["v-0"], Some("v-1"), None);
+        engine
+            .freeze(&volume, LayerName::from("v-2"))
+            .expect("freeze an empty layer");
+        place
+            .record
+            .put("v", size, &["v-0", "v-1"], Some("v-2"), None);
+        settle(&engine);
+        assert_eq!(
+            empties(&place),
+            vec![LayerName::from("v-1")],
+            "v-1 alone, once"
+        );
+        model.check(&disk);
+        engine.drop_volume(&volume).expect("drop");
+        let _ = engine.stop();
+    }
+    let told = empties(&place).len();
+    let other = place.worker("worker-1");
+    let disk = other.warm(&volume).expect("warm on another worker");
+    model.check(&disk);
+    let said: Vec<LayerName> = empties(&place)[told..].to_vec();
+    assert!(
+        said.contains(&LayerName::from("v-1")) && !said.contains(&LayerName::from("v-0")),
+        "opened whole elsewhere, the empty one is said there: {said:?}"
+    );
+    let _ = other.stop();
 }
