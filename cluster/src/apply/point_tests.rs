@@ -52,14 +52,21 @@ fn lets_go(state: &mut State, disk: &str) {
 }
 
 fn cluster() -> State {
-    let mut state = State::default();
+    cluster_from(State::default())
+}
+
+fn cluster_from(mut state: State) -> State {
+    let applies = (state.rules() > 1).then(|| proto::Applies {
+        from: 1,
+        to: state.rules(),
+    });
     done::<proto::Member>(apply(
         &mut state,
         change(Change::Join(proto::JoinNode {
             name: String::from("w1"),
             at: String::from("10.0.0.1"),
             kind: proto::NodeKind::Worker as i32,
-            applies: None,
+            applies,
             has: Some(virtax_machine::proto::Has {
                 architecture: virtax_machine::proto::Architecture::X8664 as i32,
                 interrupt_controllers: Vec::new(),
@@ -340,3 +347,6 @@ fn a_point_s_disk_is_ready_once_its_frozen_layer_is_whole_while_the_point_still_
         "the settle of copies makes a frozen disk ready by its layers alone"
     );
 }
+
+#[cfg(test)]
+mod held_capture_tests;
