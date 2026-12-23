@@ -966,6 +966,11 @@ impl Engine {
         if let Ok(mut layers) = self.layers.lock() {
             layers.insert(layer.name.clone(), Arc::clone(layer));
         }
+        // A frozen layer opened whole here that holds nothing is said so,
+        // for the record to take it out of its chains (rules 10).
+        if layer.phase() == Phase::Whole && layer.extents() == 0 {
+            self.shared.say_empty(&layer.name);
+        }
         // A layer opened here may already be whole in the pool, or pushed
         // in part, with its local copy here: the room keeper may let it go.
         self.shared.may_drop();
@@ -2496,9 +2501,9 @@ impl Engine {
     /// Freezes `volume`'s live layer into `live` as [`Engine::freeze`] does,
     /// but only if it was written since it was made (said by its own log,
     /// so the same after a restart of this program or on the worker the
-    /// volume has just moved to), or if the volume has no frozen layer yet.
-    /// Else nothing is frozen: the live layer goes on as it is, told so,
-    /// and a capture or a hibernation names the volume's layers as they are.
+    /// volume has just moved to). Else nothing is frozen: the live layer goes
+    /// on as it is, told so, and a capture or a hibernation names the
+    /// volume's layers as they are; for a volume with no frozen layer, none.
     /// A live layer frozen into `live` already is told frozen again.
     pub fn freeze_if_written(
         &self,
@@ -2512,7 +2517,7 @@ impl Engine {
         let Some(old) = chain.live.clone() else {
             return Err(EngineError::NoLiveLayer(volume.clone()));
         };
-        if old.is_released() || old.name == live || old.written() || chain.frozen.is_empty() {
+        if old.is_released() || old.name == live || old.written() {
             return self.freeze(volume, live);
         }
         tracing::info!(%volume, live = %old.name, "a volume's live layer was not written since it was made: it is not frozen, and goes on as it is");

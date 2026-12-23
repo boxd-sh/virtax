@@ -4451,6 +4451,11 @@ fn finish(shared: &Arc<Shared>, layer: &Arc<Layer>) -> Result<(), EngineError> {
     tracing::info!(layer = %layer.name, extents = extents.len(), end, places = of.as_ref().map(Vec::len), "a frozen layer is whole in the pool");
     shared.tell(Told::Whole { layer: any, of });
     layer.log().phase = Phase::Whole;
+    // Made whole holding nothing: said so, for the record to take it out of
+    // its chains (rules 10).
+    if extents.is_empty() {
+        shared.say_empty(&layer.name);
+    }
     layer.changed.notify_all();
     shared.may_drop();
     Ok(())

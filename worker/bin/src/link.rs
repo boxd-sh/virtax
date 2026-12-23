@@ -2197,6 +2197,7 @@ fn change(told: wire::told::Told, node: &NodeName) -> Option<Change> {
         | T::Deleting(_)
         | T::Unwritten(_)
         | T::Unchained(_)
+        | T::Empty(_)
         | T::Waiting(_)
         | T::Saving(_)
         | T::Released(_)

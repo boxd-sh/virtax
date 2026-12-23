@@ -46,6 +46,9 @@ struct Said {
     frozen: BTreeMap<VolumeName, LayerName>,
     pushed: BTreeMap<LayerName, u64>,
     whole: HashMap<AnyLayer, Option<Vec<(PoolName, u64)>>>,
+    /// Frozen layers told to hold nothing: told again on every conversation
+    /// until forgotten here.
+    empty: BTreeSet<LayerName>,
     here: HashSet<MemoryLayerName>,
     saving: HashMap<MemoryLayerName, (u64, u64)>,
     given_back: HashMap<AnyLayer, BTreeSet<(PoolName, u64)>>,
@@ -154,6 +157,9 @@ impl Said {
             Told::Saving { layer, saved, of } => {
                 self.saving.insert(layer.clone(), (*saved, *of));
             }
+            Told::Empty(layers) => {
+                self.empty.extend(layers.iter().cloned());
+            }
             Told::Whole { layer, of } => {
                 if let AnyLayer::Memory(memory) = layer {
                     self.saving.remove(memory);
@@ -210,6 +216,8 @@ impl Said {
             of: of.clone(),
         });
         let here = self.here.iter().cloned().map(Told::Here);
+        let empty =
+            (!self.empty.is_empty()).then(|| Told::Empty(self.empty.iter().cloned().collect()));
         let saving = self.saving.iter().map(|(layer, (saved, of))| Told::Saving {
             layer: layer.clone(),
             saved: *saved,
@@ -275,6 +283,7 @@ impl Said {
             .chain(pushed)
             .chain(given_back)
             .chain(whole)
+            .chain(empty)
             .chain(here)
             .chain(saving)
             .chain(kept)
@@ -495,7 +504,9 @@ impl Link {
                 AnyLayer::State(point) => {
                     state.said.kept.remove(point);
                 }
-                AnyLayer::Disk(_) => {}
+                AnyLayer::Disk(disk) => {
+                    state.said.empty.remove(disk);
+                }
             }
             state.said.whole.remove(layer);
             state.said.given_back.remove(layer);

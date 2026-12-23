@@ -65,6 +65,8 @@ pub struct Shared {
     stopped: AtomicBool,
     threads: Mutex<Vec<JoinHandle<()>>>,
     whole: Mutex<std::collections::BTreeSet<super::cluster::LayerName>>,
+    /// Frozen disk layers said to hold nothing while this program runs.
+    empty_said: Mutex<std::collections::BTreeSet<super::cluster::LayerName>>,
     droppable: Droppable,
     /// Whether no live layer is cleaned, for a test that builds a log over
     /// its bound.
@@ -122,6 +124,7 @@ impl Shared {
             stopped: AtomicBool::new(false),
             threads: Mutex::new(Vec::new()),
             whole: Mutex::new(std::collections::BTreeSet::new()),
+            empty_said: Mutex::new(std::collections::BTreeSet::new()),
             cleaning_held: AtomicBool::new(false),
             looks_held: AtomicBool::new(false),
             give_back_held: AtomicBool::new(false),
@@ -604,6 +607,20 @@ impl Shared {
 
     /// Whether this engine has told the cluster that the layer is whole in
     /// the pool.
+    /// Says, once while this program runs, that frozen disk layer `layer`,
+    /// whole in the pool, holds nothing (see [`Told::Empty`]).
+    pub(super) fn say_empty(&self, layer: &super::cluster::LayerName) {
+        let first = self
+            .empty_said
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(layer.clone());
+        if first {
+            tracing::info!(%layer, "a frozen layer whole in the pool holds nothing");
+            self.tell(Told::Empty(vec![layer.clone()]));
+        }
+    }
+
     pub fn told_whole(&self, layer: &super::cluster::LayerName) -> bool {
         self.whole.lock().is_ok_and(|whole| whole.contains(layer))
     }

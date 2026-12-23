@@ -333,6 +333,12 @@ pub fn told(told: &Told) -> crate::Told {
                 volume: volume.as_str().to_owned(),
                 live: live.as_str().to_owned(),
             }),
+            Told::Empty(layers) => crate::told::Told::Empty(crate::TellEmpty {
+                layers: layers
+                    .iter()
+                    .map(|layer| layer.as_str().to_owned())
+                    .collect(),
+            }),
             Told::Unchained { volume, layers } => {
                 crate::told::Told::Unchained(crate::TellUnchained {
                     volume: volume.as_str().to_owned(),
@@ -475,8 +481,7 @@ pub enum Order {
         layers: Vec<LayerName>,
     },
     /// Freeze the volume's live layer into `live`; with `if_written`, only
-    /// if it was written since it was made or the volume has no frozen
-    /// layer yet, else told unwritten.
+    /// if it was written since it was made, else told unwritten.
     Freeze {
         volume: VolumeName,
         live: LayerName,
