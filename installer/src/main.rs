@@ -138,6 +138,7 @@ drained first, added nodes are joined, and removed nodes are drained and left cl
 #[derive(Parser)]
 #[command(
     name = "virtax-install",
+    bin_name = "virtax-install",
     about = "Install and configure a Virtax cluster on Linux servers over SSH",
     after_help = ROOT_AFTER_HELP
 )]

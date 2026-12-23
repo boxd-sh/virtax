@@ -72,7 +72,13 @@ $DefaultBaseUrl = "https://storage.googleapis.com/virtax-releases"
         Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
         # An installer that is running cannot be written over, but it can be moved aside.
         if (Test-Path -LiteralPath $installer) { Move-Item -LiteralPath $installer -Destination $old -Force }
-        Move-Item -LiteralPath $new -Destination $installer -Force
+        try {
+            Move-Item -LiteralPath $new -Destination $installer -Force
+        } catch {
+            # The one moved aside is put back: a person is never left without an installer.
+            if (Test-Path -LiteralPath $old) { Move-Item -LiteralPath $old -Destination $installer -Force }
+            throw
+        }
         Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
     } finally {
         Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue

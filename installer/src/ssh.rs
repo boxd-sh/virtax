@@ -85,6 +85,7 @@ pub struct CommandOutput {
 pub async fn run(target: &str, remote_cmd: &str) -> Result<CommandOutput> {
     let output = Command::new(client())
         .args(SSH_BASE_ARGS)
+        .arg("--")
         .arg(target)
         .arg(remote_cmd)
         .output()
@@ -107,6 +108,7 @@ pub async fn run(target: &str, remote_cmd: &str) -> Result<CommandOutput> {
 pub async fn run_stdin(target: &str, remote_cmd: &str, stdin_data: &[u8]) -> Result<CommandOutput> {
     let mut child = Command::new(client())
         .args(SSH_BASE_ARGS)
+        .arg("--")
         .arg(target)
         .arg(remote_cmd)
         .stdin(Stdio::piped())
@@ -191,6 +193,7 @@ impl Tunnel {
                 "ServerAliveCountMax=3",
                 "-L",
                 &forward,
+                "--",
                 ssh_target,
             ])
             .stdin(Stdio::null())
