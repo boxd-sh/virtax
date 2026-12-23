@@ -1020,6 +1020,7 @@ async fn a_machine_with_almost_as_many_layers_as_a_region_may_have_moves_with_no
     let bench = Bench::new().await;
     bench.create("m-deep", "10.64.0.3").await;
     want(&bench.local, phase_of("m-deep", Phase::Running)).await;
+    let id = MachineId::from("m-deep");
     for capture in 0..62 {
         let point = format!("p-deep-{capture}");
         want(
@@ -1033,12 +1034,22 @@ async fn a_machine_with_almost_as_many_layers_as_a_region_may_have_moves_with_no
         want(
             &bench.local,
             until(Awaited::Ready {
-                point: point.into(),
+                point: point.as_str().into(),
             }),
         )
         .await;
+        // Named as another machine's, as a point a machine carried on from
+        // this one took is: the machine's own points hold its layers back
+        // only up to half the most a region may have, another's always.
+        bench
+            .local
+            .change(|state| {
+                if let Some(taken) = state.points.get_mut(&PointId::from(point.as_str())) {
+                    taken.of = MachineId::from("n-deep");
+                }
+            })
+            .unwrap();
     }
-    let id = MachineId::from("m-deep");
     assert_eq!(
         bench.local.state().machines[&id].regions[0].layers.len(),
         63,
