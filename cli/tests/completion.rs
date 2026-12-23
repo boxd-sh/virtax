@@ -39,7 +39,11 @@ fn complete(shell: Shell, api: &Api, words: &[&str]) -> Output {
         .env_remove("VIRTAX_API")
         .env_remove("VIRTAX_API_KEY")
         .env_remove("XDG_CONFIG_HOME")
-        .env("HOME", std::env::temp_dir().join("vx-completion-tests"));
+        .env("HOME", std::env::temp_dir().join("vx-completion-tests"))
+        .env(
+            "LOCALAPPDATA",
+            std::env::temp_dir().join("vx-completion-tests"),
+        );
     match shell {
         Shell::Bash => command
             .env("VX_COMPLETE", "bash")

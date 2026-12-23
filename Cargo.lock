@@ -5534,6 +5534,7 @@ dependencies = [
  "virtax-fabric-names",
  "virtax-machine",
  "virtax-program",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

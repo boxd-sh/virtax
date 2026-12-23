@@ -8,6 +8,10 @@ fn vx(words: &[&str]) -> Output {
         .env_remove("VIRTAX_API")
         .env_remove("VIRTAX_API_KEY")
         .env("HOME", std::env::temp_dir().join("vx-storage-tests"))
+        .env(
+            "LOCALAPPDATA",
+            std::env::temp_dir().join("vx-storage-tests"),
+        )
         .env_remove("XDG_CONFIG_HOME")
         .output()
         .expect("vx runs")

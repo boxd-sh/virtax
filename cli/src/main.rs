@@ -24,6 +24,7 @@ mod secrets;
 mod services;
 mod shown;
 mod storage;
+mod system;
 mod version;
 mod words;
 
@@ -196,6 +197,7 @@ fn read(words: &[String]) -> Read {
 fn main() -> ExitCode {
     completion::complete();
     virtax_program::logs();
+    system::prepare();
     let words: Vec<String> = std::env::args().collect();
     let json = words
         .iter()

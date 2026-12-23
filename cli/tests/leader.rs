@@ -95,6 +95,7 @@ async fn vx_says_it_waits_for_a_leader_and_then_answers() {
         .env("VIRTAX_API", at)
         .env("VIRTAX_API_KEY", "a-key")
         .env("HOME", &home)
+        .env("LOCALAPPDATA", &home)
         .env_remove("XDG_CONFIG_HOME")
         .output()
         .await
@@ -133,6 +134,7 @@ async fn vx_says_it_waits_for_the_api_and_then_answers() {
         .env("VIRTAX_API", at)
         .env("VIRTAX_API_KEY", "a-key")
         .env("HOME", &home)
+        .env("LOCALAPPDATA", &home)
         .env_remove("XDG_CONFIG_HOME")
         .output()
         .await

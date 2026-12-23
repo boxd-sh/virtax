@@ -3,7 +3,6 @@ use std::io::{BufRead, IsTerminal, Read};
 use std::path::Path;
 
 use clap::{Args, Subcommand, ValueHint};
-use nix::sys::termios::{self, LocalFlags, SetArg};
 
 use serde_json::json;
 
@@ -171,14 +170,6 @@ enum Asked {
 }
 
 async fn ask(cx: &Cx, secret: &SecretRef) -> Result<Asked, Failure> {
-    let stdin = std::io::stdin();
-    let unread = |error: nix::Error| {
-        Failure::invalid("standard input cannot be read").detail("error", error.to_string())
-    };
-    let before = termios::tcgetattr(&stdin).map_err(unread)?;
-    let mut hidden = before.clone();
-    hidden.local_flags.remove(LocalFlags::ECHO);
-    hidden.local_flags.insert(LocalFlags::ECHONL);
     cx.out.status(
         Status::Doing,
         &format!(
@@ -186,7 +177,7 @@ async fn ask(cx: &Cx, secret: &SecretRef) -> Result<Asked, Failure> {
             shown::secret_word(secret)
         ),
     );
-    termios::tcsetattr(&stdin, SetArg::TCSANOW, &hidden).map_err(unread)?;
+    let hidden = crate::system::Hidden::enter()?;
     let (sender, line) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
         let mut bytes = Vec::new();
@@ -197,7 +188,7 @@ async fn ask(cx: &Cx, secret: &SecretRef) -> Result<Asked, Failure> {
         line = line => Some(line),
         _ = tokio::signal::ctrl_c() => None,
     };
-    let _ = termios::tcsetattr(&stdin, SetArg::TCSANOW, &before);
+    drop(hidden);
     match asked {
         None => Ok(Asked::Interrupted),
         Some(Ok(Ok(mut bytes))) => {

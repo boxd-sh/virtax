@@ -14,7 +14,6 @@ path = "src/main.rs"
 clap.workspace = true
 clap_complete.workspace = true
 jiff.workspace = true
-nix = { workspace = true, features = ["term", "signal"] }
 prost.workspace = true
 prost-types.workspace = true
 serde.workspace = true
@@ -31,6 +30,18 @@ virtax-fabric-names.workspace = true
 virtax-machine.workspace = true
 virtax-program.workspace = true
 virtax = { workspace = true, features = ["tool", "serde"] }
+
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true, features = ["term", "signal"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Console",
+    "Win32_System_Threading",
+] }
 
 [lints]
 workspace = true

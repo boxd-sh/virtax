@@ -1,11 +1,9 @@
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand, ValueHint};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::signal::unix::SignalKind;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use virtax_client::api::fs as api;
@@ -14,10 +12,11 @@ use crate::Ran;
 use crate::completion::{self, Thing};
 use crate::cx::Cx;
 use crate::failure::{Class, Failure};
-use crate::inside::{INTERRUPTED, listen_for, lost, stdin};
+use crate::inside::{INTERRUPTED, lost, stdin};
 use crate::json;
 use crate::out::{Item, Passed, Shown, Side, Table, Terminal, View};
 use crate::shown;
+use crate::system::Interrupt;
 use crate::words;
 
 #[derive(Subcommand)]
@@ -224,7 +223,7 @@ impl Read {
             length: self.length,
             user: None,
         };
-        let mut interrupt = listen_for(SignalKind::interrupt())?;
+        let mut interrupt = Interrupt::listen()?;
         let mut answers = cx.control().await?.fs.read(request).await?.into_inner();
         let output = self.output.clone().unwrap_or(Here::Standard);
         let mut received = Received::default();
@@ -327,17 +326,12 @@ impl Read {
             .as_ref()
             .map(|entry| entry.name.clone())
             .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| {
-                Path::new(&self.file)
-                    .file_name()
-                    .map(|name| name.as_bytes().to_vec())
-                    .unwrap_or_default()
-            });
+            .unwrap_or_else(|| crate::system::machine_name(&self.file).unwrap_or_default());
         let target = if tokio::fs::metadata(to)
             .await
             .is_ok_and(|metadata| metadata.is_dir())
         {
-            to.join(OsStr::from_bytes(&own))
+            to.join(crate::system::local_name(&own)?)
         } else {
             to.to_path_buf()
         };
@@ -424,7 +418,7 @@ impl Write {
         };
         let (sender, receiver) = mpsc::channel(16);
         sender.send(start).await.map_err(|_| lost())?;
-        let mut interrupt = listen_for(SignalKind::interrupt())?;
+        let mut interrupt = Interrupt::listen()?;
         let mut client = cx.control().await?.fs.clone();
         let mut progress = cx.out.progress();
         let call = client.write(ReceiverStream::new(receiver));
@@ -493,7 +487,7 @@ impl List {
             path: self.directory.into_bytes(),
             user: None,
         };
-        let mut interrupt = listen_for(SignalKind::interrupt())?;
+        let mut interrupt = Interrupt::listen()?;
         let mut listed = cx.control().await?.fs.list(request).await?.into_inner();
         let mut entries = Vec::new();
         loop {

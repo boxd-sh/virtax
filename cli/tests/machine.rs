@@ -788,6 +788,7 @@ async fn vx(api: Ipv4Addr, words: &[&str], input: &[u8]) -> Output {
         .env("VIRTAX_API", api.to_string())
         .env("VIRTAX_API_KEY", "secret")
         .env("HOME", home("home"))
+        .env("LOCALAPPDATA", home("home"))
         .env_remove("NO_COLOR")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -810,6 +811,7 @@ fn offline(words: &[&str]) -> Output {
         .env_remove("VIRTAX_API")
         .env_remove("VIRTAX_API_KEY")
         .env("HOME", home("offline"))
+        .env("LOCALAPPDATA", home("offline"))
         .stdin(Stdio::null())
         .output()
         .expect("vx to run")
@@ -1920,6 +1922,7 @@ async fn without_input_exec_gives_the_command_none_and_leaves_vx_standard_input_
         .env("VIRTAX_API", api.to_string())
         .env("VIRTAX_API_KEY", "secret")
         .env("HOME", home("loop"))
+        .env("LOCALAPPDATA", home("loop"))
         .output()
         .await
         .expect("sh to run");
@@ -2039,6 +2042,7 @@ async fn wait_waits_for_a_phase_without_asking_and_shows_the_machine() {
     assert_eq!(output.status.code(), Some(2));
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_wait_for_a_phase_nothing_brings_ends_only_when_interrupted() {
     let api = serve(64).await;
@@ -2047,6 +2051,7 @@ async fn a_wait_for_a_phase_nothing_brings_ends_only_when_interrupted() {
         .env("VIRTAX_API", api.to_string())
         .env("VIRTAX_API_KEY", "secret")
         .env("HOME", home("interrupted"))
+        .env("LOCALAPPDATA", home("interrupted"))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

@@ -303,6 +303,7 @@ async fn vx(fake: &Fake, words: &[&str]) -> Output {
         .env("VIRTAX_API", &fake.me)
         .env("VIRTAX_API_KEY", "vxk_test")
         .env("HOME", &home)
+        .env("LOCALAPPDATA", &home)
         .env("XDG_CONFIG_HOME", home.join("config"))
         .env("NO_COLOR", "1")
         .output()
