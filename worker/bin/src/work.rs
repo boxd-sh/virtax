@@ -4474,7 +4474,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .unanswered(&|order| matches!(order, Order::Freeze { .. }))
             .into_iter()
             .filter_map(|order| match order {
-                Order::Freeze { volume, live } => Some((volume, live)),
+                Order::Freeze { volume, live, .. } => Some((volume, live)),
                 _ => None,
             })
             .collect();
@@ -4483,7 +4483,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 .failed
                 .iter()
                 .filter_map(|(order, _)| match order {
-                    Order::Freeze { volume, live } => Some((volume.clone(), live.clone())),
+                    Order::Freeze { volume, live, .. } => Some((volume.clone(), live.clone())),
                     _ => None,
                 })
                 .collect();
@@ -4532,7 +4532,11 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                     tracing::info!(%volume, %live, "this worker does not know which live layer its storage server writes for a volume open here: the state's is ordered, which changes nothing if it is that one")
                 }
             }
-            self.shared.parts.link.order(Order::Freeze { volume, live });
+            self.shared.parts.link.order(Order::Freeze {
+                volume,
+                live,
+                if_written: false,
+            });
         }
     }
 
@@ -9622,6 +9626,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             }
         };
         let now = self.parts.cluster.state();
+        let tenth = self.parts.cluster.rules() >= 10;
         let mut ordered: Vec<LayerName> = Vec::new();
         for (volume, live) in &lives {
             let here = self.parts.link.heard.read(|heard| {
@@ -9635,33 +9640,60 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 Some(found) => held_steps(&found.frozen, found.live.as_ref(), here.as_ref(), live),
                 None => vec![live.clone()],
             };
+            // From the tenth rules a disk not written since it was last
+            // frozen is not frozen again: asked of the one step a freeze
+            // takes as the machine is held still. A disk behind by more
+            // steps is brought up as before.
+            let if_written = tenth && through.len() == 1;
+            if if_written {
+                self.parts.link.heard.forget_unwritten(volume);
+            }
             for step in through {
                 while self
                     .parts
                     .link
                     .heard
-                    .failure(&|order| matches!(order, Order::Freeze { volume: failed, live: made } if failed == volume && *made == step))
+                    .failure(&|order| matches!(order, Order::Freeze { volume: failed, live: made, .. } if failed == volume && *made == step))
                     .is_some()
                 {}
                 ordered.push(step.clone());
                 self.parts.link.order(Order::Freeze {
                     volume: volume.clone(),
                     live: step,
+                    if_written,
                 });
             }
         }
+        let freezing = Instant::now();
         let waited = self
             .until_heard(
                 FREEZING,
                 "its disks to be frozen",
                 |order| matches!(order, Order::Freeze { live, .. } if ordered.contains(live)),
                 |heard| {
-                    lives
-                        .iter()
-                        .all(|(volume, live)| heard.frozen.get(volume) == Some(live))
+                    lives.iter().all(|(volume, live)| {
+                        heard.frozen.get(volume) == Some(live)
+                            || heard.unwritten.contains_key(volume)
+                    })
                 },
             )
             .await;
+        let unfrozen: BTreeMap<VolumeName, LayerName> = match tenth {
+            true => self.parts.link.heard.read(|heard| {
+                lives
+                    .iter()
+                    .filter(|(volume, live)| heard.frozen.get(volume) != Some(live))
+                    .filter_map(|(volume, _)| {
+                        heard
+                            .unwritten
+                            .get(volume)
+                            .map(|on| (volume.clone(), on.clone()))
+                    })
+                    .collect()
+            }),
+            false => BTreeMap::new(),
+        };
+        tracing::info!(%id, disks = lives.len(), kept = unfrozen.len(), tenth, frozen_us = freezing.elapsed().as_micros(), "the disks of a machine held still are frozen, those not written since kept as they are");
         if waited.is_err() || resume(kept) {
             let running = self
                 .running

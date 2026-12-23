@@ -50,9 +50,13 @@ pub enum Order {
     /// Warm for a machine on its way here that has not run here: a live
     /// layer this opens is held until the volume is resumed.
     WarmHeld(VolumeName),
+    /// Freeze the volume's live layer into `live`; with `if_written`, from
+    /// the tenth rules, only if it was written since it was last frozen, or
+    /// if the volume has no frozen layer yet: else it is answered unwritten.
     Freeze {
         volume: VolumeName,
         live: LayerName,
+        if_written: bool,
     },
     Save(MemoryLayerName),
     Bring(Vec<MemoryLayerName>),
@@ -167,10 +171,14 @@ fn ordered_wire(order: Order, trace: Option<virtax_program::TraceContext>) -> wi
                 volume: volume.0,
                 until_resumed: true,
             }),
-            Order::Freeze { volume, live } => O::Freeze(wire::OrderFreeze {
+            Order::Freeze {
+                volume,
+                live,
+                if_written,
+            } => O::Freeze(wire::OrderFreeze {
                 volume: volume.0,
                 live: live.0,
-                if_written: false,
+                if_written,
             }),
             Order::Save(layer) => O::Save(wire::OrderSave { layer: layer.0 }),
             Order::Bring(layers) => O::Bring(wire::OrderBring {
@@ -295,6 +303,7 @@ impl TryFrom<wire::Ordered> for Order {
             O::Freeze(freeze) => Order::Freeze {
                 volume: freeze.volume.into(),
                 live: freeze.live.into(),
+                if_written: freeze.if_written,
             },
             O::Save(save) => Order::Save(save.layer.into()),
             O::Bring(bring) => Order::Bring(bring.layers.into_iter().map(Into::into).collect()),
@@ -469,6 +478,9 @@ pub struct Heard {
     pub saving: BTreeMap<MemoryLayerName, Saving>,
     pub seen: BTreeMap<PointId, SeenFile>,
     pub frozen: BTreeMap<VolumeName, LayerName>,
+    /// Each volume whose storage server said, to a freeze ordered only if
+    /// it was written, that it was not: the live layer that goes on.
+    pub unwritten: BTreeMap<VolumeName, LayerName>,
     /// The layer each warm volume's writes went to when its storage server
     /// last said it was warm; a freeze since is in `frozen`, which a warm
     /// that names its layer clears, so the storage server's last word wins.
@@ -938,6 +950,15 @@ impl Hearing {
             .disk
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(disk);
+    }
+
+    /// Forgets that `volume`'s storage server said it was not written, before
+    /// a freeze is ordered of it only if it was: what it says next is what
+    /// that freeze is answered with.
+    pub fn forget_unwritten(&self, volume: &VolumeName) {
+        self.change(|heard| {
+            heard.unwritten.remove(volume);
+        });
     }
 
     fn change(&self, change: impl FnOnce(&mut Heard)) {
@@ -1820,7 +1841,7 @@ async fn hear<C: Cluster>(
                         LayerName::from(frozen.live),
                     );
                     heard.answered(|order| {
-                        matches!(order, Order::Freeze { volume: ordered, live: made } if *ordered == volume && *made == live)
+                        matches!(order, Order::Freeze { volume: ordered, live: made, .. } if *ordered == volume && *made == live)
                     });
                     register_unless_known(
                         cluster,
@@ -1832,6 +1853,19 @@ async fn hear<C: Cluster>(
                     );
                     heard.change(|heard| {
                         heard.frozen.insert(volume, live);
+                    });
+                }
+                T::Unwritten(unwritten) => {
+                    let (volume, live) = (
+                        VolumeName::from(unwritten.volume),
+                        LayerName::from(unwritten.live),
+                    );
+                    tracing::info!(%volume, %live, "told unwritten: the live layer goes on, nothing frozen");
+                    heard.answered(|order| {
+                        matches!(order, Order::Freeze { volume: ordered, if_written: true, .. } if *ordered == volume)
+                    });
+                    heard.change(|heard| {
+                        heard.unwritten.insert(volume, live);
                     });
                 }
                 T::Resumed(resumed) => {
