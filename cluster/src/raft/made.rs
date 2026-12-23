@@ -21,7 +21,6 @@
 
 use std::fs::{self, File, TryLockError};
 use std::io::{self, Read};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 /// The file fjall 3 writes and syncs while it makes a database, before its
@@ -139,7 +138,7 @@ fn judged(dir: &Path, parent: &Path) -> io::Result<Place> {
     if !meta.is_dir() {
         return refused("is a file where a database's directory belongs".into());
     }
-    if meta.dev() != fs::metadata(parent)?.dev() {
+    if another_file_system(&meta, parent)? {
         return refused(
             "is a mount point with no whole database in it; a database's place must be a directory inside its file system, not a mount point"
                 .into(),
@@ -151,6 +150,19 @@ fn judged(dir: &Path, parent: &Path) -> io::Result<Place> {
             "has no fjall version file ({MADE}) but holds {what}, more than a making stopped part way leaves, so it may hold what this node said it kept"
         )),
     }
+}
+
+#[cfg(unix)]
+fn another_file_system(meta: &fs::Metadata, parent: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt as _;
+    Ok(meta.dev() != fs::metadata(parent)?.dev())
+}
+
+/// A node's database is kept on Unix alone: vx and the installer, which are
+/// built for Windows too, link this crate for its types and never open one.
+#[cfg(not(unix))]
+fn another_file_system(_: &fs::Metadata, _: &Path) -> io::Result<bool> {
+    Ok(false)
 }
 
 /// Removes what an earlier start set aside and was stopped before it had
