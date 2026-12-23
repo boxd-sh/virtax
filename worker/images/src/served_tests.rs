@@ -3,6 +3,7 @@
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
@@ -120,61 +121,109 @@ fn serve(
     manifests: Vec<(String, &'static str, Vec<u8>)>,
     blobs: Vec<(String, Vec<u8>)>,
 ) -> ImageName {
+    serve_answering(manifests, blobs, |_| None)
+}
+
+/// What a registry answers, in its place, to a request for a manifest: its
+/// status and its body.
+type Answer = Option<(&'static str, Vec<u8>)>;
+
+/// A registry's body for `code`, as the distribution spec words its errors.
+fn errors(code: &str, message: &str) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "errors": [{ "code": code, "message": message }],
+    }))
+    .expect("errors")
+}
+
+/// As [`serve`], answering a request for a manifest (its tag or digest
+/// given) with what `answering` gives, if it gives an answer, in place of the
+/// manifest; a tag other than `latest` is answered as one the registry does
+/// not have.
+fn serve_answering(
+    manifests: Vec<(String, &'static str, Vec<u8>)>,
+    blobs: Vec<(String, Vec<u8>)>,
+    answering: impl Fn(&str) -> Answer + Send + Sync + 'static,
+) -> ImageName {
     let listener = TcpListener::bind((host_address(), 0)).expect("a port");
     let address = listener.local_addr().expect("an address");
     std::thread::spawn(move || {
+        let (manifests, blobs, answering) =
+            (Arc::new(manifests), Arc::new(blobs), Arc::new(answering));
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { return };
-            let mut request = Vec::new();
-            let mut byte = [0u8; 1];
-            while !request.ends_with(b"\r\n\r\n") {
-                match stream.read(&mut byte) {
-                    Ok(1) => request.push(byte[0]),
-                    _ => break,
-                }
-            }
-            let request = String::from_utf8_lossy(&request);
-            let mut words = request.split_whitespace();
-            let (method, path) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
-            let not_found = (
-                "404 Not Found",
-                "application/json",
-                b"{}".to_vec(),
-                String::new(),
+            let (manifests, blobs, answering) = (
+                Arc::clone(&manifests),
+                Arc::clone(&blobs),
+                Arc::clone(&answering),
             );
-            let (status, kind, body, digest): (&str, &str, Vec<u8>, String) = if path == "/v2/" {
-                ("200 OK", "application/json", b"{}".to_vec(), String::new())
-            } else if let Some(asked) = path.strip_prefix("/v2/test/image/manifests/") {
-                let found = if asked.starts_with("sha256:") {
-                    manifests.iter().find(|(digest, _, _)| digest == asked)
+            // A connection of its own for each, so that a client's TLS hello,
+            // tried first, waits on no other request.
+            std::thread::spawn(move || {
+                let mut request = Vec::new();
+                let mut byte = [0u8; 1];
+                while !request.ends_with(b"\r\n\r\n") {
+                    match stream.read(&mut byte) {
+                        Ok(1) => request.push(byte[0]),
+                        _ => break,
+                    }
+                }
+                let request = String::from_utf8_lossy(&request);
+                let mut words = request.split_whitespace();
+                let (method, path) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+                let not_found = (
+                    "404 Not Found",
+                    "application/json",
+                    b"{}".to_vec(),
+                    String::new(),
+                );
+                let (status, kind, body, digest): (&str, &str, Vec<u8>, String) = if path == "/v2/"
+                {
+                    ("200 OK", "application/json", b"{}".to_vec(), String::new())
+                } else if let Some(asked) = path.strip_prefix("/v2/test/image/manifests/") {
+                    let found = if asked.starts_with("sha256:") {
+                        manifests.iter().find(|(digest, _, _)| digest == asked)
+                    } else if asked == "latest" {
+                        manifests.first()
+                    } else {
+                        None
+                    };
+                    match (answering(asked), found) {
+                        (Some((status, body)), _) => {
+                            (status, "application/json", body, String::new())
+                        }
+                        (None, Some((digest, kind, bytes))) => {
+                            ("200 OK", *kind, bytes.clone(), digest.clone())
+                        }
+                        (None, None) => (
+                            "404 Not Found",
+                            "application/json",
+                            errors("MANIFEST_UNKNOWN", "manifest unknown"),
+                            String::new(),
+                        ),
+                    }
+                } else if let Some(asked) = path.strip_prefix("/v2/test/image/blobs/") {
+                    match blobs.iter().find(|(digest, _)| digest == asked) {
+                        Some((digest, bytes)) => (
+                            "200 OK",
+                            "application/octet-stream",
+                            bytes.clone(),
+                            digest.clone(),
+                        ),
+                        None => not_found,
+                    }
                 } else {
-                    manifests.first()
+                    not_found
                 };
-                match found {
-                    Some((digest, kind, bytes)) => ("200 OK", *kind, bytes.clone(), digest.clone()),
-                    None => not_found,
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nDocker-Content-Digest: {digest}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                if method != "HEAD" {
+                    let _ = stream.write_all(&body);
                 }
-            } else if let Some(asked) = path.strip_prefix("/v2/test/image/blobs/") {
-                match blobs.iter().find(|(digest, _)| digest == asked) {
-                    Some((digest, bytes)) => (
-                        "200 OK",
-                        "application/octet-stream",
-                        bytes.clone(),
-                        digest.clone(),
-                    ),
-                    None => not_found,
-                }
-            } else {
-                not_found
-            };
-            let head = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nDocker-Content-Digest: {digest}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            let _ = stream.write_all(head.as_bytes());
-            if method != "HEAD" {
-                let _ = stream.write_all(&body);
-            }
+            });
         }
     });
     ImageName::new(format!("{address}/test/image:latest"))
@@ -198,10 +247,49 @@ fn served_for(
     (image, ImageDigest::new(digest))
 }
 
+/// As [`served`], from a registry that answers the first `busy` requests
+/// for the manifest with `answer` in its place.
+pub(crate) fn served_busy(
+    layers: Vec<Layer>,
+    busy: usize,
+    answer: (&'static str, Vec<u8>),
+) -> (ImageName, ImageDigest) {
+    let (manifest, digest, blobs) = manifest_of(a_config(), layers, architecture());
+    let asked = std::sync::atomic::AtomicUsize::new(0);
+    let image = serve_answering(
+        vec![(digest.clone(), MANIFEST, manifest)],
+        blobs,
+        move |_| {
+            (asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < busy).then(|| answer.clone())
+        },
+    );
+    (image, ImageDigest::new(digest))
+}
+
+/// A registry's too-many-requests, as Docker Hub words it.
+pub(crate) fn too_many_requests() -> (&'static str, Vec<u8>) {
+    (
+        "429 Too Many Requests",
+        errors(
+            "TOOMANYREQUESTS",
+            "You have reached your unauthenticated pull rate limit.",
+        ),
+    )
+}
+
 /// Serves an index of one variant for each of `architectures`, each of one
 /// file `hello` that holds the variant's architecture: the image's name and
 /// each variant's manifest digest, in the order given.
 fn served_index(architectures: &[&str]) -> (ImageName, Vec<ImageDigest>) {
+    served_index_answering(architectures, |_| None)
+}
+
+/// As [`served_index`], answering a request for a manifest as
+/// [`serve_answering`] does.
+fn served_index_answering(
+    architectures: &[&str],
+    answering: impl Fn(&str) -> Answer + Send + Sync + 'static,
+) -> (ImageName, Vec<ImageDigest>) {
     let mut manifests = Vec::new();
     let mut blobs = Vec::new();
     let mut children = Vec::new();
@@ -231,7 +319,7 @@ fn served_index(architectures: &[&str]) -> (ImageName, Vec<ImageDigest>) {
         .map(|(digest, _, _)| ImageDigest::new(digest.clone()))
         .collect();
     manifests.insert(0, (sha256(&index), INDEX, index));
-    (serve(manifests, blobs), digests)
+    (serve_answering(manifests, blobs, answering), digests)
 }
 
 /// The registry of `image`, served here, as one the cluster keeps a
@@ -414,6 +502,85 @@ fn an_index_without_the_variant_asked_says_the_variants_it_has() {
     let resolved = resolve_for(&image, None, &known(&image), Architecture::Arm64);
     assert!(
         matches!(&resolved, Err(ImageError::NoSuchImage { reason, .. }) if reason.contains("has no variant for linux/arm64; it has linux/amd64")),
+        "{resolved:?}"
+    );
+}
+
+#[test]
+fn a_registry_that_answers_too_many_requests_with_no_body_is_busy_not_no_such_image() {
+    let (image, digest) = served_busy(
+        vec![Layer::tar(a_tar())],
+        1,
+        ("429 Too Many Requests", Vec::new()),
+    );
+    let resolved = resolve_for(&image, None, &known(&image), Architecture::of_this_host());
+    assert!(
+        matches!(&resolved, Err(ImageError::Busy { reason, .. }) if reason.contains("429")),
+        "{resolved:?}"
+    );
+    let resolved = resolve_for(&image, None, &known(&image), Architecture::of_this_host());
+    assert_eq!(resolved.expect("the registry serves once it can"), digest);
+}
+
+#[test]
+fn a_registry_s_errors_of_its_own_are_busy_in_its_words() {
+    for (answer, words) in [
+        (
+            too_many_requests(),
+            "TOOMANYREQUESTS: You have reached your unauthenticated pull rate limit.",
+        ),
+        (
+            ("503 Service Unavailable", Vec::new()),
+            "503 Service Unavailable",
+        ),
+        (
+            ("502 Bad Gateway", b"<html>bad gateway</html>".to_vec()),
+            "502 Bad Gateway",
+        ),
+    ] {
+        let status = answer.0;
+        let (image, digest) = served_busy(vec![Layer::tar(a_tar())], usize::MAX, answer);
+        let resolved = resolve_for(&image, None, &known(&image), Architecture::of_this_host());
+        assert!(
+            matches!(&resolved, Err(ImageError::Busy { reason, .. }) if reason.contains(words)),
+            "{status}: {resolved:?}"
+        );
+        if status.starts_with("503") {
+            let converted = converted(&image, &digest);
+            assert!(
+                matches!(&converted, Err(ImageError::Busy { reason, .. }) if reason.contains(words)),
+                "{status}: {converted:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_registry_without_the_tag_is_no_such_image_in_its_words() {
+    let (image, _) = served(a_config(), vec![Layer::tar(a_tar())]);
+    let missing = ImageName::new(image.as_str().replace(":latest", ":missing"));
+    let resolved = resolve_for(
+        &missing,
+        None,
+        &known(&missing),
+        Architecture::of_this_host(),
+    );
+    assert!(
+        matches!(&resolved, Err(ImageError::NoSuchImage { reason, .. }) if reason.contains("MANIFEST_UNKNOWN")),
+        "{resolved:?}"
+    );
+}
+
+#[test]
+fn a_busy_registry_s_index_is_not_said_to_lack_the_variant_it_has() {
+    let (image, _) = served_index_answering(&["amd64", "arm64"], |asked| {
+        asked
+            .starts_with("sha256:")
+            .then(|| ("503 Service Unavailable", Vec::new()))
+    });
+    let resolved = resolve_for(&image, None, &known(&image), Architecture::Arm64);
+    assert!(
+        matches!(&resolved, Err(ImageError::Busy { reason, .. }) if !reason.contains("has no variant")),
         "{resolved:?}"
     );
 }

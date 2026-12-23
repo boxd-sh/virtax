@@ -1207,6 +1207,23 @@ struct Shared<C, P> {
     gate: Arc<stopping::Gate>,
 }
 
+/// The first pause before a registry that answered what may change (too many
+/// requests, an error of its own, a timeout, a cut connection) is asked
+/// again for a disk's image, and the longest it grows to.
+#[cfg(not(test))]
+const RESOLVE_FIRST_PAUSE: Duration = Duration::from_secs(1);
+#[cfg(test)]
+const RESOLVE_FIRST_PAUSE: Duration = Duration::from_millis(50);
+const RESOLVE_LONGEST_PAUSE: Duration = Duration::from_secs(60);
+
+/// Whether a resolve failed with what may go another way when asked again.
+fn registry_busy(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<virtax_images::ImageError>(),
+        Some(virtax_images::ImageError::Busy { .. })
+    )
+}
+
 /// How long a disk's image's layer may wait for the agreed record to give
 /// what this worker's view gives before the disk's waiting reason says so.
 const AGREEING_SAID: Duration = Duration::from_secs(5);
@@ -4714,20 +4731,59 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         );
         tokio::spawn(async move {
             tracing::info!(%disk, image = image.image, "resolving the disk's image");
-            let resolved = tokio::task::spawn_blocking(move || maker.resolve(&image))
-                .await
-                .map_err(anyhow::Error::from)
-                .and_then(|resolved| resolved);
-            cluster.register(match resolved {
-                Ok(digest) => {
-                    tracing::info!(%disk, %digest, "the disk's image is resolved");
-                    Change::Resolved { disk, digest }
+            let resolving = || {
+                cluster
+                    .state()
+                    .making
+                    .get(&disk)
+                    .is_some_and(|making| matches!(making.step, Step::Resolve(_)))
+            };
+            let mut pause = RESOLVE_FIRST_PAUSE;
+            let mut waited = false;
+            loop {
+                let (asking, asked) = (Arc::clone(&maker), image.clone());
+                let resolved = tokio::task::spawn_blocking(move || asking.resolve(&asked))
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .and_then(|resolved| resolved);
+                match resolved {
+                    Err(error) if registry_busy(&error) => {
+                        if !resolving() {
+                            return;
+                        }
+                        tracing::warn!(%disk, pause = ?pause, "the disk's image's registry answered what may change: it is asked again: {error:#}");
+                        waited = true;
+                        cluster.register(Change::DiskWaiting {
+                            disk: disk.clone(),
+                            why: Some(format!("{error:#}; asked again in {pause:?}")),
+                        });
+                        tokio::time::sleep(pause).await;
+                        if !resolving() {
+                            return;
+                        }
+                        pause = (pause * 2).min(RESOLVE_LONGEST_PAUSE);
+                    }
+                    resolved => {
+                        if waited {
+                            cluster.register(Change::DiskWaiting {
+                                disk: disk.clone(),
+                                why: None,
+                            });
+                        }
+                        cluster.register(match resolved {
+                            Ok(digest) => {
+                                tracing::info!(%disk, %digest, "the disk's image is resolved");
+                                Change::Resolved { disk, digest }
+                            }
+                            Err(error) => Change::DiskFailed {
+                                disk,
+                                why: format!("{error:#}"),
+                            },
+                        });
+                        return;
+                    }
                 }
-                Err(error) => Change::DiskFailed {
-                    disk,
-                    why: format!("{error:#}"),
-                },
-            });
+            }
         });
     }
 

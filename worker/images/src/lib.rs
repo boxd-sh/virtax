@@ -168,6 +168,10 @@ pub struct Converted {
 pub enum ImageError {
     #[error("no such image: {image}: {reason}")]
     NoSuchImage { image: ImageName, reason: String },
+    /// The registry answered what may change when asked again: too many
+    /// requests, an error of its own, a timeout, a cut connection.
+    #[error("the registry of {image} answered: {reason}")]
+    Busy { image: ImageName, reason: String },
     #[error("the sink refused a write")]
     Sink(#[source] io::Error),
 }
@@ -176,6 +180,9 @@ pub enum ImageError {
 pub enum UrlError {
     #[error("{url} could not be read: {reason}")]
     Unreadable { url: String, reason: String },
+    /// The server answered what may change when asked again.
+    #[error("{url} is not served now: {reason}")]
+    Busy { url: String, reason: String },
     #[error("the sink refused a write")]
     Sink(#[source] io::Error),
 }
@@ -326,6 +333,10 @@ pub fn resolve_for(
             image: image.clone(),
             reason,
         }),
+        go::Resolved::Busy(reason) => Err(ImageError::Busy {
+            image: image.clone(),
+            reason,
+        }),
     }
 }
 
@@ -381,6 +392,10 @@ pub fn convert_for(
             })
         }
         go::Outcome::Unusable(reason) => Err(no_such(reason)),
+        go::Outcome::Busy(reason) => Err(ImageError::Busy {
+            image: image.clone(),
+            reason,
+        }),
         go::Outcome::Refused(error) => Err(ImageError::Sink(error)),
     }
 }
@@ -389,7 +404,9 @@ pub fn convert_for(
 pub fn empty(sink: &mut dyn Sink) -> Result<Written, EmptyError> {
     match go::empty(sink) {
         go::Outcome::Done { bytes, .. } => Ok(Written { bytes }),
-        go::Outcome::Unusable(reason) => Err(EmptyError::Unwritten { reason }),
+        go::Outcome::Unusable(reason) | go::Outcome::Busy(reason) => {
+            Err(EmptyError::Unwritten { reason })
+        }
         go::Outcome::Refused(error) => Err(EmptyError::Sink(error)),
     }
 }
@@ -400,6 +417,10 @@ pub fn from_url(url: &str, public: &Public, sink: &mut dyn Sink) -> Result<u64, 
     match go::from_url(url, &public.told_for_a_url(), sink) {
         go::Outcome::Done { bytes, .. } => Ok(bytes),
         go::Outcome::Unusable(reason) => Err(UrlError::Unreadable {
+            url: url.to_owned(),
+            reason,
+        }),
+        go::Outcome::Busy(reason) => Err(UrlError::Busy {
             url: url.to_owned(),
             reason,
         }),

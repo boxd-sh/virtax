@@ -79,10 +79,19 @@ fn millis(stall: std::time::Duration) -> u64 {
     u64::try_from(stall.as_millis()).unwrap_or(u64::MAX)
 }
 const UNUSABLE: c_int = 1;
+/// What failed may go another way when asked again: the registry or the
+/// server is busy, timed out, or the connection was cut.
+const BUSY: c_int = 3;
 
 pub(crate) enum Outcome {
-    Done { bytes: u64, text: String },
+    Done {
+        bytes: u64,
+        text: String,
+    },
     Unusable(String),
+    /// It may go another way when asked again, in the registry's or the
+    /// server's words.
+    Busy(String),
     Refused(io::Error),
 }
 
@@ -167,6 +176,7 @@ fn run(sink: &mut dyn Sink, go: impl FnOnce(*mut c_void, &mut Out) -> c_int) -> 
             text: out.text.read(),
         },
         (UNUSABLE, None) => Outcome::Unusable(out.reason.read()),
+        (BUSY, None) => Outcome::Busy(out.reason.read()),
         (_, Some(Failure::Refused(error))) => Outcome::Refused(error),
         (_, None) => Outcome::Refused(io::Error::other(out.reason.read())),
     }
@@ -188,6 +198,7 @@ fn secret(credentials: Option<&Credentials>) -> (&str, &str) {
 pub(crate) enum Resolved {
     Digest(String),
     Unusable(String),
+    Busy(String),
 }
 
 pub(crate) fn resolve(
@@ -220,6 +231,7 @@ pub(crate) fn resolve(
     };
     match code {
         DONE => Resolved::Digest(digest.read()),
+        BUSY => Resolved::Busy(reason.read()),
         _ => Resolved::Unusable(reason.read()),
     }
 }

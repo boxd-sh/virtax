@@ -21,6 +21,10 @@ pub trait Hooks: Send + Sync {
         true
     }
 
+    /// Why the disk waits while what it is made of is asked again (`why`),
+    /// or that it no longer does.
+    fn waiting_for(&self, _why: Option<String>) {}
+
     /// Who holds `on:at` by the record, with this worker's grants still on
     /// their way, as the storage server reads a segment: asked where a put
     /// of the layer being made there was refused.
@@ -134,6 +138,10 @@ pub fn registry(image: &str) -> &str {
 }
 
 impl<C: Cluster> Hooks for ClusterHooks<C> {
+    fn waiting_for(&self, why: Option<String>) {
+        self.waiting(why.or_else(|| self.meanwhile.clone()));
+    }
+
     fn grant(&self, layer: &LayerName) -> Result<Placed, Refused> {
         use std::sync::atomic::Ordering;
         let granted = self
@@ -277,6 +285,10 @@ impl virtax_images::ClusterHooks for Bridge {
 
     fn wanted(&self) -> bool {
         self.0.wanted()
+    }
+
+    fn waiting(&self, why: Option<&str>) {
+        self.0.waiting_for(why.map(str::to_owned));
     }
 }
 

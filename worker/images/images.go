@@ -20,10 +20,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"runtime"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -32,12 +34,17 @@ import (
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
 )
 
 const (
 	done     C.int = 0
 	unusable C.int = 1
 	refused  C.int = 2
+	// busy: the registry or the server answered what may change (too many
+	// requests, an error of its own, a timeout, a cut connection): asking
+	// again later may get it.
+	busy C.int = 3
 )
 
 var errRefused = errors.New("the sink refused a write")
@@ -90,8 +97,64 @@ func (s *sink) failed(err error, reason **C.char) C.int {
 		return refused
 	}
 	*reason = C.CString(err.Error())
+	return answered(err)
+}
+
+// answered is how a failure is told: busy when what failed may go another
+// way when asked again, unusable when it cannot get better.
+func answered(err error) C.int {
+	if passing(err) {
+		return busy
+	}
 	return unusable
 }
+
+// stalled is the cause a watchdog gives when nothing came for too long.
+type stalled struct{ what string }
+
+func (s *stalled) Error() string { return s.what }
+
+// passing says whether err may go another way when asked again: a
+// registry's or a server's too many requests, request timeout or error of
+// its own (a 5xx), a timeout, a stall, or a connection cut or refused. No
+// such repository or tag, not allowed, and an image for another
+// architecture cannot get better.
+func passing(err error) bool {
+	var registry *transport.Error
+	if errors.As(err, &registry) {
+		return passingStatus(registry.StatusCode) || (len(registry.Errors) > 0 && registry.Temporary())
+	}
+	var status *statusError
+	if errors.As(err, &status) {
+		return passingStatus(status.code)
+	}
+	var stall *stalled
+	if errors.As(err, &stall) {
+		return true
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	for _, errno := range []syscall.Errno{syscall.ECONNRESET, syscall.ECONNREFUSED, syscall.ECONNABORTED, syscall.EPIPE, syscall.ETIMEDOUT, syscall.EHOSTUNREACH, syscall.ENETUNREACH} {
+		if errors.Is(err, errno) {
+			return true
+		}
+	}
+	var network net.Error
+	return errors.As(err, &network) && network.Timeout()
+}
+
+func passingStatus(code int) bool {
+	return code == http.StatusTooManyRequests || code == http.StatusRequestTimeout || code >= 500
+}
+
+// statusError is a server's answer to a URL other than 200.
+type statusError struct {
+	code   int
+	status string
+}
+
+func (e *statusError) Error() string { return "the server answered " + e.status }
 
 type stalling struct {
 	ctx    context.Context
@@ -114,7 +177,7 @@ func watchdog(what string, stallMillis C.uint64_t) *stalling {
 				return
 			case <-tick.C:
 				if time.Since(time.Unix(0, s.last.Load())) > after {
-					s.cancel(fmt.Errorf("nothing came from %s for %s", what, after))
+					s.cancel(&stalled{what: fmt.Sprintf("nothing came from %s for %s", what, after)})
 					return
 				}
 			}
@@ -190,7 +253,9 @@ func fetch(ctx context.Context, reference name.Reference, username, password str
 	}
 	img, err := remote.Image(reference, append(options, remote.WithPlatform(v1.Platform{OS: "linux", Architecture: architecture}))...)
 	if err != nil {
-		if offered := variants(reference, options); len(offered) > 0 {
+		// Said to lack the variant only when its index is read and lacks it:
+		// any other failure is the registry's, in its own words.
+		if offered := variants(reference, options); len(offered) > 0 && !offers(offered, architecture) {
 			return nil, fmt.Errorf("%s has no variant for linux/%s; it has %s", reference, architecture, strings.Join(offered, ", "))
 		}
 		return nil, err
@@ -226,6 +291,17 @@ func variants(reference name.Reference, options []remote.Option) []string {
 		}
 	}
 	return offered
+}
+
+// offers says whether variants, as variants() gives them, has linux on
+// architecture.
+func offers(variants []string, architecture string) bool {
+	for _, variant := range variants {
+		if variant == "linux/"+architecture {
+			return true
+		}
+	}
+	return false
 }
 
 func pinned(image, digest string) (name.Reference, error) {
@@ -273,13 +349,15 @@ func virtax_images_resolve(image, username, password, reachText, architecture *C
 	defer stalling.stop()
 	img, err := fetch(stalling.ctx, reference, C.GoString(username), C.GoString(password), r, C.GoString(architecture), false)
 	if err != nil {
-		*reason = C.CString(stalling.why(err).Error())
-		return unusable
+		err = stalling.why(err)
+		*reason = C.CString(err.Error())
+		return answered(err)
 	}
 	resolved, err := img.Digest()
 	if err != nil {
+		err = stalling.why(err)
 		*reason = C.CString(err.Error())
-		return unusable
+		return answered(err)
 	}
 	*digest = C.CString(resolved.String())
 	return done
@@ -400,7 +478,7 @@ func virtax_images_from_url(url, reachText *C.char, stallMillis C.uint64_t, writ
 	}
 	defer answer.Body.Close()
 	if answer.StatusCode != http.StatusOK {
-		return into.failed(fmt.Errorf("the server answered %s", answer.Status), reason)
+		return into.failed(&statusError{code: answer.StatusCode, status: answer.Status}, reason)
 	}
 	body := &watched{from: answer.Body, stalling: stalling}
 	if _, err := io.CopyBuffer(into, body, make([]byte, 1<<20)); err != nil {

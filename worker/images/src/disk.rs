@@ -77,6 +77,11 @@ pub trait ClusterHooks: Send + Sync {
         true
     }
 
+    /// Why the layer waits, or that it no longer does: a registry or a
+    /// server that answered what may change is asked again, and meanwhile
+    /// the disk says what it answered.
+    fn waiting(&self, _why: Option<&str>) {}
+
     /// Every segment the record has at `on:at`, held or sealed, with the
     /// making node's grants still on their way: what a put refused there asks,
     /// before what an earlier life left there is written over.
@@ -148,7 +153,7 @@ pub fn make(
     if !hooks.wanted() {
         return Err(MakeError::NotWanted { settled: true });
     }
-    let (says, size) = write(source, making.public, &path)?;
+    let (says, size) = written_while_wanted(source, making.public, &path, hooks.as_ref())?;
     if !hooks.wanted() {
         return Err(MakeError::NotWanted { settled: true });
     }
@@ -241,6 +246,64 @@ impl Watching {
         self.done.store(true, std::sync::atomic::Ordering::Release);
         self.thread
             .is_none_or(|thread| thread.join().unwrap_or(false))
+    }
+}
+
+/// The first pause before a registry or a server that answered what may
+/// change is asked again, and the longest it grows to.
+#[cfg(not(test))]
+const FIRST_PAUSE: std::time::Duration = std::time::Duration::from_secs(1);
+#[cfg(test)]
+const FIRST_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
+const LONGEST_PAUSE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Whether `error` may go another way when what failed is asked again.
+fn passing(error: &MakeError) -> bool {
+    matches!(
+        error,
+        MakeError::Image(ImageError::Busy { .. }) | MakeError::Url(UrlError::Busy { .. })
+    )
+}
+
+/// What [`write`] makes of `source`, asked again, with a pause that grows,
+/// while the registry or the server answers what may change and the layer is
+/// still wanted; meanwhile `hooks` is told what it answered.
+fn written_while_wanted(
+    source: &Source,
+    public: &Public,
+    path: &Path,
+    hooks: &dyn ClusterHooks,
+) -> Result<(Option<ImageSays>, u64), MakeError> {
+    let mut pause = FIRST_PAUSE;
+    let mut waited = false;
+    loop {
+        match write(source, public, path) {
+            Err(error) if passing(&error) => {
+                let why = error.to_string();
+                tracing::warn!(%why, pause = ?pause, "what a disk is made of is not served now: it is asked again");
+                hooks.waiting(Some(&format!("{why}; asked again in {pause:?}")));
+                waited = true;
+                match std::fs::remove_file(path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(MakeError::Scratch(error)),
+                }
+                let until = std::time::Instant::now() + pause;
+                while std::time::Instant::now() < until {
+                    if !hooks.wanted() {
+                        return Err(MakeError::NotWanted { settled: true });
+                    }
+                    std::thread::sleep(pause.min(std::time::Duration::from_millis(100)));
+                }
+                pause = (pause * 2).min(LONGEST_PAUSE);
+            }
+            written => {
+                if waited {
+                    hooks.waiting(None);
+                }
+                return written;
+            }
+        }
     }
 }
 

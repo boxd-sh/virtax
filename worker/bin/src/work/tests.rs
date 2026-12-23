@@ -8419,3 +8419,128 @@ async fn a_make_ended_while_another_here_makes_its_layer_gives_back_none_of_its_
     );
     let _ = layer;
 }
+
+/// A maker whose registry answers `busy` resolves as too many requests, and
+/// then the digest, or answers that it has no such tag.
+struct RegistryAnswers {
+    busy: usize,
+    tagged: bool,
+    asked: std::sync::atomic::AtomicUsize,
+}
+
+impl Maker for RegistryAnswers {
+    fn resolve(&self, _: &Image) -> anyhow::Result<ImageDigest> {
+        let asked = self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let image = virtax_images::ImageName::new("registry.test/alpine:latest".to_owned());
+        if asked < self.busy {
+            return Err(virtax_images::ImageError::Busy {
+                image,
+                reason: "the server answered 429 Too Many Requests".to_owned(),
+            }
+            .into());
+        }
+        if !self.tagged {
+            return Err(virtax_images::ImageError::NoSuchImage {
+                image,
+                reason: "MANIFEST_UNKNOWN: manifest unknown".to_owned(),
+            }
+            .into());
+        }
+        Ok(DIGEST.into())
+    }
+
+    fn make(&self, _: &Source, _: &LayerName, _: Arc<dyn Hooks>) -> anyhow::Result<MadeDisk> {
+        anyhow::bail!("not made in this test")
+    }
+
+    fn readability(
+        &self,
+        _: &LayerName,
+        _: &[crate::state::Placed],
+    ) -> anyhow::Result<Readability> {
+        Ok(Readability::Readable)
+    }
+}
+
+fn resolving(busy: usize, tagged: bool) -> Arc<RegistryAnswers> {
+    Arc::new(RegistryAnswers {
+        busy,
+        tagged,
+        asked: std::sync::atomic::AtomicUsize::new(0),
+    })
+}
+
+#[tokio::test]
+async fn a_registry_that_answers_too_many_requests_is_asked_again_and_the_disk_says_why_it_waits() {
+    let directory = tempfile::tempdir().unwrap();
+    let cluster = recorded(directory.path());
+    let maker = resolving(2, true);
+    let mut worker = maker_worker(directory.path(), cluster.clone(), maker.clone());
+    let disk = VolumeName::from("dsk_a");
+    cluster
+        .local
+        .change(|state| state.make(disk.clone(), Wanted::Image(alpine()), "worker-0".into()))
+        .unwrap()
+        .unwrap();
+    worker.make_disks(&cluster.state());
+    until_state(&cluster, |state| {
+        matches!(&state.making[&disk].step, Step::Make { .. })
+    })
+    .await;
+
+    assert_eq!(maker.asked.load(std::sync::atomic::Ordering::SeqCst), 3);
+    let registered = cluster.registered.lock().unwrap().clone();
+    let whys: Vec<Option<String>> = registered
+        .iter()
+        .filter_map(|change| match change {
+            Change::DiskWaiting { why, .. } => Some(why.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(whys.len(), 3, "{registered:?}");
+    for why in &whys[..2] {
+        let why = why.as_deref().expect("the disk says why it waits");
+        assert!(
+            why.contains("the registry of registry.test/alpine:latest answered: the server answered 429 Too Many Requests; asked again in"),
+            "{why}"
+        );
+    }
+    assert_eq!(whys[2], None, "the reason goes once the image is resolved");
+    assert!(matches!(
+        registered.last(),
+        Some(Change::Resolved { disk: resolved, .. }) if *resolved == disk
+    ));
+}
+
+#[tokio::test]
+async fn a_registry_without_the_tag_fails_the_disk_at_once_in_its_words() {
+    let directory = tempfile::tempdir().unwrap();
+    let cluster = recorded(directory.path());
+    let maker = resolving(0, false);
+    let mut worker = maker_worker(directory.path(), cluster.clone(), maker.clone());
+    let disk = VolumeName::from("dsk_a");
+    cluster
+        .local
+        .change(|state| state.make(disk.clone(), Wanted::Image(alpine()), "worker-0".into()))
+        .unwrap()
+        .unwrap();
+    worker.make_disks(&cluster.state());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while cluster.registered.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the resolve ends");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    assert_eq!(maker.asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let registered = cluster.registered.lock().unwrap().clone();
+    assert!(
+        matches!(
+            registered.as_slice(),
+            [Change::DiskFailed { why, .. }] if why.contains("MANIFEST_UNKNOWN: manifest unknown")
+        ),
+        "{registered:?}"
+    );
+}
