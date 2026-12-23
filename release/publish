@@ -65,6 +65,19 @@ sed "s|^DEFAULT_BASE_URL=.*|DEFAULT_BASE_URL=\"$public_base\"|" "$here/install-v
 printf 'publish: uploading %s/install-vx.sh\n' "$gcs_base"
 gcloud storage cp --cache-control="no-cache, max-age=0" --content-type="text/x-shellscript" \
     "$scratch/install-vx.sh" "$gcs_base/install-vx.sh"
+sed "s|^DEFAULT_BASE_URL=.*|DEFAULT_BASE_URL=\"$public_base\"|" "$here/install-virtax-install.sh" >"$scratch/install-virtax-install.sh"
+sed "s|^\\( *\\)\\\$DefaultBaseUrl = .*|\\1\\\$DefaultBaseUrl = \"$public_base\"|" "$here/install-virtax-install.ps1" >"$scratch/install-virtax-install.ps1"
+for written in install-virtax-install.sh install-virtax-install.ps1; do
+    if ! grep -qF "\"$public_base\"" "$scratch/$written"; then
+        printf 'publish: %s was left without the base address %s\n' "$written" "$public_base" >&2
+        exit 1
+    fi
+done
+printf 'publish: uploading %s/install-virtax-install.sh and install-virtax-install.ps1\n' "$gcs_base"
+gcloud storage cp --cache-control="no-cache, max-age=0" --content-type="text/x-shellscript" \
+    "$scratch/install-virtax-install.sh" "$gcs_base/install-virtax-install.sh"
+gcloud storage cp --cache-control="no-cache, max-age=0" --content-type="text/plain; charset=utf-8" \
+    "$scratch/install-virtax-install.ps1" "$gcs_base/install-virtax-install.ps1"
 printf 'publish: uploading the license texts beside it\n'
 gcloud storage cp --cache-control="no-cache, max-age=0" \
     "$src/LICENSE" "$src/NOTICE" "$src/LICENSES.tar.gz" "$gcs_base/"
@@ -168,6 +181,10 @@ Published virtax $version to $public_base
 
 CLI install:
   curl -fsSL $public_base/install-vx.sh | sh
+
+Cluster installer, into the directory you are in:
+  curl -fsSL $public_base/install-virtax-install.sh | sh
+  irm $public_base/install-virtax-install.ps1 | iex      (Windows PowerShell)
 
 Cluster installer download (latest):
   curl -fsSLO $public_base/latest/virtax-install-darwin-arm64
