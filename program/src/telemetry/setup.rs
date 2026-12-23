@@ -128,17 +128,39 @@ fn virtax_log() -> String {
 // are given it.
 const NETLINK_QUIET: &str = "netlink_packet_route=error";
 
+// openraft says each try to reach a node it cannot, at WARN: its heartbeat,
+// its replication and its progress, several times a second while a node is
+// down. A control node, which leads, says it itself, once when the node stops
+// following and once when it follows again: openraft's tries are silenced,
+// unless the directives name them.
+const RAFT_TRIES_QUIET: [&str; 3] = [
+    "openraft::core::heartbeat=error",
+    "openraft::replication=error",
+    "openraft::engine::handler::replication_handler=error",
+];
+
 impl Service {
     const fn reads_links(self) -> bool {
         matches!(self, Self::Worker | Self::Speaker)
     }
+
+    const fn leads(self) -> bool {
+        matches!(self, Self::Control)
+    }
 }
 
 fn log_filter(directives: &str, service: Service) -> EnvFilter {
-    let filter = EnvFilter::try_new(directives)
+    let mut filter = EnvFilter::try_new(directives)
         .ok()
         .filter(|_| !directives.trim().is_empty())
         .unwrap_or_else(|| EnvFilter::new("info"));
+    if service.leads() && !directives.contains("openraft") {
+        for quiet in RAFT_TRIES_QUIET {
+            if let Ok(quiet) = quiet.parse() {
+                filter = filter.add_directive(quiet);
+            }
+        }
+    }
     if !service.reads_links() || directives.contains("netlink_packet_route") {
         return filter;
     }
@@ -482,6 +504,28 @@ mod tests {
         let named =
             super::log_filter("info,netlink_packet_route=warn", Service::Worker).to_string();
         assert!(!named.contains("netlink_packet_route=error"), "{named}");
+    }
+
+    #[test]
+    fn only_a_control_node_quiets_openraft_s_tries_and_not_when_they_are_named() {
+        use super::Service;
+        let filter = super::log_filter("info", Service::Control).to_string();
+        for quiet in super::RAFT_TRIES_QUIET {
+            assert!(filter.contains(quiet), "{filter}");
+        }
+        for service in [
+            Service::Worker,
+            Service::Storage,
+            Service::Speaker,
+            Service::Vmm,
+            Service::Ingress,
+            Service::Console,
+        ] {
+            let filter = super::log_filter("info", service).to_string();
+            assert!(!filter.contains("openraft"), "{filter}");
+        }
+        let named = super::log_filter("info,openraft=debug", Service::Control).to_string();
+        assert!(!named.contains("openraft::replication=error"), "{named}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

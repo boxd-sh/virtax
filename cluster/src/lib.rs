@@ -125,12 +125,40 @@ pub struct Cluster {
     raise_due: RaiseDue,
     raise_answer: RaiseAnswer,
     reports_answer: ReportsAnswer,
+    /// The network this node sends changes over; none on a node that keeps
+    /// no copy.
+    network: Option<raft::Network>,
     _raft_metrics: Option<raft::metrics::MetricsGuard>,
 }
 
 /// Follows the control node `me` takes to lead, by `raft`'s metrics and what
 /// it has `heard`, in one task for as long as the node runs or anyone
 /// follows it.
+/// Has `network` forget each node as soon as it is no longer a member of
+/// the cluster, voter or learner: what it last heard of the node goes with it.
+fn forget_who_left(raft: &Raft, network: raft::Network) {
+    let mut metrics = raft.metrics();
+    tokio::spawn(async move {
+        let mut known = None;
+        while metrics.changed().await.is_ok() {
+            let members = {
+                let watched = metrics.borrow_watched();
+                let membership = &watched.membership_config;
+                if known.as_ref() == Some(membership.log_id()) {
+                    continue;
+                }
+                known = Some(*membership.log_id());
+                membership
+                    .membership()
+                    .nodes()
+                    .map(|(id, _)| *id)
+                    .collect::<std::collections::BTreeSet<u64>>()
+            };
+            network.keep_only(&members);
+        }
+    });
+}
+
 fn follow_leader(
     raft: &Raft,
     me: u64,
@@ -210,6 +238,7 @@ impl Cluster {
             raise_due: RaiseDue::default(),
             raise_answer: RaiseAnswer::default(),
             reports_answer: ReportsAnswer::default(),
+            network: None,
             _raft_metrics: None,
         })
     }
@@ -238,13 +267,9 @@ impl Cluster {
         applies: proto::Applies,
     ) -> Result<Self, Unstarted> {
         let proof = NodeProof::new(common.node_key.as_ref());
-        let (raft, shared) = raft::start_applying(
-            node.name(),
-            keep,
-            raft::Network::new(proof.clone()),
-            applies,
-        )
-        .await?;
+        let network = raft::Network::new(proof.clone());
+        let (raft, shared) =
+            raft::start_applying(node.name(), keep, network.clone(), applies).await?;
         if let Node::Control(_) = node
             && let Some(why) = shared.held()
         {
@@ -273,6 +298,7 @@ impl Cluster {
         )?;
         let repository = Arc::new(Repository::new(Some(shared), node.name().as_str()));
         let raft_metrics = raft::metrics::observe(&raft, &common.controls, Arc::clone(&repository));
+        forget_who_left(&raft, network.clone());
         let leader = follow_leader(&raft, raft::id(node.name()), Arc::clone(&heard));
         Ok(Self {
             node,
@@ -293,8 +319,30 @@ impl Cluster {
             raise_due: RaiseDue::default(),
             raise_answer: RaiseAnswer::default(),
             reports_answer: ReportsAnswer::default(),
+            network: Some(network),
             _raft_metrics: Some(raft_metrics),
         })
+    }
+
+    /// The nodes this node, as the leader, sends changes to and cannot bring
+    /// up to date now: since when, and why. A node is in it from the moment a
+    /// call to it that carries changes is given up after it waited a second or
+    /// more, or such calls fail for a second with no answer between, until a
+    /// call that carries changes is answered again; a heartbeat's answer does
+    /// not end it.
+    pub fn not_following(&self) -> Vec<raft::NotFollowing> {
+        self.network
+            .as_ref()
+            .map(raft::Network::not_following)
+            .unwrap_or_default()
+    }
+
+    /// How many entries each node is behind this one, by its id in the
+    /// cluster, while this node leads: the leader's last entry less the last
+    /// one the node is known to hold, what `virtax.raft.replication.lag`
+    /// says of it.
+    pub fn lag(&self) -> Vec<(u64, u64)> {
+        self.raft.as_ref().map(raft::lag).unwrap_or_default()
     }
 
     pub fn node(&self) -> &Node {
