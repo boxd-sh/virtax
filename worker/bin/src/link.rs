@@ -318,6 +318,9 @@ impl TryFrom<wire::Ordered> for Order {
                 volume: let_go.volume.into(),
                 layers: let_go.layers.into_iter().map(LayerName::from).collect(),
             },
+            // Rules 10's unchain: this worker's own order of it is the
+            // worker's builder's to shape; none is read back here yet.
+            O::Unchain(_) => return Err(()),
             O::Follow(follow) => Order::Follow {
                 volume: follow.volume.into(),
                 through: None,
@@ -2129,6 +2132,7 @@ fn change(told: wire::told::Told, node: &NodeName) -> Option<Change> {
         | T::Deleted(_)
         | T::Deleting(_)
         | T::Unwritten(_)
+        | T::Unchained(_)
         | T::Waiting(_)
         | T::Saving(_)
         | T::Released(_)

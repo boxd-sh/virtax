@@ -189,7 +189,8 @@ impl Said {
             | Told::Waiting(_)
             | Told::Deleted(_)
             | Told::Deleting(_)
-            | Told::Unwritten { .. } => {}
+            | Told::Unwritten { .. }
+            | Told::Unchained { .. } => {}
         }
     }
 

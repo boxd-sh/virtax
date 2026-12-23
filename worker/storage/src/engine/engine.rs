@@ -2436,6 +2436,63 @@ impl Engine {
         Ok(Layer::new(name.clone(), store, ExtentMap::default(), log))
     }
 
+    /// Takes `layers` out of `volume`'s chain here, as the record has: each
+    /// a frozen layer, whole in the pool and holding nothing, so that no read
+    /// of the volume changes. A layer the chain does not name (taken out
+    /// already, or never in it) is taken as done, so that an order given
+    /// again after a restart is answered the same. Refused, with nothing
+    /// changed, when one the chain names is its live layer, is not whole yet
+    /// or holds anything. A follow whose frozen layers name one is let go of,
+    /// to be made again from the record at the next follow. Answers the
+    /// layers taken out now.
+    pub fn unchain(
+        &self,
+        volume: &VolumeName,
+        layers: &[LayerName],
+    ) -> Result<Vec<LayerName>, EngineError> {
+        let mut out = Vec::new();
+        if let Some(disk) = self.disk(volume) {
+            let chain = disk.chain();
+            if let Some(live) = &chain.live
+                && layers.contains(&live.name)
+            {
+                return Err(EngineError::Invalid(format!(
+                    "layer {} is volume {volume}'s live layer: it is not taken out of its chain",
+                    live.name
+                )));
+            }
+            for layer in chain
+                .frozen
+                .iter()
+                .filter(|layer| layers.contains(&layer.name))
+            {
+                if layer.phase() != Phase::Whole || layer.extents() != 0 {
+                    return Err(EngineError::Invalid(format!(
+                        "layer {} of volume {volume} is not whole and empty here ({:?}, {} extents): it is not taken out of its chain",
+                        layer.name,
+                        layer.phase(),
+                        layer.extents()
+                    )));
+                }
+                out.push(layer.name.clone());
+            }
+            if !out.is_empty() {
+                let frozen: Vec<Arc<Layer>> = chain
+                    .frozen
+                    .iter()
+                    .filter(|layer| !layers.contains(&layer.name))
+                    .cloned()
+                    .collect();
+                disk.replace(Chain::new(chain.live.clone(), frozen));
+                tracing::info!(%volume, layers = ?out, "empty frozen layers are taken out of a volume's chain, as the record has");
+            }
+        }
+        if self.unfollow_chain(volume, layers) {
+            tracing::info!(%volume, ?layers, "a follow naming layers the record took out of the volume's chain is let go of, to be made again from the record");
+        }
+        Ok(out)
+    }
+
     /// Freezes `volume`'s live layer into `live` as [`Engine::freeze`] does,
     /// but only if it was written since it was made (said by its own log,
     /// so the same after a restart of this program or on the worker the

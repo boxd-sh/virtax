@@ -2297,6 +2297,10 @@ impl FakeStorage {
                     volume: resume.volume,
                 }))]
             }
+            O::Unchain(unchain) => vec![told(wire::told::Told::Unchained(wire::TellUnchained {
+                volume: unchain.volume,
+                layers: unchain.layers,
+            }))],
             O::LetGo(let_go) => {
                 let mut here = self.here.lock().unwrap();
                 here.disks.push(("let go", let_go.volume.clone()));

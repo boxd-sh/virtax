@@ -59,6 +59,10 @@ enum Job {
         live: LayerName,
         if_written: bool,
     },
+    Unchain {
+        volume: VolumeName,
+        layers: Vec<LayerName>,
+    },
     Save(MemoryLayerName),
     Bring(MemoryLayerName),
     Keep {
@@ -123,6 +127,7 @@ impl Job {
         match self {
             Self::Warm { volume, .. }
             | Self::Freeze { volume, .. }
+            | Self::Unchain { volume, .. }
             | Self::Drop { volume, .. }
             | Self::Grow { volume, .. }
             | Self::Release(volume)
@@ -158,6 +163,15 @@ impl Job {
                     live: live.as_str().to_owned(),
                     if_written: *if_written,
                 }),
+                Self::Unchain { volume, layers } => {
+                    crate::ordered::Order::Unchain(crate::OrderUnchain {
+                        volume: volume.as_str().to_owned(),
+                        layers: layers
+                            .iter()
+                            .map(|layer| layer.as_str().to_owned())
+                            .collect(),
+                    })
+                }
                 Self::Save(layer) => crate::ordered::Order::Save(crate::OrderSave {
                     layer: layer.as_str().to_owned(),
                 }),
@@ -267,6 +281,7 @@ impl Job {
         match self {
             Self::Warm { .. } => Some("warm"),
             Self::Freeze { .. } => Some("freeze"),
+            Self::Unchain { .. } => Some("unchain"),
             Self::Save(_) => Some("save"),
             Self::Bring(_) => Some("bring"),
             Self::Keep { .. } => Some("keep"),
@@ -382,6 +397,7 @@ impl Orders {
                 live,
                 if_written,
             }],
+            Order::Unchain { volume, layers } => vec![Job::Unchain { volume, layers }],
             Order::Save(layer) => vec![Job::Save(layer)],
             Order::Bring(layers) => layers.into_iter().map(Job::Bring).collect(),
             Order::Keep { point, state, seen } => {
@@ -625,6 +641,13 @@ impl Orders {
                 if_written: true,
             } => {
                 self.engine.freeze_if_written(volume, live.clone())?;
+            }
+            Job::Unchain { volume, layers } => {
+                self.engine.unchain(volume, layers)?;
+                self.link.tell(Told::Unchained {
+                    volume: volume.clone(),
+                    layers: layers.clone(),
+                });
             }
             Job::Release(volume) => {
                 let serving = || -> Result<(), Failed> {

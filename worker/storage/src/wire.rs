@@ -333,6 +333,15 @@ pub fn told(told: &Told) -> crate::Told {
                 volume: volume.as_str().to_owned(),
                 live: live.as_str().to_owned(),
             }),
+            Told::Unchained { volume, layers } => {
+                crate::told::Told::Unchained(crate::TellUnchained {
+                    volume: volume.as_str().to_owned(),
+                    layers: layers
+                        .iter()
+                        .map(|layer| layer.as_str().to_owned())
+                        .collect(),
+                })
+            }
             Told::Unwritten { volume, live } => {
                 crate::told::Told::Unwritten(crate::TellUnwritten {
                     volume: volume.as_str().to_owned(),
@@ -460,6 +469,11 @@ pub enum Order {
         /// Held released until the volume is resumed, if this opens it.
         until_resumed: bool,
     },
+    /// Take these empty frozen layers out of the volume's chain here.
+    Unchain {
+        volume: VolumeName,
+        layers: Vec<LayerName>,
+    },
     /// Freeze the volume's live layer into `live`; with `if_written`, only
     /// if it was written since it was made or the volume has no frozen
     /// layer yet, else told unwritten.
@@ -537,6 +551,14 @@ pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
         Some(crate::ordered::Order::Warm(warm)) => Ok(Order::Warm {
             volume: volume_name(warm.volume)?,
             until_resumed: warm.until_resumed,
+        }),
+        Some(crate::ordered::Order::Unchain(unchain)) => Ok(Order::Unchain {
+            volume: volume_name(unchain.volume)?,
+            layers: unchain
+                .layers
+                .into_iter()
+                .map(layer_name)
+                .collect::<Result<_, _>>()?,
         }),
         Some(crate::ordered::Order::Freeze(freeze)) => Ok(Order::Freeze {
             volume: volume_name(freeze.volume)?,
@@ -734,6 +756,37 @@ mod tests {
             (unwritten.volume.as_str(), unwritten.live.as_str()),
             ("v", "v-1")
         );
+    }
+
+    /// An unchain names its volume and the layers out of its chain, ordered
+    /// and answered alike.
+    #[test]
+    fn an_unchain_and_its_answer_cross_the_wire_whole() {
+        let unchain = crate::Ordered {
+            order: Some(crate::ordered::Order::Unchain(crate::OrderUnchain {
+                volume: String::from("v"),
+                layers: vec![String::from("v-1"), String::from("v-3")],
+            })),
+            trace: None,
+        };
+        let layers = vec![LayerName::from("v-1"), LayerName::from("v-3")];
+        assert_eq!(
+            order(unchain),
+            Ok(Order::Unchain {
+                volume: VolumeName::from("v"),
+                layers: layers.clone(),
+            })
+        );
+        let crate::told::Told::Unchained(unchained) = told(&Told::Unchained {
+            volume: VolumeName::from("v"),
+            layers,
+        })
+        .told
+        .expect("a tell") else {
+            panic!("told unchained");
+        };
+        assert_eq!(unchained.volume, "v");
+        assert_eq!(unchained.layers, vec!["v-1", "v-3"]);
     }
 
     #[test]

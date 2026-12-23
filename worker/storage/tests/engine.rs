@@ -10362,3 +10362,73 @@ fn a_freeze_if_written_leaves_a_live_layer_unwritten_since_it_was_made_as_it_is(
     model.check(&disk);
     let _ = engine.stop();
 }
+
+/// Rules 10: an empty frozen layer the record took out of a volume's chain
+/// is taken out of the open disk's chain here, with the disk running and no
+/// read changed; ordered again, it is answered as done; a layer that holds
+/// something, or the live one, is refused with nothing changed; and once out,
+/// the layer is no longer in use here, so a forget lets it go.
+#[test]
+fn an_empty_frozen_layer_is_taken_out_of_a_running_disks_chain_and_no_read_changes() {
+    let place = Place::small();
+    let size = 16 * MIB;
+    let volume = VolumeName::from("v");
+    place.record.put("v", size, &[], Some("v-0"), None);
+    let mut model = Model::new(size);
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&volume).expect("warm");
+    scribble(&mut model, &disk, 81, 200);
+    engine
+        .freeze(&volume, LayerName::from("v-1"))
+        .expect("freeze");
+    place.record.put("v", size, &["v-0"], Some("v-1"), None);
+    // v-1 is frozen with nothing written to it.
+    engine
+        .freeze(&volume, LayerName::from("v-2"))
+        .expect("freeze an empty layer");
+    place
+        .record
+        .put("v", size, &["v-0", "v-1"], Some("v-2"), None);
+    scribble(&mut model, &disk, 82, 200);
+    disk.flush().expect("a flush");
+    settle(&engine);
+    model.check(&disk);
+    assert_eq!(disk.layers(), vec!["v-0", "v-1", "v-2"]);
+    // Refused, nothing changed: one that holds something, and the live one.
+    assert!(engine.unchain(&volume, &[LayerName::from("v-0")]).is_err());
+    assert!(engine.unchain(&volume, &[LayerName::from("v-2")]).is_err());
+    assert!(
+        engine
+            .unchain(&volume, &[LayerName::from("v-1"), LayerName::from("v-0")])
+            .is_err(),
+        "one refused refuses the order whole"
+    );
+    assert_eq!(disk.layers(), vec!["v-0", "v-1", "v-2"]);
+    // The record takes v-1 out; so does the disk, while it is written.
+    place.record.put("v", size, &["v-0"], Some("v-2"), None);
+    let out = std::thread::scope(|scope| {
+        let writer = scope.spawn(|| scribble(&mut model, &disk, 83, 200));
+        let out = engine
+            .unchain(&volume, &[LayerName::from("v-1")])
+            .expect("unchain");
+        writer.join().expect("the writer");
+        out
+    });
+    assert_eq!(out, vec![LayerName::from("v-1")]);
+    assert_eq!(disk.layers(), vec!["v-0", "v-2"]);
+    model.check(&disk);
+    // Ordered again, after a restart of the worker's program say: done.
+    assert_eq!(
+        engine
+            .unchain(&volume, &[LayerName::from("v-1")])
+            .expect("unchain again"),
+        Vec::<LayerName>::new()
+    );
+    // No longer in use here: a forget lets it go.
+    let refused = engine
+        .forget(&[LocalLayer::Disk(LayerName::from("v-1"))])
+        .expect("forget");
+    assert!(refused.is_empty(), "{refused:?}");
+    model.check(&disk);
+    let _ = engine.stop();
+}
