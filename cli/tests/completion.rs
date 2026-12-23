@@ -14,6 +14,7 @@ enum Shell {
     Bash,
     Zsh,
     Fish,
+    Powershell,
 }
 
 struct Api {
@@ -32,10 +33,14 @@ impl Api {
 
 fn complete(shell: Shell, api: &Api, words: &[&str]) -> Output {
     let mut command = Command::new(CLI);
+    let passed = match shell {
+        Shell::Powershell => words.strip_suffix(&[""]).unwrap_or(words),
+        _ => words,
+    };
     command
         .arg("--")
         .arg("vx")
-        .args(words)
+        .args(passed)
         .env_remove("VIRTAX_API")
         .env_remove("VIRTAX_API_KEY")
         .env_remove("XDG_CONFIG_HOME")
@@ -54,6 +59,9 @@ fn complete(shell: Shell, api: &Api, words: &[&str]) -> Output {
             .env("_CLAP_COMPLETE_INDEX", words.len().to_string())
             .env("_CLAP_IFS", "\n"),
         Shell::Fish => command.env("VX_COMPLETE", "fish"),
+        Shell::Powershell => command
+            .env("VX_COMPLETE", "powershell")
+            .env("_CLAP_COMPLETE_INDEX", words.len().to_string()),
     };
     if let Some(at) = api.at {
         command
@@ -97,7 +105,7 @@ fn shows_help_lines_beside_groups_and_commands() {
 fn completes_the_given_words() {
     assert_eq!(
         offered(Shell::Fish, &Api::none(), &["completion", ""]),
-        ["bash", "zsh", "fish"]
+        ["bash", "zsh", "fish", "powershell"]
     );
 }
 
@@ -115,7 +123,7 @@ fn completes_nothing_after_a_lone_double_dash() {
 
 #[test]
 fn prints_the_script_its_completion_reads() {
-    for shell in ["bash", "zsh", "fish"] {
+    for shell in ["bash", "zsh", "fish", "powershell"] {
         let printed = Command::new(CLI)
             .args(["completion", shell])
             .output()
@@ -158,7 +166,8 @@ fn says_how_to_turn_completion_on() {
         "source <(vx completion bash)",
         "source <(vx completion zsh)",
         "vx completion fish | source",
-        "bash, zsh or fish",
+        "vx completion powershell | Out-String | Invoke-Expression",
+        "bash, zsh, fish or powershell",
     ] {
         assert!(help.contains(line), "{line}");
     }
@@ -469,4 +478,140 @@ fn a_port_of_a_machine_completes_the_machine() {
         )),
         ["m-5e21\\::web, oci, running"]
     );
+}
+
+#[test]
+fn powershell_is_offered_each_word_with_what_is_beside_it() {
+    assert_eq!(
+        offered(Shell::Powershell, &Api::none(), &["dis"]),
+        ["disk\tDisks"]
+    );
+    assert_eq!(
+        offered(Shell::Powershell, &Api::none(), &["completion", "--h"]),
+        ["--help\tprint the usage"]
+    );
+    assert_eq!(
+        offered(Shell::Powershell, &Api::none(), &["completion", ""]),
+        ["bash", "zsh", "fish", "powershell"]
+    );
+    assert!(offered(Shell::Powershell, &Api::none(), &["--", "mach"]).is_empty());
+}
+
+#[test]
+fn powershell_completes_the_parts_of_a_word_whole() {
+    let api = fake(7);
+    let completes = |words: &[&str]| values(offered(Shell::Powershell, &api, words));
+    assert_eq!(
+        completes(&["disk", "get", ""]),
+        [
+            "d-7f3a\tdata, 20 GiB",
+            "d-91bc\tlogs, 512 MiB",
+            "d-a002\t1 GiB"
+        ]
+    );
+    assert_eq!(
+        completes(&["disk", "list", "--label", "env="]),
+        ["env=prod", "env=test"]
+    );
+    assert_eq!(
+        completes(&["machine", "create", "--block", "data=d-9"]),
+        ["data=d-91bc\tlogs, 512 MiB"]
+    );
+    assert_eq!(
+        completes(&["port", "route", "p-1", "--to", "m-5e21:"]),
+        ["m-5e21:eth0:", "m-5e21:eth1:"]
+    );
+    assert_eq!(
+        completes(&["disk", "from-image", "nginx", "--password", "s-12ab/t"]),
+        ["s-12ab/token"]
+    );
+}
+
+/// The script PowerShell reads, run in each PowerShell here, asked through TabExpansion2 as a key would ask it. Windows
+/// has both; elsewhere pwsh is tried when there is one.
+#[test]
+fn each_powershell_completes_through_the_script() {
+    let shells: Vec<&str> = ["pwsh", "powershell"]
+        .into_iter()
+        .filter(|shell| cfg!(windows) || *shell == "pwsh")
+        .filter(|shell| cfg!(windows) || Command::new(shell).arg("-Version").output().is_ok())
+        .collect();
+    let api = fake(8);
+    let Some(at) = api.at else { unreachable!() };
+    let lines = [
+        ("vx mach", "machine{Machines, and what reaches inside them}"),
+        (
+            "vx machine list --jso",
+            "--json{print the answer as JSON in place of the view}",
+        ),
+        ("vx completion p", "powershell{powershell}"),
+        ("vx disk get d-9", "d-91bc{logs, 512 MiB}"),
+        ("vx disk list --label env=p", "env=prod{env=prod}"),
+        (
+            "vx machine create --block data=d-7",
+            "data=d-7f3a{data, 20 GiB}",
+        ),
+        (
+            "vx port route p-1 --to m-5e21:eth1",
+            "m-5e21:eth1:{m-5e21:eth1:}",
+        ),
+        (
+            "vx disk from-image nginx --password s-12ab/t",
+            "s-12ab/token{s-12ab/token}",
+        ),
+        ("vx disk get '' ; vx completion f", "fish{fish}"),
+    ];
+    let mut script = String::from(
+        "$ErrorActionPreference = 'Stop'\n& $env:VX_UNDER_TEST completion powershell | Out-String | Invoke-Expression\n",
+    );
+    for (line, _) in lines {
+        script.push_str(&format!(
+            "$found = TabExpansion2 -inputScript '{quoted}' -cursorColumn {}\n\
+             ($found.CompletionMatches | ForEach-Object {{ $_.CompletionText + '{{' + $_.ToolTip + '}}' }}) -join ' '\n",
+            line.len(),
+            quoted = line.replace('\'', "''"),
+        ));
+    }
+    let home = std::env::temp_dir().join("vx-completion-tests");
+    std::fs::create_dir_all(&home).expect("a home");
+    let file = home.join("completes.ps1");
+    std::fs::write(&file, &script).expect("the script is written");
+    for shell in shells {
+        let run = Command::new(shell)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ])
+            .arg(&file)
+            .env("VX_UNDER_TEST", CLI)
+            .env("PATH", path_with_vx())
+            .env("VIRTAX_API", at.to_string())
+            .env("VIRTAX_API_KEY", "key")
+            .env_remove("XDG_CONFIG_HOME")
+            .env("HOME", &home)
+            .env("LOCALAPPDATA", &home)
+            .output()
+            .expect("the shell runs");
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        assert!(
+            run.status.success(),
+            "{shell}: {stdout}{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let got: Vec<&str> = stdout.lines().filter(|line| !line.is_empty()).collect();
+        let wanted: Vec<&str> = lines.iter().map(|(_, wanted)| *wanted).collect();
+        assert_eq!(got, wanted, "{shell}");
+    }
+}
+
+fn path_with_vx() -> std::ffi::OsString {
+    let here = std::path::Path::new(CLI).parent().expect("vx's directory");
+    let mut paths = vec![here.to_path_buf()];
+    paths.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    std::env::join_paths(paths).expect("a path")
 }
