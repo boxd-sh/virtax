@@ -470,7 +470,11 @@ alone!(
     WhenItEnds::Stop
 );
 /// A person's stop asked while the machine is held for its worker is
-/// answered at once: the hold never keeps a stop waiting, and it ends.
+/// answered without the hold running out: the hold never keeps a stop
+/// waiting, and it ends with the stop. Told by what the hold leaves, not by
+/// the time: a stop kept waiting is answered only after the hold ran out and
+/// said so in the machine's log, so that line is there when the stop is
+/// answered; with the stop's notice it never is.
 async fn a_stop_during_the_hold_is_answered_at_once(policy: WhenItEnds) {
     let machine = Machine::booted(Handoff {
         begun: Some(begun(policy)),
@@ -490,13 +494,11 @@ async fn a_stop_during_the_hold_is_answered_at_once(policy: WhenItEnds) {
     .await;
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(!machine.state().stopping, "held for the worker");
-    let asked = Instant::now();
     let answer = within("stop", machine.stop(1.0)).await;
     assert!(answer.stopped);
     assert!(
-        asked.elapsed() < Duration::from_secs(2),
-        "the stop waited on the hold: {:?}",
-        asked.elapsed()
+        !said_not_taken(&machine),
+        "the stop was answered only after the hold ran out"
     );
     tokio::time::sleep(HOLD).await;
     assert!(!said_not_taken(&machine), "the hold ended with the stop");
