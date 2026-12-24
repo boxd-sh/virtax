@@ -139,8 +139,10 @@ async fn from_the_tenth_rules_a_machine_captured_a_hundred_times_freezes_an_unwr
         data,
         "the idle disk is never frozen, frozen layers or none"
     );
-    let newest = &bench.local.state().points[&PointId::from("p-ten-99")];
-    for disk in &newest.disks {
+    let newest = bench.local.state().points[&PointId::from("p-ten-99")].clone();
+    let taken = newest.taken.expect("the newest point is taken");
+    assert_eq!(taken.disks.len(), 2, "the newest point has both disks");
+    for disk in &taken.disks {
         let source = format!("m-ten.{}", disk.name);
         assert_eq!(
             chain(&bench, disk.volume.0.as_str()),
@@ -334,6 +336,57 @@ async fn at_the_tenth_rules_a_storage_server_of_an_older_build_freezes_as_before
         frozen(&bench, "m-old.data"),
         data + 3,
         "a server of this build leaves the idle disk as it is"
+    );
+    bench.end().await;
+}
+
+/// From the tenth rules a capture held while this worker's view is behind
+/// its storage server (the record applied a freeze the view has not yet) is
+/// not asked whether the disk was written: answered from the view, a disk
+/// left as it is would be named under a top that lacks that freeze's layer,
+/// and the point would hold the disk as it was before the capture before.
+/// It is frozen as before, and the point's disk has every layer.
+#[tokio::test]
+async fn from_the_tenth_rules_a_capture_held_with_the_view_behind_keeps_the_freeze_before_it() {
+    let bench = Bench::new().await;
+    bench.local.at_the_tenth_rules();
+    create_with_idle_disk(&bench, "m-lag", "10.64.0.8").await;
+    let root = VolumeName::from("m-lag.root");
+    for point in ["p-lag-0", "p-lag-1"] {
+        bench.here.lock().unwrap().written.insert(root.0.clone());
+        captured(&bench, "m-lag", point).await;
+    }
+    let after_p1 = chain(&bench, &root.0);
+    let freeze_of_p1 = after_p1
+        .last()
+        .cloned()
+        .expect("the capture before froze the written disk");
+    // The view as it was before p-lag-1's freeze: that freeze is in the
+    // record, and not yet in this worker's view.
+    let (before_p1, live_before) = (
+        after_p1[..after_p1.len() - 1].to_vec(),
+        Some(freeze_of_p1.clone()),
+    );
+    assert!(
+        !before_p1.is_empty(),
+        "the view behind still has a frozen layer"
+    );
+    bench
+        .local
+        .view_behind(root.clone(), before_p1, live_before);
+    captured(&bench, "m-lag", "p-lag-2").await;
+    bench.local.caught_up();
+    let point = bench.local.state().points[&PointId::from("p-lag-2")].clone();
+    let taken = point.taken.expect("the point is taken");
+    let disk = taken
+        .disks
+        .iter()
+        .find(|disk| disk.name.0 == "root")
+        .expect("the point has the root disk");
+    assert!(
+        chain(&bench, &disk.volume.0).contains(&freeze_of_p1),
+        "the point's disk has the layer the capture before froze, {freeze_of_p1}: {:?}",
+        chain(&bench, &disk.volume.0)
     );
     bench.end().await;
 }
