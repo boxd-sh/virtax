@@ -3657,7 +3657,9 @@ pub(super) fn wrote_in_a_window(
     windows: &[Vec<durable::recording::Step>],
     file: &std::path::Path,
 ) -> bool {
+    let aside = std::path::PathBuf::from(format!("{}.new", file.display()));
     windows.iter().flatten().any(|step| match step {
+        durable::recording::Step::Write(path) => *path == aside,
         durable::recording::Step::Rename(_, to) => to == file,
         durable::recording::Step::Remove(path) => path == file,
         _ => false,
@@ -6848,7 +6850,7 @@ impl Bench {
         .unwrap()
         .with_silences(silences);
         let runs = crate::work::runs::Runs::default();
-        let worker = worker.with_runs(runs.clone());
+        let worker = worker.with_runs(runs.clone()).unwrap();
         let shared = Arc::clone(&worker.shared);
         let working = tokio::spawn(worker.work(stop.clone()));
         Self {
@@ -8854,4 +8856,79 @@ fn a_point_ready_before_it_is_taken_holds_up_no_freeze_and_no_move() {
         super::waiting_tops(&state).is_empty(),
         "a ready point holds up no freeze"
     );
+}
+
+/// The machines kept as arriving here, as a start reads them after a power
+/// loss: no file is no machine; a file there that does not read stops the
+/// worker in words that name it, never taken for no machine, as one still
+/// arriving would then be started from its disks.
+#[test]
+fn machines_kept_arriving_that_do_not_read_stop_the_worker_in_words_that_name_the_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = crate::work::arriving_path(&directory.path().join("held.json"));
+    assert!(
+        crate::work::kept_arriving(&file).unwrap().is_empty(),
+        "no file: none arriving"
+    );
+    std::fs::write(&file, [0u8; 32]).unwrap();
+    let said = format!("{:#}", crate::work::kept_arriving(&file).unwrap_err());
+    assert!(
+        said.contains(&file.display().to_string())
+            && said.contains("does not read as the machines arriving here")
+            && said.contains("does not start"),
+        "{said}"
+    );
+}
+
+/// What this worker holds, as a start reads it after a power loss: a file of
+/// zeros stops the worker in words that name it, and what a held-still
+/// window left beside it is removed, the file read as it was before.
+#[test]
+fn what_this_worker_holds_is_read_as_last_made_safe_after_a_power_loss() {
+    let directory = tempfile::tempdir().unwrap();
+    let held = directory.path().join("held.json");
+    std::fs::write(&held, [0u8; 64]).unwrap();
+    let said = format!("{:#}", crate::work::Held::load(&held).err().unwrap());
+    assert!(
+        said.contains(&held.display().to_string())
+            && said.contains("does not read as what this worker holds"),
+        "{said}"
+    );
+    std::fs::write(&held, b"{}").unwrap();
+    std::fs::write(directory.path().join("held.json.new"), [0u8; 64]).unwrap();
+    assert!(crate::work::Held::load(&held).is_ok());
+    assert!(
+        !directory.path().join("held.json.new").exists(),
+        "what a window left beside it is removed"
+    );
+}
+
+/// The record a worker run with `--record` keeps on its own is as last made
+/// safe after a power loss of either kind: each change is synced before the
+/// next is taken.
+#[test]
+fn a_record_kept_on_a_worker_s_own_is_as_last_changed_after_a_power_loss() {
+    use crate::work::durable::power_loss::{Lost, PowerLoss};
+    for lost in [Lost::Names, Lost::Bytes] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("record.json");
+        let steps = Arc::new(PowerLoss::default());
+        {
+            let local = Local::open("worker-0".into(), path.clone(), || {
+                State::new(64 * MIB, Vec::new())
+            })
+            .unwrap();
+            local.written_with(steps.clone() as Arc<dyn crate::work::durable::Steps>);
+            local
+                .change(|state| state.images.insert("image-a".into()))
+                .unwrap();
+        }
+        steps.lose(lost);
+        let again =
+            Local::open("worker-0".into(), path, || State::new(64 * MIB, Vec::new())).unwrap();
+        assert!(
+            again.state().images.contains(&LayerName::from("image-a")),
+            "{lost:?}: the record as last changed"
+        );
+    }
 }

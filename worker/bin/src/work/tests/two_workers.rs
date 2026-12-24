@@ -706,7 +706,7 @@ impl Side {
                 })?
                 .answering(asked)
                 .with_landing(landing)
-                .with_runs(runs);
+                .with_runs(runs)?;
                 *shared_slot.lock().unwrap() = Some(Arc::clone(&worker.shared));
                 worker.work(stop).await
             }

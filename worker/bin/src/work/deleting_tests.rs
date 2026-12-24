@@ -433,7 +433,7 @@ fn what_is_ordered_deleted_is_kept_and_held_by_a_run_that_starts_again() {
     let directory = tempfile::tempdir().unwrap();
     let held = directory.path().join("held.json");
     let file = path(&held);
-    assert_eq!(kept(&file), Vec::new(), "no file: nothing");
+    assert_eq!(kept(&file).unwrap(), Vec::new(), "no file: nothing");
     let mut deleting = Deleting::default();
     deleting.ordered_at(&[(pool(), 64), (pool(), 128)], Instant::now());
     std::fs::write(
@@ -441,7 +441,7 @@ fn what_is_ordered_deleted_is_kept_and_held_by_a_run_that_starts_again() {
         serde_json::to_vec(&deleting.ordered_places()).unwrap(),
     )
     .unwrap();
-    let again = Deleting::resuming(&kept(&file));
+    let again = Deleting::resuming(&kept(&file).unwrap());
     assert!(
         holds(&again, 64) && holds(&again, 128),
         "held by the next run"
@@ -450,7 +450,13 @@ fn what_is_ordered_deleted_is_kept_and_held_by_a_run_that_starts_again() {
     again.deleted(&[(pool(), 64)], Instant::now());
     assert!(!holds(&again, 64) && holds(&again, 128));
     std::fs::write(&file, b"not json").unwrap();
-    assert_eq!(kept(&file), Vec::new(), "unreadable: nothing, said");
+    let said = format!("{:#}", kept(&file).unwrap_err());
+    assert!(
+        said.contains(&file.display().to_string())
+            && said.contains("does not read as the places ordered deleted")
+            && said.contains("does not start"),
+        "unreadable: the worker does not start, the file named: {said}"
+    );
 }
 
 /// A delete the storage server says again it still carries out is held

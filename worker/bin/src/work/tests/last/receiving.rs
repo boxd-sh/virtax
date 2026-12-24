@@ -124,7 +124,7 @@ async fn a_region_left_over_is_kept_and_removed_once_nothing_maps_it_with_no_nex
     // records. The machine is still on its way here, so the layer its region
     // lay on is kept for it, named in the file with why.
     let kept_for_m = |coming: &Coming| -> Option<Vec<crate::work::left_over::LeftOver>> {
-        let left = crate::work::left_over::load(&left_over_file(coming));
+        let left = crate::work::left_over::load(&left_over_file(coming)).unwrap();
         let entries = left.get(&MachineId::from("m"))?.clone();
         entries
             .iter()
@@ -220,7 +220,7 @@ async fn a_sweep_between_a_regions_making_and_its_first_page_leaves_the_current_
         )]))
         .await
         .expect("round 0 is held");
-    let left = crate::work::left_over::load(&left_over_file(&coming));
+    let left = crate::work::left_over::load(&left_over_file(&coming)).unwrap();
     let kept = left.get(&MachineId::from("m")).cloned().unwrap_or_default();
     assert_eq!(
         kept.len(),
@@ -249,7 +249,7 @@ fn what_is_left_over_is_read_back_from_its_file() {
     let held = directory.path().join("held.json");
     let path = crate::work::left_over::path(&held);
     assert_eq!(path, directory.path().join("left-over.json"));
-    assert!(crate::work::left_over::load(&path).is_empty());
+    assert!(crate::work::left_over::load(&path).unwrap().is_empty());
     let mut left = crate::work::left_over::LeftOvers::new();
     left.entry(MachineId::from("m"))
         .or_default()
@@ -262,11 +262,14 @@ fn what_is_left_over_is_read_back_from_its_file() {
             refused_at: None,
         });
     std::fs::write(&path, serde_json::to_vec(&left).unwrap()).unwrap();
-    assert_eq!(crate::work::left_over::load(&path), left);
+    assert_eq!(crate::work::left_over::load(&path).unwrap(), left);
     std::fs::write(&path, b"not json").unwrap();
+    let said = format!("{:#}", crate::work::left_over::load(&path).unwrap_err());
     assert!(
-        crate::work::left_over::load(&path).is_empty(),
-        "a file that cannot be read is said and taken as nothing"
+        said.contains(&path.display().to_string())
+            && said.contains("does not read as the regions left over")
+            && said.contains("does not start"),
+        "a file that cannot be read stops the worker, named: {said}"
     );
 }
 

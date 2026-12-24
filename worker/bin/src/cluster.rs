@@ -701,10 +701,13 @@ fn store(
     if let Some(directory) = path.parent() {
         std::fs::create_dir_all(directory)?;
     }
-    let temporary = PathBuf::from(format!("{}.new", path.display()));
-    steps.write(&temporary, &serde_json::to_vec_pretty(state)?)?;
-    steps.rename(&temporary, path)?;
-    Ok(())
+    crate::work::durable::replace(
+        steps,
+        path,
+        &serde_json::to_vec_pretty(state)?,
+        crate::work::durable::Keeping::Synced,
+    )
+    .map_err(|error| anyhow::anyhow!("{} is not kept: {error}", path.display()))
 }
 
 impl Local {

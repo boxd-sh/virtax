@@ -4,10 +4,14 @@
 //! rename and the rename before the next write, so that a host that loses
 //! its power comes back with one of the two, never an empty or a cut file.
 //! Inside a move's held-still window a sync would hold the guest still for
-//! longer: a write there is not synced, and the files are synced as the
-//! window ends.
+//! longer: a write there is left as `.new`, neither synced nor renamed, and
+//! is synced and renamed into place as the window ends. A power loss inside
+//! the window leaves the file as it was before it; a `.new` found at a start
+//! is what such a window left, and is removed before the file is read.
 
 use std::path::{Path, PathBuf};
+
+use anyhow::Context as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
@@ -90,11 +94,20 @@ pub fn replace(
             steps.rename(&temporary, path).map_err(NotKept::Unchanged)?;
             steps.sync(directory_of(path)).map_err(NotKept::NotOnDisk)
         }
-        Keeping::InHeldStill => steps.rename(&temporary, path).map_err(NotKept::Unchanged),
+        Keeping::InHeldStill => Ok(()),
     }
 }
 
+/// `path`'s file beside it, as a write in a held-still window leaves it.
+fn beside(path: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.new", path.display()))
+}
+
 pub fn remove(steps: &dyn Steps, path: &Path, keeping: Keeping) -> Result<(), NotKept> {
+    let new = beside(path);
+    if new.exists() {
+        steps.remove(&new).map_err(NotKept::Unchanged)?;
+    }
     steps.remove(path).map_err(NotKept::Unchanged)?;
     match keeping {
         Keeping::Synced => steps.sync(directory_of(path)).map_err(NotKept::NotOnDisk),
@@ -102,13 +115,33 @@ pub fn remove(steps: &dyn Steps, path: &Path, keeping: Keeping) -> Result<(), No
     }
 }
 
-/// Syncs `file` if it is there, then its directory: what was written of it
-/// unsynced is then on disk.
+/// Puts in place what a held-still window left of `file` beside it, synced
+/// before the rename, then syncs its directory: the file is then on disk as
+/// it was last kept. With nothing beside it, syncs the file if it is there.
 fn settle(steps: &dyn Steps, file: &Path) -> std::io::Result<()> {
-    if file.exists() {
+    let new = beside(file);
+    if new.exists() {
+        steps.sync(&new)?;
+        steps.rename(&new, file)?;
+    } else if file.exists() {
         steps.sync(file)?;
     }
     steps.sync(directory_of(file))
+}
+
+/// The bytes of a file this worker kept, as a start reads them: what a
+/// held-still window left beside it is removed first, so that the file is as
+/// it was last made safe. None when there is no such file.
+pub fn read_kept(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    match std::fs::remove_file(beside(path)) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 fn directory_of(path: &Path) -> &Path {
@@ -116,6 +149,55 @@ fn directory_of(path: &Path) -> &Path {
         Some(directory) if !directory.as_os_str().is_empty() => directory,
         _ => Path::new("."),
     }
+}
+
+/// Syncs every file and directory under `root`, then `root`: a tree written
+/// by others (an image's unpack) is on disk once this returns, so that it can
+/// be renamed into place whole.
+pub fn sync_tree(steps: &dyn Steps, root: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            sync_tree(steps, &path)?;
+        } else if entry.file_type()?.is_file() {
+            steps.sync(&path)?;
+        }
+    }
+    steps.sync(root)
+}
+
+/// Renames `from` to `to` and syncs `to`'s directory: the name is on disk
+/// once this returns.
+pub fn rename_kept(steps: &dyn Steps, from: &Path, to: &Path) -> std::io::Result<()> {
+    steps.rename(from, to)?;
+    steps.sync(directory_of(to))
+}
+
+/// A file this worker kept, read as a start reads it ([`read_kept`]) and
+/// taken as `T`: None when there is no such file. One that is there and does
+/// not read as `what` stops the worker, in words that name it: it is never
+/// taken for empty.
+pub fn read_kept_as<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    what: &str,
+) -> anyhow::Result<Option<T>> {
+    let unreadable = || {
+        format!(
+            "{} does not read as {what}: this worker does not start until a person puts that file right",
+            path.display()
+        )
+    };
+    let Some(bytes) = read_kept(path)
+        .map_err(anyhow::Error::from)
+        .with_context(unreadable)?
+    else {
+        return Ok(None);
+    };
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(anyhow::Error::from)
+        .with_context(unreadable)
 }
 
 /// What a file is to become: its bytes, or gone.
@@ -404,6 +486,182 @@ impl Drop for Window {
     }
 }
 
+/// A power loss, played on files a test makes through [`Steps`]: every step
+/// is done on disk, and what was not made safe is remembered, so that
+/// [`PowerLoss::lose`] can leave the files as a host that lost its power may
+/// find them.
+#[cfg(test)]
+pub mod power_loss {
+    use std::collections::BTreeSet;
+    use std::sync::Mutex;
+
+    use super::*;
+
+    /// What a power loss leaves of what was not made safe.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Lost {
+        /// Every rename and removal whose directory was not synced since is
+        /// undone: the names are as they were last made safe.
+        Names,
+        /// Names stay as they were changed, and every file written and not
+        /// synced since holds zeros at its length.
+        Bytes,
+    }
+
+    /// A name changed and not yet made safe by a sync of its directory: the
+    /// path, and the bytes it named before (none where it named nothing).
+    struct Changed {
+        path: PathBuf,
+        before: Option<Vec<u8>>,
+    }
+
+    #[derive(Default)]
+    struct Unsafe {
+        /// Files written and not synced since.
+        unsynced: BTreeSet<PathBuf>,
+        /// Names changed and not made safe, oldest first.
+        changed: Vec<Changed>,
+        /// Trees whose files are written by others, as an image's unpack
+        /// writes them: any file under them not synced through these steps
+        /// is unsynced.
+        written_by_others: BTreeSet<PathBuf>,
+        /// Files under those trees synced through these steps.
+        synced: BTreeSet<PathBuf>,
+    }
+
+    #[derive(Default)]
+    pub struct PowerLoss {
+        unsafe_: Mutex<Unsafe>,
+    }
+
+    fn files_under(root: &Path, into: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            match path.is_dir() {
+                true => files_under(&path, into),
+                false => into.push(path),
+            }
+        }
+    }
+
+    impl PowerLoss {
+        /// Files under `root` are written by something other than these steps
+        /// (an image's unpack): those not synced through them are lost too.
+        pub fn written_by_others(&self, root: &Path) {
+            self.lock().written_by_others.insert(root.to_owned());
+        }
+
+        fn lock(&self) -> std::sync::MutexGuard<'_, Unsafe> {
+            self.unsafe_.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        fn changed(&self, path: &Path) {
+            let before = std::fs::read(path).ok();
+            self.lock().changed.push(Changed {
+                path: path.to_owned(),
+                before,
+            });
+        }
+
+        /// The power is lost now: the files are left as `lost` says.
+        pub fn lose(&self, lost: Lost) {
+            let mut unsafe_ = self.lock();
+            match lost {
+                Lost::Names => {
+                    for changed in unsafe_.changed.drain(..).rev() {
+                        match &changed.before {
+                            Some(bytes) => std::fs::write(&changed.path, bytes).unwrap(),
+                            None => {
+                                let _ = std::fs::remove_file(&changed.path);
+                            }
+                        }
+                    }
+                }
+                Lost::Bytes => {
+                    let mut lost: Vec<PathBuf> = unsafe_.unsynced.iter().cloned().collect();
+                    for root in &unsafe_.written_by_others {
+                        let mut under = Vec::new();
+                        files_under(root, &mut under);
+                        lost.extend(
+                            under
+                                .into_iter()
+                                .filter(|file| !unsafe_.synced.contains(file)),
+                        );
+                    }
+                    for file in lost {
+                        if let Ok(found) = std::fs::metadata(&file)
+                            && found.is_file()
+                        {
+                            let zeros = vec![0u8; usize::try_from(found.len()).unwrap()];
+                            std::fs::write(&file, zeros).unwrap();
+                        }
+                    }
+                }
+            }
+            *unsafe_ = Unsafe::default();
+        }
+    }
+
+    impl Steps for PowerLoss {
+        fn write(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+            self.changed(path);
+            Disk.write(path, bytes)?;
+            self.lock().unsynced.insert(path.to_owned());
+            Ok(())
+        }
+
+        fn sync(&self, path: &Path) -> std::io::Result<()> {
+            Disk.sync(path)?;
+            let mut unsafe_ = self.lock();
+            match path.is_dir() {
+                true => unsafe_
+                    .changed
+                    .retain(|changed| directory_of(&changed.path) != path),
+                false => {
+                    unsafe_.unsynced.remove(path);
+                    unsafe_.synced.insert(path.to_owned());
+                }
+            }
+            Ok(())
+        }
+
+        fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+            if from.is_file() {
+                self.changed(from);
+                self.changed(to);
+            }
+            Disk.rename(from, to)?;
+            // What was synced or not under its old name is so under its new
+            // one: a file's, or each file's under a directory renamed.
+            let moved = |paths: &mut BTreeSet<PathBuf>| {
+                let under: Vec<PathBuf> = paths
+                    .iter()
+                    .filter(|path| path.starts_with(from))
+                    .cloned()
+                    .collect();
+                for path in under {
+                    paths.remove(&path);
+                    paths.insert(to.join(path.strip_prefix(from).unwrap()));
+                }
+            };
+            let mut unsafe_ = self.lock();
+            moved(&mut unsafe_.unsynced);
+            moved(&mut unsafe_.synced);
+            Ok(())
+        }
+
+        fn remove(&self, path: &Path) -> std::io::Result<()> {
+            if path.exists() {
+                self.changed(path);
+            }
+            Disk.remove(path)
+        }
+    }
+}
+
 #[cfg(test)]
 pub mod recording {
     use std::sync::Mutex;
@@ -469,11 +727,11 @@ pub mod recording {
 
         /// Every held-still window recorded, each as the steps taken in it.
         /// In a window nothing is taken but held.json and the record of the
-        /// regions left over written unsynced (renamed into place, or
+        /// regions left over written unsynced (left beside themselves, or
         /// removed), and what the files `allowed` take for their own writes
         /// (arriving.json's are synced in the window, by ruling). After a
-        /// window ends, each of the two written in it is synced, and then
-        /// its directory.
+        /// window ends, each of the two written in it is synced beside itself
+        /// and renamed into place, and then its directory synced.
         pub fn windows_hold(&self, held: &Path, allowed: &[PathBuf]) -> Vec<Vec<Step>> {
             let steps = self.steps();
             let left = super::super::left_over::path(held);
@@ -508,7 +766,11 @@ pub mod recording {
                 for (index, step) in within.iter().enumerate() {
                     let fits = match step {
                         Step::Write(path) => {
-                            is_allowed(path) || kept.iter().any(|file| *path == aside(file))
+                            let ours = kept.iter().find(|file| *path == aside(file));
+                            if let Some(file) = ours {
+                                written.push(file.clone());
+                            }
+                            is_allowed(path) || ours.is_some()
                         }
                         Step::Rename(from, to) => {
                             let ours = kept.iter().any(|file| from == &aside(file) && to == file);
@@ -546,9 +808,9 @@ pub mod recording {
                     .map_or(steps.len(), |found| ends + 1 + found);
                 let after = &steps[ends + 1..next];
                 for file in written {
-                    let synced = after
-                        .iter()
-                        .position(|step| *step == Step::Sync(file.clone()));
+                    let synced = after.iter().position(|step| {
+                        *step == Step::Sync(file.clone()) || *step == Step::Sync(aside(&file))
+                    });
                     let from = match (synced, file.exists()) {
                         (Some(synced), _) => synced,
                         (None, false) => 0,
@@ -627,16 +889,96 @@ mod tests {
     }
 
     #[test]
-    fn a_file_written_in_a_held_still_window_is_renamed_without_a_sync() {
+    fn a_file_written_in_a_held_still_window_is_left_beside_itself_neither_synced_nor_renamed() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("held.json");
         let recording = Recording::default();
         replace(&recording, &path, b"{}", Keeping::InHeldStill).unwrap();
         let new = directory.path().join("held.json.new");
-        assert_eq!(
-            recording.steps(),
-            [Step::Write(new.clone()), Step::Rename(new, path)]
+        assert_eq!(recording.steps(), [Step::Write(new.clone())]);
+        assert!(
+            !path.exists(),
+            "nothing is renamed into place in the window"
         );
+        settle(&recording, &path).unwrap();
+        assert_eq!(
+            recording.steps()[1..],
+            [
+                Step::Sync(new.clone()),
+                Step::Rename(new, path.clone()),
+                Step::Sync(directory.path().to_owned()),
+            ],
+            "as the window ends it is synced, renamed into place and its directory synced"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"{}");
+    }
+
+    /// A power loss inside a held-still window, of either kind, leaves the
+    /// file as it was before the window: never zeros, never cut. Once the
+    /// window ended, as the window left it. A start removes what the window
+    /// left beside it.
+    #[test]
+    fn a_power_loss_in_a_held_still_window_leaves_the_file_from_before_it() {
+        use super::power_loss::{Lost, PowerLoss};
+        for lost in [Lost::Names, Lost::Bytes] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("held.json");
+            let kept = Kept::new(path.clone(), "what this worker holds");
+            let steps = PowerLoss::default();
+            let before = kept.generation();
+            kept.keep(
+                &steps,
+                before,
+                Content::Bytes(b"before".to_vec()),
+                Keeping::Synced,
+            );
+            let within = kept.generation();
+            kept.keep(
+                &steps,
+                within,
+                Content::Bytes(b"in the hold".to_vec()),
+                Keeping::InHeldStill,
+            );
+            steps.lose(lost);
+            assert_eq!(
+                read_kept(&path).unwrap().as_deref(),
+                Some(&b"before"[..]),
+                "{lost:?}: the file from before the window"
+            );
+            assert!(
+                !directory.path().join("held.json.new").exists(),
+                "{lost:?}: a start removes what the window left beside the file"
+            );
+            let again = kept.generation();
+            kept.keep(
+                &steps,
+                again,
+                Content::Bytes(b"in a hold again".to_vec()),
+                Keeping::InHeldStill,
+            );
+            kept.settle(&steps);
+            steps.lose(lost);
+            assert_eq!(
+                read_kept(&path).unwrap().as_deref(),
+                Some(&b"in a hold again"[..]),
+                "{lost:?}: once the window ended, the file as it left it"
+            );
+        }
+    }
+
+    /// A file removed inside a held-still window after it was written there
+    /// stays removed as the window ends: what was left beside it is not put
+    /// back.
+    #[test]
+    fn a_file_removed_in_a_held_still_window_is_not_put_back_as_the_window_ends() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("left-over.json");
+        replace(&Disk, &path, b"before", Keeping::Synced).unwrap();
+        replace(&Disk, &path, b"in the hold", Keeping::InHeldStill).unwrap();
+        remove(&Disk, &path, Keeping::InHeldStill).unwrap();
+        settle(&Disk, &path).unwrap();
+        assert!(!path.exists());
+        assert!(!directory.path().join("left-over.json.new").exists());
     }
 
     #[test]
@@ -757,9 +1099,9 @@ mod tests {
                 [
                     Step::HeldStill(Edge::Starts),
                     Step::Write(new.clone()),
-                    Step::Rename(new, path.clone()),
                     Step::HeldStill(Edge::Ends),
-                    Step::Sync(path),
+                    Step::Sync(new.clone()),
+                    Step::Rename(new, path),
                     Step::Sync(directory.path().to_owned()),
                 ],
                 "{leave}"
@@ -848,8 +1190,8 @@ mod tests {
                 Step::HeldStill(Edge::Starts),
                 Step::HeldStill(Edge::Ends),
                 Step::Write(new.clone()),
-                Step::Rename(new, path.clone()),
-                Step::Sync(path),
+                Step::Sync(new.clone()),
+                Step::Rename(new, path),
                 Step::Sync(directory.path().to_owned()),
             ]
         );
@@ -948,8 +1290,10 @@ mod tests {
         let path = directory.path().join("held.json");
         assert_eq!(std::fs::read(&path).unwrap(), b"later");
         assert!(
-            recording.steps().contains(&Step::Sync(path)),
-            "the later state is synced"
+            recording
+                .steps()
+                .contains(&Step::Sync(directory.path().join("held.json.new"))),
+            "the later state is synced before it is put in place"
         );
     }
 
@@ -1014,6 +1358,7 @@ mod tests {
 
     impl Steps for Parking {
         fn write(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+            self.park("write", path);
             self.took(Step::Write(path.to_owned()));
             self.recording.write(path, bytes)
         }
@@ -1117,11 +1462,11 @@ mod tests {
             recording.steps(),
             [
                 Step::Write(new.clone()),
+                Step::Sync(new.clone()),
                 Step::Rename(new, path.clone()),
-                Step::Sync(path.clone()),
                 Step::Sync(directory.path().to_owned()),
             ],
-            "the later state, renamed unsynced, is synced before the earlier one's caller returns"
+            "the later state, left beside the file unsynced, is synced and put in place before the earlier one's caller returns"
         );
         assert_eq!(std::fs::read(&path).unwrap(), b"later");
     }
@@ -1153,7 +1498,7 @@ mod tests {
         synced.join().unwrap();
         window.join().unwrap();
 
-        let (steps, stopped, go) = Parking::new("rename", "held.json.new");
+        let (steps, stopped, go) = Parking::new("write", "held.json.new");
         let in_window = {
             let (file, steps) = (Arc::clone(&file), Arc::clone(&steps));
             named("window", move || {
