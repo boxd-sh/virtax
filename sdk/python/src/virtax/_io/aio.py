@@ -7,6 +7,7 @@ awaits out; these few things cannot be made so, and virtax._io.blocking has each
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import socket
 import ssl
 import time
@@ -15,6 +16,7 @@ from typing import Any, Generic, TypeVar
 
 import grpc
 import grpc.aio
+from grpc._cython import cygrpc  # type: ignore[attr-defined]
 
 Request = TypeVar("Request")
 Answer = TypeVar("Answer")
@@ -119,7 +121,15 @@ class Streaming(Generic[Answer]):
 
 
 class Duplex(Generic[Request, Answer]):
-    """A call that is sent a stream and answers one."""
+    """A call that is sent a stream and answers one.
+
+    What is sent once the API has ended the call is let fall: the API ends it when what it carries is over (a
+    command has ended, a tunnel's other end has closed), and what it answered up to then is read whole afterwards.
+    grpc.aio's own write ends the call, for the reader too, when a send fails (it sets an internal error), so that
+    what the API answered and the call's end would be lost; each message is sent to the call itself instead, and a
+    send the API no longer takes ends nothing. What is sent after the end of what is sent reaches nothing, and is let
+    fall as well.
+    """
 
     def __init__(self, call: grpc.aio.StreamStreamCall[Request, Answer]) -> None:
         self._call = call
@@ -128,10 +138,35 @@ class Duplex(Generic[Request, Answer]):
         return await _started(self._call, within)
 
     async def send(self, request: Request) -> None:
-        await self._call.write(request)
+        call: Any = self._call
+        cython = getattr(call, "_cython_call", None)
+        metadata_sent = getattr(call, "_metadata_sent", None)
+        serialize = getattr(call, "_request_serializer", None)
+        if cython is None or metadata_sent is None or serialize is None:
+            # A grpcio without these parts: its own write, whose failure is let fall here as well.
+            with contextlib.suppress(grpc.aio.AioRpcError, asyncio.InvalidStateError, cygrpc.InternalError):
+                await call.write(request)
+            return
+        if call.done() or getattr(call, "_done_writing_flag", False):
+            return
+        if not metadata_sent.is_set():
+            await metadata_sent.wait()
+            if call.done():
+                return
+        try:
+            await cython.send_serialized_message(serialize(request))
+        except cygrpc.InternalError:
+            return
+        except asyncio.CancelledError:
+            if not call.cancelled():
+                call.cancel()
+            raise
 
     async def end(self) -> None:
-        await self._call.done_writing()
+        try:
+            await self._call.done_writing()
+        except cygrpc.InternalError:
+            return
 
     async def next(self) -> Answer | None:
         item = await self._call.read()
