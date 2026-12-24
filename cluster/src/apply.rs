@@ -4657,6 +4657,10 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
             } else {
                 Vec::new()
             };
+            let mut of = of;
+            for disk in &mut of.disks {
+                disk.top.clear();
+            }
             let taken_of = match taken.machine.as_str() {
                 "" => taken
                     .point
