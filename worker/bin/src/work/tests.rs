@@ -1858,6 +1858,9 @@ impl Vmm for FakeVmm {
         if let Some(words) = refused {
             return Err(Status::failed_precondition(words));
         }
+        if ended::begins_later(&begun.machine) {
+            return Err(Status::unavailable("init does not answer its Begin yet"));
+        }
         let answer = init::BeginAnswer {
             began: begun.machine.clone(),
             unset: Vec::new(),

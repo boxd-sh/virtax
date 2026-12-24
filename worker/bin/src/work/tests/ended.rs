@@ -16,6 +16,21 @@ static ASKED: LazyLock<Mutex<BTreeMap<String, Vec<u64>>>> = LazyLock::new(Mutex:
 static SLOWLY: LazyLock<Mutex<BTreeMap<String, Duration>>> = LazyLock::new(Mutex::default);
 static ON_ITS_WAY: LazyLock<Mutex<BTreeSet<String>>> = LazyLock::new(Mutex::default);
 
+/// The machines whose init does not answer their Begin yet.
+static BEGINS_LATER: LazyLock<Mutex<BTreeSet<String>>> = LazyLock::new(Mutex::default);
+
+pub(super) fn begins_later(machine: &str) -> bool {
+    BEGINS_LATER.lock().unwrap().contains(machine)
+}
+
+fn begin_later(machine: &str, later: bool) {
+    let mut held = BEGINS_LATER.lock().unwrap();
+    match later {
+        true => held.insert(machine.to_owned()),
+        false => held.remove(machine),
+    };
+}
+
 pub(super) fn goes_off_slowly(machine: &str) -> Option<Duration> {
     SLOWLY.lock().unwrap().get(machine).copied()
 }
@@ -357,6 +372,221 @@ async fn an_end_answered_as_the_machine_goes_off_is_reported() {
         .await,
         "the end is in the record: {:?}",
         machine_of(&bench, "m-last")
+    );
+    bench.end().await;
+}
+
+/// The ends are asked only once init has answered this run's Begin: a
+/// machine made from another machine's point has that machine's ends in its
+/// init until its own Begin is heard, and asked before, it would be told the
+/// other machine's last end.
+#[tokio::test]
+async fn the_ends_are_asked_only_once_init_answered_the_run_s_begin() {
+    let bench = Bench::new().await;
+    let machine = "m-before-begin";
+    has(machine, vec![end(1, 9, true)]);
+    begin_later(machine, true);
+    let volume = format!("{machine}.root");
+    want(
+        &bench.local,
+        Want::Volume {
+            volume: volume.as_str().into(),
+            size: 64 * MIB,
+            over: Vec::new(),
+        },
+    )
+    .await;
+    want(
+        &bench.local,
+        Want::Create {
+            machine: machine.into(),
+            shape: Shape {
+                cpus: 1,
+                memory: 64 * MIB,
+                boot: "root".into(),
+                nets: eth0("10.64.0.11"),
+            },
+            boot: Boot::Kernel {
+                kernel: "/kernel".into(),
+                command_line: String::new(),
+                assets: None,
+            },
+            disks: vec![Disk {
+                name: "root".into(),
+                volume: volume.as_str().into(),
+            }],
+            begin: Some(begin_of(machine, &[])),
+        },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        asks(machine),
+        Vec::<u64>::new(),
+        "nothing is asked before init answers the run's Begin"
+    );
+    begin_later(machine, false);
+    assert!(
+        until(&bench, machine, Duration::from_secs(15), |found| found
+            .ended
+            == Some(crate::state::Ended::Code(9)))
+        .await,
+        "asked once the Begin is answered"
+    );
+    bench.end().await;
+}
+
+/// The asks of a machine whose vmm listens no more end: a failed ask through
+/// a socket nobody listens on is not made again.
+#[tokio::test]
+async fn the_asks_end_once_the_vmm_listens_no_more() {
+    let directory = tempfile::tempdir().unwrap();
+    let cluster = Local::open(
+        "worker-0".into(),
+        directory.path().join("record.json"),
+        || State::new(64 * MIB, Vec::new()),
+    )
+    .unwrap();
+    let asking = std::sync::atomic::AtomicBool::new(false);
+    let gone = tokio::time::timeout(
+        Duration::from_secs(5),
+        crate::work::ask_ends_until_gone(
+            &directory.path().join("no-vmm.sock"),
+            &cluster,
+            &MachineId::from("m-gone"),
+            &asking,
+        ),
+    )
+    .await;
+    assert!(gone.is_ok(), "the asks end at once");
+    assert!(!asking.load(std::sync::atomic::Ordering::Acquire));
+}
+
+/// An ask that fails while the vmm still listens (it refuses calls while the
+/// machine is paused or held still) is made again after a pause that doubles,
+/// to half a minute at most: in a minute and a half, seven asks, not ninety.
+#[tokio::test(start_paused = true)]
+async fn a_failing_ask_is_made_again_less_and_less_often() {
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("refusing.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counting = Arc::clone(&calls);
+    tokio::spawn(async move {
+        while let Ok((connection, _)) = listener.accept().await {
+            counting.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            drop(connection);
+        }
+    });
+    let cluster = Local::open(
+        "worker-0".into(),
+        directory.path().join("record.json"),
+        || State::new(64 * MIB, Vec::new()),
+    )
+    .unwrap();
+    let asking = std::sync::atomic::AtomicBool::new(false);
+    let _ = tokio::time::timeout(
+        Duration::from_secs(90),
+        crate::work::ask_ends_until_gone(&socket, &cluster, &MachineId::from("m-paused"), &asking),
+    )
+    .await;
+    let calls = calls.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        (5..=20).contains(&calls),
+        "the asks back off to half a minute: {calls} connections in a minute and a half, where an ask a second would make some 180"
+    );
+}
+
+/// An end is reported only as an exit code, 0 to 255, or a signal's name of
+/// capital letters and digits with + or -, at most sixteen bytes: what init
+/// tells is the guest's own text.
+#[test]
+fn an_end_is_reported_only_as_an_exit_code_or_a_signal_s_name() {
+    let of = |how: init::end::How| {
+        crate::work::ended_as(&init::End {
+            number: 1,
+            how: Some(how),
+            goes_off: true,
+        })
+    };
+    use crate::state::Ended;
+    use init::end::How;
+    assert_eq!(of(How::Code(0)), Some(Ended::Code(0)));
+    assert_eq!(of(How::Code(127)), Some(Ended::Code(127)));
+    assert_eq!(of(How::Code(255)), Some(Ended::Code(255)));
+    assert_eq!(of(How::Code(-1)), None);
+    assert_eq!(of(How::Code(256)), None);
+    assert_eq!(
+        of(How::Signal("KILL".into())),
+        Some(Ended::Signal("KILL".into()))
+    );
+    assert_eq!(
+        of(How::Signal("RTMIN+15".into())),
+        Some(Ended::Signal("RTMIN+15".into()))
+    );
+    for name in [
+        "",
+        "kill",
+        "KILL\n",
+        "TERM ",
+        "SIGNALWITHALONGNAME",
+        "\u{1F4A5}",
+    ] {
+        assert_eq!(of(How::Signal(name.into())), None, "{name:?}");
+    }
+    assert_eq!(
+        crate::work::ended_as(&init::End {
+            number: 1,
+            how: None,
+            goes_off: true,
+        }),
+        None
+    );
+}
+
+/// A machine whose memory is carried on (woken here, as one made from a
+/// point is) has its init begun already, and still its ends are asked only
+/// once init has answered this run's Begin: what its init carried is told
+/// from then.
+#[tokio::test]
+async fn a_carried_machine_s_ends_are_asked_only_once_init_answered_the_run_s_begin() {
+    let bench = Bench::new().await;
+    let machine = "m-woken";
+    has(machine, Vec::new());
+    running(&bench, machine, "10.64.0.12").await;
+    want(
+        &bench.local,
+        Want::Want {
+            machine: machine.into(),
+            phase: Phase::Hibernated,
+        },
+    )
+    .await;
+    want(&bench.local, phase_of(machine, Phase::Hibernated)).await;
+    has(machine, vec![end(1, 9, true)]);
+    let before = asks(machine).len();
+    begin_later(machine, true);
+    want(
+        &bench.local,
+        Want::Want {
+            machine: machine.into(),
+            phase: Phase::Running,
+        },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        asks(machine).len(),
+        before,
+        "nothing is asked of the woken machine before init answers the run's Begin"
+    );
+    begin_later(machine, false);
+    assert!(
+        until(&bench, machine, Duration::from_secs(15), |found| found
+            .ended
+            == Some(crate::state::Ended::Code(9)))
+        .await,
+        "asked once the Begin is answered"
     );
     bench.end().await;
 }
