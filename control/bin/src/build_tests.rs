@@ -242,8 +242,31 @@ impl tracing::Subscriber for Begun {
     fn exit(&self, _: &tracing::span::Id) {}
 }
 
+/// Whether the test `name` runs here: it does in a process of its own, run
+/// again here alone. A line's callsite is given its interest once for the
+/// process, by the first thread to reach it; the tests beside this one
+/// reach the same lines with no subscriber, and one of them can leave the
+/// line counted here as of interest to none while this test runs.
+fn in_a_process_of_its_own(name: &str) -> bool {
+    if std::env::var_os("VIRTAX_TEST_ALONE").is_some() {
+        return true;
+    }
+    let status = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+        .args([name, "--exact", "--test-threads=1"])
+        .env("VIRTAX_TEST_ALONE", "1")
+        .status()
+        .expect("the test in a process of its own");
+    assert!(status.success(), "{name} failed in a process of its own");
+    false
+}
+
 #[test]
 fn a_watch_a_question_begins_is_said_once_as_one_the_look_begins_is() {
+    if !in_a_process_of_its_own(
+        "build::tests::a_watch_a_question_begins_is_said_once_as_one_the_look_begins_is",
+    ) {
+        return;
+    }
     let begun = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let watch = Watch::default();
     let leader = Leader::new();

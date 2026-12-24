@@ -262,6 +262,7 @@ impl Log {
             &base,
         );
         self.report(Reported::Ready(proto::ReadyDisk {
+            layer: String::new(),
             disk: disk.clone(),
             size: 0,
             says: None,
@@ -638,6 +639,7 @@ impl Log {
             _ => {
                 let disk = self.some_disk();
                 let ready = proto::ReadyDisk {
+                    layer: String::new(),
                     disk,
                     size: 0,
                     says: None,

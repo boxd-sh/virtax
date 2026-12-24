@@ -158,6 +158,7 @@ async fn machine(
         change: Some(Change {
             change: Some(change::Change::Reported(Reported {
                 reported: Some(reported::Reported::Ready(ReadyDisk {
+                    layer: String::new(),
                     disk: made.id.clone(),
                     size: 0,
                     says: None,
@@ -2496,6 +2497,7 @@ async fn ready_disk(
         change: Some(Change {
             change: Some(change::Change::Reported(Reported {
                 reported: Some(reported::Reported::Ready(ReadyDisk {
+                    layer: String::new(),
                     disk: made.id.clone(),
                     size: 0,
                     says: None,

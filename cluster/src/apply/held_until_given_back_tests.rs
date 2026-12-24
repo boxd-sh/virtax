@@ -108,6 +108,7 @@ fn ready_disk(state: &mut State, id: &str) {
     done::<model::Disk>(report(
         state,
         Reported::Ready(proto::ReadyDisk {
+            layer: String::new(),
             disk: String::from(id),
             size: 0,
             says: None,

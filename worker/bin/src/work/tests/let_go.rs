@@ -141,6 +141,7 @@ impl Alone {
         crate::work::left_over::load(&crate::work::left_over::path(
             &self.directory.path().join("held.json"),
         ))
+        .unwrap()
         .get(id)
         .map(|entries| {
             entries
@@ -676,7 +677,8 @@ async fn regions_being_removed_stay_in_the_file_meanwhile() {
         .leave_over(&other, &other_region, durable::Keeping::Synced);
     let file = crate::work::left_over::load(&crate::work::left_over::path(
         &alone.directory.path().join("held.json"),
-    ));
+    ))
+    .unwrap();
     assert!(
         file.get(&machine)
             .is_some_and(|entries| !entries.is_empty()),

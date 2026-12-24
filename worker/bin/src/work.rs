@@ -645,18 +645,7 @@ impl Held {
     }
 
     fn load(path: &Path) -> anyhow::Result<Self> {
-        match path.exists() {
-            true => std::fs::read(path)
-                .map_err(anyhow::Error::from)
-                .and_then(|read| Ok(serde_json::from_slice(&read)?))
-                .with_context(|| {
-                    format!(
-                        "{} does not read as what this worker holds: it does not start until a person puts that file right",
-                        path.display()
-                    )
-                }),
-            false => Ok(Self::default()),
-        }
+        Ok(durable::read_kept_as(path, "what this worker holds")?.unwrap_or_default())
     }
 }
 
@@ -1330,6 +1319,10 @@ pub struct Worker<C, P> {
     /// give what this worker's view gives, each with whether it still waits
     /// and whether its waiting reason says so.
     agreeing: BTreeMap<VolumeName, Arc<Agreeing>>,
+    /// The frozen layers this worker's view last had of each volume open or
+    /// followed here: from the tenth rules, a layer the record takes out of
+    /// a chain (one that holds nothing) is taken out here too.
+    chains: BTreeMap<VolumeName, Vec<LayerName>>,
     captured: BTreeSet<PointId>,
     asked: Option<tokio::sync::mpsc::Receiver<crate::peers::Asking>>,
     asked_local: Instant,
@@ -2254,15 +2247,17 @@ fn arriving_path(held: &std::path::Path) -> PathBuf {
     held.with_file_name("arriving.json")
 }
 
-/// The machines kept as arriving here, as a restart finds them.
-fn kept_arriving(path: &std::path::Path) -> BTreeSet<MachineId> {
-    std::fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Vec<String>>(&bytes).ok())
-        .unwrap_or_default()
-        .into_iter()
-        .map(|id| MachineId::from(id.as_str()))
-        .collect()
+/// The machines kept as arriving here, as a restart finds them: none when the
+/// file is not there; one that is there and does not read stops the worker,
+/// as a machine still arriving would otherwise be started from its disks.
+fn kept_arriving(path: &std::path::Path) -> anyhow::Result<BTreeSet<MachineId>> {
+    Ok(
+        durable::read_kept_as::<Vec<String>>(path, "the machines arriving here")?
+            .unwrap_or_default()
+            .into_iter()
+            .map(|id| MachineId::from(id.as_str()))
+            .collect(),
+    )
 }
 
 impl<C: Cluster, P: Processes> Shared<C, P> {
@@ -2887,13 +2882,13 @@ async fn holding(orders: &mut Orders) -> anyhow::Result<Holding> {
 impl<C: Cluster, P: Processes> Worker<C, P> {
     pub fn new(parts: Parts<C, P>) -> anyhow::Result<Self> {
         let held_path = parts.paths.held.clone();
-        let kept_deleting = deleting::kept(&deleting::path(&parts.paths.held));
+        let kept_deleting = deleting::kept(&deleting::path(&parts.paths.held))?;
         let mut held = Held::load(&parts.paths.held)?;
         let took_up = held.take_up(parts.memory.as_ref());
         parts.link.heard.keep_left(held.left());
         let rests = kept_rests(&rests_path(&parts.paths.held), STILL_AT_MOST_KEPT);
-        let left = left_over::load(&left_over::path(&parts.paths.held));
-        let arriving = kept_arriving(&arriving_path(&parts.paths.held));
+        let left = left_over::load(&left_over::path(&parts.paths.held))?;
+        let arriving = kept_arriving(&arriving_path(&parts.paths.held))?;
         let (wake, woken) = tokio::sync::mpsc::unbounded_channel();
         let (to_forget, network_again, taps_here) = match &parts.network {
             Some(network) => {
@@ -2991,6 +2986,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             making: Arc::default(),
             unmade: Started::default(),
             agreeing: BTreeMap::new(),
+            chains: BTreeMap::new(),
             captured: BTreeSet::new(),
             asked: None,
             asked_local: Instant::now(),
@@ -3081,11 +3077,11 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
 
     /// Shares with whoever answers whether this worker runs a machine what it
     /// knows of each machine's guest.
-    pub fn with_runs(mut self, runs: runs::Runs) -> Self {
-        runs::kept_at(&runs, runs::path(&self.shared_mut().parts.paths.held));
+    pub fn with_runs(mut self, runs: runs::Runs) -> anyhow::Result<Self> {
+        runs::kept_at(&runs, runs::path(&self.shared_mut().parts.paths.held))?;
         runs::written_with(&runs, Arc::clone(&self.shared_mut().steps));
         self.shared_mut().runs = runs;
-        self
+        Ok(self)
     }
 
     pub fn with_move_way(mut self, way: virtax_cluster::configuration::MoveWay) -> Self {
@@ -4448,6 +4444,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         self.drop_idle_volumes(&state);
         self.drop_removed_not_served(&state);
         self.freeze_what_the_state_froze(&state);
+        self.unchain_what_the_state_dropped(&state);
         self.make_disks(&state);
         self.route();
         self.shared
@@ -4486,6 +4483,102 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                     .map(|disk| disk.volume.clone())
             })
             .collect()
+    }
+
+    /// From the tenth rules: orders the storage server to take out of the
+    /// chain of each volume open or followed here the frozen layers the
+    /// record took out of it, which hold nothing. Forget then lets them go
+    /// as it lets go of any layer nothing names. The storage server refuses
+    /// any that is not a whole frozen layer holding nothing, and takes one
+    /// it no longer has as done.
+    fn unchain_what_the_state_dropped(&mut self, state: &State) {
+        if self.shared.parts.cluster.rules() < 10 {
+            self.chains.clear();
+            return;
+        }
+        self.shared
+            .parts
+            .link
+            .heard
+            .relay_said_empty(self.shared.parts.cluster.as_ref());
+        let here: BTreeSet<VolumeName> = {
+            let warm: BTreeSet<VolumeName> = self
+                .shared
+                .parts
+                .link
+                .heard
+                .read(|heard| heard.warm.difference(&heard.dropped).cloned().collect());
+            let coming = lock(&self.shared.coming_disks);
+            warm.into_iter().chain(coming.keys().cloned()).collect()
+        };
+        self.chains.retain(|volume, _| here.contains(volume));
+        // A volume this worker has not seen here before, as after its start
+        // or a take-over, may have open here a layer the record took out
+        // before: what the storage server keeps of disk layers that no
+        // chain of the record names is taken out of its chain too, once the
+        // storage server has said what it keeps on this conversation. An
+        // Unchain takes a layer the chain does not have as done, so the
+        // layers of other disks cost nothing.
+        let first_seen: Vec<VolumeName> = here
+            .iter()
+            .filter(|volume| {
+                !self.chains.contains_key(*volume) && state.volumes.contains_key(*volume)
+            })
+            .cloned()
+            .collect();
+        if !first_seen.is_empty() {
+            let Some(kept) = self.shared.parts.link.heard.kept_disk_layers() else {
+                // Asked again at the next pass, once the storage server has
+                // said what it keeps.
+                return;
+            };
+            let named: BTreeSet<&LayerName> = state
+                .volumes
+                .values()
+                .flat_map(|volume| volume.frozen.iter().chain(volume.live.as_ref()))
+                .collect();
+            let left: Vec<LayerName> = kept
+                .into_iter()
+                .filter(|layer| !named.contains(layer))
+                .collect();
+            // One order a layer: a pinned layer the storage server cannot
+            // open refuses its order, and the others are taken out still.
+            if !left.is_empty() {
+                for volume in &first_seen {
+                    tracing::info!(%volume, layers = ?left, "a volume first seen here since this worker started or took it over may have open layers the record took out before: they are taken out of its chain, and those it does not have are taken as done");
+                    for layer in &left {
+                        self.shared.parts.link.order(Order::Unchain {
+                            volume: volume.clone(),
+                            layers: vec![layer.clone()],
+                        });
+                    }
+                }
+            }
+        }
+        for volume in here {
+            let Some(now) = state.volumes.get(&volume).map(|found| found.frozen.clone()) else {
+                continue;
+            };
+            let dropped: Vec<LayerName> = self
+                .chains
+                .get(&volume)
+                .map(|before| {
+                    before
+                        .iter()
+                        .filter(|layer| !now.contains(layer))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !dropped.is_empty() {
+                tracing::info!(%volume, ?dropped, "the record took layers that hold nothing out of a chain here: they are taken out here too");
+                self.shared.parts.link.order(Order::Unchain {
+                    volume: volume.clone(),
+                    layers: dropped,
+                });
+            }
+            self.chains.insert(volume, now);
+        }
     }
 
     /// Freezes here what the cluster's state froze and this worker has not:
@@ -4557,7 +4650,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .unanswered(&|order| matches!(order, Order::Freeze { .. }))
             .into_iter()
             .filter_map(|order| match order {
-                Order::Freeze { volume, live } => Some((volume, live)),
+                Order::Freeze { volume, live, .. } => Some((volume, live)),
                 _ => None,
             })
             .collect();
@@ -4566,7 +4659,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 .failed
                 .iter()
                 .filter_map(|(order, _)| match order {
-                    Order::Freeze { volume, live } => Some((volume.clone(), live.clone())),
+                    Order::Freeze { volume, live, .. } => Some((volume.clone(), live.clone())),
                     _ => None,
                 })
                 .collect();
@@ -4627,7 +4720,11 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                     tracing::info!(%volume, %live, "this worker does not know which live layer its storage server writes for a volume open here: the state's is ordered, which changes nothing if it is that one")
                 }
             }
-            self.shared.parts.link.order(Order::Freeze { volume, live });
+            self.shared.parts.link.order(Order::Freeze {
+                volume,
+                live,
+                if_written: false,
+            });
         }
     }
 
@@ -4937,6 +5034,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 says: says.as_deref().and_then(|says| {
                     <virtax_machine::proto::ImageSays as prost::Message>::decode(says).ok()
                 }),
+                layer: Some(layer.clone()),
             }),
             Before::Unsized => Some(Change::DiskFailed {
                 disk: disk.clone(),
@@ -5087,6 +5185,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                             disk: disk.clone(),
                             size: made.size,
                             says: made.says,
+                            layer: Some(layer.clone()),
                         },
                         Err(error) => Change::DiskFailed {
                             disk: disk.clone(),
@@ -9805,7 +9904,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .disks
             .iter()
             .map(|disk| {
-                let named = match made.is_empty() {
+                // From the tenth rules the record names no new live layer at
+                // a capture's ask: this worker names it, for the disks it
+                // freezes.
+                let named = match made.is_empty() || self.parts.cluster.rules() >= 10 {
                     true => None,
                     false => state
                         .volumes
@@ -9970,6 +10072,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             }
         };
         let now = self.parts.cluster.state();
+        let tenth = self.parts.cluster.rules() >= 10;
         // Nothing but a point's own hold freezes the layer it names as a
         // disk's top: a capture's hold stops its steps before the top of
         // another point that waits, which goes on taking the disk's writes
@@ -9980,6 +10083,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         };
         let mut ordered: Vec<LayerName> = Vec::new();
         let mut targets: Vec<(VolumeName, LayerName)> = Vec::new();
+        // The layer each disk's last step freezes, by this worker's orders:
+        // the top of the point's disk where its storage server froze it on a
+        // build before, which does not say what it froze. Never the view's:
+        // for one step it is the layer the storage server said it writes.
+        // Read from the steps as a cut below leaves them.
+        let mut last_frozen: BTreeMap<VolumeName, LayerName> = BTreeMap::new();
         for (volume, live) in &lives {
             let here = self.parts.link.heard.read(|heard| {
                 heard
@@ -9992,6 +10101,32 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 Some(found) => held_steps(&found.frozen, found.live.as_ref(), here.as_ref(), live),
                 None => vec![live.clone()],
             };
+            // From the tenth rules a disk not written since it was last
+            // frozen is not frozen again: asked of the one step a freeze
+            // takes as the machine is held still, and only while this
+            // worker's view has the layer the storage server writes (its
+            // live layer, or one of its frozen ones). A storage server ahead
+            // of the view, with a freeze the view has not applied yet, would
+            // have the disk left as it is under a top that lacks that
+            // freeze's layer: it is frozen as before, and so is one whose
+            // storage server has not said what it writes. A disk behind by
+            // more steps is brought up as before.
+            let view_current = view_has_what_it_writes(now.volumes.get(volume), here.as_ref());
+            // Asked of the steps as they stand before a cut below: a hold
+            // cut at another waiting point's top has two steps or more, so
+            // it is never asked.
+            let if_written = tenth && through.len() == 1 && view_current;
+            if tenth && here.is_none() {
+                tracing::info!(%id, %volume, "the storage server has not said which layer it writes: the disk is frozen as before, not asked whether it was written");
+            } else if tenth && !view_current {
+                tracing::info!(%id, %volume, here = ?here, "the storage server writes a layer this worker's view does not have yet: the disk is frozen as before, not asked whether it was written");
+            }
+            // From the tenth rules what an earlier hold was answered of this
+            // disk is no answer to this one: its wait is met only by this
+            // hold's own freezes, asked if written or not.
+            if tenth {
+                self.parts.link.heard.forget_unwritten(volume);
+            }
             if let Some(Some(tops)) = others.get(volume) {
                 let mut froze = here.clone();
                 let stop = through.iter().position(|step| {
@@ -10008,33 +10143,77 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 volume.clone(),
                 through.last().cloned().unwrap_or_else(|| live.clone()),
             ));
+            if let Some(froze) = last_step_froze(&through, here.as_ref()) {
+                last_frozen.insert(volume.clone(), froze);
+            }
             for step in through {
                 while self
                     .parts
                     .link
                     .heard
-                    .failure(&|order| matches!(order, Order::Freeze { volume: failed, live: made } if failed == volume && *made == step))
+                    .failure(&|order| matches!(order, Order::Freeze { volume: failed, live: made, .. } if failed == volume && *made == step))
                     .is_some()
                 {}
                 ordered.push(step.clone());
                 self.parts.link.order(Order::Freeze {
                     volume: volume.clone(),
                     live: step,
+                    if_written,
                 });
             }
         }
+        let freezing = Instant::now();
         let waited = self
             .until_heard(
                 FREEZING,
                 "its disks to be frozen",
                 |order| matches!(order, Order::Freeze { live, .. } if ordered.contains(live)),
                 |heard| {
-                    targets
-                        .iter()
-                        .all(|(volume, live)| heard.frozen.get(volume) == Some(live))
+                    targets.iter().all(|(volume, live)| {
+                        heard.frozen.get(volume) == Some(live)
+                            || heard.unwritten.contains_key(volume)
+                    })
                 },
             )
             .await;
+        let unfrozen: BTreeMap<VolumeName, LayerName> = match tenth {
+            true => self.parts.link.heard.read(|heard| {
+                lives
+                    .iter()
+                    .filter(|(volume, live)| heard.frozen.get(volume) != Some(live))
+                    .filter_map(|(volume, _)| {
+                        heard
+                            .unwritten
+                            .get(volume)
+                            .map(|on| (volume.clone(), on.clone()))
+                    })
+                    .collect()
+            }),
+            false => BTreeMap::new(),
+        };
+        tracing::info!(%id, disks = lives.len(), kept = unfrozen.len(), tenth, frozen_us = freezing.elapsed().as_micros(), "the disks of a machine held still are frozen, those not written since kept as they are");
+        // The top of each of a capture's disks, from the tenth rules, as its
+        // storage server said it in this hold, never from the view: the
+        // layer its last freeze froze, however many steps a storage server
+        // behind the view took to it, or the top frozen layer of a disk it
+        // left as it is.
+        let tops: BTreeMap<BlockName, LayerName> = match tenth && *kept == Kept::ForCallers {
+            true => self.parts.link.heard.read(|heard| {
+                found
+                    .disks
+                    .iter()
+                    .filter_map(|disk| {
+                        let told = heard.tops.get(&disk.volume).cloned();
+                        let top = match unfrozen.contains_key(&disk.volume) {
+                            true => told,
+                            false => told.or_else(|| last_frozen.get(&disk.volume).cloned()),
+                        }?;
+                        Some((disk.name.clone(), top))
+                    })
+                    .collect()
+            }),
+            false => BTreeMap::new(),
+        };
         if waited.is_err() || resume(kept) {
             let running = self
                 .running
@@ -10091,6 +10270,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         ),
                 })
                 .collect(),
+            tops,
         };
         self.parts.cluster.register(Change::Taken {
             point: point.clone(),
@@ -12176,6 +12356,30 @@ fn ended_as(end: &virtax_init_proto::init::End) -> Option<crate::state::Ended> {
 /// storage server is ahead of the state, writing a layer the state names
 /// neither in its chain nor as its live one (a freeze the state has not
 /// applied yet).
+/// Whether this worker's view has the layer the storage server writes
+/// `found`'s volume to, `here`: as its live layer or one of its frozen ones.
+/// Not when the storage server has not said which it writes, nor when the
+/// view has no such volume.
+fn view_has_what_it_writes(found: Option<&crate::state::Volume>, here: Option<&LayerName>) -> bool {
+    match (found, here) {
+        (Some(found), Some(here)) => {
+            found.live.as_ref() == Some(here) || found.frozen.contains(here)
+        }
+        (_, None) | (None, Some(_)) => false,
+    }
+}
+
+/// The layer the last of a hold's `steps` freezes: the step before it, or,
+/// for one step, `here`, the layer the storage server said it writes. Read
+/// from the steps as the hold takes them, a cut at another waiting point's
+/// top included.
+fn last_step_froze(steps: &[LayerName], here: Option<&LayerName>) -> Option<LayerName> {
+    match steps.len() {
+        0 | 1 => here.cloned(),
+        steps_taken => steps.get(steps_taken - 2).cloned(),
+    }
+}
+
 fn held_steps(
     frozen: &[LayerName],
     named: Option<&LayerName>,

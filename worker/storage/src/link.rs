@@ -43,9 +43,14 @@ struct Said {
     /// unpins what it no longer wants of what it hears pinned.
     pinned: HashMap<AnyLayer, (bool, u64)>,
     fetched: BTreeMap<PointId, (Vec<u8>, Option<SeenFile>)>,
-    frozen: BTreeMap<VolumeName, LayerName>,
+    /// Each volume's last freeze here: the live layer it made and the layer
+    /// it froze.
+    frozen: BTreeMap<VolumeName, (LayerName, Option<LayerName>)>,
     pushed: BTreeMap<LayerName, u64>,
     whole: HashMap<AnyLayer, Option<Vec<(PoolName, u64)>>>,
+    /// Frozen layers told to hold nothing: told again on every conversation
+    /// until forgotten here.
+    empty: BTreeSet<LayerName>,
     here: HashSet<MemoryLayerName>,
     saving: HashMap<MemoryLayerName, (u64, u64)>,
     given_back: HashMap<AnyLayer, BTreeSet<(PoolName, u64)>>,
@@ -141,8 +146,9 @@ impl Said {
                 self.fetched
                     .insert(point.clone(), (state.clone(), seen.clone()));
             }
-            Told::Frozen { volume, live } => {
-                self.frozen.insert(volume.clone(), live.clone());
+            Told::Frozen { volume, live, top } => {
+                self.frozen
+                    .insert(volume.clone(), (live.clone(), top.clone()));
             }
             Told::Pushed { layer, .. } if heard => {
                 self.pushed.remove(layer);
@@ -153,6 +159,9 @@ impl Said {
             }
             Told::Saving { layer, saved, of } => {
                 self.saving.insert(layer.clone(), (*saved, *of));
+            }
+            Told::Empty(layers) => {
+                self.empty.extend(layers.iter().cloned());
             }
             Told::Whole { layer, of } => {
                 if let AnyLayer::Memory(memory) = layer {
@@ -182,19 +191,27 @@ impl Said {
             Told::Pinned { of, whole, lacks } => {
                 self.pinned.insert(of.clone(), (*whole, *lacks));
             }
+            // Answered again from the disk's own log if the worker orders it
+            // again on a new conversation: nothing to remember.
             Told::Local(_)
             | Told::Disk(_)
             | Told::Waiting(_)
             | Told::Deleted(_)
-            | Told::Deleting(_) => {}
+            | Told::Deleting(_)
+            | Told::Unwritten { .. }
+            | Told::Unchained { .. } => {}
         }
     }
 
     fn all(&self) -> impl Iterator<Item = crate::Told> + '_ {
-        let frozen = self.frozen.iter().map(|(volume, live)| Told::Frozen {
-            volume: volume.clone(),
-            live: live.clone(),
-        });
+        let frozen = self
+            .frozen
+            .iter()
+            .map(|(volume, (live, top))| Told::Frozen {
+                volume: volume.clone(),
+                live: live.clone(),
+                top: top.clone(),
+            });
         let pushed = self.pushed.iter().map(|(layer, through)| Told::Pushed {
             layer: layer.clone(),
             through: *through,
@@ -206,6 +223,8 @@ impl Said {
             of: of.clone(),
         });
         let here = self.here.iter().cloned().map(Told::Here);
+        let empty =
+            (!self.empty.is_empty()).then(|| Told::Empty(self.empty.iter().cloned().collect()));
         let saving = self.saving.iter().map(|(layer, (saved, of))| Told::Saving {
             layer: layer.clone(),
             saved: *saved,
@@ -216,7 +235,11 @@ impl Said {
             .iter()
             .map(|(volume, live)| Told::Warm {
                 volume: volume.clone(),
-                live: self.frozen.get(volume).cloned().or_else(|| live.clone()),
+                live: self
+                    .frozen
+                    .get(volume)
+                    .map(|(live, _)| live.clone())
+                    .or_else(|| live.clone()),
                 held: self.held.contains(volume),
             })
             .chain(self.unheard_drops.iter().cloned().map(Told::Dropped))
@@ -271,6 +294,7 @@ impl Said {
             .chain(pushed)
             .chain(given_back)
             .chain(whole)
+            .chain(empty)
             .chain(here)
             .chain(saving)
             .chain(kept)
@@ -491,7 +515,9 @@ impl Link {
                 AnyLayer::State(point) => {
                     state.said.kept.remove(point);
                 }
-                AnyLayer::Disk(_) => {}
+                AnyLayer::Disk(disk) => {
+                    state.said.empty.remove(disk);
+                }
             }
             state.said.whole.remove(layer);
             state.said.given_back.remove(layer);

@@ -257,6 +257,7 @@ impl Story {
                         base: format!("{disk}-base"),
                     }),
                     reported(proto::reported::Reported::Ready(proto::ReadyDisk {
+                        layer: String::new(),
                         disk: disk.clone(),
                         size: 0,
                         says: None,
@@ -907,6 +908,7 @@ fn machine_with_a_sealed_region() -> Vec<Kind> {
             base: String::from("d1-base"),
         }),
         reported(proto::reported::Reported::Ready(proto::ReadyDisk {
+            layer: String::new(),
             disk: String::from("d1"),
             size: 0,
             says: None,

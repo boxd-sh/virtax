@@ -3298,6 +3298,12 @@ fn made_of(found: &cluster::Taken) -> Taken {
                 volume: disk.volume.as_str().into(),
             })
             .collect(),
+        tops: found
+            .disks
+            .iter()
+            .filter(|disk| !disk.top.is_empty())
+            .map(|disk| (disk.name.as_str().into(), disk.top.as_str().into()))
+            .collect(),
     }
 }
 
@@ -4142,6 +4148,7 @@ mod tests {
                 })),
             }]),
             vec![cluster::Volume {
+                captures: Vec::new(),
                 name: "dsk_a".into(),
                 size: 64 << 20,
                 chain: vec![
@@ -4398,6 +4405,7 @@ mod tests {
 
     fn image_volume(name: &str, layer: &str) -> cluster::Volume {
         cluster::Volume {
+            captures: Vec::new(),
             name: name.into(),
             size: 0,
             chain: vec![
@@ -4913,6 +4921,7 @@ mod tests {
 
     fn only_live(name: &str) -> cluster::Volume {
         cluster::Volume {
+            captures: Vec::new(),
             name: name.into(),
             size: 0,
             chain: vec![ChainLayer {

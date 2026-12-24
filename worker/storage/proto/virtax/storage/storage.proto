@@ -194,6 +194,36 @@ message TellHere {
 message TellFrozen {
   string volume = 1;
   string live = 2;
+  // The volume's top frozen layer here as it was frozen into `live`: the
+  // layer this freeze froze. Empty from a storage server of a build before,
+  // which does not say.
+  string top = 3;
+}
+
+// Frozen disk layers whole in the pool that hold nothing (no extent: no
+// sector written, zeroed or discarded): told once each, when one is made
+// whole and when one whole is opened, followed or taken over here, and again
+// on every conversation until it is forgotten here. From rules 10 the record
+// takes such a layer out of every chain (Reported.holds_nothing).
+message TellEmpty {
+  repeated string layers = 1;
+}
+
+// An OrderUnchain done: the layers it named are in the volume's chain here
+// no more, those taken out by this order and those out already alike.
+message TellUnchained {
+  string volume = 1;
+  repeated string layers = 2;
+}
+
+// An OrderFreeze with if_written whose volume's live layer was not written
+// since it was made: nothing is frozen, and `live` is the live layer that
+// goes on as it is.
+message TellUnwritten {
+  string volume = 1;
+  string live = 2;
+  // The volume's top frozen layer here; empty for a volume with none.
+  string top = 3;
 }
 
 message TellWarm {
@@ -312,6 +342,9 @@ message Told {
     TellDeleted deleted = 21;
     TellLetGo let_go = 22;
     TellDeleting deleting = 23;
+    TellUnwritten unwritten = 24;
+    TellUnchained unchained = 25;
+    TellEmpty empty = 26;
   }
 }
 
@@ -459,9 +492,26 @@ message OrderWarm {
   bool until_resumed = 2;
 }
 
+// Take these layers out of the volume's chain here, as the record has: each
+// a frozen layer, whole and holding nothing, so that no read changes (rules
+// 10). One the chain does not name is taken as done, so an order given again
+// is answered the same. Refused, nothing changed, if one the chain names is
+// its live layer, not whole yet, or holds anything. Answered TellUnchained.
+message OrderUnchain {
+  string volume = 1;
+  repeated string layers = 2;
+}
+
 message OrderFreeze {
   string volume = 1;
   string live = 2;
+  // Freeze the volume's live layer only if it was written since it was made
+  // (its log, so the same after a restart or a move): answered TellFrozen
+  // when frozen into `live`, and TellUnwritten when the live layer is left
+  // as it is, the volume's frozen layers as they are (none, for a volume
+  // with no frozen layer). False: frozen whatever it holds, answered
+  // TellFrozen, as before.
+  bool if_written = 3;
 }
 
 message OrderSave {
@@ -566,6 +616,7 @@ message Ordered {
     OrderPin pin = 22;
     OrderUnpin unpin = 23;
     OrderLetGo let_go = 24;
+    OrderUnchain unchain = 25;
   }
   optional TraceContext trace = 11;
 }

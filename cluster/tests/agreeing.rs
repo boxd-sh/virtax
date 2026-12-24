@@ -858,6 +858,7 @@ fn captured_and_taken() -> Vec<Change> {
             base: String::from("dsk-1-base"),
         }),
         reported(Reported::Ready(proto::ReadyDisk {
+            layer: String::new(),
             disk: String::from("dsk-1"),
             size: 0,
             says: None,
@@ -934,6 +935,7 @@ fn a_machine() -> Vec<Change> {
         }),
         change::Change::Reported(p::Reported {
             reported: Some(p::reported::Reported::Ready(p::ReadyDisk {
+                layer: String::new(),
                 disk: "dsk_1".to_owned(),
                 size: 0,
                 says: None,
@@ -989,6 +991,7 @@ fn a_machine_with_its_regions() -> Vec<Change> {
         report(
             2,
             cluster::reported::Reported::Ready(cluster::ReadyDisk {
+                layer: String::new(),
                 disk: String::from("dsk-r"),
                 size: 0,
                 says: None,

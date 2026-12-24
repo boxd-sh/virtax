@@ -36,6 +36,7 @@ impl From<Order> for wire::Ordered {
                 Order::Freeze { volume, live } => O::Freeze(wire::OrderFreeze {
                     volume: volume.0,
                     live: live.0,
+                    if_written: false,
                 }),
                 Order::Save(layer) => O::Save(wire::OrderSave { layer: layer.0 }),
                 Order::Bring(layers) => O::Bring(wire::OrderBring {
@@ -166,6 +167,7 @@ impl TryFrom<wire::Ordered> for Order {
             | O::Resume(_)
             | O::GiveUp(_)
             | O::LetGo(_)
+            | O::Unchain(_)
             | O::Follow(_)
             | O::FollowTo(_)
             | O::TakeOver(_)
@@ -259,6 +261,9 @@ fn change(told: wire::told::Told) -> Option<Change> {
         | T::GivenBack(_)
         | T::Deleted(_)
         | T::Deleting(_)
+        | T::Unwritten(_)
+        | T::Unchained(_)
+        | T::Empty(_)
         | T::Sizes(_)
         | T::Disk(_)
         | T::Released(_)
@@ -542,7 +547,7 @@ mod tests {
         };
         assert!(matches!(
             ordered.order,
-            Some(wire::ordered::Order::Freeze(wire::OrderFreeze { ref volume, ref live })) if volume == "root" && *live == next.0
+            Some(wire::ordered::Order::Freeze(wire::OrderFreeze { ref volume, ref live, .. })) if volume == "root" && *live == next.0
         ));
         saying
             .send(Ok(told(wire::told::Told::Pushed(wire::TellPushed {
@@ -556,6 +561,7 @@ mod tests {
             .send(Ok(told(wire::told::Told::Frozen(wire::TellFrozen {
                 volume: "root".into(),
                 live: next.0.clone(),
+                ..Default::default()
             }))))
             .await
             .unwrap();

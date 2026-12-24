@@ -416,6 +416,7 @@ async fn a_point_cut_by_a_restart_and_attached_again_on_a_new_store_is_served() 
     worker.order(ordered::Order::Freeze(virtax_storage::OrderFreeze {
         volume: "disk-cut".to_owned(),
         live: "disk-cut-live-2".to_owned(),
+        if_written: false,
     }));
     tokio::time::timeout(PATIENCE, async {
         loop {

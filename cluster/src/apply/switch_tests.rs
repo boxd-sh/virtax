@@ -90,6 +90,7 @@ fn moving() -> State {
         &mut state,
         change(Change::Reported(proto::Reported {
             reported: Some(Reported::Ready(proto::ReadyDisk {
+                layer: String::new(),
                 disk: String::from("d1"),
                 size: 0,
                 says: None,
@@ -688,6 +689,7 @@ fn a_block_plugged_into_a_running_machine_is_open_on_its_worker_and_moves_with_i
         &mut state,
         change(Change::Reported(proto::Reported {
             reported: Some(Reported::Ready(proto::ReadyDisk {
+                layer: String::new(),
                 disk: String::from("d2"),
                 size: 0,
                 says: None,
@@ -783,6 +785,7 @@ fn a_block_plugged_into_a_stopped_machine_opens_its_volume_nowhere() {
         &mut state,
         change(Change::Reported(proto::Reported {
             reported: Some(Reported::Ready(proto::ReadyDisk {
+                layer: String::new(),
                 disk: String::from("d2"),
                 size: 0,
                 says: None,
@@ -833,6 +836,7 @@ fn a_block_another_worker_still_has_open_is_not_plugged_until_it_lets_it_go() {
         &mut state,
         change(Change::Reported(proto::Reported {
             reported: Some(Reported::Ready(proto::ReadyDisk {
+                layer: String::new(),
                 disk: String::from("d2"),
                 size: 0,
                 says: None,
@@ -890,6 +894,7 @@ fn plugged() -> State {
         &mut state,
         change(Change::Reported(proto::Reported {
             reported: Some(Reported::Ready(proto::ReadyDisk {
+                layer: String::new(),
                 disk: String::from("d2"),
                 size: 0,
                 says: None,

@@ -805,6 +805,7 @@ async fn a_public_port_of_the_state_held_gives_the_worker_its_reply_route() {
         }),
         Change::Reported(cluster::Reported {
             reported: Some(cluster::reported::Reported::Ready(cluster::ReadyDisk {
+                layer: String::new(),
                 disk: "d1".to_owned(),
                 size: 0,
                 says: None,
@@ -920,6 +921,7 @@ async fn the_worker_reads_its_machines_through_its_calls_in_the_order_they_were_
         bench
             .propose(Change::Reported(cluster::Reported {
                 reported: Some(cluster::reported::Reported::Ready(cluster::ReadyDisk {
+                    layer: String::new(),
                     disk: disk.clone(),
                     size: 0,
                     says: None,

@@ -169,7 +169,7 @@ const READ_AHEAD: u64 = 4 << 20;
 
 /// The places of the pool a live layer's log is in, read straight from the
 /// pool and kept only for one read on: another worker is still writing them.
-struct Pooled<'a> {
+pub(super) struct Pooled<'a> {
     places: &'a BTreeMap<u32, PoolPlace>,
     segment: u64,
     /// Where the pool has the log up to: what lies before it is written and
@@ -181,7 +181,11 @@ struct Pooled<'a> {
 }
 
 impl<'a> Pooled<'a> {
-    fn new(places: &'a BTreeMap<u32, PoolPlace>, segment: u64, through: Option<u64>) -> Self {
+    pub(super) fn new(
+        places: &'a BTreeMap<u32, PoolPlace>,
+        segment: u64,
+        through: Option<u64>,
+    ) -> Self {
         Self {
             places,
             segment,
@@ -282,6 +286,21 @@ impl Engine {
             .collect();
         followed.sort();
         Ok(followed)
+    }
+
+    /// Lets go of the follow of `volume` if its frozen layers include any of
+    /// `layers`, which the record has taken out of the volume's chain: the
+    /// next follow is made from the record's chain as it is, as for any
+    /// other change of it. Whether one was let go of.
+    pub(super) fn unfollow_chain(&self, volume: &VolumeName, layers: &[LayerName]) -> bool {
+        let mut followers = self.followers();
+        let named = followers
+            .get(volume)
+            .is_some_and(|follower| follower.frozen.iter().any(|layer| layers.contains(layer)));
+        if named {
+            followers.remove(volume);
+        }
+        named
     }
 
     pub(super) fn followed_layers(&self) -> BTreeSet<LayerName> {

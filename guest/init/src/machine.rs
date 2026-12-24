@@ -421,6 +421,10 @@ pub struct Machine {
     children: Arc<Children>,
     ends: watch::Sender<u32>,
     waiting: Arc<Waiting>,
+    /// Said once a stop is asked: a machine held for its worker to hear how
+    /// its command ended is held no longer, for a person's stop is never
+    /// kept waiting by it.
+    stop_asked: watch::Sender<bool>,
 }
 
 /// Whether the machine goes off after `ending` by itself: unless init starts
@@ -798,6 +802,7 @@ impl Machine {
             children,
             ends: watch::channel(0).0,
             waiting: Waiting::new(),
+            stop_asked: watch::channel(handoff.stopping).0,
         });
         let begun = machine
             .state()
@@ -1342,17 +1347,23 @@ impl Machine {
                 }
             }
             Err(off) => {
-                let _serial = self.serial.lock().await;
-                {
+                let off_already = || {
                     let state = self.state();
-                    if state.stopping || self.children.handed() {
+                    state.stopping || self.children.handed()
+                };
+                // Only an end after which the machine goes off is held for:
+                // the worker reports that one alone. The hold is waited
+                // for before the machine's serial is taken, so a stop asked
+                // meanwhile is answered at once and ends the hold.
+                if let (Some(number), disks::Off::PowerOff) = (number, off) {
+                    if off_already() {
                         return;
                     }
-                }
-                // Only an end after which the machine goes off is held for:
-                // the worker reports that one alone.
-                if let (Some(number), disks::Off::PowerOff) = (number, off) {
                     self.hold(number).await;
+                }
+                let _serial = self.serial.lock().await;
+                if off_already() {
+                    return;
                 }
                 tracing::info!(?off, "the machine goes off");
                 let _ = self.release().await;
@@ -1365,7 +1376,12 @@ impl Machine {
     /// that asks has heard of that end, at most HOLD. A machine whose worker
     /// does not ask is not held.
     async fn hold(&self, number: u64) {
-        if self.told.held(number).await == Held::NotTaken {
+        let mut stop_asked = self.stop_asked.subscribe();
+        let held = tokio::select! {
+            held = self.told.held(number) => held,
+            _ = stop_asked.wait_for(|asked| *asked) => return,
+        };
+        if held == Held::NotTaken {
             let said = format!(
                 "the worker did not take how the command ended within {}s; the machine goes off",
                 HOLD.as_secs()
@@ -1409,6 +1425,7 @@ impl Machine {
     }
 
     async fn stop(&self, grace: f64) -> StopAnswer {
+        self.stop_asked.send_replace(true);
         let _serial = self.serial.lock().await;
         let (pid, signal) = {
             let mut state = self.state();
