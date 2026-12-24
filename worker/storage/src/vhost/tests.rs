@@ -1306,3 +1306,212 @@ fn a_vmm_gone_while_a_write_waits_in_the_disk_for_room_ends_at_once_leaving_it_u
         "the write's status is not written"
     );
 }
+
+/// A ring as [`ring_with`] sets one up, on the machine memory `file` holds,
+/// whose vmm keeps track of what is in flight as the one we ship does: the
+/// region is asked for on the device's first start and given again, with
+/// the ring's base, on every start after.
+fn tracked_ring<B: Block>(
+    block: Arc<B>,
+    file: &File,
+    mapped: Arc<super::Mapped>,
+    region: &mut Option<(vhost::vhost_user::message::VhostUserInflight, File)>,
+    base: u16,
+) -> Ring {
+    let file = file.try_clone().unwrap();
+    let mapping =
+        MmapRegion::from_file(FileOffset::new(file.try_clone().unwrap(), 0), MEMORY).unwrap();
+    let user = mapping.as_ptr() as u64;
+    let memory = GuestMemoryMmap::from_regions(vec![
+        GuestRegionMmap::new(mapping, GuestAddress(0)).unwrap(),
+    ])
+    .unwrap();
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    let watcher = watcher();
+    let serving = std::thread::spawn(move || {
+        serve(
+            theirs,
+            block,
+            id("held"),
+            1,
+            super::Around {
+                channel: &super::Channel::default(),
+                watcher: &watcher,
+                volume: "held",
+                mapped: &mapped,
+            },
+        )
+    });
+    let mut frontend = Frontend::from_stream(ours, 1);
+    frontend.set_owner().unwrap();
+    frontend.get_features().unwrap();
+    let protocol = vhost::vhost_user::VhostUserVirtioFeatures::PROTOCOL_FEATURES.bits();
+    frontend.set_features(VERSION_1 | protocol).unwrap();
+    frontend.get_protocol_features().unwrap();
+    frontend
+        .set_protocol_features(
+            VhostUserProtocolFeatures::CONFIG
+                | VhostUserProtocolFeatures::MQ
+                | VhostUserProtocolFeatures::INFLIGHT_SHMFD,
+        )
+        .unwrap();
+    if region.is_none() {
+        *region = Some(
+            frontend
+                .get_inflight_fd(&vhost::vhost_user::message::VhostUserInflight {
+                    mmap_size: 0,
+                    mmap_offset: 0,
+                    num_queues: 1,
+                    queue_size: SIZE,
+                })
+                .unwrap(),
+        );
+    }
+    let (given, inflight) = region.as_ref().unwrap();
+    frontend
+        .set_inflight_fd(given, inflight.as_raw_fd())
+        .unwrap();
+    frontend
+        .set_mem_table(&[VhostUserMemoryRegionInfo {
+            guest_phys_addr: 0,
+            memory_size: MEMORY as u64,
+            userspace_addr: user,
+            mmap_offset: 0,
+            mmap_handle: file.as_raw_fd(),
+        }])
+        .unwrap();
+    frontend.set_vring_num(0, SIZE).unwrap();
+    frontend
+        .set_vring_addr(
+            0,
+            &VringConfigData {
+                queue_max_size: SIZE,
+                queue_size: SIZE,
+                flags: 0,
+                desc_table_addr: user + TABLE,
+                used_ring_addr: user + USED,
+                avail_ring_addr: user + AVAILABLE,
+                log_addr: None,
+            },
+        )
+        .unwrap();
+    frontend.set_vring_base(0, base).unwrap();
+    let call = EventFd::new(0).unwrap();
+    let kick = EventFd::new(0).unwrap();
+    frontend.set_vring_call(0, &call).unwrap();
+    frontend.set_vring_kick(0, &kick).unwrap();
+    frontend.set_vring_enable(0, true).unwrap();
+    Ring {
+        frontend,
+        memory,
+        kick,
+        _call: call,
+        _file: file,
+        serving,
+    }
+}
+
+/// A disk whose first write waits as the engine's waits for room, until its
+/// session has ended, and is then still a while in its look before it gives
+/// up, unwritten; every write after is written. What it was asked, in order.
+#[derive(Default)]
+struct GivenUpOnce {
+    calls: AtomicUsize,
+    said: Mutex<Vec<&'static str>>,
+}
+
+impl Block for GivenUpOnce {
+    type Error = std::io::Error;
+
+    fn size(&self) -> u64 {
+        1 << 30
+    }
+
+    fn read(&self, _: u64, into: &mut [u8]) -> std::io::Result<()> {
+        into.fill(0);
+        Ok(())
+    }
+
+    fn write(&self, _: u64, _: &[u8]) -> std::io::Result<()> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) > 0 {
+            self.said.lock().unwrap().push("taken again begins");
+            std::thread::sleep(Duration::from_millis(50));
+            self.said.lock().unwrap().push("written");
+            return Ok(());
+        }
+        while !crate::engine::serving::ended() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        self.said.lock().unwrap().push("given up");
+        Err(std::io::Error::other("the session ended"))
+    }
+
+    fn write_zeroes(&self, _: u64, _: u64) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn discard(&self, _: u64, _: u64) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn flush(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A write waiting for room as its session ends is given up unanswered, and
+/// the next session over the same memory and region, begun at once, takes it
+/// again: only once the first session's write is done with the disk, so one
+/// request never has two writers, and it is written and answered once.
+#[test]
+fn a_write_given_up_at_its_session_s_end_is_taken_again_by_the_next_and_written_once() {
+    let block = Arc::new(GivenUpOnce::default());
+    let file = memfd_named(c"virtax-taken-again");
+    let landing = Arc::new(super::Landing::default());
+    let mut region = None;
+    let first = tracked_ring(
+        block.clone(),
+        &file,
+        Arc::new(super::Mapped::of_volume(Arc::clone(&landing))),
+        &mut region,
+        0,
+    );
+    std::thread::sleep(ROOM);
+    first.change(0, OUT, 8);
+    first.submit(1);
+    while block.calls.load(Ordering::SeqCst) == 0 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    let Ring {
+        frontend,
+        serving,
+        memory,
+        ..
+    } = first;
+    drop(frontend);
+    // The next session begins while the first's write is still in its look.
+    let second = tracked_ring(
+        block.clone(),
+        &file,
+        Arc::new(super::Mapped::of_volume(Arc::clone(&landing))),
+        &mut region,
+        0,
+    );
+    serving.join().unwrap().unwrap();
+    assert_eq!(
+        memory.read_obj::<u16>(GuestAddress(USED + 2)).unwrap(),
+        0,
+        "nothing is answered before the first session is done"
+    );
+    second.until_answered(1, Duration::from_secs(5));
+    std::thread::sleep(ROOM);
+    assert_eq!(second.answered(), 1, "the write is answered once");
+    assert_eq!(second.status(0), 0, "and answered done");
+    assert_eq!(
+        *block.said.lock().unwrap(),
+        ["given up", "taken again begins", "written"],
+        "the write taken again begins only once the one given up is done with the disk"
+    );
+}
