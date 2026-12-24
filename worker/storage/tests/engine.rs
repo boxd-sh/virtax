@@ -10708,3 +10708,60 @@ fn a_chain_naming_a_never_written_layer_with_no_place_does_not_open() {
     ));
     let _ = engine.stop();
 }
+
+/// Rules 10: after a restart, with its pins ordered again and nothing of them
+/// open yet, an unchain naming a pinned layer that holds something is refused
+/// with its pin kept and nothing changed; one naming the pinned empty layer
+/// opens it as its pin does, finds it empty and lets its pin go.
+#[test]
+fn after_a_restart_an_unchain_checks_a_pinned_layer_not_open_here_before_it_unpins() {
+    let place = Place::small();
+    let mut model = Model::new(16 * MIB);
+    let volume = VolumeName::from("v");
+    let source = a_chain_with_an_empty_layer(&place, &mut model);
+    let written = AnyLayer::Disk(LayerName::from("v-0"));
+    let empty = AnyLayer::Disk(LayerName::from("v-1"));
+    let pinned_whole = |place: &Place, layer: &AnyLayer| {
+        (0..600).any(|_| {
+            let told =
+                place.record.told().into_iter().any(
+                    |told| matches!(told, Told::Pinned { of, whole: true, .. } if of == *layer),
+                );
+            if !told {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            told
+        })
+    };
+    {
+        let keeper = place.worker("worker-1");
+        keeper.pin(&[written.clone(), empty.clone()]);
+        assert!(pinned_whole(&place, &written) && pinned_whole(&place, &empty));
+        let _ = keeper.stop();
+    }
+    place.record.put("v", 16 * MIB, &["v-0"], Some("v-2"), None);
+    let keeper = place.worker("worker-1");
+    keeper.pin(&[written.clone(), empty.clone()]);
+    assert!(
+        keeper.unchain(&volume, &[LayerName::from("v-0")]).is_err(),
+        "a pinned layer that holds something is not unchained"
+    );
+    assert!(keeper.is_pinned(&LayerName::from("v-0")), "its pin is kept");
+    assert!(
+        keeper.is_pinned(&LayerName::from("v-1")),
+        "nothing else changed"
+    );
+    keeper
+        .unchain(&volume, &[LayerName::from("v-1")])
+        .expect("unchain the empty one");
+    assert!(
+        !keeper.is_pinned(&LayerName::from("v-1")),
+        "the empty one is unpinned"
+    );
+    assert!(
+        keeper.is_pinned(&LayerName::from("v-0")),
+        "the other keeps its pin"
+    );
+    let _ = keeper.stop();
+    let _ = source.stop();
+}

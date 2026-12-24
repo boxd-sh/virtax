@@ -2464,12 +2464,22 @@ impl Engine {
             .filter(|layer| self.is_pinned(layer))
             .cloned()
             .collect();
+        // One not open here (after a restart, its pin kept on this disk) is
+        // opened as its pin opens it, to be known; one that does not open
+        // is not known to hold nothing, and the unchain is refused, its pin
+        // kept: the worker names here every layer its view's chains do not.
         for name in &pinned {
-            if let Some(layer) = self.known(name)
-                && (layer.phase() != Phase::Whole || !layer.holds_nothing())
-            {
+            let layer = match self.known(name) {
+                Some(layer) => layer,
+                None => self.open_pinned(name).map_err(|why| {
+                    EngineError::Invalid(format!(
+                        "pinned layer {name} does not open here ({why}): it is not known to hold nothing, so it stays pinned and volume {volume}'s chain is left as it is"
+                    ))
+                })?,
+            };
+            if layer.phase() != Phase::Whole || !layer.holds_nothing() {
                 return Err(EngineError::Invalid(format!(
-                    "pinned layer {name} is not whole and empty here ({:?}, {} extents): it is not taken out of volume {volume}'s chain",
+                    "pinned layer {name} is not whole and empty here ({:?}, {} extents): it stays pinned and volume {volume}'s chain is left as it is",
                     layer.phase(),
                     layer.extents()
                 )));
