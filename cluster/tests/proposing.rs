@@ -407,17 +407,23 @@ async fn a_control_node_started_again_answers_a_repeat_as_repeated_which_an_olde
 }
 
 /// Proposes changes on `leader` one after another until `stop` is
-/// cancelled, so that some are always on their way.
+/// cancelled, so that some are always on their way. A change refused is
+/// followed by a short wait: once the leader refuses at once, a loop that
+/// never waits would hold its thread of the runtime for ever, and with it
+/// the timers every other task of the test waits on.
 fn writing(leader: Arc<Cluster>, writer: usize, stop: CancellationToken) {
     tokio::spawn(async move {
         for n in 0.. {
             if stop.is_cancelled() {
                 return;
             }
-            let _ = tokio::select! {
-                proposed = leader.proposer().propose(network(&format!("net-{writer}-{n}"))) => proposed.ok(),
+            let proposed = tokio::select! {
+                proposed = leader.proposer().propose(network(&format!("net-{writer}-{n}"))) => proposed,
                 () = stop.cancelled() => return,
             };
+            if proposed.is_err() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
         }
     });
 }
