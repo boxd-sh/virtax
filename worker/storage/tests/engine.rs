@@ -10854,3 +10854,168 @@ fn a_write_waiting_behind_the_bound_whose_session_ends_is_not_written() {
     drop(disk);
     let _ = engine.stop();
 }
+
+/// A stop that waits for less than a thread takes leaves it to a later one:
+/// a stop after it waits for that thread too, and says every thread ended
+/// only once it has, never while it still writes.
+#[test]
+fn a_stop_after_one_that_left_a_thread_waits_for_it_and_says_so_only_once_it_ended() {
+    let place = Place::small();
+    place
+        .record
+        .put("v", 8 * MIB, &[], Some("v-0"), Some("worker-0"));
+    let gated = Arc::new(WritesHeld::new(place.base()));
+    let engine = place.worker_on("worker-0", Arc::clone(&gated) as Arc<dyn PoolIo>);
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    let mut model = Model::new(8 * MIB);
+    scribble(&mut model, &disk, 81, 12);
+    disk.flush().expect("a flush");
+    drop(disk);
+    let since = Instant::now();
+    while gated.holds() == 0 {
+        assert!(
+            since.elapsed() < Duration::from_secs(30),
+            "the push waits on the pool"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !engine.stop_within(Duration::ZERO),
+        "the push waits on the pool: it has not ended"
+    );
+    assert!(
+        !engine.stop_within(Duration::from_millis(200)),
+        "a stop after it waits for the push too, which has not ended"
+    );
+    gated.fail();
+    assert!(engine.stop(), "the push ended once the pool answered");
+}
+
+/// A storage server's engine halted at once and joined, started again over
+/// the same disk, written on and frozen: the layer reads as written on its
+/// writer and on another worker. A halt leaves its threads to the stop after
+/// it, which waits for them, so no two engines ever write the disk at once.
+#[test]
+fn a_disk_halted_joined_and_started_again_reads_as_written_everywhere() {
+    for round in [7u64, 15, 7, 15] {
+        let place = Place::small();
+        let size = 32 * MIB;
+        let volume = VolumeName::from("v");
+        place
+            .record
+            .put("v", size, &[], Some("v-0"), Some("worker-0"));
+        let mut model = Model::new(size);
+        {
+            let engine = place.worker("worker-0");
+            let disk = engine.warm(&volume).expect("warm");
+            scribble(&mut model, &disk, 1000 + round, 100);
+            disk.flush().expect("a flush");
+            let _ = engine.stop_within(Duration::ZERO);
+            drop(disk);
+            assert!(engine.stop(), "every thread of the halted engine ended");
+        }
+        let engine = place.worker("worker-0");
+        let disk = engine.warm(&volume).expect("warm again");
+        scribble(&mut model, &disk, 2000 + round, 100);
+        disk.flush().expect("a flush");
+        engine
+            .freeze(&volume, LayerName::from("v-1"))
+            .expect("a freeze");
+        place
+            .record
+            .put("v", size, &["v-0"], Some("v-1"), Some("worker-0"));
+        let since = Instant::now();
+        while !place.record.whole(&AnyLayer::Disk(LayerName::from("v-0"))) {
+            assert!(
+                since.elapsed() < Duration::from_secs(60),
+                "v-0 is told whole"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        model.check(&disk);
+        drop(disk);
+        let _ = engine.stop();
+        place
+            .record
+            .put("elsewhere", size, &["v-0"], Some("e-0"), Some("worker-1"));
+        let other = place.worker("worker-1");
+        model.check(&other.warm(&VolumeName::from("elsewhere")).expect("warm"));
+        let _ = other.stop();
+    }
+}
+
+/// An engine let go of after a stop that gave up on a thread held in the
+/// pool goes at once: its drop joins what has ended and does not wait the
+/// stop's bound again.
+#[test]
+fn an_engine_let_go_of_after_a_stop_that_gave_up_goes_at_once() {
+    let place = Place::small();
+    place
+        .record
+        .put("v", 8 * MIB, &[], Some("v-0"), Some("worker-0"));
+    let gated = Arc::new(WritesHeld::new(place.base()));
+    let engine = place.worker_on("worker-0", Arc::clone(&gated) as Arc<dyn PoolIo>);
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    let mut model = Model::new(8 * MIB);
+    scribble(&mut model, &disk, 83, 12);
+    disk.flush().expect("a flush");
+    drop(disk);
+    let since = Instant::now();
+    while gated.holds() == 0 {
+        assert!(
+            since.elapsed() < Duration::from_secs(30),
+            "the push waits on the pool"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !engine.stop_within(Duration::from_millis(200)),
+        "the push waits on the pool: it has not ended"
+    );
+    let since = Instant::now();
+    drop(engine);
+    let took = since.elapsed();
+    gated.fail();
+    assert!(
+        took < Duration::from_secs(1),
+        "the engine went at once, not after the stop's bound again: {took:?}"
+    );
+}
+
+/// Two stops at once: the second waits its turn, and says every thread
+/// ended only if the one the first gave up on has, never while it works on.
+#[test]
+fn a_second_stop_at_once_says_no_thread_ended_while_the_first_waits_for_one() {
+    let place = Place::small();
+    place
+        .record
+        .put("v", 8 * MIB, &[], Some("v-0"), Some("worker-0"));
+    let gated = Arc::new(WritesHeld::new(place.base()));
+    let engine = place.worker_on("worker-0", Arc::clone(&gated) as Arc<dyn PoolIo>);
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    let mut model = Model::new(8 * MIB);
+    scribble(&mut model, &disk, 85, 12);
+    disk.flush().expect("a flush");
+    drop(disk);
+    let since = Instant::now();
+    while gated.holds() == 0 {
+        assert!(
+            since.elapsed() < Duration::from_secs(30),
+            "the push waits on the pool"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let first = {
+        let engine = Arc::clone(&engine);
+        thread::spawn(move || engine.stop_within(Duration::from_millis(500)))
+    };
+    thread::sleep(Duration::from_millis(100));
+    let second = engine.stop_within(Duration::ZERO);
+    assert!(
+        !first.join().expect("the first stop"),
+        "the push has not ended"
+    );
+    assert!(!second, "the second stop: the push has not ended");
+    gated.fail();
+    assert!(engine.stop(), "the push ended once the pool answered");
+}

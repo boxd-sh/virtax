@@ -267,8 +267,8 @@ struct Watching {
 
 impl Watching {
     /// Ends the watch; whether, if it stopped the engine, every thread of it
-    /// ended then (a stop takes the threads it waits for, so the stop after
-    /// it would find none left to say so of).
+    /// ended then (the stop after it waits again for any it left, and says
+    /// so of them too).
     fn done(self) -> bool {
         self.done.store(true, std::sync::atomic::Ordering::Release);
         self.thread
