@@ -715,6 +715,11 @@ impl Built {
         let host = arch::Host::new(&kvm)?;
         let shown = arch::shown_here(&kvm, room.cpus)?;
         let vm = Arc::new(kvm.create_vm().context("cannot create a virtual machine")?);
+        if !arch::aborts_to_vmm(&vm) && cfg!(target_arch = "aarch64") {
+            tracing::debug!(
+                "this host's KVM gives no aborts without a syndrome: cache maintenance on the assets ends the machine"
+            );
+        }
         let irqchip = arch::create(&vm, fittings.interrupt_controller, room.cpus)?;
         let early = match arch::PROCESSORS_FIRST {
             true => Some(processors(&vm, &irqchip, room.cpus)?),
@@ -736,12 +741,14 @@ impl Built {
         memory::register(&vm, &guest)?;
         steps.mark("memory");
         let routes = Arc::new(Routes::new(vm.clone(), irqchip.messages())?);
+        let mut readonly = Vec::new();
         let assets = match assets {
             Some(mapping) => {
                 let at = arch::assets(size, room);
                 let slot = u32::try_from(guest.iter().count())?;
                 let bytes = mapping.bytes();
                 let shown = memory::show_readonly(&vm, slot, mapping, at)?;
+                readonly.push(at..at + bytes);
                 Some((shown, virtio::pmem::Pmem::new(at, bytes)))
             }
             None => None,
@@ -886,6 +893,7 @@ impl Built {
             ports,
             memory: mmio,
             psci: arch::Psci::new(&vm, room.cpus, presence.clone())?,
+            readonly,
         });
 
         steps.mark("devices");
@@ -1044,12 +1052,19 @@ impl Built {
                 .context("cannot tell the machine it was carried on")?;
         }
         if how != How::Booted {
-            let changed: Vec<usize> = lock(&root)
+            let mut changed: Vec<usize> = lock(&root)
                 .stale()
                 .into_iter()
                 .filter(|(_, label)| label.kind == saved::Kind::Block)
                 .map(|(slot, _)| slot)
                 .collect();
+            // A state that still asked for less memory than it has is asked
+            // for what it has: its guest, which read the lower ask, is told.
+            if memory.as_ref().is_some_and(|plugged| plugged.take_raised())
+                && let Some(slot) = lock(&root).slot_of(saved::Kind::Memory, MEMORY)
+            {
+                changed.push(slot);
+            }
             if !changed.is_empty() {
                 let root = root.clone();
                 std::thread::Builder::new()
@@ -1312,14 +1327,25 @@ impl Vm {
     pub fn resize_memory(&self, memory: u64) -> Result<(), Unresizable> {
         let plugged = self.memory.as_ref().ok_or(Unresizable::NoRoom)?;
         plugged.request((memory.saturating_sub(self.size) / BLOCK * BLOCK).min(plugged.size()));
-        {
-            let mut root = lock(&self.root);
-            if let Some(slot) = root.slot_of(saved::Kind::Memory, MEMORY) {
-                root.config_changed(slot);
-            }
-        }
+        self.memory_config_changed();
         plugged.settle(EJECT_PATIENCE);
+        if plugged.keep_what_is_plugged() {
+            tracing::info!(
+                asked = memory,
+                has = self.size + plugged.plugged(),
+                "the machine's guest did not give up all the memory asked within the wait: it keeps what it holds"
+            );
+            self.memory_config_changed();
+        }
         Ok(())
+    }
+
+    /// Tells the machine that its memory device's sizes changed.
+    fn memory_config_changed(&self) {
+        let mut root = lock(&self.root);
+        if let Some(slot) = root.slot_of(saved::Kind::Memory, MEMORY) {
+            root.config_changed(slot);
+        }
     }
 
     pub fn plug_block(

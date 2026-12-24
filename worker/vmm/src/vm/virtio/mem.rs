@@ -186,6 +186,10 @@ pub struct Plugged {
     blocks: Mutex<Blocks>,
     changed: Condvar,
     told: tokio::sync::watch::Sender<u64>,
+    /// Whether the state restored asked for less than it had plugged, and
+    /// was raised to it: the guest, which read the lower ask before, is to
+    /// be told its configuration changed.
+    raised: std::sync::atomic::AtomicBool,
 }
 
 impl Plugged {
@@ -201,6 +205,7 @@ impl Plugged {
             }),
             changed: Condvar::new(),
             told,
+            raised: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -214,6 +219,19 @@ impl Plugged {
 
     pub fn request(&self, size: u64) {
         lock(&self.blocks).requested = size;
+    }
+
+    /// Asks no longer for less than the machine has plugged: a shrink its
+    /// guest did not follow within the wait is not pressed on the guest
+    /// after the answer. Whether it was one.
+    pub fn keep_what_is_plugged(&self) -> bool {
+        let mut blocks = lock(&self.blocks);
+        let plugged = blocks.plugged_size();
+        let pressed = blocks.requested < plugged;
+        if pressed {
+            blocks.requested = plugged;
+        }
+        pressed
     }
 
     pub fn settle(&self, patience: Duration) -> u64 {
@@ -272,8 +290,20 @@ impl Plugged {
         for (index, plugged) in blocks.plugged.iter_mut().enumerate() {
             *plugged = saved.blocks[index / 8] & (1 << (index % 8)) != 0;
         }
-        blocks.requested = saved.requested.min(blocks.size());
+        // Never less than the state has plugged: a shrink its guest had not
+        // followed when it was saved is not pressed on it again.
+        let asked = saved.requested.min(blocks.size());
+        blocks.requested = asked.max(blocks.plugged_size());
+        self.raised.store(
+            asked < blocks.requested,
+            std::sync::atomic::Ordering::Release,
+        );
         Ok(())
+    }
+
+    /// Whether the state restored was raised to what it has plugged, once.
+    pub fn take_raised(&self) -> bool {
+        self.raised.swap(false, std::sync::atomic::Ordering::AcqRel)
     }
 }
 
@@ -600,5 +630,95 @@ mod tests {
         assert_eq!(field(24), 3 * BLOCK);
         assert_eq!(field(40), BLOCK);
         assert_eq!(field(48), 3 * BLOCK);
+    }
+
+    fn plugged(count: usize) -> Plugged {
+        let file = Arc::new(crate::vm::memory::plain(count as u64 * BLOCK).unwrap());
+        let (told, _) = tokio::sync::watch::channel(0);
+        Plugged::new(
+            Region {
+                at: 4 << 30,
+                size: count as u64 * BLOCK,
+                file: file.clone(),
+                offset: 0,
+                giver: Arc::new(crate::vm::memory::Giver::Punch(file)),
+            },
+            told,
+        )
+    }
+
+    fn requested(plugged: &Plugged) -> u64 {
+        lock(&plugged.blocks).requested
+    }
+
+    #[test]
+    fn a_shrink_the_guest_follows_only_in_part_asks_for_what_is_plugged_after_the_wait() {
+        let at = 4 << 30;
+        let plugged = plugged(4);
+        plugged.request(4 * BLOCK);
+        assert_eq!(
+            plugged.answer(Request::Plug { at, blocks: 4 }),
+            Response::Ack
+        );
+        plugged.request(BLOCK);
+        assert_eq!(
+            plugged.answer(Request::Unplug { at, blocks: 1 }),
+            Response::Ack,
+            "the guest gives up one block of the three asked"
+        );
+        assert_eq!(plugged.settle(Duration::ZERO), 3 * BLOCK);
+        assert!(plugged.keep_what_is_plugged(), "a shrink not followed");
+        assert_eq!(
+            requested(&plugged),
+            3 * BLOCK,
+            "the guest is not pressed for the rest"
+        );
+        assert_eq!(
+            plugged.answer(Request::Plug { at, blocks: 1 }),
+            Response::Nack,
+            "and is given no more than it has"
+        );
+    }
+
+    #[test]
+    fn a_shrink_the_guest_follows_whole_is_left_as_asked() {
+        let at = 4 << 30;
+        let plugged = plugged(4);
+        plugged.request(4 * BLOCK);
+        plugged.answer(Request::Plug { at, blocks: 4 });
+        plugged.request(2 * BLOCK);
+        plugged.answer(Request::Unplug { at, blocks: 2 });
+        assert_eq!(plugged.settle(Duration::ZERO), 2 * BLOCK);
+        assert!(!plugged.keep_what_is_plugged());
+        assert_eq!(requested(&plugged), 2 * BLOCK);
+    }
+
+    #[test]
+    fn a_state_is_never_carried_on_asking_for_less_than_it_has_plugged() {
+        let at = 4 << 30;
+        let saved_while = |requested_then: u64, plugged_then: u64| {
+            let before = plugged(4);
+            before.request(plugged_then);
+            before.answer(Request::Plug {
+                at,
+                blocks: plugged_then / BLOCK,
+            });
+            before.request(requested_then);
+            let mut saved = before.save();
+            saved.requested = requested_then;
+            let after = plugged(4);
+            after.restore(&saved).unwrap();
+            (after.plugged(), requested(&after), after.take_raised())
+        };
+        assert_eq!(
+            saved_while(0, 3 * BLOCK),
+            (3 * BLOCK, 3 * BLOCK, true),
+            "saved while a shrink its guest had not followed was asked, as a build before saved it"
+        );
+        assert_eq!(
+            saved_while(4 * BLOCK, 2 * BLOCK),
+            (2 * BLOCK, 4 * BLOCK, false),
+            "saved while growing: it goes on growing"
+        );
     }
 }

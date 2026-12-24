@@ -26,6 +26,7 @@ mod arrived;
 mod back;
 mod behind;
 mod ended;
+mod ended_starting;
 mod ended_states;
 mod fabric;
 
@@ -937,6 +938,10 @@ impl Memory for FakeMemory {
 #[derive(Default)]
 struct Held {
     holding: Option<(machine::Machine, i32)>,
+    /// The memory the machine's guest keeps however little is asked, as a
+    /// guest that holds what it would give up: a resize to less answers with
+    /// no less than this of what it had.
+    keeps_memory: Option<u64>,
     taken_with_state: bool,
     taken_state: Option<Vec<u8>>,
     did: Vec<Did>,
@@ -972,6 +977,8 @@ struct Held {
     refuses_freeing: bool,
     /// How many times it was ordered to pause its machine.
     pauses: usize,
+    /// Why its machine's last run ended by a fault, as it says.
+    why_ended: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1147,6 +1154,9 @@ impl States {
 struct StartsOf {
     refusing: std::sync::atomic::AtomicBool,
     refusing_resume: std::sync::atomic::AtomicBool,
+    /// The vmms' machines end as they start, before they run, with this
+    /// reason, none as a vmm of an older build gives.
+    ending: Mutex<Option<Option<String>>>,
     asked: std::sync::atomic::AtomicUsize,
     /// The vmms are of a build that cannot be built ahead for a machine.
     old: std::sync::atomic::AtomicBool,
@@ -1197,6 +1207,7 @@ impl FakeVmm {
             prepared: held.prepared.is_some()
                 && held.restored.is_none()
                 && !self.9.load(std::sync::atomic::Ordering::SeqCst),
+            why_ended: held.why_ended.clone(),
         }))
     }
 
@@ -1472,6 +1483,14 @@ impl Vmm for FakeVmm {
                 "the state cannot be read: it is not a state a vmm saved",
             ));
         }
+        let ending = self.6.ending.lock().unwrap().clone();
+        if let Some(why_ended) = ending {
+            let mut held = self.0.lock().unwrap();
+            held.boots += 1;
+            held.why_ended = why_ended;
+            drop(held);
+            return self.to(machine::Phase::Stopped);
+        }
         match request.into_inner().paused {
             Some(true) => self.to(machine::Phase::Paused),
             Some(false) | None => {
@@ -1689,6 +1708,7 @@ impl Vmm for FakeVmm {
     ) -> Result<Response<vmm::Busy>, Status> {
         {
             let mut held = self.0.lock().unwrap();
+            let keeps = held.keeps_memory;
             let (machine, phase) = held
                 .holding
                 .as_mut()
@@ -1705,8 +1725,12 @@ impl Vmm for FakeVmm {
                     "over what the machine can reach",
                 ));
             }
+            let had = machine.memory;
             machine.cpus = cpus;
-            machine.memory = memory;
+            machine.memory = match keeps {
+                Some(keeps) => memory.max(keeps.min(had)),
+                None => memory,
+            };
             held.did.push(Did::Resized { cpus, memory });
         }
         self.busy()
@@ -7287,6 +7311,8 @@ async fn a_layer_of_memory_held_already_from_an_earlier_try_is_brought_again_who
         slowed: None,
         stalls: 0,
         fresh: 0,
+        why_ended: None,
+        ended: None,
     };
     hand.bring(None, std::slice::from_ref(&layer))
         .await
