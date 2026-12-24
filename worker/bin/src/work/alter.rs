@@ -650,6 +650,7 @@ mod moving_tests {
             moving: None,
             gently: None,
             held_still_at_most: None,
+            ended: None,
             arriving: None,
             begin: None,
         };
