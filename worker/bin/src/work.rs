@@ -11575,6 +11575,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         left += more;
                         if passes {
                             tracing::info!(%id, %to, round, left_bytes = left, written_bytes = more, "what the machine wrote while its switch was made ready passes the rounds' rule: one more round");
+                            switching = None;
                             before = Some(left);
                             round += 1;
                             continue;
