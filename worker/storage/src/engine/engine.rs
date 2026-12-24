@@ -870,6 +870,26 @@ impl Engine {
             chain.frozen.push(live.clone());
             chain.live = Some(fresh);
         }
+        // A disk this storage server had open goes on at the layer it was
+        // writing when it stopped. A capture, or a copy, accepted while it
+        // was away froze that layer in the record and named the next: each
+        // such step is taken here only as it is ordered, while the machine is
+        // held still, so what was written up to its hold is in the layer it
+        // freezes, and no layer the record names is left unmade.
+        let opened_here_before = record.open.as_ref() == Some(&self.shared.pools.node)
+            && record.left.is_none()
+            && !made_here;
+        if opened_here_before && let Some(at) = self.was_writing(&chain, &segments)? {
+            let named: Vec<LayerName> = chain.frozen[at + 1..]
+                .iter()
+                .chain(chain.live.iter())
+                .cloned()
+                .collect();
+            let writing = chain.frozen[at].clone();
+            tracing::warn!(%volume, layer = %writing, steps = ?named, "this storage server was writing a layer the cluster's record has frozen since: it goes on with it, and takes each step the record names as it is ordered");
+            chain.frozen.truncate(at);
+            chain.live = Some(writing);
+        }
         let mut frozen = Vec::with_capacity(chain.frozen.len());
         for together in chain.frozen.chunks(READ_AHEAD) {
             let mut read = self.read_ahead_of_opening(together, &segments);
@@ -2586,6 +2606,138 @@ impl Engine {
         Ok(layer)
     }
 
+    /// Whether layer `missing` of `record`'s chain was named and never made
+    /// by any storage server: the volume is open here, not left; neither it
+    /// nor any layer the chain names after it has anything here or any place
+    /// in the pool, granted, held or sealed. While the volume was open here
+    /// only this server could have begun one, and it would have made it here
+    /// for good (its dir is synced before its freeze is told). A layer that
+    /// is only not whole yet (a push under way, one another worker still
+    /// makes, a place granted whose header is not written) has a place, and
+    /// is not this.
+    fn never_made(
+        &self,
+        record: &super::cluster::Volume,
+        segments: &[Segment],
+        missing: &LayerName,
+    ) -> bool {
+        if record.open.as_ref() != Some(&self.shared.pools.node) || record.left.is_some() {
+            return false;
+        }
+        let chain: Vec<&LayerName> = record
+            .chain
+            .frozen
+            .iter()
+            .chain(record.chain.live.iter())
+            .collect();
+        let Some(at) = chain.iter().position(|layer| *layer == missing) else {
+            return false;
+        };
+        let root = &self.shared.layers_root;
+        chain[at..].iter().all(|layer| {
+            let any = AnyLayer::Disk((*layer).clone());
+            !LayerStore::exists(root, layer.as_str())
+                && !segments.iter().any(|segment| segment.layer() == Some(&any))
+        })
+    }
+
+    /// Lets `volume` go as it is, its chain naming `missing`, a layer no
+    /// storage server made (see [`Self::never_made`]): the layer below it
+    /// that this server wrote, if it has one (a log of its own here, or
+    /// places the pool holds for it by this worker), is made whole from what
+    /// it wrote, in its copy or in the pool; the layers below that are not
+    /// read; and the volume is told dropped.
+    fn drop_as_it_is(
+        &self,
+        volume: &VolumeName,
+        record: &super::cluster::Volume,
+        segments: &[Segment],
+        missing: &LayerName,
+    ) -> Result<(), EngineError> {
+        let root = &self.shared.layers_root;
+        let here = &self.shared.pools.node;
+        let below = record
+            .chain
+            .frozen
+            .iter()
+            .take_while(|layer| *layer != missing);
+        let mut own = None;
+        for layer in below.collect::<Vec<_>>().into_iter().rev() {
+            let any = AnyLayer::Disk(layer.clone());
+            let held_here = segments.iter().any(|segment| {
+                matches!(&segment.usage, Use::Held { by, layer: held } if by == here && *held == any)
+            });
+            let written_here = matches!(
+                LayerStore::own_log_from(root, layer.as_str()),
+                Some(Some(_))
+            );
+            let anything = LayerStore::exists(root, layer.as_str())
+                || segments.iter().any(|segment| segment.layer() == Some(&any));
+            if held_here || written_here {
+                own = Some(layer.clone());
+                break;
+            }
+            if anything {
+                break;
+            }
+        }
+        tracing::warn!(%volume, layer = %missing, own = ?own, "a volume whose chain names a layer no storage server made is let go as it is: what this server wrote of it is made whole, and the layer nobody made is not asked for; the disk opens nowhere until that layer is recorded empty: `virtax-control layers --not-whole` lists it, and `virtax-control empty` records it whole once no worker holds the disk");
+        if let Some(own) = own {
+            let layer = self.frozen_layer(&own, segments, None)?;
+            self.give_up_unused(&[layer])?;
+        }
+        self.tell_dropped(volume)?;
+        self.shared.may_drop();
+        Ok(())
+    }
+
+    /// Which of `chain`'s frozen layers this storage server was writing as
+    /// the volume's live layer when it stopped, when the record has frozen it
+    /// since: the last layer of the chain that this worker keeps a log of
+    /// its own of, if that one is a frozen layer of the record, was never
+    /// frozen here (no `frozen` record: this server never told Frozen of
+    /// it), is not whole in the pool, and every segment of its log from where
+    /// this worker began writing it was written here. A layer after it was
+    /// only named: nothing was ever written to it. Only this worker's own
+    /// disk says which, and the pool is asked only of a layer it wrote.
+    fn was_writing(
+        &self,
+        chain: &super::cluster::Chain,
+        segments: &[Segment],
+    ) -> Result<Option<usize>, EngineError> {
+        let root = &self.shared.layers_root;
+        if let Some(live) = &chain.live
+            && LayerStore::exists(root, live.as_str())
+        {
+            return Ok(None);
+        }
+        for (at, name) in chain.frozen.iter().enumerate().rev() {
+            let from = match LayerStore::own_log_from(root, name.as_str()) {
+                None => continue,
+                Some(None) => return Ok(None),
+                Some(Some(from)) => from,
+            };
+            let dir = LayerStore::dir_of(root, name.as_str());
+            if super::layer::recorded_frozen_at(&dir, name.as_str()).is_some() {
+                return Ok(None);
+            }
+            let any = AnyLayer::Disk(name.clone());
+            let found = self.shared.find_all(&any, segments)?;
+            // What lies before `from` is a take-over's source's; from there on
+            // a segment written by another worker means this copy is not the
+            // last of the layer (one that came back after a give-up, as a
+            // removal a power loss undid).
+            let here = self.shared.pools.node.as_str();
+            let first = u32::try_from(from / self.shared.segment).unwrap_or(u32::MAX);
+            let ours = found
+                .log_writers
+                .range(first..)
+                .all(|(_, by)| by.as_str() == here);
+            return Ok((found.map.is_empty() && ours).then_some(at));
+        }
+        Ok(None)
+    }
+
     /// Whether layer `name`, which the volume's record has live, is whole in
     /// the pool from a map this worker wrote: this worker froze it, and the
     /// cluster did not hear so.
@@ -3057,7 +3209,21 @@ impl Engine {
                 self.tell_dropped(volume)?;
                 return Ok(());
             }
-            self.warm(volume)?;
+            match self.warm(volume) {
+                Ok(_) => {}
+                // A layer the record named that no storage server ever made
+                // keeps the disk from opening: it is let go as it is, with
+                // what this server wrote of it made whole, and the layer
+                // nobody made is not asked for (an operator may record it
+                // empty). Anything else that keeps it from opening is refused
+                // as before.
+                Err(EngineError::NotWhole(AnyLayer::Disk(missing)))
+                    if self.never_made(&record, &segments, &missing) =>
+                {
+                    return self.drop_as_it_is(volume, &record, &segments, &missing);
+                }
+                Err(error) => return Err(error),
+            }
         }
         if self
             .disk(volume)
@@ -3707,8 +3873,15 @@ fn remove_layer_dir(layer: &Layer) -> Result<(), EngineError> {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        // A thread left running is said by `Shared::join`, by name.
-        let _ = self.stop();
+        // After a stop, what it left is joined if it has ended and never
+        // waited for again: that stop's wait was the one it is owed. A
+        // thread left running is said by `Shared::join`, by name.
+        let within = if self.shared.is_stopped() {
+            Duration::ZERO
+        } else {
+            STOP_WAITS_MOST
+        };
+        let _ = self.stop_within(within);
     }
 }
 

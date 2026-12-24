@@ -8,7 +8,7 @@ use virtax_network_maps::{self as maps, Address, MOST_BLOCKS, names};
 
 use super::{
     GATEWAY, TcpSeen, attached, carries, isolated, kernel_name, programs, read, receive, routes,
-    tap, tcp_answer, tcp_frame, udp_frame,
+    tap, tcp_answer, tcp_frame, udp_frame, up_with_its_queue,
 };
 use crate::netlink::{Change, Netlink};
 use crate::network::{EDGES, edge_pin, table};
@@ -549,7 +549,7 @@ fn the_edge_on_two_cards_carries_a_public_port_from_either_and_leaves_every_othe
         netlink
             .add_route(index, CALLER, PUBLIC)
             .expect("a way back to the caller");
-        carries(&mut netlink, &name);
+        up_with_its_queue(&mut netlink, &name);
         netlink
             .set(
                 first_index,
@@ -559,7 +559,7 @@ fn the_edge_on_two_cards_carries_a_public_port_from_either_and_leaves_every_othe
         netlink
             .set(first_index, Change::Up)
             .expect("the first card up");
-        carries(&mut netlink, &first);
+        up_with_its_queue(&mut netlink, &first);
 
         let mut settings = with_edge(settings, first.as_str().parse().expect("a device name"));
         settings.edges.push(Edge {
@@ -574,6 +574,10 @@ fn the_edge_on_two_cards_carries_a_public_port_from_either_and_leaves_every_othe
         given.public = vec![public(7777, Transport::Udp, target(MACHINE, 9999), None)];
         network.apply(&given).expect("apply");
         let queue = system::queue(&machine).expect("a queue of the tap, as a vmm opens it");
+        // Its queue opened once it was up, the tap's own queues start when
+        // the kernel's link-watch takes the carrier: waited for, as long as
+        // that may take beside other tests.
+        carries(&mut network.netlink, &machine);
         for index in [first_index, index] {
             assert_eq!(
                 attached(index, TcAttachType::Ingress),
