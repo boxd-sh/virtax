@@ -819,6 +819,7 @@ fn lone_machine(state: &mut State, id: &str, point: Option<&str>) {
             moving: None,
             gently: None,
             held_still_at_most: None,
+            ended: None,
             arriving: None,
         },
     );
@@ -888,6 +889,7 @@ fn the_same_begin_encoded_in_another_order_is_the_same_thing_asked() {
         moving: None,
         gently: None,
         held_still_at_most: None,
+        ended: None,
         arriving: None,
     };
     assert_eq!(

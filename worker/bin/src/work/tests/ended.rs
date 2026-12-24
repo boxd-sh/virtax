@@ -1,0 +1,300 @@
+//! How an oci machine's command ended: its worker asks its init, reports
+//! the end after which the machine goes off, and nothing else.
+
+use std::sync::LazyLock;
+
+use super::*;
+
+/// The ends the stand-in init of each machine has, and how often it was
+/// asked: a machine with none listed has an init that does not know the
+/// question.
+static ENDS: LazyLock<Mutex<BTreeMap<String, Vec<init::End>>>> = LazyLock::new(Mutex::default);
+static ASKED: LazyLock<Mutex<BTreeMap<String, Vec<u64>>>> = LazyLock::new(Mutex::default);
+
+pub(super) fn ends(machine: &str) -> Option<Vec<init::End>> {
+    ENDS.lock().unwrap().get(machine).cloned()
+}
+
+pub(super) fn asked(machine: &str, after: u64) {
+    ASKED
+        .lock()
+        .unwrap()
+        .entry(machine.to_owned())
+        .or_default()
+        .push(after);
+}
+
+fn asks(machine: &str) -> Vec<u64> {
+    ASKED
+        .lock()
+        .unwrap()
+        .get(machine)
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn has(machine: &str, ends: Vec<init::End>) {
+    ENDS.lock().unwrap().insert(machine.to_owned(), ends);
+}
+
+fn end(number: u64, code: i32, goes_off: bool) -> init::End {
+    init::End {
+        number,
+        how: Some(init::end::How::Code(code)),
+        goes_off,
+    }
+}
+
+/// Makes oci machine `machine` and waits until it runs.
+async fn running(bench: &Bench, machine: &str, address: &str) {
+    let volume = format!("{machine}.root");
+    want(
+        &bench.local,
+        Want::Volume {
+            volume: volume.as_str().into(),
+            size: 64 * MIB,
+            over: Vec::new(),
+        },
+    )
+    .await;
+    want(
+        &bench.local,
+        Want::Create {
+            machine: machine.into(),
+            shape: Shape {
+                cpus: 1,
+                memory: 64 * MIB,
+                boot: "root".into(),
+                nets: eth0(address),
+            },
+            boot: Boot::Kernel {
+                kernel: "/kernel".into(),
+                command_line: String::new(),
+                assets: None,
+            },
+            disks: vec![Disk {
+                name: "root".into(),
+                volume: volume.as_str().into(),
+            }],
+            begin: Some(begin_of(machine, &[])),
+        },
+    )
+    .await;
+    want(&bench.local, phase_of(machine, Phase::Running)).await;
+}
+
+fn machine_of(bench: &Bench, machine: &str) -> Machine {
+    bench.local.state().machines[&MachineId::from(machine)].clone()
+}
+
+/// Waits until `done` holds of `machine` in the record, or `within`.
+async fn until(
+    bench: &Bench,
+    machine: &str,
+    within: Duration,
+    done: impl Fn(&Machine) -> bool,
+) -> bool {
+    tokio::time::timeout(within, async {
+        while !done(&machine_of(bench, machine)) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+/// The end after which the machine goes off is reported, with how it ended,
+/// and the cluster wants the machine stopped.
+#[tokio::test]
+async fn the_end_after_which_the_machine_goes_off_is_reported() {
+    let bench = Bench::new().await;
+    has("m-end", Vec::new());
+    running(&bench, "m-end", "10.64.0.3").await;
+    has("m-end", vec![end(1, 3, true)]);
+    assert!(
+        until(&bench, "m-end", Duration::from_secs(15), |found| found
+            .ended
+            == Some(crate::state::Ended::Code(3)))
+        .await,
+        "the end is in the record: {:?}",
+        machine_of(&bench, "m-end").ended
+    );
+    assert_eq!(machine_of(&bench, "m-end").wanted, Phase::Stopped);
+    assert!(
+        asks("m-end").contains(&1),
+        "the end answered is heard: asked past it ({:?})",
+        asks("m-end")
+    );
+    bench.end().await;
+}
+
+/// An end after which init starts the command again is not reported, and
+/// the machine runs on.
+#[tokio::test]
+async fn an_end_after_which_the_command_is_started_again_is_not_reported() {
+    let bench = Bench::new().await;
+    has("m-again", vec![end(1, 1, false), end(2, 1, false)]);
+    running(&bench, "m-again", "10.64.0.4").await;
+    assert!(
+        until(&bench, "m-again", Duration::from_secs(15), |_| asks(
+            "m-again"
+        )
+        .contains(&2))
+        .await,
+        "both ends are asked past: {:?}",
+        asks("m-again")
+    );
+    let found = machine_of(&bench, "m-again");
+    assert_eq!(found.ended, None);
+    assert_eq!(found.wanted, Phase::Running);
+    bench.end().await;
+}
+
+/// A machine a person stopped shows no end, whatever its init says while it
+/// stops: its init is asked to stop it gently, and the command's end comes
+/// back while the vmm still runs.
+#[tokio::test]
+async fn a_machine_stopped_by_a_person_shows_no_end() {
+    let bench = Bench::new().await;
+    has("m-stop", Vec::new());
+    running(&bench, "m-stop", "10.64.0.5").await;
+    assert!(
+        until(&bench, "m-stop", Duration::from_secs(15), |_| !asks(
+            "m-stop"
+        )
+        .is_empty())
+        .await,
+        "its init is asked"
+    );
+    *bench.processes.stop_takes.lock().unwrap() = Duration::from_secs(2);
+    bench
+        .local
+        .change(|state| {
+            if let Some(found) = state.machines.get_mut(&MachineId::from("m-stop")) {
+                found.wanted = Phase::Stopped;
+                found.gently = Some(Duration::from_secs(10));
+            }
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while bench.processes.stops.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("its init is asked to stop it");
+    has("m-stop", vec![end(1, 143, true)]);
+    want(&bench.local, phase_of("m-stop", Phase::Stopped)).await;
+    assert!(
+        asks("m-stop").len() >= 2,
+        "its init was asked while it stopped: {:?}",
+        asks("m-stop")
+    );
+    assert_eq!(machine_of(&bench, "m-stop").ended, None);
+    bench.end().await;
+}
+
+/// An end the record already has is not reported again, as a worker asking
+/// from the beginning hears it once more: the machine runs on.
+#[tokio::test]
+async fn an_end_the_record_has_is_not_reported_again() {
+    let bench = Bench::new().await;
+    has("m-had", Vec::new());
+    running(&bench, "m-had", "10.64.0.6").await;
+    bench
+        .local
+        .change(|state| {
+            if let Some(found) = state.machines.get_mut(&MachineId::from("m-had")) {
+                found.ended = Some(crate::state::Ended::Code(3));
+            }
+        })
+        .unwrap();
+    has("m-had", vec![end(1, 3, true)]);
+    assert!(
+        until(&bench, "m-had", Duration::from_secs(15), |_| asks("m-had")
+            .contains(&1))
+        .await,
+        "the end is heard: {:?}",
+        asks("m-had")
+    );
+    assert_eq!(machine_of(&bench, "m-had").wanted, Phase::Running);
+    bench.end().await;
+}
+
+/// An init that does not know the question is asked once, and not again.
+#[tokio::test]
+async fn an_init_that_does_not_know_the_question_is_asked_no_more() {
+    let bench = Bench::new().await;
+    running(&bench, "m-old", "10.64.0.7").await;
+    assert!(
+        until(&bench, "m-old", Duration::from_secs(15), |_| !asks("m-old")
+            .is_empty())
+        .await,
+        "its init is asked"
+    );
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(asks("m-old"), [0], "asked once, from the beginning");
+    bench.end().await;
+}
+
+/// The record takes the end and the vmm's own end in either order, and
+/// ends the same: stopped, with how its command ended.
+#[test]
+fn an_end_and_the_machine_stopping_in_either_order_end_the_same() {
+    let ended = Change::Ended {
+        machine: "m".into(),
+        how: crate::state::Ended::Signal(String::from("KILL")),
+    };
+    let stopped = Change::Transition {
+        machine: "m".into(),
+        to: Phase::Stopped,
+        on: "worker-0".into(),
+    };
+    let mut shown = Vec::new();
+    for order in [[&ended, &stopped], [&stopped, &ended]] {
+        let mut state = State::new(64 * MIB, Vec::new());
+        state.machines.insert(
+            "m".into(),
+            Machine {
+                interrupt_controller: crate::state::InterruptController::GicV3,
+                most: None,
+                shape: Shape {
+                    cpus: 1,
+                    memory: 64 * MIB,
+                    boot: "root".into(),
+                    nets: Vec::new(),
+                },
+                boot: Boot::Kernel {
+                    kernel: "/kernel".into(),
+                    command_line: String::new(),
+                    assets: None,
+                },
+                disks: Vec::new(),
+                on: Some("worker-0".into()),
+                phase: Phase::Running,
+                wanted: Phase::Running,
+                from: None,
+                begin: None,
+                regions: Vec::new(),
+                moving: None,
+                gently: None,
+                held_still_at_most: None,
+                ended: None,
+                arriving: None,
+            },
+        );
+        for change in order {
+            state.apply(change).unwrap();
+        }
+        let found = &state.machines[&MachineId::from("m")];
+        shown.push((found.phase, found.ended.clone()));
+    }
+    assert_eq!(shown[0], shown[1]);
+    assert_eq!(
+        shown[0],
+        (
+            Phase::Stopped,
+            Some(crate::state::Ended::Signal(String::from("KILL")))
+        )
+    );
+}

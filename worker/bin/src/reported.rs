@@ -106,6 +106,13 @@ pub fn reporting(change: &Change) -> Reporting {
             size: *size,
             says: says.clone(),
         }),
+        Change::Ended { machine, how } => R::Ended(cluster::Ended {
+            machine: machine.0.clone(),
+            how: Some(match how {
+                crate::state::Ended::Code(code) => cluster::ended::How::Code(*code),
+                crate::state::Ended::Signal(signal) => cluster::ended::How::Signal(signal.clone()),
+            }),
+        }),
         Change::DiskFailed { disk, why } => R::Failed(cluster::reported::Failed {
             failed: disk.0.clone(),
             why: why.clone(),

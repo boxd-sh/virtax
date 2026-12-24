@@ -25,6 +25,7 @@ mod alter;
 mod arrived;
 mod back;
 mod behind;
+mod ended;
 mod ended_states;
 mod fabric;
 
@@ -1797,6 +1798,34 @@ impl Vmm for FakeVmm {
             .message()
             .await?
             .ok_or_else(|| Status::invalid_argument("init is asked nothing"))?;
+        if said.method == "/virtax.init.Init/Ended" {
+            let asked = init::EndedRequest::decode(said.said.unwrap_or_default().bytes.as_slice())
+                .map_err(|error| Status::invalid_argument(error.to_string()))?;
+            let machine = self
+                .0
+                .lock()
+                .unwrap()
+                .holding
+                .as_ref()
+                .map(|(held, _)| held.id.clone())
+                .unwrap_or_default();
+            ended::asked(&machine, asked.after);
+            let Some(ends) = ended::ends(&machine) else {
+                return Err(Status::unimplemented("this init knows no Ended"));
+            };
+            let end = match ends.into_iter().find(|end| end.number > asked.after) {
+                Some(end) => Some(end),
+                None => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    None
+                }
+            };
+            return Ok(Response::new(Box::pin(tokio_stream::iter([Ok(
+                vmm::Characters {
+                    bytes: init::EndedAnswer { end }.encode_to_vec(),
+                },
+            )]))));
+        }
         if said.method == "/virtax.init.Init/Stop" {
             let stop = init::StopRequest::decode(said.said.unwrap_or_default().bytes.as_slice())
                 .map_err(|error| Status::invalid_argument(error.to_string()))?;
@@ -4189,6 +4218,7 @@ async fn init_is_told_the_nets_after_each_start_and_again_only_when_what_it_is_t
                     moving: None,
                     gently: None,
                     held_still_at_most: None,
+                    ended: None,
                     arriving: None,
                     begin: Some(begin_of("n", &[])),
                 },
@@ -4441,6 +4471,7 @@ fn a_running_machine_the_state_places_elsewhere_by_mistake_is_kept() {
         moving: None,
         gently: None,
         held_still_at_most: None,
+        ended: None,
         arriving: None,
     };
     state
@@ -7747,6 +7778,7 @@ fn a_move_carries_each_net_with_its_own_scope_and_never_guesses_one() {
         moving: None,
         gently: None,
         held_still_at_most: None,
+        ended: None,
         arriving: None,
     };
     let id = MachineId::from("m");
@@ -8694,6 +8726,7 @@ fn a_point_ready_before_it_is_taken_holds_up_no_freeze_and_no_move() {
             moving: None,
             gently: None,
             held_still_at_most: None,
+            ended: None,
             arriving: None,
         },
     );

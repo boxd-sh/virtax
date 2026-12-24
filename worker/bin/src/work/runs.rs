@@ -396,6 +396,7 @@ mod tests {
             moving: None,
             gently: None,
             held_still_at_most: None,
+            ended: None,
             arriving: arriving.map(NodeName::from),
             begin: None,
         }
