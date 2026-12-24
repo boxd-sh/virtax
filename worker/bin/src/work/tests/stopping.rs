@@ -132,6 +132,17 @@ impl Restartable {
     }
 
     async fn create_on(&self, machine: &str, nets: Vec<Net>) {
+        self.create_as(machine, nets, None).await;
+    }
+
+    /// Makes `machine` begun as an oci machine is, with a Begin for its
+    /// init.
+    async fn create_begun(&self, machine: &str) {
+        self.create_as(machine, Vec::new(), Some(begin_of(machine, &[])))
+            .await;
+    }
+
+    async fn create_as(&self, machine: &str, nets: Vec<Net>, begin: Option<Vec<u8>>) {
         let volume = format!("{machine}.root");
         want(
             &self.local,
@@ -161,7 +172,7 @@ impl Restartable {
                     name: "root".into(),
                     volume: volume.as_str().into(),
                 }],
-                begin: None,
+                begin,
             },
         )
         .await;
@@ -555,6 +566,38 @@ async fn a_worker_started_again_answers_whether_it_runs_a_machine_only_once_its_
     eventually("it says it runs the machine once its vmm has said", || {
         crate::work::runs::answer(&worker.runs, &id, Some(1), false)
             == crate::work::runs::Answer::Runs
+    })
+    .await;
+    worker.end().await;
+}
+
+/// A machine this worker finds running at its start has its Begin told
+/// again, and its ends are asked only once init has answered it: one made
+/// from another machine's point, whose Begin init had not answered when the
+/// worker stopped, would otherwise hear the source machine's last end, which
+/// init forgets only as it hears this machine's Begin.
+#[tokio::test]
+async fn a_machine_found_running_at_the_worker_s_start_has_its_ends_asked_only_once_init_answered_its_begin()
+ {
+    use super::ended::{asks, begin_later, end, has};
+    let mut worker = Restartable::new().await;
+    let machine = "found-unbegun";
+    has(machine, Vec::new());
+    worker.create_begun(machine).await;
+    worker.stop().await;
+    has(machine, vec![end(1, 9, true)]);
+    begin_later(machine, true);
+    let before = asks(machine).len();
+    worker.start();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        asks(machine).len(),
+        before,
+        "nothing is asked of the machine found running before init answers its Begin told again"
+    );
+    begin_later(machine, false);
+    eventually("its ends are asked once init answers its Begin", || {
+        asks(machine).len() > before
     })
     .await;
     worker.end().await;

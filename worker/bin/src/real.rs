@@ -3255,6 +3255,10 @@ fn machine_of(
         moving: placed.moving.as_deref().map(NodeName::from),
         gently: placed.gently.map(Duration::from_secs),
         held_still_at_most: placed.held_still_at_most.map(Duration::from_millis),
+        ended: placed.ended.clone().map(|ended| match ended {
+            cluster::placed::Ended::Code(code) => state::Ended::Code(code),
+            cluster::placed::Ended::Signal(signal) => state::Ended::Signal(signal),
+        }),
         arriving: placed
             .arriving
             .as_ref()
