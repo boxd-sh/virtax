@@ -7316,6 +7316,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 let mut captures = captures;
                 let view = self.parts.cluster.state();
                 captures.sort_by_key(|(point, found)| (asked_at(&view, found), point.clone()));
+                #[cfg(test)]
+                if lock(&MISORDERED).contains(id) {
+                    captures.reverse();
+                }
                 let mut captures = captures.into_iter();
                 while let Some((point, found)) = captures.next() {
                     use tracing::Instrument;
@@ -7355,6 +7359,13 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         Ok(_) => {
                             tracing::info!(%point, machine = %found.of, "captured");
                             captured.push(point);
+                        }
+                        Err(error) if error.is::<HeldFirst>() => {
+                            // Not tried: a point asked before it is held
+                            // still for first, in this pass if it comes later
+                            // in it, and this one in the next.
+                            tracing::info!(%point, "{error:#}");
+                            failures.push((point, Unthrough::Failed(format!("{error:#}"))));
                         }
                         Err(error) => {
                             tracing::error!(%point, "{error:#}");
@@ -11827,6 +11838,12 @@ fn waiting_tops_but(
     }
     waiting
 }
+
+/// The machines whose captures a test has run in the reverse of the order
+/// they were asked, as a misordered sort would.
+#[cfg(test)]
+pub(super) static MISORDERED: std::sync::LazyLock<Mutex<BTreeSet<MachineId>>> =
+    std::sync::LazyLock::new(Mutex::default);
 
 /// Where `point`'s top sits in its machine's first disk's chain, as `state`
 /// has it: the lower, the earlier it was asked; past every chain when it is

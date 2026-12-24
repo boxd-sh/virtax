@@ -2322,3 +2322,40 @@ async fn a_capture_asked_during_a_quiet_pass_has_its_disk_frozen_only_while_its_
     }
     bench.down().await;
 }
+
+/// A capture held back as a point asked before it is held still for first
+/// is not a failure: when the two are tried in the wrong order, the later
+/// one is not tried, the earlier one is held still for in the same pass, and
+/// the later one in the next. Both are taken, each disk holding what it held
+/// when its machine was held still for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_point_tried_before_one_asked_before_it_waits_for_it_and_both_are_taken() {
+    let bench = Bench::up(7, None).await;
+    let (machine, disk) = ("mch-mis", "dsk-mch-mis");
+    bench.machine(machine, "worker-0").await;
+    super::super::lock(&super::super::MISORDERED).insert(MachineId::from(machine));
+    let writing = Writing::start(machine, disk, &bench.serves());
+    bench.ok("the first writes", writing.until_written(LEG / 4).await);
+    let memories = &bench.sides[0].memories;
+    memories
+        .refusing_freezes
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    bench.capture(machine, "pnt-mis-a").await;
+    bench.until_capture_waits(machine).await;
+    bench.capture(machine, "pnt-mis-b").await;
+    bench.ok(
+        "the writes before the holds",
+        writing.until_written(LEG / 4).await,
+    );
+    let through = writing.answered() - u64::from(guest::DEPTH) - 1;
+    memories
+        .refusing_freezes
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    bench.until_ready("pnt-mis-a").await;
+    bench.until_ready("pnt-mis-b").await;
+    let _ = writing.end();
+    bench.holds_through("pnt-mis-a", through).await;
+    bench.holds_through("pnt-mis-b", through).await;
+    super::super::lock(&super::super::MISORDERED).remove(&MachineId::from(machine));
+    bench.down().await;
+}
