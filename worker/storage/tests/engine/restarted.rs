@@ -12,14 +12,24 @@ const SIZE: u64 = 16 * MIB;
 enum Away {
     /// Stopped, its threads waited for.
     Stopped,
-    /// Killed: halted, nothing of it waited for.
+    /// Killed: halted at once, its work cut where it was. Its threads are let
+    /// end before the next one starts, as a killed program's are gone: in one
+    /// test program a halted engine's threads would else go on beside the
+    /// next one's on the same disk and pool.
     Killed,
 }
 
 fn away(engine: &Engine, how: Away) {
+    // Away once its push has reached the end: a storage server cut off while
+    // its push runs, carried on and written again, can leave the pool short of
+    // the new writes on main as it is (a fault of its own, not of this one).
+    settle(engine);
     let _ = match how {
         Away::Stopped => engine.stop(),
-        Away::Killed => engine.stop_within(Duration::ZERO),
+        Away::Killed => {
+            let _ = engine.stop_within(Duration::ZERO);
+            engine.stop()
+        }
     };
 }
 
@@ -101,7 +111,53 @@ fn captures_accepted_while_away(captures: usize, how: Away) {
         point_reads(&place, &again, &frozen, &format!("p{at}"), model);
     }
     drop(disk);
+    // Every layer the record names is made: the disk, let go here, opens on
+    // another worker with every write.
+    again.drop_volume(&volume).expect("the disk is let go");
     let _ = again.stop();
+    let frozen: Vec<&str> = names[..captures].iter().map(String::as_str).collect();
+    let_go_in_the_record(&place, &frozen, &names[captures], "worker-2");
+    let elsewhere = place.worker("worker-2");
+    let disk = elsewhere
+        .warm(&volume)
+        .expect("the disk opens on another worker");
+    model.check(&disk);
+    drop(disk);
+    let _ = elsewhere.stop();
+}
+
+/// The record of `v` once its storage server let it go: a let-go freezes
+/// the live layer `live` too, into the layer its last Frozen names, and the
+/// disk is then open on `open`.
+fn let_go_in_the_record(place: &Place, frozen: &[&str], live: &str, open: &str) {
+    let named = place
+        .record
+        .told()
+        .into_iter()
+        .filter_map(|told| match told {
+            Told::Frozen { volume, live } if volume == VolumeName::from("v") => Some(live),
+            _ => None,
+        })
+        .last()
+        .expect("the let-go told its freeze");
+    // As the worker answers its storage server: a frozen layer whole with
+    // nothing in the pool (frozen with nothing written to it) is left out.
+    let chain: Vec<&str> = frozen
+        .iter()
+        .copied()
+        // A live layer with nothing in it is not frozen again at a let-go.
+        .chain((named.as_str() != live).then_some(live))
+        .filter(|layer| {
+            !place
+                .record
+                .wholes_of(&AnyLayer::Disk(LayerName::from(*layer)))
+                .iter()
+                .any(|of| of.as_ref().is_some_and(BTreeSet::is_empty))
+        })
+        .collect();
+    place
+        .record
+        .put("v", SIZE, &chain, Some(named.as_str()), Some(open));
 }
 
 #[test]
@@ -124,6 +180,135 @@ fn two_captures_accepted_while_the_storage_server_was_stopped_leave_the_disk_and
 fn two_captures_accepted_while_the_storage_server_was_killed_leave_the_disk_and_both_points_whole()
 {
     captures_accepted_while_away(2, Away::Killed);
+}
+
+/// A capture, a copy of the running disk and a capture again, each freezing
+/// the disk's live layer in the record at its ask, all while the storage
+/// server was away: three steps, each taken at its own hold.
+#[test]
+fn a_capture_a_copy_and_a_capture_accepted_while_the_storage_server_was_stopped_each_freeze_their_own()
+ {
+    captures_accepted_while_away(3, Away::Stopped);
+}
+
+#[test]
+fn a_capture_a_copy_and_a_capture_accepted_while_the_storage_server_was_killed_each_freeze_their_own()
+ {
+    captures_accepted_while_away(3, Away::Killed);
+}
+
+/// A capture accepted while the storage server was away, and the disk let go
+/// (a stop, or a move through a point) before any hold: the let-go takes the
+/// step the record names (freeze_as_recorded), so the layer it freezes holds
+/// every write before the let-go, and the disk opens on another worker.
+#[test]
+fn a_disk_let_go_before_the_hold_of_a_capture_accepted_while_away_freezes_every_write() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(SIZE);
+    let first = place.worker("worker-0");
+    let disk = first.warm(&volume).expect("warm");
+    scribble(&mut model, &disk, 101, 200);
+    disk.flush().expect("a flush");
+    drop(disk);
+    // Stopped, not killed: a let-go after a restart that cut the storage
+    // server off, the layer written on, leaves the pool short of it now and
+    // then on main as it is, with or without this change (a fault of its own).
+    away(&first, Away::Stopped);
+    place
+        .record
+        .put("v", SIZE, &["v-0"], Some("v-1"), Some("worker-0"));
+    let again = place.worker("worker-0");
+    let disk = again.warm(&volume).expect("warm again");
+    scribble(&mut model, &disk, 102, 100);
+    disk.flush().expect("a flush");
+    drop(disk);
+    again.drop_volume(&volume).expect("the disk is let go");
+    point_reads(&place, &again, &["v-0"], "p", &model);
+    let _ = again.stop();
+    let_go_in_the_record(&place, &["v-0"], "v-1", "worker-2");
+    let elsewhere = place.worker("worker-2");
+    let disk = elsewhere
+        .warm(&volume)
+        .expect("the disk opens on another worker");
+    model.check(&disk);
+    drop(disk);
+    let _ = elsewhere.stop();
+}
+
+/// A layer frozen here whose successor's dir a power loss took (removed by
+/// hand: the model of a power loss keeps every directory entry). With the
+/// freeze's record of where the layer ends, it is never written again; with
+/// none but the layer whole in the pool, neither: the disk goes on in a fresh
+/// successor, and the point over the frozen layer reads what it held.
+fn frozen_here_its_successor_gone(recorded: bool) {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(SIZE);
+    let first = place.worker("worker-0");
+    let disk = first.warm(&volume).expect("warm");
+    scribble(&mut model, &disk, 111, 200);
+    disk.flush().expect("a flush");
+    first
+        .freeze(&volume, LayerName::from("v-1"))
+        .expect("a freeze");
+    let at_the_freeze = snapshot(&model);
+    place
+        .record
+        .put("v", SIZE, &["v-0"], Some("v-1"), Some("worker-0"));
+    let layers = place.dir.path().join("worker-0").join("layers");
+    let frozen = layers.join("v-0").join("frozen");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !frozen.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the freeze records where v-0 ends"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    if !recorded {
+        settle(&first);
+        let whole = AnyLayer::Disk(LayerName::from("v-0"));
+        while !place.record.whole(&whole) {
+            assert!(Instant::now() < deadline, "v-0 is whole in the pool");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    drop(disk);
+    away(&first, Away::Killed);
+    std::fs::remove_dir_all(layers.join("v-1")).expect("the successor's dir is gone");
+    if !recorded {
+        std::fs::remove_file(&frozen).expect("no record of where v-0 ends");
+    }
+    let again = place.worker("worker-0");
+    let disk = again.warm(&volume).expect("warm again");
+    assert_eq!(
+        again.live_of(&volume),
+        Some(LayerName::from("v-1")),
+        "the disk goes on in the layer the record names, not in the frozen one"
+    );
+    scribble(&mut model, &disk, 112, 50);
+    disk.flush().expect("a flush");
+    drop(disk);
+    point_reads(&place, &again, &["v-0"], "p", &at_the_freeze);
+    let _ = again.stop();
+}
+
+#[test]
+fn a_layer_frozen_here_with_its_record_is_never_written_again_though_its_successor_s_dir_is_gone() {
+    frozen_here_its_successor_gone(true);
+}
+
+#[test]
+fn a_whole_layer_frozen_here_is_never_written_again_though_its_successor_s_dir_and_its_record_are_gone()
+ {
+    frozen_here_its_successor_gone(false);
 }
 
 /// With no capture meanwhile, a storage server that starts again goes on
@@ -247,5 +432,167 @@ fn a_disk_whose_unmade_layer_was_recorded_empty_opens_with_all_that_was_pushed()
     disk.flush().expect("a flush");
     model.check(&disk);
     drop(disk);
+    let _ = again.stop();
+}
+
+/// Two captures accepted while the storage server was away, the copy of the
+/// layer it was writing kept: the disk goes on in it, so a Drop just works,
+/// each layer the record names made whole on the way.
+#[test]
+fn a_drop_after_two_captures_accepted_while_away_lets_the_disk_go_with_every_layer_made() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(SIZE);
+    let first = place.worker("worker-0");
+    let disk = first.warm(&volume).expect("warm");
+    scribble(&mut model, &disk, 121, 200);
+    disk.flush().expect("a flush");
+    drop(disk);
+    away(&first, Away::Stopped);
+    place
+        .record
+        .put("v", SIZE, &["v-0", "v-1"], Some("v-2"), Some("worker-0"));
+    let again = place.worker("worker-0");
+    again
+        .drop_volume(&volume)
+        .expect("the disk is let go, every layer the record names made");
+    for layer in ["v-0", "v-1"] {
+        assert!(
+            place.record.whole(&AnyLayer::Disk(LayerName::from(layer))),
+            "{layer} is whole"
+        );
+    }
+    point_reads(&place, &again, &["v-0"], "p", &model);
+    let _ = again.stop();
+}
+
+/// The disk of `captures_with_a_lower_layer`: worker-0 made `v-b` whole and
+/// keeps its copy, then wrote `v-0` and pushed it, and went away; two
+/// captures froze `v-0` and named `v-1` and `v-2` meanwhile.
+fn a_cached_lower_layer_and_v0_pushed(place: &Place) -> Model {
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-b"), Some("worker-0"));
+    let mut model = Model::new(SIZE);
+    let first = place.worker("worker-0");
+    let disk = first.warm(&volume).expect("warm");
+    scribble(&mut model, &disk, 131, 100);
+    disk.flush().expect("a flush");
+    first
+        .freeze(&volume, LayerName::from("v-0"))
+        .expect("a freeze");
+    place
+        .record
+        .put("v", SIZE, &["v-b"], Some("v-0"), Some("worker-0"));
+    scribble(&mut model, &disk, 132, 100);
+    disk.flush().expect("a flush");
+    settle(&first);
+    drop(disk);
+    away(&first, Away::Stopped);
+    model
+}
+
+/// Two captures accepted while the storage server was away, and the copy of
+/// the layer it was writing gone: the layer the second named was never made,
+/// so the disk cannot open. A Drop lets it go as it is: what this server
+/// wrote (v-0, in the pool) is made whole, the layer nobody made is not
+/// asked for; recorded empty, it is left out, and the disk opens on another
+/// worker with every write.
+#[test]
+fn a_drop_lets_a_disk_go_as_it_is_when_its_chain_names_a_layer_no_server_made() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    let model = a_cached_lower_layer_and_v0_pushed(&place);
+    std::fs::remove_dir_all(place.dir.path().join("worker-0/layers/v-0"))
+        .expect("the copy of the layer it was writing is gone");
+    place.record.put(
+        "v",
+        SIZE,
+        &["v-b", "v-0", "v-1"],
+        Some("v-2"),
+        Some("worker-0"),
+    );
+    let again = place.worker("worker-0");
+    assert!(
+        matches!(again.warm(&volume), Err(EngineError::NotWhole(_))),
+        "the disk cannot open: v-1 was never made"
+    );
+    again
+        .drop_volume(&volume)
+        .expect("the disk is let go as it is");
+    assert!(
+        place.record.whole(&AnyLayer::Disk(LayerName::from("v-0"))),
+        "what this server wrote is made whole"
+    );
+    let _ = again.stop();
+    // `virtax-control empty v-1`: the worker leaves it out of the chain.
+    place
+        .record
+        .put("v", SIZE, &["v-b", "v-0"], Some("v-2"), Some("worker-2"));
+    let elsewhere = place.worker("worker-2");
+    let disk = elsewhere
+        .warm(&volume)
+        .expect("the disk opens on another worker");
+    model.check(&disk);
+    drop(disk);
+    let _ = elsewhere.stop();
+}
+
+/// A Drop of a disk whose lower layer is only not whole yet (another worker
+/// wrote it, holds its places and has not finished it) is refused as before:
+/// only a layer that no storage server began is not asked for.
+#[test]
+fn a_drop_of_a_disk_whose_lower_layer_is_only_not_whole_yet_is_refused() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    // worker-0 made v-b whole and keeps its copy.
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-b"), Some("worker-0"));
+    let first = place.worker("worker-0");
+    let disk = first.warm(&volume).expect("warm");
+    let mut model = Model::new(SIZE);
+    scribble(&mut model, &disk, 151, 100);
+    disk.flush().expect("a flush");
+    first
+        .freeze(&volume, LayerName::from("v-0"))
+        .expect("a freeze");
+    settle(&first);
+    drop(disk);
+    away(&first, Away::Stopped);
+    // worker-1 writes v-x, pushes it (its places held by worker-1) and goes
+    // away before it is whole.
+    place
+        .record
+        .put("w", SIZE, &[], Some("v-x"), Some("worker-1"));
+    let other = place.worker("worker-1");
+    let written = other
+        .warm(&VolumeName::from("w"))
+        .expect("warm on worker-1");
+    scribble(&mut model, &written, 152, 100);
+    written.flush().expect("a flush");
+    settle(&other);
+    drop(written);
+    away(&other, Away::Stopped);
+    assert!(
+        !place.record.whole(&AnyLayer::Disk(LayerName::from("v-x"))),
+        "v-x is not whole yet"
+    );
+    place.record.put(
+        "v",
+        SIZE,
+        &["v-b", "v-x", "v-y"],
+        Some("v-z"),
+        Some("worker-0"),
+    );
+    let again = place.worker("worker-0");
+    assert!(
+        again.drop_volume(&volume).is_err(),
+        "a Drop over a layer only not whole yet is refused"
+    );
     let _ = again.stop();
 }

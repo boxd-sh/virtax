@@ -517,16 +517,6 @@ impl LayerStore {
         }
         let made = !dir.exists();
         fs::create_dir_all(&dir).map_err(io(format!("creating {}", dir.display())))?;
-        // A layer this worker begins (a freeze's new live layer) is here for
-        // good before anyone is told of it: a storage server that starts
-        // again knows the layer it was writing by the last of the record's
-        // layers it has, and a frozen layer whose successor a power loss took
-        // would be written again.
-        if made && record == Record::Synced {
-            fs::File::open(root)
-                .and_then(|parent| parent.sync_all())
-                .map_err(io(format!("syncing {}", root.display())))?;
-        }
         if cleared && record == Record::Cache {
             fs::File::open(root)
                 .and_then(|parent| parent.sync_all())
@@ -567,6 +557,18 @@ impl LayerStore {
         if !keep || found.as_ref() != Some(&state) {
             store.save_state(&state, record)?;
         }
+        // A layer this worker begins (a freeze's new live layer) is here for
+        // good before anyone is told of it: a storage server that starts
+        // again knows the layer it was writing by the last of the record's
+        // layers it has, and a frozen layer whose successor a power loss took
+        // would be written again. After the record's own syncs, which on ext4
+        // and xfs have already committed the dir's making, so this one most
+        // often finds nothing left to write.
+        if made && record == Record::Synced {
+            fs::File::open(root)
+                .and_then(|parent| parent.sync_all())
+                .map_err(io(format!("syncing {}", root.display())))?;
+        }
         Ok(Some(store))
     }
 
@@ -574,13 +576,19 @@ impl LayerStore {
         root.join(escaped(name)).join("layer").exists()
     }
 
-    /// Whether this worker's copy of layer `name` holds a log of its own,
-    /// written here, as a live layer's copy does: None when it keeps no copy
-    /// of it, false when its copy only keeps chunks of a whole layer.
-    pub fn own_log(root: &Path, name: &str) -> Option<bool> {
+    /// Where this worker's copy of layer `name` holds a log of its own,
+    /// written here as a live layer's copy is: from that address of the log
+    /// on (0, or where a take-over began it). None when it keeps no copy of
+    /// it, or one that only keeps chunks of a whole layer.
+    pub fn own_log_from(root: &Path, name: &str) -> Option<Option<u64>> {
         let record = fs::read(root.join(escaped(name)).join("layer")).ok()?;
         let state = LayerState::decode(&record).ok()?;
-        Some(state.local_from != u64::MAX)
+        Some((state.local_from != u64::MAX).then_some(state.local_from))
+    }
+
+    /// The dir of layer `name`'s copy under `root`.
+    pub fn dir_of(root: &Path, name: &str) -> PathBuf {
+        root.join(escaped(name))
     }
 
     pub fn dir(&self) -> &Path {
