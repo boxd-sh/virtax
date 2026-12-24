@@ -3462,8 +3462,12 @@ fn start(state: &mut State, change: proto::StartMachine) -> Applied {
         )?,
     };
     asked(state, &change.machine, &change.on, &placing);
+    let tenth = crate::rules::tenth(state);
     change_machine(state, &change.machine, |machine| {
         machine.arriving = None;
+        if tenth {
+            machine.ended = None;
+        }
         machine.set_wanted(Phase::Running);
         machine.called_off = None;
         placed(machine, placing);
@@ -4789,17 +4793,26 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
                 }));
             noted()
         }
-        Some(Reported::Ended(ended)) => change_machine(state, &ended.machine, |machine| {
-            machine.ended = match ended.how {
-                Some(proto::ended::How::Code(code)) => Some(proto::placed::Ended::Code(code)),
-                Some(proto::ended::How::Signal(signal)) => {
-                    Some(proto::placed::Ended::Signal(signal))
-                }
+        Some(Reported::Ended(ended)) => {
+            let known = machine_at(state, &ended.machine)?;
+            let how = match ended.how {
+                Some(proto::ended::How::Code(code)) => proto::placed::Ended::Code(code),
+                Some(proto::ended::How::Signal(signal)) => proto::placed::Ended::Signal(signal),
                 None => return Err(malformed("how the command ended")),
             };
-            machine.set_wanted(Phase::Stopped);
-            Ok(Answer::of(&*machine))
-        })?,
+            if crate::rules::tenth(state) && known.wanted() == Phase::Stopped {
+                tracing::info!(
+                    machine = ended.machine,
+                    "a command that ends once its machine is wanted stopped ends by that stop, or ended before: the machine's own end is not recorded again"
+                );
+                return Ok(Answer::of(known));
+            }
+            change_machine(state, &ended.machine, |machine| {
+                machine.ended = Some(how);
+                machine.set_wanted(Phase::Stopped);
+                Answer::of(&*machine)
+            })
+        }
         Some(Reported::HoldsNothing(layer)) if crate::rules::tenth(state) => {
             holds_nothing::said(state, &layer)
         }
