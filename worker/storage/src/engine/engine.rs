@@ -968,7 +968,7 @@ impl Engine {
         }
         // A frozen layer opened whole here that holds nothing is said so,
         // for the record to take it out of its chains (rules 10).
-        if layer.phase() == Phase::Whole && layer.extents() == 0 {
+        if layer.phase() == Phase::Whole && layer.holds_nothing() {
             self.shared.say_empty(&layer.name);
         }
         // A layer opened here may already be whole in the pool, or pushed
@@ -2448,14 +2448,33 @@ impl Engine {
     /// again after a restart is answered the same. Refused, with nothing
     /// changed, when one the chain names is its live layer, is not whole yet
     /// or holds anything. A follow whose frozen layers name one is let go of,
-    /// to be made again from the record at the next follow. Answers the
-    /// layers taken out now.
+    /// to be made again from the record at the next follow, and a pinned
+    /// copy of one is let go of (unpinned), as nothing of it is to keep.
+    /// Answers the layers taken out now.
     pub fn unchain(
         &self,
         volume: &VolumeName,
         layers: &[LayerName],
     ) -> Result<Vec<LayerName>, EngineError> {
         let mut out = Vec::new();
+        // A pinned copy of a named layer is let go of too, once it is known
+        // to hold nothing where it is open here.
+        let pinned: Vec<LayerName> = layers
+            .iter()
+            .filter(|layer| self.is_pinned(layer))
+            .cloned()
+            .collect();
+        for name in &pinned {
+            if let Some(layer) = self.known(name)
+                && (layer.phase() != Phase::Whole || !layer.holds_nothing())
+            {
+                return Err(EngineError::Invalid(format!(
+                    "pinned layer {name} is not whole and empty here ({:?}, {} extents): it is not taken out of volume {volume}'s chain",
+                    layer.phase(),
+                    layer.extents()
+                )));
+            }
+        }
         if let Some(disk) = self.disk(volume) {
             let chain = disk.chain();
             if let Some(live) = &chain.live
@@ -2471,7 +2490,7 @@ impl Engine {
                 .iter()
                 .filter(|layer| layers.contains(&layer.name))
             {
-                if layer.phase() != Phase::Whole || layer.extents() != 0 {
+                if layer.phase() != Phase::Whole || !layer.holds_nothing() {
                     return Err(EngineError::Invalid(format!(
                         "layer {} of volume {volume} is not whole and empty here ({:?}, {} extents): it is not taken out of its chain",
                         layer.name,
@@ -2494,6 +2513,10 @@ impl Engine {
         }
         if self.unfollow_chain(volume, layers) {
             tracing::info!(%volume, ?layers, "a follow naming layers the record took out of the volume's chain is let go of, to be made again from the record");
+        }
+        if !pinned.is_empty() {
+            tracing::info!(%volume, layers = ?pinned, "pinned copies of empty layers the record took out of the volume's chain are let go of");
+            self.unpin(&pinned.into_iter().map(AnyLayer::Disk).collect::<Vec<_>>());
         }
         Ok(out)
     }
