@@ -185,6 +185,13 @@ pub struct Layer {
     /// it was safe): it is never told whole, so no point is ready without
     /// the last of what was written to it.
     short_of_frozen: std::sync::atomic::AtomicBool,
+    /// Held while the record of where the layer ends is written or taken
+    /// away: a refused freeze's record, written late by a slow disk, is taken
+    /// away once written, and never after a later freeze wrote its own.
+    recording: Mutex<()>,
+    /// How many freezes of the layer were begun: a refused one's record is
+    /// taken away only while no later one was begun.
+    freezes: std::sync::atomic::AtomicU64,
 }
 
 /// A guest's writes that wait for the thread that holds the log to append
@@ -662,6 +669,8 @@ impl Layer {
             removed: std::sync::atomic::AtomicBool::new(false),
             syncing: Mutex::new(()),
             short_of_frozen: std::sync::atomic::AtomicBool::new(false),
+            recording: Mutex::new(()),
+            freezes: std::sync::atomic::AtomicU64::new(0),
             pushes: std::sync::atomic::AtomicUsize::new(0),
             short: std::sync::atomic::AtomicBool::new(false),
             pool_short: std::sync::atomic::AtomicBool::new(false),
@@ -4573,7 +4582,45 @@ fn made_safe(layer: &Layer, end: u64) -> Result<(), EngineError> {
 
 /// Records, made safe itself, where frozen `layer` ends.
 pub fn frozen_at(layer: &Layer, end: u64) -> Result<(), EngineError> {
+    let _recording = layer
+        .recording
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     record_safely(layer, FROZEN, end)
+}
+
+/// Begins a freeze of `layer`: which one it is.
+pub fn freeze_begun(layer: &Layer) -> u64 {
+    layer
+        .freezes
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+        + 1
+}
+
+/// Takes away the record of where `layer` ends, of freeze `refused`, which
+/// was refused: once any write of it under way has ended, and only while no
+/// later freeze was begun. "Frozen" stays what the record means: a freeze
+/// that was told.
+pub fn not_frozen(layer: &Layer, refused: u64) {
+    let _recording = layer
+        .recording
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if layer.freezes.load(std::sync::atomic::Ordering::Acquire) != refused {
+        return;
+    }
+    let dir = layer.store.dir();
+    match fs::remove_file(dir.join(FROZEN)) {
+        Ok(()) => {
+            if let Err(error) = fs::File::open(dir).and_then(|directory| directory.sync_all()) {
+                tracing::warn!(layer = %layer.name, %error, "the record of a refused freeze was taken away, and its directory not synced");
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            tracing::error!(layer = %layer.name, %error, "the record of a refused freeze was not taken away");
+        }
+    }
 }
 
 /// Where frozen layer `name`'s freeze recorded it ends, in its `dir`, if it
@@ -4605,6 +4652,7 @@ pub fn record_in(dir: &Path, file: &str, layer_tag: u64, end: u64) -> std::io::R
     fs::File::create(&temporary)
         .and_then(|mut file| {
             file.write_all(&marker.encode())?;
+            crate::durable::sync_waits(&path);
             match crate::durable::sync_fails(&path) {
                 true => Err(std::io::Error::other(
                     "the disk failed to write the record out",

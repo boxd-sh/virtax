@@ -2799,10 +2799,18 @@ impl Engine {
         // is made safe on the hold, and the record of where the layer ends
         // is written after the freeze is told.
         let behind = pushed < end;
+        let attempt = super::layer::freeze_begun(&old);
         if let Err(why) = match behind {
             true => self.make_end_safe(&old, end),
             false => Ok(()),
         } {
+            // A record a slow disk writes after the refusal is taken away
+            // once it is written: off the hold.
+            let refused = Arc::clone(&old);
+            self.shared
+                .spawn(format!("virtax-unfrozen-{}", old.name), move || {
+                    super::layer::not_frozen(&refused, attempt);
+                });
             old.unseal();
             if let Err(error) = remove_layer_dir(&fresh) {
                 tracing::warn!(layer = %fresh.name, %error, "the new live layer of a refused freeze was not removed from this worker's disk");
