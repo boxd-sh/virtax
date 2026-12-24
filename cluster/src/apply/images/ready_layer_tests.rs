@@ -199,3 +199,29 @@ fn from_the_tenth_rules_a_later_disk_of_the_image_makes_its_layer_afresh_after_o
         "the later disk is ready over its layer"
     );
 }
+
+#[test]
+fn from_the_tenth_rules_a_disk_whose_image_the_record_no_longer_has_is_never_ready() {
+    for (named, said) in [
+        ("", String::from("no layer named")),
+        (
+            "image-aa0fa572d0630601cc88d8f4-n1",
+            String::from("the layer image-aa0fa572d0630601cc88d8f4-n1"),
+        ),
+    ] {
+        let mut state = at(10);
+        from_image(&mut state, "d1");
+        state.delete::<Images>(&String::from(DIGEST));
+        let outcome = ready(&mut state, "d1", named);
+        assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
+        let failed = disk(&state, "d1");
+        assert!(!failed.ready, "{named:?}: not ready");
+        assert_eq!(
+            failed.failed,
+            Some(format!(
+                "the disk was made from the image {DIGEST}, which the record no longer has, into {said}: no disk is ready over a layer that was never written"
+            )),
+            "{named:?}"
+        );
+    }
+}

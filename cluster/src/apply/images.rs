@@ -358,22 +358,37 @@ fn not_the_image_s(made: &str, image: &str) -> String {
     }
 }
 
+/// Why a disk made from the image of `digest` is not taken as ready from the
+/// tenth rules on when the record has no image of that digest: no layer can
+/// be the image's.
+fn no_image(made: &str, digest: &str) -> String {
+    let made = match made {
+        "" => String::from("no layer named"),
+        made => format!("the layer {made}"),
+    };
+    format!(
+        "the disk was made from the image {digest}, which the record no longer has, into {made}: no disk is ready over a layer that was never written"
+    )
+}
+
 pub fn disk_ready(state: &mut State, made: proto::ReadyDisk) -> Applied {
     let digest = digest_of(state, &made.disk);
     if crate::rules::tenth(state)
         && let Some(digest) = &digest
     {
-        let image = state
-            .table::<Images>()
-            .get(digest)
-            .map(|image| image.layer.clone())
-            .unwrap_or_default();
-        if made.layer != image {
+        let why = match state.table::<Images>().get(digest) {
+            None => Some(no_image(&made.layer, digest)),
+            Some(image) if image.layer != made.layer => {
+                Some(not_the_image_s(&made.layer, &image.layer))
+            }
+            Some(_) => None,
+        };
+        if let Some(why) = why {
             return disk_failed(
                 state,
                 proto::reported::Failed {
                     failed: made.disk,
-                    why: not_the_image_s(&made.layer, &image),
+                    why,
                 },
             );
         }
