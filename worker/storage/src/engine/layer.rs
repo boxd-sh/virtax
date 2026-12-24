@@ -157,6 +157,10 @@ pub struct Layer {
     /// When room for a waiting write may be asked again, and the wait after
     /// that while it is refused: doubled up to a second, reset by a grant.
     room_asked: Mutex<(Instant, Duration)>,
+    /// When room for a waiting write was last asked for: room coming back
+    /// from outside asks again no sooner than ROOM_ASKED_FIRST after it, so a
+    /// stream of small returns paces the asks, never storms.
+    room_last_asked: Mutex<Option<Instant>>,
     /// Segments lent to the layer at a short pool and not given back yet.
     owed: std::sync::atomic::AtomicU64,
     /// Segments ever lent to the layer here.
@@ -334,7 +338,7 @@ const QUEUED_MOST: usize = 256 << 10;
 /// itself.
 const QUEUED_WAIT: Duration = Duration::from_micros(50);
 /// The first wait before room refused a waiting write is asked again.
-const ROOM_ASKED_FIRST: Duration = Duration::from_millis(50);
+pub(super) const ROOM_ASKED_FIRST: Duration = Duration::from_millis(50);
 /// How often a write that waits for room in the pool is said in the log.
 const ROOM_SAID_EVERY: Duration = Duration::from_secs(10);
 
@@ -754,6 +758,7 @@ impl Layer {
             room_taking: std::sync::atomic::AtomicBool::new(false),
             room_began_at: std::sync::atomic::AtomicU64::new(u64::MAX),
             room_asked: Mutex::new((Instant::now(), ROOM_ASKED_FIRST)),
+            room_last_asked: Mutex::new(None),
             owed: std::sync::atomic::AtomicU64::new(0),
             borrowed: std::sync::atomic::AtomicU64::new(0),
             borrowed_for_checkpoints: std::sync::atomic::AtomicU64::new(0),
@@ -2364,6 +2369,26 @@ impl Layer {
         self.changed.notify_all();
     }
 
+    /// Room came back to the worker from outside this layer: a write that
+    /// waits for room asks for it again at once, no sooner than
+    /// ROOM_ASKED_FIRST after the last ask, and the push is woken to.
+    pub(super) fn room_back(&self) {
+        if self.room_wanted.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return;
+        }
+        let now = Instant::now();
+        let earliest = self
+            .room_last_asked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .map_or(now, |asked| (asked + ROOM_ASKED_FIRST).max(now));
+        *self
+            .room_asked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = (earliest, ROOM_ASKED_FIRST);
+        self.changed.notify_all();
+    }
+
     /// This frozen layer reaches less than where its freeze recorded it
     /// ends: it is never told whole.
     pub fn short_of_frozen(&self) {
@@ -3428,6 +3453,23 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
                     (true, Some(left)) => idle.min(left.max(Duration::from_millis(1))),
                     _ => idle,
                 };
+                // A waiting write's next ask is made when it is due, not at
+                // the next idle look after it: room coming back from outside
+                // makes it due at once.
+                let idle = match layer.room_wanted.load(std::sync::atomic::Ordering::Acquire) {
+                    0 => idle,
+                    _ => {
+                        let next = layer
+                            .room_asked
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .0;
+                        idle.min(
+                            next.saturating_duration_since(Instant::now())
+                                .max(Duration::from_millis(1)),
+                        )
+                    }
+                };
                 // A segment pushed through by a jump is said before the
                 // loop idles, with the log let go of, not once it breaks.
                 if std::mem::take(&mut crossed) {
@@ -3531,10 +3573,20 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
                 tracing::warn!(layer = %layer.name, %error, "pushing a layer failed; trying again");
                 layer.log().failure = Some(error.to_string());
                 layer.judge();
-                if shared.pause(wait) {
+                // Room that comes back from outside ends the wait of a push
+                // that failed for want of a segment, which may go now; any
+                // other failure keeps its backoff.
+                let (stopped, room_back) = match error {
+                    EngineError::PoolFull(_) => shared.pause_for_room(wait),
+                    _ => (shared.pause(wait), false),
+                };
+                if stopped {
                     return;
                 }
-                wait = (wait * 2).min(Duration::from_secs(5));
+                wait = match room_back {
+                    true => Duration::from_millis(50),
+                    false => (wait * 2).min(Duration::from_secs(5)),
+                };
             }
         }
     }
@@ -4167,6 +4219,9 @@ fn log_place(
     let any = AnyLayer::Disk(layer.name.clone());
     let mut wait = Duration::from_millis(50);
     let segment = loop {
+        // Whether the pool refused for want of room, rather than left the
+        // ask unanswered: only that wait ends as room comes back.
+        let mut for_room = false;
         if layer.is_removed() {
             layer
                 .starved
@@ -4181,6 +4236,7 @@ fn log_place(
                 tracing::warn!(layer = %layer.name, why, "no answer to a segment asked for; asking again");
             }
             Err(super::cluster::Asking::No(_)) => {
+                for_room = true;
                 layer
                     .short
                     .store(true, std::sync::atomic::Ordering::Release);
@@ -4220,13 +4276,20 @@ fn log_place(
             .starved
             .store(true, std::sync::atomic::Ordering::Release);
         layer.judge();
-        if shared.pause(wait) {
+        let (stopped, room_back) = match for_room {
+            true => shared.pause_for_room(wait),
+            false => (shared.pause(wait), false),
+        };
+        if stopped {
             layer
                 .starved
                 .store(false, std::sync::atomic::Ordering::Release);
             return Err(EngineError::Stopped);
         }
-        wait = (wait * 2).min(Duration::from_secs(1));
+        wait = match room_back {
+            true => Duration::from_millis(50),
+            false => (wait * 2).min(Duration::from_secs(1)),
+        };
     };
     layer
         .starved
@@ -4515,7 +4578,7 @@ fn hand_back_kept(shared: &Shared, layer: &Layer) {
 /// Asks again, without waiting, for room a guest's write waits for at a
 /// short pool: a place for each segment it needs, from the one the log ends
 /// in. What the layer gave back meanwhile is among what the pool has.
-fn room_for_waiting(shared: &Shared, layer: &Layer) {
+fn room_for_waiting(shared: &Shared, layer: &Arc<Layer>) {
     let wanted = layer.room_wanted.load(std::sync::atomic::Ordering::Acquire);
     if wanted == 0 {
         return;
@@ -4548,6 +4611,11 @@ fn room_for_waiting(shared: &Shared, layer: &Layer) {
             continue;
         }
         layer.trace(|| format!("room for the waiting write asked for {ordinal}"));
+        *layer
+            .room_last_asked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
+        let back = shared.room_back_count();
         let Ok(segment) = shared.segment(any.clone()) else {
             let mut asked = layer
                 .room_asked
@@ -4565,6 +4633,9 @@ fn room_for_waiting(shared: &Shared, layer: &Layer) {
                     std::thread::current().id()
                 )
             });
+            // After the backoff is set, so room that comes back from now on
+            // resets it.
+            shared.wait_for_room_back(layer, back);
             return;
         };
         layer.trace(|| {

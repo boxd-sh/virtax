@@ -4928,6 +4928,403 @@ fn a_write_waiting_for_room_whose_session_ends_is_not_written_and_others_wait_on
     model.check(&disk);
 }
 
+/// A write of one volume waits at a short pool, behind the longest backoff
+/// its refused asks ran up; another volume's layer then gives a segment
+/// back. The waiting write asks for room at once (within 100 ms of the
+/// give-back), not at its backoff's next step.
+#[test]
+fn a_write_waiting_for_room_asks_at_once_when_another_layer_gives_room_back() {
+    let what = "a write behind the longest backoff, then another layer's give-back";
+    let place = short_place(24);
+    const SIZE: u64 = 32 * MIB;
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    place
+        .record
+        .put("w", SIZE, &[], Some("w-0"), Some("worker-0"));
+    let source = place.worker("worker-0");
+    let waiting = source.warm(&VolumeName::from("v")).expect("warm v");
+    let giving = source.warm(&VolumeName::from("w")).expect("warm w");
+    let _watch = watch(what, WATCHED, &place, &[(&source, "v-0"), (&source, "w-0")]);
+    // No copy for room, and nothing given back until w gives its own.
+    source.hold_cleaning(true);
+    source.hold_give_back(true);
+    let mut model = Model::new(SIZE);
+    // w: segment 0 written, and then over with zeros: nothing reads it.
+    let mut other = Model::new(SIZE);
+    for index in 0..15 {
+        other.write(&giving, index * PIECE, &pattern(index, PIECE as usize));
+    }
+    for index in 15..30 {
+        other.write(&giving, index * PIECE, &pattern(index, PIECE as usize));
+    }
+    other.zero(&giving, 0, 15 * PIECE);
+    giving.flush().expect("a flush");
+    // v: written fresh, nothing of it to give back.
+    for index in 0..30 {
+        model.write(
+            &waiting,
+            index * PIECE,
+            &pattern(100 + index, PIECE as usize),
+        );
+    }
+    waiting.flush().expect("a flush");
+    model.write(&waiting, 0, &pattern(200, PIECE as usize));
+    waiting.flush().expect("a flush");
+    // Both layers' checkpoint slots placed and everything pushed while the
+    // pool has room.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let theirs = stats(&source, "w-0");
+        let mine = stats(&source, "v-0");
+        if theirs.checkpoint_segments == 2
+            && theirs.pushed == theirs.end
+            && mine.checkpoint_segments == 2
+            && mine.pushed == mine.end
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what}: both layers' checkpoints placed, everything pushed: {mine:?} {theirs:?}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    fill_to(&place, KEPT);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let ready = loop {
+        let now = stats(&source, "v-0");
+        let theirs = stats(&source, "w-0");
+        if now.pool_short && now.pushed == now.end && theirs.unreached >= 1 {
+            break now;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what}: the pool short, v all pushed, w's segment 0 unreached: {now:?} {theirs:?}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    };
+    // v writes past its end segment, into one with no place.
+    let write = (ready.end / SEGMENT + 1) * SEGMENT - ready.end + MIB;
+    let writing = {
+        let disk = Arc::clone(&waiting);
+        thread::spawn(move || {
+            model.write(&disk, 16 * MIB, &pattern(900, write as usize));
+            disk.flush().expect("a flush");
+            model
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let now = stats(&source, "v-0");
+        assert!(!writing.is_finished(), "{what}: the write waits: {now:?}");
+        let (next, every) = now.room_asked;
+        if now.room_wanted != 0
+            && every == Duration::from_secs(1)
+            && next >= Duration::from_millis(600)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what}: the backoff at its longest: {now:?}"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+    let (next, _) = stats(&source, "v-0").room_asked;
+    let due = std::time::SystemTime::now() + next;
+    source.hold_give_back(false);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let (given_back, asked) = loop {
+        let theirs = source.traced(&LayerName::from("w-0"));
+        let given = theirs
+            .iter()
+            .find(|line| line.contains("given back 1 segments: [0]"))
+            .map(|line| traced_at(line));
+        let asked = given.and_then(|given| {
+            source
+                .traced(&LayerName::from("v-0"))
+                .iter()
+                .filter(|line| line.contains("room for the waiting write asked for"))
+                .map(|line| traced_at(line))
+                .find(|at| *at >= given)
+        });
+        if let (Some(given), Some(asked)) = (given, asked) {
+            break (given, asked);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what}: w's segment 0 given back and v's room asked for after it: {:?} {:?}",
+            stats(&source, "v-0"),
+            stats(&source, "w-0")
+        );
+        thread::sleep(Duration::from_millis(5));
+    };
+    let after = asked.duration_since(given_back).unwrap_or_default();
+    assert!(
+        after < Duration::from_millis(100) && (given_back >= due || asked < due),
+        "{what}: room asked for {after:?} after the other layer's give-back, the backoff's next ask due {:?} after the give-back",
+        due.duration_since(given_back).unwrap_or_default()
+    );
+    eprintln!("virtax-room-back: room asked for {after:?} after another layer's give-back");
+    // The write wants more than the one segment w gave back.
+    hand_back(&place, usize::MAX);
+    within_a_minute("the write, its room taken", &source, &["v-0"], {
+        let writing = writing;
+        move || writing.join().expect("the write")
+    })
+    .check(&waiting);
+}
+
+/// Many layers wait for room at a pool that has none, and room comes back
+/// from outside in a stream of small returns (one every 5 ms for 2 s): the
+/// asks stay bounded, each layer trying for room no more than once in
+/// ROOM_ASKED_FIRST (50 ms), a grant and a loan asked each time: about 80
+/// asks a layer in 2 s at the most.
+#[test]
+fn room_coming_back_in_a_stream_of_small_returns_asks_no_more_than_once_in_50_ms_a_layer() {
+    const LAYERS: u64 = 4;
+    let place = short_place(32);
+    for index in 0..LAYERS {
+        place.record.put(
+            &format!("v{index}"),
+            DISK,
+            &[],
+            Some(&format!("v{index}-0")),
+            Some("worker-0"),
+        );
+    }
+    let asked = Arc::new(AtomicU64::new(0));
+    let counting = Arc::new(Asks {
+        inner: place.record.view("worker-0"),
+        asked: Arc::clone(&asked),
+    });
+    let source = Engine::new(EngineConfig {
+        node: NodeName::from("worker-0"),
+        local: place.dir.path().join("worker-0"),
+        pools: HashMap::from([(PoolName::from("pool-a"), place.base() as Arc<dyn PoolIo>)]),
+        chunk: place.chunk,
+        segment: place.segment,
+        cluster: counting,
+        pieces: virtax_storage::engine::PIECES,
+    })
+    .expect("an engine");
+    source.hold_cleaning(true);
+    let disks: Vec<_> = (0..LAYERS)
+        .map(|index| {
+            source
+                .warm(&VolumeName::from(format!("v{index}").as_str()))
+                .expect("warm")
+        })
+        .collect();
+    for (index, disk) in disks.iter().enumerate() {
+        let mut model = Model::new(DISK);
+        scribble(&mut model, disk, 30 + index as u64, 20);
+        disk.flush().expect("a flush");
+    }
+    settle(&source);
+    fill_to(&place, 0);
+    let writing: Vec<_> = disks
+        .iter()
+        .map(|disk| {
+            let disk = Arc::clone(disk);
+            thread::spawn(move || {
+                for round in 0..20u64 {
+                    let _ = disk.write(0, &pattern(round + 77, (2 * MIB) as usize));
+                }
+                let _ = disk.flush();
+            })
+        })
+        .collect();
+    let since = Instant::now();
+    while source.waiting_volumes(Duration::from_secs(1)).len() < LAYERS as usize {
+        assert!(
+            since.elapsed() < Duration::from_secs(30),
+            "every layer waits for room"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    thread::sleep(Duration::from_millis(300));
+    let before = asked.load(Ordering::SeqCst);
+    thread::sleep(Duration::from_secs(2));
+    let quiet = asked.load(Ordering::SeqCst) - before;
+    let before = asked.load(Ordering::SeqCst);
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(2) {
+        source.room_comes_back();
+        thread::sleep(Duration::from_millis(5));
+    }
+    let asks = asked.load(Ordering::SeqCst) - before;
+    eprintln!(
+        "virtax-room-storm: {quiet} asks in 2 s with no room back, {asks} with room back every 5 ms, {LAYERS} layers"
+    );
+    // At most one try for room in 50 ms a layer, each a grant and a loan
+    // asked: 80 in 2 s, a few more for the tries already due when the
+    // stream began.
+    assert!(
+        asks <= LAYERS * 84,
+        "{asks} grants asked in 2 s by {LAYERS} waiting layers, room coming back every 5 ms ({quiet} with none)"
+    );
+    assert!(
+        asks >= LAYERS * 10,
+        "{asks} grants asked in 2 s: room coming back asks again ({quiet} with none)"
+    );
+    assert!(
+        writing.iter().all(|thread| !thread.is_finished()),
+        "the writes wait"
+    );
+    hand_back(&place, usize::MAX);
+    within_a_minute("the writes once room came", &source, &[], move || {
+        for thread in writing {
+            thread.join().expect("a write");
+        }
+    });
+}
+
+/// A push that failed for want of a segment waits to try again; room that
+/// comes back from outside ends the wait at once.
+#[test]
+fn a_push_waiting_to_try_again_goes_on_when_room_comes_back() {
+    let place = Place::small();
+    let source = place.worker("worker-0");
+    let waiting = {
+        let source = Arc::clone(&source);
+        thread::spawn(move || {
+            let started = Instant::now();
+            let answer = source.pause_for_room(Duration::from_secs(5));
+            (answer, started.elapsed())
+        })
+    };
+    thread::sleep(Duration::from_millis(100));
+    source.room_comes_back();
+    let ((stopped, room_back), took) = waiting.join().expect("the wait");
+    assert!(!stopped && room_back, "the wait ends for room come back");
+    assert!(
+        took < Duration::from_millis(200),
+        "the wait ends at once once room comes back: {took:?}"
+    );
+    // Room back at once ends the wait no sooner than 50 ms: however often it
+    // comes back, one ask in 50 ms at the most.
+    let waiting = {
+        let source = Arc::clone(&source);
+        thread::spawn(move || {
+            let started = Instant::now();
+            let answer = source.pause_for_room(Duration::from_secs(5));
+            (answer, started.elapsed())
+        })
+    };
+    thread::sleep(Duration::from_millis(5));
+    source.room_comes_back();
+    let ((_, room_back), took) = waiting.join().expect("the wait");
+    assert!(
+        room_back && took >= Duration::from_millis(50) && took < Duration::from_millis(150),
+        "room back at once ends the wait at 50 ms: {took:?}"
+    );
+    let started = Instant::now();
+    let (stopped, room_back) = source.pause_for_room(Duration::from_millis(100));
+    assert!(!stopped && !room_back);
+    assert!(
+        started.elapsed() >= Duration::from_millis(100),
+        "else it waits its time"
+    );
+    let _ = source.stop();
+}
+
+/// Many pushes pause at a full pool, each waiting to try again: they sleep
+/// until room comes back or their time is up, and wake for nothing else.
+#[test]
+fn pauses_for_room_wake_only_when_room_comes_back_or_their_time_is_up() {
+    const PAUSES: u64 = 64;
+    let place = Place::small();
+    let source = place.worker("worker-0");
+    let pausing: Vec<_> = (0..PAUSES)
+        .map(|_| {
+            let source = Arc::clone(&source);
+            thread::spawn(move || {
+                let started = Instant::now();
+                let answer = source.pause_for_room(Duration::from_secs(5));
+                (answer, started.elapsed())
+            })
+        })
+        .collect();
+    thread::sleep(Duration::from_millis(100));
+    let before = source.room_pause_wakes();
+    thread::sleep(Duration::from_millis(500));
+    let quiet = source.room_pause_wakes() - before;
+    source.room_comes_back();
+    let mut longest = Duration::ZERO;
+    for one in pausing {
+        let ((stopped, room_back), took) = one.join().expect("a pause");
+        assert!(!stopped && room_back, "each pause ends for room come back");
+        longest = longest.max(took);
+    }
+    let woke = source.room_pause_wakes() - before;
+    eprintln!(
+        "virtax-pause-wakes: {quiet} wake-ups of {PAUSES} pauses in 500 ms with nothing come back, {woke} in all"
+    );
+    assert!(
+        quiet <= PAUSES / 4,
+        "{quiet} wake-ups of {PAUSES} pauses in 500 ms while nothing came back"
+    );
+    assert!(
+        woke <= PAUSES * 3,
+        "{woke} wake-ups of {PAUSES} pauses ended by one return of room"
+    );
+    assert!(
+        longest < Duration::from_millis(900),
+        "the pauses ended once room came back: the longest took {longest:?}"
+    );
+    let _ = source.stop();
+}
+
+/// A push that failed for an error of the pool, not for want of room,
+/// keeps its backoff while room comes back elsewhere: it tries again no
+/// sooner for it.
+#[test]
+fn a_push_failing_for_the_pools_error_keeps_its_backoff_as_room_comes_back() {
+    let place = Place::small();
+    place
+        .record
+        .put("v", 8 * MIB, &[], Some("v-0"), Some("worker-0"));
+    let gated = Arc::new(WritesHeld::new(place.base()));
+    let source = place.worker_on("worker-0", Arc::clone(&gated) as Arc<dyn PoolIo>);
+    let disk = source.warm(&VolumeName::from("v")).expect("warm");
+    let mut model = Model::new(8 * MIB);
+    scribble(&mut model, &disk, 87, 12);
+    disk.flush().expect("a flush");
+    let since = Instant::now();
+    while gated.holds() == 0 {
+        assert!(
+            since.elapsed() < Duration::from_secs(30),
+            "the push waits on the pool"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    gated.fail();
+    // The backoff run up past a second.
+    thread::sleep(Duration::from_millis(2500));
+    let quiet_from = gated.refused.load(Ordering::SeqCst);
+    thread::sleep(Duration::from_secs(3));
+    let quiet = gated.refused.load(Ordering::SeqCst) - quiet_from;
+    let from = gated.refused.load(Ordering::SeqCst);
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(3) {
+        source.room_comes_back();
+        thread::sleep(Duration::from_millis(5));
+    }
+    let tried = gated.refused.load(Ordering::SeqCst) - from;
+    eprintln!(
+        "virtax-io-backoff: {quiet} writes refused in 3 s with no room back, {tried} with room back every 5 ms"
+    );
+    assert!(
+        tried <= quiet.max(1) * 3 + 4,
+        "{tried} writes tried in 3 s as room came back, {quiet} in 3 s with none: the backoff is kept"
+    );
+    drop(disk);
+    let _ = source.stop_within(Duration::from_secs(1));
+}
+
 /// What `writer` writes the `turn`th time in `round`: each sector says so.
 fn turn_of(round: u64, writer: u64, turn: u64, len: usize) -> Vec<u8> {
     let name = format!("round {round:>4} writer {writer:>2} turn {turn}");
