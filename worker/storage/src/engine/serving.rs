@@ -1,8 +1,8 @@
-//! What a guest's request is served for, known to the thread that carries it
-//! out: a write that waits in the disk (for room in the pool, or for its
-//! live layer to take writes) waits no more once that has ended (its queue
-//! is stopped, or its session is over), and is not written. It is never
-//! answered then, and stays in flight for whatever serves the disk next.
+//! The session a guest's request is served in, known to the thread that
+//! carries it out: a write that waits in the disk (for room in the pool, or
+//! for its live layer to take writes) waits no more once its session has
+//! ended, and is not written. It is never answered then, and stays in
+//! flight for whatever serves the disk next.
 
 use std::cell::RefCell;
 use std::sync::Arc;

@@ -1534,80 +1534,6 @@ fn a_write_given_up_at_its_session_s_end_is_taken_again_by_the_next_and_written_
     );
 }
 
-/// The vmm, alive, stops the queue to hold its machine still (a move, a
-/// capture, a hibernation) while a write waits for room, its region keeping
-/// what is in flight: the stop is answered at once, the write is given up
-/// unwritten and the guest is told nothing of it, though its memory is still
-/// mapped; whatever serves the disk next takes it up again and writes it
-/// once.
-#[test]
-fn a_queue_stopped_to_hold_its_machine_gives_up_a_write_waiting_for_room_and_the_next_writes_it_once()
- {
-    let block = Arc::new(GivenUpOnce::default());
-    let file = memfd_named(c"virtax-held-still");
-    let landing = Arc::new(super::Landing::default());
-    let mut region = None;
-    let first = tracked_ring(
-        block.clone(),
-        &file,
-        Arc::new(super::Mapped::of_volume(Arc::clone(&landing))),
-        &mut region,
-        0,
-    );
-    std::thread::sleep(ROOM);
-    first.change(0, OUT, 8);
-    first.submit(1);
-    while block.calls.load(Ordering::SeqCst) == 0 {
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    std::thread::sleep(Duration::from_millis(100));
-    let Ring {
-        frontend,
-        serving,
-        memory,
-        ..
-    } = first;
-    let (based, base) = channel();
-    let stopping = std::thread::spawn(move || {
-        let _ = based.send(frontend.get_vring_base(0).unwrap());
-        frontend
-    });
-    let base = base
-        .recv_timeout(Duration::from_secs(3))
-        .expect("the stop is answered though a write waited for room");
-    assert_eq!(base, 1, "the base counts the write as taken");
-    assert_eq!(
-        memory.read_obj::<u16>(GuestAddress(USED + 2)).unwrap(),
-        0,
-        "the guest is told nothing of the write"
-    );
-    assert_eq!(
-        memory
-            .read_obj::<u8>(GuestAddress(BUFFERS + 0x1fff))
-            .unwrap(),
-        0xff,
-        "its status is not written, though the memory is mapped"
-    );
-    assert_eq!(*block.said.lock().unwrap(), ["given up"]);
-    drop(stopping.join().unwrap());
-    serving.join().unwrap().unwrap();
-    let second = tracked_ring(
-        block.clone(),
-        &file,
-        Arc::new(super::Mapped::of_volume(Arc::clone(&landing))),
-        &mut region,
-        u16::try_from(base).unwrap(),
-    );
-    second.until_answered(1, Duration::from_secs(5));
-    std::thread::sleep(ROOM);
-    assert_eq!(second.answered(), 1, "the write is answered once");
-    assert_eq!(second.status(0), 0, "and answered done");
-    assert_eq!(
-        *block.said.lock().unwrap(),
-        ["given up", "taken again begins", "written"]
-    );
-}
-
 /// A disk whose writes wait as the engine's wait for room, until room comes
 /// (`open`) or what they were asked for ends.
 #[derive(Default)]
@@ -1660,13 +1586,22 @@ impl Block for RoomComes {
     }
 }
 
-/// Without the vmm's region nothing would take a given up write up again:
-/// a queue stopped by a vmm that is alive waits for a write waiting for
-/// room, as it always has, and answers it done once room comes.
-#[test]
-fn a_queue_stopped_without_the_vmm_s_region_waits_for_a_write_waiting_for_room() {
+/// A queue stopped by a vmm that is alive (a plain stop, or a hold for a
+/// move, a capture or a hibernation) waits for a write waiting for room, as
+/// it always has, and answers it done once room comes: with the vmm's region
+/// of what is in flight or without it.
+fn a_queue_stopped_by_a_live_vmm_waits_for_a_write_waiting_for_room(tracked: bool) {
     let block = Arc::new(RoomComes::default());
-    let ring = ring(block.clone(), watcher());
+    let ring = match tracked {
+        true => tracked_ring(
+            block.clone(),
+            &memfd_named(c"virtax-held-waits"),
+            Arc::new(super::Mapped::default()),
+            &mut None,
+            0,
+        ),
+        false => ring(block.clone(), watcher()),
+    };
     std::thread::sleep(ROOM);
     ring.change(0, OUT, 8);
     ring.submit(1);
@@ -1700,4 +1635,14 @@ fn a_queue_stopped_without_the_vmm_s_region_waits_for_a_write_waiting_for_room()
     );
     drop(stopping.join().unwrap());
     serving.join().unwrap().unwrap();
+}
+
+#[test]
+fn a_queue_stopped_by_a_live_vmm_with_its_region_waits_for_a_write_waiting_for_room() {
+    a_queue_stopped_by_a_live_vmm_waits_for_a_write_waiting_for_room(true);
+}
+
+#[test]
+fn a_queue_stopped_by_a_live_vmm_without_its_region_waits_for_a_write_waiting_for_room() {
+    a_queue_stopped_by_a_live_vmm_waits_for_a_write_waiting_for_room(false);
 }

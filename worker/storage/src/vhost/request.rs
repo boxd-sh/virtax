@@ -40,7 +40,7 @@ enum Status {
     Done = 0,
     Failed = 1,
     Unsupported = 2,
-    /// Given up unwritten as its queue stopped: never said to the guest.
+    /// Given up unwritten as its session ended: never said to the guest.
     GivenUp = 0xff,
 }
 
