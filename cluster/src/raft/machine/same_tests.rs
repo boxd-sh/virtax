@@ -554,3 +554,118 @@ fn a_log_raised_to_the_seventh_rules_in_its_middle_is_held_alike_every_way() {
         );
     }
 }
+
+/// A log at the ninth rules, its nodes then saying they apply the tenth, the
+/// raise to the tenth, and a log at the tenth after it.
+fn raised_to_the_tenth(seed: u64) -> (Vec<proto::Change>, usize) {
+    use proto::change::Change as C;
+    let mut changes = generator::generated(seed, STEPS / 3, 9);
+    let mut named: Vec<String> = Vec::new();
+    for change in &changes {
+        let node = match &change.change {
+            Some(C::Join(join)) => &join.name,
+            Some(C::Built(built)) => &built.node,
+            _ => continue,
+        };
+        if !named.contains(node) {
+            named.push(node.clone());
+        }
+    }
+    for node in named {
+        for change in [
+            C::Health(proto::FoundHealth {
+                node: node.clone(),
+                found: proto::Found::Alive as i32,
+            }),
+            C::Built(proto::Built {
+                node,
+                build: String::from("build10"),
+                applies: Some(proto::Applies { from: 1, to: 10 }),
+                size: None,
+            }),
+        ] {
+            changes.push(proto::Change {
+                change: Some(change),
+            });
+        }
+    }
+    let raised = changes.len();
+    changes.push(proto::Change {
+        change: Some(C::RaiseRules(proto::RaiseRules { to: 10 })),
+    });
+    changes.extend(generator::generated(seed + 100, STEPS / 3, 10));
+    (changes, raised)
+}
+
+fn frozen_in_chains(state: &crate::state::State) -> usize {
+    state
+        .table::<crate::state::Volumes>()
+        .scan(..)
+        .flat_map(|volume| volume.chain.iter())
+        .filter(|layer| layer.is() == proto::chain_layer::Is::Frozen)
+        .count()
+}
+
+/// A log at the ninth rules raised to the tenth in its middle, whose raise
+/// takes the layers never written out of their chains: through every way a
+/// node holds the state, the node opened again from its keep just before
+/// the raise, at it and just after; and a learner sent the state row by row
+/// on either side of the raise, which then applies the rest of the log,
+/// comes to the very state the node that sent it comes to.
+#[test]
+fn a_log_raised_to_the_tenth_rules_in_its_middle_brings_a_learner_sent_either_side_to_the_same_state()
+ {
+    let shape = canonical::Shape::of(&canonical::descriptors());
+    for seed in SEEDS {
+        let (changes, raised) = raised_to_the_tenth(seed);
+        let differ = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime")
+            .block_on(through_a_node_along(
+                &shape,
+                seed,
+                9,
+                &changes,
+                &[raised - 1, raised, raised + 1],
+            ));
+        assert!(differ.is_empty(), "seed {seed}: {differ:#?}");
+        let mut sender = crate::state::State::decode(&start(9, seed)).expect("the start reads");
+        let mut learners: Vec<(usize, crate::state::State)> = Vec::new();
+        let mut swept = 0;
+        for (at, change) in changes.iter().enumerate() {
+            let before = frozen_in_chains(&sender);
+            let _ = apply::apply_to(&mut sender, change.clone());
+            if at == raised {
+                swept = before - frozen_in_chains(&sender);
+            }
+            for learner in &mut learners {
+                let _ = apply::apply_to(&mut learner.1, change.clone());
+            }
+            if [raised - 1, raised].contains(&at) {
+                for before in [false, true] {
+                    let read = sent_row_by_row(&sender, before)
+                        .unwrap_or_else(|why| panic!("seed {seed}, after change {at}: {why}"));
+                    assert!(read == sender, "seed {seed}, after change {at}: as sent");
+                    learners.push((at, read));
+                }
+            }
+        }
+        assert_eq!(crate::rules_of(&sender), 10, "seed {seed}: raised");
+        assert!(
+            swept > 0,
+            "seed {seed}: the raise takes layers never written out of their chains"
+        );
+        for (at, learner) in &learners {
+            assert!(
+                *learner == sender,
+                "seed {seed}: a learner sent the state after change {at} ({}) comes to another state",
+                if *at < raised {
+                    "before the raise"
+                } else {
+                    "after it"
+                }
+            );
+        }
+    }
+}
