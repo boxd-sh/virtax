@@ -2660,7 +2660,7 @@ impl Engine {
                 break;
             }
         }
-        tracing::warn!(%volume, layer = %missing, own = ?own, "a volume whose chain names a layer no storage server made is let go as it is: what this server wrote of it is made whole, and the layer nobody made is not asked for");
+        tracing::warn!(%volume, layer = %missing, own = ?own, "a volume whose chain names a layer no storage server made is let go as it is: what this server wrote of it is made whole, and the layer nobody made is not asked for; the disk opens nowhere until that layer is recorded empty: `virtax-control layers --not-whole` lists it, and `virtax-control empty` records it whole once no worker holds the disk");
         if let Some(own) = own {
             let layer = self.frozen_layer(&own, segments, None)?;
             self.give_up_unused(&[layer])?;
