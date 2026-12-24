@@ -499,6 +499,10 @@ pub struct Heard {
     /// The layers each volume's storage server said are out of its chain
     /// here, as the record took them out (from the tenth rules).
     pub unchained: BTreeMap<VolumeName, BTreeSet<LayerName>>,
+    /// The disk layers the storage server said hold nothing, on this run of
+    /// the program: kept below the tenth rules too, so that a raise after
+    /// them relays them, as the storage server says each once a run.
+    pub said_empty: BTreeSet<LayerName>,
     /// The layer each warm volume's writes went to when its storage server
     /// last said it was warm; a freeze since is in `frozen`, which a warm
     /// that names its layer clears, so the storage server's last word wins.
@@ -988,6 +992,19 @@ impl Hearing {
             .disk
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(disk);
+    }
+
+    /// Relays, from the tenth rules, every layer the storage server said on
+    /// this run holds nothing that a chain of the view still names: those
+    /// said before the rules were raised, which it does not say again.
+    pub fn relay_said_empty<C: Cluster>(&self, cluster: &C) {
+        if cluster.rules() < 10 {
+            return;
+        }
+        let said: Vec<LayerName> = self.read(|heard| heard.said_empty.iter().cloned().collect());
+        for layer in said {
+            register_unless_known(cluster, self, Change::HoldsNothing { layer });
+        }
     }
 
     /// Forgets that `volume`'s storage server said it was not written, before
@@ -1885,16 +1902,15 @@ async fn hear<C: Cluster>(
                     tracing::info!(layers = layers.len(), "told the layers kept locally");
                     heard.change(|heard| heard.local = Some(layers));
                 }
-                T::Empty(empty) if cluster.rules() >= 10 => {
-                    for layer in empty.layers {
-                        tracing::info!(%layer, "told it holds nothing: the record takes it out of every chain");
-                        register_unless_known(
-                            cluster,
-                            heard,
-                            Change::HoldsNothing {
-                                layer: LayerName::from(layer),
-                            },
-                        );
+                T::Empty(empty) => {
+                    let layers: Vec<LayerName> =
+                        empty.layers.into_iter().map(LayerName::from).collect();
+                    heard.change(|heard| heard.said_empty.extend(layers.iter().cloned()));
+                    if cluster.rules() >= 10 {
+                        for layer in layers {
+                            tracing::info!(%layer, "told it holds nothing: the record takes it out of every chain");
+                            register_unless_known(cluster, heard, Change::HoldsNothing { layer });
+                        }
                     }
                 }
                 T::Frozen(frozen) => {

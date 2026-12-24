@@ -4474,6 +4474,11 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             self.chains.clear();
             return;
         }
+        self.shared
+            .parts
+            .link
+            .heard
+            .relay_said_empty(self.shared.parts.cluster.as_ref());
         let here: BTreeSet<VolumeName> = {
             let warm: BTreeSet<VolumeName> = self
                 .shared
