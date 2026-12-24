@@ -1644,19 +1644,29 @@ impl Engine {
         }
         found.refuse_overwritten(&any)?;
         let mine = self.holds_all(&found);
-        if self.set_aside_unless_fits(name, &found, true)? {
-            let layer = self.recovered(name, &found, Phase::Sealed)?;
-            self.remember(&layer);
-            self.start_pushing(&layer);
-            return Ok(layer);
+        // Read before the copy may be set aside: where the freeze recorded
+        // the layer ends, which the layer must reach to be told whole.
+        let frozen_at = super::layer::recorded_frozen_at(
+            &self.shared.layers_root.join(escaped(name.as_str())),
+            name.as_str(),
+        );
+        let layer = if self.set_aside_unless_fits(name, &found, true)? {
+            self.recovered(name, &found, Phase::Sealed)?
+        } else if mine && !found.log.is_empty() {
+            self.replayed(name, &found, end, Phase::Sealed)?
+        } else {
+            return Err(EngineError::NotWhole(any));
+        };
+        let (_, reached) = layer.pushed_and_end();
+        if let Some(frozen_at) = frozen_at
+            && reached < frozen_at
+        {
+            tracing::error!(layer = %name, reached, frozen_at, "a frozen layer reaches less than where its freeze recorded it ends: it is never told whole");
+            layer.short_of_frozen();
         }
-        if mine && !found.log.is_empty() {
-            let layer = self.replayed(name, &found, end, Phase::Sealed)?;
-            self.remember(&layer);
-            self.start_pushing(&layer);
-            return Ok(layer);
-        }
-        Err(EngineError::NotWhole(any))
+        self.remember(&layer);
+        self.start_pushing(&layer);
+        Ok(layer)
     }
 
     /// Opens disk layer `name`, pinned here and not known here yet, from what
@@ -2521,14 +2531,15 @@ impl Engine {
         frozen.push(Arc::clone(&old));
         disk.replace(Chain::new(Some(Arc::clone(&fresh)), frozen));
         let end = old.seal();
-        // Where the layer ends is made safe before the freeze is told: in the
-        // pool when the push has reached it, else in this worker's copy, so
-        // that a power loss can never leave it to be told whole short of it.
+        // Where the layer ends is made safe before the freeze is told, so
+        // that a power loss can never leave it told whole short of its end:
+        // one that took what the push had not reached leaves it never whole.
         let (pushed, _) = old.pushed_and_end();
-        if pushed < end
-            && let Err(error) = old.sync()
-        {
-            tracing::error!(%volume, frozen = %old.name, end, pushed, %error, "the end of a frozen layer was not made safe on this worker's disk: a power loss before the push reaches it could leave the layer short");
+        if let Err(error) = super::layer::frozen_at(&old, end) {
+            tracing::error!(%volume, frozen = %old.name, end, %error, "where a frozen layer ends was not recorded on this worker's disk; its copy is synced before the freeze is told instead");
+            if let Err(error) = old.sync() {
+                tracing::error!(%volume, frozen = %old.name, end, pushed, %error, "the end of a frozen layer was not made safe on this worker's disk: a power loss before the push reaches it could leave the layer short");
+            }
         }
         let took = started.elapsed();
         self.remember(&fresh);
@@ -2541,7 +2552,7 @@ impl Engine {
         old.sealed();
         // The copy is made safe on the way to whole (`finish` waits for
         // this): begun now, alongside the push of what is left of the log.
-        if pushed >= end {
+        {
             let syncing = Arc::clone(&old);
             self.shared
                 .spawn(format!("virtax-sync-{}", old.name), move || {

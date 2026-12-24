@@ -180,6 +180,11 @@ pub struct Layer {
     /// nothing left to sync waits for one under way to end, so that what
     /// either took up is on the disk once it answers.
     syncing: Mutex<()>,
+    /// Set for a frozen layer whose end, as its freeze recorded it, neither
+    /// this worker's copy nor the pool reaches (a power loss took it before
+    /// it was safe): it is never told whole, so no point is ready without
+    /// the last of what was written to it.
+    short_of_frozen: std::sync::atomic::AtomicBool,
 }
 
 /// A guest's writes that wait for the thread that holds the log to append
@@ -656,6 +661,7 @@ impl Layer {
             starved: std::sync::atomic::AtomicBool::new(false),
             removed: std::sync::atomic::AtomicBool::new(false),
             syncing: Mutex::new(()),
+            short_of_frozen: std::sync::atomic::AtomicBool::new(false),
             pushes: std::sync::atomic::AtomicUsize::new(0),
             short: std::sync::atomic::AtomicBool::new(false),
             pool_short: std::sync::atomic::AtomicBool::new(false),
@@ -2219,6 +2225,13 @@ impl Layer {
             }
         }
         Ok(())
+    }
+
+    /// This frozen layer reaches less than where its freeze recorded it
+    /// ends: it is never told whole.
+    pub fn short_of_frozen(&self) {
+        self.short_of_frozen
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     pub fn seal(&self) -> u64 {
@@ -4521,10 +4534,33 @@ fn made_of(layer: &Layer, map: &BTreeMap<u32, PoolPlace>) -> Vec<(PoolName, u64)
 /// not read past its fetched chunks.
 pub const SAFE: &str = "safe";
 
+/// The file in a frozen layer's dir that says where its freeze found it
+/// ends, written and made safe before the freeze is told.
+pub const FROZEN: &str = "frozen";
+
 /// Records, made safe itself, that `layer`'s copy is safe through `end`.
 fn made_safe(layer: &Layer, end: u64) -> Result<(), EngineError> {
-    let path = layer.store.dir().join(SAFE);
-    let temporary = layer.store.dir().join("safe.new");
+    record_safely(layer, SAFE, end)
+}
+
+/// Records, made safe itself, where frozen `layer` ends.
+pub fn frozen_at(layer: &Layer, end: u64) -> Result<(), EngineError> {
+    record_safely(layer, FROZEN, end)
+}
+
+/// Where frozen layer `name`'s freeze recorded it ends, in its `dir`, if it
+/// did.
+pub fn recorded_frozen_at(dir: &Path, name: &str) -> Option<u64> {
+    fs::read(dir.join(FROZEN))
+        .ok()
+        .and_then(|record| Pushed::decode(&record).ok())
+        .filter(|marker| marker.tag == tag(name))
+        .map(|marker| marker.through)
+}
+
+fn record_safely(layer: &Layer, file: &str, end: u64) -> Result<(), EngineError> {
+    let path = layer.store.dir().join(file);
+    let temporary = layer.store.dir().join(format!("{file}.new"));
     let marker = Pushed {
         tag: layer.tag,
         through: end,
@@ -4537,7 +4573,7 @@ fn made_safe(layer: &Layer, end: u64) -> Result<(), EngineError> {
         .and_then(|()| fs::rename(&temporary, &path))
         .and_then(|()| fs::File::open(layer.store.dir())?.sync_all())
         .map_err(|source| EngineError::Io {
-            what: format!("recording layer {}'s copy safe", layer.name),
+            what: format!("recording {file} for layer {}", layer.name),
             source,
         })?;
     crate::durable::synced(&path);
@@ -4590,6 +4626,13 @@ fn write_whole_map(
 }
 
 fn finish(shared: &Arc<Shared>, layer: &Arc<Layer>) -> Result<(), EngineError> {
+    if layer
+        .short_of_frozen
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        tracing::error!(layer = %layer.name, end = layer.log().end, "a frozen layer reaches less than where its freeze recorded it ends, in this worker's copy and in the pool: a power loss took the rest before it was safe. It is never told whole, and no point of it becomes ready");
+        return Ok(());
+    }
     // This worker reads a whole layer's log from its own copy without a
     // checksum: the copy is made safe before the layer is told whole, synced
     // while the map is written to the pool.

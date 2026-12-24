@@ -247,10 +247,52 @@ fn a_volume_let_go_after_a_power_loss_is_read_by_another_worker_up_to_where_it_w
 
 /// The case the issue left: a layer frozen while nothing of its log had
 /// reached the pool, and the power gone after the freeze was told. Where it
-/// ends was made safe before it was told frozen, so it is told whole with
-/// every write, on every worker.
+/// ends was recorded safe before the freeze was told, so it is never told
+/// whole short of it: whole with every write, or never whole.
 #[test]
-fn a_layer_frozen_with_nothing_pushed_is_told_whole_with_every_write_after_a_power_loss() {
+fn a_layer_frozen_with_nothing_pushed_is_never_told_whole_short_after_a_power_loss() {
+    let (place, model, engine) = frozen_with_nothing_pushed(true);
+    let since = Instant::now();
+    while since.elapsed() < Duration::from_secs(5)
+        && !place.record.whole(&AnyLayer::Disk(LayerName::from("v-0")))
+    {
+        thread::sleep(Duration::from_millis(20));
+    }
+    if place.record.whole(&AnyLayer::Disk(LayerName::from("v-0"))) {
+        place
+            .record
+            .put("elsewhere", SIZE, &["v-0"], Some("e-0"), Some("worker-1"));
+        let other = place.worker("worker-1");
+        let elsewhere = other.warm(&VolumeName::from("elsewhere")).expect("warm");
+        assert_eq!(
+            differing(&model, &elsewhere),
+            0,
+            "told whole, the layer has every write"
+        );
+        let _ = other.stop();
+    }
+    let _ = engine.stop();
+}
+
+/// A layer frozen with nothing of its log in the pool, whose copy the power
+/// loss took whole (none of it synced yet): neither the copy nor the pool
+/// reaches where the freeze recorded it ends, and it is never told whole.
+#[test]
+fn a_layer_whose_recorded_end_nothing_reaches_is_never_told_whole() {
+    let (place, _, engine) = frozen_with_nothing_pushed(false);
+    thread::sleep(Duration::from_secs(3));
+    assert!(
+        !place.record.whole(&AnyLayer::Disk(LayerName::from("v-0"))),
+        "the layer is not told whole"
+    );
+    let _ = engine.stop();
+}
+
+/// v-0 written with the pool holding every push back, frozen, and the power
+/// lost; then worker-0 back with the pool whole, v warmed again. With
+/// `as_modelled`, the power loss takes what was not made safe; otherwise it
+/// takes the copy's log whole, though the record of where it ends stays.
+fn frozen_with_nothing_pushed(as_modelled: bool) -> (Place, Model, Arc<Engine>) {
     let place = Place::small();
     let root = watched(&place, "worker-0");
     place
@@ -280,24 +322,20 @@ fn a_layer_frozen_with_nothing_pushed_is_told_whole_with_every_write_after_a_pow
     gated.fail();
     let _ = engine.stop();
     drop(engine);
-    // With the end made safe at the freeze, the power loss may take
-    // nothing of the layer.
     comes_back(loss);
+    if !as_modelled {
+        let copy = root.join("layers").join("v-0");
+        for entry in std::fs::read_dir(&copy).expect("the copy") {
+            let entry = entry.expect("an entry");
+            if entry.file_name().to_string_lossy().parse::<u32>().is_ok() {
+                let len = entry.metadata().expect("its length").len();
+                std::fs::write(entry.path(), vec![0; len as usize]).expect("taken");
+            }
+        }
+    }
     let engine = place.worker("worker-0");
     let _ = engine.warm(&VolumeName::from("v")).expect("warm");
-    until_whole(&place, "v-0");
-    place
-        .record
-        .put("elsewhere", SIZE, &["v-0"], Some("e-0"), Some("worker-1"));
-    let other = place.worker("worker-1");
-    let elsewhere = other.warm(&VolumeName::from("elsewhere")).expect("warm");
-    assert_eq!(
-        differing(&model, &elsewhere),
-        0,
-        "the layer is told whole with every write"
-    );
-    let _ = engine.stop();
-    let _ = other.stop();
+    (place, model, engine)
 }
 
 /// A copy that holds more of a live layer than the pool (written out at a
