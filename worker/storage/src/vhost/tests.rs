@@ -1432,6 +1432,9 @@ fn tracked_ring<B: Block>(
 struct GivenUpOnce {
     calls: AtomicUsize,
     said: Mutex<Vec<&'static str>>,
+    /// Whether a write taken again may be written: until then it waits, so
+    /// that a test sees what was answered before it.
+    may_write: std::sync::atomic::AtomicBool,
 }
 
 impl Block for GivenUpOnce {
@@ -1449,7 +1452,12 @@ impl Block for GivenUpOnce {
     fn write(&self, _: u64, _: &[u8]) -> Result<(), GaveUp> {
         if self.calls.fetch_add(1, Ordering::SeqCst) > 0 {
             self.said.lock().unwrap().push("taken again begins");
-            std::thread::sleep(Duration::from_millis(50));
+            let since = std::time::Instant::now();
+            while !self.may_write.load(Ordering::SeqCst)
+                && since.elapsed() < Duration::from_secs(30)
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
             self.said.lock().unwrap().push("written");
             return Ok(());
         }
@@ -1518,11 +1526,14 @@ fn a_write_given_up_at_its_session_s_end_is_taken_again_by_the_next_and_written_
         0,
     );
     serving.join().unwrap().unwrap();
+    // The write taken again is held from the disk until here: what the ring
+    // says now is what the first session answered, nothing.
     assert_eq!(
         memory.read_obj::<u16>(GuestAddress(USED + 2)).unwrap(),
         0,
-        "nothing is answered before the first session is done"
+        "the first session answers nothing"
     );
+    block.may_write.store(true, Ordering::SeqCst);
     second.until_answered(1, Duration::from_secs(5));
     std::thread::sleep(ROOM);
     assert_eq!(second.answered(), 1, "the write is answered once");

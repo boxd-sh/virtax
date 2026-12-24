@@ -1685,12 +1685,17 @@ impl Layer {
         let started = Instant::now();
         let mut waited = false;
         let mut stamp: Option<Stamp<'_>> = None;
-        // A write whose session has ended waits no more behind the bound.
+        // A write whose session has ended while it waited behind the bound
+        // waits no more, and is not appended, as one that waited for room.
+        let mut ended_behind_bound = false;
         while self.throttled.load(std::sync::atomic::Ordering::Acquire)
             && log.phase == Phase::Live
             && !log.dropped
-            && !super::serving::ended()
         {
+            if super::serving::ended() {
+                ended_behind_bound = true;
+                break;
+            }
             stamp.get_or_insert_with(|| Stamp::new(self));
             waited = true;
             if started.elapsed() > THROTTLE_MOST {
@@ -1736,7 +1741,8 @@ impl Layer {
             .into_iter()
             .chain(drained.iter().filter_map(|queued| queued.ended.clone()))
             .collect();
-        let (mut log, saw_short, ended) = self.wait_for_room(log, &all, &ends);
+        let (mut log, saw_short, ended_for_room) = self.wait_for_room(log, &all, &ends);
+        let ended = ended_behind_bound || ended_for_room;
         // A write that waited for the bound and then for room waited since
         // the first.
         drop(stamp);

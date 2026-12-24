@@ -10272,3 +10272,62 @@ fn a_drop_waiting_for_its_kept_give_backs_ends_at_a_stop() {
     );
     assert!(!told_dropped(&place, &volume), "nothing told dropped");
 }
+
+/// A write that waits behind the log's bound in the pool (a pool that holds
+/// what is pushed to it, so the log comes over its bound) waits no more once
+/// the session it was asked in has ended, and is not appended.
+#[test]
+fn a_write_waiting_behind_the_bound_whose_session_ends_is_not_written() {
+    let place = Place::small();
+    let size = 32 * MIB;
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-0"));
+    let gated = Arc::new(WritesHeld::new(place.base()));
+    let engine = place.worker_on("worker-0", Arc::clone(&gated) as Arc<dyn PoolIo>);
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    let mut model = Model::new(size);
+    let since = Instant::now();
+    let mut round = 0u64;
+    while !stats(&engine, "v-0").throttled {
+        assert!(
+            since.elapsed() < Duration::from_secs(60),
+            "the log comes over its bound: {:?}",
+            stats(&engine, "v-0")
+        );
+        model.write(&disk, (round % 16) * MIB, &pattern(round + 1, MIB as usize));
+        round += 1;
+    }
+    let before = stats(&engine, "v-0");
+    assert_eq!(before.room_wanted, 0, "no write waits for room");
+    let ended = Arc::new(AtomicBool::new(false));
+    let (done, written) = std::sync::mpsc::channel();
+    let writing = {
+        let disk = Arc::clone(&disk);
+        let ended = Arc::clone(&ended);
+        thread::spawn(move || {
+            let _serving = virtax_storage::engine::serving::Serving::begin(ended);
+            let _ = done.send(disk.write(16 * MIB, &pattern(99, MIB as usize)));
+        })
+    };
+    assert!(
+        written.recv_timeout(Duration::from_millis(500)).is_err(),
+        "a write waits behind the bound"
+    );
+    ended.store(true, Ordering::Release);
+    assert!(
+        matches!(
+            written
+                .recv_timeout(Duration::from_secs(1))
+                .expect("the write waits no more"),
+            Err(DiskError::Ended(_))
+        ),
+        "the write whose session ended is not written"
+    );
+    writing.join().expect("the writer");
+    assert_eq!(stats(&engine, "v-0").end, before.end, "nothing is appended");
+    gated.let_go();
+    model.check(&disk);
+    drop(disk);
+    let _ = engine.stop();
+}
