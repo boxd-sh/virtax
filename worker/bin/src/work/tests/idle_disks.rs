@@ -297,6 +297,43 @@ async fn a_layer_the_record_took_out_before_this_worker_started_is_unchained_at_
     }
 }
 
+/// From the tenth rules a pinned layer the storage server cannot open, and
+/// so refuses to take out of a chain, keeps no other layer in it: each layer
+/// a volume first seen here may have open is ordered out on its own, and
+/// those that open are taken out.
+#[tokio::test]
+async fn at_first_sight_a_pinned_layer_that_does_not_open_keeps_no_other_layer_in_a_chain() {
+    let bench = Bench::new().await;
+    bench.local.at_the_tenth_rules();
+    let (orphan, pinned) = ("dsk-taken-out-before", "dsk-pinned-unopenable");
+    {
+        let mut here = bench.here.lock().unwrap();
+        for layer in [orphan, pinned] {
+            here.local.push(wire::AnyLayer {
+                kind: Some(wire::any_layer::Kind::Disk(layer.to_owned())),
+            });
+        }
+        here.unopenable.insert(pinned.to_owned());
+    }
+    let machine = "m-pinned";
+    create_with_idle_disk(&bench, machine, "10.64.0.13").await;
+    let done = || -> Vec<(String, Vec<String>)> { bench.here.lock().unwrap().unchained.clone() };
+    let since = std::time::Instant::now();
+    while done().len() < 2 && since.elapsed() < Duration::from_secs(5) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut said = done();
+    said.sort();
+    assert_eq!(
+        said,
+        ["data", "root"]
+            .map(|name| (format!("{machine}.{name}"), vec![orphan.to_owned()]))
+            .to_vec(),
+        "each volume first seen here has the layer that opens taken out, the pinned one refused alone"
+    );
+    bench.end().await;
+}
+
 /// A worker at the tenth rules whose storage server is of a build before
 /// them, which reads no freeze's if_written, freezes the idle disk at each
 /// capture as before them: the server answers frozen, the point names the

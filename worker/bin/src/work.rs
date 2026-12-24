@@ -4519,13 +4519,17 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 .into_iter()
                 .filter(|layer| !named.contains(layer))
                 .collect();
+            // One order a layer: a pinned layer the storage server cannot
+            // open refuses its order, and the others are taken out still.
             if !left.is_empty() {
                 for volume in &first_seen {
                     tracing::info!(%volume, layers = ?left, "a volume first seen here since this worker started or took it over may have open layers the record took out before: they are taken out of its chain, and those it does not have are taken as done");
-                    self.shared.parts.link.order(Order::Unchain {
-                        volume: volume.clone(),
-                        layers: left.clone(),
-                    });
+                    for layer in &left {
+                        self.shared.parts.link.order(Order::Unchain {
+                            volume: volume.clone(),
+                            layers: vec![layer.clone()],
+                        });
+                    }
                 }
             }
         }
@@ -9838,7 +9842,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let mut ordered: Vec<LayerName> = Vec::new();
         // The layer each disk's last step freezes, by this worker's orders:
         // the top of the point's disk where its storage server froze it on a
-        // build before, which does not say what it froze.
+        // build before, which does not say what it froze. Never the view's:
+        // for one step it is the layer the storage server said it writes.
         let mut last_frozen: BTreeMap<VolumeName, LayerName> = BTreeMap::new();
         for (volume, live) in &lives {
             let here = self.parts.link.heard.read(|heard| {
@@ -9853,9 +9858,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 None => vec![live.clone()],
             };
             if let Some(froze) = match through.len() {
-                0 | 1 => here
-                    .clone()
-                    .or_else(|| now.volumes.get(volume).and_then(|found| found.live.clone())),
+                0 | 1 => here.clone(),
                 steps => through.get(steps - 2).cloned(),
             } {
                 last_frozen.insert(volume.clone(), froze);

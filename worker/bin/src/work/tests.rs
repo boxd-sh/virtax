@@ -2022,7 +2022,10 @@ struct Here {
     says_no_top: bool,
     /// Each volume's top frozen layer here, as its freezes here made it.
     tops: BTreeMap<String, String>,
-    /// The Unchain orders come: volume, and the layers named.
+    /// Disk layers pinned here that do not open: an Unchain naming one is
+    /// refused whole, as the storage server refuses it.
+    unopenable: BTreeSet<String>,
+    /// The Unchain orders done: volume, and the layers named.
     unchained: Vec<(String, Vec<String>)>,
     /// Says it takes LetGo.
     lets_go: bool,
@@ -2310,6 +2313,21 @@ impl FakeStorage {
                     .push(("resume", resume.volume.clone()));
                 vec![told(wire::told::Told::Resumed(wire::TellResumed {
                     volume: resume.volume,
+                }))]
+            }
+            O::Unchain(unchain)
+                if unchain
+                    .layers
+                    .iter()
+                    .any(|layer| self.here.lock().unwrap().unopenable.contains(layer)) =>
+            {
+                vec![told(wire::told::Told::Failed(wire::TellFailed {
+                    order: Some(wire::Ordered {
+                        order: Some(O::Unchain(unchain)),
+                        trace: None,
+                    }),
+                    why: String::from("a pinned layer does not open here"),
+                    ..Default::default()
                 }))]
             }
             O::Unchain(unchain) => {
