@@ -113,6 +113,8 @@ pub(super) struct Memories {
     /// Every freeze is refused as the host's module refuses one of a region
     /// that has as many layers as a region may have.
     pub(super) refusing_freezes: Arc<AtomicBool>,
+    /// While refusing, how many freezes are let through first.
+    pub(super) let_through: Arc<AtomicUsize>,
     holding_saves: Arc<AtomicBool>,
     saves_begun: Arc<AtomicUsize>,
     holding_brings: Arc<AtomicBool>,
@@ -163,6 +165,12 @@ impl Memory for Memories {
         if self
             .refusing_freezes
             .load(std::sync::atomic::Ordering::SeqCst)
+            && self
+                .let_through
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_err()
         {
             return Err(std::io::Error::from_raw_os_error(libc::ENOSPC).into());
         }

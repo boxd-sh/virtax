@@ -7310,6 +7310,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     }
                 }
                 let mut failures: Vec<(PointId, Unthrough)> = Vec::new();
+                // In the order they were asked, the lowest top first: a later
+                // point's hold would otherwise have to freeze an earlier one's
+                // top, which only that point's own hold freezes.
+                let mut captures = captures;
+                let view = self.parts.cluster.state();
+                captures.sort_by_key(|(point, found)| (asked_at(&view, found), point.clone()));
                 let mut captures = captures.into_iter();
                 while let Some((point, found)) = captures.next() {
                     use tracing::Instrument;
@@ -7802,11 +7808,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         id: &MachineId,
         wanted: &Machine,
     ) -> anyhow::Result<()> {
-        if wanted.moving.is_none()
-            && waiting::reason(id, waiting::Source::Moved)
-                .is_some_and(|said| said.starts_with(MOVE_WAITS_FOR))
-        {
-            waiting::over(id, waiting::Source::Moved);
+        // A move waiting for a point says so only while one waits and the
+        // move is still wanted.
+        if wanted.moving.is_none() || waiting_point(&self.parts.cluster.state(), id).is_none() {
+            waiting::over(id, waiting::Source::PointFirst);
         }
         if wanted.wanted == Phase::Stopped && !self.holds_volumes_for(id) {
             self.arriving(id, false);
@@ -8072,15 +8077,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     tracing::info!(%id, %to, %point, "the machine's move waits until its capture is taken here: a point's disks are frozen only while its machine is held still for it");
                     waiting::says(
                         id,
-                        waiting::Source::Moved,
-                        format!("{MOVE_WAITS_FOR}{point} is taken here, before it moves to {to}"),
+                        waiting::Source::PointFirst,
+                        format!(
+                            "its move to {to} waits until its capture as point {point} is taken here"
+                        ),
                     );
                     return Ok(());
-                }
-                if waiting::reason(id, waiting::Source::Moved)
-                    .is_some_and(|said| said.starts_with(MOVE_WAITS_FOR))
-                {
-                    waiting::over(id, waiting::Source::Moved);
                 }
                 let span = machine_span(
                     virtax_program::telemetry::metrics::spans::MACHINE_MOVE,
@@ -9772,7 +9774,16 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             }
         };
         let now = self.parts.cluster.state();
+        // Nothing but a point's own hold freezes the layer it names as a
+        // disk's top: a capture's hold stops its steps before the top of
+        // another point that waits, which goes on taking the disk's writes
+        // until that point's own hold, and waits for its last step only.
+        let others = match (&held_for, kept) {
+            (HeldFor::Point, Kept::ForCallers) => waiting_tops_but(&now, Some(point)),
+            _ => BTreeMap::new(),
+        };
         let mut ordered: Vec<LayerName> = Vec::new();
+        let mut targets: Vec<(VolumeName, LayerName)> = Vec::new();
         for (volume, live) in &lives {
             let here = self.parts.link.heard.read(|heard| {
                 heard
@@ -9781,10 +9792,26 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     .or_else(|| heard.lives.get(volume))
                     .cloned()
             });
-            let through = match now.volumes.get(volume) {
+            let mut through = match now.volumes.get(volume) {
                 Some(found) => held_steps(&found.frozen, found.live.as_ref(), here.as_ref(), live),
                 None => vec![live.clone()],
             };
+            if let Some(Some(tops)) = others.get(volume) {
+                let mut froze = here.clone();
+                let stop = through.iter().position(|step| {
+                    let stops = froze.as_ref().is_some_and(|froze| tops.contains(froze));
+                    froze = Some(step.clone());
+                    stops
+                });
+                if let Some(stop) = stop.filter(|stop| *stop > 0) {
+                    tracing::info!(%id, %point, %volume, steps = ?through, stop, "a hold for a point stops its steps at another waiting point's top, which only that point's own hold freezes");
+                    through.truncate(stop);
+                }
+            }
+            targets.push((
+                volume.clone(),
+                through.last().cloned().unwrap_or_else(|| live.clone()),
+            ));
             for step in through {
                 while self
                     .parts
@@ -9806,7 +9833,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 "its disks to be frozen",
                 |order| matches!(order, Order::Freeze { live, .. } if ordered.contains(live)),
                 |heard| {
-                    lives
+                    targets
                         .iter()
                         .all(|(volume, live)| heard.frozen.get(volume) == Some(live))
                 },
@@ -10470,6 +10497,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         built: &Option<vmm::AsBuilt>,
         window: &mut Option<durable::Window>,
     ) -> anyhow::Result<Handed> {
+        // Nothing but a point's own hold freezes the layer it names as a
+        // disk's top: a capture waiting since the move began is taken first,
+        // here, and the move is called off for this round.
+        if let Some(waiting) = waiting_point(&self.parts.cluster.state(), id) {
+            bail!("its capture as point {waiting} waits to be taken here, before it moves to {to}");
+        }
         let at_most = wanted.held_still_at_most.unwrap_or(self.still_at_most);
         let taken = self
             .held_still(
@@ -11717,9 +11750,19 @@ fn runs_elsewhere_by_mistake(state: &State, id: &MachineId, phase: Phase) -> boo
 /// point; None where a point's disk, or its top, is not known. A point that
 /// names no disks names no top, and a ready point has nothing left to freeze.
 fn waiting_tops(state: &State) -> BTreeMap<VolumeName, Option<BTreeSet<LayerName>>> {
+    waiting_tops_but(state, None)
+}
+
+/// [`waiting_tops`] of every waiting point but `but`, the point a hold is
+/// for.
+fn waiting_tops_but(
+    state: &State,
+    but: Option<&PointId>,
+) -> BTreeMap<VolumeName, Option<BTreeSet<LayerName>>> {
     let mut waiting: BTreeMap<VolumeName, Option<BTreeSet<LayerName>>> = BTreeMap::new();
-    for point in state.points.values().filter(|point| {
-        point.kept == Kept::ForCallers
+    for (_, point) in state.points.iter().filter(|(id, point)| {
+        Some(*id) != but
+            && point.kept == Kept::ForCallers
             && point.taken.is_none()
             && !point.failed
             && !point.ready
@@ -11749,8 +11792,32 @@ fn waiting_tops(state: &State) -> BTreeMap<VolumeName, Option<BTreeSet<LayerName
     waiting
 }
 
-/// How a machine's waiting reason begins while its move waits for a point.
-const MOVE_WAITS_FOR: &str = "its move waits until its capture as point ";
+/// Where `point`'s top sits in its machine's first disk's chain, as `state`
+/// has it: the lower, the earlier it was asked; past every chain when it is
+/// not known.
+fn asked_at(state: &State, point: &Point) -> usize {
+    let Some(machine) = state.machines.get(&point.of) else {
+        return usize::MAX;
+    };
+    machine
+        .disks
+        .iter()
+        .find_map(|disk| {
+            let top = point
+                .disks
+                .iter()
+                .find(|taken| taken.name == disk.name)
+                .and_then(|taken| state.volumes.get(&taken.volume))
+                .and_then(|volume| volume.frozen.last())?;
+            state
+                .volumes
+                .get(&disk.volume)?
+                .frozen
+                .iter()
+                .position(|layer| layer == top)
+        })
+        .unwrap_or(usize::MAX)
+}
 
 /// The first point of machine `id` neither taken, failed nor ready, as
 /// `state` has it: a move of the machine waits until it is taken, as a point's disks are

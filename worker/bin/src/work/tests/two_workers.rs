@@ -2045,3 +2045,88 @@ async fn a_machine_moved_while_a_capture_waits_is_held_still_for_the_point_where
     }
     bench.down().await;
 }
+
+impl Bench {
+    /// Waits until `machine`'s worker says a capture of it is tried again.
+    async fn until_capture_waits(&self, machine: &str) {
+        let said = tokio::time::timeout(PATIENCE, async {
+            while crate::waiting::reason(&MachineId::from(machine), crate::waiting::Source::Capture)
+                .is_none()
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        if said.is_err() {
+            self.fail("the capture is not said refused");
+        }
+    }
+
+    /// Fails unless every slot of `point`'s boot disk holds at least the last
+    /// write each was given through write `through`.
+    async fn holds_through(&self, point: &str, through: u64) {
+        let older = older_than(&self.point_holds(point).await, through);
+        if !older.is_empty() {
+            self.fail(&format!(
+                "{} slots of {point}'s disk hold less than the disk held when its machine was held still for it, through write {through} (slot, written, held): {:?}",
+                older.len(),
+                &older[..older.len().min(10)]
+            ));
+        }
+    }
+}
+
+/// Nothing but a point's own hold freezes the layer it names as a disk's
+/// top: two captures of one machine asked back to back, each held still on
+/// its own, the second while the guest has written since the first. Each
+/// point's disk holds what the disk held when its machine was held still for
+/// that point.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_points_waiting_on_one_machine_each_have_their_top_frozen_by_their_own_hold() {
+    two_points_waiting(11, "pnt-two-a", "pnt-two-b").await;
+}
+
+/// As [`two_points_waiting_on_one_machine_each_have_their_top_frozen_by_their_own_hold`],
+/// the point asked first named after the one asked second: each is held
+/// still for in the order they were asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_points_waiting_on_one_machine_are_held_still_for_in_the_order_they_were_asked() {
+    two_points_waiting(12, "pnt-two-d", "pnt-two-c").await;
+}
+
+async fn two_points_waiting(place: u8, first_point: &str, second_point: &str) {
+    let bench = Bench::up(place, None).await;
+    let (machine, disk) = ("mch-two", "dsk-mch-two");
+    bench.machine(machine, "worker-0").await;
+    let writing = Writing::start(machine, disk, &bench.serves());
+    bench.ok("the first writes", writing.until_written(LEG / 4).await);
+    let memories = &bench.sides[0].memories;
+    memories
+        .refusing_freezes
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    bench.capture(machine, first_point).await;
+    bench.until_capture_waits(machine).await;
+    bench.capture(machine, second_point).await;
+    bench.ok(
+        "the writes before the first hold",
+        writing.until_written(LEG / 4).await,
+    );
+    let first = writing.answered() - u64::from(guest::DEPTH) - 1;
+    memories
+        .let_through
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    bench.until_ready(first_point).await;
+    bench.ok(
+        "the writes between the two holds",
+        writing.until_written(LEG / 4).await,
+    );
+    let second = writing.answered() - u64::from(guest::DEPTH) - 1;
+    memories
+        .refusing_freezes
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    bench.until_ready(second_point).await;
+    let _ = writing.end();
+    bench.holds_through(first_point, first).await;
+    bench.holds_through(second_point, second).await;
+    bench.down().await;
+}
