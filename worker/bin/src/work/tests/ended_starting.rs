@@ -1,0 +1,409 @@
+//! A machine whose vmm ends as the machine starts, before it has run: its
+//! waiting words say that its worker could not start it, how many times and
+//! since when, why, and when it is started next; it is started again less
+//! and less often, and no more once it is wanted stopped.
+
+use super::*;
+
+const CRASH: &str = "cannot run a processor: Function not implemented (os error 38)";
+
+/// The cluster as its leader keeps it: a machine said stopped while it was
+/// short of what is wanted stays wanted as it was, on the worker it was on,
+/// and is started again.
+struct Leader {
+    local: Arc<Local>,
+}
+
+impl Cluster for Leader {
+    fn node(&self) -> &NodeName {
+        self.local.node()
+    }
+
+    fn rules(&self) -> u32 {
+        self.local.rules()
+    }
+
+    fn state(&self) -> Arc<State> {
+        self.local.state()
+    }
+
+    fn held(&self) -> Option<String> {
+        self.local.held()
+    }
+
+    fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.local.changes()
+    }
+
+    fn position(&self) -> u64 {
+        self.local.position()
+    }
+
+    fn register(&self, change: Change) {
+        if let Change::Transition {
+            machine,
+            to: Phase::Stopped,
+            ..
+        } = &change
+        {
+            let short = self
+                .local
+                .state()
+                .machines
+                .get(machine)
+                .filter(|found| found.phase != found.wanted)
+                .map(|found| (found.wanted, found.on.clone()));
+            if let Some((wanted, on)) = short {
+                self.local
+                    .change(|state| {
+                        state.apply(&change).expect("the change applies");
+                        if let Some(found) = state.machines.get_mut(machine) {
+                            found.wanted = wanted;
+                            found.on = on;
+                        }
+                    })
+                    .unwrap();
+                return;
+            }
+        }
+        self.local.register(change);
+    }
+
+    async fn decide(&self, change: Change) -> Result<(), String> {
+        self.local.decide(change).await
+    }
+
+    async fn grant(
+        &self,
+        layer: &crate::state::AnyLayer,
+    ) -> Result<crate::state::Placed, crate::state::Refused> {
+        self.local.grant(layer).await
+    }
+
+    async fn usage(&self, usage: virtax_cluster::Usage) {
+        self.local.usage(usage).await;
+    }
+
+    async fn room(&self) -> Result<(), String> {
+        self.local.room().await
+    }
+}
+
+/// A worker with one machine `name` whose command init does not begin, and
+/// whose vmms end it as it starts, with `crashed` as their reason.
+struct Ending {
+    _directory: tempfile::TempDir,
+    local: Arc<Local>,
+    processes: Arc<FakeProcesses>,
+    id: MachineId,
+    stop: CancellationToken,
+    working: tokio::task::JoinHandle<anyhow::Result<()>>,
+    serving: tokio::task::JoinHandle<Result<(), virtax_program::Error>>,
+}
+
+impl Ending {
+    async fn start(name: &str, crashed: Option<&str>) -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let local = Arc::new(
+            Local::open(
+                "worker-0".into(),
+                directory.path().join("record.json"),
+                || State::new(64 * MIB, Vec::new()),
+            )
+            .unwrap(),
+        );
+        let stop = CancellationToken::new();
+        let link_at = directory.path().join("link.sock");
+        let serving = {
+            let (at, stop, storage) = (
+                link_at.clone(),
+                stop.clone(),
+                FakeStorage {
+                    cluster: local.clone(),
+                    kept: Arc::default(),
+                    here: Arc::default(),
+                    lives: Arc::default(),
+                },
+            );
+            tokio::spawn(async move {
+                virtax_program::serve_unix(
+                    tonic::transport::Server::builder()
+                        .add_service(StorageLinkServer::new(storage)),
+                    &at,
+                    stop,
+                )
+                .await
+            })
+        };
+        let processes = Arc::new(FakeProcesses::default());
+        processes
+            .silent
+            .store(true, std::sync::atomic::Ordering::Release);
+        *processes.starts.ending.lock().unwrap() = Some(crashed.map(String::from));
+        let root = VolumeName::from(format!("{name}.root").as_str());
+        want(
+            &local,
+            Want::Volume {
+                volume: root.clone(),
+                size: 64 * MIB,
+                over: Vec::new(),
+            },
+        )
+        .await;
+        want(
+            &local,
+            Want::Create {
+                machine: name.into(),
+                shape: Shape {
+                    cpus: 1,
+                    memory: 64 * MIB,
+                    boot: "root".into(),
+                    nets: eth0("10.64.0.3"),
+                },
+                boot: Boot::Kernel {
+                    kernel: "/kernel".into(),
+                    command_line: String::new(),
+                    assets: None,
+                },
+                disks: vec![Disk {
+                    name: "root".into(),
+                    volume: root,
+                }],
+                begin: None,
+            },
+        )
+        .await;
+        let id = MachineId::from(name);
+        local
+            .change(|state| {
+                if let Some(machine) = state.machines.get_mut(&id) {
+                    machine.begin = Some(begin_of(name, &[]));
+                }
+            })
+            .unwrap();
+        let worker = Worker::new(Parts {
+            cluster: Arc::new(Leader {
+                local: local.clone(),
+            }),
+            link: Link::open(link_at, local.clone()),
+            memory: Arc::new(FakeMemory::default()),
+            processes: processes.clone(),
+            paths: Paths {
+                vmm: "virtax-vmm".into(),
+                vmms: directory.path().join("vmm"),
+                blocks: directory.path().join("blocks.sock"),
+                held: directory.path().join("held.json"),
+                taps: "vx".into(),
+            },
+            spare: 1,
+            sockets: Sockets::default(),
+            maker: None,
+            network: None,
+            nets: nets(),
+        })
+        .unwrap();
+        let working = tokio::spawn(worker.work(stop.clone()));
+        Self {
+            _directory: directory,
+            local,
+            processes,
+            id,
+            stop,
+            working,
+            serving,
+        }
+    }
+
+    fn starts(&self) -> usize {
+        self.processes
+            .starts
+            .asked
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The machine's waiting words of an end at its start, once they say
+    /// `times`, with the instant they were first seen so.
+    async fn words(&self, times: &str) -> (String, Instant) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(words) = waiting::reason(&self.id, waiting::Source::Ended)
+                    && words.contains(&format!(", {times} since "))
+                {
+                    return (words, Instant::now());
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the machine's waiting never says {times}"))
+    }
+
+    async fn end(self) {
+        self.stop.cancel();
+        self.working.await.unwrap().unwrap();
+        let _ = self.serving.await;
+    }
+}
+
+/// The words, after their time of day: "its worker could not start it,
+/// {times} since HH:MM UTC{rest}".
+fn after_the_time(words: &str, times: &str) -> String {
+    let start = format!("its worker could not start it, {times} since ");
+    let rest = words
+        .strip_prefix(&start)
+        .unwrap_or_else(|| panic!("{words:?} begins {start:?}"));
+    let (time, rest) = rest.split_at(5);
+    assert!(
+        time.len() == 5
+            && time.as_bytes()[2] == b':'
+            && time
+                .bytes()
+                .enumerate()
+                .all(|(at, byte)| at == 2 || byte.is_ascii_digit()),
+        "{words:?} says a time of day as HH:MM"
+    );
+    rest.to_owned()
+}
+
+#[tokio::test]
+async fn a_machine_whose_vmm_ends_as_it_starts_says_so_and_is_started_again_less_and_less_often() {
+    let ending = Ending::start("ends-as-it-starts", Some(CRASH)).await;
+
+    let (once, first) = ending.words("once").await;
+    assert_eq!(
+        after_the_time(&once, "once"),
+        format!(" UTC: {CRASH}; it is started again in 200 milliseconds")
+    );
+    assert_eq!(ending.starts(), 1);
+    let (twice, second) = ending.words("2 times").await;
+    assert_eq!(
+        after_the_time(&twice, "2 times"),
+        format!(" UTC: {CRASH}; it is started again in 400 milliseconds")
+    );
+    assert_eq!(ending.starts(), 2);
+    let (thrice, third) = ending.words("3 times").await;
+    assert_eq!(
+        after_the_time(&thrice, "3 times"),
+        format!(" UTC: {CRASH}; it is started again in 800 milliseconds")
+    );
+    assert_eq!(ending.starts(), 3);
+    assert_eq!(
+        once.split(" since ").nth(1).map(|at| &at[..5]),
+        thrice.split(" since ").nth(1).map(|at| &at[..5]),
+        "the time is of the first end"
+    );
+    let (between_first, between_second) = (second - first, third - second);
+    assert!(
+        between_first >= Duration::from_millis(200),
+        "started again after {between_first:?}, before the 200 ms it said"
+    );
+    assert!(
+        between_second >= Duration::from_millis(400),
+        "started again after {between_second:?}, before the 400 ms it said"
+    );
+    assert!(
+        between_second > between_first,
+        "the time between starts grows: {between_first:?}, then {between_second:?}"
+    );
+    let state = ending.local.state();
+    let machine = &state.machines[&ending.id];
+    assert_eq!(
+        (machine.phase, machine.wanted),
+        (Phase::Stopped, Phase::Running),
+        "the machine is not as it is wanted"
+    );
+
+    *ending.processes.starts.ending.lock().unwrap() = None;
+    ending
+        .processes
+        .silent
+        .store(false, std::sync::atomic::Ordering::Release);
+    want(&ending.local, phase_of("ends-as-it-starts", Phase::Running)).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while waiting::holds(&ending.id, waiting::Source::Ended) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the words go once the machine runs");
+    assert_eq!(ending.starts(), 4);
+    assert_eq!(
+        waiting::told(&ending.id).last(),
+        Some(&None),
+        "the machine waits for nothing once it runs"
+    );
+
+    ending.end().await;
+}
+
+#[tokio::test]
+async fn a_machine_wanted_stopped_while_its_start_waits_is_stopped_at_once_and_not_started_again() {
+    let ending = Ending::start("ends-then-stopped", Some(CRASH)).await;
+
+    ending.words("3 times").await;
+    assert_eq!(ending.starts(), 3);
+    let asked = Instant::now();
+    ending
+        .local
+        .change(|state| {
+            if let Some(machine) = state.machines.get_mut(&ending.id) {
+                machine.wanted = Phase::Stopped;
+            }
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while waiting::holds(&ending.id, waiting::Source::Ended) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the words go once the machine is wanted stopped");
+    assert!(
+        asked.elapsed() < Duration::from_millis(800),
+        "the words went only after {:?}, when the machine was due to be started again",
+        asked.elapsed()
+    );
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    assert_eq!(ending.starts(), 3, "it is not started again");
+    let state = ending.local.state();
+    let machine = &state.machines[&ending.id];
+    assert_eq!(
+        (machine.phase, machine.wanted),
+        (Phase::Stopped, Phase::Stopped)
+    );
+    assert_eq!(waiting::told(&ending.id).last(), Some(&None));
+
+    ending.end().await;
+}
+
+#[tokio::test]
+async fn a_vmm_of_an_older_build_gives_no_reason_and_the_words_are_said_without_one() {
+    let ending = Ending::start("ends-with-no-reason", None).await;
+
+    let (once, _) = ending.words("once").await;
+    assert_eq!(
+        after_the_time(&once, "once"),
+        " UTC; it is started again in 200 milliseconds"
+    );
+
+    ending.end().await;
+}
+
+#[test]
+fn the_words_say_the_times_the_reason_and_when_it_is_started_next() {
+    let since = SystemTime::UNIX_EPOCH + Duration::from_secs(21 * 3600 + 2 * 60 + 41);
+    assert_eq!(
+        could_not_start(4, since, Some(CRASH), Duration::from_secs(120)),
+        format!(
+            "its worker could not start it, 4 times since 21:02 UTC: {CRASH}; it is started again in 2 minutes"
+        )
+    );
+    assert_eq!(
+        could_not_start(1, since, None, Duration::from_secs(6)),
+        "its worker could not start it, once since 21:02 UTC; it is started again in 6 seconds"
+    );
+    assert_eq!(
+        could_not_start(5, since, Some(""), Duration::from_secs(96)),
+        "its worker could not start it, 5 times since 21:02 UTC; it is started again in 1 minute 36 seconds"
+    );
+}

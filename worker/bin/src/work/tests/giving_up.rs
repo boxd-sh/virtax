@@ -230,6 +230,8 @@ fn hand(shared: &Arc<Shared<Local, FakeProcesses>>) -> Hand<Local, FakeProcesses
         slowed: None,
         stalls: 0,
         fresh: 0,
+        crashed: None,
+        ended: None,
     }
 }
 

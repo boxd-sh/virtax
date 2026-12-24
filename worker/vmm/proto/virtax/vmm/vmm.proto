@@ -72,6 +72,10 @@ message Busy {
   // its kind and name such as net eth0, which wait for the machine to reset
   // them; none in a sound machine. The machine runs on with them.
   repeated string reset = 7;
+  // Why the machine's last run ended by a fault, in the vmm's words, while
+  // the machine is stopped after it; none once it boots again, and none
+  // from a vmm of an older build.
+  optional string crashed = 8;
 }
 
 // What a vmm builds a machine as; a saved state only fits a machine built
