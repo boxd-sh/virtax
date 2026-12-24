@@ -609,3 +609,82 @@ fn the_top_a_hold_names_where_its_storage_server_says_none_is_its_last_taken_ste
         "nothing said and no step: none"
     );
 }
+
+/// From the tenth rules a hold waits for its own freezes, whatever an earlier
+/// hold was answered: a disk an earlier capture left as it is (answered
+/// unwritten) and that this hold freezes without asking (its view behind the
+/// storage server) is not taken as kept again by that old answer. The hold
+/// waits until this freeze is answered, and the point's top for the disk is
+/// the layer this hold froze.
+#[tokio::test]
+async fn from_the_tenth_rules_a_hold_waits_for_its_own_freeze_whatever_an_earlier_hold_was_answered()
+ {
+    let bench = Bench::new().await;
+    bench.local.at_the_tenth_rules();
+    let machine = "m-own";
+    create_with_idle_disk(&bench, machine, "10.64.0.13").await;
+    let (root, data) = (
+        VolumeName::from(format!("{machine}.root").as_str()),
+        VolumeName::from(format!("{machine}.data").as_str()),
+    );
+    bench.here.lock().unwrap().written.insert(root.0.clone());
+    captured(&bench, machine, "p-own-0").await;
+    assert!(
+        bench
+            .shared
+            .parts
+            .link
+            .heard
+            .read(|heard| heard.unwritten.contains_key(&data)),
+        "the idle disk was answered unwritten"
+    );
+    // The view behind the storage server for the data disk: the next hold
+    // freezes it without asking whether it was written.
+    bench.local.view_behind(
+        data.clone(),
+        Vec::new(),
+        Some(LayerName::from("m-own.data-elsewhere")),
+    );
+    {
+        let mut here = bench.here.lock().unwrap();
+        here.written.insert(root.0.clone());
+        here.freezing_slowly_unasked = true;
+    }
+    want(
+        &bench.local,
+        Want::Capture {
+            machine: machine.into(),
+            point: "p-own-1".into(),
+        },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        bench.local.record().points[&PointId::from("p-own-1")]
+            .taken
+            .is_none(),
+        "the hold waits for its own freeze, not an earlier hold's answer"
+    );
+    bench.here.lock().unwrap().freezing_slowly_unasked = false;
+    want(
+        &bench.local,
+        until(Awaited::Ready {
+            point: "p-own-1".into(),
+        }),
+    )
+    .await;
+    bench.local.caught_up();
+    let taken = bench.local.state().points[&PointId::from("p-own-1")]
+        .taken
+        .clone()
+        .expect("the point is taken");
+    let top =
+        taken.tops.get(&BlockName::from("data")).cloned().expect(
+            "the data disk has a top: the layer this hold froze, not an earlier answer's none",
+        );
+    assert!(
+        bench.local.record().volumes[&data].frozen.contains(&top),
+        "the data disk's top {top} is a layer this hold froze"
+    );
+    bench.end().await;
+}

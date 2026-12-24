@@ -2123,6 +2123,8 @@ struct Here {
     unanswered_keeps: usize,
     saves: usize,
     freezing_slowly: bool,
+    /// Holds back the answer to every freeze not asked only if written.
+    freezing_slowly_unasked: bool,
     /// How many Freeze and Bring orders came.
     freeze_orders: usize,
     bring_orders: usize,
@@ -2166,7 +2168,9 @@ impl FakeStorage {
         match order {
             O::Warm(warm) => here.warming_slowly.contains(&warm.volume),
             O::Save(_) => here.saving_slowly,
-            O::Freeze(_) => here.freezing_slowly,
+            O::Freeze(freeze) => {
+                here.freezing_slowly || (here.freezing_slowly_unasked && !freeze.if_written)
+            }
             O::Drop(_) => here.dropping_slowly,
             O::Bring(_) => here.bringing_slowly,
             O::Release(release) if release.volume.starts_with("prepared-late") => !here

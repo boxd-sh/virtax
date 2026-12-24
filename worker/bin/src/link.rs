@@ -583,6 +583,7 @@ impl Heard {
     }
 
     fn forget_what_the_link_said(&mut self) {
+        self.unwritten.clear();
         self.sized = false;
         self.held.clear();
         self.behind.clear();
@@ -1953,6 +1954,7 @@ async fn hear<C: Cluster>(
                             Some(top) => heard.tops.insert(volume.clone(), top),
                             None => heard.tops.remove(&volume),
                         };
+                        heard.unwritten.remove(&volume);
                         heard.frozen.insert(volume, live);
                     });
                 }

@@ -1442,17 +1442,24 @@ async fn from_the_tenth_rules_a_move_through_a_point_leaves_an_unwritten_disk_as
         .starts
         .old
         .store(true, std::sync::atomic::Ordering::SeqCst);
+    // Written at the rate a move follows, and a move a loaded host calls off
+    // asked again: the test is about what each disk's chain holds after it.
+    writing.moving(true);
+    let asked_at = bench
+        .placed(moved)
+        .and_then(|placed| placed.called_off)
+        .and_then(|off| off.at);
     if let Err(why) = bench.move_to(moved, "worker-1", Hold::Generous).await {
         bench.fail(&format!("the move is refused: {why}"));
     }
     bench
-        .until_on(moved, "worker-1", model::Phase::Running)
+        .until_moved_asking_again(moved, "worker-1", asked_at, Hold::Generous)
         .await;
+    writing.moving(false);
     let (boot_after, idle_after) = (frozen_of(&bench, boot), frozen_of(&bench, idle));
-    assert_eq!(
-        boot_after.len(),
-        boot_before.len() + 1,
-        "the written disk is frozen by the point: {boot_before:?} then {boot_after:?}"
+    assert!(
+        boot_after.len() > boot_before.len(),
+        "the written disk is frozen by the point, once for each try of the move: {boot_before:?} then {boot_after:?}"
     );
     assert_eq!(
         idle_after, idle_before,
