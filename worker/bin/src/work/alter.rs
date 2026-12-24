@@ -274,7 +274,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         self.remember_volumes(id, wanted);
         self.grow(state, id);
         match self.resize(id, wanted).await {
-            Ok(()) => waiting::over(id, Source::Resize),
+            Ok(None) => waiting::over(id, Source::Resize),
+            Ok(Some(kept)) => waiting::says(id, Source::Resize, kept),
             Err(error) => {
                 tracing::warn!(%id, "the machine is not resized yet: {error:#}");
                 waiting::says(id, Source::Resize, format!("{error:#}"));
@@ -283,9 +284,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         Ok(())
     }
 
-    async fn resize(&mut self, id: &MachineId, wanted: &Machine) -> anyhow::Result<()> {
+    /// Gives the machine's vmm the size the state wants, once for each size;
+    /// what its waiting words say while its guest keeps more memory than was
+    /// asked, if it does.
+    async fn resize(&mut self, id: &MachineId, wanted: &Machine) -> anyhow::Result<Option<String>> {
         let Some(running) = self.running.as_mut() else {
-            return Ok(());
+            return Ok(None);
         };
         if let Some(why) = resizing_waits(wanted) {
             anyhow::bail!(why);
@@ -294,7 +298,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         if running.altered.asked == Some(size)
             || (running.altered.asked.is_none() && (running.has.cpus, running.has.memory) == size)
         {
-            return Ok(());
+            return Ok(kept(running.has.memory, size.1));
         }
         let request = vmm::ResizeRequest {
             cpus: (running.has.cpus != size.0).then_some(size.0),
@@ -316,7 +320,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         running.phase = phase(busy.phase)?;
         running.has = busy.holding.as_ref().map(Has::from).unwrap_or_default();
         running.altered.asked = Some(size);
-        Ok(())
+        Ok(kept(running.has.memory, size.1))
     }
 
     fn telling_for(&self) -> Duration {
@@ -609,6 +613,18 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
 enum Plug<'a> {
     Block(&'a Disk),
     Net { net: &'a Net, tap: String },
+}
+
+/// What a machine waits with while its guest keeps `has` bytes of memory
+/// where `asked` were asked: none once it has no more than was asked.
+fn kept(has: u64, asked: u64) -> Option<String> {
+    (has > asked).then(|| {
+        format!(
+            "its size cannot be changed yet: its guest keeps {} MiB of the {} asked",
+            has >> 20,
+            asked >> 20
+        )
+    })
 }
 
 /// Why a machine is not resized now, if it is not: a machine that moves is

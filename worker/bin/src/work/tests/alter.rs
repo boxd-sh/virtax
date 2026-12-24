@@ -446,6 +446,71 @@ async fn a_running_machine_is_resized_up_and_down_within_its_most_once_for_each_
     trial.end().await;
 }
 
+/// A machine whose guest keeps more memory than a resize asked says so in its
+/// waiting words, with how much its guest keeps of what was asked, on every
+/// pass after the answer; the words go once it is asked for a size it
+/// reaches.
+#[tokio::test]
+async fn a_machine_whose_guest_keeps_more_memory_than_asked_says_how_much_until_a_size_is_reached()
+{
+    let most = crate::state::Most {
+        cpus: 1,
+        memory: 256 * MIB,
+    };
+    let trial = running_named("m-kept", Some(most)).await;
+    let id = MachineId::from("m-kept");
+    change_named(&trial.local, "m-kept", &|m| m.shape.memory = 256 * MIB);
+    until_did(&trial.processes, "m-kept", |did| {
+        did.contains(&Did::Resized {
+            cpus: 1,
+            memory: 256 * MIB,
+        })
+    })
+    .await;
+    trial
+        .processes
+        .running
+        .lock()
+        .unwrap()
+        .values()
+        .for_each(|(_, vmm)| vmm.0.lock().unwrap().keeps_memory = Some(192 * MIB));
+    change_named(&trial.local, "m-kept", &|m| m.shape.memory = 128 * MIB);
+    let words = "its size cannot be changed yet: its guest keeps 192 MiB of the 128 asked";
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while crate::waiting::reason(&id, crate::waiting::Source::Resize).as_deref() != Some(words)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the machine says how much its guest keeps of what was asked");
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(
+        crate::waiting::reason(&id, crate::waiting::Source::Resize).as_deref(),
+        Some(words),
+        "still, on the passes after the answer"
+    );
+    let asked = did_of(&trial.processes, "m-kept")
+        .into_iter()
+        .filter(|did| {
+            *did == Did::Resized {
+                cpus: 1,
+                memory: 128 * MIB,
+            }
+        })
+        .count();
+    assert_eq!(asked, 1, "the size is asked once");
+    change_named(&trial.local, "m-kept", &|m| m.shape.memory = 192 * MIB);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while crate::waiting::holds(&id, crate::waiting::Source::Resize) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("asked for a size it reaches, it says nothing of it");
+    trial.end().await;
+}
+
 /// A volume served at a new size, and the storage server started again:
 /// the size is given again on the new conversation, since the server may
 /// have ended before it took it.
