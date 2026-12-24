@@ -1743,6 +1743,39 @@ async fn a_call_sends_all_of_its_input_as_one_message() {
     assert_eq!(text(&output.stdout), "1 messages: 204800");
 }
 
+/// Standard input there is none of, closed before vx starts, is one empty message too.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_without_standard_input_sends_one_empty_message() {
+    use std::os::unix::process::CommandExt;
+    let api = serve(75).await;
+    let mut command = std::process::Command::new(CLI);
+    command
+        .args([
+            "machine",
+            "call",
+            "mch_1",
+            "try-count",
+            "/virtax.count.Count/Count",
+        ])
+        .env("VIRTAX_API", api.to_string())
+        .env("VIRTAX_API_KEY", "secret")
+        .env("HOME", home("home"))
+        .env("LOCALAPPDATA", home("home"));
+    // SAFETY: between fork and exec the closure only calls close, which is async-signal-safe
+    unsafe {
+        command.pre_exec(|| {
+            nix::libc::close(0);
+            Ok(())
+        });
+    }
+    let output = tokio::task::spawn_blocking(move || command.output().expect("vx runs"))
+        .await
+        .expect("vx ends");
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(text(&output.stdout), "1 messages: 0");
+}
+
 /// A message is at most 4 MiB: more is refused in words, and none of it is sent as a part.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_call_s_message_over_the_most_one_may_be_is_refused_whole() {

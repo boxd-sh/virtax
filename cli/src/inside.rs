@@ -486,9 +486,9 @@ impl Tunnel {
 #[derive(Args)]
 #[command(
     long_about = "Call an operation of a guest service the machine has\n\n\
-                  All of standard input, read until it ends, is the operation's one request message: an empty input \
-                  is one empty message. A message may be at most 4 MiB. An operation that takes a stream of messages \
-                  cannot be called from the command line.\n\n\
+                  All of standard input, read to its end, is one message, whatever its size: empty standard input, \
+                  or none, is one empty message, so the operation is always called with exactly one, an operation \
+                  that takes several messages too. The cluster refuses a message over 4 MiB whole.\n\n\
                   Each message of the answer is written to standard output as its bytes, one after the other; with \
                   --json, each is a line of its own."
 )]
