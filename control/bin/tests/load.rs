@@ -86,6 +86,7 @@ async fn life(api: &Channel, proof: &Proof, up: &mut Up, network: &str, stays: b
     report(
         up,
         reported::Reported::Ready(ReadyDisk {
+            layer: String::new(),
             disk: made.id.clone(),
             size: 0,
             says: None,

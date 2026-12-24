@@ -176,6 +176,22 @@ pub struct Layer {
     /// Every place the layer is made of once it is whole, when this storage
     /// server knows them all.
     whole_places: Mutex<Option<Vec<(PoolName, u64)>>>,
+    /// Held for as long as a sync of the copy runs: a sync that finds
+    /// nothing left to sync waits for one under way to end, so that what
+    /// either took up is on the disk once it answers.
+    syncing: Mutex<()>,
+    /// Set for a frozen layer whose end, as its freeze recorded it, neither
+    /// this worker's copy nor the pool reaches (a power loss took it before
+    /// it was safe): it is never told whole, so no point is ready without
+    /// the last of what was written to it.
+    short_of_frozen: std::sync::atomic::AtomicBool,
+    /// Held while the record of where the layer ends is written or taken
+    /// away: a refused freeze's record, written late by a slow disk, is taken
+    /// away once written, and never after a later freeze wrote its own.
+    recording: Mutex<()>,
+    /// How many freezes of the layer were begun: a refused one's record is
+    /// taken away only while no later one was begun.
+    freezes: std::sync::atomic::AtomicU64,
 }
 
 /// A guest's writes that wait for the thread that holds the log to append
@@ -651,6 +667,10 @@ impl Layer {
             throttled: std::sync::atomic::AtomicBool::new(false),
             starved: std::sync::atomic::AtomicBool::new(false),
             removed: std::sync::atomic::AtomicBool::new(false),
+            syncing: Mutex::new(()),
+            short_of_frozen: std::sync::atomic::AtomicBool::new(false),
+            recording: Mutex::new(()),
+            freezes: std::sync::atomic::AtomicU64::new(0),
             pushes: std::sync::atomic::AtomicUsize::new(0),
             short: std::sync::atomic::AtomicBool::new(false),
             pool_short: std::sync::atomic::AtomicBool::new(false),
@@ -1590,6 +1610,14 @@ impl Layer {
         self.map.read().map(|map| map.len()).unwrap_or(0)
     }
 
+    /// Whether the layer's map has no extent at all: no sector written,
+    /// zeroed or discarded. A map whose lock was poisoned (a thread panicked
+    /// while it changed it) is not known to hold nothing, and is answered
+    /// as holding something.
+    pub fn holds_nothing(&self) -> bool {
+        self.map.read().is_ok_and(|map| map.len() == 0)
+    }
+
     /// Appends a guest's writes. When another thread holds the log, small
     /// writes wait to be appended by it, in the same batch as its own and
     /// every other that waits: one hold of the log and one write of the local
@@ -2202,6 +2230,10 @@ impl Layer {
     }
 
     pub fn sync(&self) -> Result<(), StoreError> {
+        let _syncing = self
+            .syncing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let dirty = std::mem::take(&mut self.log().dirty);
         for ordinal in &dirty {
             if let Err(error) = self.store.sync(*ordinal) {
@@ -2210,6 +2242,41 @@ impl Layer {
             }
         }
         Ok(())
+    }
+
+    /// Waits, at most `within`, until the push has the log through `end` in
+    /// the pool: whether it has.
+    pub fn wait_pushed(&self, end: u64, within: Duration) -> bool {
+        let until = Instant::now() + within;
+        let mut log = self.log();
+        while log.pushed < end {
+            let now = Instant::now();
+            if now >= until || log.dropped {
+                return false;
+            }
+            log = match self.changed.wait_timeout(log, until - now) {
+                Ok((log, _)) => log,
+                Err(poisoned) => poisoned.into_inner().0,
+            };
+        }
+        true
+    }
+
+    /// Takes writes again after a seal whose freeze was refused.
+    pub fn unseal(&self) {
+        let mut log = self.log();
+        if log.phase == Phase::Sealing {
+            log.phase = Phase::Live;
+        }
+        drop(log);
+        self.changed.notify_all();
+    }
+
+    /// This frozen layer reaches less than where its freeze recorded it
+    /// ends: it is never told whole.
+    pub fn short_of_frozen(&self) {
+        self.short_of_frozen
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     pub fn seal(&self) -> u64 {
@@ -2725,6 +2792,26 @@ impl Replay {
         }
     }
 
+    /// Whether `log` has a batch that reads back whole where this replay
+    /// would read on: at its end, or first in the segment after, where a
+    /// segment's batches ended there.
+    pub fn goes_on_in(&self, log: &dyn LogBytes) -> Result<bool, StoreError> {
+        let mut probe = Self {
+            map: ExtentMap::default(),
+            at: self.at,
+            seq: self.seq,
+            ends: BTreeMap::new(),
+            from: self.at,
+            tag: self.tag,
+            segment: self.segment,
+        };
+        if matches!(probe.batch(log, None)?, Batch::Whole(_)) {
+            return Ok(true);
+        }
+        probe.at = (u64::from(probe.ordinal(probe.at)) + 1) * probe.segment + BLOCK_U64;
+        Ok(matches!(probe.batch(log, None)?, Batch::Whole(_)))
+    }
+
     pub fn replayed(self) -> Replayed {
         Replayed {
             map: self.map,
@@ -3149,8 +3236,11 @@ fn write_checkpoint(
             file.sync_data()
         })
         .and_then(|()| fs::rename(&temporary, &path));
-    if let Err(error) = local {
-        tracing::warn!(layer = %layer.name, %error, "a checkpoint was not kept on this worker's disk; the pool has it");
+    match local {
+        Ok(()) => crate::durable::synced(&path),
+        Err(error) => {
+            tracing::warn!(layer = %layer.name, %error, "a checkpoint was not kept on this worker's disk; the pool has it");
+        }
     }
     Ok(slot)
 }
@@ -4483,17 +4573,127 @@ fn made_of(layer: &Layer, map: &BTreeMap<u32, PoolPlace>) -> Vec<(PoolName, u64)
     places
 }
 
-fn finish(shared: &Arc<Shared>, layer: &Arc<Layer>) -> Result<(), EngineError> {
+/// The file in a layer's dir that says its copy was made safe on this
+/// worker's disk, through where, before the layer was told whole: a copy of
+/// a whole layer without it (of an older build, or left by a power loss) is
+/// not read past its fetched chunks.
+pub const SAFE: &str = "safe";
+
+/// The file in a frozen layer's dir that says where its freeze found it
+/// ends, written and made safe before the freeze is told.
+pub const FROZEN: &str = "frozen";
+
+/// Records, made safe itself, that `layer`'s copy is safe through `end`.
+fn made_safe(layer: &Layer, end: u64) -> Result<(), EngineError> {
+    record_safely(layer, SAFE, end)
+}
+
+/// Records, made safe itself, where frozen `layer` ends.
+pub fn frozen_at(layer: &Layer, end: u64) -> Result<(), EngineError> {
+    let _recording = layer
+        .recording
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    record_safely(layer, FROZEN, end)
+}
+
+/// Begins a freeze of `layer`: which one it is.
+pub fn freeze_begun(layer: &Layer) -> u64 {
+    layer
+        .freezes
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+        + 1
+}
+
+/// Takes away the record of where `layer` ends, of freeze `refused`, which
+/// was refused: once any write of it under way has ended, and only while no
+/// later freeze was begun. "Frozen" stays what the record means: a freeze
+/// that was told.
+pub fn not_frozen(layer: &Layer, refused: u64) {
+    let _recording = layer
+        .recording
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if layer.freezes.load(std::sync::atomic::Ordering::Acquire) != refused {
+        return;
+    }
+    let dir = layer.store.dir();
+    match fs::remove_file(dir.join(FROZEN)) {
+        Ok(()) => {
+            if let Err(error) = fs::File::open(dir).and_then(|directory| directory.sync_all()) {
+                tracing::warn!(layer = %layer.name, %error, "the record of a refused freeze was taken away, and its directory not synced");
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            tracing::error!(layer = %layer.name, %error, "the record of a refused freeze was not taken away");
+        }
+    }
+}
+
+/// Where frozen layer `name`'s freeze recorded it ends, in its `dir`, if it
+/// did.
+pub fn recorded_frozen_at(dir: &Path, name: &str) -> Option<u64> {
+    fs::read(dir.join(FROZEN))
+        .ok()
+        .and_then(|record| Pushed::decode(&record).ok())
+        .filter(|marker| marker.tag == tag(name))
+        .map(|marker| marker.through)
+}
+
+fn record_safely(layer: &Layer, file: &str, end: u64) -> Result<(), EngineError> {
+    record_in(layer.store.dir(), file, layer.tag, end).map_err(|source| EngineError::Io {
+        what: format!("recording {file} for layer {}", layer.name),
+        source,
+    })
+}
+
+/// Writes record `file` (a layer's tag and an end) in layer dir `dir`, made
+/// safe: synced, renamed into place, its directory synced.
+pub fn record_in(dir: &Path, file: &str, layer_tag: u64, end: u64) -> std::io::Result<()> {
+    let path = dir.join(file);
+    let temporary = dir.join(format!("{file}.new"));
+    let marker = Pushed {
+        tag: layer_tag,
+        through: end,
+    };
+    fs::File::create(&temporary)
+        .and_then(|mut file| {
+            file.write_all(&marker.encode())?;
+            crate::durable::sync_waits(&path);
+            match crate::durable::sync_fails(&path) {
+                true => Err(std::io::Error::other(
+                    "the disk failed to write the record out",
+                )),
+                false => file.sync_all(),
+            }
+        })
+        .and_then(|()| fs::rename(&temporary, &path))
+        .and_then(|()| fs::File::open(dir)?.sync_all())?;
+    crate::durable::synced(&path);
+    Ok(())
+}
+
+/// Writes frozen `layer`'s map to the pool and flushes it: the places it
+/// is in, the log's end and how many extents it has.
+fn write_whole_map(
+    shared: &Arc<Shared>,
+    layer: &Arc<Layer>,
+) -> Result<(BTreeMap<u32, PoolPlace>, u64, usize), EngineError> {
     let mark = shared.pools.mark();
     let (end, seq) = {
         let log = layer.log();
         (log.end, log.seq)
     };
-    let extents = layer
-        .map
-        .read()
-        .map(|map| map.extents())
-        .unwrap_or_default();
+    // A map whose lock was poisoned is not known whole: the layer is not
+    // made whole from it (an empty map written for it would lose all it
+    // holds), and its push says why at each turn.
+    let extents = layer.map.read().map(|map| map.extents()).map_err(|_| {
+        EngineError::Invalid(format!(
+            "layer {}'s map was left half changed by a thread that panicked: it is not made whole",
+            layer.name
+        ))
+    })?;
     let stream = encode_map(layer.tag, end, seq, &extents);
     let layout = Stream {
         segment: shared.segment,
@@ -4520,7 +4720,41 @@ fn finish(shared: &Arc<Shared>, layer: &Arc<Layer>) -> Result<(), EngineError> {
     layout.write(&places, 0, &stream, SegmentKind::Map)?;
     let all: Vec<&PoolPlace> = places.values().collect();
     flush_all(&all, mark)?;
+    Ok((places, end, extents.len()))
+}
+
+fn finish(shared: &Arc<Shared>, layer: &Arc<Layer>) -> Result<(), EngineError> {
+    if layer
+        .short_of_frozen
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        tracing::error!(layer = %layer.name, end = layer.log().end, "a frozen layer reaches less than where its freeze recorded it ends, in this worker's copy and in the pool: a power loss took the rest before it was safe. It is never told whole, and no point of it becomes ready");
+        return Ok(());
+    }
+    // This worker reads a whole layer's log from its own copy without a
+    // checksum: the copy is made safe before the layer is told whole, synced
+    // while the map is written to the pool.
+    let (synced, written) = std::thread::scope(|scope| {
+        let syncing = scope.spawn(|| layer.sync());
+        let written = write_whole_map(shared, layer);
+        (syncing.join(), written)
+    });
+    let (places, end, extents) = written?;
+    synced
+        .map_err(|_| EngineError::Invalid("syncing the layer's copy panicked".to_owned()))?
+        .map_err(|error| EngineError::Invalid(error.to_string()))?;
+    // A copy whose sync ever failed is never recorded safe: the layer is
+    // whole in the pool, and what the copy wrote of its own log is read from
+    // there from now on.
+    match layer.store.sync_failed() {
+        true => {
+            tracing::error!(layer = %layer.name, "a sync of this frozen layer's copy failed: the copy is never recorded safe, and the layer is read from the pool");
+            layer.store.distrust_own_log(end);
+        }
+        false => made_safe(layer, end)?,
+    }
     give_back_unreached(shared, layer);
+    let any = AnyLayer::Disk(layer.name.clone());
     let of = layer
         .knows_all
         .load(std::sync::atomic::Ordering::Acquire)
@@ -4532,9 +4766,14 @@ fn finish(shared: &Arc<Shared>, layer: &Arc<Layer>) -> Result<(), EngineError> {
     // let-go and a drop wait: past the bound, the layer is finished again at
     // its next look.
     shared.kept_gone_before(&any, "whole")?;
-    tracing::info!(layer = %layer.name, extents = extents.len(), end, places = of.as_ref().map(Vec::len), "a frozen layer is whole in the pool");
+    tracing::info!(layer = %layer.name, extents, end, places = of.as_ref().map(Vec::len), "a frozen layer is whole in the pool");
     shared.tell(Told::Whole { layer: any, of });
     layer.log().phase = Phase::Whole;
+    // Made whole holding nothing: said so, for the record to take it out of
+    // its chains (rules 10).
+    if extents == 0 {
+        shared.say_empty(&layer.name);
+    }
     layer.changed.notify_all();
     shared.may_drop();
     Ok(())

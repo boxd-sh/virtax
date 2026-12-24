@@ -122,7 +122,8 @@ impl RunsHere {
         };
         let steps = &*self.steps.0;
         let kept = match self.promised.is_empty() {
-            true => steps.remove(path).map_err(|error| error.to_string()),
+            true => super::durable::remove(steps, path, super::durable::Keeping::Synced)
+                .map_err(|error| error.to_string()),
             false => serde_json::to_vec(&self.promised)
                 .map_err(|error| error.to_string())
                 .and_then(|bytes| {
@@ -137,18 +138,20 @@ impl RunsHere {
 }
 
 /// Keeps the promises at `path` from now on, and takes those kept there before
-/// (as a worker started again finds them).
-pub fn kept_at(runs: &Runs, path: PathBuf) {
-    let found: BTreeMap<MachineId, Promise> = std::fs::read(&path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default();
+/// (as a worker started again finds them). A file there that does not read
+/// stops the worker: forgotten promises would let a machine this worker said
+/// it does not run start here too.
+pub fn kept_at(runs: &Runs, path: PathBuf) -> anyhow::Result<()> {
+    let found: BTreeMap<MachineId, Promise> =
+        super::durable::read_kept_as(&path, "the machines this worker said it does not run")?
+            .unwrap_or_default();
     let mut here = lock(runs);
     for (id, promise) in found {
         tracing::info!(%id, "this worker said it does not run the machine, before it started again: it keeps to that");
         here.promised.entry(id).or_insert(promise);
     }
     here.path = Some(path);
+    Ok(())
 }
 
 /// Writes the promises' file with `steps` from now on.
@@ -508,7 +511,7 @@ mod tests {
         let file = path(&directory.path().join("held.json"));
         let here = NodeName::from("worker-1");
         let runs = Runs::default();
-        kept_at(&runs, file.clone());
+        kept_at(&runs, file.clone()).unwrap();
         ready(&runs);
         follow(&runs, || (5, view("worker-0", None)), &here);
         assert_eq!(
@@ -519,7 +522,7 @@ mod tests {
         assert!(takes(&runs, &id()).is_err());
         assert!(may_start(&runs, &id(), true).is_err());
         let again = Runs::default();
-        kept_at(&again, file.clone());
+        kept_at(&again, file.clone()).unwrap();
         assert!(
             promised(&again, &id()),
             "a worker started again keeps to it"
@@ -543,5 +546,51 @@ mod tests {
             "brought back and started here anew between two looks: it is over, and the start may run"
         );
         assert!(may_start(&placed, &id(), true).is_ok());
+    }
+
+    /// A power loss after the last promise ended leaves no promise to keep:
+    /// the file's removal is made safe as it is removed.
+    #[test]
+    fn a_power_loss_after_the_last_promise_ends_keeps_none() {
+        use super::super::durable::power_loss::{Lost, PowerLoss};
+        let directory = tempfile::tempdir().unwrap();
+        let file = path(&directory.path().join("held.json"));
+        let here = NodeName::from("worker-1");
+        let steps = Arc::new(PowerLoss::default());
+        let runs = Runs::default();
+        kept_at(&runs, file.clone()).unwrap();
+        written_with(
+            &runs,
+            steps.clone() as Arc<dyn super::super::durable::Steps>,
+        );
+        ready(&runs);
+        follow(&runs, || (5, view("worker-0", None)), &here);
+        assert_eq!(answer(&runs, &id(), Some(20), false), Answer::DoesNot);
+        assert!(file.exists(), "the promise is kept");
+        follow(&runs, || (25, view("worker-0", None)), &here);
+        assert!(!promised(&runs, &id()), "it is over");
+        steps.lose(Lost::Names);
+        assert!(!file.exists(), "a power loss puts no promise back");
+        let again = Runs::default();
+        kept_at(&again, file.clone()).unwrap();
+        assert!(!promised(&again, &id()));
+    }
+
+    /// A file of promises that does not read, as a power loss could leave a
+    /// file not made safe, stops the worker in words that name it: it is never
+    /// taken for no promise.
+    #[test]
+    fn promises_that_do_not_read_stop_the_worker_in_words_that_name_the_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = path(&directory.path().join("held.json"));
+        std::fs::write(&file, [0u8; 24]).unwrap();
+        let refused = kept_at(&Runs::default(), file.clone()).unwrap_err();
+        let said = format!("{refused:#}");
+        assert!(
+            said.contains(&file.display().to_string())
+                && said.contains("does not read as the machines this worker said it does not run")
+                && said.contains("does not start"),
+            "{said}"
+        );
     }
 }

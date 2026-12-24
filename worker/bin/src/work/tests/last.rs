@@ -320,6 +320,7 @@ impl Coming {
                                 layers: vec!["m.base".into(), "m.last".into()],
                             }],
                             disks: Vec::new(),
+                            tops: std::collections::BTreeMap::new(),
                         }),
                         kept_in_pool: false,
                         segments: Vec::new(),

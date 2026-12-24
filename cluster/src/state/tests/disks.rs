@@ -42,6 +42,7 @@ fn change_of(roll: u64, state: &State) -> Change {
             ..Default::default()
         }),
         2 => report(Reported::Ready(proto::ReadyDisk {
+            layer: String::new(),
             disk: id,
             size: 4096,
             says: None,

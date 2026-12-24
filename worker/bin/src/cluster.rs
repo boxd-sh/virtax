@@ -469,6 +469,13 @@ pub trait Cluster: Send + Sync + 'static {
     }
 }
 
+/// A volume's chain as a view has it: its frozen layers and its live one.
+#[cfg(test)]
+type ChainSeen = (
+    Vec<crate::names::LayerName>,
+    Option<crate::names::LayerName>,
+);
+
 pub struct Local {
     node: NodeName,
     path: PathBuf,
@@ -487,10 +494,16 @@ pub struct Local {
     /// `arriving` does.
     #[cfg(test)]
     dropping_transitions: std::sync::atomic::AtomicBool,
-    /// Whether a test's cluster is at the ninth rules, where a place is free
-    /// again only once its holder gives it back.
+    /// The rules a test's cluster is at: from the ninth a place is free
+    /// again only once its holder gives it back, from the tenth a disk not
+    /// written since it was last frozen is not frozen again.
     #[cfg(test)]
-    ninth: std::sync::atomic::AtomicBool,
+    rules: std::sync::atomic::AtomicU32,
+    /// A test's view behind the record: volumes whose chain the view still
+    /// has as it was (frozen layers, live layer), though the record applied
+    /// more of it, as a worker's view lags a change it has not applied yet.
+    #[cfg(test)]
+    behind: Mutex<std::collections::BTreeMap<VolumeName, ChainSeen>>,
 }
 
 impl Local {
@@ -520,14 +533,57 @@ impl Local {
             #[cfg(test)]
             dropping_transitions: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
-            ninth: std::sync::atomic::AtomicBool::new(false),
+            rules: std::sync::atomic::AtomicU32::new(0),
+            #[cfg(test)]
+            behind: Mutex::default(),
         })
     }
 
     /// Has the cluster at the ninth rules from now on.
     #[cfg(test)]
     pub fn at_the_ninth_rules(&self) {
-        self.ninth.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.rules.store(9, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Has the cluster at the tenth rules from now on.
+    #[cfg(test)]
+    pub fn at_the_tenth_rules(&self) {
+        self.rules.store(10, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Has this worker's view keep `volume`'s chain as `frozen` under
+    /// `live`, whatever the record applies, until [`Local::caught_up`].
+    #[cfg(test)]
+    pub fn view_behind(
+        &self,
+        volume: VolumeName,
+        frozen: Vec<crate::names::LayerName>,
+        live: Option<crate::names::LayerName>,
+    ) {
+        self.behind
+            .lock()
+            .expect("the view is not poisoned")
+            .insert(volume, (frozen, live));
+    }
+
+    /// The record as it is, whatever view is held behind.
+    #[cfg(test)]
+    pub fn record(&self) -> Arc<State> {
+        Arc::new(
+            self.state
+                .lock()
+                .expect("the state is not poisoned")
+                .clone(),
+        )
+    }
+
+    /// Has this worker's view follow the record again.
+    #[cfg(test)]
+    pub fn caught_up(&self) {
+        self.behind
+            .lock()
+            .expect("the view is not poisoned")
+            .clear();
     }
 
     /// Has the cluster drop every machine's transition registered from now
@@ -590,7 +646,9 @@ impl Local {
             #[cfg(test)]
             dropping_transitions: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
-            ninth: std::sync::atomic::AtomicBool::new(false),
+            rules: std::sync::atomic::AtomicU32::new(0),
+            #[cfg(test)]
+            behind: Mutex::default(),
         }
     }
 
@@ -643,10 +701,13 @@ fn store(
     if let Some(directory) = path.parent() {
         std::fs::create_dir_all(directory)?;
     }
-    let temporary = PathBuf::from(format!("{}.new", path.display()));
-    steps.write(&temporary, &serde_json::to_vec_pretty(state)?)?;
-    steps.rename(&temporary, path)?;
-    Ok(())
+    crate::work::durable::replace(
+        steps,
+        path,
+        &serde_json::to_vec_pretty(state)?,
+        crate::work::durable::Keeping::Synced,
+    )
+    .map_err(|error| anyhow::anyhow!("{} is not kept: {error}", path.display()))
 }
 
 impl Local {
@@ -681,11 +742,7 @@ impl Cluster for Local {
 
     #[cfg(test)]
     fn rules(&self) -> u32 {
-        if self.ninth.load(std::sync::atomic::Ordering::SeqCst) {
-            9
-        } else {
-            0
-        }
+        self.rules.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     #[cfg(test)]
@@ -732,12 +789,24 @@ impl Cluster for Local {
     }
 
     fn state(&self) -> Arc<State> {
-        Arc::new(
-            self.state
-                .lock()
-                .expect("the state is not poisoned")
-                .clone(),
-        )
+        #[cfg_attr(
+            not(test),
+            allow(unused_mut, reason = "only a test's view is held behind")
+        )]
+        let mut state = self
+            .state
+            .lock()
+            .expect("the state is not poisoned")
+            .clone();
+        #[cfg(test)]
+        for (volume, (frozen, live)) in self.behind.lock().expect("the view is not poisoned").iter()
+        {
+            if let Some(found) = state.volumes.get_mut(volume) {
+                found.frozen.clone_from(frozen);
+                found.live.clone_from(live);
+            }
+        }
+        Arc::new(state)
     }
 
     #[cfg(test)]

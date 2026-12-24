@@ -50,9 +50,13 @@ pub enum Order {
     /// Warm for a machine on its way here that has not run here: a live
     /// layer this opens is held until the volume is resumed.
     WarmHeld(VolumeName),
+    /// Freeze the volume's live layer into `live`; with `if_written`, from
+    /// the tenth rules, only if it was written since it was last frozen, or
+    /// if the volume has no frozen layer yet: else it is answered unwritten.
     Freeze {
         volume: VolumeName,
         live: LayerName,
+        if_written: bool,
     },
     Save(MemoryLayerName),
     Bring(Vec<MemoryLayerName>),
@@ -140,6 +144,13 @@ pub enum Order {
     /// the layer the cluster freed it of, where no give-back of this worker's
     /// freed it, for the storage server to delete what it wrote for it.
     Delete(Vec<(PoolVolumeName, u64, Option<AnyLayer>)>),
+    /// From the tenth rules: take `layers`, frozen, whole and holding
+    /// nothing, out of the volume's chain here, as the record did. A layer
+    /// the chain no longer names is taken as done.
+    Unchain {
+        volume: VolumeName,
+        layers: Vec<LayerName>,
+    },
 }
 
 impl From<Order> for wire::Ordered {
@@ -167,9 +178,14 @@ fn ordered_wire(order: Order, trace: Option<virtax_program::TraceContext>) -> wi
                 volume: volume.0,
                 until_resumed: true,
             }),
-            Order::Freeze { volume, live } => O::Freeze(wire::OrderFreeze {
+            Order::Freeze {
+                volume,
+                live,
+                if_written,
+            } => O::Freeze(wire::OrderFreeze {
                 volume: volume.0,
                 live: live.0,
+                if_written,
             }),
             Order::Save(layer) => O::Save(wire::OrderSave { layer: layer.0 }),
             Order::Bring(layers) => O::Bring(wire::OrderBring {
@@ -240,6 +256,10 @@ fn ordered_wire(order: Order, trace: Option<virtax_program::TraceContext>) -> wi
                 live: live.0,
                 from,
             }),
+            Order::Unchain { volume, layers } => O::Unchain(wire::OrderUnchain {
+                volume: volume.0,
+                layers: layers.into_iter().map(|layer| layer.0).collect(),
+            }),
             Order::Delete(segments) => O::Delete(wire::OrderDelete {
                 segments: segments
                     .into_iter()
@@ -294,6 +314,7 @@ impl TryFrom<wire::Ordered> for Order {
             O::Freeze(freeze) => Order::Freeze {
                 volume: freeze.volume.into(),
                 live: freeze.live.into(),
+                if_written: freeze.if_written,
             },
             O::Save(save) => Order::Save(save.layer.into()),
             O::Bring(bring) => Order::Bring(bring.layers.into_iter().map(Into::into).collect()),
@@ -316,6 +337,10 @@ impl TryFrom<wire::Ordered> for Order {
             O::LetGo(let_go) => Order::LetGo {
                 volume: let_go.volume.into(),
                 layers: let_go.layers.into_iter().map(LayerName::from).collect(),
+            },
+            O::Unchain(unchain) => Order::Unchain {
+                volume: unchain.volume.into(),
+                layers: unchain.layers.into_iter().map(LayerName::from).collect(),
             },
             O::Follow(follow) => Order::Follow {
                 volume: follow.volume.into(),
@@ -473,6 +498,21 @@ pub struct Heard {
     pub saving: BTreeMap<MemoryLayerName, Saving>,
     pub seen: BTreeMap<PointId, SeenFile>,
     pub frozen: BTreeMap<VolumeName, LayerName>,
+    /// Each volume whose storage server said, to a freeze ordered only if
+    /// it was written, that it was not: the live layer that goes on.
+    pub unwritten: BTreeMap<VolumeName, LayerName>,
+    /// The top frozen layer each volume's storage server said it has in its
+    /// last answer to a freeze: the layer it froze, or its top one where it
+    /// left the volume unwritten. None where it has none, or froze it on a
+    /// build before, which does not say.
+    pub tops: BTreeMap<VolumeName, LayerName>,
+    /// The layers each volume's storage server said are out of its chain
+    /// here, as the record took them out (from the tenth rules).
+    pub unchained: BTreeMap<VolumeName, BTreeSet<LayerName>>,
+    /// The disk layers the storage server said hold nothing below the tenth
+    /// rules, on this run of the program: kept so that the first pass after
+    /// a raise relays them, each once.
+    pub said_empty: BTreeSet<LayerName>,
     /// The layer each warm volume's writes went to when its storage server
     /// last said it was warm; a freeze since is in `frozen`, which a warm
     /// that names its layer clears, so the storage server's last word wins.
@@ -552,6 +592,7 @@ impl Heard {
 
     fn forget_what_the_link_said(&mut self) {
         self.said_here.clear();
+        self.unwritten.clear();
         self.sized = false;
         self.held.clear();
         self.behind.clear();
@@ -677,7 +718,8 @@ impl Order {
             | Order::GiveUp(_)
             | Order::LetGo { .. }
             | Order::Follow { .. }
-            | Order::TakeOver { .. } => true,
+            | Order::TakeOver { .. }
+            | Order::Unchain { .. } => true,
             Order::Grow { .. }
             | Order::KnownStore { .. }
             | Order::Forget(_)
@@ -711,6 +753,7 @@ impl Order {
             | Order::Pin { .. }
             | Order::Unpin { .. }
             | Order::KeepLog { .. }
+            | Order::Unchain { .. }
             | Order::Delete(_) => true,
             Order::Freeze { .. }
             | Order::Save(_)
@@ -777,6 +820,24 @@ impl Hearing {
             .as_ref()
             .is_some_and(|(conversation, kept)| {
                 *conversation == self.conversations() && !kept.contains(layer)
+            })
+    }
+
+    /// The disk layers the storage server said it keeps, on its present
+    /// conversation; None before it has said so on it.
+    pub fn kept_disk_layers(&self) -> Option<BTreeSet<LayerName>> {
+        self.last_local
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .filter(|(conversation, _)| *conversation == self.conversations())
+            .map(|(_, kept)| {
+                kept.iter()
+                    .filter_map(|layer| match layer {
+                        AnyLayer::Disk(layer) => Some(layer.clone()),
+                        _ => None,
+                    })
+                    .collect()
             })
     }
 
@@ -946,6 +1007,31 @@ impl Hearing {
             .disk
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(disk);
+    }
+
+    /// Relays, from the tenth rules, every layer the storage server said on
+    /// this run, before the rules were raised, holds nothing (it does not
+    /// say one again on the same conversation), each once: a layer the
+    /// record keeps in a chain, as an image's, is not proposed again at every
+    /// pass. A layer said from the tenth rules is relayed as it is told.
+    pub fn relay_said_empty<C: Cluster>(&self, cluster: &C) {
+        if cluster.rules() < 10 || self.read(|heard| heard.said_empty.is_empty()) {
+            return;
+        }
+        let mut said = BTreeSet::new();
+        self.change(|heard| said = std::mem::take(&mut heard.said_empty));
+        for layer in said {
+            register_unless_known(cluster, self, Change::HoldsNothing { layer });
+        }
+    }
+
+    /// Forgets that `volume`'s storage server said it was not written, before
+    /// a freeze is ordered of it only if it was: what it says next is what
+    /// that freeze is answered with.
+    pub fn forget_unwritten(&self, volume: &VolumeName) {
+        self.change(|heard| {
+            heard.unwritten.remove(volume);
+        });
     }
 
     fn change(&self, change: impl FnOnce(&mut Heard)) {
@@ -1220,6 +1306,7 @@ impl Link {
             | Order::Unpin { .. }
             | Order::Local
             | Order::KeepLog { .. }
+            | Order::Unchain { .. }
             | Order::Delete(_) => {}
         }
         match &order {
@@ -1391,6 +1478,12 @@ async fn send_again(
     true
 }
 
+/// A layer the storage server names, or none where it names none (an empty
+/// name, from a build before that does not say).
+fn named(layer: String) -> Option<LayerName> {
+    (!layer.is_empty()).then(|| LayerName::from(layer))
+}
+
 /// A new link whose storage server has not said yet what it holds, as the
 /// instant after a reconnect: for tests.
 #[cfg(test)]
@@ -1544,6 +1637,7 @@ async fn hear<C: Cluster>(
                             }
                             false => {
                                 heard.frozen.remove(&volume);
+                                heard.tops.remove(&volume);
                                 heard
                                     .lives
                                     .insert(volume.clone(), LayerName::from(warm.live));
@@ -1605,6 +1699,7 @@ async fn hear<C: Cluster>(
                     );
                     heard.change(|heard| {
                         heard.frozen.remove(&volume);
+                        heard.tops.remove(&volume);
                         heard.lives.remove(&volume);
                         heard.held.remove(&volume);
                         heard.behind.remove(&volume);
@@ -1623,6 +1718,7 @@ async fn hear<C: Cluster>(
                     heard.change(|heard| {
                         let volume = VolumeName::from(dropped.volume.clone());
                         heard.frozen.remove(&volume);
+                        heard.tops.remove(&volume);
                         heard.lives.remove(&volume);
                         heard.held.remove(&volume);
                         if heard.giving_up.remove(&volume) {
@@ -1834,13 +1930,26 @@ async fn hear<C: Cluster>(
                     tracing::info!(layers = layers.len(), "told the layers kept locally");
                     heard.change(|heard| heard.local = Some(layers));
                 }
+                T::Empty(empty) => {
+                    let layers: Vec<LayerName> =
+                        empty.layers.into_iter().map(LayerName::from).collect();
+                    if cluster.rules() < 10 {
+                        heard.change(|heard| heard.said_empty.extend(layers.iter().cloned()));
+                    } else {
+                        for layer in layers {
+                            tracing::info!(%layer, "told it holds nothing: the record takes it out of every chain");
+                            register_unless_known(cluster, heard, Change::HoldsNothing { layer });
+                        }
+                    }
+                }
                 T::Frozen(frozen) => {
-                    let (volume, live) = (
+                    let (volume, live, top) = (
                         VolumeName::from(frozen.volume),
                         LayerName::from(frozen.live),
+                        named(frozen.top),
                     );
                     heard.answered(|order| {
-                        matches!(order, Order::Freeze { volume: ordered, live: made } if *ordered == volume && *made == live)
+                        matches!(order, Order::Freeze { volume: ordered, live: made, .. } if *ordered == volume && *made == live)
                     });
                     register_unless_known(
                         cluster,
@@ -1852,7 +1961,42 @@ async fn hear<C: Cluster>(
                     );
                     heard.change(|heard| {
                         heard.said_here.insert(volume.clone());
+                        match top {
+                            Some(top) => heard.tops.insert(volume.clone(), top),
+                            None => heard.tops.remove(&volume),
+                        };
+                        heard.unwritten.remove(&volume);
                         heard.frozen.insert(volume, live);
+                    });
+                }
+                T::Unchained(unchained) => {
+                    let volume = VolumeName::from(unchained.volume);
+                    let layers: BTreeSet<LayerName> =
+                        unchained.layers.into_iter().map(LayerName::from).collect();
+                    tracing::info!(%volume, ?layers, "told unchained: the empty layers are out of the volume's chain here");
+                    heard.answered(|order| {
+                        matches!(order, Order::Unchain { volume: ordered, layers: asked } if *ordered == volume && asked.iter().all(|layer| layers.contains(layer)))
+                    });
+                    heard.change(|heard| {
+                        heard.unchained.entry(volume).or_default().extend(layers);
+                    });
+                }
+                T::Unwritten(unwritten) => {
+                    let (volume, live, top) = (
+                        VolumeName::from(unwritten.volume),
+                        LayerName::from(unwritten.live),
+                        named(unwritten.top),
+                    );
+                    tracing::info!(%volume, %live, ?top, "told unwritten: the live layer goes on, nothing frozen");
+                    heard.answered(|order| {
+                        matches!(order, Order::Freeze { volume: ordered, if_written: true, .. } if *ordered == volume)
+                    });
+                    heard.change(|heard| {
+                        match top {
+                            Some(top) => heard.tops.insert(volume.clone(), top),
+                            None => heard.tops.remove(&volume),
+                        };
+                        heard.unwritten.insert(volume, live);
                     });
                 }
                 T::Resumed(resumed) => {
@@ -2084,6 +2228,12 @@ fn known(state: &crate::state::State, change: &Change) -> bool {
             .volumes
             .get(volume)
             .is_some_and(|known| known.live.as_ref() == Some(live)),
+        // Re-told on every conversation until it is forgotten here: said
+        // again only while a chain the view has still names it.
+        Change::HoldsNothing { layer } => !state
+            .volumes
+            .values()
+            .any(|volume| volume.frozen.contains(layer)),
         _ => false,
     }
 }
@@ -2149,6 +2299,9 @@ fn change(told: wire::told::Told, node: &NodeName) -> Option<Change> {
         | T::Disk(_)
         | T::Deleted(_)
         | T::Deleting(_)
+        | T::Unwritten(_)
+        | T::Unchained(_)
+        | T::Empty(_)
         | T::Waiting(_)
         | T::Saving(_)
         | T::Released(_)
@@ -2692,6 +2845,7 @@ mod tests {
             told(wire::told::Told::Frozen(wire::TellFrozen {
                 volume: "dsk_a".into(),
                 live: "dsk_a.2".into(),
+                top: "dsk_a.1".into(),
             })),
         )
         .await;

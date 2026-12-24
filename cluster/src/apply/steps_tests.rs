@@ -92,6 +92,7 @@ fn shaped_from(most: model::MostGiven) -> Option<model::Most> {
         }),
         Change::Reported(proto::Reported {
             reported: Some(Reported::Ready(proto::ReadyDisk {
+                layer: String::new(),
                 disk: String::from("d1"),
                 size: 0,
                 says: None,

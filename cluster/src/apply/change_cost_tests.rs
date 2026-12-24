@@ -133,6 +133,7 @@ fn machine(state: &mut State, id: &str, network: &str) {
         state,
         change(Change::Reported(proto::Reported {
             reported: Some(proto::reported::Reported::Ready(proto::ReadyDisk {
+                layer: String::new(),
                 disk: disk.clone(),
                 size: 0,
                 says: None,

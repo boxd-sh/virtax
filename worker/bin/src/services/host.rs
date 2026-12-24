@@ -8,6 +8,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
+
+use crate::work::durable;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
@@ -383,7 +385,7 @@ impl Hosts {
     /// without changing anything: none of its files are fetched, and its
     /// command line is left empty when its image is not the one kept.
     fn wanted(&self, service: &HostService, place: &Place) -> anyhow::Result<Started> {
-        let kept = fs::read_to_string(place.directory.join(DIGEST)).ok();
+        let kept = kept_digest(place).map(|(digest, _)| digest);
         let said = place.directory.join(SAYS);
         let image = match self.fetch.resolve(service.image.as_str()) {
             Ok(digest) => digest,
@@ -410,6 +412,16 @@ impl Hosts {
     /// configuration says of it now.
     fn compare(&self, service: &HostService) -> Compared {
         let place = self.place(service);
+        // Files from before keep it held against its registry until they
+        // can be fetched again, and then it differs.
+        if kept_digest(&place).is_some_and(|(_, how)| how == FilesKept::Before) {
+            return match self.fetch.resolve(service.image.as_str()) {
+                Ok(_) => Compared::Differs(String::from(
+                    "its files, kept by a build before and not made safe, are fetched again now that its registry answers",
+                )),
+                Err(_) => Compared::Unknown(FROM_BEFORE.to_owned()),
+            };
+        }
         let recorded: Option<Started> = fs::read(&place.record)
             .ok()
             .and_then(|text| serde_json::from_slice(&text).ok());
@@ -581,7 +593,7 @@ impl Hosts {
             }
         }
         on_this_worker(service)?;
-        let (image, says) = keep_files(&place, service, &*self.fetch)?;
+        let (image, says, how) = keep_files(&place, service, &*self.fetch, &durable::Disk)?;
         let user = self.users.user(name)?;
         let (variables, kept) = variables(service, &*self.secret, &self.key()?)?;
         let config = place.directory.join(CONFIG);
@@ -640,7 +652,9 @@ impl Hosts {
         tracing::info!(service = name, pid, at = %service.at, "a host service runs");
         Ok(Running {
             process: Process::Child(child),
-            unchecked: None,
+            // Run on files from before, it is held against its registry again
+            // and again, and replaced once they can be fetched and made safe.
+            unchecked: (how == FilesKept::Before).then(|| FROM_BEFORE.to_owned()),
         })
     }
 }
@@ -745,47 +759,121 @@ fn write_private(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
-const DIGEST: &str = "digest";
+/// The image's digest, written once its files are made safe: files under a
+/// digest kept otherwise (as `digest` was, by a build before) are fetched
+/// again, as they may not be whole after a power loss.
+const DIGEST: &str = "digest.safe";
+/// The digest a build before wrote with its files, not made safe.
+const DIGEST_BEFORE: &str = "digest";
 const SAYS: &str = "says.json";
 
-/// The service's files as its image has them, and the image's digest.
+/// How a service's kept files were kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FilesKept {
+    /// Made safe: whole after a power loss.
+    Safe,
+    /// By a build before, not made safe: used only while they cannot be
+    /// fetched again.
+    Before,
+}
+
+/// The digest of the files kept at `place`, and how they were kept: none
+/// when there are no files, or nothing says what they are.
+fn kept_digest(place: &Place) -> Option<(String, FilesKept)> {
+    if !place.files().is_dir() || !place.directory.join(SAYS).is_file() {
+        return None;
+    }
+    match fs::read_to_string(place.directory.join(DIGEST)) {
+        Ok(digest) => Some((digest, FilesKept::Safe)),
+        Err(_) => fs::read_to_string(place.directory.join(DIGEST_BEFORE))
+            .ok()
+            .map(|digest| (digest, FilesKept::Before)),
+    }
+}
+
+/// What is said while a service runs on files a build before kept.
+const FROM_BEFORE: &str = "its files were kept by a build before and not made safe: they are used as they are, and fetched again as soon as its registry answers";
+
+/// The service's files as its image has them, the image's digest, and how
+/// the files were kept. The files are whole only once made safe: unpacked
+/// aside, synced, renamed into place, and only then are what the image says
+/// and its digest written, synced too. Files a build before kept, not made
+/// safe, are used as they are only while the image cannot be fetched again.
 fn keep_files(
     place: &Place,
     service: &HostService,
     fetch: &dyn Fetch,
-) -> anyhow::Result<(String, Says)> {
+    steps: &dyn durable::Steps,
+) -> anyhow::Result<(String, Says, FilesKept)> {
     let digest = fetch
         .resolve(service.image.as_str())
         .with_context(|| format!("its image {} cannot be had", service.image));
     let said = place.directory.join(SAYS);
     let files = place.files();
     let digest_file = place.directory.join(DIGEST);
-    let digest = match digest {
-        Ok(digest) => digest,
-        Err(error) if files.is_dir() && said.is_file() => {
-            tracing::warn!(service = %service.name, "{error:#}; the files kept before are used");
-            let kept = fs::read_to_string(&digest_file).unwrap_or_default();
-            return Ok((kept, serde_json::from_slice(&fs::read(&said)?)?));
+    let kept = kept_digest(place);
+    let kept_says = || -> anyhow::Result<Says> { Ok(serde_json::from_slice(&fs::read(&said)?)?) };
+    let digest = match (digest, &kept) {
+        (Ok(digest), Some((was, FilesKept::Safe))) if *was == digest => {
+            return Ok((digest, kept_says()?, FilesKept::Safe));
         }
-        Err(error) => return Err(error),
+        (Ok(digest), _) => digest,
+        (Err(error), Some((was, how))) => {
+            match how {
+                FilesKept::Safe => {
+                    tracing::warn!(service = %service.name, "{error:#}; the files kept before are used")
+                }
+                FilesKept::Before => {
+                    tracing::warn!(service = %service.name, "{error:#}; {FROM_BEFORE}")
+                }
+            }
+            return Ok((was.clone(), kept_says()?, *how));
+        }
+        (Err(error), None) => return Err(error),
     };
-    if files.is_dir() && fs::read_to_string(&digest_file).is_ok_and(|kept| kept == digest) {
-        return Ok((digest, serde_json::from_slice(&fs::read(&said)?)?));
-    }
     let making = place.directory.join(".files.making");
     if making.exists() {
         fs::remove_dir_all(&making)?;
     }
-    let says = fetch
+    let says = match fetch
         .unpack(service.image.as_str(), &digest, &making)
-        .with_context(|| format!("its image {} cannot be had", service.image))?;
+        .with_context(|| format!("its image {} cannot be had", service.image))
+    {
+        Ok(says) => says,
+        Err(error) => match &kept {
+            Some((was, FilesKept::Before)) => {
+                tracing::warn!(service = %service.name, "{error:#}; {FROM_BEFORE}");
+                return Ok((was.clone(), kept_says()?, FilesKept::Before));
+            }
+            _ => return Err(error),
+        },
+    };
+    durable::sync_tree(steps, &making)?;
     if files.exists() {
         fs::remove_dir_all(&files)?;
     }
-    fs::rename(&making, &files)?;
-    fs::write(&said, serde_json::to_vec(&says)?)?;
-    fs::write(&digest_file, &digest)?;
-    Ok((digest, says))
+    durable::rename_kept(steps, &making, &files)?;
+    durable::replace(
+        steps,
+        &said,
+        &serde_json::to_vec(&says)?,
+        durable::Keeping::Synced,
+    )
+    .map_err(|error| anyhow::anyhow!("{} is not kept: {error}", said.display()))?;
+    durable::replace(
+        steps,
+        &digest_file,
+        digest.as_bytes(),
+        durable::Keeping::Synced,
+    )
+    .map_err(|error| anyhow::anyhow!("{} is not kept: {error}", digest_file.display()))?;
+    durable::remove(
+        steps,
+        &place.directory.join(DIGEST_BEFORE),
+        durable::Keeping::Synced,
+    )
+    .map_err(|error| anyhow::anyhow!("the digest a build before kept is not removed: {error}"))?;
+    Ok((digest, says, FilesKept::Safe))
 }
 
 fn config_text(service: &HostService) -> String {

@@ -264,6 +264,7 @@ fn churned(state: &mut State) -> usize {
                 by,
                 at,
                 Reported::Ready(proto::ReadyDisk {
+                    layer: String::new(),
                     disk,
                     size: 4096,
                     says: None,
@@ -546,6 +547,7 @@ fn a_new_making_or_image_goes_last_and_every_later_write_leaves_it_where_it_stan
             "",
             0,
             Reported::Ready(proto::ReadyDisk {
+                layer: String::new(),
                 disk: String::from("da"),
                 size: 4096,
                 says: None,

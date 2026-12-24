@@ -1032,6 +1032,7 @@ impl Engine {
             copied.set_len(len).map_err(io("sizing"))?;
             copied.sync_all().map_err(io("syncing"))?;
             std::fs::rename(&making, &file).map_err(io("putting in place"))?;
+            crate::durable::synced(&file);
             Ok::<bool, EngineError>(true)
         })();
         if !matches!(written, Ok(true)) {

@@ -2073,6 +2073,28 @@ async fn a_point_asked_for_while_the_worker_is_two_layers_behind_is_taken_and_ev
     })
     .await;
     assert!(ready.is_ok(), "the point and both copies are ready");
+    {
+        let (_, agreed) = staged.control.repository().agreed();
+        let chain = |volume: &str| -> Vec<String> {
+            agreed
+                .table::<virtax_cluster::state::Volumes>()
+                .get(&String::from(volume))
+                .map(|found| {
+                    found
+                        .chain
+                        .iter()
+                        .map(|layer| layer.layer.clone())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let (point, machine) = (chain("dsk-pnt-behind"), chain("dsk-mch-behind"));
+        assert_eq!(
+            Some(&point[..]),
+            machine.split_last().map(|(_, under)| under),
+            "the point's disk is the machine's under its live layer: {point:?} under {machine:?}"
+        );
+    }
     staged
         .propose(cluster::change::Change::StopMachine(cluster::StopMachine {
             machine: "mch-behind".into(),
