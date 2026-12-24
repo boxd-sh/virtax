@@ -353,3 +353,6 @@ mod held_capture_tests;
 
 #[cfg(test)]
 mod starting_tests;
+
+#[cfg(test)]
+mod ended_tests;
