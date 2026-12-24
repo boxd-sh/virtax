@@ -2904,6 +2904,18 @@ impl Bench {
         }
     }
 
+    /// Takes away side `side`'s own copy of disk layer `layer`, as a lost
+    /// local disk does: what of it was pushed is in the pool still.
+    fn lose_copy(&self, side: usize, layer: &str) {
+        let copy = self.sides[side]
+            .directory
+            .join("local")
+            .join("layers")
+            .join(layer);
+        std::fs::remove_dir_all(&copy)
+            .unwrap_or_else(|why| panic!("the copy {} is taken away: {why}", copy.display()));
+    }
+
     /// Starts side `side`'s storage server again, on what it kept.
     fn start_storage(&mut self, side: usize) {
         let side = &mut self.sides[side];
@@ -2912,22 +2924,41 @@ impl Bench {
 }
 
 /// A running machine whose disk its storage server cannot open once it
-/// started again (two captures asked while it was away, as in issue 2017:
+/// started again (as in issue 2017: two captures asked while it was away,
+/// and the copy of the layer it was writing gone, so it cannot go on in it;
 /// the captures are refused, "volume ... is not warm here") is never stuck:
 /// a stop by force lets its disk go as it is (the storage server makes whole
-/// what it wrote and does not ask for the layer no server made), the machine
+/// what it wrote and does not ask for a layer no server made), the machine
 /// is said stopped once it has, as every stopped machine is, the record has
 /// the disk let go, and the points asked of it fail, as points of a machine
-/// that stopped before their state was kept.
+/// that stopped before their state was kept. Then the operator's order:
+/// below the tenth rules, where the record froze the disk ahead of the
+/// worker for the captures, the list of layers not whole names the one no
+/// server made and it is recorded empty; from the tenth, where a capture
+/// waits for the worker's word, none is named. Either way the machine
+/// started again opens its disk, and writes and reads it.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "passes once the storage server lets go a volume whose chain names a layer no server made (#2019)"]
 async fn a_machine_whose_disk_cannot_be_had_back_is_ended_by_a_stop_by_force_and_its_points_fail() {
-    let mut bench = Bench::up(0, None).await;
+    for applies in AT_BOTH_RULES {
+        a_machine_whose_disk_cannot_be_had_back_is_ended_by_a_stop_by_force_and_its_points_fail_at(
+            applies,
+        )
+        .await;
+    }
+}
+
+/// [`a_machine_whose_disk_cannot_be_had_back_is_ended_by_a_stop_by_force_and_its_points_fail`] at the rules `applies` gives the bench.
+async fn a_machine_whose_disk_cannot_be_had_back_is_ended_by_a_stop_by_force_and_its_points_fail_at(
+    applies: Option<cluster::Applies>,
+) {
+    let mut bench = Bench::up(0, applies).await;
+    bench.at_rules(applies);
     let (machine, disk) = ("mch-lost", "dsk-mch-lost");
     bench.machine(machine, "worker-0").await;
     let writing = Writing::start(machine, disk, &bench.serves());
     bench.ok("the first writes", writing.until_written(LEG / 4).await);
     bench.stop_storage(0).await;
+    bench.lose_copy(0, &format!("{disk}-live"));
     bench.capture(machine, "pnt-lost-a").await;
     bench.capture(machine, "pnt-lost-b").await;
     bench.start_storage(0);
@@ -3007,5 +3038,75 @@ async fn a_machine_whose_disk_cannot_be_had_back_is_ended_by_a_stop_by_force_and
     };
     tracing::info!(?failed, "the points failed");
     writing.end_with_its_disk_lost();
+    let not_whole = || {
+        virtax_cluster::apply::volumes_looked(
+            &bench.agreed(),
+            Some(&cluster::volumes_request::Of::Disk(disk.into())),
+        )
+        .into_iter()
+        .flat_map(|volume| volume.chain)
+        .filter(|layer| !layer.live && !layer.whole && layer.segments == 0)
+        .map(|layer| layer.layer)
+        .collect::<Vec<String>>()
+    };
+    let named = not_whole();
+    let looked = || {
+        virtax_cluster::apply::volumes_looked(
+            &bench.agreed(),
+            Some(&cluster::volumes_request::Of::Disk(disk.into())),
+        )
+    };
+    if virtax_cluster::rules_of(&bench.agreed()) >= 10 {
+        if !named.is_empty() {
+            bench.fail(&format!(
+                "from the tenth rules a capture waits for the worker's word, so no layer is named that no server made: {:?}",
+                looked()
+            ));
+        }
+    } else {
+        let [layer] = named.as_slice() else {
+            bench.fail(&format!(
+                "the operator's list of layers not whole names the one layer no server made: {named:?}; the disk: {:?}",
+                looked()
+            ));
+        };
+        tracing::info!(layer, "the layer no server made");
+        bench
+            .propose(cluster::change::Change::Reported(cluster::Reported {
+                reported: Some(cluster::reported::Reported::Empty(layer.clone())),
+                ..Default::default()
+            }))
+            .await;
+        assert_eq!(
+            not_whole(),
+            Vec::<String>::new(),
+            "once recorded empty, no layer of the disk is listed as not whole"
+        );
+    }
+    bench
+        .propose(cluster::change::Change::StartMachine(
+            cluster::StartMachine {
+                machine: machine.into(),
+                on: String::new(),
+            },
+        ))
+        .await;
+    bench
+        .until_on(machine, "worker-0", model::Phase::Running)
+        .await;
+    let writing = Writing::start(machine, disk, &bench.serves());
+    bench.ok(
+        "the disk opened again is written",
+        writing.until_written(LEG / 4).await,
+    );
+    bench.ok(
+        "the disk opened again holds its writes",
+        writing.read_back().await,
+    );
+    let said = writing.end();
+    assert!(
+        said.failed.is_empty(),
+        "no request on the disk opened again fails"
+    );
     bench.down().await;
 }
