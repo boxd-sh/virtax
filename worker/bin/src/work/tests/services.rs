@@ -30,7 +30,7 @@ struct Seen {
     ends: Vec<init::End>,
     /// Whether an init of the build before was asked how the command ended.
     refused_ended: bool,
-    slow_replace: Option<Duration>,
+    replace_fails_once: bool,
 }
 
 /// A moment init answers only after a while, and what it was asked and
@@ -191,9 +191,10 @@ impl Vmm for ServicesVmm {
         let bytes = said.said.unwrap_or_default().bytes;
         let machine = self.0.lock().unwrap().holding.clone().unwrap_or_default().0;
         if self.0.lock().unwrap().before {
-            let slow = self.0.lock().unwrap().slow_replace;
-            if let Some(slow) = slow.filter(|_| said.method == "/virtax.init.Root/Replace") {
-                tokio::time::sleep(slow).await;
+            if said.method == "/virtax.init.Root/Replace"
+                && std::mem::take(&mut self.0.lock().unwrap().replace_fails_once)
+            {
+                return Err(Status::unavailable("the library could not be put in place"));
             }
             return self.as_before(&said.method, &bytes, machine);
         }
@@ -356,8 +357,8 @@ struct ServicesProcesses {
     told: Telltale,
     /// The ends of the command every machine's init has.
     ends: Vec<init::End>,
-    /// How long a replacement of init's library takes.
-    slow_replace: Option<Duration>,
+    /// The first replacement of init's library fails.
+    replace_fails_once: bool,
 }
 
 impl ServicesProcesses {
@@ -426,7 +427,7 @@ impl Processes for ServicesProcesses {
                 before: self.before,
                 told: Arc::clone(&self.told),
                 ends: self.ends.clone(),
-                slow_replace: self.slow_replace,
+                replace_fails_once: self.replace_fails_once,
                 ..Seen::default()
             })),
             self.begun.clone(),
@@ -989,9 +990,11 @@ async fn a_machine_whose_init_is_the_build_befores_is_begun_and_replaced_up_to_t
 }
 
 /// A machine whose init is the build before's, which does not know how its
-/// command ended, is asked again once its library is this worker's: a worker
-/// started again finds it running, asks at once and is refused, then gives it
-/// its library, and asks again; the end after which it goes off is reported.
+/// command ended, is asked again once its library is this worker's: its
+/// first replacement fails, so its init has begun with the library before,
+/// is asked and refuses; once a change of what it runs has the library
+/// replaced, it is asked again, and the end after which it goes off is
+/// reported.
 #[tokio::test]
 async fn a_machine_whose_init_learns_the_question_by_a_new_library_is_asked_how_its_command_ended()
 {
@@ -1003,7 +1006,7 @@ async fn a_machine_whose_init_learns_the_question_by_a_new_library_is_asked_how_
             how: Some(init::end::How::Code(7)),
             goes_off: true,
         }],
-        slow_replace: Some(Duration::from_millis(500)),
+        replace_fails_once: true,
         ..ServicesProcesses::default()
     });
     want(
@@ -1017,25 +1020,6 @@ async fn a_machine_whose_init_learns_the_question_by_a_new_library_is_asked_how_
     .await;
     trial.create("m", "m.root", Some("/assets".into())).await;
     begin(&trial.local, "m", &[]);
-    // A worker with no library of its own: the init of the build before
-    // stays, and does not know the question.
-    let first = CancellationToken::new();
-    let worker = trial.worker(
-        &processes,
-        FakeMemory::default(),
-        None,
-        crate::services::Guests::default(),
-    );
-    let working = tokio::spawn(worker.work(first.clone()));
-    want(&trial.local, phase_of("m", Phase::Running)).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    first.cancel();
-    working.await.unwrap().unwrap();
-    assert_eq!(
-        trial.local.state().machines[&MachineId::from("m")].ended,
-        None
-    );
-    // Started again with this build's library: it finds the machine running.
     let library = crate::services::library::Library::in_assets(Path::new("/assets"), "init-new");
     let worker = trial
         .worker(
@@ -1046,6 +1030,27 @@ async fn a_machine_whose_init_learns_the_question_by_a_new_library_is_asked_how_
         )
         .with_library(Some(library));
     let working = tokio::spawn(worker.work(trial.stop.clone()));
+    want(&trial.local, phase_of("m", Phase::Running)).await;
+    let refused = || {
+        processes
+            .running
+            .lock()
+            .unwrap()
+            .values()
+            .any(|(_, vmm)| vmm.0.lock().unwrap().refused_ended)
+    };
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !refused() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the init of the build before is asked how the command ended, and refuses");
+    assert_eq!(
+        trial.local.state().machines[&MachineId::from("m")].ended,
+        None
+    );
+    begin(&trial.local, "m", &["again"]);
     let ended = tokio::time::timeout(Duration::from_secs(20), async {
         while trial.local.state().machines[&MachineId::from("m")]
             .ended
@@ -1063,15 +1068,6 @@ async fn a_machine_whose_init_learns_the_question_by_a_new_library_is_asked_how_
     assert_eq!(
         trial.local.state().machines[&MachineId::from("m")].ended,
         Some(crate::state::Ended::Code(7))
-    );
-    assert!(
-        processes
-            .running
-            .lock()
-            .unwrap()
-            .values()
-            .any(|(_, vmm)| vmm.0.lock().unwrap().refused_ended),
-        "the init of the build before was asked first, and refused"
     );
     trial.end(working).await;
 }
