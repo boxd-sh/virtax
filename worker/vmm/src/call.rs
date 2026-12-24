@@ -13,7 +13,7 @@ use crate::vm::virtio::vsock::Connector;
 
 // One message each way, as the worker's client to the vmm and the vmm's
 // orders server take (tonic's default): no honest call carries more.
-const MOST_MESSAGE: usize = 4 * 1024 * 1024;
+const MOST_MESSAGE: usize = virtax_program::LARGEST_CALL_MESSAGE;
 
 pub const PORT: u32 = 7410;
 const FRAME: u32 = 256 * 1024;
