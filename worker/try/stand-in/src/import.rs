@@ -217,7 +217,7 @@ impl engine::Cluster for RecordCluster {
 
     fn tell(&self, told: engine::Told) {
         let change = match told {
-            engine::Told::Frozen { volume, live } => Change::Frozen {
+            engine::Told::Frozen { volume, live, .. } => Change::Frozen {
                 volume: volume.as_str().into(),
                 live: live.as_str().into(),
             },

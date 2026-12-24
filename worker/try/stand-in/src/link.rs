@@ -561,6 +561,7 @@ mod tests {
             .send(Ok(told(wire::told::Told::Frozen(wire::TellFrozen {
                 volume: "root".into(),
                 live: next.0.clone(),
+                ..Default::default()
             }))))
             .await
             .unwrap();

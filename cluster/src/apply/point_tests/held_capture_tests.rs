@@ -292,3 +292,161 @@ fn below_the_tenth_rules_a_capture_freezes_at_the_ask_and_the_top_is_not_read() 
         [frozen("d1-base"), frozen("d1-live")]
     );
 }
+
+fn captures_of(state: &State, volume: &str) -> Vec<proto::HeldCapture> {
+    crate::apply::volume(state, volume)
+        .map(|volume| volume.captures.clone())
+        .unwrap_or_default()
+}
+
+fn word(state: &mut State, point: &str, top: &str) -> Outcome {
+    report(state, taken_with(point, top))
+}
+
+/// The chain of the worker's must: p1 is taken over d1-live, frozen by the
+/// hold, and p2 is asked at once, when d1's top frozen layer is d1-live.
+fn back_to_back() -> State {
+    let mut state = running(10);
+    capture(&mut state, "p1");
+    assert_eq!(
+        captures_of(&state, "d1"),
+        [proto::HeldCapture {
+            disk: String::from("p1-disk"),
+            asked: String::from("d1-base"),
+            left: Vec::new(),
+        }],
+        "the ask notes the disk's top frozen layer"
+    );
+    freezes(&mut state, "d1", "d1-2");
+    taken_noted(&mut state, "d1-live");
+    assert_eq!(
+        captures_of(&state, "d1"),
+        [],
+        "the word ends what the ask noted"
+    );
+    capture(&mut state, "p2");
+    state
+}
+
+#[test]
+fn from_the_tenth_rules_a_top_below_the_disk_s_top_at_the_ask_is_refused_and_changes_nothing() {
+    let mut state = back_to_back();
+    let before = state.encode();
+    let refusal = refused(word(&mut state, "p2", "d1-base"));
+    assert_eq!(
+        refusal,
+        malformed("a top no lower than the top frozen layer the captured disk had at the ask")
+    );
+    assert_eq!(state.encode(), before);
+    assert_eq!(layers(&state, "p2-disk"), []);
+}
+
+#[test]
+fn from_the_tenth_rules_a_top_at_or_above_the_disk_s_top_at_the_ask_is_taken() {
+    let mut state = back_to_back();
+    done::<proto::Noted>(word(&mut state, "p2", "d1-live"));
+    assert_eq!(
+        layers(&state, "p2-disk"),
+        [frozen("d1-base"), frozen("d1-live")],
+        "a disk left as it is names the top it had at the ask"
+    );
+    let mut state = back_to_back();
+    freezes(&mut state, "d1", "d1-3");
+    done::<proto::Noted>(word(&mut state, "p2", "d1-2"));
+    assert_eq!(
+        layers(&state, "p2-disk"),
+        [frozen("d1-base"), frozen("d1-live"), frozen("d1-2")]
+    );
+}
+
+#[test]
+fn from_the_tenth_rules_a_point_removed_before_the_word_leaves_nothing_noted() {
+    let mut state = back_to_back();
+    done::<model::Point>(apply(
+        &mut state,
+        change(Change::RemovePoint(proto::RemovePoint {
+            point: String::from("p2"),
+        })),
+    ));
+    assert_eq!(captures_of(&state, "d1"), []);
+}
+
+/// d1-live, frozen by the hold into d1-2, whole and said to hold nothing
+/// before the worker's word comes.
+fn left_before_the_word(state: &mut State) {
+    freezes(state, "d1", "d1-2");
+    grant(state, 4, Name::Disk(String::from("d1-live")));
+    whole(state, Name::Disk(String::from("d1-live")));
+    done::<proto::Noted>(report(
+        state,
+        Reported::HoldsNothing(String::from("d1-live")),
+    ));
+}
+
+#[test]
+fn from_the_tenth_rules_a_top_that_left_as_holding_nothing_is_read_as_the_layer_under_it() {
+    let mut state = running(10);
+    capture(&mut state, "p1");
+    left_before_the_word(&mut state);
+    assert_eq!(layers(&state, "d1"), [frozen("d1-base"), live("d1-2")]);
+    done::<proto::Noted>(word(&mut state, "p1", "d1-live"));
+    assert_eq!(layers(&state, "p1-disk"), [frozen("d1-base")]);
+}
+
+#[test]
+fn from_the_tenth_rules_a_top_that_left_with_nothing_under_it_gives_a_point_disk_of_no_layer() {
+    let mut state = running(10);
+    capture(&mut state, "p1");
+    grant(&mut state, 3, Name::Disk(String::from("d1-base")));
+    whole(&mut state, Name::Disk(String::from("d1-base")));
+    done::<proto::Noted>(report(
+        &mut state,
+        Reported::HoldsNothing(String::from("d1-base")),
+    ));
+    left_before_the_word(&mut state);
+    assert_eq!(layers(&state, "d1"), [live("d1-2")]);
+    done::<proto::Noted>(word(&mut state, "p1", "d1-live"));
+    assert_eq!(layers(&state, "p1-disk"), []);
+    let mut state = running(10);
+    capture(&mut state, "p1");
+    grant(&mut state, 3, Name::Disk(String::from("d1-base")));
+    whole(&mut state, Name::Disk(String::from("d1-base")));
+    done::<proto::Noted>(report(
+        &mut state,
+        Reported::HoldsNothing(String::from("d1-base")),
+    ));
+    done::<proto::Noted>(word(&mut state, "p1", "d1-base"));
+    assert_eq!(
+        layers(&state, "p1-disk"),
+        [],
+        "the ask's top that left is read through as well"
+    );
+}
+
+#[test]
+fn from_the_tenth_rules_a_point_failed_before_the_word_leaves_nothing_noted() {
+    let mut state = back_to_back();
+    assert_eq!(captures_of(&state, "d1").len(), 1);
+    transition(&mut state, "m1", Phase::Stopped);
+    assert!(
+        state
+            .table::<Points>()
+            .get(&String::from("p2"))
+            .is_some_and(|point| point.failed.is_some()),
+        "the point fails: its machine stopped before its state was kept"
+    );
+    assert_eq!(captures_of(&state, "d1"), [], "and its capture's note goes");
+    let before = layers(&state, "d1");
+    grant(&mut state, 5, Name::Disk(String::from("d1-live")));
+    whole(&mut state, Name::Disk(String::from("d1-live")));
+    done::<proto::Noted>(report(
+        &mut state,
+        Reported::HoldsNothing(String::from("d1-live")),
+    ));
+    assert_ne!(layers(&state, "d1"), before);
+    assert_eq!(
+        captures_of(&state, "d1"),
+        [],
+        "a layer taken out later notes nothing on it"
+    );
+}

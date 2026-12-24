@@ -363,6 +363,7 @@ fn frozen_unfinished(machine: bool) -> State {
             vec![held("w1", "l0", 0), held("w1", "l0", 1)],
         ),
         vec![proto::Volume {
+            captures: Vec::new(),
             name: String::from("d1"),
             size: 1 << 30,
             chain: vec![chain_layer("l0", Is::Frozen), chain_layer("l1", Is::Live)],

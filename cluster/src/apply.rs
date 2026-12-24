@@ -1608,6 +1608,7 @@ fn new_disk(
         open: None,
         held: None,
         left: None,
+        captures: Vec::new(),
     });
     let answer = Answer::of(&disk);
     put_disk(state, disk);
@@ -4157,6 +4158,7 @@ fn capture(state: &mut State, change: proto::CaptureMachine) -> Applied {
             .cloned()
             .unwrap_or_default();
         let chain = if held {
+            asked_while_held(state, &block.disk, &captured.disk);
             Vec::new()
         } else {
             frozen_layers(state, &block.disk, &captured.live)
@@ -4197,6 +4199,30 @@ fn capture(state: &mut State, change: proto::CaptureMachine) -> Applied {
     }
     let Ok(_) = state.put::<Points>(point.clone());
     Ok(Answer::of(&point))
+}
+
+/// Forgets what the volumes of `point`'s machine's disks note of its
+/// capture: the point is removed, or failed before its word came. Nothing
+/// below the tenth rules, which note no capture.
+fn forget_captures(state: &mut State, point: &model::Point) {
+    if !crate::rules::tenth(state) {
+        return;
+    }
+    let disks: HashSet<&str> = point.disks.iter().map(|disk| disk.disk.as_str()).collect();
+    for block in blocks(point.shape.as_ref()) {
+        if volume(state, &block.disk).is_some_and(|volume| {
+            volume
+                .captures
+                .iter()
+                .any(|capture| disks.contains(capture.disk.as_str()))
+        }) {
+            state.update::<Volumes, _>(&block.disk, |volume| {
+                volume
+                    .captures
+                    .retain(|capture| !disks.contains(capture.disk.as_str()));
+            });
+        }
+    }
 }
 
 fn carrier(state: &State, point: &str) -> String {
@@ -4248,6 +4274,7 @@ fn remove_point(state: &mut State, change: proto::RemovePoint) -> Applied {
     for disk in &point.disks {
         state.delete::<Volumes>(&disk.disk);
     }
+    forget_captures(state, &point);
     state.delete::<Taken>(&point.id);
     if let Some(hidden) = state
         .delete::<Carried>(&point.id)
@@ -4705,11 +4732,14 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
                     known.point == taken.point || carries(state, &known.point)
                 });
             }
-            for (disk, chain) in tops {
-                for layer in &chain {
+            for named in tops {
+                for layer in &named.chain {
                     known_layer(state, disk_layer(&layer.layer));
                 }
-                state.update::<Volumes, _>(&disk, |volume| volume.chain = chain);
+                state.update::<Volumes, _>(&named.of, |volume| {
+                    volume.captures.retain(|capture| capture.disk != named.disk);
+                });
+                state.update::<Volumes, _>(&named.disk, |volume| volume.chain = named.chain);
             }
             settle_points(state);
             noted()
@@ -4812,57 +4842,128 @@ fn segment_taken(segment: &proto::Segment) -> Refusal {
     .into()
 }
 
+/// From the tenth rules: a capture of a machine a worker holds is noted on
+/// the volume of the machine's disk `of`, with the top frozen layer that disk
+/// has at the ask, until the worker's word names the chain of the point's
+/// disk `disk`.
+fn asked_while_held(state: &mut State, of: &str, disk: &str) {
+    let asked = volume(state, of)
+        .and_then(|volume| {
+            volume
+                .chain
+                .iter()
+                .rev()
+                .find(|layer| layer.is() == Is::Frozen)
+        })
+        .map(|layer| layer.layer.clone())
+        .unwrap_or_default();
+    state.update::<Volumes, _>(&String::from(of), |volume| {
+        volume.captures.push(proto::HeldCapture {
+            disk: String::from(disk),
+            asked,
+            left: Vec::new(),
+        });
+    });
+}
+
+/// `layer` read through what left `capture`'s disk as holding nothing: a
+/// layer that left is read as the layer that was under it, and so on, down
+/// to one still in the chain, or none.
+fn read_through<'a>(capture: &'a proto::HeldCapture, layer: &'a str) -> &'a str {
+    let mut layer = layer;
+    while let Some(left) = capture.left.iter().find(|left| left.layer == layer) {
+        layer = left.under.as_str();
+    }
+    layer
+}
+
+/// The chain a point's disk takes from the worker's word, with the disk of
+/// the machine whose volume noted its capture.
+struct HeldChain {
+    disk: String,
+    of: String,
+    chain: Vec<proto::ChainLayer>,
+}
+
 /// From the tenth rules, the chain each disk of the point `point` takes from
 /// the worker's word that it took it: a capture of a machine a worker held
 /// names no chain at the ask, and its point's disk names the frozen layers of
-/// the machine's disk up to the one the word gives as its top. A disk whose
-/// chain is named already (asked below the tenth rules, or by an earlier
-/// word) is left as it is. A top left out says the disk holds nothing, and is
-/// taken only of a disk with no frozen layer; a top the disk's chain does not
-/// have as frozen is refused.
+/// the machine's disk up to the one the word gives as its top. Only a disk
+/// whose capture its machine's disk still notes is named; one named already,
+/// or asked below the tenth rules, is left as it is.
+///
+/// A top left out says the disk holds nothing, and is taken only of a disk
+/// with no frozen layer. A top that left the chain as holding nothing since
+/// is read as the layer under it. A top the chain does not have as frozen is
+/// refused, and so is one below the top frozen layer the disk had at the
+/// ask: the layers above that are the hold's own freezes, and a point's disk
+/// without one of them would lack what the machine wrote.
 fn held_capture_chains(
     state: &State,
     point: &str,
     of: &proto::Taken,
-) -> Result<Vec<(String, Vec<proto::ChainLayer>)>, Refusal> {
+) -> Result<Vec<HeldChain>, Refusal> {
     let Some(point) = state.table::<Points>().get(&String::from(point)) else {
         return Ok(Vec::new());
     };
-    let mut chains = Vec::new();
+    let mut named = Vec::new();
     for disk in &point.disks {
-        if volume(state, &disk.disk).is_none_or(|volume| !volume.chain.is_empty()) {
+        let Some(machine_disk) = blocks(point.shape.as_ref())
+            .find(|block| block.name == disk.name)
+            .and_then(|block| volume(state, &block.disk))
+        else {
             continue;
-        }
+        };
+        let Some(capture) = machine_disk
+            .captures
+            .iter()
+            .find(|capture| capture.disk == disk.disk)
+        else {
+            continue;
+        };
         let Some(taken) = of.disks.iter().find(|taken| taken.name == disk.name) else {
             continue;
         };
-        let frozen: Vec<proto::ChainLayer> = blocks(point.shape.as_ref())
-            .find(|block| block.name == disk.name)
-            .and_then(|block| volume(state, &block.disk))
-            .into_iter()
-            .flat_map(|volume| volume.chain.iter())
+        let frozen: Vec<&proto::ChainLayer> = machine_disk
+            .chain
+            .iter()
             .filter(|layer| layer.is() == Is::Frozen)
-            .cloned()
             .collect();
-        let chain = match taken.top.as_str() {
-            "" if frozen.is_empty() => continue,
-            "" => {
+        let at = |layer: &str| frozen.iter().position(|known| known.layer == layer);
+        let floor = match read_through(capture, &capture.asked) {
+            "" => None,
+            asked => Some(at(asked).ok_or_else(|| {
+                malformed("a captured disk whose top frozen layer at the ask is in its chain")
+            })?),
+        };
+        let top = match (taken.top.as_str(), read_through(capture, &taken.top)) {
+            ("", _) if !frozen.is_empty() => {
                 return Err(malformed(
                     "the top frozen layer of a captured disk that has frozen layers",
                 ));
             }
-            top => match frozen.iter().position(|layer| layer.layer == top) {
-                Some(at) => frozen[..=at].to_vec(),
-                None => {
-                    return Err(malformed(
-                        "a top that is a frozen layer of the captured disk's chain",
-                    ));
-                }
-            },
+            (_, "") => None,
+            (_, top) => Some(at(top).ok_or_else(|| {
+                malformed("a top that is a frozen layer of the captured disk's chain")
+            })?),
         };
-        chains.push((disk.disk.clone(), chain));
+        if top < floor {
+            return Err(malformed(
+                "a top no lower than the top frozen layer the captured disk had at the ask",
+            ));
+        }
+        named.push(HeldChain {
+            disk: disk.disk.clone(),
+            of: machine_disk.name.clone(),
+            chain: top.map_or_else(Vec::new, |top| {
+                frozen[..=top]
+                    .iter()
+                    .map(|layer| (*layer).clone())
+                    .collect()
+            }),
+        });
     }
-    Ok(chains)
+    Ok(named)
 }
 
 /// Why a worker's word that it took `point` changes nothing: the cluster has
@@ -5040,6 +5141,11 @@ fn fail_points(state: &mut State) {
         }
     }
     for (id, why) in failed {
+        if crate::rules::tenth(state)
+            && let Some(point) = state.table::<Points>().get(&id).cloned()
+        {
+            forget_captures(state, &point);
+        }
         fail_frozen(state, &id, &why);
         state.update::<Points, _>(&id, |point| point.failed = Some(why));
         state.delete::<Carried>(&id);
