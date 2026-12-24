@@ -20,12 +20,13 @@ enum Away {
 }
 
 fn away(engine: &Engine, how: Away) {
-    settle(engine);
     let _ = match how {
         Away::Stopped => engine.stop(),
         Away::Killed => {
             let _ = engine.stop_within(Duration::ZERO);
-            engine.stop()
+            let ended = engine.stop();
+            assert!(ended, "the halted engine's threads have ended");
+            ended
         }
     };
 }
@@ -163,7 +164,6 @@ fn a_capture_accepted_while_the_storage_server_was_stopped_freezes_every_write_b
 }
 
 #[test]
-#[ignore = "run by hand"]
 fn a_capture_accepted_while_the_storage_server_was_killed_freezes_every_write_before_its_hold() {
     captures_accepted_while_away(1, Away::Killed);
 }
@@ -175,7 +175,6 @@ fn two_captures_accepted_while_the_storage_server_was_stopped_leave_the_disk_and
 }
 
 #[test]
-#[ignore = "run by hand"]
 fn two_captures_accepted_while_the_storage_server_was_killed_leave_the_disk_and_both_points_whole()
 {
     captures_accepted_while_away(2, Away::Killed);
@@ -191,7 +190,6 @@ fn a_capture_a_copy_and_a_capture_accepted_while_the_storage_server_was_stopped_
 }
 
 #[test]
-#[ignore = "run by hand"]
 fn a_capture_a_copy_and_a_capture_accepted_while_the_storage_server_was_killed_each_freeze_their_own()
  {
     captures_accepted_while_away(3, Away::Killed);
@@ -214,7 +212,7 @@ fn a_disk_let_go_before_the_hold_of_a_capture_accepted_while_away_freezes_every_
     scribble(&mut model, &disk, 101, 200);
     disk.flush().expect("a flush");
     drop(disk);
-    away(&first, Away::Stopped);
+    away(&first, Away::Killed);
     place
         .record
         .put("v", SIZE, &["v-0"], Some("v-1"), Some("worker-0"));
