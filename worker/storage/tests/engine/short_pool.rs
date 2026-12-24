@@ -32,6 +32,22 @@ fn free(place: &Place) -> usize {
     place.record.state.lock().expect("record").free()
 }
 
+/// Whether the record has the worker's reserve whole again within 10 s: a
+/// give-back repays its loan and then tells the record, so a test that sees
+/// the loan repaid may look before the place is free in the record.
+fn reserve_whole(place: &Place) -> bool {
+    let since = Instant::now();
+    loop {
+        if free(place) >= KEPT {
+            return true;
+        }
+        if since.elapsed() > Duration::from_secs(10) {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Waits until layer v-0 has placed both checkpoint slots and pushed all it
 /// wrote: what a test that counts places exactly assumes before it fills the
 /// pool. A slot still lacking a place when the pool goes short is lent one
@@ -401,7 +417,7 @@ fn at_the_reserve_slowed(cleaned: bool, paced: bool, slowed: Duration, outside: 
     assert_eq!(now.pushed, now.end, "everything written is pushed: {now:?}");
     assert_eq!(now.owed, 0, "and all it borrowed given back: {now:?}");
     assert_eq!(now.escapes, 0, "no write waited out the bound: {now:?}");
-    assert!(free(&place) >= KEPT, "the reserve is whole again: {now:?}");
+    assert!(reserve_whole(&place), "the reserve is whole again: {now:?}");
     model.check(&disk);
     eprintln!(
         "virtax-at-the-reserve cleaned {cleaned} paced {paced}: borrowed {}, log end {}, waited {}",
@@ -563,7 +579,7 @@ fn a_write_waiting_where_every_segment_is_partly_read_ends_at_the_reserve_of_a_s
     let now = repaid(&source, "v-0");
     assert_eq!(now.pushed, now.end, "everything written is pushed: {now:?}");
     assert_eq!(now.owed, 0, "and all it borrowed given back: {now:?}");
-    assert!(free(&place) >= KEPT, "the reserve is whole again: {now:?}");
+    assert!(reserve_whole(&place), "the reserve is whole again: {now:?}");
     model.check(&disk);
     eprintln!(
         "virtax-short-partly-read: log end {}",
@@ -1364,7 +1380,7 @@ fn live_layers_at_the_reserve_all_drain() {
         assert_eq!(now.owed, 0, "{name} gave back what it borrowed: {now:?}");
         model.check(disk);
     }
-    assert!(free(&place) >= KEPT, "the reserve is whole again");
+    assert!(reserve_whole(&place), "the reserve is whole again");
 }
 
 /// A grant asked of a pool whose reserve is gone too: the guest's writes
@@ -1704,7 +1720,7 @@ fn gradually_short(paced: bool, cleaned: bool) {
         assert_eq!(now.owed, 0, "{name} gave back what it borrowed: {now:?}");
         model.check(disk);
     }
-    assert!(free(&place) >= KEPT, "the reserve is whole again");
+    assert!(reserve_whole(&place), "the reserve is whole again");
     assert!(
         seen_short,
         "the engine saw the pool short while the layers wrote"
@@ -2096,7 +2112,7 @@ fn a_checkpoint_lent_its_place_leaves_nothing_open_at_a_crash() {
         let now = repaid(&again, "v-0");
         assert_eq!(now.pushed, now.end, "{now:?}");
         assert_eq!(now.owed, 0, "{now:?}");
-        assert!(free(&place) >= KEPT, "the reserve is whole again");
+        assert!(reserve_whole(&place), "the reserve is whole again");
         let mut read = vec![0; (2 * MIB) as usize];
         disk.read(0, &mut read).expect("a read");
         assert!(
@@ -2197,7 +2213,7 @@ fn idle_layers_neither_make_the_pool_short_nor_take_its_room() {
         );
         assert!(!idle.short, "{idle:?}");
     }
-    assert!(free(&place) >= KEPT);
+    assert!(reserve_whole(&place));
     model.check(&disk);
 }
 
@@ -2426,7 +2442,7 @@ fn a_quiet_layer_whose_tail_is_lent_nothing_makes_its_own_room_and_pushes_all() 
     let now = repaid(&source, "v-0");
     assert_eq!(now.pushed, now.end, "everything written is pushed: {now:?}");
     assert_eq!(now.owed, 0, "and all it borrowed given back: {now:?}");
-    assert!(free(&place) >= KEPT, "the reserve is whole again: {now:?}");
+    assert!(reserve_whole(&place), "the reserve is whole again: {now:?}");
     model.check(&disk);
     eprintln!("virtax-quiet-layer: {quiet:?}");
 }
