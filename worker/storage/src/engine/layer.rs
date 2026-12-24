@@ -216,6 +216,7 @@ impl Owned {
 enum Outcome {
     Done,
     Sealed,
+    Ended,
     Failed(String),
 }
 
@@ -224,6 +225,7 @@ impl Outcome {
         match appended {
             Ok(()) => Self::Done,
             Err(AppendError::Sealed) => Self::Sealed,
+            Err(AppendError::Ended) => Self::Ended,
             Err(error) => Self::Failed(error.to_string()),
         }
     }
@@ -232,6 +234,7 @@ impl Outcome {
         match self {
             Self::Done => Ok(()),
             Self::Sealed => Err(AppendError::Sealed),
+            Self::Ended => Err(AppendError::Ended),
             Self::Failed(why) => Err(AppendError::Store(StoreError::Io {
                 what: "appending writes together with others".to_owned(),
                 source: std::io::Error::other(why),
@@ -595,6 +598,10 @@ impl<'a> Batcher<'a> {
 pub enum AppendError {
     #[error("the layer is frozen")]
     Sealed,
+    /// The session the write was asked in ended while it waited for room:
+    /// it is not appended.
+    #[error("the session the write was asked in ended while it waited for room")]
+    Ended,
     #[error(transparent)]
     Store(#[from] StoreError),
 }
@@ -1570,6 +1577,18 @@ impl Layer {
     /// every other that waits: one hold of the log and one write of the local
     /// segment for all of them.
     pub fn append(&self, writes: &[Write<'_>]) -> Result<(), AppendError> {
+        loop {
+            match self.append_once(writes) {
+                // Appended with a write whose session ended, and not
+                // appended with it: a write whose own session goes on is
+                // appended again.
+                Err(AppendError::Ended) if !super::serving::ended() => {}
+                appended => return appended,
+            }
+        }
+    }
+
+    fn append_once(&self, writes: &[Write<'_>]) -> Result<(), AppendError> {
         let bytes: usize = writes
             .iter()
             .map(|write| match write {
@@ -1647,9 +1666,11 @@ impl Layer {
         let started = Instant::now();
         let mut waited = false;
         let mut stamp: Option<Stamp<'_>> = None;
+        // A write whose session has ended waits no more behind the bound.
         while self.throttled.load(std::sync::atomic::Ordering::Acquire)
             && log.phase == Phase::Live
             && !log.dropped
+            && !super::serving::ended()
         {
             stamp.get_or_insert_with(|| Stamp::new(self));
             waited = true;
@@ -1689,13 +1710,15 @@ impl Layer {
         for queued in &drained {
             all.extend(queued.writes.iter().map(Owned::write));
         }
-        let (mut log, saw_short) = self.wait_for_room(log, &all);
+        let (mut log, saw_short, ended) = self.wait_for_room(log, &all);
         // A write that waited for the bound and then for room waited since
         // the first.
         drop(stamp);
         let others_wait = self.waiters.load(std::sync::atomic::Ordering::Acquire) > 0;
         self.spend_begun(&log, &all, saw_short);
-        let appended = if log.phase == Phase::Live && !log.released {
+        let appended = if ended {
+            Err(AppendError::Ended)
+        } else if log.phase == Phase::Live && !log.released {
             let before = log.end;
             let appended = self.append_locked(&mut log, &all);
             if others_wait && appended.is_ok() {
@@ -1968,23 +1991,30 @@ impl Layer {
     /// segment or two, and a loan with it. The push asks for room again as
     /// the layer gives some back. The wait is said as the bound's is (the
     /// volume is waiting), and in the log every ROOM_SAID_EVERY. Also answers
-    /// whether the layer saw the pool short when the write went on.
+    /// whether the layer saw the pool short when the write went on, and
+    /// whether it waits no more because the session it was asked in ended
+    /// (see `serving`): then it is not appended.
     fn wait_for_room<'g>(
         &self,
         mut log: MutexGuard<'g, Log>,
         writes: &[Write<'_>],
-    ) -> (MutexGuard<'g, Log>, bool) {
+    ) -> (MutexGuard<'g, Log>, bool, bool) {
         let mut since: Option<(Instant, Instant)> = None;
         // Counted among the writes that wait from its first look on, and no
         // longer on every way out (see `Waiting`).
         let mut waiting: Option<Waiting<'_>> = None;
         let mut saw_short = false;
+        let mut ended = false;
         while log.phase == Phase::Live && !log.dropped && !log.released {
             let (through, short) = self.guest_waits_through(&log, writes);
             saw_short = short;
             let Some(through) = through else {
                 break;
             };
+            if super::serving::ended() {
+                ended = true;
+                break;
+            }
             let (began, said) = since.get_or_insert_with(|| {
                 self.trace(|| {
                     format!(
@@ -2034,12 +2064,14 @@ impl Layer {
                 )
             });
         }
-        if let Some((began, _)) = since
+        if ended {
+            tracing::info!(layer = %self.name, waited_ms = since.map_or(0, |(began, _)| began.elapsed().as_millis()), "a write that waited for room in the pool is not written: the session it was asked in ended");
+        } else if let Some((began, _)) = since
             && began.elapsed() >= ROOM_SAID_EVERY
         {
             tracing::info!(layer = %self.name, waited_ms = began.elapsed().as_millis(), "a write that waited for room in the pool is written");
         }
-        (log, saw_short)
+        (log, saw_short, ended)
     }
 
     fn append_batch(&self, log: &mut Log, writes: &[Write<'_>]) -> Result<(), AppendError> {
@@ -3642,7 +3674,7 @@ fn clean(shared: &Arc<Shared>, layer: &Arc<Layer>, written: u64) -> bool {
                 cleaned = true;
                 tracing::debug!(layer = %layer.name, ordinal, moved, took = ?started.elapsed(), "a segment of the log is cleaned");
             }
-            Err(AppendError::Sealed) => return cleaned,
+            Err(AppendError::Sealed | AppendError::Ended) => return cleaned,
             Err(AppendError::Store(error)) => {
                 tracing::warn!(layer = %layer.name, ordinal, %error, "cleaning a segment of the log failed; trying again later");
                 return cleaned;

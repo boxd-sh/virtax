@@ -170,6 +170,10 @@ impl<B: Block> Shared<B> {
         let shared = self.clone();
         self.serving.workers.run(move || {
             let serving = &shared.serving;
+            // A write that waits in the disk once the session has ended
+            // (its memory let go) waits no more: it is not written, and not
+            // answered below, so it stays in flight for a next session.
+            let _serving = crate::engine::serving::Serving::begin(serving.mapped.ended());
             let answer = request::handle(
                 serving.memory.as_ref(),
                 serving.mapped.as_ref(),

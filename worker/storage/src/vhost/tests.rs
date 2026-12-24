@@ -1224,3 +1224,85 @@ fn a_session_waiting_for_the_writes_before_it_ends_when_it_is_ended() {
     block.open();
     serving.join().unwrap().unwrap();
 }
+
+/// A disk whose writes wait as the engine's wait for room in the pool: on
+/// and on, until the session they were asked in has ended.
+#[derive(Default)]
+struct WaitsForRoom {
+    started: AtomicUsize,
+    given_up: AtomicUsize,
+}
+
+impl Block for WaitsForRoom {
+    type Error = std::io::Error;
+
+    fn size(&self) -> u64 {
+        1 << 30
+    }
+
+    fn read(&self, _: u64, into: &mut [u8]) -> std::io::Result<()> {
+        into.fill(0);
+        Ok(())
+    }
+
+    fn write(&self, _: u64, _: &[u8]) -> std::io::Result<()> {
+        self.started.fetch_add(1, Ordering::SeqCst);
+        while !crate::engine::serving::ended() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.given_up.fetch_add(1, Ordering::SeqCst);
+        Err(std::io::Error::other("the session ended"))
+    }
+
+    fn write_zeroes(&self, _: u64, _: u64) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn discard(&self, _: u64, _: u64) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn flush(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A vmm gone (a forced stop) while one of its machine's writes waits in the
+/// disk for room: the write waits no more, the session ends at once, and the
+/// write is not answered, nor anything of the machine's memory touched.
+#[test]
+fn a_vmm_gone_while_a_write_waits_in_the_disk_for_room_ends_at_once_leaving_it_unanswered() {
+    let block = Arc::new(WaitsForRoom::default());
+    let ring = ring(block.clone(), watcher());
+    std::thread::sleep(ROOM);
+    ring.change(0, OUT, 8);
+    ring.submit(1);
+    while block.started.load(Ordering::SeqCst) == 0 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(block.given_up.load(Ordering::SeqCst), 0, "the write waits");
+    let Ring {
+        frontend,
+        serving,
+        memory,
+        ..
+    } = ring;
+    drop(frontend);
+    let (ended, end) = channel();
+    std::thread::spawn(move || {
+        let _ = ended.send(serving.join().unwrap());
+    });
+    end.recv_timeout(Duration::from_secs(2))
+        .expect("serving ends though a write waited for room")
+        .unwrap();
+    assert_eq!(block.given_up.load(Ordering::SeqCst), 1);
+    assert_eq!(memory.read_obj::<u16>(GuestAddress(USED + 2)).unwrap(), 0);
+    assert_eq!(
+        memory
+            .read_obj::<u8>(GuestAddress(BUFFERS + 0x1fff))
+            .unwrap(),
+        0xff,
+        "the write's status is not written"
+    );
+}

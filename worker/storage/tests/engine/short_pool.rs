@@ -4719,3 +4719,103 @@ fn a_layer_opened_after_no_layer_was_here_is_not_seeded_from_an_old_look() {
         "b-0 is seeded short from a look before no layer was here: {seeded:?}"
     );
 }
+
+/// A write that waits for room at a pool with no reserve left waits no more
+/// once the session it was asked in has ended, and is not written. A write
+/// of no session beside it waits on and is written once room comes.
+#[test]
+fn a_write_waiting_for_room_whose_session_ends_is_not_written_and_others_wait_on() {
+    let place = short_place(32);
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", DISK, &[], Some("v-0"), Some("worker-0"));
+    let source = place.worker("worker-0");
+    source.hold_cleaning(true);
+    let disk = source.warm(&volume).expect("warm");
+    let _watch = watch(
+        "a write whose session ends",
+        Duration::from_secs(200),
+        &place,
+        &[(&source, "v-0")],
+    );
+    let mut model = Model::new(DISK);
+    scribble(&mut model, &disk, 7, 50);
+    disk.flush().expect("a flush");
+    settle(&source);
+    fill_to(&place, 0);
+    let since = Instant::now();
+    loop {
+        let now = stats(&source, "v-0");
+        if now.pool_short || now.short {
+            break;
+        }
+        assert!(
+            since.elapsed() < Duration::from_secs(30),
+            "the layer sees the pool short: {now:?}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    // Each larger than what the live layer holds a place for.
+    let each = DISK / 2;
+    let ended = Arc::new(AtomicBool::new(false));
+    let ending = {
+        let disk = Arc::clone(&disk);
+        let ended = Arc::clone(&ended);
+        thread::spawn(move || {
+            let _serving = virtax_storage::engine::serving::Serving::begin(ended);
+            disk.write(0, &pattern(21, each as usize))
+        })
+    };
+    let since = Instant::now();
+    while stats(&source, "v-0").room_wanted == 0 {
+        assert!(!ending.is_finished(), "the write waits for room");
+        assert!(
+            since.elapsed() < Duration::from_secs(30),
+            "the write waits: {:?}",
+            stats(&source, "v-0")
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    let going_on = {
+        let disk = Arc::clone(&disk);
+        thread::spawn(move || {
+            disk.write(each, &pattern(22, each as usize))
+                .expect("a write of no session");
+        })
+    };
+    thread::sleep(Duration::from_millis(300));
+    assert!(
+        !ending.is_finished() && !going_on.is_finished(),
+        "both writes wait"
+    );
+    let end = stats(&source, "v-0").end;
+    ended.store(true, Ordering::Release);
+    let since = Instant::now();
+    while !ending.is_finished() {
+        assert!(
+            since.elapsed() < Duration::from_secs(1),
+            "the write whose session ended waits no more"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        matches!(ending.join().expect("the write"), Err(DiskError::Ended(_))),
+        "the write whose session ended is not written"
+    );
+    thread::sleep(Duration::from_millis(300));
+    assert!(!going_on.is_finished(), "the write of no session waits on");
+    assert_eq!(
+        stats(&source, "v-0").end,
+        end,
+        "nothing is appended while the other write waits"
+    );
+    hand_back(&place, usize::MAX);
+    within_a_minute("the write once room came", &source, &["v-0"], move || {
+        going_on.join().expect("a write");
+    });
+    // The model has the write of no session and not the other: the disk
+    // reads as it says.
+    model.wrote(each, &pattern(22, each as usize));
+    model.check(&disk);
+}
