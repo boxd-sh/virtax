@@ -5109,8 +5109,12 @@ mod bound;
 #[path = "engine/reused.rs"]
 mod reused;
 
+#[path = "engine/restarted.rs"]
+mod restarted;
+
 #[path = "engine/power_loss.rs"]
 mod power_loss;
+
 struct CrashingAtFrozen {
     inner: Arc<View>,
     armed: Arc<AtomicBool>,
