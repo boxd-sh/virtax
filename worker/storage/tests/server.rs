@@ -671,6 +671,7 @@ async fn a_freeze_is_told_frozen_and_what_was_told_is_told_again_on_a_new_link()
     let frozen = told::Told::Frozen(virtax_storage::TellFrozen {
         volume: "disk-c".to_owned(),
         live: "disk-c-live-2".to_owned(),
+        top: "disk-c-live".to_owned(),
     });
     assert_eq!(worker.told().await, frozen);
     drop(worker);

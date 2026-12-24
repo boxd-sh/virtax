@@ -566,6 +566,17 @@ impl Local {
             .insert(volume, (frozen, live));
     }
 
+    /// The record as it is, whatever view is held behind.
+    #[cfg(test)]
+    pub fn record(&self) -> Arc<State> {
+        Arc::new(
+            self.state
+                .lock()
+                .expect("the state is not poisoned")
+                .clone(),
+        )
+    }
+
     /// Has this worker's view follow the record again.
     #[cfg(test)]
     pub fn caught_up(&self) {

@@ -865,6 +865,7 @@ impl Engine {
             self.shared.tell(Told::Frozen {
                 volume: volume.clone(),
                 live: fresh.clone(),
+                top: Some(live.clone()),
             });
             chain.frozen.push(live.clone());
             chain.live = Some(fresh);
@@ -2557,6 +2558,7 @@ impl Engine {
         self.shared.tell(Told::Unwritten {
             volume: volume.clone(),
             live: old.name.clone(),
+            top: chain.frozen.last().map(|layer| layer.name.clone()),
         });
         Ok(())
     }
@@ -2580,6 +2582,7 @@ impl Engine {
             self.shared.tell(Told::Frozen {
                 volume: volume.clone(),
                 live,
+                top: chain.frozen.last().map(|layer| layer.name.clone()),
             });
             return Ok(());
         }
@@ -2602,6 +2605,7 @@ impl Engine {
         self.shared.tell(Told::Frozen {
             volume: volume.clone(),
             live,
+            top: Some(old.name.clone()),
         });
         old.sealed();
         Ok(())
@@ -2714,6 +2718,7 @@ impl Engine {
                 self.shared.tell(Told::Frozen {
                     volume: volume.clone(),
                     live: fresh,
+                    top: Some(live.clone()),
                 });
                 self.tell_dropped(volume)?;
                 return Ok(());

@@ -66,6 +66,7 @@ fn a_worker_opening_the_link_hears_each_warm_volumes_live_layer_as_it_is_now() {
     link.tell(Told::Frozen {
         volume: volume("frozen"),
         live: LayerName::from("frozen.2"),
+        top: Some(LayerName::from("frozen.1")),
     });
     link.tell(warm("plain"));
     assert_eq!(
@@ -88,12 +89,14 @@ fn a_worker_opening_the_link_again_hears_nothing_of_a_volume_dropped_here_and_on
     link.tell(Told::Frozen {
         volume: volume("gone"),
         live: LayerName::from("gone.2"),
+        top: Some(LayerName::from("gone.1")),
     });
     link.tell(Told::Dropped(volume("gone")));
     link.tell(warm("back"));
     link.tell(Told::Frozen {
         volume: volume("back"),
         live: LayerName::from("back.2"),
+        top: Some(LayerName::from("back.1")),
     });
     link.tell(Told::Dropped(volume("back")));
     link.tell(warm("back"));
@@ -101,6 +104,7 @@ fn a_worker_opening_the_link_again_hears_nothing_of_a_volume_dropped_here_and_on
     link.tell(Told::Frozen {
         volume: volume("here"),
         live: LayerName::from("here.2"),
+        top: Some(LayerName::from("here.1")),
     });
 
     let heard = heard_on_open(&link);

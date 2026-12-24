@@ -4503,13 +4503,17 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 .into_iter()
                 .filter(|layer| !named.contains(layer))
                 .collect();
+            // One order a layer: a pinned layer the storage server cannot
+            // open refuses its order, and the others are taken out still.
             if !left.is_empty() {
                 for volume in &first_seen {
                     tracing::info!(%volume, layers = ?left, "a volume first seen here since this worker started or took it over may have open layers the record took out before: they are taken out of its chain, and those it does not have are taken as done");
-                    self.shared.parts.link.order(Order::Unchain {
-                        volume: volume.clone(),
-                        layers: left.clone(),
-                    });
+                    for layer in &left {
+                        self.shared.parts.link.order(Order::Unchain {
+                            volume: volume.clone(),
+                            layers: vec![layer.clone()],
+                        });
+                    }
                 }
             }
         }
@@ -9963,9 +9967,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         };
         let mut ordered: Vec<LayerName> = Vec::new();
         let mut targets: Vec<(VolumeName, LayerName)> = Vec::new();
-        // The live layer each disk had as it was held: what a freeze makes
-        // the top of the point's disk.
-        let mut before: BTreeMap<VolumeName, LayerName> = BTreeMap::new();
+        // The layer each disk's last step freezes, by this worker's orders:
+        // the top of the point's disk where its storage server froze it on a
+        // build before, which does not say what it froze. Never the view's:
+        // for one step it is the layer the storage server said it writes.
+        // Read from the steps as a cut below leaves them.
+        let mut last_frozen: BTreeMap<VolumeName, LayerName> = BTreeMap::new();
         for (volume, live) in &lives {
             let here = self.parts.link.heard.read(|heard| {
                 heard
@@ -9974,12 +9981,6 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     .or_else(|| heard.lives.get(volume))
                     .cloned()
             });
-            if let Some(was) = here
-                .clone()
-                .or_else(|| now.volumes.get(volume).and_then(|found| found.live.clone()))
-            {
-                before.insert(volume.clone(), was);
-            }
             let mut through = match now.volumes.get(volume) {
                 Some(found) => held_steps(&found.frozen, found.live.as_ref(), here.as_ref(), live),
                 None => vec![live.clone()],
@@ -9991,20 +9992,17 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             // live layer, or one of its frozen ones). A storage server ahead
             // of the view, with a freeze the view has not applied yet, would
             // have the disk left as it is under a top that lacks that
-            // freeze's layer: it is frozen as before. A disk behind by more
-            // steps is brought up as before.
-            let view_current = match (now.volumes.get(volume), here.as_ref()) {
-                (Some(found), Some(here)) => {
-                    found.live.as_ref() == Some(here) || found.frozen.contains(here)
-                }
-                (_, None) => true,
-                (None, Some(_)) => false,
-            };
+            // freeze's layer: it is frozen as before, and so is one whose
+            // storage server has not said what it writes. A disk behind by
+            // more steps is brought up as before.
+            let view_current = view_has_what_it_writes(now.volumes.get(volume), here.as_ref());
             // Asked of the steps as they stand before a cut below: a hold
             // cut at another waiting point's top has two steps or more, so
             // it is never asked.
             let if_written = tenth && through.len() == 1 && view_current;
-            if tenth && !view_current {
+            if tenth && here.is_none() {
+                tracing::info!(%id, %volume, "the storage server has not said which layer it writes: the disk is frozen as before, not asked whether it was written");
+            } else if tenth && !view_current {
                 tracing::info!(%id, %volume, here = ?here, "the storage server writes a layer this worker's view does not have yet: the disk is frozen as before, not asked whether it was written");
             }
             if if_written {
@@ -10026,6 +10024,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 volume.clone(),
                 through.last().cloned().unwrap_or_else(|| live.clone()),
             ));
+            if let Some(froze) = last_step_froze(&through, here.as_ref()) {
+                last_frozen.insert(volume.clone(), froze);
+            }
             for step in through {
                 while self
                     .parts
@@ -10072,24 +10073,26 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             false => BTreeMap::new(),
         };
         tracing::info!(%id, disks = lives.len(), kept = unfrozen.len(), tenth, frozen_us = freezing.elapsed().as_micros(), "the disks of a machine held still are frozen, those not written since kept as they are");
-        // The top of each of a capture's disks, from the tenth rules: the
-        // layer a frozen disk was frozen out of, or the top frozen layer of
-        // one left as it is.
+        // The top of each of a capture's disks, from the tenth rules, as its
+        // storage server said it in this hold, never from the view: the
+        // layer its last freeze froze, however many steps a storage server
+        // behind the view took to it, or the top frozen layer of a disk it
+        // left as it is.
         let tops: BTreeMap<BlockName, LayerName> = match tenth && *kept == Kept::ForCallers {
-            true => found
-                .disks
-                .iter()
-                .filter_map(|disk| {
-                    let top = match unfrozen.contains_key(&disk.volume) {
-                        true => now
-                            .volumes
-                            .get(&disk.volume)
-                            .and_then(|volume| volume.frozen.last().cloned()),
-                        false => before.get(&disk.volume).cloned(),
-                    }?;
-                    Some((disk.name.clone(), top))
-                })
-                .collect(),
+            true => self.parts.link.heard.read(|heard| {
+                found
+                    .disks
+                    .iter()
+                    .filter_map(|disk| {
+                        let told = heard.tops.get(&disk.volume).cloned();
+                        let top = match unfrozen.contains_key(&disk.volume) {
+                            true => told,
+                            false => told.or_else(|| last_frozen.get(&disk.volume).cloned()),
+                        }?;
+                        Some((disk.name.clone(), top))
+                    })
+                    .collect()
+            }),
             false => BTreeMap::new(),
         };
         if waited.is_err() || resume(kept) {
@@ -12123,6 +12126,30 @@ fn waiting_point(state: &State, id: &MachineId) -> Option<PointId> {
 /// storage server is ahead of the state, writing a layer the state names
 /// neither in its chain nor as its live one (a freeze the state has not
 /// applied yet).
+/// Whether this worker's view has the layer the storage server writes
+/// `found`'s volume to, `here`: as its live layer or one of its frozen ones.
+/// Not when the storage server has not said which it writes, nor when the
+/// view has no such volume.
+fn view_has_what_it_writes(found: Option<&crate::state::Volume>, here: Option<&LayerName>) -> bool {
+    match (found, here) {
+        (Some(found), Some(here)) => {
+            found.live.as_ref() == Some(here) || found.frozen.contains(here)
+        }
+        (_, None) | (None, Some(_)) => false,
+    }
+}
+
+/// The layer the last of a hold's `steps` freezes: the step before it, or,
+/// for one step, `here`, the layer the storage server said it writes. Read
+/// from the steps as the hold takes them, a cut at another waiting point's
+/// top included.
+fn last_step_froze(steps: &[LayerName], here: Option<&LayerName>) -> Option<LayerName> {
+    match steps.len() {
+        0 | 1 => here.cloned(),
+        steps_taken => steps.get(steps_taken - 2).cloned(),
+    }
+}
+
 fn held_steps(
     frozen: &[LayerName],
     named: Option<&LayerName>,

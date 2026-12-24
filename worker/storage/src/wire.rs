@@ -329,9 +329,13 @@ pub fn told(told: &Told) -> crate::Told {
                 volume: volume.as_str().to_owned(),
                 live: live.as_str().to_owned(),
             }),
-            Told::Frozen { volume, live } => crate::told::Told::Frozen(crate::TellFrozen {
+            Told::Frozen { volume, live, top } => crate::told::Told::Frozen(crate::TellFrozen {
                 volume: volume.as_str().to_owned(),
                 live: live.as_str().to_owned(),
+                top: top
+                    .as_ref()
+                    .map(|top| top.as_str().to_owned())
+                    .unwrap_or_default(),
             }),
             Told::Empty(layers) => crate::told::Told::Empty(crate::TellEmpty {
                 layers: layers
@@ -348,10 +352,14 @@ pub fn told(told: &Told) -> crate::Told {
                         .collect(),
                 })
             }
-            Told::Unwritten { volume, live } => {
+            Told::Unwritten { volume, live, top } => {
                 crate::told::Told::Unwritten(crate::TellUnwritten {
                     volume: volume.as_str().to_owned(),
                     live: live.as_str().to_owned(),
+                    top: top
+                        .as_ref()
+                        .map(|top| top.as_str().to_owned())
+                        .unwrap_or_default(),
                 })
             }
             Told::Pushed {
@@ -752,14 +760,19 @@ mod tests {
         let crate::told::Told::Unwritten(unwritten) = told(&Told::Unwritten {
             volume: VolumeName::from("v"),
             live: LayerName::from("v-1"),
+            top: Some(LayerName::from("v-0")),
         })
         .told
         .expect("a tell") else {
             panic!("told unwritten");
         };
         assert_eq!(
-            (unwritten.volume.as_str(), unwritten.live.as_str()),
-            ("v", "v-1")
+            (
+                unwritten.volume.as_str(),
+                unwritten.live.as_str(),
+                unwritten.top.as_str()
+            ),
+            ("v", "v-1", "v-0")
         );
     }
 

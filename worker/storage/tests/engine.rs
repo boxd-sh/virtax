@@ -60,7 +60,7 @@ impl State {
         self.volumes.iter().any(|(volume, found)| {
             found.chain.live.as_ref() == Some(name)
                 && !self.told.iter().any(|(_, told)| {
-                    matches!(told, Told::Frozen { volume: frozen, live } if frozen == volume && live != name)
+                    matches!(told, Told::Frozen { volume: frozen, live, .. } if frozen == volume && live != name)
                 })
         })
     }
@@ -1757,10 +1757,10 @@ fn a_freeze_while_writing_splits_the_writes_at_the_order() {
         }
     }
     assert!(seen_before > 0 && seen_after > 0);
-    assert!(place.record.told().contains(&Told::Frozen {
-        volume: VolumeName::from("v"),
-        live: LayerName::from("v-1"),
-    }));
+    assert!(place.record.told().iter().any(|told| matches!(
+        told,
+        Told::Frozen { volume, live, .. } if volume.as_str() == "v" && live.as_str() == "v-1"
+    )));
 }
 
 #[test]
@@ -2773,6 +2773,7 @@ fn a_dropped_volume_is_pushed_and_given_up_and_warms_again_from_the_pool() {
             Told::Frozen {
                 volume: frozen,
                 live,
+                ..
             } if *frozen == volume && live.as_str() != "v-1" => Some(live.clone()),
             _ => None,
         })
@@ -5144,7 +5145,7 @@ impl Cluster for CrashingAtFrozen {
         {
             let mut state = self.record.state.lock().expect("record");
             match &told {
-                Told::Frozen { volume, live } => {
+                Told::Frozen { volume, live, .. } => {
                     if let Some(found) = state.volumes.get_mut(volume)
                         && let Some(top) = found.chain.live.clone()
                         && top != *live
@@ -10287,7 +10288,7 @@ fn a_freeze_if_written_leaves_a_live_layer_unwritten_since_it_was_made_as_it_is(
     let mut model = Model::new(size);
     let frozen_into = |place: &Place, live: &str| {
         place.record.told().iter().any(|told| {
-            matches!(told, Told::Frozen { volume: frozen, live: into } if *frozen == volume && into.as_str() == live)
+            matches!(told, Told::Frozen { volume: frozen, live: into, .. } if *frozen == volume && into.as_str() == live)
         })
     };
     let unwritten = |place: &Place| {
@@ -10298,6 +10299,24 @@ fn a_freeze_if_written_leaves_a_live_layer_unwritten_since_it_was_made_as_it_is(
             .filter(|told| matches!(told, Told::Unwritten { volume: left, .. } if *left == volume))
             .count()
     };
+    // The top frozen layer the last answer to a freeze said the volume has.
+    let top = |place: &Place| {
+        place
+            .record
+            .told()
+            .iter()
+            .rev()
+            .find_map(|told| match told {
+                Told::Frozen {
+                    volume: of, top, ..
+                }
+                | Told::Unwritten {
+                    volume: of, top, ..
+                } if *of == volume => Some(top.as_ref().map(LayerName::to_string)),
+                _ => None,
+            })
+            .expect("an answer")
+    };
     {
         let engine = place.worker("worker-0");
         let disk = engine.warm(&volume).expect("warm");
@@ -10306,6 +10325,7 @@ fn a_freeze_if_written_leaves_a_live_layer_unwritten_since_it_was_made_as_it_is(
             .freeze_if_written(&volume, LayerName::from("v-1"))
             .expect("a freeze left undone");
         assert_eq!(unwritten(&place), 1);
+        assert_eq!(top(&place), None, "no frozen layer");
         assert!(!frozen_into(&place, "v-1"));
         assert_eq!(disk.layers(), vec!["v-0"], "its live layer alone");
         // Written: frozen.
@@ -10315,6 +10335,7 @@ fn a_freeze_if_written_leaves_a_live_layer_unwritten_since_it_was_made_as_it_is(
             .freeze_if_written(&volume, LayerName::from("v-1"))
             .expect("freeze");
         assert!(frozen_into(&place, "v-1"), "a written live layer is frozen");
+        assert_eq!(top(&place).as_deref(), Some("v-0"), "the layer frozen");
         place.record.put("v", size, &["v-0"], Some("v-1"), None);
         // Not written since: left as it is, told so, again and again.
         settle(&engine);
@@ -10325,6 +10346,7 @@ fn a_freeze_if_written_leaves_a_live_layer_unwritten_since_it_was_made_as_it_is(
                 .expect("a freeze left undone");
         }
         assert_eq!(unwritten(&place), 101);
+        assert_eq!(top(&place).as_deref(), Some("v-0"), "its top frozen layer");
         assert!(!frozen_into(&place, "v-2"));
         assert!(
             place.record.told()[told_before..]
@@ -10340,6 +10362,7 @@ fn a_freeze_if_written_leaves_a_live_layer_unwritten_since_it_was_made_as_it_is(
             .freeze_if_written(&volume, LayerName::from("v-2"))
             .expect("freeze");
         assert!(frozen_into(&place, "v-2"), "a written live layer is frozen");
+        assert_eq!(top(&place).as_deref(), Some("v-1"));
         place
             .record
             .put("v", size, &["v-0", "v-1"], Some("v-2"), None);
@@ -10359,12 +10382,14 @@ fn a_freeze_if_written_leaves_a_live_layer_unwritten_since_it_was_made_as_it_is(
         before + 1,
         "an unwritten live layer opened again is still unwritten"
     );
+    assert_eq!(top(&place).as_deref(), Some("v-1"));
     scribble(&mut model, &disk, 72, 20);
     disk.flush().expect("a flush");
     engine
         .freeze_if_written(&volume, LayerName::from("v-3"))
         .expect("freeze");
     assert!(frozen_into(&place, "v-3"));
+    assert_eq!(top(&place).as_deref(), Some("v-2"));
     model.check(&disk);
     let _ = engine.stop();
 }

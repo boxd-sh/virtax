@@ -2552,19 +2552,38 @@ async fn two_points_waiting(
     first_point: &str,
     second_point: &str,
 ) {
-    let bench = Bench::up(place, applies).await;
+    two_points_waiting_raised(place, applies, false, first_point, second_point).await;
+}
+
+/// [`two_points_waiting`], with the cluster raised to this build's rules
+/// once both points are asked and before either is held still for, when
+/// `raised`.
+async fn two_points_waiting_raised(
+    place: u8,
+    applies: Option<cluster::Applies>,
+    raised: bool,
+    first_point: &str,
+    second_point: &str,
+) {
+    let mut bench = Bench::up(place, applies).await;
     bench.at_rules(applies);
     let (machine, disk) = ("mch-two", "dsk-mch-two");
     bench.machine(machine, "worker-0").await;
     let writing = Writing::start(machine, disk, &bench.serves());
     bench.ok("the first writes", writing.until_written(LEG / 4).await);
-    let memories = &bench.sides[0].memories;
+    let memories = bench.sides[0].memories.clone();
     memories
         .refusing_freezes
         .store(true, std::sync::atomic::Ordering::SeqCst);
     bench.capture(machine, first_point).await;
     bench.until_capture_waits(machine).await;
     bench.capture(machine, second_point).await;
+    if raised {
+        bench.restart_control().await;
+        bench.raise(virtax_cluster::APPLIES.to).await;
+        bench.at_rules(None);
+        bench.until_capture_waits(machine).await;
+    }
     bench.ok(
         "the writes before the first hold",
         writing.until_written(LEG / 4).await,
@@ -2600,6 +2619,24 @@ async fn two_points_waiting(
     bench.holds_through(&taken_first, first).await;
     bench.holds_through(taken_second, second).await;
     bench.down().await;
+}
+
+/// Two points asked before the raise to the tenth rules and still waiting
+/// once it is agreed: each names the top the record froze at its ask, so the
+/// first point's hold, at the tenth rules, is cut at the second's top to one
+/// step. That step is frozen as before, not asked whether the disk was
+/// written, and the first point's top is the layer it froze. Each point's
+/// disk holds what the disk held when its machine was held still for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_points_asked_before_the_raise_are_each_held_still_for_after_it() {
+    two_points_waiting_raised(
+        0,
+        Some(cluster::Applies { from: 5, to: 9 }),
+        true,
+        "pnt-raise-a",
+        "pnt-raise-b",
+    )
+    .await;
 }
 
 /// Nothing but a point's own hold freezes the layer it names as a disk's
