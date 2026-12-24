@@ -326,12 +326,12 @@ async fn at_the_tenth_rules_a_storage_server_of_an_older_build_freezes_as_before
         .taken
         .clone()
         .expect("the newest point is taken");
-    assert_eq!(taken.disks.len(), 2, "both disks are in the point");
+    assert_eq!(taken.disks.len(), 2, "the newest point has both disks");
     for disk in &taken.disks {
         let source = chain(&bench, &format!("m-old.{}", disk.name));
+        let named = chain(&bench, disk.volume.0.as_str());
         assert_eq!(
-            chain(&bench, disk.volume.0.as_str()),
-            source,
+            named, source,
             "the newest point's disk {} names its disk's chain, the layer just frozen at its top",
             disk.name
         );
@@ -340,6 +340,13 @@ async fn at_the_tenth_rules_a_storage_server_of_an_older_build_freezes_as_before
             source.last(),
             "with no top said, the top is the layer this worker's freeze froze"
         );
+        if disk.name.0 == "data" {
+            assert_eq!(
+                named.len(),
+                data + 3,
+                "the point's data disk ends at the layer the older server froze last"
+            );
+        }
     }
     {
         let mut here = bench.here.lock().unwrap();
