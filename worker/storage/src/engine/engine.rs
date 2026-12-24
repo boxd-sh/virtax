@@ -1564,6 +1564,21 @@ impl Engine {
             .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(hook));
     }
 
+    /// Says room came back to this worker from outside a layer, as a
+    /// give-back told does: for a test.
+    #[cfg(feature = "testing")]
+    pub fn room_comes_back(&self) {
+        self.shared.room_came_back();
+    }
+
+    /// Waits as a push that failed for want of room does, ended early when
+    /// room comes back: whether the engine stopped, and whether room came
+    /// back. For a test.
+    #[cfg(feature = "testing")]
+    pub fn pause_for_room(&self, wait: Duration) -> (bool, bool) {
+        self.shared.pause_for_room(wait)
+    }
+
     /// The last decisions about room of layer `name`, open here.
     #[cfg(feature = "testing")]
     pub fn traced(&self, name: &LayerName) -> Vec<String> {

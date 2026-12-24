@@ -46,6 +46,13 @@ pub(super) enum KeptWait {
 }
 
 pub struct Shared {
+    /// How many times room came back to this worker from outside a layer
+    /// (a layer's give-back told, a kept give-back let go once its put
+    /// landed): a push that waits to ask again goes on at once.
+    room_back: AtomicU64,
+    /// The layers whose asks for room for a waiting write were refused,
+    /// each woken once as room comes back (see [`Shared::room_came_back`]).
+    waiting_for_room: Mutex<Vec<std::sync::Weak<super::layer::Layer>>>,
     pub layers_root: PathBuf,
     pub memory_root: PathBuf,
     pub pools: Pools,
@@ -113,6 +120,8 @@ impl Shared {
         pieces: Pieces,
     ) -> Self {
         Self {
+            room_back: AtomicU64::new(0),
+            waiting_for_room: Mutex::new(Vec::new()),
             layers_root,
             memory_root,
             segment: pools.segment,
@@ -320,7 +329,65 @@ impl Shared {
                 layer: layer.clone(),
                 segments,
             });
+            self.room_came_back();
         }
+    }
+
+    /// Notes `layer`, whose ask for room for a waiting write was refused, to
+    /// be woken when room comes back.
+    pub(super) fn wait_for_room_back(&self, layer: &Arc<super::layer::Layer>) {
+        let mut waiting = self
+            .waiting_for_room
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        waiting.retain(|known| known.strong_count() > 0);
+        if !waiting
+            .iter()
+            .any(|known| std::ptr::eq(known.as_ptr(), Arc::as_ptr(layer)))
+        {
+            waiting.push(Arc::downgrade(layer));
+        }
+    }
+
+    /// Room came back to this worker from outside a layer: each layer whose
+    /// waiting write was refused room asks again at once (no sooner than
+    /// ROOM_ASKED_FIRST after its last ask), and a push that waits to ask
+    /// again goes on.
+    pub(super) fn room_came_back(&self) {
+        self.room_back.fetch_add(1, Ordering::AcqRel);
+        let waiting = std::mem::take(
+            &mut *self
+                .waiting_for_room
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for layer in waiting.iter().filter_map(std::sync::Weak::upgrade) {
+            layer.room_back();
+        }
+    }
+
+    /// Waits `wait`, as [`Shared::pause`] does, unless room comes back from
+    /// outside first: whether the engine stopped, and whether room came back.
+    pub fn pause_for_room(&self, wait: Duration) -> (bool, bool) {
+        let back = self.room_back.load(Ordering::Acquire);
+        let step = Duration::from_millis(5);
+        let started = Instant::now();
+        // However often room comes back, a wait ends for it no sooner than
+        // ROOM_ASKED_FIRST: one ask of a layer in that long at the most.
+        let least = super::layer::ROOM_ASKED_FIRST.min(wait);
+        while started.elapsed() < wait {
+            if self.is_stopped() {
+                return (true, false);
+            }
+            if self.room_back.load(Ordering::Acquire) != back && started.elapsed() >= least {
+                return (false, true);
+            }
+            thread::sleep(step.min(wait.saturating_sub(started.elapsed())));
+        }
+        (
+            self.is_stopped(),
+            self.room_back.load(Ordering::Acquire) != back,
+        )
     }
 
     /// Lets each pool of `segments`, given back by `layer`, go of it: those
@@ -419,6 +486,9 @@ impl Shared {
         let handed = !done.is_empty();
         for (layer, segments) in done {
             self.cluster.tell(Told::GivenBack { layer, segments });
+        }
+        if handed {
+            self.room_came_back();
         }
         handed
     }
