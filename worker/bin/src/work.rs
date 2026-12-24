@@ -2831,12 +2831,12 @@ async fn holding(orders: &mut Orders) -> anyhow::Result<Holding> {
 impl<C: Cluster, P: Processes> Worker<C, P> {
     pub fn new(parts: Parts<C, P>) -> anyhow::Result<Self> {
         let held_path = parts.paths.held.clone();
-        let kept_deleting = deleting::kept(&deleting::path(&parts.paths.held));
+        let kept_deleting = deleting::kept(&deleting::path(&parts.paths.held))?;
         let mut held = Held::load(&parts.paths.held)?;
         let took_up = held.take_up(parts.memory.as_ref());
         parts.link.heard.keep_left(held.left());
         let rests = kept_rests(&rests_path(&parts.paths.held), STILL_AT_MOST_KEPT);
-        let left = left_over::load(&left_over::path(&parts.paths.held));
+        let left = left_over::load(&left_over::path(&parts.paths.held))?;
         let arriving = kept_arriving(&arriving_path(&parts.paths.held))?;
         let (wake, woken) = tokio::sync::mpsc::unbounded_channel();
         let (to_forget, network_again, taps_here) = match &parts.network {

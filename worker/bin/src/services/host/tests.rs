@@ -19,6 +19,8 @@ exec sleep 600
 struct Fake {
     digest: Arc<Mutex<String>>,
     pull_fails: Arc<std::sync::atomic::AtomicBool>,
+    /// The registry does not answer at all, not even what a tag names.
+    down: Arc<std::sync::atomic::AtomicBool>,
     pulls: Arc<std::sync::atomic::AtomicUsize>,
 }
 
@@ -27,6 +29,7 @@ impl Default for Fake {
         Self {
             digest: Arc::new(Mutex::new("sha256:abc1".to_owned())),
             pull_fails: Arc::default(),
+            down: Arc::default(),
             pulls: Arc::default(),
         }
     }
@@ -34,6 +37,9 @@ impl Default for Fake {
 
 impl Fetch for Fake {
     fn resolve(&self, _: &str) -> anyhow::Result<String> {
+        if self.down.load(std::sync::atomic::Ordering::SeqCst) {
+            bail!("the registry does not answer");
+        }
         Ok(self.digest.lock().unwrap().clone())
     }
 
@@ -638,7 +644,8 @@ fn a_host_service_s_files_are_kept_only_once_made_safe() {
         steps.written_by_others(&place.directory);
         keep_files(&place, &service, &trial.fake, &steps).unwrap();
         steps.lose(lost);
-        let (digest, says) = keep_files(&place, &service, &trial.fake, &steps).unwrap();
+        let (digest, says, how) = keep_files(&place, &service, &trial.fake, &steps).unwrap();
+        assert_eq!(how, FilesKept::Safe, "{lost:?}");
         assert_eq!(digest, "sha256:abc1", "{lost:?}");
         assert_eq!(says.command, ["/bin/serve"], "{lost:?}");
         assert_eq!(
@@ -652,26 +659,59 @@ fn a_host_service_s_files_are_kept_only_once_made_safe() {
             "{lost:?}: the files are as unpacked"
         );
     }
+    // The first start after an upgrade, its registry down: the files a build
+    // before kept, not made safe, are used as they are, and the service is
+    // held against its registry until they can be fetched again.
     let trial = Trial::new();
     let hosts = trial.hosts();
     let service = trial.service("");
     let place = hosts.place(&service);
     fs::create_dir_all(place.files().join("bin")).unwrap();
-    fs::write(place.files().join("bin/serve"), [0u8; 16]).unwrap();
+    fs::write(place.files().join("bin/serve"), "from before").unwrap();
     fs::write(
         place.directory.join("says.json"),
-        b"{\"command\":[],\"args\":[]}",
+        b"{\"command\":[\"/bin/serve\"],\"args\":[]}",
     )
     .unwrap();
     fs::write(place.directory.join("digest"), "sha256:abc1").unwrap();
-    keep_files(&place, &service, &trial.fake, &crate::work::durable::Disk).unwrap();
+    trial
+        .fake
+        .down
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (digest, _, how) =
+        keep_files(&place, &service, &trial.fake, &crate::work::durable::Disk).unwrap();
+    assert_eq!((digest.as_str(), how), ("sha256:abc1", FilesKept::Before));
+    assert_eq!(
+        fs::read_to_string(place.files().join("bin/serve")).unwrap(),
+        "from before",
+        "used as they are while the registry is down"
+    );
+    assert!(
+        matches!(hosts.compare(&service), Compared::Unknown(_)),
+        "held against its registry while it is down"
+    );
+    trial
+        .fake
+        .down
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        matches!(hosts.compare(&service), Compared::Differs(_)),
+        "it differs once the registry answers, and is replaced"
+    );
+    let (_, _, how) =
+        keep_files(&place, &service, &trial.fake, &crate::work::durable::Disk).unwrap();
+    assert_eq!(how, FilesKept::Safe);
     assert_eq!(
         trial.fake.pulls.load(std::sync::atomic::Ordering::SeqCst),
         1,
-        "files under a digest not made safe are fetched again"
+        "fetched again and made safe"
     );
     assert_eq!(
         fs::read_to_string(place.files().join("bin/serve")).unwrap(),
         SERVE
+    );
+    assert!(
+        !place.directory.join("digest").exists(),
+        "the digest from before is removed"
     );
 }

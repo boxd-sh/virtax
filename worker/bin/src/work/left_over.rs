@@ -70,21 +70,12 @@ pub fn path(held: &Path) -> PathBuf {
     held.with_file_name("left-over.json")
 }
 
-/// The regions left over that the file at `path` names; none when there is
-/// no file, or one that cannot be read, which is said.
-pub fn load(path: &Path) -> LeftOvers {
-    let read = match std::fs::read(path) {
-        Ok(read) => read,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return LeftOvers::new(),
-        Err(error) => {
-            tracing::warn!(path = %path.display(), "the regions left over cannot be read: {error}");
-            return LeftOvers::new();
-        }
-    };
-    serde_json::from_slice(&read).unwrap_or_else(|error| {
-        tracing::warn!(path = %path.display(), "the regions left over cannot be read: {error}");
-        LeftOvers::new()
-    })
+/// The regions left over that the file at `path` names, as a start reads it:
+/// none when there is no file. One there that does not read stops the worker
+/// in words that name it: regions left over forgotten would be neither kept
+/// nor given back.
+pub fn load(path: &Path) -> anyhow::Result<LeftOvers> {
+    Ok(durable::read_kept_as(path, "the regions left over")?.unwrap_or_default())
 }
 
 /// The region name of the one entry a machine has for what is kept for it:
