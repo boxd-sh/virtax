@@ -265,11 +265,13 @@ esac
     )
 }
 
-/// The worker's check that the host module can be built on it from the
-/// release's package, the one way a worker gets its module (install-node.sh's
-/// own `module_buildable`), or, for a release that carries no package, its
-/// refusal: this installer installs no module built ahead of time.
-pub(crate) fn kernel_check(version: &str, package: bool) -> String {
+/// The worker's check that its kernel has what a worker uses of it
+/// (install-node.sh's own `worker_drivers`, with what an endpoint in a fabric
+/// adds when `fabric`) and that the host module can be built on it from the
+/// release's package, the one way a worker gets its module (its own
+/// `module_buildable`), both said at once; or, for a release that carries no
+/// package, its refusal: this installer installs no module built ahead of time.
+pub(crate) fn kernel_check(version: &str, package: bool, fabric: bool) -> String {
     let version = shell_quote(version);
     if !package {
         return format!(
@@ -291,14 +293,19 @@ exit 1
         "packaging",
         "side_upgrades",
         "version_at_least",
+        "worker_drivers",
     ]
     .iter()
     .map(|name| install_node_function(name).unwrap_or_default())
     .collect::<String>();
+    let fabric = if fabric { "1" } else { "" };
     format!(
         r#"running=$(uname -r)
 version={version}
-{functions}module_buildable "$running" || exit 1
+{functions}lacks=0
+worker_drivers "$running" {fabric:?} || lacks=1
+module_buildable "$running" || lacks=1
+[ "$lacks" -eq 0 ] || exit 1
 "#
     )
 }
@@ -801,8 +808,13 @@ async fn preflight(
     for node in &spec.worker {
         let name = node.name.clone();
         let target = node.ssh.clone();
-        let mut check = kernel_check(&manifest.version, manifest.host_module_deb.is_some());
-        if let Some(endpoint) = node.endpoint(&spec.cluster)? {
+        let endpoint = node.endpoint(&spec.cluster)?;
+        let mut check = kernel_check(
+            &manifest.version,
+            manifest.host_module_deb.is_some(),
+            endpoint.is_some(),
+        );
+        if let Some(endpoint) = endpoint {
             check.push_str(&links_check(node.at, &endpoint));
             endpoints.insert(name.clone(), endpoint);
         }

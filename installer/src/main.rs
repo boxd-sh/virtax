@@ -12,6 +12,8 @@ mod cluster_part;
 #[cfg(test)]
 mod cluster_part_tests;
 mod control_api;
+#[cfg(test)]
+mod drivers_tests;
 #[cfg(any(test, feature = "try"))]
 mod endpoint;
 #[cfg(test)]

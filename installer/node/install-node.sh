@@ -1183,6 +1183,53 @@ module_buildable_rpm() {
     no_side_upgrade $needed
 }
 
+# What a worker uses of kernel $1 that a kernel may be built without, found before anything on the host is changed,
+# each as driver, configuration symbol and what the worker does with it: the device its machines' gateway is on, the
+# tunnel between the workers, a machine's tap and the kernel's side of its network card, nftables with the nat chain
+# and masquerade of the machines' way out, and, with $2 set (an endpoint in a fabric), the tunnel to the fabric and the
+# boundary's look at where a packet came from. A driver is had when the kernel is built with it, or, as a module or not
+# at all, when modinfo finds a module of that name for this kernel (one DKMS built included); a module the kernel is
+# built to load whose file is not here is not had. The BPF programs of the worker's network, and the links of tc they
+# are attached by, are the kernel's own or not at all. With no configuration to read, module_buildable refuses the
+# host already, and nothing is said here. POSIX sh, as module_buildable.
+worker_drivers() {
+    running=$1 fabric=${2:-}
+    config=/lib/modules/$running/build/include/config/auto.conf
+    [ -f "$config" ] || config=/boot/config-$running
+    [ -f "$config" ] || return 0
+    without=""
+    while IFS=: read -r driver symbol use; do
+        [ -n "$driver" ] || continue
+        built=$(sed -n "s/^CONFIG_$symbol=//p" "$config")
+        if [ "$driver" = - ]; then
+            [ "$built" = y ] || without="$without; a kernel built with CONFIG_$symbol, for $use"
+            continue
+        fi
+        [ "$built" != y ] || continue
+        ! /sbin/modinfo -k "$running" "$driver" >/dev/null 2>&1 || continue
+        if [ "$built" = m ]; then
+            without="$without; the kernel's $driver driver, for $use, which this kernel is built to load as a module whose file is not installed for it (CONFIG_$symbol=m, and modinfo finds no $driver)"
+        else
+            without="$without; the kernel's $driver driver, for $use, which this kernel is built without (CONFIG_$symbol) and no module of which is installed for it"
+        fi
+    done <<DRIVERS
+dummy:DUMMY:the device its machines' gateway is on
+geneve:GENEVE:the tunnel between the workers
+tun:TUN:a machine's network card
+vhost_net:VHOST_NET:the kernel's side of a machine's network card
+nf_tables:NF_TABLES:the machines' way out
+nft_chain_nat:NFT_NAT:the machines' way out
+nft_masq:NFT_MASQ:the machines' way out
+$([ -z "$fabric" ] || printf '%s\n' "vxlan:VXLAN:the tunnel to the fabric" "nft_fib_inet:NFT_FIB_INET:the fabric's boundary")
+-:BPF_SYSCALL:the BPF programs of the worker's network
+-:NET_XGRESS:tc's links (tcx) the worker's programs are attached by
+DRIVERS
+    if [ -n "$without" ]; then
+        echo "this host runs kernel $running, which a worker cannot run on: it lacks ${without#; } (a distribution's generic kernel has them all; a driver this kernel is built without may be added as a module DKMS builds for it)" >&2
+        return 1
+    fi
+}
+
 # Of the files apt says it would fetch ($1, apt-get --print-uris' lines: 'URI' name size hash), the places that do not
 # answer, each as "place: apt's reason", or nothing. Each place (the address before /pool/, or its scheme and host) is
 # asked once, for its smallest file, through apt's own downloader, so that apt's proxy, credentials and methods count;
