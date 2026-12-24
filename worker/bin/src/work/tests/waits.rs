@@ -18,6 +18,12 @@ impl Cluster for Viewed {
         self.local.state()
     }
 
+    /// Answered without a view, as the worker's own cluster answers it from
+    /// the record and not from a view it makes.
+    fn placed_where(&self, id: &MachineId) -> Option<(Option<NodeName>, Phase)> {
+        self.local.placed_where(id)
+    }
+
     fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
         self.local.changes()
     }

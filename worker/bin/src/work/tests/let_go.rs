@@ -5,6 +5,8 @@ use super::*;
 struct Alone {
     worker: Worker<Local, FakeProcesses>,
     memory: FakeMemory,
+    /// What its storage server holds and how it answers.
+    here: Arc<Mutex<Here>>,
     local: Arc<Local>,
     stop: CancellationToken,
     directory: tempfile::TempDir,
@@ -28,10 +30,11 @@ impl Alone {
         );
         let stop = CancellationToken::new();
         let link_at = directory.path().join("link.sock");
+        let here: Arc<Mutex<Here>> = Arc::default();
         let storage = FakeStorage {
             cluster: local.clone(),
             kept: Arc::default(),
-            here: Arc::default(),
+            here: here.clone(),
             lives: Arc::default(),
         };
         let (at, serving_stop) = (link_at.clone(), stop.clone());
@@ -65,6 +68,7 @@ impl Alone {
         Self {
             worker,
             memory,
+            here,
             local,
             stop,
             directory,
@@ -1032,4 +1036,73 @@ async fn a_disk_not_served_gone_from_the_view_waits_for_the_worker_to_follow() {
         removal_ordered(),
         "once it follows, the removed disk is let go"
     );
+}
+
+/// A machine that ran here, and may have written its disks here, waits for
+/// each to be let go even once the cluster has it on another worker: its
+/// disks are frozen into the pool here by their drop, which ends only when
+/// the storage server says so.
+#[tokio::test]
+async fn a_machine_that_ran_here_waits_for_its_disks_though_it_is_placed_elsewhere() {
+    let alone = Alone::start();
+    let id = MachineId::from("m-ran");
+    alone.place(&id, Some("worker-1"), Phase::Running);
+    alone.here.lock().unwrap().dropping_slowly = true;
+    let here = alone.here.clone();
+    let held_back = Duration::from_millis(400);
+    let releasing = tokio::spawn(async move {
+        tokio::time::sleep(held_back).await;
+        here.lock().unwrap().dropping_slowly = false;
+    });
+    let since = Instant::now();
+    alone
+        .worker
+        .shared
+        .drop_volumes(&id, &[VolumeName::from("v-ran")], false)
+        .await
+        .expect("its disk is let go");
+    assert!(
+        since.elapsed() >= held_back,
+        "the drop was waited for, though the machine is on another worker: {:?}",
+        since.elapsed()
+    );
+    releasing.await.unwrap();
+}
+
+/// The order that stalled a worker a move to which was undone: its disk is
+/// given up and said dropped, then a start tried again orders it warm, which
+/// is never answered, and then the disk is let go again. It is given up
+/// again and let go at once; before, nothing was ordered and the drop
+/// waited out its minute for a dropped the warm had cleared.
+#[tokio::test]
+async fn a_disk_given_up_then_ordered_warm_and_let_go_again_is_given_up_again_at_once() {
+    let alone = Alone::start();
+    let id = MachineId::from("m-undone");
+    let volume = VolumeName::from("v-undone");
+    let link = &alone.worker.shared.parts.link;
+    link.order(Order::GiveUp(volume.clone()));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !link.heard.read(|heard| heard.dropped.contains(&volume)) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("given up and said dropped");
+    alone
+        .here
+        .lock()
+        .unwrap()
+        .warming_slowly
+        .insert(volume.0.clone());
+    link.order(Order::WarmHeld(volume.clone()));
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        alone
+            .worker
+            .shared
+            .drop_volumes(&id, std::slice::from_ref(&volume), false),
+    )
+    .await
+    .expect("let go again at once, not after the drop's minute")
+    .expect("its disk is let go");
 }

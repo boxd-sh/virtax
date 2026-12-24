@@ -2296,7 +2296,10 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// other is dropped, and so is every volume beside a storage server of a
     /// build before, which holds nothing until resumed and lets a volume go
     /// by a Drop as before. None for one given up so already and not warm here
-    /// since: ordering it let go again could open it here and freeze it.
+    /// since. Ordering such a volume let go again does not open it here and
+    /// freeze it: the storage server lets go without opening a volume the
+    /// record does not have open here, or none of whose layers it has
+    /// (engine.rs, `drop_volume_for`); this answer only spares the order.
     /// Nothing is let go on a new link before the storage server has said,
     /// on it, what it holds and what it does not serve (it tells the volumes
     /// it does not serve before Local, which says what it holds): a worker
@@ -6003,6 +6006,14 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         volumes: &[VolumeName],
         removed: bool,
     ) -> anyhow::Result<Vec<VolumeName>> {
+        let never_ran_here = !volumes.is_empty()
+            && self.parts.link.heard.read(|heard| {
+                volumes.iter().all(|volume| {
+                    heard.held.contains(volume)
+                        || heard.given_up.contains(volume)
+                        || heard.giving_up.contains(volume)
+                })
+            });
         let mut awaiting = Vec::new();
         let mut kept = Vec::new();
         let mut let_go: Vec<LayerName> = Vec::new();
@@ -6056,20 +6067,47 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         if !kept.is_empty() {
             tracing::info!(%id, disks = ?kept, "disks the storage server does not serve stay held here until their machine is removed");
         }
-        self.until_heard(
+        // A machine that never ran here, a move to which was undone, is no
+        // longer this worker's to let go of once the cluster has it on
+        // another worker: its disks are that worker's, and are not waited for
+        // here. Never ran here: still kept arriving here, or every disk
+        // waited for heard held since its takeover or given up, before this
+        // drop's own orders. A machine that ran here, and may have written its
+        // disks here, waits for each to be let go whatever the view says, and
+        // so does a removal.
+        let never_ran = lock(&self.arriving).contains(id) || never_ran_here;
+        let node = self.node();
+        let elsewhere = || {
+            !removed
+                && never_ran
+                && self
+                    .parts
+                    .cluster
+                    .placed_where(id)
+                    .is_some_and(|(on, _)| on.is_some_and(|on| on != node))
+        };
+        let heard = &self.parts.link.heard;
+        self.waiting(
             DROPPING,
             "its disks to be let go",
             |order| {
                 matches!(order, Order::Drop { volume, .. } | Order::GiveUp(volume) | Order::LetGo { volume, .. } if volumes.contains(volume))
             },
-            |heard| {
-                volumes
-                    .iter()
-                    .filter(|volume| !kept.contains(*volume))
-                    .all(|volume| heard.dropped.contains(volume))
+            Wakes::AlsoOnTheCluster,
+            || {
+                elsewhere()
+                    || heard.read(|heard| {
+                        volumes
+                            .iter()
+                            .filter(|volume| !kept.contains(*volume))
+                            .all(|volume| heard.dropped.contains(volume))
+                    })
             },
         )
         .await?;
+        if elsewhere() {
+            tracing::info!(%id, disks = ?volumes, "the machine is on another worker now, which has its disks: they are not waited for here");
+        }
         for layer in let_go {
             give_back_held(
                 self.parts.cluster.as_ref(),
