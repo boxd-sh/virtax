@@ -38,7 +38,7 @@ pub fn judge(iss: u64, ipa: u64, readonly: &[Range<u64>]) -> Abort {
             "a processor ran cache maintenance at {ipa:#x}, outside the machine's read-only assets, and KVM cannot emulate it (syndrome {iss:#x})"
         )),
         (false, _) => Abort::Ends(format!(
-            "a processor {} {ipa:#x} with an instruction KVM gives no syndrome for (a load or store of a pair, or with write-back), and it cannot be emulated (syndrome {iss:#x})",
+            "a processor {} {ipa:#x} with an instruction KVM gives no syndrome for, and it cannot be emulated (syndrome {iss:#x})",
             if iss & WRITE != 0 {
                 "wrote to"
             } else {
@@ -108,6 +108,7 @@ mod on_kvm {
     const DONE: u64 = 0xa000_0000;
     const DC_CVAU_X1: u32 = 0xd50b_7b21;
     const IC_IVAU_X1: u32 = 0xd50b_7521;
+    const DC_ZVA_X1: u32 = 0xd50b_7421;
     const LDP_X3_X4_X2: u32 = 0xa940_1043;
     const STR_X0_X2: u32 = 0xf900_0040;
     const BRANCH_TO_SELF: u32 = 0x1400_0000;
@@ -230,5 +231,12 @@ mod on_kvm {
     fn a_load_pair_without_a_syndrome_ends_the_machine_in_words() {
         let said = run(&mut machine(LDP_X3_X4_X2, true)).expect_err("never stepped over");
         assert!(said.contains("read from 0xa0000000"), "{said}");
+    }
+
+    #[test]
+    #[ignore = "needs /dev/kvm on an arm64 host"]
+    fn zeroing_the_readonly_assets_ends_the_machine_and_is_never_stepped_over() {
+        let said = run(&mut machine(DC_ZVA_X1, true)).expect_err("never stepped over");
+        assert!(said.contains("wrote to 0x90003000"), "{said}");
     }
 }
