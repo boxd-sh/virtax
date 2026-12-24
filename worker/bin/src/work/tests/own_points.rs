@@ -8,7 +8,9 @@ fn layers_of(bench: &Bench, machine: &str) -> Vec<MemoryLayerName> {
 }
 
 /// Captures `machine` into `point`, waits until the point is ready, and
-/// answers the layers of memory the point names.
+/// answers the layers of memory the point names. A capture is waited for as
+/// long as a loaded host may take with it: these tests ask what the points
+/// name, never how soon they are ready.
 async fn captured(bench: &Bench, machine: &str, point: &str) -> Vec<MemoryLayerName> {
     want(
         &bench.local,
@@ -20,9 +22,12 @@ async fn captured(bench: &Bench, machine: &str, point: &str) -> Vec<MemoryLayerN
     .await;
     want(
         &bench.local,
-        until(Awaited::Ready {
-            point: point.into(),
-        }),
+        Want::Wait {
+            on: Awaited::Ready {
+                point: point.into(),
+            },
+            seconds: 60,
+        },
     )
     .await;
     bench.local.state().points[&PointId::from(point)]
@@ -87,21 +92,21 @@ async fn deep_with_newest_kept(bench: &Bench, machine: &str, prefix: &str) -> St
 #[tokio::test]
 async fn a_point_s_layers_are_merged_past_half_and_a_carry_on_from_it_gets_its_own_layers() {
     let bench = Bench::new().await;
-    bench.create("m-own", "10.64.0.3").await;
-    want(&bench.local, phase_of("m-own", Phase::Running)).await;
+    bench.create("m-merged", "10.64.0.3").await;
+    want(&bench.local, phase_of("m-merged", Phase::Running)).await;
     let before = merges(&bench);
-    let point = deep_with_newest_kept(&bench, "m-own", "p-own").await;
+    let point = deep_with_newest_kept(&bench, "m-merged", "p-merged").await;
     let named: Vec<MemoryLayerName> = bench.local.state().points[&PointId::from(point.as_str())]
         .memory()
         .cloned()
         .collect();
-    merged_since(&bench, "m-own", before).await;
+    merged_since(&bench, "m-merged", before).await;
     let after: Vec<MemoryLayerName> = bench.local.state().points[&PointId::from(point.as_str())]
         .memory()
         .cloned()
         .collect();
     assert_eq!(after, named, "the point goes on naming the layers it had");
-    let region = layers_of(&bench, "m-own");
+    let region = layers_of(&bench, "m-merged");
     assert!(
         named.iter().any(|layer| !region.contains(layer)),
         "the region went over to the merged layer: {region:?}"
@@ -121,12 +126,12 @@ async fn a_point_s_layers_are_merged_past_half_and_a_carry_on_from_it_gets_its_o
         &bench.local,
         Want::CarryOn {
             point: point.as_str().into(),
-            machine: "n-own".into(),
+            machine: "n-merged".into(),
         },
     )
     .await;
-    want(&bench.local, phase_of("n-own", Phase::Running)).await;
-    let carried = layers_of(&bench, "n-own");
+    want(&bench.local, phase_of("n-merged", Phase::Running)).await;
+    let carried = layers_of(&bench, "n-merged");
     assert_eq!(
         carried[..carried.len() - 1],
         named[..],
@@ -211,7 +216,13 @@ fn kept(bench: &Bench) -> (BTreeSet<MemoryLayerName>, BTreeSet<MemoryLayerName>)
 #[tokio::test]
 async fn a_machine_captured_two_hundred_times_with_its_newest_point_kept_stays_short() {
     const MOST_LAYERS: usize = super::super::MOST_LAYERS;
-    let bench = Bench::new().await;
+    // Two hundred captures on a loaded host: a storage server slow to
+    // answer one of them is waited for, not given up on and tried again.
+    let bench = Bench::with_silences(super::super::Silences {
+        any: Duration::from_secs(60),
+        saving: Duration::from_secs(60),
+    })
+    .await;
     bench.create("m-loop", "10.64.0.3").await;
     want(&bench.local, phase_of("m-loop", Phase::Running)).await;
     let mut before: Option<String> = None;
