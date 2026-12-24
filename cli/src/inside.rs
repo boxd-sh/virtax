@@ -488,7 +488,7 @@ impl Tunnel {
     long_about = "Call an operation of a guest service the machine has\n\n\
                   All of standard input, read to its end, is one message, whatever its size: empty standard input, \
                   or none, is one empty message, so the operation is always called with exactly one, an operation \
-                  that takes several messages too. The cluster refuses a message over 4 MiB whole.\n\n\
+                  that takes several messages too. The cluster refuses a message over about 4 MiB whole, and none of it reaches the service.\n\n\
                   Each message of the answer is written to standard output as its bytes, one after the other; with \
                   --json, each is a line of its own."
 )]
