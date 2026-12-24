@@ -1873,7 +1873,25 @@ pub fn copy_refused(state: &State, disk: &str) -> Option<Refusal> {
     in_doubt(state, [disk])
         .map(Refusal::from)
         .or_else(|| not_let_go(state, disk).map(Refusal::from))
-        .or_else(|| not_whole(state, disk).map(Refusal::from))
+        .or_else(|| {
+            not_whole(state, disk).map(|not_whole| {
+                using(state, disk)
+                    .and_then(|machine| machine_of(state, &machine))
+                    .and_then(|machine| between_phases(state, machine))
+                    .unwrap_or_else(|| Refusal::from(not_whole))
+            })
+        })
+}
+
+/// From the tenth rules, the refusal of a machine between phases, starting
+/// most of all, in place of a disk of it taken for one a move left not
+/// whole: its worker holds places for the disk as soon as the guest writes,
+/// before it says the machine runs and has the disk open, and those are no
+/// sign of a move that did not finish. None below the tenth rules, whose
+/// refusals keep their words, and for a machine settled in its phase.
+fn between_phases(state: &State, machine: &proto::Placed) -> Option<Refusal> {
+    let unsettled = machine.phase != machine.wanted || machine.moving.is_some();
+    (crate::rules::tenth(state) && unsettled).then(|| on_its_way(machine))
 }
 
 /// Why a capture of `machine` is refused for the cluster's state as `state`
@@ -1905,7 +1923,9 @@ pub fn capture_refused(state: &State, machine: &str) -> Option<Refusal> {
             disks
                 .iter()
                 .find_map(|disk| not_whole(state, disk))
-                .map(Refusal::from)
+                .map(|not_whole| {
+                    between_phases(state, machine).unwrap_or_else(|| Refusal::from(not_whole))
+                })
         })
 }
 
