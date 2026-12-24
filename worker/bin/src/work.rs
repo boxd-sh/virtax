@@ -10005,7 +10005,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             } else if tenth && !view_current {
                 tracing::info!(%id, %volume, here = ?here, "the storage server writes a layer this worker's view does not have yet: the disk is frozen as before, not asked whether it was written");
             }
-            if if_written {
+            // From the tenth rules what an earlier hold was answered of this
+            // disk is no answer to this one: its wait is met only by this
+            // hold's own freezes, asked if written or not.
+            if tenth {
                 self.parts.link.heard.forget_unwritten(volume);
             }
             if let Some(Some(tops)) = others.get(volume) {
