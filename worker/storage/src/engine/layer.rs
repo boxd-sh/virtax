@@ -2725,6 +2725,26 @@ impl Replay {
         }
     }
 
+    /// Whether `log` has a batch that reads back whole where this replay
+    /// would read on: at its end, or first in the segment after, where a
+    /// segment's batches ended there.
+    pub fn goes_on_in(&self, log: &dyn LogBytes) -> Result<bool, StoreError> {
+        let mut probe = Self {
+            map: ExtentMap::default(),
+            at: self.at,
+            seq: self.seq,
+            ends: BTreeMap::new(),
+            from: self.at,
+            tag: self.tag,
+            segment: self.segment,
+        };
+        if matches!(probe.batch(log, None)?, Batch::Whole(_)) {
+            return Ok(true);
+        }
+        probe.at = (u64::from(probe.ordinal(probe.at)) + 1) * probe.segment + BLOCK_U64;
+        Ok(matches!(probe.batch(log, None)?, Batch::Whole(_)))
+    }
+
     pub fn replayed(self) -> Replayed {
         Replayed {
             map: self.map,
@@ -4487,6 +4507,11 @@ fn made_of(layer: &Layer, map: &BTreeMap<u32, PoolPlace>) -> Vec<(PoolName, u64)
 }
 
 fn finish(shared: &Arc<Shared>, layer: &Arc<Layer>) -> Result<(), EngineError> {
+    // This worker reads a whole layer's log from its own copy without a
+    // checksum: the copy is made safe before the layer is told whole.
+    layer
+        .sync()
+        .map_err(|error| EngineError::Invalid(error.to_string()))?;
     let mark = shared.pools.mark();
     let (end, seq) = {
         let log = layer.log();

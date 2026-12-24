@@ -176,6 +176,10 @@ fn a_layer_frozen_before_a_power_loss_is_told_whole_with_every_write_in_the_pool
         thread::sleep(Duration::from_millis(10));
     }
     assert!(!place.record.whole(&AnyLayer::Disk(LayerName::from("v-0"))));
+    // The cluster agrees the freeze it was told.
+    place
+        .record
+        .put("v", SIZE, &["v-0"], Some("v-1"), Some("worker-0"));
     let loss = PowerLoss::cut(&root);
     gated.fail();
     let _ = engine.stop();
@@ -239,4 +243,157 @@ fn a_volume_let_go_after_a_power_loss_is_read_by_another_worker_up_to_where_it_w
     );
     let _ = source.stop();
     let _ = destination.stop();
+}
+
+/// The case the issue left: a layer frozen while nothing of its log had
+/// reached the pool, and the power gone after the freeze was told. Where it
+/// ends was made safe before it was told frozen, so it is told whole with
+/// every write, on every worker.
+#[test]
+fn a_layer_frozen_with_nothing_pushed_is_told_whole_with_every_write_after_a_power_loss() {
+    let place = Place::small();
+    let root = watched(&place, "worker-0");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let gated = Arc::new(WritesHeld::new(place.base()));
+    let engine = place.worker_on("worker-0", Arc::clone(&gated) as Arc<dyn PoolIo>);
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    let mut model = Model::new(SIZE);
+    scribble(&mut model, &disk, 51, 12);
+    disk.flush().expect("a flush");
+    let now = stats(&engine, "v-0");
+    assert!(
+        now.pushed < now.end,
+        "the pool has not all of the log: {now:?}"
+    );
+    drop(disk);
+    engine
+        .freeze(&VolumeName::from("v"), LayerName::from("v-1"))
+        .expect("a freeze");
+    assert!(!place.record.whole(&AnyLayer::Disk(LayerName::from("v-0"))));
+    // The cluster agrees the freeze it was told.
+    place
+        .record
+        .put("v", SIZE, &["v-0"], Some("v-1"), Some("worker-0"));
+    let loss = PowerLoss::cut(&root);
+    gated.fail();
+    let _ = engine.stop();
+    drop(engine);
+    // With the end made safe at the freeze, the power loss may take
+    // nothing of the layer.
+    comes_back(loss);
+    let engine = place.worker("worker-0");
+    let _ = engine.warm(&VolumeName::from("v")).expect("warm");
+    until_whole(&place, "v-0");
+    place
+        .record
+        .put("elsewhere", SIZE, &["v-0"], Some("e-0"), Some("worker-1"));
+    let other = place.worker("worker-1");
+    let elsewhere = other.warm(&VolumeName::from("elsewhere")).expect("warm");
+    assert_eq!(
+        differing(&model, &elsewhere),
+        0,
+        "the layer is told whole with every write"
+    );
+    let _ = engine.stop();
+    let _ = other.stop();
+}
+
+/// A copy that holds more of a live layer than the pool (written out at a
+/// clean stop, with the push behind) is still the one the layer is carried
+/// on from: the pool is read in its place only where it has more.
+#[test]
+fn a_copy_written_out_past_the_pool_is_kept_at_a_restart() {
+    let place = Place::small();
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let gated = Arc::new(WritesHeld::new(place.base()));
+    let engine = place.worker_on("worker-0", Arc::clone(&gated) as Arc<dyn PoolIo>);
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    let mut model = Model::new(SIZE);
+    scribble(&mut model, &disk, 61, 12);
+    disk.flush().expect("a flush");
+    let now = stats(&engine, "v-0");
+    assert!(
+        now.pushed < now.end,
+        "the pool has not all of the log: {now:?}"
+    );
+    drop(disk);
+    engine.write_out();
+    gated.fail();
+    let _ = engine.stop();
+    drop(engine);
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    assert_eq!(differing(&model, &disk), 0, "the disk reads as written");
+    drop(disk);
+    let _ = engine.stop();
+}
+
+/// A copy held aside by an open that the power loss cut short is put back as
+/// the engine starts: it is no safer than any copy, and the layer is carried
+/// on from the pool where the pool has more.
+#[test]
+fn a_copy_held_aside_when_the_power_went_is_not_read_past_what_the_pool_has() {
+    let place = Place::small();
+    let root = watched(&place, "worker-0");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let engine = place.worker("worker-0");
+    let mut model = Model::new(SIZE);
+    written_and_pushed(&place, &engine, &mut model);
+    assert!(
+        power_lost(&root, engine) > 0,
+        "the power loss took something"
+    );
+    let layers = root.join("layers");
+    std::fs::create_dir_all(layers.join("%held")).expect("the holding");
+    std::fs::rename(layers.join("v-0"), layers.join("%held").join("v-0"))
+        .expect("the copy held aside");
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    assert_eq!(differing(&model, &disk), 0, "the disk reads as written");
+    drop(disk);
+    let _ = engine.stop();
+}
+
+/// A copy read back after a crash of the program alone (the kernel's cache
+/// kept, nothing of it made safe yet) is made safe before its layer is told
+/// whole: a power loss after that leaves the layer reading as written on
+/// this worker too.
+#[test]
+fn a_copy_read_back_after_a_crash_is_made_safe_before_its_layer_is_told_whole() {
+    let place = Place::small();
+    let root = watched(&place, "worker-0");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let engine = place.worker("worker-0");
+    let mut model = Model::new(SIZE);
+    written_and_pushed(&place, &engine, &mut model);
+    // The program ends; the host keeps its power.
+    let _ = engine.stop();
+    drop(engine);
+    let engine = place.worker("worker-0");
+    let _ = engine.warm(&VolumeName::from("v")).expect("warm");
+    engine
+        .freeze(&VolumeName::from("v"), LayerName::from("v-1"))
+        .expect("a freeze");
+    until_whole(&place, "v-0");
+    power_lost(&root, engine);
+    place
+        .record
+        .put("here", SIZE, &["v-0"], Some("h-0"), Some("worker-0"));
+    let engine = place.worker("worker-0");
+    let here = engine.warm(&VolumeName::from("here")).expect("warm");
+    assert_eq!(
+        differing(&model, &here),
+        0,
+        "its writer reads the layer as written"
+    );
+    drop(here);
+    let _ = engine.stop();
 }

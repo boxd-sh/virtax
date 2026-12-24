@@ -15,7 +15,7 @@ use super::format::{
     BLOCK, BLOCK_U64, LayerState, MapHeader, PinnedOpen, Pushed, decode_extents, tag,
 };
 use super::layer::{
-    KEPT_FOR_FOLLOWER, Layer, Log, LogStats, Phase, keep_clean, newest_checkpoint, push,
+    KEPT_FOR_FOLLOWER, Layer, Log, LogStats, Phase, Replay, keep_clean, newest_checkpoint, push,
     referenced, replay,
 };
 use super::place::{Found, PoolPlace, Stream};
@@ -1233,10 +1233,15 @@ impl Engine {
         if !LayerStore::exists(&self.shared.layers_root, name.as_str()) {
             return Ok(false);
         }
-        let why = match self.local_store_fits(name, found, live) {
-            Ok(()) => return Ok(true),
-            Err(why) => why,
-        };
+        match self.local_store_fits(name, found, live) {
+            Ok(()) => Ok(true),
+            Err(why) => self.set_aside(name, &why).map(|()| false),
+        }
+    }
+
+    /// Moves this worker's copy of `name` away, to be deleted, as it may not
+    /// be read as the layer, which is read from the pool instead.
+    fn set_aside(&self, name: &LayerName, why: &str) -> Result<(), EngineError> {
         let dir = self.shared.layers_root.join(escaped(name.as_str()));
         let aside = self.shared.layers_root.join(super::room::DROPPED);
         static ASIDE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1253,7 +1258,7 @@ impl Engine {
                 source,
             })?;
         super::room::deleted(&[away]);
-        Ok(false)
+        Ok(())
     }
 
     /// Runs `open` for layer `name` while no other opening of that layer
@@ -2124,7 +2129,30 @@ impl Engine {
             self.shared.segment,
             layer_tag,
         );
-        let replayed = replay(&store, layer_tag, newest.as_ref())?;
+        let mut reading = Replay::starting(layer_tag, self.shared.segment, newest.as_ref());
+        reading.through_end(&store)?;
+        // The copy is read back only as far as it was made safe, which its
+        // batches' checksums tell. Where the pool has the batch that comes
+        // next, it has every batch before it too (the push goes in order),
+        // and more of the layer than the copy: as after a power loss here.
+        // The layer is then read from the pool, and the copy set aside.
+        if reading.goes_on_in(&follow::Pooled::new(&found.log, self.shared.segment, None))? {
+            let at = reading.at;
+            drop(reading);
+            store.fetches_ended();
+            drop(store);
+            self.set_aside(
+                name,
+                &format!("the pool has more of its log than this copy, which ends at {at}"),
+            )?;
+            let end = found
+                .log
+                .keys()
+                .next_back()
+                .map_or(0, |last| (u64::from(*last) + 1) * self.shared.segment);
+            return self.replayed(name, found, end, phase);
+        }
+        let replayed = reading.replayed();
         let pooled = match store.local_from() {
             0 => BLOCK_U64,
             from => from + BLOCK_U64,
@@ -2149,12 +2177,21 @@ impl Engine {
             .max(replayed.from)
             .min(end);
         tracing::info!(layer = %name, end, batches = replayed.seq, from = replayed.from, pushed, "a layer's log was read back from this worker's disk");
+        // What the copy holds may not be on its disk yet (read back from the
+        // kernel's cache after a crash of the program alone): it is synced
+        // with the rest before the layer is told whole or frozen.
+        let dirty = match store.local_from() {
+            u64::MAX => BTreeSet::new(),
+            from => (store.ordinal(from)..=store.ordinal(end.saturating_sub(1)))
+                .filter(|ordinal| store.has_ordinal(*ordinal))
+                .collect(),
+        };
         let log = Log {
             end,
             seq: replayed.seq,
             phase,
             ends,
-            dirty: BTreeSet::new(),
+            dirty,
             pushed,
             failure: None,
             dropped: false,
@@ -2471,10 +2508,19 @@ impl Engine {
         frozen.push(Arc::clone(&old));
         disk.replace(Chain::new(Some(Arc::clone(&fresh)), frozen));
         let end = old.seal();
+        // Where the layer ends is made safe before the freeze is told: in the
+        // pool when the push has reached it, else in this worker's copy, so
+        // that a power loss can never leave it to be told whole short of it.
+        let (pushed, _) = old.pushed_and_end();
+        if pushed < end
+            && let Err(error) = old.sync()
+        {
+            tracing::error!(%volume, frozen = %old.name, end, pushed, %error, "the end of a frozen layer was not made safe on this worker's disk: a power loss before the push reaches it could leave the layer short");
+        }
         let took = started.elapsed();
         self.remember(&fresh);
         self.start_pushing(&fresh);
-        tracing::info!(%volume, frozen = %old.name, live = %live, end, ?took, "a volume's live layer is frozen");
+        tracing::info!(%volume, frozen = %old.name, live = %live, end, pushed, ?took, "a volume's live layer is frozen");
         self.shared.tell(Told::Frozen {
             volume: volume.clone(),
             live,
