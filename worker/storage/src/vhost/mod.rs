@@ -53,6 +53,11 @@ pub trait Block: Send + Sync + 'static {
     fn write_zeroes(&self, at: u64, len: u64) -> std::result::Result<(), Self::Error>;
     fn discard(&self, at: u64, len: u64) -> std::result::Result<(), Self::Error>;
     fn flush(&self) -> std::result::Result<(), Self::Error>;
+    /// Whether `error` says a write was given up unwritten, as it waited in
+    /// the disk when what it was asked for ended (see `engine::serving`).
+    fn given_up(_error: &Self::Error) -> bool {
+        false
+    }
     /// How much the disk has written that is not in the pool yet.
     fn unpushed(&self) -> u64 {
         0
@@ -88,6 +93,10 @@ impl Block for Disk {
 
     fn unpushed(&self) -> u64 {
         Disk::unpushed(self)
+    }
+
+    fn given_up(error: &DiskError) -> bool {
+        matches!(error, DiskError::Ended(_))
     }
 }
 

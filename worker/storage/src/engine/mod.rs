@@ -15,6 +15,7 @@ mod pin;
 mod place;
 mod pool;
 mod room;
+pub mod serving;
 mod shared;
 mod state;
 mod store;
@@ -162,6 +163,10 @@ pub enum DiskError {
     Corrupt(String),
     #[error("volume {0} was given up here while a write waited for its live layer")]
     GivenUp(VolumeName),
+    #[error(
+        "the session a write of volume {0} was asked in ended while it waited, and it is not written"
+    )]
+    Ended(VolumeName),
 }
 
 pub trait PageSource {

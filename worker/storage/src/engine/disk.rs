@@ -320,7 +320,7 @@ impl Disk {
     /// freeze puts a new one in place, it is let go for a switch, or it was
     /// taken over and is held until its machine runs here) the write waits,
     /// saying so every few seconds; it fails only once the layer is given up
-    /// here.
+    /// here, or once the session the write was asked in has ended.
     fn append(&self, write: Write<'_>) -> Result<(), DiskError> {
         let mut waiting: Option<(Instant, Instant)> = None;
         loop {
@@ -339,6 +339,12 @@ impl Disk {
                 }
                 Err(AppendError::Sealed) if live.is_dropped() => {
                     return Err(DiskError::GivenUp(self.volume.clone()));
+                }
+                Err(AppendError::Ended) => return Err(DiskError::Ended(self.volume.clone())),
+                // A write that waits for its live layer to take writes waits
+                // no more once the session it was asked in has ended.
+                Err(AppendError::Sealed) if super::serving::ended() => {
+                    return Err(DiskError::Ended(self.volume.clone()));
                 }
                 Err(AppendError::Sealed) => {
                     let (since, warned) = waiting.get_or_insert_with(|| {
