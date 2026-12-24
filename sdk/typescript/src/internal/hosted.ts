@@ -7,7 +7,7 @@ import { VirtaxError } from "../errors.js";
 import { machineOut } from "./machines.js";
 import { channelOver, type Opened } from "./channel.js";
 import { ref } from "./convert.js";
-import { failureOf, serviceIn, type Cancel, type Method } from "./wire.js";
+import { endQuietly, failureOf, sendQuietly, serviceIn, type Cancel, type Method } from "./wire.js";
 
 type W = Record<string, any>;
 
@@ -82,13 +82,8 @@ export class Runtime$ implements HostServiceRuntime {
     const abort = () => call.cancel();
     options.signal?.addEventListener("abort", abort, { once: true });
     return {
-      send: (request) =>
-        new Promise<void>((resolve, reject) => {
-          call.write(request, (error: Error | null | undefined) => (error ? reject(error) : resolve()));
-        }),
-      end: async () => {
-        call.end();
-      },
+      send: (request) => sendQuietly(call, request),
+      end: async () => endQuietly(call),
       answers: (async function* () {
         try {
           for await (const answer of call) yield answer as W;

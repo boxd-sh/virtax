@@ -195,6 +195,29 @@ function detailNamed(bytes: string | Buffer | undefined): string | undefined {
   }
 }
 
+/** Sends REQUEST on CALL, or lets it fall once the API has ended the call: a write that cannot be made then ends
+ * nothing, and what the call answered up to its end is read whole. It settles once the write is made or let fall. */
+export function sendQuietly(call: grpc.ClientWritableStream<unknown> | grpc.ClientDuplexStream<unknown, unknown>, request: unknown): Promise<void> {
+  return new Promise<void>((resolve) => {
+    if (call.destroyed || call.writableEnded) return resolve();
+    try {
+      call.write(request, () => resolve());
+    } catch {
+      resolve();
+    }
+  });
+}
+
+/** Ends what is sent on CALL, or lets it fall once the API has ended the call. */
+export function endQuietly(call: grpc.ClientWritableStream<unknown> | grpc.ClientDuplexStream<unknown, unknown>): void {
+  if (call.destroyed || call.writableEnded) return;
+  try {
+    call.end();
+  } catch {
+    // Over by now: nothing more is sent.
+  }
+}
+
 export function failureOf(error: grpc.ServiceError): VirtaxError {
   const cls = classes[error.code];
   const bytes = error.metadata?.get("grpc-status-details-bin")[0];
@@ -598,13 +621,28 @@ export class Wire {
       }));
       const abort = () => call.cancel();
       signal?.addEventListener("abort", abort, { once: true });
+      // Once the API has answered, refused or not, what is still to be sent is let fall: its answer is the call's.
+      let answered = false;
+      call.once("status", () => {
+        answered = true;
+      });
       void (async () => {
         try {
           for await (const request of requests) {
             asGiven(protos().root, found.path, request);
-            if (!call.write(request)) await new Promise((drained) => call.once("drain", drained));
+            if (answered || call.destroyed) return;
+            let full = false;
+            try {
+              full = !call.write(request);
+            } catch {
+              return;
+            }
+            if (full) await new Promise((drained) => {
+              call.once("drain", drained);
+              call.once("close", drained);
+            });
           }
-          call.end();
+          endQuietly(call);
         } catch (error) {
           call.cancel();
           reject(error);
@@ -678,6 +716,9 @@ export class Wire {
     const { call: options, signal } = this.#options(cancel);
     let call: grpc.ClientDuplexStream<unknown, unknown> | undefined;
     let written = false;
+    // Once the API has ended the call (a command is over, a tunnel's other end has closed), what is still sent is let
+    // fall: what the call answered up to then is read whole, and nothing said after it fails.
+    let over = false;
     let headers: () => void = () => {};
     const answered = new Promise<void>((resolve) => {
       headers = resolve;
@@ -688,7 +729,11 @@ export class Wire {
         call.on("error", () => {});
         call.once("metadata", () => headers());
         call.once("status", (status: grpc.StatusObject) => {
+          over = true;
           if (status.code === grpc.status.OK) headers();
+        });
+        call.once("close", () => {
+          over = true;
         });
       }
       return call;
@@ -704,10 +749,11 @@ export class Wire {
             throw refused;
           }
           written = true;
-          opened().write(request, (error: Error | null | undefined) => (error ? reject(error) : resolve()));
+          if (over) return resolve();
+          void sendQuietly(opened(), request).then(resolve);
         }),
       end: async () => {
-        opened().end();
+        if (!over) endQuietly(opened());
       },
       cancel: () => call?.cancel(),
       answered,

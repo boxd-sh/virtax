@@ -147,6 +147,13 @@ pub async fn serve_unix(router: Router, at: &Path, stop: CancellationToken) -> R
     Ok(virtax_guest_program::serve_unix(router, at, stop).await?)
 }
 
+/// The most one message of a call to a guest service may be at each hop on its way, as the vmm takes it each way and
+/// tonic's default takes it everywhere else.
+pub const LARGEST_CALL_MESSAGE: usize = 4 * 1024 * 1024;
+/// What one call's message may hold, as a caller gives it: the most less room for the envelopes control and the
+/// worker put around it on the way (20 bytes, at the worker's hop; 64 are kept).
+pub const LARGEST_CALL_INPUT: usize = LARGEST_CALL_MESSAGE - 64;
+
 pub const STREAM_WINDOW: u32 = 8 << 20;
 pub const CONNECTION_WINDOW: u32 = 16 << 20;
 

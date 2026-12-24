@@ -132,6 +132,16 @@ impl Journal {
         });
     }
 
+    /// Every change applied so far, as it shows.
+    pub(super) fn shown(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, shown, _)| shown.clone())
+            .collect()
+    }
+
     /// The places given back while their layer could still write them.
     pub(super) fn freed_while_written(&self) -> Vec<Wrong> {
         self.1.lock().unwrap().clone()

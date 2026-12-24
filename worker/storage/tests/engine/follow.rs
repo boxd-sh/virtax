@@ -4616,3 +4616,56 @@ fn a_place_kept_for_a_put_and_found_again_as_another_segment_of_the_same_layer_i
     let _ = here.give_back_kept();
     model.check(&taken);
 }
+
+/// A write that waits for its live layer to take writes (a volume taken over
+/// and held until resumed) waits no more once the session it was asked in
+/// has ended, and is not written: nothing of the layer changes, and once
+/// resumed the disk reads as it did.
+#[test]
+fn a_write_waiting_for_a_held_layer_whose_session_ends_is_not_written() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    let mut model = Model::new(SIZE);
+    let (source, destination, tail) = let_go_to_worker_1(&place, &mut model);
+    let taken = destination
+        .take_over(&volume, &tail, true)
+        .expect("a take over");
+    assert!(taken.held(), "the live layer is held until it is resumed");
+    let before = stats(&destination, "v-0");
+    let ended = Arc::new(AtomicBool::new(false));
+    let (done, written) = std::sync::mpsc::channel();
+    let writing = {
+        let taken = Arc::clone(&taken);
+        let ended = Arc::clone(&ended);
+        thread::spawn(move || {
+            let _serving = virtax_storage::engine::serving::Serving::begin(ended);
+            let _ = done.send(taken.write(0, &pattern(78, 64 * 1024)));
+        })
+    };
+    assert!(
+        written.recv_timeout(Duration::from_millis(500)).is_err(),
+        "a write waits while the layer is held"
+    );
+    ended.store(true, Ordering::Release);
+    assert!(
+        matches!(
+            written
+                .recv_timeout(Duration::from_secs(1))
+                .expect("the write waits no more"),
+            Err(DiskError::Ended(_))
+        ),
+        "the write whose session ended is not written"
+    );
+    writing.join().expect("the writer");
+    let after = stats(&destination, "v-0");
+    assert_eq!(
+        (after.end, after.pushed),
+        (before.end, before.pushed),
+        "nothing of the layer changes"
+    );
+    destination.resume(&volume).expect("resumed");
+    model.check(&taken);
+    source.give_up_volume(&volume).expect("given up");
+    let _ = destination.stop();
+    let _ = source.stop();
+}
