@@ -25,7 +25,8 @@ pub(crate) const SSH_BASE_ARGS: &[&str] = &[
 ];
 
 /// Windows' OpenSSH client cannot share one connection between calls (it has
-/// no ControlMaster): each call makes its own.
+/// no ControlMaster): each call makes its own, whatever the person's ssh
+/// configuration says of a master.
 #[cfg(windows)]
 pub(crate) const SSH_BASE_ARGS: &[&str] = &[
     "-o",
@@ -36,7 +37,39 @@ pub(crate) const SSH_BASE_ARGS: &[&str] = &[
     "ServerAliveInterval=15",
     "-o",
     "ServerAliveCountMax=3",
+    "-o",
+    "ControlMaster=no",
+    "-o",
+    "ControlPath=none",
 ];
+
+/// A tunnel's ssh: its own connection, never one shared. An ssh given a
+/// master, the person's (their configuration's ControlMaster) or the
+/// installer's own, hands the forward to it and ends at once, leaving the
+/// forward with the master after the run.
+pub(crate) fn tunnel_args<'a>(forward: &'a str, ssh_target: &'a str) -> Vec<&'a str> {
+    vec![
+        "-N",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ExitOnForwardFailure=yes",
+        "-o",
+        "ConnectTimeout=15",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=3",
+        "-o",
+        "ControlMaster=no",
+        "-o",
+        "ControlPath=none",
+        "-L",
+        forward,
+        "--",
+        ssh_target,
+    ]
+}
 
 /// The computer's own ssh client. On Unix, `ssh` as PATH finds it.
 #[cfg(unix)]
@@ -179,23 +212,7 @@ impl Tunnel {
         let forward = format!("127.0.0.1:{local_port}:{remote_host}:{remote_port}");
 
         let mut child = Command::new(client())
-            .args([
-                "-N",
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "ExitOnForwardFailure=yes",
-                "-o",
-                "ConnectTimeout=15",
-                "-o",
-                "ServerAliveInterval=15",
-                "-o",
-                "ServerAliveCountMax=3",
-                "-L",
-                &forward,
-                "--",
-                ssh_target,
-            ])
+            .args(tunnel_args(&forward, ssh_target))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -252,4 +269,65 @@ pub fn shell_quote(text: &str) -> String {
     }
     quoted.push('\'');
     quoted
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SSH_BASE_ARGS, client, tunnel_args};
+
+    /// What the computer's own ssh would use for `host`, with `args` given
+    /// and the configuration a person may have, where a master is opened
+    /// and shared for every host: ssh -G says it without connecting.
+    fn used(args: &[&str]) -> Vec<String> {
+        let dir = tempfile::tempdir().expect("a directory");
+        let config = dir.path().join("config");
+        std::fs::write(
+            &config,
+            format!(
+                "Host *\n  ControlMaster auto\n  ControlPath {}\n  ControlPersist yes\n",
+                dir.path().join("%C.sock").display()
+            ),
+        )
+        .expect("a configuration");
+        let output = std::process::Command::new(client())
+            .arg("-G")
+            .arg("-F")
+            .arg(&config)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("the computer's ssh runs");
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter(|line| line.starts_with("controlmaster ") || line.starts_with("controlpath "))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn a_tunnel_takes_no_part_in_a_master_the_person_s_configuration_opens() {
+        assert_eq!(
+            used(&tunnel_args("127.0.0.1:7400:10.0.0.1:7400", "host")),
+            ["controlmaster false"],
+            "no master is opened or used, and no path to one is known"
+        );
+    }
+
+    #[test]
+    fn every_other_call_shares_the_installer_s_own_master_or_none() {
+        let mut args = SSH_BASE_ARGS.to_vec();
+        args.extend(["--", "host"]);
+        let used = used(&args);
+        #[cfg(unix)]
+        assert!(
+            used.iter().any(|line| line == "controlmaster auto")
+                && used
+                    .iter()
+                    .any(|line| line.starts_with("controlpath /tmp/virtax-ssh-")),
+            "the installer's own master, never the person's: {used:?}"
+        );
+        #[cfg(windows)]
+        assert_eq!(used, ["controlmaster false"], "Windows' ssh shares none");
+    }
 }
