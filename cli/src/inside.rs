@@ -10,6 +10,8 @@ use virtax_client::Link;
 use virtax_client::api::inside as api;
 use virtax_client::api::inside::inside_client::InsideClient;
 
+use virtax_program::LARGEST_CALL_INPUT;
+
 use crate::Ran;
 use crate::completion::{self, Thing};
 use crate::cx::Cx;
@@ -488,7 +490,8 @@ impl Tunnel {
     long_about = "Call an operation of a guest service the machine has\n\n\
                   All of standard input, read to its end, is one message, whatever its size: empty standard input, \
                   or none, is one empty message, so the operation is always called with exactly one, an operation \
-                  that takes several messages too. The cluster refuses a message over about 4 MiB whole, and none of it reaches the service.\n\n\
+                  that takes several messages too. Typed at a terminal, the input ends with Ctrl-D (on Windows, Ctrl-Z and then \
+                  Enter). A message may hold at most 4 MiB less 64 bytes: vx refuses more before it sends anything.\n\n\
                   Each message of the answer is written to standard output as its bytes, one after the other; with \
                   --json, each is a line of its own."
 )]
@@ -518,10 +521,19 @@ impl Call {
         };
         let mut interrupt = Interrupt::listen()?;
         // A thread of its own, which vx does not wait for when it is interrupted while a terminal is still being read.
+        // Read no further than one byte past what a call's message may hold: more is refused before any of it is sent.
         let (read, whole) = tokio::sync::oneshot::channel();
         std::thread::spawn(move || {
             let mut whole = Vec::new();
-            let _ = read.send(std::io::stdin().read_to_end(&mut whole).map(|_| whole));
+            let most = u64::try_from(LARGEST_CALL_INPUT)
+                .unwrap_or(u64::MAX)
+                .saturating_add(1);
+            let _ = read.send(
+                std::io::stdin()
+                    .take(most)
+                    .read_to_end(&mut whole)
+                    .map(|_| whole),
+            );
         });
         let message = tokio::select! {
             read = whole => read
@@ -529,6 +541,12 @@ impl Call {
                 .map_err(|error| Failure::unavailable(format!("standard input could not be read whole: {error}")))?,
             _ = interrupt.recv() => return Ok(INTERRUPTED),
         };
+        if message.len() > LARGEST_CALL_INPUT {
+            return Err(Failure::invalid(format!(
+                "standard input is more than {LARGEST_CALL_INPUT} bytes (4 MiB less 64), the most one call's message may hold: nothing was sent"
+            ))
+            .detail("most", LARGEST_CALL_INPUT));
+        }
         let (sender, receiver) = mpsc::channel(2);
         sender.send(start).await.map_err(|_| lost())?;
         sender.send(said(message)).await.map_err(|_| lost())?;
