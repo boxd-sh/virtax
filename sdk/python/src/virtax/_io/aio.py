@@ -21,6 +21,11 @@ try:
 except ImportError:  # A grpcio that keeps it elsewhere: its calls are sent to through public names alone.
     cygrpc = None
 
+# What a send the API no longer takes fails with, as this grpcio has it: none when it has not.
+_REFUSED_SEND: tuple[type[BaseException], ...] = tuple(
+    found for found in (getattr(cygrpc, "InternalError", None),) if isinstance(found, type)
+)
+
 Request = TypeVar("Request")
 Answer = TypeVar("Answer")
 
@@ -161,8 +166,7 @@ def sent_to_itself(call: object) -> bool:
         and callable(getattr(metadata_sent, "wait", None))
         and callable(getattr(call, "_request_serializer", None))
         and isinstance(getattr(call, "_done_writing_flag", None), bool)
-        and cygrpc is not None
-        and isinstance(getattr(cygrpc, "InternalError", None), type)
+        and bool(_REFUSED_SEND)
     )
 
 
@@ -221,7 +225,7 @@ class Duplex(Generic[Request, Answer]):
                 return
         try:
             await call._cython_call.send_serialized_message(call._request_serializer(request))
-        except cygrpc.InternalError:
+        except _REFUSED_SEND:
             return
         except asyncio.CancelledError:
             if not call.cancelled():

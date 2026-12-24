@@ -228,3 +228,24 @@ def test_through_public_names_alone_what_is_said_after_the_end_is_let_fall_and_w
                         assert rest in ([virtax.Exited(code=0)], [])
 
     asyncio.run(run())
+
+
+def test_a_grpcio_without_the_failure_a_refused_send_raises_is_sent_to_through_public_names(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from virtax._io import aio
+
+    monkeypatch.setattr(aio, "cygrpc", None)
+    monkeypatch.setattr(aio, "_REFUSED_SEND", ())
+
+    async def run() -> None:
+        channel = grpc.aio.insecure_channel("127.0.0.1:9")
+        call: Any = channel.stream_stream("/a.B/C")()
+        try:
+            assert not aio.sent_to_itself(call)
+        finally:
+            call.cancel()
+            await channel.close()
+
+    asyncio.run(run())
+    test_asyncio_what_is_said_to_a_command_that_is_over_is_let_fall()
