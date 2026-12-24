@@ -2075,7 +2075,7 @@ fn found_running(
         after: After::default(),
         library_checked: Arc::default(),
         ends: None,
-        told_begin: Arc::new(AtomicBool::new(true)),
+        told_begin: Arc::default(),
         replaced: Arc::default(),
     }
 }

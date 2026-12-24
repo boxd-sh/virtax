@@ -23,7 +23,7 @@ pub(super) fn begins_later(machine: &str) -> bool {
     BEGINS_LATER.lock().unwrap().contains(machine)
 }
 
-fn begin_later(machine: &str, later: bool) {
+pub(super) fn begin_later(machine: &str, later: bool) {
     let mut held = BEGINS_LATER.lock().unwrap();
     match later {
         true => held.insert(machine.to_owned()),
@@ -52,7 +52,7 @@ pub(super) fn asked(machine: &str, after: u64) {
         .push(after);
 }
 
-fn asks(machine: &str) -> Vec<u64> {
+pub(super) fn asks(machine: &str) -> Vec<u64> {
     ASKED
         .lock()
         .unwrap()
@@ -61,11 +61,11 @@ fn asks(machine: &str) -> Vec<u64> {
         .unwrap_or_default()
 }
 
-fn has(machine: &str, ends: Vec<init::End>) {
+pub(super) fn has(machine: &str, ends: Vec<init::End>) {
     ENDS.lock().unwrap().insert(machine.to_owned(), ends);
 }
 
-fn end(number: u64, code: i32, goes_off: bool) -> init::End {
+pub(super) fn end(number: u64, code: i32, goes_off: bool) -> init::End {
     init::End {
         number,
         how: Some(init::end::How::Code(code)),
