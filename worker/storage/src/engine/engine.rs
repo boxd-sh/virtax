@@ -869,6 +869,26 @@ impl Engine {
             chain.frozen.push(live.clone());
             chain.live = Some(fresh);
         }
+        // A disk this storage server had open goes on at the layer it was
+        // writing when it stopped. A capture, or a copy, accepted while it
+        // was away froze that layer in the record and named the next: each
+        // such step is taken here only as it is ordered, while the machine is
+        // held still, so what was written up to its hold is in the layer it
+        // freezes, and no layer the record names is left unmade.
+        let opened_here_before = record.open.as_ref() == Some(&self.shared.pools.node)
+            && record.left.is_none()
+            && !made_here;
+        if opened_here_before && let Some(at) = self.was_writing(&chain, &segments)? {
+            let named: Vec<LayerName> = chain.frozen[at + 1..]
+                .iter()
+                .chain(chain.live.iter())
+                .cloned()
+                .collect();
+            let writing = chain.frozen[at].clone();
+            tracing::warn!(%volume, layer = %writing, steps = ?named, "this storage server was writing a layer the cluster's record has frozen since: it goes on with it, and takes each step the record names as it is ordered");
+            chain.frozen.truncate(at);
+            chain.live = Some(writing);
+        }
         let mut frozen = Vec::with_capacity(chain.frozen.len());
         for together in chain.frozen.chunks(READ_AHEAD) {
             let mut read = self.read_ahead_of_opening(together, &segments);
@@ -2384,6 +2404,44 @@ impl Engine {
         self.remember(&layer);
         self.start_pushing(&layer);
         Ok(layer)
+    }
+
+    /// Which of `chain`'s frozen layers this storage server was writing as
+    /// the volume's live layer when it stopped, when the record has frozen it
+    /// since: the last layer of the chain that this worker keeps a log of
+    /// its own of, if that one is a frozen layer of the record and is not
+    /// whole in the pool. A layer after it was only named: nothing was ever
+    /// written to it. Only this worker's own disk says which: a layer another
+    /// worker wrote is never gone on with here, and the pool is asked only of
+    /// a layer it wrote.
+    fn was_writing(
+        &self,
+        chain: &super::cluster::Chain,
+        segments: &[Segment],
+    ) -> Result<Option<usize>, EngineError> {
+        let root = &self.shared.layers_root;
+        if let Some(live) = &chain.live
+            && LayerStore::exists(root, live.as_str())
+        {
+            return Ok(None);
+        }
+        for (at, name) in chain.frozen.iter().enumerate().rev() {
+            match LayerStore::own_log(root, name.as_str()) {
+                None => continue,
+                Some(false) => return Ok(None),
+                Some(true) => {
+                    let any = AnyLayer::Disk(name.clone());
+                    let found = self.shared.find_all(&any, segments)?;
+                    // Not whole, and nothing of its log in the pool written by
+                    // another worker: a copy that came back after a give-up
+                    // (a removal a power loss undid) is not gone on with.
+                    let here = self.shared.pools.node.as_str();
+                    let ours = found.log_writers.values().all(|by| by.as_str() == here);
+                    return Ok((found.map.is_empty() && ours).then_some(at));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Whether layer `name`, which the volume's record has live, is whole in

@@ -5105,6 +5105,9 @@ mod bound;
 
 #[path = "engine/reused.rs"]
 mod reused;
+
+#[path = "engine/restarted.rs"]
+mod restarted;
 struct CrashingAtFrozen {
     inner: Arc<View>,
     armed: Arc<AtomicBool>,

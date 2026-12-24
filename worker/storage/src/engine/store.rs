@@ -510,7 +510,18 @@ impl LayerStore {
         if cleared {
             fs::remove_dir_all(&dir).map_err(io(format!("clearing {}", dir.display())))?;
         }
+        let made = !dir.exists();
         fs::create_dir_all(&dir).map_err(io(format!("creating {}", dir.display())))?;
+        // A layer this worker begins (a freeze's new live layer) is here for
+        // good before anyone is told of it: a storage server that starts
+        // again knows the layer it was writing by the last of the record's
+        // layers it has, and a frozen layer whose successor a power loss took
+        // would be written again.
+        if made && record == Record::Synced {
+            fs::File::open(root)
+                .and_then(|parent| parent.sync_all())
+                .map_err(io(format!("syncing {}", root.display())))?;
+        }
         if cleared && record == Record::Cache {
             fs::File::open(root)
                 .and_then(|parent| parent.sync_all())
@@ -555,6 +566,15 @@ impl LayerStore {
 
     pub fn exists(root: &Path, name: &str) -> bool {
         root.join(escaped(name)).join("layer").exists()
+    }
+
+    /// Whether this worker's copy of layer `name` holds a log of its own,
+    /// written here, as a live layer's copy does: None when it keeps no copy
+    /// of it, false when its copy only keeps chunks of a whole layer.
+    pub fn own_log(root: &Path, name: &str) -> Option<bool> {
+        let record = fs::read(root.join(escaped(name)).join("layer")).ok()?;
+        let state = LayerState::decode(&record).ok()?;
+        Some(state.local_from != u64::MAX)
     }
 
     pub fn dir(&self) -> &Path {
