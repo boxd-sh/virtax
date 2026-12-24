@@ -2,6 +2,7 @@
 //! rules before the tenth have it: each capture freezes every disk, so the
 //! idle disk's chain grows by a layer that holds nothing each time.
 
+use super::overtaken::eventually;
 use super::*;
 
 /// Makes `machine`, running on its root disk with a second disk `data` that
@@ -615,11 +616,17 @@ fn the_top_a_hold_names_where_its_storage_server_says_none_is_its_last_taken_ste
 /// unwritten) and that this hold freezes without asking (its view behind the
 /// storage server) is not taken as kept again by that old answer. The hold
 /// waits until this freeze is answered, and the point's top for the disk is
-/// the layer this hold froze.
+/// the layer this hold froze. The storage server's silence is given long
+/// enough that the hold never gives up while its freeze is held back: one
+/// hold, one freeze, whatever the host's load.
 #[tokio::test]
 async fn from_the_tenth_rules_a_hold_waits_for_its_own_freeze_whatever_an_earlier_hold_was_answered()
  {
-    let bench = Bench::new().await;
+    let bench = Bench::with_silences(crate::work::Silences {
+        any: Duration::from_secs(60),
+        saving: Duration::from_secs(60),
+    })
+    .await;
     bench.local.at_the_tenth_rules();
     let machine = "m-own";
     create_with_idle_disk(&bench, machine, "10.64.0.13").await;
@@ -658,19 +665,39 @@ async fn from_the_tenth_rules_a_hold_waits_for_its_own_freeze_whatever_an_earlie
         },
     )
     .await;
+    let own_freeze = || {
+        !bench
+            .shared
+            .parts
+            .link
+            .heard
+            .unanswered(&|order| {
+                matches!(order, crate::link::Order::Freeze { volume, if_written: false, .. } if *volume == data)
+            })
+            .is_empty()
+    };
+    eventually(
+        "the hold orders its own freeze of the idle disk",
+        own_freeze,
+    )
+    .await;
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(
-        bench.local.record().points[&PointId::from("p-own-1")]
-            .taken
-            .is_none(),
+        own_freeze()
+            && bench.local.record().points[&PointId::from("p-own-1")]
+                .taken
+                .is_none(),
         "the hold waits for its own freeze, not an earlier hold's answer"
     );
     bench.here.lock().unwrap().freezing_slowly_unasked = false;
     want(
         &bench.local,
-        until(Awaited::Ready {
-            point: "p-own-1".into(),
-        }),
+        Want::Wait {
+            on: Awaited::Ready {
+                point: "p-own-1".into(),
+            },
+            seconds: 60,
+        },
     )
     .await;
     bench.local.caught_up();

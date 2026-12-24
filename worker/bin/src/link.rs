@@ -438,6 +438,11 @@ pub struct Saving {
 pub struct Heard {
     pub failed: Vec<(Order, String)>,
     pub warm: BTreeSet<VolumeName>,
+    /// The volumes whose layer the storage server writes to it has said on
+    /// this conversation, with the volume warm or frozen: a storage server
+    /// started again says it anew, and what an earlier one said is not taken
+    /// for its word.
+    pub said_here: BTreeSet<VolumeName>,
     pub dropped: BTreeSet<VolumeName>,
     /// The volumes let go as they are, each as the storage server left it.
     pub released: BTreeMap<VolumeName, crate::state::Released>,
@@ -556,18 +561,21 @@ impl Store {
 }
 
 impl Heard {
-    /// Whether the storage server has said, on this link or an earlier one of
-    /// this worker's program, which layer it writes `volume`'s writes to: the
-    /// layer of its last freeze, or the one it named with the volume warm, or
-    /// that it has the volume warm and names no layer (a build before, which
-    /// does not say). A release and a resume take the volume out of `warm`
-    /// but leave what it writes known. After the storage server starts again
-    /// this may be the earlier link's word until the volume is told warm
-    /// again; that does no harm, since it opens the same live layer again.
+    /// Whether the storage server has said, on this conversation, which
+    /// layer it writes `volume`'s writes to: the layer of its last freeze, or
+    /// the one it named with the volume warm, or that it has the volume warm
+    /// and names no layer (a build before, which does not say). A release and
+    /// a resume take the volume out of `warm` but leave what it writes known.
+    /// After the storage server starts again, nothing an earlier conversation
+    /// said is its word: a storage server need not open a volume again at
+    /// the layer it wrote before, and stepping from that layer would step
+    /// over one the record names. It is known again once the volume is told
+    /// warm, or frozen, on the new conversation.
     pub fn says_what_it_writes(&self, volume: &VolumeName) -> bool {
-        self.frozen.contains_key(volume)
-            || self.lives.contains_key(volume)
-            || self.warm.contains(volume)
+        self.said_here.contains(volume)
+            && (self.frozen.contains_key(volume)
+                || self.lives.contains_key(volume)
+                || self.warm.contains(volume))
     }
 
     /// Forgets what the storage server said on the link before: a new
@@ -583,6 +591,7 @@ impl Heard {
     }
 
     fn forget_what_the_link_said(&mut self) {
+        self.said_here.clear();
         self.unwritten.clear();
         self.sized = false;
         self.held.clear();
@@ -1634,6 +1643,7 @@ async fn hear<C: Cluster>(
                                     .insert(volume.clone(), LayerName::from(warm.live));
                             }
                         }
+                        heard.said_here.insert(volume.clone());
                         heard.warm.insert(volume);
                     });
                 }
@@ -1950,6 +1960,7 @@ async fn hear<C: Cluster>(
                         },
                     );
                     heard.change(|heard| {
+                        heard.said_here.insert(volume.clone());
                         match top {
                             Some(top) => heard.tops.insert(volume.clone(), top),
                             None => heard.tops.remove(&volume),
