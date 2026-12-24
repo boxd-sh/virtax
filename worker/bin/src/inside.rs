@@ -15,6 +15,10 @@ use crate::waiting;
 
 const BEGIN: &str = "/virtax.init.Init/Begin";
 const STOP: &str = "/virtax.init.Init/Stop";
+const ENDED: &str = "/virtax.init.Init/Ended";
+/// How long an ask of how the command ended may take: init answers with no
+/// end after half a minute, so a little more than that.
+pub(crate) const ENDED_PATIENCE: Duration = Duration::from_secs(40);
 const PATIENCE: Duration = Duration::from_secs(120);
 const STOPPING: Duration = Duration::from_secs(15);
 const FIRST_PAUSE: Duration = Duration::from_millis(50);
@@ -177,6 +181,30 @@ async fn called(
         format!("init answered something that is no {answer}")
     })
     .await
+}
+
+/// Asks init how the machine's command last ended, once it has ended since
+/// end `after`: the end, or none when none came within init's half minute.
+pub async fn ended(socket: &std::path::Path, after: u64) -> anyhow::Result<Option<init::End>> {
+    let request = init::EndedRequest { after }.encode_to_vec();
+    let bytes = tokio::time::timeout(
+        ENDED_PATIENCE,
+        called(socket, ENDED, "EndedAnswer", request),
+    )
+    .await
+    .context("init did not answer how the command ended in time")??;
+    Ok(init::EndedAnswer::decode(bytes.as_slice())
+        .context("init answered something that is no EndedAnswer")?
+        .end)
+}
+
+/// Whether init does not know the question at all, as an init of a build
+/// before it answers.
+pub fn unknown_to_init(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<tonic::Status>())
+        .is_some_and(|status| status.code() == tonic::Code::Unimplemented)
 }
 
 async fn once(socket: &std::path::Path, begin: &[u8]) -> anyhow::Result<init::BeginAnswer> {

@@ -849,6 +849,23 @@ impl Cluster for Local {
             tracing::warn!(?change, %why, "the cluster turned a change down");
             return;
         }
+        // As the record has it from the tenth rules: an end told once its
+        // machine is wanted stopped ends by that stop, or ended before, and is
+        // not kept.
+        if let Change::Ended { machine, .. } = &change
+            && self.rules() >= 10
+            && self
+                .state()
+                .machines
+                .get(machine)
+                .is_some_and(|found| found.wanted == crate::state::Phase::Stopped)
+        {
+            tracing::info!(
+                ?change,
+                "a command that ends once its machine is wanted stopped ends by that stop, or ended before: the machine's own end is not recorded again"
+            );
+            return;
+        }
         match self.change(|state| state.apply(&change)) {
             Ok(Ok(())) => tracing::info!(?change, "registered"),
             Ok(Err(refused)) => {

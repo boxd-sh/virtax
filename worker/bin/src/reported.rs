@@ -115,6 +115,13 @@ pub fn reporting(change: &Change) -> Reporting {
                 .map(|layer| layer.0.clone())
                 .unwrap_or_default(),
         }),
+        Change::Ended { machine, how } => R::Ended(cluster::Ended {
+            machine: machine.0.clone(),
+            how: Some(match how {
+                crate::state::Ended::Code(code) => cluster::ended::How::Code(*code),
+                crate::state::Ended::Signal(signal) => cluster::ended::How::Signal(signal.clone()),
+            }),
+        }),
         Change::HoldsNothing { layer } => R::HoldsNothing(layer.0.clone()),
         Change::DiskFailed { disk, why } => R::Failed(cluster::reported::Failed {
             failed: disk.0.clone(),

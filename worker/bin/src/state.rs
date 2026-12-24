@@ -248,6 +248,10 @@ pub struct Machine {
     /// under way, when the move asked for a span of its own.
     #[serde(default)]
     pub held_still_at_most: Option<std::time::Duration>,
+    /// How the machine's command ended when the machine stopped with it, as
+    /// the cluster's record has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<Ended>,
     /// The worker the machine came from, while it is on its way between two
     /// workers: moved here, not yet run or paused on the worker it is on.
     #[serde(default)]
@@ -557,8 +561,23 @@ pub struct Switch {
     pub volumes: Vec<Released>,
 }
 
+/// How a machine's command ended: its exit code, or the signal that ended it
+/// by name, without SIG.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Ended {
+    Code(i32),
+    Signal(String),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Change {
+    /// A machine's command ended and the machine goes off after it, as its
+    /// init says: the cluster keeps how, and wants the machine stopped.
+    Ended {
+        machine: MachineId,
+        how: Ended,
+    },
     Transition {
         machine: MachineId,
         to: Phase,
@@ -1438,6 +1457,15 @@ impl State {
     fn applied(&mut self, change: &Change) -> Result<(), Refused> {
         match change {
             Change::Transition { machine, to, on } => self.transition(machine, *to, on),
+            Change::Ended { machine, how } => {
+                let found = self
+                    .machines
+                    .get_mut(machine)
+                    .ok_or_else(|| Refused::NoSuchMachine(machine.clone()))?;
+                found.ended = Some(how.clone());
+                found.wanted = Phase::Stopped;
+                Ok(())
+            }
             Change::Taken { point, taken, .. } => self.taken(point, taken),
             Change::Kept { point, .. }
             | Change::Whole {
@@ -2318,6 +2346,7 @@ mod tests {
             moving: None,
             gently: None,
             held_still_at_most: None,
+            ended: None,
             arriving: None,
             begin: None,
         }
