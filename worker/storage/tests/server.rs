@@ -671,6 +671,7 @@ async fn a_freeze_is_told_frozen_and_what_was_told_is_told_again_on_a_new_link()
     let frozen = told::Told::Frozen(virtax_storage::TellFrozen {
         volume: "disk-c".to_owned(),
         live: "disk-c-live-2".to_owned(),
+        top: "disk-c-live".to_owned(),
     });
     assert_eq!(worker.told().await, frozen);
     drop(worker);
@@ -1973,8 +1974,16 @@ async fn a_layer_whose_forget_is_refused_as_in_use_is_told_whole_again() {
     worker.order(ordered::Order::Forget(virtax_storage::OrderForget {
         layers: vec![frozen.clone()],
     }));
-    let told::Told::Failed(failed) = worker.told().await else {
-        panic!("a layer of a volume served here is refused");
+    // The frozen layer holds nothing, and is told so as it is made whole:
+    // that may come before the refusal.
+    let answer = loop {
+        match worker.told().await {
+            told::Told::Empty(_) => {}
+            answer => break answer,
+        }
+    };
+    let told::Told::Failed(failed) = answer else {
+        panic!("a layer of a volume served here is refused: {answer:?}");
     };
     assert!(failed.why.contains("served here"), "{}", failed.why);
     let _ = worker.local().await;

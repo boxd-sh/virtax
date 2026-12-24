@@ -156,7 +156,7 @@ impl Cluster for Control {
         {
             let mut state = self.record.state.lock().expect("record");
             match &told {
-                Told::Frozen { volume, live } => {
+                Told::Frozen { volume, live, .. } => {
                     if let Some(found) = state.volumes.get_mut(volume)
                         && let Some(top) = found.chain.live.clone()
                         && top != *live

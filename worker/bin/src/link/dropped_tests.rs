@@ -22,6 +22,7 @@ async fn a_volume_told_dropped_is_no_longer_frozen_as_this_worker_heard_it() {
         told(wire::told::Told::Frozen(wire::TellFrozen {
             volume: "dsk_a".into(),
             live: "dsk_a.2".into(),
+            top: "dsk_a.1".into(),
         })),
     )
     .await;
@@ -66,6 +67,7 @@ async fn a_warm_that_names_its_live_layer_wins_over_an_older_freeze() {
         told(wire::told::Told::Frozen(wire::TellFrozen {
             volume: "dsk_a".into(),
             live: "dsk_a.2".into(),
+            top: "dsk_a.1".into(),
         })),
     )
     .await;
@@ -418,13 +420,15 @@ async fn a_layer_said_to_hold_nothing_before_the_raise_is_relayed_after_it() {
         .unwrap(),
     );
     let (volume, empty) = (VolumeName::from("dsk_a"), LayerName::from("dsk_a-empty"));
+    let image = LayerName::from("dsk_a-image");
     cluster
         .change(|state| {
+            state.images.insert(image.clone());
             state.volumes.insert(
                 volume.clone(),
                 crate::state::Volume {
                     size: 64 << 20,
-                    frozen: vec![empty.clone()],
+                    frozen: vec![image.clone(), empty.clone()],
                     live: Some(LayerName::from("dsk_a-live")),
                     open: None,
                     held: None,
@@ -441,21 +445,38 @@ async fn a_layer_said_to_hold_nothing_before_the_raise_is_relayed_after_it() {
         cluster.as_ref(),
         &link.heard,
         told(wire::told::Told::Empty(wire::TellEmpty {
-            layers: vec![empty.0.clone()],
+            layers: vec![image.0.clone(), empty.0.clone()],
         })),
     )
     .await;
     link.heard.relay_said_empty(cluster.as_ref());
     assert_eq!(
         chain(),
-        vec![empty.clone()],
+        vec![image.clone(), empty.clone()],
         "below the tenth rules nothing is taken out"
     );
     cluster.at_the_tenth_rules();
+    let proposed = || {
+        cluster
+            .registered()
+            .iter()
+            .filter(|change| matches!(change, Change::HoldsNothing { .. }))
+            .count()
+    };
     link.heard.relay_said_empty(cluster.as_ref());
-    assert!(
-        chain().is_empty(),
-        "raised, the layer said before is taken out of the chain: {:?}",
-        chain()
+    assert_eq!(
+        chain(),
+        vec![image.clone()],
+        "raised, the layer said before is taken out of the chain, an image's kept"
+    );
+    let once = proposed();
+    assert_eq!(once, 2, "each layer said before the raise is relayed");
+    for _ in 0..5 {
+        link.heard.relay_said_empty(cluster.as_ref());
+    }
+    assert_eq!(
+        proposed(),
+        once,
+        "the image's layer, still in a chain, is not proposed again at every pass"
     );
 }

@@ -2017,6 +2017,11 @@ struct Here {
     /// A storage server of a build before rules 10: it does not read a
     /// freeze's if_written, and freezes whatever was written.
     freezes_whatever: bool,
+    /// Says no top in its answers to a freeze, as a build before the tenth
+    /// rules' does not.
+    says_no_top: bool,
+    /// Each volume's top frozen layer here, as its freezes here made it.
+    tops: BTreeMap<String, String>,
     /// The Unchain orders come: volume, and the layers named.
     unchained: Vec<(String, Vec<String>)>,
     /// Says it takes LetGo.
@@ -2563,9 +2568,26 @@ impl FakeStorage {
                             .map(|live| live.0)
                     })
                     .unwrap_or_default();
+                let top = self
+                    .here
+                    .lock()
+                    .unwrap()
+                    .tops
+                    .get(&freeze.volume)
+                    .cloned()
+                    .or_else(|| {
+                        self.cluster
+                            .record()
+                            .volumes
+                            .get(&VolumeName::from(freeze.volume.as_str()))
+                            .and_then(|volume| volume.frozen.last().cloned())
+                            .map(|top| top.0)
+                    })
+                    .unwrap_or_default();
                 vec![told(wire::told::Told::Unwritten(wire::TellUnwritten {
                     volume: freeze.volume,
                     live,
+                    top,
                 }))]
             }
             O::Freeze(freeze) => {
@@ -2586,9 +2608,21 @@ impl FakeStorage {
                             .get(&VolumeName::from(freeze.volume.as_str()))
                             .and_then(|volume| volume.live.clone())
                     });
+                if let Some(old) = &old {
+                    self.here
+                        .lock()
+                        .unwrap()
+                        .tops
+                        .insert(freeze.volume.clone(), old.0.clone());
+                }
                 let mut said = vec![told(wire::told::Told::Frozen(wire::TellFrozen {
                     volume: freeze.volume,
                     live: freeze.live,
+                    top: old
+                        .as_ref()
+                        .filter(|_| !self.here.lock().unwrap().says_no_top)
+                        .map(|old| old.0.clone())
+                        .unwrap_or_default(),
                 }))];
                 said.extend(old.map(|layer| whole(wire::any_layer::Kind::Disk(layer.0))));
                 said

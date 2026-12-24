@@ -1495,6 +1495,7 @@ fn a_volume_resumed_here_and_dropped_unwritten_is_frozen_and_sealed() {
             Told::Frozen {
                 volume: frozen,
                 live,
+                ..
             } if *frozen == volume => Some(live.clone()),
             _ => None,
         })
@@ -1863,6 +1864,7 @@ fn a_disk_let_go_unfrozen_is_made_whole_by_a_start_and_a_stop() {
             Told::Frozen {
                 volume: frozen,
                 live,
+                ..
             } if *frozen == volume => Some(live.clone()),
             _ => None,
         })
