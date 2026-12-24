@@ -2130,3 +2130,82 @@ async fn two_points_waiting(place: u8, first_point: &str, second_point: &str) {
     bench.holds_through(second_point, second).await;
     bench.down().await;
 }
+
+/// Nothing but a point's own hold freezes the layer it names as a disk's
+/// top: two captures waiting on one machine, the first refused at its hold
+/// (its disk left as it was) and the second let through in the same pass,
+/// are held still for in turn: the second never freezes the first's top
+/// before the first's own hold. Each point's disk holds what the disk held
+/// when its machine was held still for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_point_refused_at_its_hold_has_its_top_frozen_by_its_own_hold_and_no_later_one() {
+    let bench = Bench::up(9, None).await;
+    let (machine, disk) = ("mch-turn", "dsk-mch-turn");
+    bench.machine(machine, "worker-0").await;
+    let writing = Writing::start(machine, disk, &bench.serves());
+    bench.ok("the first writes", writing.until_written(LEG / 4).await);
+    let memories = &bench.sides[0].memories;
+    memories
+        .refusing_freezes
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    bench.capture(machine, "pnt-turn-a").await;
+    bench.until_capture_waits(machine).await;
+    bench.capture(machine, "pnt-turn-b").await;
+    let real = Arc::clone(&bench.sides[0].real);
+    let seen = tokio::time::timeout(PATIENCE, async {
+        while !real
+            .state()
+            .points
+            .contains_key(&PointId::from("pnt-turn-b"))
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    if seen.is_err() {
+        bench.fail("worker-0's view does not have the second capture");
+    }
+    let before_the_first = writing.answered() - u64::from(guest::DEPTH) - 1;
+    // The next pass's two holds: the first refused, the second let through.
+    memories.next_freezes.lock().unwrap().extend([false, true]);
+    let drained = tokio::time::timeout(PATIENCE, async {
+        while !memories.next_freezes.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    if drained.is_err() {
+        bench.fail("the two holds are not tried");
+    }
+    bench.ok(
+        "the writes before the second point's own hold",
+        writing.until_written(LEG / 4).await,
+    );
+    let before_the_second = writing.answered() - u64::from(guest::DEPTH) - 1;
+    memories
+        .refusing_freezes
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    bench.until_ready("pnt-turn-a").await;
+    bench.until_ready("pnt-turn-b").await;
+    let _ = writing.end();
+    let taken: Vec<String> = bench
+        .journal
+        .shown()
+        .into_iter()
+        .filter(|shown| shown.contains("Taken("))
+        .filter_map(|shown| {
+            ["pnt-turn-a", "pnt-turn-b"]
+                .into_iter()
+                .find(|point| shown.contains(&format!("\"{point}\"")))
+                .map(String::from)
+        })
+        .collect();
+    if taken.first().map(String::as_str) != Some("pnt-turn-a") {
+        bench.fail(&format!(
+            "the point asked first is held still for first: taken in the order {taken:?}"
+        ));
+    }
+    bench.holds_through("pnt-turn-a", before_the_first).await;
+    bench.holds_through("pnt-turn-b", before_the_second).await;
+    bench.down().await;
+}

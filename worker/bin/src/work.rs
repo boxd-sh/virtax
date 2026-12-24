@@ -7358,7 +7358,21 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         }
                         Err(error) => {
                             tracing::error!(%point, "{error:#}");
-                            failures.push((point, Unthrough::Failed(format!("{error:#}"))));
+                            // The points asked after it are not held still
+                            // before it: nothing but a point's own hold
+                            // freezes the layer it names as a disk's top.
+                            failures.extend(
+                                std::iter::once((
+                                    point.clone(),
+                                    Unthrough::Failed(format!("{error:#}")),
+                                ))
+                                .chain(
+                                    captures.by_ref().map(|(later, _)| {
+                                        (later, Unthrough::Behind(point.clone()))
+                                    }),
+                                ),
+                            );
+                            break;
                         }
                     }
                 }
@@ -9682,6 +9696,26 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 TOLD_WARM.as_secs()
             );
         }
+        // Nothing but a point's own hold freezes the layer it names as a
+        // disk's top: a capture whose disk is written to another waiting
+        // point's top is not held still now, as that point, asked before it,
+        // is held still for first.
+        if held_for == HeldFor::Point && *kept == Kept::ForCallers {
+            let others = waiting_tops_but(&self.parts.cluster.state(), Some(point));
+            let behind = lives.iter().any(|(volume, _)| {
+                let here = self.parts.link.heard.read(|heard| {
+                    heard
+                        .frozen
+                        .get(volume)
+                        .or_else(|| heard.lives.get(volume))
+                        .cloned()
+                });
+                matches!((others.get(volume), here), (Some(Some(tops)), Some(here)) if tops.contains(&here))
+            });
+            if behind {
+                return Err(anyhow::Error::new(HeldFirst));
+            }
+        }
         if self.still.is_none() {
             self.still = Some(self.shared.gate.hold(id)?);
         }
@@ -10499,7 +10533,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     ) -> anyhow::Result<Handed> {
         // Nothing but a point's own hold freezes the layer it names as a
         // disk's top: a capture waiting since the move began is taken first,
-        // here, and the move is called off for this round.
+        // here, and the move is called off for this round. A belt: the
+        // record refuses a capture while its machine moves (`settled`), and
+        // this worker's view is a prefix of the record.
         if let Some(waiting) = waiting_point(&self.parts.cluster.state(), id) {
             bail!("its capture as point {waiting} waits to be taken here, before it moves to {to}");
         }
@@ -11866,7 +11902,22 @@ enum Unthrough {
     Failed(String),
     /// It was not tried: the machine's vmm left this worker before it.
     NotTried,
+    /// It was not tried: this point, asked before it, did not go through.
+    Behind(PointId),
 }
+
+/// A capture not held still now: the layer its disk is written to is
+/// another waiting point's top, which that point's own hold freezes first.
+#[derive(Debug)]
+struct HeldFirst;
+
+impl std::fmt::Display for HeldFirst {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("not tried yet: a point of it asked before it is held still for first")
+    }
+}
+
+impl std::error::Error for HeldFirst {}
 
 impl std::fmt::Display for Unthrough {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -11875,6 +11926,10 @@ impl std::fmt::Display for Unthrough {
             Self::NotTried => {
                 f.write_str("not tried, as the machine does not run on this worker any more")
             }
+            Self::Behind(point) => write!(
+                f,
+                "not tried, as point {point}, asked before it, has not gone through"
+            ),
         }
     }
 }
