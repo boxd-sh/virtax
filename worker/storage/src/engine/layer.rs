@@ -4771,7 +4771,7 @@ fn finish(shared: &Arc<Shared>, layer: &Arc<Layer>) -> Result<(), EngineError> {
     layer.log().phase = Phase::Whole;
     // Made whole holding nothing: said so, for the record to take it out of
     // its chains (rules 10).
-    if extents.is_empty() {
+    if extents == 0 {
         shared.say_empty(&layer.name);
     }
     layer.changed.notify_all();
