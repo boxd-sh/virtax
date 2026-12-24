@@ -251,6 +251,34 @@ impl Lane {
 #[cfg(test)]
 mod lane_tests;
 
+/// Returns once no majority of the control nodes has answered this leader
+/// for as long as the others wait before they choose another one: then a
+/// change not yet put to them is refused, since they may have chosen
+/// another leader and nothing it waits for can come. Counted from `since`,
+/// when the change began to wait, while no majority has answered the leader
+/// at all (just after its election or a start). Never for a leader that is
+/// the only control node: it needs no other's answer.
+async fn unanswered(raft: &Raft, since: tokio::time::Instant) {
+    use openraft::Instant as _;
+    let metrics = raft.metrics();
+    loop {
+        let left = {
+            let now = metrics.borrow_watched();
+            let alone = now.membership_config.membership().voter_ids().count() < 2;
+            let answered = now
+                .last_quorum_acked
+                .as_ref()
+                .map_or_else(|| since.elapsed(), |answered| answered.elapsed());
+            (!alone).then(|| crate::heard::LEADER_LOST_AFTER.saturating_sub(answered))
+        };
+        match left {
+            Some(left) if left.is_zero() => return,
+            Some(left) => tokio::time::sleep(left).await,
+            None => tokio::time::sleep(crate::heard::LEADER_LOST_AFTER).await,
+        }
+    }
+}
+
 impl Proposer {
     pub(crate) fn new(
         from: NodeName,
@@ -402,8 +430,20 @@ impl Proposer {
         if let Some(raft) = &self.raft
             && raft.is_leader()
         {
-            Box::pin(self.founded(from, &change)).await?;
-            let _turn = self.lane.enter(&change).await;
+            let since = tokio::time::Instant::now();
+            let turn = async {
+                Box::pin(self.founded(from, &change)).await?;
+                Ok(self.lane.enter(&change).await)
+            };
+            let _turn = tokio::select! {
+                biased;
+                turn = turn => turn?,
+                () = unanswered(raft, since) => {
+                    tracing::warn!(from, "a change waiting to be put to the control nodes is refused: no majority of them has answered this leader for as long as they wait before choosing another");
+                    crate::raft::metrics::proposed("no_leader");
+                    return Err(NotProposed::NoLeader);
+                }
+            };
             let res = raft
                 .client_write(proposal)
                 .await
