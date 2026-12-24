@@ -715,6 +715,11 @@ impl Built {
         let host = arch::Host::new(&kvm)?;
         let shown = arch::shown_here(&kvm, room.cpus)?;
         let vm = Arc::new(kvm.create_vm().context("cannot create a virtual machine")?);
+        if !arch::aborts_to_vmm(&vm) && cfg!(target_arch = "aarch64") {
+            tracing::debug!(
+                "this host's KVM gives no aborts without a syndrome: cache maintenance on the assets ends the machine"
+            );
+        }
         let irqchip = arch::create(&vm, fittings.interrupt_controller, room.cpus)?;
         let early = match arch::PROCESSORS_FIRST {
             true => Some(processors(&vm, &irqchip, room.cpus)?),
@@ -736,12 +741,14 @@ impl Built {
         memory::register(&vm, &guest)?;
         steps.mark("memory");
         let routes = Arc::new(Routes::new(vm.clone(), irqchip.messages())?);
+        let mut readonly = Vec::new();
         let assets = match assets {
             Some(mapping) => {
                 let at = arch::assets(size, room);
                 let slot = u32::try_from(guest.iter().count())?;
                 let bytes = mapping.bytes();
                 let shown = memory::show_readonly(&vm, slot, mapping, at)?;
+                readonly.push(at..at + bytes);
                 Some((shown, virtio::pmem::Pmem::new(at, bytes)))
             }
             None => None,
@@ -886,6 +893,7 @@ impl Built {
             ports,
             memory: mmio,
             psci: arch::Psci::new(&vm, room.cpus, presence.clone())?,
+            readonly,
         });
 
         steps.mark("devices");
