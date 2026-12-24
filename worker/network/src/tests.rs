@@ -1744,6 +1744,22 @@ fn parse(frame: &[u8]) -> Option<Seen> {
     })
 }
 
+/// That a card whose queue was open before it was set up carries packets,
+/// as it does from the moment it is up: up, with its carrier (its queue),
+/// both set at once, and its queues started as it came up. Not its
+/// operational state, which the kernel's link-watch sets later for an event
+/// of a device that was down: once a second at most, a hundred devices a
+/// pass, for every namespace of the host, under the lock every test's
+/// netlink takes; under a whole binary of tests beside it, over a minute.
+fn up_with_its_queue(netlink: &mut Netlink, card: &TapName) {
+    let index = system::index(card.as_str()).expect("the card");
+    let flags = netlink.link(index).expect("the card's link").header.flags;
+    assert!(
+        flags.contains(LinkFlags::Up | LinkFlags::LowerUp),
+        "the card is up with its queue: {flags:?}"
+    );
+}
+
 fn carries(netlink: &mut Netlink, tap: &TapName) {
     use netlink_packet_route::link::State;
     let index = system::index(tap.as_str()).expect("the tap");
