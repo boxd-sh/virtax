@@ -211,6 +211,9 @@ impl Shared {
         // returns.
         let current = thread::current().id();
         let mut left = Vec::new();
+        // What is not joined now stays to be joined by a later stop, which
+        // never says it ended while it works on.
+        let mut unjoined = Vec::new();
         for thread in threads {
             if thread.thread().id() == current {
                 continue;
@@ -220,11 +223,15 @@ impl Shared {
             }
             if !thread.is_finished() {
                 left.push(thread.thread().name().unwrap_or("unnamed").to_owned());
+                unjoined.push(thread);
                 continue;
             }
             if thread.join().is_err() {
                 tracing::error!("an engine thread panicked");
             }
+        }
+        if let Ok(mut threads) = self.threads.lock() {
+            threads.extend(unjoined);
         }
         if !left.is_empty() {
             tracing::warn!(

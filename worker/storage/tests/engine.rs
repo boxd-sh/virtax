@@ -10854,3 +10854,39 @@ fn a_write_waiting_behind_the_bound_whose_session_ends_is_not_written() {
     drop(disk);
     let _ = engine.stop();
 }
+
+/// A stop that waits for less than a thread takes leaves it to a later one:
+/// a stop after it waits for that thread too, and says every thread ended
+/// only once it has, never while it still writes.
+#[test]
+fn a_stop_after_one_that_left_a_thread_waits_for_it_and_says_so_only_once_it_ended() {
+    let place = Place::small();
+    place
+        .record
+        .put("v", 8 * MIB, &[], Some("v-0"), Some("worker-0"));
+    let gated = Arc::new(WritesHeld::new(place.base()));
+    let engine = place.worker_on("worker-0", Arc::clone(&gated) as Arc<dyn PoolIo>);
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    let mut model = Model::new(8 * MIB);
+    scribble(&mut model, &disk, 81, 12);
+    disk.flush().expect("a flush");
+    drop(disk);
+    let since = Instant::now();
+    while gated.holds() == 0 {
+        assert!(
+            since.elapsed() < Duration::from_secs(30),
+            "the push waits on the pool"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !engine.stop_within(Duration::ZERO),
+        "the push waits on the pool: it has not ended"
+    );
+    assert!(
+        !engine.stop_within(Duration::from_millis(200)),
+        "a stop after it waits for the push too, which has not ended"
+    );
+    gated.fail();
+    assert!(engine.stop(), "the push ended once the pool answered");
+}
