@@ -41,6 +41,10 @@ pub enum Source {
     /// A disk of the machine is not open on this worker in the cluster's
     /// state: the machine cannot move until it is.
     Open,
+    /// A move of the machine waits until a capture of it, asked before, is
+    /// taken here: a point's disks are frozen only while its machine is held
+    /// still for it.
+    PointFirst,
     /// The machine moved and the worker it moved to has not run it yet: this
     /// worker keeps it held still, with all of it, until it does.
     Moved,
