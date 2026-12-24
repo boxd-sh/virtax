@@ -469,6 +469,45 @@ alone!(
     an_end_init_s_stop_brought_about_does_not_go_off,
     WhenItEnds::Stop
 );
+/// A person's stop asked while the machine is held for its worker is
+/// answered at once: the hold never keeps a stop waiting, and it ends.
+async fn a_stop_during_the_hold_is_answered_at_once(policy: WhenItEnds) {
+    let machine = Machine::booted(Handoff {
+        begun: Some(begun(policy)),
+        asked: true,
+        ..Handoff::default()
+    });
+    within("begin's first run", async {
+        let _serial = machine.serial.lock().await;
+        machine.run().await;
+    })
+    .await;
+    within("the end", async {
+        while machine.told.number() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!machine.state().stopping, "held for the worker");
+    let asked = Instant::now();
+    let answer = within("stop", machine.stop(1.0)).await;
+    assert!(answer.stopped);
+    assert!(
+        asked.elapsed() < Duration::from_secs(2),
+        "the stop waited on the hold: {:?}",
+        asked.elapsed()
+    );
+    tokio::time::sleep(HOLD).await;
+    assert!(!said_not_taken(&machine), "the hold ended with the stop");
+}
+
+alone!(
+    a_stop_asked_while_the_machine_is_held_is_answered_at_once,
+    inside_a_stop_during_the_hold_is_answered_at_once,
+    a_stop_during_the_hold_is_answered_at_once,
+    WhenItEnds::Stop
+);
 alone!(
     a_restarting_command_s_ends_are_counted_and_answered_and_not_held,
     inside_a_restarting_command_s_ends_are_answered_and_not_held,
