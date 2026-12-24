@@ -475,7 +475,7 @@ async fn a_machine_whose_guest_keeps_more_memory_than_asked_says_how_much_until_
         .values()
         .for_each(|(_, vmm)| vmm.0.lock().unwrap().keeps_memory = Some(192 * MIB));
     change_named(&trial.local, "m-kept", &|m| m.shape.memory = 128 * MIB);
-    let words = "its size cannot be changed yet: its guest keeps 192 MiB of the 128 asked";
+    let words = "its size cannot be changed yet: its guest keeps 192 MiB where 128 MiB were asked";
     tokio::time::timeout(Duration::from_secs(10), async {
         while crate::waiting::reason(&id, crate::waiting::Source::Resize).as_deref() != Some(words)
         {

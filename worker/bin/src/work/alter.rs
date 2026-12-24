@@ -620,7 +620,7 @@ enum Plug<'a> {
 fn kept(has: u64, asked: u64) -> Option<String> {
     (has > asked).then(|| {
         format!(
-            "its size cannot be changed yet: its guest keeps {} MiB of the {} asked",
+            "its size cannot be changed yet: its guest keeps {} MiB where {} MiB were asked",
             has >> 20,
             asked >> 20
         )
