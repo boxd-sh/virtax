@@ -19,8 +19,13 @@ pub fn sync_fails(_path: &std::path::Path) -> bool {
     false
 }
 
+/// Waits as a slow disk does before a sync of `path` answers: only where a
+/// test asks it.
+#[cfg(not(feature = "testing"))]
+pub fn sync_waits(_path: &std::path::Path) {}
+
 #[cfg(feature = "testing")]
-pub use model::{PowerLoss, fail_syncs, sync_fails, synced, watch};
+pub use model::{PowerLoss, fail_syncs, slow_syncs, sync_fails, sync_waits, synced, watch};
 
 #[cfg(feature = "testing")]
 mod model {
@@ -34,6 +39,8 @@ mod model {
         safe: HashMap<PathBuf, Vec<u8>>,
         /// Where syncs fail, for now.
         failing: Vec<PathBuf>,
+        /// Where syncs take this long before they answer, for now.
+        slow: Vec<(PathBuf, std::time::Duration)>,
         /// Files a sync of failed: as the kernel marks the pages of a failed
         /// writeback clean, a later sync answers well and makes nothing of
         /// them safe, so none of the file is counted safe again.
@@ -62,6 +69,30 @@ mod model {
         watched.failing.retain(|under| under != root);
         if failing {
             watched.failing.push(root.to_path_buf());
+        }
+    }
+
+    /// Syncs of files under `root` take `slow` before they answer from now
+    /// on, or no time with zero.
+    pub fn slow_syncs(root: &Path, slow: std::time::Duration) {
+        let mut watched = watched();
+        let watched = watched.get_or_insert_with(Watched::default);
+        watched.slow.retain(|(under, _)| under != root);
+        if !slow.is_zero() {
+            watched.slow.push((root.to_path_buf(), slow));
+        }
+    }
+
+    pub fn sync_waits(path: &Path) {
+        let slow = watched().as_ref().and_then(|watched| {
+            watched
+                .slow
+                .iter()
+                .find(|(root, _)| path.starts_with(root))
+                .map(|(_, slow)| *slow)
+        });
+        if let Some(slow) = slow {
+            std::thread::sleep(slow);
         }
     }
 

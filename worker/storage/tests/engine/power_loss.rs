@@ -3,7 +3,7 @@
 //! `virtax_storage::durable`). The pool loses nothing.
 
 use super::*;
-use virtax_storage::durable::{PowerLoss, fail_syncs, watch};
+use virtax_storage::durable::{PowerLoss, fail_syncs, slow_syncs, watch};
 
 const SIZE: u64 = 32 * MIB;
 
@@ -31,6 +31,31 @@ fn comes_back(loss: PowerLoss) -> usize {
     match std::env::var_os("VIRTAX_TEST_NO_POWER_LOSS") {
         Some(_) => 1,
         None => loss.come_back().expect("the worker's disk comes back"),
+    }
+}
+
+/// What a power loss can take of a whole layer's copy that an older build
+/// left: its own log past the newest checkpoint, which synced what lies
+/// before it. Each of the copy's segment files is zeroed from there on.
+fn taken_past(copy: &std::path::Path, checkpoint: u64, segment: u64) {
+    for entry in std::fs::read_dir(copy).expect("the copy") {
+        let entry = entry.expect("an entry");
+        let Ok(ordinal) = entry.file_name().to_string_lossy().parse::<u64>() else {
+            continue;
+        };
+        let from = checkpoint.max(ordinal * segment) - ordinal * segment;
+        if from < segment {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(entry.path())
+                .expect("a segment");
+            std::os::unix::fs::FileExt::write_all_at(
+                &file,
+                &vec![0; (segment - from) as usize],
+                from,
+            )
+            .expect("taken past the checkpoint");
+        }
     }
 }
 
@@ -106,7 +131,7 @@ fn a_layer_whole_in_the_pool_reads_as_written_on_its_writer_after_a_power_loss()
 /// Writes to a live layer, all of them in the pool, with too little log for
 /// a checkpoint, as a machine that flushed a line a second: the worker's own
 /// copy of them is not made safe yet.
-fn written_and_pushed(place: &Place, engine: &Engine, model: &mut Model) {
+fn written_and_pushed(place: &Place, engine: &Engine, model: &mut Model) -> u64 {
     let disk = engine.warm(&VolumeName::from("v")).expect("warm");
     scribble(model, &disk, 41, 12);
     disk.flush().expect("a flush");
@@ -117,6 +142,7 @@ fn written_and_pushed(place: &Place, engine: &Engine, model: &mut Model) {
         "all of the log is in the pool: {now:?}"
     );
     let _ = place;
+    now.end
 }
 
 /// Claim 2 of the issue: a live layer whose writes are in the pool is
@@ -130,7 +156,7 @@ fn a_live_layer_is_carried_on_with_what_the_pool_has_after_a_power_loss() {
         .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
     let engine = place.worker("worker-0");
     let mut model = Model::new(SIZE);
-    written_and_pushed(&place, &engine, &mut model);
+    let end = written_and_pushed(&place, &engine, &mut model);
     assert!(
         power_lost(&root, engine) > 0,
         "the power loss took something"
@@ -138,6 +164,14 @@ fn a_live_layer_is_carried_on_with_what_the_pool_has_after_a_power_loss() {
     let engine = place.worker("worker-0");
     let disk = engine.warm(&VolumeName::from("v")).expect("warm");
     assert_eq!(differing(&model, &disk), 0, "the disk reads as written");
+    // The layer's log ends no shorter than it did, though the copy was cut
+    // below it: a freeze that asks whether the layer was written finds what
+    // the pool has.
+    assert!(
+        stats(&engine, "v-0").end >= end,
+        "the log ends at {end} at least, as it did: {}",
+        stats(&engine, "v-0").end
+    );
     drop(disk);
     let _ = engine.stop();
 }
@@ -613,14 +647,17 @@ fn a_whole_copy_an_older_build_left_is_read_from_the_pool_after_a_power_loss() {
         .freeze(&VolumeName::from("v"), LayerName::from("v-1"))
         .expect("a freeze");
     until_whole(&place, "v-0");
+    // A checkpoint the push took (one at the layer's end, on a loaded host)
+    // synced what lies before it: a power loss takes only what lies past it.
+    let checkpoint = stats(&engine, "v-0").checkpoint;
     let _ = engine.stop();
     drop(engine);
     // As an older build left it: no record that the copy was made safe, and
-    // nothing of its log made safe either.
+    // nothing of its log past the newest checkpoint made safe either.
     let copy = root.join("layers").join("v-0");
     std::fs::remove_file(copy.join("safe")).expect("the record of the copy made safe");
     std::fs::remove_file(copy.join("frozen")).expect("the record of where it ends");
-    std::fs::write(copy.join("0"), vec![0; 4 * MIB as usize]).expect("the copy taken");
+    taken_past(&copy, checkpoint, 4 * MIB);
     place
         .record
         .put("here", SIZE, &["v-0"], Some("h-0"), Some("worker-0"));
@@ -941,35 +978,20 @@ fn a_whole_copy_an_older_build_left_keeps_what_a_checkpoint_made_safe() {
     let copy = place.dir.path().join("worker-0").join("layers").join("v-0");
     std::fs::remove_file(copy.join("safe")).expect("the record of the copy made safe");
     std::fs::remove_file(copy.join("frozen")).expect("the record of where it ends");
-    for entry in std::fs::read_dir(&copy).expect("the copy") {
-        let entry = entry.expect("an entry");
-        let Ok(ordinal) = entry.file_name().to_string_lossy().parse::<u64>() else {
-            continue;
-        };
-        let from = checkpoint.max(ordinal * segment) - ordinal * segment;
-        if from < segment {
-            let file = std::fs::OpenOptions::new()
-                .write(true)
-                .open(entry.path())
-                .expect("a segment");
-            std::os::unix::fs::FileExt::write_all_at(
-                &file,
-                &vec![0; (segment - from) as usize],
-                from,
-            )
-            .expect("taken past the checkpoint");
-        }
-    }
+    taken_past(&copy, checkpoint, segment);
     place
         .record
         .put("here", SIZE, &["v-0"], None, Some("worker-0"));
     let engine = place.worker("worker-0");
     let here = engine.warm(&VolumeName::from("here")).expect("warm");
     assert_eq!(differing(&model, &here), 0, "it reads as written");
-    let from_pool: u64 = here.chunks().iter().map(|chunks| chunks.pool_bytes).sum();
+    // Every chunk wholly below the checkpoint is read from the copy; what
+    // lies past it, from the pool. (A pool that holds checkpoints apart, as
+    // the zonal store does, has an older one, and reads more from the pool.)
+    let found: u64 = here.chunks().iter().map(|chunks| chunks.found).sum();
     assert!(
-        from_pool < 12 * MIB,
-        "what the checkpoint made safe is read from the copy: {from_pool} bytes from the pool"
+        found >= checkpoint / (2 * MIB),
+        "what the checkpoint at {checkpoint} made safe is read from the copy: {found} chunks"
     );
     drop(here);
     let _ = engine.stop();
@@ -1014,5 +1036,40 @@ fn a_sound_whole_copy_an_older_build_left_is_kept_and_recorded_safe() {
     assert_eq!(from_pool, 0, "nothing of it is read from the pool");
     assert!(copy.join("safe").exists(), "the copy is recorded safe");
     drop(here);
+    let _ = engine.stop();
+}
+
+/// A freeze refused while the record of where its layer ends was only slow
+/// to be written (a disk slower than the freeze's bound) leaves no record of
+/// a freeze once the write ends: the record means a freeze that was told.
+#[test]
+fn a_freeze_refused_while_its_record_was_slow_leaves_no_record_of_a_freeze() {
+    let place = Place::small();
+    let root = watched(&place, "worker-0");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let gated = Arc::new(WritesHeld::new(place.base()));
+    let engine = place.worker_on("worker-0", Arc::clone(&gated) as Arc<dyn PoolIo>);
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    let mut model = Model::new(SIZE);
+    scribble(&mut model, &disk, 94, 12);
+    slow_syncs(&root, Duration::from_secs(7));
+    let refused = engine.freeze(&VolumeName::from("v"), LayerName::from("v-1"));
+    assert!(refused.is_err(), "the freeze is refused: {refused:?}");
+    slow_syncs(&root, Duration::ZERO);
+    let copy = root.join("layers").join("v-0");
+    let since = Instant::now();
+    while copy.join("frozen").exists() || since.elapsed() < Duration::from_secs(1) {
+        assert!(
+            since.elapsed() < Duration::from_secs(10),
+            "the refused freeze's record is taken away"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    model.write(&disk, 0, &pattern(95, 4096));
+    model.check(&disk);
+    drop(disk);
+    gated.fail();
     let _ = engine.stop();
 }
