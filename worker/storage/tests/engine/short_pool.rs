@@ -5230,3 +5230,97 @@ fn a_push_waiting_to_try_again_goes_on_when_room_comes_back() {
     );
     let _ = source.stop();
 }
+
+/// Many pushes pause at a full pool, each waiting to try again: they sleep
+/// until room comes back or their time is up, and wake for nothing else.
+#[test]
+fn pauses_for_room_wake_only_when_room_comes_back_or_their_time_is_up() {
+    const PAUSES: u64 = 64;
+    let place = Place::small();
+    let source = place.worker("worker-0");
+    let pausing: Vec<_> = (0..PAUSES)
+        .map(|_| {
+            let source = Arc::clone(&source);
+            thread::spawn(move || {
+                let started = Instant::now();
+                let answer = source.pause_for_room(Duration::from_secs(5));
+                (answer, started.elapsed())
+            })
+        })
+        .collect();
+    thread::sleep(Duration::from_millis(100));
+    let before = source.room_pause_wakes();
+    thread::sleep(Duration::from_millis(500));
+    let quiet = source.room_pause_wakes() - before;
+    source.room_comes_back();
+    let mut longest = Duration::ZERO;
+    for one in pausing {
+        let ((stopped, room_back), took) = one.join().expect("a pause");
+        assert!(!stopped && room_back, "each pause ends for room come back");
+        longest = longest.max(took);
+    }
+    let woke = source.room_pause_wakes() - before;
+    eprintln!(
+        "virtax-pause-wakes: {quiet} wake-ups of {PAUSES} pauses in 500 ms with nothing come back, {woke} in all"
+    );
+    assert!(
+        quiet <= PAUSES / 4,
+        "{quiet} wake-ups of {PAUSES} pauses in 500 ms while nothing came back"
+    );
+    assert!(
+        woke <= PAUSES * 3,
+        "{woke} wake-ups of {PAUSES} pauses ended by one return of room"
+    );
+    assert!(
+        longest < Duration::from_millis(900),
+        "the pauses ended once room came back: the longest took {longest:?}"
+    );
+    let _ = source.stop();
+}
+
+/// A push that failed for an error of the pool, not for want of room,
+/// keeps its backoff while room comes back elsewhere: it tries again no
+/// sooner for it.
+#[test]
+fn a_push_failing_for_the_pools_error_keeps_its_backoff_as_room_comes_back() {
+    let place = Place::small();
+    place
+        .record
+        .put("v", 8 * MIB, &[], Some("v-0"), Some("worker-0"));
+    let gated = Arc::new(WritesHeld::new(place.base()));
+    let source = place.worker_on("worker-0", Arc::clone(&gated) as Arc<dyn PoolIo>);
+    let disk = source.warm(&VolumeName::from("v")).expect("warm");
+    let mut model = Model::new(8 * MIB);
+    scribble(&mut model, &disk, 87, 12);
+    disk.flush().expect("a flush");
+    let since = Instant::now();
+    while gated.holds() == 0 {
+        assert!(
+            since.elapsed() < Duration::from_secs(30),
+            "the push waits on the pool"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    gated.fail();
+    // The backoff run up past a second.
+    thread::sleep(Duration::from_millis(2500));
+    let quiet_from = gated.refused.load(Ordering::SeqCst);
+    thread::sleep(Duration::from_secs(3));
+    let quiet = gated.refused.load(Ordering::SeqCst) - quiet_from;
+    let from = gated.refused.load(Ordering::SeqCst);
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(3) {
+        source.room_comes_back();
+        thread::sleep(Duration::from_millis(5));
+    }
+    let tried = gated.refused.load(Ordering::SeqCst) - from;
+    eprintln!(
+        "virtax-io-backoff: {quiet} writes refused in 3 s with no room back, {tried} with room back every 5 ms"
+    );
+    assert!(
+        tried <= quiet.max(1) * 3 + 4,
+        "{tried} writes tried in 3 s as room came back, {quiet} in 3 s with none: the backoff is kept"
+    );
+    drop(disk);
+    let _ = source.stop_within(Duration::from_secs(1));
+}

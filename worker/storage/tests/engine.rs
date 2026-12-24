@@ -1111,6 +1111,8 @@ struct WritesHeld {
     pool: Arc<dyn PoolIo>,
     held: Mutex<Option<Vec<HeldWrite>>>,
     failing: AtomicBool,
+    /// Writes refused while failing: how often the push tried again.
+    refused: AtomicU64,
     /// Writes at the start of a segment this large pass, held never: a
     /// segment's header, written as it is granted. 0: none pass.
     passes_headers_of: AtomicU64,
@@ -1148,6 +1150,7 @@ impl WritesHeld {
             pool,
             held: Mutex::new(Some(Vec::new())),
             failing: AtomicBool::new(false),
+            refused: AtomicU64::new(0),
             passes_headers_of: AtomicU64::new(0),
         }
     }
@@ -1254,6 +1257,7 @@ impl Through for WritesHeld {
     }
     fn write(&self, at: u64, data: &[u8]) -> Result<(), PoolFailure> {
         if self.failing.load(Ordering::SeqCst) {
+            self.refused.fetch_add(1, Ordering::SeqCst);
             return Err(PoolFailure(String::from("the pool fails every write")));
         }
         self.pool.write(at, data)
@@ -1279,6 +1283,7 @@ impl Through for WritesHeld {
     }
     fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone) {
         if self.failing.load(Ordering::SeqCst) {
+            self.refused.fetch_add(1, Ordering::SeqCst);
             done(Err(PoolFailure(String::from("the pool fails every write"))));
             return;
         }

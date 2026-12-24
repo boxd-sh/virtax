@@ -50,6 +50,11 @@ pub struct Shared {
     /// (a layer's give-back told, a kept give-back let go once its put
     /// landed): a push that waits to ask again goes on at once.
     room_back: AtomicU64,
+    /// Told as room comes back or the engine halts: a pause for room sleeps
+    /// on it, woken by nothing else but its time.
+    room_woken: (Mutex<()>, std::sync::Condvar),
+    /// How many times a pause for room woke, for a test that counts them.
+    room_pause_wakes: AtomicU64,
     /// The layers whose asks for room for a waiting write were refused,
     /// each woken once as room comes back (see [`Shared::room_came_back`]).
     waiting_for_room: Mutex<Vec<std::sync::Weak<super::layer::Layer>>>,
@@ -121,6 +126,8 @@ impl Shared {
     ) -> Self {
         Self {
             room_back: AtomicU64::new(0),
+            room_woken: (Mutex::new(()), std::sync::Condvar::new()),
+            room_pause_wakes: AtomicU64::new(0),
             waiting_for_room: Mutex::new(Vec::new()),
             layers_root,
             memory_root,
@@ -200,6 +207,7 @@ impl Shared {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.droppable.1.notify_all();
+        self.wake_room_pauses();
     }
 
     /// Waits for the engine's threads to end, each for what is left of
@@ -367,6 +375,7 @@ impl Shared {
     /// again goes on.
     pub(super) fn room_came_back(&self) {
         self.room_back.fetch_add(1, Ordering::AcqRel);
+        self.wake_room_pauses();
         let waiting = std::mem::take(
             &mut *self
                 .waiting_for_room
@@ -381,25 +390,51 @@ impl Shared {
     /// Waits `wait`, as [`Shared::pause`] does, unless room comes back from
     /// outside first: whether the engine stopped, and whether room came back.
     pub fn pause_for_room(&self, wait: Duration) -> (bool, bool) {
-        let back = self.room_back.load(Ordering::Acquire);
-        let step = Duration::from_millis(5);
         let started = Instant::now();
         // However often room comes back, a wait ends for it no sooner than
         // ROOM_ASKED_FIRST: one ask of a layer in that long at the most.
         let least = super::layer::ROOM_ASKED_FIRST.min(wait);
-        while started.elapsed() < wait {
+        let (lock, woken) = &self.room_woken;
+        let mut held = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let back = self.room_back.load(Ordering::Acquire);
+        loop {
             if self.is_stopped() {
                 return (true, false);
             }
-            if self.room_back.load(Ordering::Acquire) != back && started.elapsed() >= least {
-                return (false, true);
-            }
-            thread::sleep(step.min(wait.saturating_sub(started.elapsed())));
+            let room_back = self.room_back.load(Ordering::Acquire) != back;
+            let until = match room_back {
+                true => least,
+                false => wait,
+            };
+            let Some(left) = until
+                .checked_sub(started.elapsed())
+                .filter(|left| !left.is_zero())
+            else {
+                return (false, room_back);
+            };
+            held = woken
+                .wait_timeout(held, left)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+            self.room_pause_wakes.fetch_add(1, Ordering::Relaxed);
         }
-        (
-            self.is_stopped(),
-            self.room_back.load(Ordering::Acquire) != back,
-        )
+    }
+
+    /// Wakes every pause for room, to look again.
+    fn wake_room_pauses(&self) {
+        let (lock, woken) = &self.room_woken;
+        let _held = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        woken.notify_all();
+    }
+
+    /// How many times a pause for room woke so far.
+    #[cfg(feature = "testing")]
+    pub fn room_pause_wakes(&self) -> u64 {
+        self.room_pause_wakes.load(Ordering::Relaxed)
     }
 
     /// Lets each pool of `segments`, given back by `layer`, go of it: those

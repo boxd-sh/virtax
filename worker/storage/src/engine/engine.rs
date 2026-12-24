@@ -1579,6 +1579,12 @@ impl Engine {
         self.shared.pause_for_room(wait)
     }
 
+    /// How many times a pause for room woke so far: for a test.
+    #[cfg(feature = "testing")]
+    pub fn room_pause_wakes(&self) -> u64 {
+        self.shared.room_pause_wakes()
+    }
+
     /// The last decisions about room of layer `name`, open here.
     #[cfg(feature = "testing")]
     pub fn traced(&self, name: &LayerName) -> Vec<String> {

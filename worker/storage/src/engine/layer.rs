@@ -3481,9 +3481,13 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
                 tracing::warn!(layer = %layer.name, %error, "pushing a layer failed; trying again");
                 layer.log().failure = Some(error.to_string());
                 layer.judge();
-                // Room that comes back from outside ends the wait: what
-                // failed for want of a segment may go now.
-                let (stopped, room_back) = shared.pause_for_room(wait);
+                // Room that comes back from outside ends the wait of a push
+                // that failed for want of a segment, which may go now; any
+                // other failure keeps its backoff.
+                let (stopped, room_back) = match error {
+                    EngineError::PoolFull(_) => shared.pause_for_room(wait),
+                    _ => (shared.pause(wait), false),
+                };
                 if stopped {
                     return;
                 }
@@ -4123,6 +4127,9 @@ fn log_place(
     let any = AnyLayer::Disk(layer.name.clone());
     let mut wait = Duration::from_millis(50);
     let segment = loop {
+        // Whether the pool refused for want of room, rather than left the
+        // ask unanswered: only that wait ends as room comes back.
+        let mut for_room = false;
         if layer.is_removed() {
             layer
                 .starved
@@ -4137,6 +4144,7 @@ fn log_place(
                 tracing::warn!(layer = %layer.name, why, "no answer to a segment asked for; asking again");
             }
             Err(super::cluster::Asking::No(_)) => {
+                for_room = true;
                 layer
                     .short
                     .store(true, std::sync::atomic::Ordering::Release);
@@ -4176,7 +4184,10 @@ fn log_place(
             .starved
             .store(true, std::sync::atomic::Ordering::Release);
         layer.judge();
-        let (stopped, room_back) = shared.pause_for_room(wait);
+        let (stopped, room_back) = match for_room {
+            true => shared.pause_for_room(wait),
+            false => (shared.pause(wait), false),
+        };
         if stopped {
             layer
                 .starved
