@@ -781,9 +781,11 @@ impl TestBucket {
 impl Place {
     fn new(pool_size: u64, segment: u64, chunk: u64) -> Self {
         let dir = tempfile::tempdir().expect("a temporary directory");
-        let pool = Arc::new(
-            FilePool::create(&dir.path().join("pool"), pool_size, 512).expect("a file pool"),
-        );
+        // With VIRTAX_TEST_POOL_FILE, the file pool is that file, on a disk of
+        // its own: for a bench run alone, never for tests run together.
+        let pool_file = std::env::var_os("VIRTAX_TEST_POOL_FILE")
+            .map_or_else(|| dir.path().join("pool"), std::path::PathBuf::from);
+        let pool = Arc::new(FilePool::create(&pool_file, pool_size, 512).expect("a file pool"));
         let bucket = bucket_for(pool_size, segment);
         let tally = bucket
             .as_ref()
@@ -5106,6 +5108,9 @@ mod bound;
 
 #[path = "engine/reused.rs"]
 mod reused;
+
+#[path = "engine/power_loss.rs"]
+mod power_loss;
 struct CrashingAtFrozen {
     inner: Arc<View>,
     armed: Arc<AtomicBool>,

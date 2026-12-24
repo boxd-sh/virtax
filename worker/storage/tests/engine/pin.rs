@@ -1151,3 +1151,114 @@ fn a_pinned_layer_missing_a_chunk_here_is_opened_from_the_pool_as_today() {
     let disk = engine.warm(&VolumeName::from("v")).expect("warm");
     model.check(&disk);
 }
+
+/// Overwrites every file in `dir` with zeros at its length, as a power loss
+/// leaves what was never made safe.
+fn zeroed(dir: &std::path::Path, only: impl Fn(&str) -> bool) {
+    for entry in std::fs::read_dir(dir).expect("the dir") {
+        let entry = entry.expect("an entry");
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if entry.file_type().expect("a type").is_file() && only(&name) {
+            let len = entry.metadata().expect("its length").len();
+            std::fs::write(entry.path(), vec![0; len as usize]).expect("zeroed");
+        }
+    }
+}
+
+/// Whether the record was told pin `of` whole since `before` tells.
+fn told_whole_since(place: &Place, of: &AnyLayer, before: usize) -> bool {
+    place.record.told()[before..]
+        .iter()
+        .any(|told| matches!(told, Told::Pinned { of: pinned, whole: true, .. } if pinned == of))
+}
+
+/// A pinned layer kept on the worker that wrote it, by an older build that
+/// never recorded its copy made safe, and harmed since (a power loss): after
+/// the upgrade the pin is told whole only once the copy is whole again, and
+/// it then reads as written with the pool gone.
+#[test]
+fn a_pinned_layer_whose_copy_was_never_made_safe_is_whole_only_once_fetched_again() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&volume).expect("warm");
+    let mut model = Model::new(SIZE);
+    scribble(&mut model, &disk, 81, 300);
+    drop(disk);
+    engine
+        .freeze(&volume, LayerName::from("v-1"))
+        .expect("freeze");
+    place
+        .record
+        .put("v", SIZE, &["v-0"], Some("v-1"), Some("worker-0"));
+    until("the frozen layer is whole", || place.record.whole(&v0()));
+    engine.pin(&[v0()]);
+    until("the pinned layer is told whole", || {
+        pinned(&place, &v0()).last() == Some(&(true, 0))
+    });
+    let _ = engine.stop();
+    drop(engine);
+    let copy = layer_dir(&place, "worker-0");
+    std::fs::remove_file(copy.join("safe")).expect("the record of the copy made safe");
+    zeroed(&copy, |name| name.parse::<u32>().is_ok());
+    let before = place.record.told().len();
+    let pool = Going::new(place.base());
+    let engine = place.worker_on("worker-0", Arc::clone(&pool) as Arc<dyn PoolIo>);
+    engine.pin(&[v0()]);
+    until("the pinned layer is told whole again", || {
+        told_whole_since(&place, &v0(), before)
+    });
+    pool.gone.store(true, Ordering::SeqCst);
+    let reads = pool.reads.load(Ordering::SeqCst);
+    place
+        .record
+        .put("v", SIZE, &["v-0"], None, Some("worker-0"));
+    let disk = engine.warm(&volume).expect("warm");
+    model.check(&disk);
+    assert_eq!(
+        pool.reads.load(Ordering::SeqCst),
+        reads,
+        "told whole, it reads nothing from the pool"
+    );
+    drop(disk);
+    let _ = engine.stop();
+}
+
+/// A pinned state whose copy here reads wrong (zeros, as a power loss leaves
+/// what was never made safe) is told whole only once it is fetched again,
+/// and is then fetched from here as it was kept.
+#[test]
+fn a_pinned_state_whose_copy_reads_wrong_is_whole_only_once_fetched_again() {
+    let place = Place::small();
+    let (state, _) = state_kept(&place);
+    let engine = place.worker("worker-1");
+    engine.pin(&[pinned_state()]);
+    until("the pinned state is told whole", || {
+        pinned(&place, &pinned_state()).last() == Some(&(true, 0))
+    });
+    let _ = engine.stop();
+    drop(engine);
+    zeroed(&pinned_states_dir(&place, "worker-1"), |name| name == "p-0");
+    let before = place.record.told().len();
+    let pool = Going::new(place.base());
+    let engine = place.worker_on("worker-1", Arc::clone(&pool) as Arc<dyn PoolIo>);
+    engine.pin(&[pinned_state()]);
+    until("the pinned state is told whole again", || {
+        told_whole_since(&place, &pinned_state(), before)
+    });
+    pool.gone.store(true, Ordering::SeqCst);
+    let reads = pool.reads.load(Ordering::SeqCst);
+    assert_eq!(
+        engine.fetch_state(&point()).expect("fetched from here"),
+        state
+    );
+    assert_eq!(
+        pool.reads.load(Ordering::SeqCst),
+        reads,
+        "told whole, it reads nothing from the pool"
+    );
+    let _ = engine.stop();
+}

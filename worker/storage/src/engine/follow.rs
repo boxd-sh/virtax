@@ -169,7 +169,7 @@ const READ_AHEAD: u64 = 4 << 20;
 
 /// The places of the pool a live layer's log is in, read straight from the
 /// pool and kept only for one read on: another worker is still writing them.
-struct Pooled<'a> {
+pub(super) struct Pooled<'a> {
     places: &'a BTreeMap<u32, PoolPlace>,
     segment: u64,
     /// Where the pool has the log up to: what lies before it is written and
@@ -181,7 +181,11 @@ struct Pooled<'a> {
 }
 
 impl<'a> Pooled<'a> {
-    fn new(places: &'a BTreeMap<u32, PoolPlace>, segment: u64, through: Option<u64>) -> Self {
+    pub(super) fn new(
+        places: &'a BTreeMap<u32, PoolPlace>,
+        segment: u64,
+        through: Option<u64>,
+    ) -> Self {
         Self {
             places,
             segment,
