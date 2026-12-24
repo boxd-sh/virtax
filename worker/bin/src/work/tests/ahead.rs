@@ -120,6 +120,7 @@ async fn the_state_of_a_machine_handed_over_here_is_brought_before_the_move_is_a
                         state: Saved(Vec::new()),
                         memory: Vec::new(),
                         disks: Vec::new(),
+                        tops: std::collections::BTreeMap::new(),
                     }),
                     kept_in_pool: true,
                     segments: Vec::new(),

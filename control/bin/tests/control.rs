@@ -410,6 +410,7 @@ async fn networks_disks_and_machines_are_kept_by_the_cluster_and_refused_as_the_
         report(
             &mut up,
             reported::Reported::Ready(ReadyDisk {
+                layer: String::new(),
                 disk: made.id.clone(),
                 size: 0,
                 says: None,
@@ -957,6 +958,7 @@ async fn a_nets_rules_counted_by_their_ports_and_its_names_are_limited_where_eve
         report(
             &mut up,
             reported::Reported::Ready(ReadyDisk {
+                layer: String::new(),
                 disk: disk.id.clone(),
                 size: 0,
                 says: None,
@@ -1590,6 +1592,7 @@ async fn a_most_that_gives_one_half_lets_that_half_grow_and_keeps_the_other_at_i
             report(
                 &mut up.clone(),
                 reported::Reported::Ready(ReadyDisk {
+                    layer: String::new(),
                     disk: disk.id.clone(),
                     size: 0,
                     says: None,
@@ -1854,6 +1857,7 @@ async fn the_disk_service_answers_from_the_disks_the_cluster_holds_in_the_order_
         report(
             &mut up,
             reported::Reported::Ready(ReadyDisk {
+                layer: String::new(),
                 disk: first.clone(),
                 size: 0,
                 says: None,
@@ -1971,6 +1975,7 @@ async fn machines_are_answered_through_the_services_in_the_order_they_were_made(
             report(
                 &mut up,
                 reported::Reported::Ready(ReadyDisk {
+                    layer: String::new(),
                     disk: disk.id.clone(),
                     size: 0,
                     says: None,

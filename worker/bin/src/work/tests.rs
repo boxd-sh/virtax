@@ -425,6 +425,7 @@ mod gone;
 mod handover;
 mod held;
 mod hibernation;
+mod idle_disks;
 mod lacking;
 mod last;
 mod layers;
@@ -2032,6 +2033,23 @@ struct FakeStorage {
 #[derive(Default)]
 struct Here {
     local: Vec<wire::AnyLayer>,
+    /// The volumes written since they were last frozen, as a disk's log
+    /// says it: a freeze ordered only if written leaves the others as they
+    /// are, frozen layers or none.
+    written: BTreeSet<String>,
+    /// A storage server of a build before rules 10: it does not read a
+    /// freeze's if_written, and freezes whatever was written.
+    freezes_whatever: bool,
+    /// Says no top in its answers to a freeze, as a build before the tenth
+    /// rules' does not.
+    says_no_top: bool,
+    /// Each volume's top frozen layer here, as its freezes here made it.
+    tops: BTreeMap<String, String>,
+    /// Disk layers pinned here that do not open: an Unchain naming one is
+    /// refused whole, as the storage server refuses it.
+    unopenable: BTreeSet<String>,
+    /// The Unchain orders done: volume, and the layers named.
+    unchained: Vec<(String, Vec<String>)>,
     /// Says it takes LetGo.
     lets_go: bool,
     /// The LetGo orders come: volume, and the layers named with it.
@@ -2105,6 +2123,8 @@ struct Here {
     unanswered_keeps: usize,
     saves: usize,
     freezing_slowly: bool,
+    /// Holds back the answer to every freeze not asked only if written.
+    freezing_slowly_unasked: bool,
     /// How many Freeze and Bring orders came.
     freeze_orders: usize,
     bring_orders: usize,
@@ -2148,7 +2168,9 @@ impl FakeStorage {
         match order {
             O::Warm(warm) => here.warming_slowly.contains(&warm.volume),
             O::Save(_) => here.saving_slowly,
-            O::Freeze(_) => here.freezing_slowly,
+            O::Freeze(freeze) => {
+                here.freezing_slowly || (here.freezing_slowly_unasked && !freeze.if_written)
+            }
             O::Drop(_) => here.dropping_slowly,
             O::Bring(_) => here.bringing_slowly,
             O::Release(release) if release.volume.starts_with("prepared-late") => !here
@@ -2318,6 +2340,32 @@ impl FakeStorage {
                     .push(("resume", resume.volume.clone()));
                 vec![told(wire::told::Told::Resumed(wire::TellResumed {
                     volume: resume.volume,
+                }))]
+            }
+            O::Unchain(unchain)
+                if unchain
+                    .layers
+                    .iter()
+                    .any(|layer| self.here.lock().unwrap().unopenable.contains(layer)) =>
+            {
+                vec![told(wire::told::Told::Failed(wire::TellFailed {
+                    order: Some(wire::Ordered {
+                        order: Some(O::Unchain(unchain)),
+                        trace: None,
+                    }),
+                    why: String::from("a pinned layer does not open here"),
+                    ..Default::default()
+                }))]
+            }
+            O::Unchain(unchain) => {
+                self.here
+                    .lock()
+                    .unwrap()
+                    .unchained
+                    .push((unchain.volume.clone(), unchain.layers.clone()));
+                vec![told(wire::told::Told::Unchained(wire::TellUnchained {
+                    volume: unchain.volume,
+                    layers: unchain.layers,
                 }))]
             }
             O::LetGo(let_go) => {
@@ -2545,8 +2593,53 @@ impl FakeStorage {
                     ..Default::default()
                 }))]
             }
+            O::Freeze(freeze)
+                if freeze.if_written
+                    && !self.here.lock().unwrap().freezes_whatever
+                    && !self.here.lock().unwrap().written.contains(&freeze.volume) =>
+            {
+                let live = self
+                    .lives
+                    .lock()
+                    .unwrap()
+                    .get(&freeze.volume)
+                    .cloned()
+                    .or_else(|| {
+                        self.cluster
+                            .state()
+                            .volumes
+                            .get(&VolumeName::from(freeze.volume.as_str()))
+                            .and_then(|volume| volume.live.clone())
+                            .map(|live| live.0)
+                    })
+                    .unwrap_or_default();
+                let top = self
+                    .here
+                    .lock()
+                    .unwrap()
+                    .tops
+                    .get(&freeze.volume)
+                    .cloned()
+                    .or_else(|| {
+                        self.cluster
+                            .record()
+                            .volumes
+                            .get(&VolumeName::from(freeze.volume.as_str()))
+                            .and_then(|volume| volume.frozen.last().cloned())
+                            .map(|top| top.0)
+                    })
+                    .unwrap_or_default();
+                vec![told(wire::told::Told::Unwritten(wire::TellUnwritten {
+                    volume: freeze.volume,
+                    live,
+                    top,
+                }))]
+            }
             O::Freeze(freeze) => {
-                self.here.lock().unwrap().freezes += 1;
+                let mut here = self.here.lock().unwrap();
+                here.freezes += 1;
+                here.written.remove(&freeze.volume);
+                drop(here);
                 let old = self
                     .lives
                     .lock()
@@ -2560,9 +2653,21 @@ impl FakeStorage {
                             .get(&VolumeName::from(freeze.volume.as_str()))
                             .and_then(|volume| volume.live.clone())
                     });
+                if let Some(old) = &old {
+                    self.here
+                        .lock()
+                        .unwrap()
+                        .tops
+                        .insert(freeze.volume.clone(), old.0.clone());
+                }
                 let mut said = vec![told(wire::told::Told::Frozen(wire::TellFrozen {
                     volume: freeze.volume,
                     live: freeze.live,
+                    top: old
+                        .as_ref()
+                        .filter(|_| !self.here.lock().unwrap().says_no_top)
+                        .map(|old| old.0.clone())
+                        .unwrap_or_default(),
                 }))];
                 said.extend(old.map(|layer| whole(wire::any_layer::Kind::Disk(layer.0))));
                 said
@@ -3552,7 +3657,9 @@ pub(super) fn wrote_in_a_window(
     windows: &[Vec<durable::recording::Step>],
     file: &std::path::Path,
 ) -> bool {
+    let aside = std::path::PathBuf::from(format!("{}.new", file.display()));
     windows.iter().flatten().any(|step| match step {
+        durable::recording::Step::Write(path) => *path == aside,
         durable::recording::Step::Rename(_, to) => to == file,
         durable::recording::Step::Remove(path) => path == file,
         _ => false,
@@ -6743,7 +6850,7 @@ impl Bench {
         .unwrap()
         .with_silences(silences);
         let runs = crate::work::runs::Runs::default();
-        let worker = worker.with_runs(runs.clone());
+        let worker = worker.with_runs(runs.clone()).unwrap();
         let shared = Arc::clone(&worker.shared);
         let working = tokio::spawn(worker.work(stop.clone()));
         Self {
@@ -8749,4 +8856,79 @@ fn a_point_ready_before_it_is_taken_holds_up_no_freeze_and_no_move() {
         super::waiting_tops(&state).is_empty(),
         "a ready point holds up no freeze"
     );
+}
+
+/// The machines kept as arriving here, as a start reads them after a power
+/// loss: no file is no machine; a file there that does not read stops the
+/// worker in words that name it, never taken for no machine, as one still
+/// arriving would then be started from its disks.
+#[test]
+fn machines_kept_arriving_that_do_not_read_stop_the_worker_in_words_that_name_the_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = crate::work::arriving_path(&directory.path().join("held.json"));
+    assert!(
+        crate::work::kept_arriving(&file).unwrap().is_empty(),
+        "no file: none arriving"
+    );
+    std::fs::write(&file, [0u8; 32]).unwrap();
+    let said = format!("{:#}", crate::work::kept_arriving(&file).unwrap_err());
+    assert!(
+        said.contains(&file.display().to_string())
+            && said.contains("does not read as the machines arriving here")
+            && said.contains("does not start"),
+        "{said}"
+    );
+}
+
+/// What this worker holds, as a start reads it after a power loss: a file of
+/// zeros stops the worker in words that name it, and what a held-still
+/// window left beside it is removed, the file read as it was before.
+#[test]
+fn what_this_worker_holds_is_read_as_last_made_safe_after_a_power_loss() {
+    let directory = tempfile::tempdir().unwrap();
+    let held = directory.path().join("held.json");
+    std::fs::write(&held, [0u8; 64]).unwrap();
+    let said = format!("{:#}", crate::work::Held::load(&held).err().unwrap());
+    assert!(
+        said.contains(&held.display().to_string())
+            && said.contains("does not read as what this worker holds"),
+        "{said}"
+    );
+    std::fs::write(&held, b"{}").unwrap();
+    std::fs::write(directory.path().join("held.json.new"), [0u8; 64]).unwrap();
+    assert!(crate::work::Held::load(&held).is_ok());
+    assert!(
+        !directory.path().join("held.json.new").exists(),
+        "what a window left beside it is removed"
+    );
+}
+
+/// The record a worker run with `--record` keeps on its own is as last made
+/// safe after a power loss of either kind: each change is synced before the
+/// next is taken.
+#[test]
+fn a_record_kept_on_a_worker_s_own_is_as_last_changed_after_a_power_loss() {
+    use crate::work::durable::power_loss::{Lost, PowerLoss};
+    for lost in [Lost::Names, Lost::Bytes] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("record.json");
+        let steps = Arc::new(PowerLoss::default());
+        {
+            let local = Local::open("worker-0".into(), path.clone(), || {
+                State::new(64 * MIB, Vec::new())
+            })
+            .unwrap();
+            local.written_with(steps.clone() as Arc<dyn crate::work::durable::Steps>);
+            local
+                .change(|state| state.images.insert("image-a".into()))
+                .unwrap();
+        }
+        steps.lose(lost);
+        let again =
+            Local::open("worker-0".into(), path, || State::new(64 * MIB, Vec::new())).unwrap();
+        assert!(
+            again.state().images.contains(&LayerName::from("image-a")),
+            "{lost:?}: the record as last changed"
+        );
+    }
 }

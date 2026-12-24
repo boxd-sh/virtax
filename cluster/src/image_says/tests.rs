@@ -112,6 +112,7 @@ fn a_disk_whose_image_stops_by(stop_signal: &str) -> State {
         &mut state,
         change(Change::Reported(proto::Reported {
             reported: Some(Reported::Ready(proto::ReadyDisk {
+                layer: String::new(),
                 disk: String::from("d1"),
                 size: 0,
                 says: Some(model::ImageSays {

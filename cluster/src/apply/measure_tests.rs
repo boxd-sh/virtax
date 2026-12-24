@@ -201,6 +201,7 @@ fn generated(history: usize, pool: usize) -> State {
                     .iter()
                     .zip(["boot", "data"])
                     .map(|(volume, name)| proto::TakenDisk {
+                        top: String::new(),
                         name: String::from(name),
                         volume: volume.clone(),
                     })

@@ -77,6 +77,7 @@ fn cluster() -> State {
             &mut state,
             change(Change::Reported(proto::Reported {
                 reported: Some(Reported::Ready(proto::ReadyDisk {
+                    layer: String::new(),
                     disk: String::from(disk),
                     size: 0,
                     says: None,

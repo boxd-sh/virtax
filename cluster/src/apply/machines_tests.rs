@@ -84,6 +84,7 @@ fn made_on(state: &mut State, id: &str, address: Option<&str>, worker: &str) -> 
         state,
         change(Change::Reported(proto::Reported {
             reported: Some(Reported::Ready(proto::ReadyDisk {
+                layer: String::new(),
                 disk: disk.clone(),
                 size: 0,
                 says: None,
@@ -458,6 +459,7 @@ fn ready_disk(state: &mut State, disk: &str) {
         state,
         change(Change::Reported(proto::Reported {
             reported: Some(Reported::Ready(proto::ReadyDisk {
+                layer: String::new(),
                 disk: String::from(disk),
                 size: 0,
                 says: None,

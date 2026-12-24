@@ -1231,7 +1231,7 @@ async fn serve<C: cluster::Cluster>(
     .with_stills(move_still, move_still_at_most)
     .with_landing(landing)
     .with_held_by_deletes(held_by_deletes)
-    .with_runs(runs)
+    .with_runs(runs)?
     .with_move_connections(own.move_connections)
     .with_library(
         flags

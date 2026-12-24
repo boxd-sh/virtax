@@ -50,22 +50,18 @@ pub(super) fn path(held: &std::path::Path) -> std::path::PathBuf {
     held.with_file_name("deleting.json")
 }
 
-/// The places the file at `path` keeps as ordered deleted; none when there
-/// is no file, or one that cannot be read, which is said.
-pub(super) fn kept(path: &std::path::Path) -> Vec<(PoolVolumeName, u64)> {
-    match std::fs::read(path) {
-        Ok(bytes) => match serde_json::from_slice::<Vec<(String, u64)>>(&bytes) {
-            Ok(kept) => kept
-                .into_iter()
-                .map(|(on, at)| (PoolVolumeName::from(on.as_str()), at))
-                .collect(),
-            Err(error) => {
-                tracing::warn!(path = %path.display(), %error, "the places ordered deleted were kept unreadable: none are held for a delete still running");
-                Vec::new()
-            }
-        },
-        Err(_) => Vec::new(),
-    }
+/// The places the file at `path` keeps as ordered deleted, as a start reads
+/// it: none when there is no file. One there that does not read stops the
+/// worker in words that name it: a place forgotten would be handed out while
+/// its delete still runs.
+pub(super) fn kept(path: &std::path::Path) -> anyhow::Result<Vec<(PoolVolumeName, u64)>> {
+    Ok(
+        super::durable::read_kept_as::<Vec<(String, u64)>>(path, "the places ordered deleted")?
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(on, at)| (PoolVolumeName::from(on.as_str()), at))
+            .collect(),
+    )
 }
 
 /// How long a segment told given back waits for the cluster to agree the

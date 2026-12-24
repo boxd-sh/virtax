@@ -336,6 +336,7 @@ async fn a_volume_frozen_here_and_unheard_and_attached_again_is_told_warm() {
     worker.order(ordered::Order::Freeze(virtax_storage::OrderFreeze {
         volume: "disk-unheard".to_owned(),
         live: "disk-unheard-live-2".to_owned(),
+        if_written: false,
     }));
     let whole = tokio::time::timeout(PATIENCE, async {
         loop {

@@ -176,6 +176,7 @@ async fn stand_in(control: &str, name: &str, at: &str, arch: &str, to: &str) -> 
                     &mut nodes,
                     name,
                     cluster::reported::Reported::Ready(cluster::ReadyDisk {
+                        layer: String::new(),
                         disk: one.id,
                         size: 1 << 30,
                         says: Some(model::ImageSays {

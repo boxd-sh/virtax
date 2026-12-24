@@ -1610,6 +1610,14 @@ impl Layer {
         self.map.read().map(|map| map.len()).unwrap_or(0)
     }
 
+    /// Whether the layer's map has no extent at all: no sector written,
+    /// zeroed or discarded. A map whose lock was poisoned (a thread panicked
+    /// while it changed it) is not known to hold nothing, and is answered
+    /// as holding something.
+    pub fn holds_nothing(&self) -> bool {
+        self.map.read().is_ok_and(|map| map.len() == 0)
+    }
+
     /// Appends a guest's writes. When another thread holds the log, small
     /// writes wait to be appended by it, in the same batch as its own and
     /// every other that waits: one hold of the log and one write of the local
@@ -4677,11 +4685,15 @@ fn write_whole_map(
         let log = layer.log();
         (log.end, log.seq)
     };
-    let extents = layer
-        .map
-        .read()
-        .map(|map| map.extents())
-        .unwrap_or_default();
+    // A map whose lock was poisoned is not known whole: the layer is not
+    // made whole from it (an empty map written for it would lose all it
+    // holds), and its push says why at each turn.
+    let extents = layer.map.read().map(|map| map.extents()).map_err(|_| {
+        EngineError::Invalid(format!(
+            "layer {}'s map was left half changed by a thread that panicked: it is not made whole",
+            layer.name
+        ))
+    })?;
     let stream = encode_map(layer.tag, end, seq, &extents);
     let layout = Stream {
         segment: shared.segment,
@@ -4757,6 +4769,11 @@ fn finish(shared: &Arc<Shared>, layer: &Arc<Layer>) -> Result<(), EngineError> {
     tracing::info!(layer = %layer.name, extents, end, places = of.as_ref().map(Vec::len), "a frozen layer is whole in the pool");
     shared.tell(Told::Whole { layer: any, of });
     layer.log().phase = Phase::Whole;
+    // Made whole holding nothing: said so, for the record to take it out of
+    // its chains (rules 10).
+    if extents.is_empty() {
+        shared.say_empty(&layer.name);
+    }
     layer.changed.notify_all();
     shared.may_drop();
     Ok(())

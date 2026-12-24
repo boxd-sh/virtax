@@ -81,6 +81,7 @@ const WHOLE: [(u64, Ruled); 0] = [];
 
 /// The choices of those kinds, which no change that went through takes.
 const NEVER_TAKEN_AT_FIVE: &[&str] = &[
+    "virtax.cluster.Reported.reported=holds_nothing",
     "virtax.cluster.Change.change=bring_back",
     "virtax.cluster.Change.change=raise_rules",
     "virtax.cluster.Change.change=identify",

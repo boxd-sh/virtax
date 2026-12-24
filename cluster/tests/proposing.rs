@@ -406,6 +406,23 @@ async fn a_control_node_started_again_answers_a_repeat_as_repeated_which_an_olde
     control.stop().await;
 }
 
+/// The first change agreed on `leader`, asked again while a leader just
+/// chosen, among the clusters of the tests beside it, does not take it yet.
+async fn first_agreed(leader: &Arc<Cluster>) {
+    tokio::time::timeout(PATIENCE, async {
+        while leader
+            .proposer()
+            .propose(network("net-first"))
+            .await
+            .is_err()
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the first change is agreed");
+}
+
 /// Proposes changes on `leader` one after another until `stop` is
 /// cancelled, so that some are always on their way. A change refused is
 /// followed by a short wait: once the leader refuses at once, a loop that
@@ -444,10 +461,7 @@ async fn a_leader_left_alone_under_load_refuses_a_change_it_has_not_put_to_the_o
         controls.push(up(&common, n, address.into(), keep.path(), stop).await);
     }
     let leader = leading(&controls.iter().collect::<Vec<_>>()).await;
-    tokio::time::timeout(PATIENCE, leader.proposer().propose(network("net-first")))
-        .await
-        .expect("the first change is answered")
-        .expect("and agreed");
+    first_agreed(&leader).await;
     let writers = CancellationToken::new();
     for writer in 0..8 {
         writing(Arc::clone(&leader), writer, writers.clone());
@@ -503,4 +517,147 @@ async fn a_single_control_node_never_refuses_a_change_for_want_of_others() {
     }
     stop.cancel();
     alone.stop().await;
+}
+
+/// Two of three control nodes stop while `writers` propose to the third,
+/// which leads, fewer than it lets be on their way at once; a change is
+/// asked `after` that: what it came to, and how long it took.
+async fn asked_when_left_alone(
+    first: u8,
+    writers: usize,
+    after: Duration,
+) -> (Result<(), virtax_cluster::NotProposed>, Duration) {
+    let keep = tempfile::tempdir().expect("a directory");
+    let common = common(first);
+    let stops: Vec<CancellationToken> = (0..3).map(|_| CancellationToken::new()).collect();
+    let mut controls = Vec::new();
+    for (n, stop) in stops.iter().enumerate() {
+        let address = at(first + u8::try_from(n).expect("three"));
+        controls.push(up(&common, n, address.into(), keep.path(), stop).await);
+    }
+    let leader = leading(&controls.iter().collect::<Vec<_>>()).await;
+    first_agreed(&leader).await;
+    let writing_stop = CancellationToken::new();
+    for writer in 0..writers {
+        writing(Arc::clone(&leader), writer, writing_stop.clone());
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for (n, control) in controls.iter().enumerate() {
+        if !Arc::ptr_eq(control, &leader) {
+            stops[n].cancel();
+            control.stop().await;
+        }
+    }
+    tokio::time::sleep(after).await;
+    let asked = Instant::now();
+    let late = tokio::time::timeout(PATIENCE, leader.proposer().propose(network("net-late")))
+        .await
+        .expect("a change asked after the majority is lost is answered");
+    let took = asked.elapsed();
+    writing_stop.cancel();
+    stops.iter().for_each(CancellationToken::cancel);
+    leader.stop().await;
+    (late.map(drop), took)
+}
+
+/// A leader left alone with fewer changes on their way than it lets in at
+/// once puts a change asked once its lease is over to openraft at once, and
+/// openraft refuses it as no leader: the lane holds nothing up, and the
+/// refusal is openraft's own, as quick with no writer as with some.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leader_whose_lease_is_over_has_openraft_refuse_a_change_at_once() {
+    for (first, writers) in [(60, 0), (64, 2)] {
+        let (late, took) = asked_when_left_alone(first, writers, Duration::from_secs(3)).await;
+        assert!(
+            matches!(late, Err(virtax_cluster::NotProposed::NoLeader)),
+            "{writers} writers: refused as no leader: {late:?}"
+        );
+        assert!(
+            took < Duration::from_secs(1),
+            "{writers} writers: refused at once, not after {took:?}"
+        );
+    }
+}
+
+/// Two of three control nodes go while a change is put to them, within the
+/// leader's lease: it is answered unknown within about as long as they wait
+/// before choosing another leader, not left without an answer. Once they are
+/// back the change is made or not, as the next majority decides; asked
+/// again it is either made then or refused as there already, and never made
+/// twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_put_to_the_others_as_they_go_is_answered_unknown_and_made_at_most_once() {
+    let keep = tempfile::tempdir().expect("a directory");
+    let common = common(70);
+    let stops: Vec<CancellationToken> = (0..3).map(|_| CancellationToken::new()).collect();
+    let mut controls = Vec::new();
+    for (n, stop) in stops.iter().enumerate() {
+        let address = at(70 + u8::try_from(n).expect("three"));
+        controls.push(up(&common, n, address.into(), keep.path(), stop).await);
+    }
+    let leader = leading(&controls.iter().collect::<Vec<_>>()).await;
+    first_agreed(&leader).await;
+    let others: Vec<usize> = (0..3)
+        .filter(|n| !Arc::ptr_eq(&controls[*n], &leader))
+        .collect();
+    for n in &others {
+        stops[*n].cancel();
+        controls[*n].stop().await;
+    }
+    let asked = Instant::now();
+    let late = tokio::time::timeout(PATIENCE, leader.proposer().propose(network("net-late")))
+        .await
+        .expect("a change put to the others as they go is answered");
+    let took = asked.elapsed();
+    assert!(
+        matches!(late, Err(virtax_cluster::NotProposed::Unknown(_))),
+        "it is answered unknown: {late:?}"
+    );
+    assert!(
+        took < Duration::from_secs(5),
+        "within about as long as the others wait before choosing another leader, not {took:?}"
+    );
+    let again: Vec<CancellationToken> = (0..3).map(|_| CancellationToken::new()).collect();
+    for n in &others {
+        let address = at(70 + u8::try_from(*n).expect("three"));
+        controls[*n] = up(&common, *n, address.into(), keep.path(), &again[*n]).await;
+    }
+    let asked_again = tokio::time::timeout(PATIENCE, async {
+        loop {
+            let leader = leading(&controls.iter().collect::<Vec<_>>()).await;
+            if let Ok(answered) = leader.proposer().propose(network("net-late")).await {
+                return (leader, answered);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("asked again once the majority is back, the change is answered");
+    let (leader, (at_again, outcome)) = asked_again;
+    match outcome {
+        Some(virtax_cluster::apply::Outcome::Done(_)) => {}
+        Some(virtax_cluster::apply::Outcome::Refused(refusal)) => assert!(
+            String::from_utf8_lossy(&refusal.detail).contains("a new id that nothing has"),
+            "refused only as made already, its id taken: {refusal:?}"
+        ),
+        None => panic!("asked again, the change is answered with what it came to"),
+    }
+    leader
+        .repository()
+        .reached(at_again)
+        .await
+        .expect("the leader has what it answered");
+    let (_, state) = leader.repository().agreed();
+    assert!(
+        state
+            .table::<virtax_cluster::state::Networks>()
+            .get(&String::from("net-late"))
+            .is_some(),
+        "the change is made, once"
+    );
+    for (n, control) in controls.iter().enumerate() {
+        stops[n].cancel();
+        again[n].cancel();
+        control.stop().await;
+    }
 }

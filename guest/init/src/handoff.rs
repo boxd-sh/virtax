@@ -22,6 +22,27 @@ pub struct Handoff {
     pub unanswered: Option<i32>,
     #[prost(message, repeated, tag = "10")]
     pub marks: Vec<Mark>,
+    /// The number of the command's last end, counted since the machine was
+    /// started; 0 when it has not ended, or from a library before ends were
+    /// counted.
+    #[prost(uint64, tag = "11")]
+    pub ends: u64,
+    /// How the last end went, as a wait status, when there was one.
+    #[prost(int32, optional, tag = "12")]
+    pub last_end: Option<i32>,
+    /// Whether a worker asks how the command ends (initService.ended).
+    #[prost(bool, tag = "13")]
+    pub asked: bool,
+    /// Whether `unanswered` is counted among the ends already: a library
+    /// before ends were counted hands one over that is not.
+    #[prost(bool, tag = "14")]
+    pub unanswered_counted: bool,
+    /// The highest end a worker has asked past, so heard.
+    #[prost(uint64, tag = "15")]
+    pub heard: u64,
+    /// Whether the machine goes off after the last end.
+    #[prost(bool, tag = "16")]
+    pub last_end_goes_off: bool,
 }
 
 /// What init knows of a disk it mounted (disks::Mark), by its path.
@@ -111,9 +132,71 @@ mod tests {
                 id: 40,
                 disk: (254 << 8) | 16,
             }],
+            ends: 3,
+            last_end: Some(127 << 8),
+            asked: true,
+            unanswered_counted: true,
+            heard: 2,
+            last_end_goes_off: true,
         };
         let bytes = handoff.encode_to_vec();
         assert_eq!(Handoff::decode(bytes.as_slice()).unwrap(), handoff);
+    }
+
+    /// The handoff of a library from before ends were counted (fields 1 to
+    /// 10 alone).
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct Before {
+        #[prost(bool, tag = "2")]
+        dropped: bool,
+        #[prost(uint32, tag = "7")]
+        runs: u32,
+        #[prost(int32, optional, tag = "9")]
+        unanswered: Option<i32>,
+    }
+
+    /// An older library's handoff is read with no end counted, its
+    /// unanswered end not counted yet, and no worker asking; a newer one's
+    /// is read by an older library with what it knows and the rest left.
+    #[test]
+    fn a_handoff_reads_across_the_libraries_before_and_after_ends_were_counted() {
+        let before = Before {
+            dropped: true,
+            runs: 2,
+            unanswered: Some(3 << 8),
+        };
+        let read = Handoff::decode(before.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(
+            (read.dropped, read.runs, read.unanswered),
+            (true, 2, Some(3 << 8))
+        );
+        assert_eq!(
+            (
+                read.ends,
+                read.last_end,
+                read.asked,
+                read.unanswered_counted,
+                read.heard
+            ),
+            (0, None, false, false, 0)
+        );
+        assert!(!read.last_end_goes_off);
+        let after = Handoff {
+            dropped: true,
+            runs: 2,
+            unanswered: Some(3 << 8),
+            ends: 2,
+            last_end: Some(3 << 8),
+            asked: true,
+            unanswered_counted: true,
+            heard: 1,
+            last_end_goes_off: true,
+            ..Handoff::default()
+        };
+        assert_eq!(
+            Before::decode(after.encode_to_vec().as_slice()).unwrap(),
+            before
+        );
     }
 
     #[test]

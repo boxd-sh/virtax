@@ -865,6 +865,7 @@ impl Engine {
             self.shared.tell(Told::Frozen {
                 volume: volume.clone(),
                 live: fresh.clone(),
+                top: Some(live.clone()),
             });
             chain.frozen.push(live.clone());
             chain.live = Some(fresh);
@@ -985,6 +986,11 @@ impl Engine {
     fn remember(&self, layer: &Arc<Layer>) {
         if let Ok(mut layers) = self.layers.lock() {
             layers.insert(layer.name.clone(), Arc::clone(layer));
+        }
+        // A frozen layer opened whole here that holds nothing is said so,
+        // for the record to take it out of its chains (rules 10).
+        if layer.phase() == Phase::Whole && layer.holds_nothing() {
+            self.shared.say_empty(&layer.name);
         }
         // A layer opened here may already be whole in the pool, or pushed
         // in part, with its local copy here: the room keeper may let it go.
@@ -2761,6 +2767,127 @@ impl Engine {
         Ok(Layer::new(name.clone(), store, ExtentMap::default(), log))
     }
 
+    /// Takes `layers` out of `volume`'s chain here, as the record has: each
+    /// a frozen layer, whole in the pool and holding nothing, so that no read
+    /// of the volume changes. A layer the chain does not name (taken out
+    /// already, or never in it) is taken as done, so that an order given
+    /// again after a restart is answered the same. Refused, with nothing
+    /// changed, when one the chain names is its live layer, is not whole yet
+    /// or holds anything. A follow whose frozen layers name one is let go of,
+    /// to be made again from the record at the next follow, and a pinned
+    /// copy of one is let go of (unpinned), as nothing of it is to keep.
+    /// Answers the layers taken out now.
+    pub fn unchain(
+        &self,
+        volume: &VolumeName,
+        layers: &[LayerName],
+    ) -> Result<Vec<LayerName>, EngineError> {
+        let mut out = Vec::new();
+        // A pinned copy of a named layer is let go of too, once it is known
+        // to hold nothing where it is open here.
+        let pinned: Vec<LayerName> = layers
+            .iter()
+            .filter(|layer| self.is_pinned(layer))
+            .cloned()
+            .collect();
+        // One not open here (after a restart, its pin kept on this disk) is
+        // opened as its pin opens it, to be known; one that does not open
+        // is not known to hold nothing, and the unchain is refused, its pin
+        // kept: the worker names here every layer its view's chains do not.
+        for name in &pinned {
+            let layer = match self.known(name) {
+                Some(layer) => layer,
+                None => self.open_pinned(name).map_err(|why| {
+                    EngineError::Invalid(format!(
+                        "pinned layer {name} does not open here ({why}): it is not known to hold nothing, so it stays pinned and volume {volume}'s chain is left as it is"
+                    ))
+                })?,
+            };
+            if layer.phase() != Phase::Whole || !layer.holds_nothing() {
+                return Err(EngineError::Invalid(format!(
+                    "pinned layer {name} is not whole and empty here ({:?}, {} extents): it stays pinned and volume {volume}'s chain is left as it is",
+                    layer.phase(),
+                    layer.extents()
+                )));
+            }
+        }
+        if let Some(disk) = self.disk(volume) {
+            let chain = disk.chain();
+            if let Some(live) = &chain.live
+                && layers.contains(&live.name)
+            {
+                return Err(EngineError::Invalid(format!(
+                    "layer {} is volume {volume}'s live layer: it is not taken out of its chain",
+                    live.name
+                )));
+            }
+            for layer in chain
+                .frozen
+                .iter()
+                .filter(|layer| layers.contains(&layer.name))
+            {
+                if layer.phase() != Phase::Whole || !layer.holds_nothing() {
+                    return Err(EngineError::Invalid(format!(
+                        "layer {} of volume {volume} is not whole and empty here ({:?}, {} extents): it is not taken out of its chain",
+                        layer.name,
+                        layer.phase(),
+                        layer.extents()
+                    )));
+                }
+                out.push(layer.name.clone());
+            }
+            if !out.is_empty() {
+                let frozen: Vec<Arc<Layer>> = chain
+                    .frozen
+                    .iter()
+                    .filter(|layer| !layers.contains(&layer.name))
+                    .cloned()
+                    .collect();
+                disk.replace(Chain::new(chain.live.clone(), frozen));
+                tracing::info!(%volume, layers = ?out, "empty frozen layers are taken out of a volume's chain, as the record has");
+            }
+        }
+        if self.unfollow_chain(volume, layers) {
+            tracing::info!(%volume, ?layers, "a follow naming layers the record took out of the volume's chain is let go of, to be made again from the record");
+        }
+        if !pinned.is_empty() {
+            tracing::info!(%volume, layers = ?pinned, "pinned copies of empty layers the record took out of the volume's chain are let go of");
+            self.unpin(&pinned.into_iter().map(AnyLayer::Disk).collect::<Vec<_>>());
+        }
+        Ok(out)
+    }
+
+    /// Freezes `volume`'s live layer into `live` as [`Engine::freeze`] does,
+    /// but only if it was written since it was made (said by its own log,
+    /// so the same after a restart of this program or on the worker the
+    /// volume has just moved to). Else nothing is frozen: the live layer goes
+    /// on as it is, told so, and a capture or a hibernation names the
+    /// volume's layers as they are; for a volume with no frozen layer, none.
+    /// A live layer frozen into `live` already is told frozen again.
+    pub fn freeze_if_written(
+        &self,
+        volume: &VolumeName,
+        live: LayerName,
+    ) -> Result<(), EngineError> {
+        let disk = self
+            .disk(volume)
+            .ok_or_else(|| EngineError::NotWarm(volume.clone()))?;
+        let chain = disk.chain();
+        let Some(old) = chain.live.clone() else {
+            return Err(EngineError::NoLiveLayer(volume.clone()));
+        };
+        if old.is_released() || old.name == live || old.written() {
+            return self.freeze(volume, live);
+        }
+        tracing::info!(%volume, live = %old.name, "a volume's live layer was not written since it was made: it is not frozen, and goes on as it is");
+        self.shared.tell(Told::Unwritten {
+            volume: volume.clone(),
+            live: old.name.clone(),
+            top: chain.frozen.last().map(|layer| layer.name.clone()),
+        });
+        Ok(())
+    }
+
     pub fn freeze(&self, volume: &VolumeName, live: LayerName) -> Result<(), EngineError> {
         let _opening = self.forgetting.read().map_err(|_| EngineError::Stopped)?;
         let disk = self
@@ -2780,6 +2907,7 @@ impl Engine {
             self.shared.tell(Told::Frozen {
                 volume: volume.clone(),
                 live,
+                top: chain.frozen.last().map(|layer| layer.name.clone()),
             });
             return Ok(());
         }
@@ -2831,6 +2959,7 @@ impl Engine {
         self.shared.tell(Told::Frozen {
             volume: volume.clone(),
             live,
+            top: Some(old.name.clone()),
         });
         old.sealed();
         // The copy is made safe on the way to whole (`finish` waits for
@@ -2995,6 +3124,7 @@ impl Engine {
                 self.shared.tell(Told::Frozen {
                     volume: volume.clone(),
                     live: fresh,
+                    top: Some(live.clone()),
                 });
                 self.tell_dropped(volume)?;
                 return Ok(());

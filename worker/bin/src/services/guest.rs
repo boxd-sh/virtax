@@ -5,6 +5,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use anyhow::Context;
+
+use crate::work::durable;
 use prost::Message;
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
@@ -285,13 +287,43 @@ pub fn services_of(begin: Option<&[u8]>) -> Vec<String> {
 
 const LATEST: &str = "latest";
 
+/// A service's files, once made safe: unpacked aside, synced, and renamed to
+/// this name, which is on disk only once they are. A build before kept them
+/// at the digest alone, not made safe: those are used only until they can be
+/// fetched again, and never removed here, as a machine may have them in its
+/// assets.
+fn made_safe(hex: &str) -> String {
+    format!("{hex}.safe")
+}
+
+/// The files kept from before, if `latest` names some: as kept by a build
+/// before, not made safe, said so.
 fn kept_before(place: &Path) -> Option<PathBuf> {
     let latest = fs::read_to_string(place.join(LATEST)).ok()?;
-    let directory = place.join(latest.trim());
-    directory.is_dir().then_some(directory)
+    let named = latest.trim();
+    let directory = place.join(named);
+    if !directory.is_dir() {
+        return None;
+    }
+    if !named.ends_with(".safe") {
+        tracing::warn!(directory = %directory.display(), "a guest service's files were kept by a build before and not made safe: they are used as they are, and fetched again as soon as its registry answers");
+    }
+    Some(directory)
 }
 
 fn keep_once(place: &Path, service: &GuestService, fetch: &dyn Fetch) -> anyhow::Result<PathBuf> {
+    keep_once_with(place, service, fetch, &durable::Disk)
+}
+
+/// [`keep_once`], through `steps`. The files are whole only once made safe:
+/// unpacked aside, synced, renamed into place, its directory synced, and only
+/// then named the latest, synced too.
+fn keep_once_with(
+    place: &Path,
+    service: &GuestService,
+    fetch: &dyn Fetch,
+    steps: &dyn durable::Steps,
+) -> anyhow::Result<PathBuf> {
     let name = service.name.as_str();
     let digest = fetch.resolve(service.image.as_str())?;
     let hex = digest.strip_prefix("sha256:").unwrap_or(&digest).to_owned();
@@ -299,7 +331,8 @@ fn keep_once(place: &Path, service: &GuestService, fetch: &dyn Fetch) -> anyhow:
         !hex.is_empty() && hex.bytes().all(|byte| byte.is_ascii_alphanumeric()),
         "{digest:?} is not a digest"
     );
-    let directory = place.join(&hex);
+    let safe = made_safe(&hex);
+    let directory = place.join(&safe);
     if !directory.is_dir() {
         let making = place.join(format!(".{hex}.making"));
         if making.exists() {
@@ -315,11 +348,12 @@ fn keep_once(place: &Path, service: &GuestService, fetch: &dyn Fetch) -> anyhow:
             making.join(SERVICES).join(format!("{name}.json")),
             serde_json::to_vec(&manifest)?,
         )?;
-        fs::rename(&making, &directory)?;
+        durable::sync_tree(steps, &making)?;
+        durable::rename_kept(steps, &making, &directory)?;
     }
-    let latest = place.join(format!(".{LATEST}"));
-    fs::write(&latest, &hex)?;
-    fs::rename(&latest, place.join(LATEST))?;
+    let latest = place.join(LATEST);
+    durable::replace(steps, &latest, safe.as_bytes(), durable::Keeping::Synced)
+        .map_err(|error| anyhow::anyhow!("{} is not kept: {error}", latest.display()))?;
     Ok(directory)
 }
 
@@ -392,7 +426,7 @@ mod tests {
         let stop = CancellationToken::new();
         guests.keep(root.path(), &[configured("echo")], fake.clone(), &stop);
         let kept = until_kept(&guests, "echo").await;
-        assert_eq!(kept, root.path().join("echo/abc1"));
+        assert_eq!(kept, root.path().join("echo/abc1.safe"));
         assert_eq!(
             fs::read_to_string(kept.join("services/echo/bin/service")).unwrap(),
             "registry.test/echo:1@sha256:abc1"
@@ -440,7 +474,7 @@ mod tests {
         again.keep(root.path(), &[configured("echo")], fake.clone(), &stop);
         assert_eq!(
             until_kept(&again, "echo").await,
-            root.path().join("echo/abc1")
+            root.path().join("echo/abc1.safe")
         );
         assert_eq!(fake.unpacked.lock().unwrap().len(), 1);
         stop.cancel();
@@ -457,5 +491,66 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(guests.kept("echo"), None);
         stop.cancel();
+    }
+
+    /// A guest service's files are whole only once made safe: after a power
+    /// loss of either kind once they are kept, they are as unpacked. Files a
+    /// build before kept, not made safe, are used as they are while its
+    /// registry cannot be reached, as at the first start after an upgrade,
+    /// and replaced, never removed, once they are fetched and made safe.
+    #[test]
+    fn a_guest_service_s_files_are_kept_only_once_made_safe() {
+        use crate::work::durable::power_loss::{Lost, PowerLoss};
+        for lost in [Lost::Names, Lost::Bytes] {
+            let place = tempfile::tempdir().unwrap();
+            let fake = Fake::default();
+            *fake.digest.lock().unwrap() = "sha256:abc1".to_owned();
+            let steps = PowerLoss::default();
+            steps.written_by_others(place.path());
+            let kept = keep_once_with(place.path(), &configured("echo"), &fake, &steps).unwrap();
+            steps.lose(lost);
+            assert_eq!(kept_before(place.path()), Some(kept.clone()), "{lost:?}");
+            assert_eq!(
+                fs::read_to_string(kept.join(SERVICES).join("echo/bin/service")).unwrap(),
+                "registry.test/echo:1@sha256:abc1",
+                "{lost:?}: the files are as unpacked"
+            );
+        }
+        let place = tempfile::tempdir().unwrap();
+        let fake = Fake::default();
+        *fake.digest.lock().unwrap() = "sha256:abc1".to_owned();
+        let before = place.path().join("abc1");
+        let cut = before.join(SERVICES).join("echo/bin");
+        fs::create_dir_all(&cut).unwrap();
+        fs::write(cut.join("service"), "from before").unwrap();
+        fs::write(place.path().join(LATEST), "abc1").unwrap();
+        *fake.failing.lock().unwrap() = true;
+        assert_eq!(
+            kept_before(place.path()),
+            Some(before.clone()),
+            "the registry down at the first start after an upgrade: the files from before are used"
+        );
+        assert!(keep_once(place.path(), &configured("echo"), &fake).is_err());
+        *fake.failing.lock().unwrap() = false;
+        let kept = keep_once(place.path(), &configured("echo"), &fake).unwrap();
+        assert_eq!(
+            fake.unpacked.lock().unwrap().len(),
+            1,
+            "fetched again once it answers"
+        );
+        assert_eq!(kept, place.path().join("abc1.safe"));
+        assert_eq!(
+            kept_before(place.path()),
+            Some(kept.clone()),
+            "made safe, they replace them"
+        );
+        assert_eq!(
+            fs::read_to_string(kept.join(SERVICES).join("echo/bin/service")).unwrap(),
+            "registry.test/echo:1@sha256:abc1"
+        );
+        assert!(
+            before.is_dir(),
+            "the files from before are not removed: a machine may have them"
+        );
     }
 }
