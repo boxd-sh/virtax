@@ -7802,6 +7802,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         id: &MachineId,
         wanted: &Machine,
     ) -> anyhow::Result<()> {
+        if wanted.moving.is_none()
+            && waiting::reason(id, waiting::Source::Moved)
+                .is_some_and(|said| said.starts_with(MOVE_WAITS_FOR))
+        {
+            waiting::over(id, waiting::Source::Moved);
+        }
         if wanted.wanted == Phase::Stopped && !self.holds_volumes_for(id) {
             self.arriving(id, false);
         }
@@ -8064,7 +8070,17 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 // then, never by the move's freeze.
                 if let Some(point) = waiting_point(&self.parts.cluster.state(), id) {
                     tracing::info!(%id, %to, %point, "the machine's move waits until its capture is taken here: a point's disks are frozen only while its machine is held still for it");
+                    waiting::says(
+                        id,
+                        waiting::Source::Moved,
+                        format!("{MOVE_WAITS_FOR}{point} is taken here, before it moves to {to}"),
+                    );
                     return Ok(());
+                }
+                if waiting::reason(id, waiting::Source::Moved)
+                    .is_some_and(|said| said.starts_with(MOVE_WAITS_FOR))
+                {
+                    waiting::over(id, waiting::Source::Moved);
                 }
                 let span = machine_span(
                     virtax_program::telemetry::metrics::spans::MACHINE_MOVE,
@@ -11695,17 +11711,20 @@ fn runs_elsewhere_by_mistake(state: &State, id: &MachineId, phase: Phase) -> boo
         })
 }
 
-/// Of each disk of a machine that has a point neither taken nor failed, as
-/// `state` has them: the frozen layer each such point names as its disk's
-/// top, which is frozen only while the machine is held still for the point;
-/// None where a point's disk, or its top, is not known.
+/// Of each disk of a machine that has a point neither taken, failed nor
+/// ready, as `state` has them: the frozen layer each such point names as its
+/// disk's top, which is frozen only while the machine is held still for the
+/// point; None where a point's disk, or its top, is not known. A point that
+/// names no disks names no top, and a ready point has nothing left to freeze.
 fn waiting_tops(state: &State) -> BTreeMap<VolumeName, Option<BTreeSet<LayerName>>> {
     let mut waiting: BTreeMap<VolumeName, Option<BTreeSet<LayerName>>> = BTreeMap::new();
-    for point in state
-        .points
-        .values()
-        .filter(|point| point.kept == Kept::ForCallers && point.taken.is_none() && !point.failed)
-    {
+    for point in state.points.values().filter(|point| {
+        point.kept == Kept::ForCallers
+            && point.taken.is_none()
+            && !point.failed
+            && !point.ready
+            && !point.disks.is_empty()
+    }) {
         let Some(machine) = state.machines.get(&point.of) else {
             continue;
         };
@@ -11730,8 +11749,11 @@ fn waiting_tops(state: &State) -> BTreeMap<VolumeName, Option<BTreeSet<LayerName
     waiting
 }
 
-/// The first point of machine `id` neither taken nor failed, as `state` has
-/// it: a move of the machine waits until it is taken, as a point's disks are
+/// How a machine's waiting reason begins while its move waits for a point.
+const MOVE_WAITS_FOR: &str = "its move waits until its capture as point ";
+
+/// The first point of machine `id` neither taken, failed nor ready, as
+/// `state` has it: a move of the machine waits until it is taken, as a point's disks are
 /// frozen only while its machine is held still for it.
 fn waiting_point(state: &State, id: &MachineId) -> Option<PointId> {
     state
@@ -11742,6 +11764,7 @@ fn waiting_point(state: &State, id: &MachineId) -> Option<PointId> {
                 && point.kept == Kept::ForCallers
                 && point.taken.is_none()
                 && !point.failed
+                && !point.ready
         })
         .map(|(point, _)| point.clone())
 }
