@@ -422,3 +422,31 @@ fn from_the_tenth_rules_a_top_that_left_with_nothing_under_it_gives_a_point_disk
         "the ask's top that left is read through as well"
     );
 }
+
+#[test]
+fn from_the_tenth_rules_a_point_failed_before_the_word_leaves_nothing_noted() {
+    let mut state = back_to_back();
+    assert_eq!(captures_of(&state, "d1").len(), 1);
+    transition(&mut state, "m1", Phase::Stopped);
+    assert!(
+        state
+            .table::<Points>()
+            .get(&String::from("p2"))
+            .is_some_and(|point| point.failed.is_some()),
+        "the point fails: its machine stopped before its state was kept"
+    );
+    assert_eq!(captures_of(&state, "d1"), [], "and its capture's note goes");
+    let before = layers(&state, "d1");
+    grant(&mut state, 5, Name::Disk(String::from("d1-live")));
+    whole(&mut state, Name::Disk(String::from("d1-live")));
+    done::<proto::Noted>(report(
+        &mut state,
+        Reported::HoldsNothing(String::from("d1-live")),
+    ));
+    assert_ne!(layers(&state, "d1"), before);
+    assert_eq!(
+        captures_of(&state, "d1"),
+        [],
+        "a layer taken out later notes nothing on it"
+    );
+}

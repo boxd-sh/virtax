@@ -4201,6 +4201,26 @@ fn capture(state: &mut State, change: proto::CaptureMachine) -> Applied {
     Ok(Answer::of(&point))
 }
 
+/// Forgets what the volumes of `point`'s machine's disks note of its
+/// capture: the point is removed, or failed before its word came.
+fn forget_captures(state: &mut State, point: &model::Point) {
+    let disks: HashSet<&str> = point.disks.iter().map(|disk| disk.disk.as_str()).collect();
+    for block in blocks(point.shape.as_ref()) {
+        if volume(state, &block.disk).is_some_and(|volume| {
+            volume
+                .captures
+                .iter()
+                .any(|capture| disks.contains(capture.disk.as_str()))
+        }) {
+            state.update::<Volumes, _>(&block.disk, |volume| {
+                volume
+                    .captures
+                    .retain(|capture| !disks.contains(capture.disk.as_str()));
+            });
+        }
+    }
+}
+
 fn carrier(state: &State, point: &str) -> String {
     state
         .table::<Carried>()
@@ -4250,20 +4270,7 @@ fn remove_point(state: &mut State, change: proto::RemovePoint) -> Applied {
     for disk in &point.disks {
         state.delete::<Volumes>(&disk.disk);
     }
-    for block in blocks(point.shape.as_ref()) {
-        if volume(state, &block.disk).is_some_and(|volume| {
-            volume
-                .captures
-                .iter()
-                .any(|capture| frozen.contains(capture.disk.as_str()))
-        }) {
-            state.update::<Volumes, _>(&block.disk, |volume| {
-                volume
-                    .captures
-                    .retain(|capture| !frozen.contains(capture.disk.as_str()));
-            });
-        }
-    }
+    forget_captures(state, &point);
     state.delete::<Taken>(&point.id);
     if let Some(hidden) = state
         .delete::<Carried>(&point.id)
@@ -5130,6 +5137,9 @@ fn fail_points(state: &mut State) {
         }
     }
     for (id, why) in failed {
+        if let Some(point) = state.table::<Points>().get(&id).cloned() {
+            forget_captures(state, &point);
+        }
         fail_frozen(state, &id, &why);
         state.update::<Points, _>(&id, |point| point.failed = Some(why));
         state.delete::<Carried>(&id);
