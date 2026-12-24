@@ -251,24 +251,48 @@ impl Lane {
 #[cfg(test)]
 mod lane_tests;
 
+/// From when [`unanswered`] counts the silence of the control nodes.
+#[derive(Clone, Copy)]
+enum Counted {
+    /// From the majority's last answer: for a change still waiting for its
+    /// turn, which nothing is lost by refusing.
+    FromTheAnswer,
+    /// From that answer, but from no earlier than `since`, when the change
+    /// was put to them: so that a change put once the leader's lease is over
+    /// is refused by openraft, which knows, and not answered unknown first.
+    NoEarlierThanSince,
+}
+
+/// Why a change put to the control nodes is answered unknown: its entry
+/// stays in the leader's log, and the next majority makes it or not.
+const UNANSWERED: &str =
+    "no majority of the control nodes has answered this leader: the change may or may not be made";
+
 /// Returns once no majority of the control nodes has answered this leader
 /// for as long as the others wait before they choose another one: then a
 /// change not yet put to them is refused, since they may have chosen
-/// another leader and nothing it waits for can come. Counted from `since`,
+/// another leader and nothing it waits for can come, and a change put to
+/// them is answered unknown, as the next majority makes it or not. Counted
+/// from `since`,
 /// when the change began to wait, while no majority has answered the leader
 /// at all (just after its election or a start). Never for a leader that is
 /// the only control node: it needs no other's answer.
-async fn unanswered(raft: &Raft, since: tokio::time::Instant) {
+async fn unanswered(raft: &Raft, since: tokio::time::Instant, counted: Counted) {
     use openraft::Instant as _;
     let metrics = raft.metrics();
     loop {
         let left = {
             let now = metrics.borrow_watched();
             let alone = now.membership_config.membership().voter_ids().count() < 2;
-            let answered = now
+            let acked = now
                 .last_quorum_acked
                 .as_ref()
-                .map_or_else(|| since.elapsed(), |answered| answered.elapsed());
+                .map(|answered| answered.elapsed());
+            let answered = match (acked, counted) {
+                (None, _) => since.elapsed(),
+                (Some(acked), Counted::FromTheAnswer) => acked,
+                (Some(acked), Counted::NoEarlierThanSince) => acked.min(since.elapsed()),
+            };
             (!alone).then(|| crate::heard::LEADER_LOST_AFTER.saturating_sub(answered))
         };
         match left {
@@ -438,15 +462,23 @@ impl Proposer {
             let _turn = tokio::select! {
                 biased;
                 turn = turn => turn?,
-                () = unanswered(raft, since) => {
+                () = unanswered(raft, since, Counted::FromTheAnswer) => {
                     tracing::warn!(from, "a change waiting to be put to the control nodes is refused: no majority of them has answered this leader for as long as they wait before choosing another");
                     crate::raft::metrics::proposed("no_leader");
                     return Err(NotProposed::NoLeader);
                 }
             };
-            let res = raft
-                .client_write(proposal)
-                .await
+            let put = tokio::time::Instant::now();
+            let answered = tokio::select! {
+                biased;
+                answered = raft.client_write(proposal) => answered,
+                () = unanswered(raft, put, Counted::NoEarlierThanSince) => {
+                    tracing::warn!(from, "a change put to the control nodes is answered unknown: no majority of them has answered this leader for as long as they wait before choosing another, and it may or may not be made");
+                    crate::raft::metrics::proposed("unknown");
+                    return Err(NotProposed::Unknown(UNANSWERED.to_owned()));
+                }
+            };
+            let res = answered
                 .map(|written| {
                     tracing::debug!(at = written.data.at, "a change is agreed and answered");
                     (Position(written.data.at), written.data.outcome)
