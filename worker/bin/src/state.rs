@@ -1580,6 +1580,20 @@ impl State {
                 Ok(())
             }
             Change::HoldsNothing { layer } => {
+                // As the record has it: refused for a layer some volume has
+                // live, and a layer an image names stays in its chains.
+                if self
+                    .volumes
+                    .values()
+                    .any(|volume| volume.live.as_ref() == Some(layer))
+                {
+                    return Err(Refused::Wrong(String::from(
+                        "a layer that no volume has as its live layer",
+                    )));
+                }
+                if self.images.contains(layer) {
+                    return Ok(());
+                }
                 for volume in self.volumes.values_mut() {
                     volume.frozen.retain(|frozen| frozen != layer);
                 }
@@ -2307,6 +2321,50 @@ mod tests {
             arriving: None,
             begin: None,
         }
+    }
+
+    /// A layer said to hold nothing leaves every chain as the record has it
+    /// (from the tenth rules), but not one some volume has live, which is
+    /// refused, nor one an image names, which stays in its chains.
+    #[test]
+    fn a_layer_said_to_hold_nothing_leaves_chains_but_not_a_live_one_nor_an_image_s() {
+        let mut state = State::new(64 * MIB, Vec::new());
+        let volume = |frozen: &[&str], live: &str| Volume {
+            size: 64 * MIB,
+            frozen: frozen.iter().map(|layer| LayerName::from(*layer)).collect(),
+            live: Some(live.into()),
+            open: None,
+            held: None,
+            left: None,
+        };
+        state
+            .volumes
+            .insert("a".into(), volume(&["empty", "image"], "a-live"));
+        state
+            .volumes
+            .insert("b".into(), volume(&["empty"], "b-live"));
+        state.images.insert("image".into());
+        let said = |layer: &str| Change::HoldsNothing {
+            layer: layer.into(),
+        };
+        state.apply(&said("empty")).unwrap();
+        assert_eq!(
+            state.volumes[&VolumeName::from("a")].frozen,
+            vec![LayerName::from("image")]
+        );
+        assert!(state.volumes[&VolumeName::from("b")].frozen.is_empty());
+        state.apply(&said("image")).unwrap();
+        assert_eq!(
+            state.volumes[&VolumeName::from("a")].frozen,
+            vec![LayerName::from("image")],
+            "a layer an image names stays"
+        );
+        let before = state.volumes.clone();
+        assert!(
+            state.apply(&said("a-live")).is_err(),
+            "a live layer is refused"
+        );
+        assert_eq!(state.volumes, before, "and nothing changes");
     }
 
     fn frozen_base(state: &mut State) {

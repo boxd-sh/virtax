@@ -9854,9 +9854,24 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             };
             // From the tenth rules a disk not written since it was last
             // frozen is not frozen again: asked of the one step a freeze
-            // takes as the machine is held still. A disk behind by more
+            // takes as the machine is held still, and only while this
+            // worker's view has the layer the storage server writes (its
+            // live layer, or one of its frozen ones). A storage server ahead
+            // of the view, with a freeze the view has not applied yet, would
+            // have the disk left as it is under a top that lacks that
+            // freeze's layer: it is frozen as before. A disk behind by more
             // steps is brought up as before.
-            let if_written = tenth && through.len() == 1;
+            let view_current = match (now.volumes.get(volume), here.as_ref()) {
+                (Some(found), Some(here)) => {
+                    found.live.as_ref() == Some(here) || found.frozen.contains(here)
+                }
+                (_, None) => true,
+                (None, Some(_)) => false,
+            };
+            let if_written = tenth && through.len() == 1 && view_current;
+            if tenth && !view_current {
+                tracing::info!(%id, %volume, here = ?here, "the storage server writes a layer this worker's view does not have yet: the disk is frozen as before, not asked whether it was written");
+            }
             if if_written {
                 self.parts.link.heard.forget_unwritten(volume);
             }

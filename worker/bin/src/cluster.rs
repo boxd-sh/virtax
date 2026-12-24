@@ -469,6 +469,13 @@ pub trait Cluster: Send + Sync + 'static {
     }
 }
 
+/// A volume's chain as a view has it: its frozen layers and its live one.
+#[cfg(test)]
+type ChainSeen = (
+    Vec<crate::names::LayerName>,
+    Option<crate::names::LayerName>,
+);
+
 pub struct Local {
     node: NodeName,
     path: PathBuf,
@@ -492,6 +499,11 @@ pub struct Local {
     /// written since it was last frozen is not frozen again.
     #[cfg(test)]
     rules: std::sync::atomic::AtomicU32,
+    /// A test's view behind the record: volumes whose chain the view still
+    /// has as it was (frozen layers, live layer), though the record applied
+    /// more of it, as a worker's view lags a change it has not applied yet.
+    #[cfg(test)]
+    behind: Mutex<std::collections::BTreeMap<VolumeName, ChainSeen>>,
 }
 
 impl Local {
@@ -522,6 +534,8 @@ impl Local {
             dropping_transitions: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             rules: std::sync::atomic::AtomicU32::new(0),
+            #[cfg(test)]
+            behind: Mutex::default(),
         })
     }
 
@@ -535,6 +549,30 @@ impl Local {
     #[cfg(test)]
     pub fn at_the_tenth_rules(&self) {
         self.rules.store(10, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Has this worker's view keep `volume`'s chain as `frozen` under
+    /// `live`, whatever the record applies, until [`Local::caught_up`].
+    #[cfg(test)]
+    pub fn view_behind(
+        &self,
+        volume: VolumeName,
+        frozen: Vec<crate::names::LayerName>,
+        live: Option<crate::names::LayerName>,
+    ) {
+        self.behind
+            .lock()
+            .expect("the view is not poisoned")
+            .insert(volume, (frozen, live));
+    }
+
+    /// Has this worker's view follow the record again.
+    #[cfg(test)]
+    pub fn caught_up(&self) {
+        self.behind
+            .lock()
+            .expect("the view is not poisoned")
+            .clear();
     }
 
     /// Has the cluster drop every machine's transition registered from now
@@ -598,6 +636,8 @@ impl Local {
             dropping_transitions: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             rules: std::sync::atomic::AtomicU32::new(0),
+            #[cfg(test)]
+            behind: Mutex::default(),
         }
     }
 
@@ -735,12 +775,24 @@ impl Cluster for Local {
     }
 
     fn state(&self) -> Arc<State> {
-        Arc::new(
-            self.state
-                .lock()
-                .expect("the state is not poisoned")
-                .clone(),
-        )
+        #[cfg_attr(
+            not(test),
+            allow(unused_mut, reason = "only a test's view is held behind")
+        )]
+        let mut state = self
+            .state
+            .lock()
+            .expect("the state is not poisoned")
+            .clone();
+        #[cfg(test)]
+        for (volume, (frozen, live)) in self.behind.lock().expect("the view is not poisoned").iter()
+        {
+            if let Some(found) = state.volumes.get_mut(volume) {
+                found.frozen.clone_from(frozen);
+                found.live.clone_from(live);
+            }
+        }
+        Arc::new(state)
     }
 
     #[cfg(test)]
