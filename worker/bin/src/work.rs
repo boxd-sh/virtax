@@ -2880,6 +2880,12 @@ async fn fetched_into(
     Ok(bytes)
 }
 
+/// A start the vmm refused because it cannot build the machine on this
+/// host, with why, in the vmm's words: counted as an end at the start.
+#[derive(Debug, thiserror::Error)]
+#[error("the vmm cannot build the machine: {0}")]
+struct CannotBuild(String);
+
 fn refused(what: &'static str) -> impl FnOnce(tonic::Status) -> anyhow::Error {
     move |status| anyhow!("the vmm refused to {what}: {}", status.message())
 }
@@ -4294,6 +4300,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             let now = back.running.as_ref().map(|running| running.phase);
             let quiet = plain
                 && !back.failed
+                && back.ended.is_none()
                 && was == now
                 && back.captured.is_empty()
                 && shared.parts.cluster.generation() == seen;
@@ -8240,7 +8247,18 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 .instrument(span)
                 .await;
                 crate::metered::operation(op, started, crate::metered::Outcome::of(&res));
-                res?;
+                match res {
+                    Err(error) if error.downcast_ref::<CannotBuild>().is_some() => {
+                        tracing::warn!(%id, "{error:#}");
+                        waiting::over(id, waiting::Source::Worker);
+                        self.ended = Some(
+                            error
+                                .downcast_ref::<CannotBuild>()
+                                .map(|cannot| cannot.0.clone()),
+                        );
+                    }
+                    res => res?,
+                }
             }
             (None, Phase::Stopped) => {
                 let holds = lock(&self.held)
@@ -9939,7 +9957,15 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 crate::metered::begun(vmm_start_at, outcome);
             }
             let busy = start_res
-                .map_err(refused("start the machine"))?
+                .map_err(|status| {
+                    match virtax_program::failure_detail::<machine::CannotStart>(
+                        &status,
+                        "virtax.machine.CannotStart",
+                    ) {
+                        Some(cannot) => anyhow::Error::new(CannotBuild(cannot.why)),
+                        None => refused("start the machine")(status),
+                    }
+                })?
                 .into_inner();
             Ok::<_, anyhow::Error>((
                 phase(busy.phase)?,

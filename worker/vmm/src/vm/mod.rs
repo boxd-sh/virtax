@@ -392,13 +392,21 @@ impl Maker {
             tap.largest.bytes(),
             tap.tap.as_str(),
             usize::from(self.cpus),
+            &self.guest,
+            std::path::Path::new(virtio::net::VHOST_NET),
         )
-        .with_context(|| {
-            format!(
-                "cannot open the tap {} for the net {}",
+        .map_err(|unmade| match unmade {
+            virtio::net::Unmade::Tap(error) => anyhow::anyhow!(
+                "cannot open the tap {} for the net {}: {error}",
                 tap.tap.as_str(),
                 net.name
-            )
+            ),
+            virtio::net::Unmade::Vhost { path, error } => {
+                anyhow::anyhow!("cannot open {path} for the net {}: {error}", net.name)
+            }
+            virtio::net::Unmade::Owned { path, error } => {
+                anyhow::anyhow!("cannot set up {path} for the net {}: {error:#}", net.name)
+            }
         })?;
         Ok((
             Label {

@@ -103,6 +103,15 @@ struct Ending {
 
 impl Ending {
     async fn start(name: &str, why_ended: Option<&str>) -> Self {
+        Self::with(name, |starts| {
+            *starts.ending.lock().unwrap() = Some(why_ended.map(String::from));
+        })
+        .await
+    }
+
+    /// A worker with one machine `name` whose command init does not begin,
+    /// whose vmms start as `set` has them.
+    async fn with(name: &str, set: impl FnOnce(&StartsOf)) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let local = Arc::new(
             Local::open(
@@ -139,7 +148,7 @@ impl Ending {
         processes
             .silent
             .store(true, std::sync::atomic::Ordering::Release);
-        *processes.starts.ending.lock().unwrap() = Some(why_ended.map(String::from));
+        set(&processes.starts);
         let root = VolumeName::from(format!("{name}.root").as_str());
         want(
             &local,
@@ -426,4 +435,53 @@ fn the_words_say_the_times_the_reason_and_at_what_time_it_is_started_next() {
         could_not_start(5, since, Some(""), at(24, 0, 6)),
         "its worker could not start it, 5 times since 21:02 UTC; it is started again at 00:00 UTC"
     );
+}
+
+/// A start the vmm refuses because it cannot build the machine on its host,
+/// as one without vhost-net: counted as an end at the start, with the vmm's
+/// reason, and started again less and less often, past the tries that end
+/// other failed work.
+#[tokio::test]
+async fn a_start_the_vmm_cannot_build_is_counted_as_an_end_at_the_start() {
+    const NO_VHOST: &str =
+        "cannot open /dev/vhost-net for the net eth0: No such file or directory (os error 2)";
+    let ending = Ending::with("cannot-be-built", |starts| {
+        *starts.cannot_build.lock().unwrap() = Some(String::from(NO_VHOST));
+    })
+    .await;
+
+    let (once, _) = ending.words("once").await;
+    assert_eq!(why_said(&once, "once"), format!(": {NO_VHOST}"));
+    let (five, _) = ending.words("5 times").await;
+    assert_eq!(why_said(&five, "5 times"), format!(": {NO_VHOST}"));
+    assert!(
+        ending.starts() >= 5,
+        "it is started again past the tries that end other failed work"
+    );
+    assert!(
+        !waiting::holds(&ending.id, waiting::Source::Worker),
+        "only the words of the end at the start are said"
+    );
+    let state = ending.local.state();
+    let machine = &state.machines[&ending.id];
+    assert_eq!(
+        (machine.phase, machine.wanted),
+        (Phase::Stopped, Phase::Running)
+    );
+
+    *ending.processes.starts.cannot_build.lock().unwrap() = None;
+    ending
+        .processes
+        .silent
+        .store(false, std::sync::atomic::Ordering::Release);
+    want(&ending.local, phase_of("cannot-be-built", Phase::Running)).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while waiting::holds(&ending.id, waiting::Source::Ended) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the words go once the machine runs");
+
+    ending.end().await;
 }
