@@ -163,7 +163,8 @@ async fn an_end_says_whether_the_machine_goes_off_after_it() {
 }
 
 /// The machine goes off after an end unless init starts the command again
-/// or the command asked the machine to restart; always while it stops.
+/// or the command asked the machine to restart; never after one init's own
+/// stop brought about.
 #[test]
 fn whether_the_machine_goes_off_follows_when_it_ends() {
     let state = |policy: WhenItEnds, stopping: bool| State {
@@ -195,8 +196,16 @@ fn whether_the_machine_goes_off_follows_when_it_ends() {
             "{policy:?} {ending:?}"
         );
     }
-    assert!(
-        goes_off(&state(WhenItEnds::Restart, true), ok),
-        "a machine stopping"
-    );
+    for policy in [
+        WhenItEnds::Stop,
+        WhenItEnds::Restart,
+        WhenItEnds::RestartOnFailure,
+    ] {
+        for ending in [ok, failed, interrupt] {
+            assert!(
+                !goes_off(&state(policy, true), ending),
+                "an end init's own stop brought about: {policy:?} {ending:?}"
+            );
+        }
+    }
 }

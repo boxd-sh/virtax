@@ -423,13 +423,14 @@ pub struct Machine {
     waiting: Arc<Waiting>,
 }
 
-/// Whether the machine goes off after `ending`: unless init starts the
-/// command again (whenItEnds restart, or restart on failure after one that
-/// failed) or the command asked the machine to restart; and always while it
-/// is stopping.
+/// Whether the machine goes off after `ending` by itself: unless init starts
+/// the command again (whenItEnds restart, or restart on failure after one
+/// that failed) or the command asked the machine to restart. An end init's
+/// own stop brought about is not one: the machine stops because it was
+/// asked to, and shows no end it did not have.
 fn goes_off(state: &State, ending: Ending) -> bool {
     if state.stopping {
-        return true;
+        return false;
     }
     match (ending.asked(), policy(state)) {
         (Some(off), _) => off == disks::Off::PowerOff,

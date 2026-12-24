@@ -420,6 +420,55 @@ async fn a_restarting_command_s_ends_are_answered_and_not_held(policy: WhenItEnd
     stops(&machine).await;
 }
 
+/// A command init's own stop ends: its end is counted and answered with
+/// goesOff false, for the machine stops because it was asked to, though its
+/// whenItEnds would have it go off after an end of its own.
+async fn an_end_init_s_stop_brought_about_does_not_go_off(policy: WhenItEnds) {
+    #[expect(
+        clippy::zombie_processes,
+        reason = "the machine's own reaper waits for it"
+    )]
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "exec sleep 60"])
+        .stdout(Piped::piped())
+        .stderr(Piped::piped())
+        .spawn()
+        .expect("sh runs");
+    let pid = i32::try_from(child.id()).expect("a pid");
+    // SAFETY: pidfd_open takes plain numbers and returns a new descriptor or -1.
+    let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    let pidfd = i32::try_from(pidfd).expect("a descriptor");
+    assert!(pidfd >= 0, "{}", io::Error::last_os_error());
+    let output = OwnedFd::from(child.stdout.take().expect("the output")).into_raw_fd();
+    let errors = OwnedFd::from(child.stderr.take().expect("the errors")).into_raw_fd();
+    let machine = Machine::resume(Handoff {
+        begun: Some(begun(policy)),
+        runs: 1,
+        asked: true,
+        command: Some(handoff::Command {
+            pid,
+            pidfd,
+            output,
+            errors,
+            ended: None,
+        }),
+        ..Handoff::default()
+    });
+    let answer = within("stop", machine.stop(1.0)).await;
+    assert!(answer.stopped);
+    let ended = within("the end's answer", machine.told.answer(0)).await;
+    let end = ended.end.expect("the end is counted and answered");
+    assert_eq!(end.number, 1);
+    assert!(!end.goes_off, "the machine was asked to stop");
+    assert!(!said_not_taken(&machine), "nothing waited on it");
+}
+
+alone!(
+    an_end_init_s_own_stop_brought_about_does_not_go_off,
+    inside_an_end_init_s_stop_brought_about_does_not_go_off,
+    an_end_init_s_stop_brought_about_does_not_go_off,
+    WhenItEnds::Stop
+);
 alone!(
     a_restarting_command_s_ends_are_counted_and_answered_and_not_held,
     inside_a_restarting_command_s_ends_are_answered_and_not_held,
