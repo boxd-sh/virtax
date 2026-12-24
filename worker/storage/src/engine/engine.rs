@@ -2643,7 +2643,14 @@ impl Engine {
         // is made safe, before anything of the freeze is told.
         let end = old.seal();
         let (pushed, _) = old.pushed_and_end();
-        if let Err(why) = self.make_end_safe(&old, end) {
+        // With the push at the end already, the pool holds it: nothing more
+        // is made safe on the hold, and the record of where the layer ends
+        // is written after the freeze is told.
+        let behind = pushed < end;
+        if let Err(why) = match behind {
+            true => self.make_end_safe(&old, end),
+            false => Ok(()),
+        } {
             old.unseal();
             if let Err(error) = remove_layer_dir(&fresh) {
                 tracing::warn!(layer = %fresh.name, %error, "the new live layer of a refused freeze was not removed from this worker's disk");
@@ -2672,6 +2679,11 @@ impl Engine {
             let syncing = Arc::clone(&old);
             self.shared
                 .spawn(format!("virtax-sync-{}", old.name), move || {
+                    // Off the hold: the record still says the copy is this
+                    // build's, which the next open holds to `safe`.
+                    if !behind && let Err(error) = super::layer::frozen_at(&syncing, end) {
+                        tracing::warn!(layer = %syncing.name, %error, "where a frozen layer ends was not recorded on this worker's disk; the pool holds it");
+                    }
                     if let Err(error) = syncing.sync() {
                         tracing::warn!(layer = %syncing.name, %error, "a frozen layer's copy was not synced on this worker's disk; it is synced again before the layer is told whole");
                     }
