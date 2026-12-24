@@ -401,3 +401,55 @@ async fn a_volume_given_up_and_ordered_warm_again_is_to_be_given_up_again() {
         assert_eq!(state(&link), (true, true), "given up and dropped again");
     }
 }
+
+/// What the storage server writes a volume to is its word on this
+/// conversation only: once it starts again, what it said before, warm or
+/// frozen, is not known until it says it anew, so that a hold never steps
+/// from a layer the storage server may not write any more.
+#[tokio::test]
+async fn what_a_storage_server_said_it_writes_a_volume_to_is_not_its_word_once_it_starts_again() {
+    let directory = tempfile::tempdir().unwrap();
+    let cluster = Arc::new(
+        Local::open(
+            "worker-0".into(),
+            directory.path().join("record.json"),
+            || State::new(64 << 20, Vec::new()),
+        )
+        .unwrap(),
+    );
+    let link = Link::open(directory.path().join("nobody.sock"), cluster.clone());
+    let told =
+        |told: wire::told::Told| wire::talk_answer::Said::Told(wire::Told { told: Some(told) });
+    let volume = VolumeName::from("dsk_a");
+    let known = |link: &Link| link.heard.read(|heard| heard.says_what_it_writes(&volume));
+    let warm = || {
+        told(wire::told::Told::Warm(wire::TellWarm {
+            volume: "dsk_a".into(),
+            live: "dsk_a.1".into(),
+            held: false,
+        }))
+    };
+    hear(cluster.as_ref(), &link.heard, warm()).await;
+    assert!(known(&link), "told warm on this conversation");
+    super::not_said_yet_for_test(&link.heard);
+    assert!(
+        !known(&link),
+        "a storage server started again: what it said before is not its word"
+    );
+    hear(cluster.as_ref(), &link.heard, warm()).await;
+    assert!(known(&link), "told warm on the new conversation");
+    hear(
+        cluster.as_ref(),
+        &link.heard,
+        told(wire::told::Told::Frozen(wire::TellFrozen {
+            volume: "dsk_a".into(),
+            live: "dsk_a.2".into(),
+        })),
+    )
+    .await;
+    super::not_said_yet_for_test(&link.heard);
+    assert!(
+        !known(&link),
+        "nor what it froze it to before it started again"
+    );
+}

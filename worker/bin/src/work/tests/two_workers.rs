@@ -994,6 +994,15 @@ impl Writing {
         }
         std::mem::take(&mut *self.said.lock().unwrap())
     }
+
+    /// Ends the guest of a machine whose disk is lost: its requests are never
+    /// answered, so its thread may have given up on them already.
+    fn end_with_its_disk_lost(mut self) {
+        self.asked.lock().unwrap().end = true;
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 fn attach(runtime: &tokio::runtime::Handle, side: &Serves, volume: &str) -> u64 {
@@ -2580,5 +2589,121 @@ async fn a_point_tried_before_one_asked_before_it_waits_for_it_and_both_are_take
     bench.holds_through("pnt-mis-a", through).await;
     bench.holds_through("pnt-mis-b", through).await;
     super::super::lock(&super::super::MISORDERED).remove(&MachineId::from(machine));
+    bench.down().await;
+}
+
+impl Bench {
+    /// Stops side `side`'s storage server, as a crash or a restart takes it
+    /// away: every conversation with it ends.
+    async fn stop_storage(&mut self, side: usize) {
+        if let Some(serving) = self.sides[side].storage.take() {
+            serving.stop.cancel();
+            let _ = serving.served.await;
+        }
+    }
+
+    /// Starts side `side`'s storage server again, on what it kept.
+    fn start_storage(&mut self, side: usize) {
+        let side = &mut self.sides[side];
+        side.storage = Some(serve_storage(&side.directory, &side.memories, &self.stop));
+    }
+}
+
+/// A running machine whose disk its storage server cannot open once it
+/// started again (two captures asked while it was away, as in issue 2017:
+/// the captures are refused, "volume ... is not warm here") is never stuck:
+/// a stop by force lets its disk go as it is (the storage server makes whole
+/// what it wrote and does not ask for the layer no server made), the machine
+/// is said stopped once it has, as every stopped machine is, the record has
+/// the disk let go, and the points asked of it fail, as points of a machine
+/// that stopped before their state was kept.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "passes once the storage server lets go a volume whose chain names a layer no server made (#2019)"]
+async fn a_machine_whose_disk_cannot_be_had_back_is_ended_by_a_stop_by_force_and_its_points_fail() {
+    let mut bench = Bench::up(0, None).await;
+    let (machine, disk) = ("mch-lost", "dsk-mch-lost");
+    bench.machine(machine, "worker-0").await;
+    let writing = Writing::start(machine, disk, &bench.serves());
+    bench.ok("the first writes", writing.until_written(LEG / 4).await);
+    bench.stop_storage(0).await;
+    bench.capture(machine, "pnt-lost-a").await;
+    bench.capture(machine, "pnt-lost-b").await;
+    bench.start_storage(0);
+    let stuck = tokio::time::timeout(PATIENCE, async {
+        loop {
+            let waits =
+                crate::waiting::reason(&MachineId::from(machine), crate::waiting::Source::Capture)
+                    .unwrap_or_default();
+            if waits.contains("is not warm here") {
+                return waits;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    let Ok(stuck) = stuck else {
+        bench.fail(&format!(
+            "the machine's captures are not refused for its disk, so the case is not tried: {:?}",
+            bench.placed(machine)
+        ));
+    };
+    tracing::info!(stuck, "the machine waits for its disk");
+    bench
+        .propose(cluster::change::Change::StopMachine(cluster::StopMachine {
+            machine: machine.into(),
+            force: true,
+            grace: 0,
+        }))
+        .await;
+    let stopped = tokio::time::timeout(PATIENCE, async {
+        while !bench
+            .placed(machine)
+            .is_some_and(|placed| placed.phase() == model::Phase::Stopped)
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    if stopped.is_err() {
+        bench.fail(&format!(
+            "a stop by force does not end the machine whose disk cannot be had back: {:?}",
+            bench.placed(machine)
+        ));
+    }
+    let volume = bench
+        .agreed()
+        .table::<virtax_cluster::state::Volumes>()
+        .get(&String::from(disk))
+        .cloned();
+    assert!(
+        volume
+            .as_ref()
+            .is_some_and(|volume| volume.open.is_none() && volume.held.is_none()),
+        "the disk is let go in the record once the machine is stopped: {volume:?}"
+    );
+    let failed = tokio::time::timeout(PATIENCE, async {
+        loop {
+            let agreed = bench.agreed();
+            let table = agreed.table::<virtax_cluster::state::Points>();
+            let why: Vec<Option<String>> = ["pnt-lost-a", "pnt-lost-b"]
+                .iter()
+                .map(|point| {
+                    table
+                        .get(&String::from(*point))
+                        .and_then(|found| found.failed.clone())
+                })
+                .collect();
+            if why.iter().all(Option::is_some) {
+                return why;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    let Ok(failed) = failed else {
+        bench.fail("the points of the machine stopped are not failed");
+    };
+    tracing::info!(?failed, "the points failed");
+    writing.end_with_its_disk_lost();
     bench.down().await;
 }
