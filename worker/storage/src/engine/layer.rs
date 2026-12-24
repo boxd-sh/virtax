@@ -176,6 +176,10 @@ pub struct Layer {
     /// Every place the layer is made of once it is whole, when this storage
     /// server knows them all.
     whole_places: Mutex<Option<Vec<(PoolName, u64)>>>,
+    /// Held for as long as a sync of the copy runs: a sync that finds
+    /// nothing left to sync waits for one under way to end, so that what
+    /// either took up is on the disk once it answers.
+    syncing: Mutex<()>,
 }
 
 /// A guest's writes that wait for the thread that holds the log to append
@@ -651,6 +655,7 @@ impl Layer {
             throttled: std::sync::atomic::AtomicBool::new(false),
             starved: std::sync::atomic::AtomicBool::new(false),
             removed: std::sync::atomic::AtomicBool::new(false),
+            syncing: Mutex::new(()),
             pushes: std::sync::atomic::AtomicUsize::new(0),
             short: std::sync::atomic::AtomicBool::new(false),
             pool_short: std::sync::atomic::AtomicBool::new(false),
@@ -2202,6 +2207,10 @@ impl Layer {
     }
 
     pub fn sync(&self) -> Result<(), StoreError> {
+        let _syncing = self
+            .syncing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let dirty = std::mem::take(&mut self.log().dirty);
         for ordinal in &dirty {
             if let Err(error) = self.store.sync(*ordinal) {
@@ -4506,12 +4515,41 @@ fn made_of(layer: &Layer, map: &BTreeMap<u32, PoolPlace>) -> Vec<(PoolName, u64)
     places
 }
 
-fn finish(shared: &Arc<Shared>, layer: &Arc<Layer>) -> Result<(), EngineError> {
-    // This worker reads a whole layer's log from its own copy without a
-    // checksum: the copy is made safe before the layer is told whole.
-    layer
-        .sync()
-        .map_err(|error| EngineError::Invalid(error.to_string()))?;
+/// The file in a layer's dir that says its copy was made safe on this
+/// worker's disk, through where, before the layer was told whole: a copy of
+/// a whole layer without it (of an older build, or left by a power loss) is
+/// not read past its fetched chunks.
+pub const SAFE: &str = "safe";
+
+/// Records, made safe itself, that `layer`'s copy is safe through `end`.
+fn made_safe(layer: &Layer, end: u64) -> Result<(), EngineError> {
+    let path = layer.store.dir().join(SAFE);
+    let temporary = layer.store.dir().join("safe.new");
+    let marker = Pushed {
+        tag: layer.tag,
+        through: end,
+    };
+    fs::File::create(&temporary)
+        .and_then(|mut file| {
+            file.write_all(&marker.encode())?;
+            file.sync_all()
+        })
+        .and_then(|()| fs::rename(&temporary, &path))
+        .and_then(|()| fs::File::open(layer.store.dir())?.sync_all())
+        .map_err(|source| EngineError::Io {
+            what: format!("recording layer {}'s copy safe", layer.name),
+            source,
+        })?;
+    crate::durable::synced(&path);
+    Ok(())
+}
+
+/// Writes frozen `layer`'s map to the pool and flushes it: the places it
+/// is in, the log's end and how many extents it has.
+fn write_whole_map(
+    shared: &Arc<Shared>,
+    layer: &Arc<Layer>,
+) -> Result<(BTreeMap<u32, PoolPlace>, u64, usize), EngineError> {
     let mark = shared.pools.mark();
     let (end, seq) = {
         let log = layer.log();
@@ -4548,7 +4586,25 @@ fn finish(shared: &Arc<Shared>, layer: &Arc<Layer>) -> Result<(), EngineError> {
     layout.write(&places, 0, &stream, SegmentKind::Map)?;
     let all: Vec<&PoolPlace> = places.values().collect();
     flush_all(&all, mark)?;
+    Ok((places, end, extents.len()))
+}
+
+fn finish(shared: &Arc<Shared>, layer: &Arc<Layer>) -> Result<(), EngineError> {
+    // This worker reads a whole layer's log from its own copy without a
+    // checksum: the copy is made safe before the layer is told whole, synced
+    // while the map is written to the pool.
+    let (synced, written) = std::thread::scope(|scope| {
+        let syncing = scope.spawn(|| layer.sync());
+        let written = write_whole_map(shared, layer);
+        (syncing.join(), written)
+    });
+    let (places, end, extents) = written?;
+    synced
+        .map_err(|_| EngineError::Invalid("syncing the layer's copy panicked".to_owned()))?
+        .map_err(|error| EngineError::Invalid(error.to_string()))?;
+    made_safe(layer, end)?;
     give_back_unreached(shared, layer);
+    let any = AnyLayer::Disk(layer.name.clone());
     let of = layer
         .knows_all
         .load(std::sync::atomic::Ordering::Acquire)
@@ -4560,7 +4616,7 @@ fn finish(shared: &Arc<Shared>, layer: &Arc<Layer>) -> Result<(), EngineError> {
     // let-go and a drop wait: past the bound, the layer is finished again at
     // its next look.
     shared.kept_gone_before(&any, "whole")?;
-    tracing::info!(layer = %layer.name, extents = extents.len(), end, places = of.as_ref().map(Vec::len), "a frozen layer is whole in the pool");
+    tracing::info!(layer = %layer.name, extents, end, places = of.as_ref().map(Vec::len), "a frozen layer is whole in the pool");
     shared.tell(Told::Whole { layer: any, of });
     layer.log().phase = Phase::Whole;
     layer.changed.notify_all();

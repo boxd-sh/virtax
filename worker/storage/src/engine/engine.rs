@@ -1083,6 +1083,19 @@ impl Engine {
             ));
         }
         if !live {
+            // What the copy wrote of the layer's own log is read without a
+            // checksum: only as it was made safe before the layer was told
+            // whole.
+            let safe = fs::read(dir.join(super::layer::SAFE))
+                .ok()
+                .and_then(|record| Pushed::decode(&record).ok())
+                .is_some_and(|marker| marker.tag == tag(name.as_str()));
+            if state.local_from != u64::MAX && !safe {
+                return Err(format!(
+                    "its copy of the layer's own log, from {}, was not recorded made safe before the layer was told whole (a copy of an older build, or one a power loss may have taken)",
+                    state.local_from
+                ));
+            }
             return Ok(());
         }
         let last_local = fs::read_dir(&dir).ok().and_then(|entries| {
@@ -2526,6 +2539,17 @@ impl Engine {
             live,
         });
         old.sealed();
+        // The copy is made safe on the way to whole (`finish` waits for
+        // this): begun now, alongside the push of what is left of the log.
+        if pushed >= end {
+            let syncing = Arc::clone(&old);
+            self.shared
+                .spawn(format!("virtax-sync-{}", old.name), move || {
+                    if let Err(error) = syncing.sync() {
+                        tracing::warn!(layer = %syncing.name, %error, "a frozen layer's copy was not synced on this worker's disk; it is synced again before the layer is told whole");
+                    }
+                });
+        }
         Ok(())
     }
 

@@ -397,3 +397,186 @@ fn a_copy_read_back_after_a_crash_is_made_safe_before_its_layer_is_told_whole() 
     drop(here);
     let _ = engine.stop();
 }
+
+/// The median of `runs`, in milliseconds.
+fn median(mut runs: Vec<Duration>) -> f64 {
+    runs.sort();
+    runs[runs.len() / 2].as_secs_f64() * 1000.0
+}
+
+/// A bench, run by hand, for what making a frozen layer's end safe costs:
+/// a capture's hold (the freeze, up to Frozen told), a point's readiness (up
+/// to Whole told), and a disk's write throughput with a freeze every 2 s. The
+/// segments and chunks are the storage server's own.
+#[test]
+#[ignore = "a bench, run by hand"]
+fn the_costs_of_a_frozen_layers_end_made_safe() {
+    let place = Place::new(
+        16 << 30,
+        virtax_storage::engine::SEGMENT,
+        virtax_storage::engine::CHUNK,
+    );
+    // With VIRTAX_TEST_FILE_MS, each command of the file pool takes that
+    // long: a pool the push falls behind on.
+    if let Some(ms) = std::env::var("VIRTAX_TEST_FILE_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+    {
+        place.pool.set_delay(Duration::from_millis(ms));
+    }
+    let disk_size: u64 = 1 << 30;
+    place
+        .record
+        .put("v", disk_size, &[], Some("v-0"), Some("worker-0"));
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    let mut frozen: Vec<String> = Vec::new();
+    let mut next = 0u32;
+    let freeze = |frozen: &mut Vec<String>, next: &mut u32| -> (Duration, String) {
+        let old = format!("v-{next}");
+        *next += 1;
+        let live = format!("v-{next}");
+        let started = Instant::now();
+        engine
+            .freeze(&VolumeName::from("v"), LayerName::from(live.as_str()))
+            .expect("a freeze");
+        let took = started.elapsed();
+        frozen.push(old.clone());
+        let chain: Vec<&str> = frozen.iter().map(String::as_str).collect();
+        place
+            .record
+            .put("v", disk_size, &chain, Some(&live), Some("worker-0"));
+        (took, old)
+    };
+    let write_mb = |disk: &Disk, mb: u64, seed: u64| {
+        for at in 0..mb {
+            disk.write((at * MIB) % disk_size, &pattern(seed + at, MIB as usize))
+                .expect("a write");
+        }
+    };
+    let mut table = Vec::new();
+    // (a) the hold, the disk idle and all of it pushed.
+    let mut held = Vec::new();
+    for round in 0..5 {
+        write_mb(&disk, 4, 100 + round);
+        settle(&engine);
+        held.push(freeze(&mut frozen, &mut next).0);
+    }
+    table.push(("hold, idle", median(held)));
+    // (a) the hold under a writer as fast as it can, the push behind.
+    let mut held = Vec::new();
+    for round in 0..5 {
+        let stop = Arc::new(AtomicBool::new(false));
+        let writing = {
+            let disk = Arc::clone(&disk);
+            let stop = Arc::clone(&stop);
+            thread::spawn(move || {
+                let mut at = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = disk.write((at * MIB) % disk_size, &pattern(at + round, MIB as usize));
+                    at += 1;
+                }
+            })
+        };
+        thread::sleep(Duration::from_secs(2));
+        held.push(freeze(&mut frozen, &mut next).0);
+        stop.store(true, Ordering::Relaxed);
+        writing.join().expect("the writer");
+        settle(&engine);
+    }
+    table.push(("hold, a fast writer", median(held)));
+    // (b) the readiness, after 0, 20 and 200 MB written just before.
+    for mb in [0u64, 20, 200] {
+        let mut ready = Vec::new();
+        for round in 0..5 {
+            settle(&engine);
+            write_mb(&disk, mb, 1000 + round);
+            let started = Instant::now();
+            let (_, old) = freeze(&mut frozen, &mut next);
+            until_whole(&place, &old);
+            ready.push(started.elapsed());
+        }
+        table.push((
+            match mb {
+                0 => "ready, 0 MB",
+                20 => "ready, 20 MB",
+                _ => "ready, 200 MB",
+            },
+            median(ready),
+        ));
+    }
+    // (c) throughput, a freeze every 2 s for 20 s.
+    let written = Arc::new(AtomicU64::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let writing = {
+        let disk = Arc::clone(&disk);
+        let stop = Arc::clone(&stop);
+        let written = Arc::clone(&written);
+        thread::spawn(move || {
+            let mut at = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                if disk
+                    .write((at * MIB) % disk_size, &pattern(at, MIB as usize))
+                    .is_ok()
+                {
+                    written.fetch_add(1, Ordering::Relaxed);
+                }
+                at += 1;
+            }
+        })
+    };
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(20) {
+        thread::sleep(Duration::from_secs(2));
+        freeze(&mut frozen, &mut next);
+    }
+    stop.store(true, Ordering::Relaxed);
+    writing.join().expect("the writer");
+    let mbps = written.load(Ordering::Relaxed) as f64 / started.elapsed().as_secs_f64();
+    for (what, ms) in &table {
+        eprintln!("BENCH {what}: {ms:.1} ms");
+    }
+    eprintln!("BENCH throughput, a freeze every 2 s: {mbps:.0} MB/s");
+    drop(disk);
+    let _ = engine.stop();
+}
+
+/// A whole layer's copy that an older build left, never recorded made safe,
+/// is not read past what it fetched: after a power loss took it, the layer
+/// reads on its writer as the pool has it.
+#[test]
+fn a_whole_copy_an_older_build_left_is_read_from_the_pool_after_a_power_loss() {
+    let place = Place::small();
+    let root = watched(&place, "worker-0");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    let mut model = Model::new(SIZE);
+    scribble(&mut model, &disk, 71, 12);
+    drop(disk);
+    engine
+        .freeze(&VolumeName::from("v"), LayerName::from("v-1"))
+        .expect("a freeze");
+    until_whole(&place, "v-0");
+    let _ = engine.stop();
+    drop(engine);
+    // As an older build left it: no record that the copy was made safe, and
+    // nothing of its log made safe either.
+    let copy = root.join("layers").join("v-0");
+    std::fs::remove_file(copy.join("safe")).expect("the record of the copy made safe");
+    std::fs::write(copy.join("0"), vec![0; 4 * MIB as usize]).expect("the copy taken");
+    place
+        .record
+        .put("here", SIZE, &["v-0"], Some("h-0"), Some("worker-0"));
+    let engine = place.worker("worker-0");
+    let here = engine.warm(&VolumeName::from("here")).expect("warm");
+    assert_eq!(
+        differing(&model, &here),
+        0,
+        "its writer reads the layer as written"
+    );
+    drop(here);
+    let _ = engine.stop();
+}
