@@ -2929,7 +2929,7 @@ impl Engine {
         let behind = pushed < end;
         let attempt = super::layer::freeze_begun(&old);
         if let Err(why) = match behind {
-            true => self.make_end_safe(&old, end),
+            true => self.make_end_safe(&old, end, attempt),
             false => Ok(()),
         } {
             // A record a slow disk writes after the refusal is taken away
@@ -2970,7 +2970,9 @@ impl Engine {
                 .spawn(format!("virtax-sync-{}", old.name), move || {
                     // Off the hold: the record still says the copy is this
                     // build's, which the next open holds to `safe`.
-                    if !behind && let Err(error) = super::layer::frozen_at(&syncing, end) {
+                    if !behind
+                        && let Err(error) = super::layer::frozen_at(&syncing, end, attempt)
+                    {
                         tracing::warn!(layer = %syncing.name, %error, "where a frozen layer ends was not recorded on this worker's disk; the pool holds it");
                     }
                     if let Err(error) = syncing.sync() {
@@ -2988,13 +2990,13 @@ impl Engine {
     /// or else in the pool, the push waited for at most FREEZE_PUSH_WAITS.
     /// Why neither was done, if not. The freeze is the machine's hold, so
     /// both waits are bounded: a hung disk refuses the freeze.
-    fn make_end_safe(&self, old: &Arc<Layer>, end: u64) -> Result<(), String> {
+    fn make_end_safe(&self, old: &Arc<Layer>, end: u64, attempt: u64) -> Result<(), String> {
         let (done, recorded) = std::sync::mpsc::channel();
         let recording = Arc::clone(old);
         let spawned = self
             .shared
             .spawn(format!("virtax-end-{}", old.name), move || {
-                let _ = done.send(super::layer::frozen_at(&recording, end));
+                let _ = done.send(super::layer::frozen_at(&recording, end, attempt));
             });
         let why = match spawned {
             false => "its record could not be begun".to_owned(),

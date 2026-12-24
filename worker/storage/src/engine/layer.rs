@@ -189,6 +189,9 @@ pub struct Layer {
     /// away: a refused freeze's record, written late by a slow disk, is taken
     /// away once written, and never after a later freeze wrote its own.
     recording: Mutex<()>,
+    /// The last freeze refused (see `freeze_begun`), 0 for none: its record,
+    /// however late its write begins, is never written.
+    freeze_refused: std::sync::atomic::AtomicU64,
     /// How many freezes of the layer were begun: a refused one's record is
     /// taken away only while no later one was begun.
     freezes: std::sync::atomic::AtomicU64,
@@ -670,6 +673,7 @@ impl Layer {
             syncing: Mutex::new(()),
             short_of_frozen: std::sync::atomic::AtomicBool::new(false),
             recording: Mutex::new(()),
+            freeze_refused: std::sync::atomic::AtomicU64::new(0),
             freezes: std::sync::atomic::AtomicU64::new(0),
             pushes: std::sync::atomic::AtomicUsize::new(0),
             short: std::sync::atomic::AtomicBool::new(false),
@@ -4588,12 +4592,27 @@ fn made_safe(layer: &Layer, end: u64) -> Result<(), EngineError> {
     record_safely(layer, SAFE, end)
 }
 
-/// Records, made safe itself, where frozen `layer` ends.
-pub fn frozen_at(layer: &Layer, end: u64) -> Result<(), EngineError> {
+/// Records, made safe itself, where `layer`, frozen by freeze `attempt`,
+/// ends: only while that freeze is the last begun and was not refused, so a
+/// write begun late never leaves the record of a refused freeze, or of an
+/// earlier one over a later one's.
+pub fn frozen_at(layer: &Layer, end: u64, attempt: u64) -> Result<(), EngineError> {
+    crate::durable::start_waits(&layer.store.dir().join(FROZEN));
     let _recording = layer
         .recording
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if layer.freezes.load(std::sync::atomic::Ordering::Acquire) != attempt
+        || layer
+            .freeze_refused
+            .load(std::sync::atomic::Ordering::Acquire)
+            == attempt
+    {
+        return Err(EngineError::Invalid(format!(
+            "where layer {} ends is not recorded: its freeze was refused, or another begun since",
+            layer.name
+        )));
+    }
     record_safely(layer, FROZEN, end)
 }
 
@@ -4617,6 +4636,10 @@ pub fn not_frozen(layer: &Layer, refused: u64) {
     if layer.freezes.load(std::sync::atomic::Ordering::Acquire) != refused {
         return;
     }
+    // A record of it not begun yet is never written.
+    layer
+        .freeze_refused
+        .store(refused, std::sync::atomic::Ordering::Release);
     let dir = layer.store.dir();
     match fs::remove_file(dir.join(FROZEN)) {
         Ok(()) => {
