@@ -645,18 +645,7 @@ impl Held {
     }
 
     fn load(path: &Path) -> anyhow::Result<Self> {
-        match path.exists() {
-            true => std::fs::read(path)
-                .map_err(anyhow::Error::from)
-                .and_then(|read| Ok(serde_json::from_slice(&read)?))
-                .with_context(|| {
-                    format!(
-                        "{} does not read as what this worker holds: it does not start until a person puts that file right",
-                        path.display()
-                    )
-                }),
-            false => Ok(Self::default()),
-        }
+        Ok(durable::read_kept_as(path, "what this worker holds")?.unwrap_or_default())
     }
 }
 
@@ -2207,15 +2196,17 @@ fn arriving_path(held: &std::path::Path) -> PathBuf {
     held.with_file_name("arriving.json")
 }
 
-/// The machines kept as arriving here, as a restart finds them.
-fn kept_arriving(path: &std::path::Path) -> BTreeSet<MachineId> {
-    std::fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Vec<String>>(&bytes).ok())
-        .unwrap_or_default()
-        .into_iter()
-        .map(|id| MachineId::from(id.as_str()))
-        .collect()
+/// The machines kept as arriving here, as a restart finds them: none when the
+/// file is not there; one that is there and does not read stops the worker,
+/// as a machine still arriving would otherwise be started from its disks.
+fn kept_arriving(path: &std::path::Path) -> anyhow::Result<BTreeSet<MachineId>> {
+    Ok(
+        durable::read_kept_as::<Vec<String>>(path, "the machines arriving here")?
+            .unwrap_or_default()
+            .into_iter()
+            .map(|id| MachineId::from(id.as_str()))
+            .collect(),
+    )
 }
 
 impl<C: Cluster, P: Processes> Shared<C, P> {
@@ -2846,7 +2837,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         parts.link.heard.keep_left(held.left());
         let rests = kept_rests(&rests_path(&parts.paths.held), STILL_AT_MOST_KEPT);
         let left = left_over::load(&left_over::path(&parts.paths.held));
-        let arriving = kept_arriving(&arriving_path(&parts.paths.held));
+        let arriving = kept_arriving(&arriving_path(&parts.paths.held))?;
         let (wake, woken) = tokio::sync::mpsc::unbounded_channel();
         let (to_forget, network_again, taps_here) = match &parts.network {
             Some(network) => {
@@ -3034,11 +3025,11 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
 
     /// Shares with whoever answers whether this worker runs a machine what it
     /// knows of each machine's guest.
-    pub fn with_runs(mut self, runs: runs::Runs) -> Self {
-        runs::kept_at(&runs, runs::path(&self.shared_mut().parts.paths.held));
+    pub fn with_runs(mut self, runs: runs::Runs) -> anyhow::Result<Self> {
+        runs::kept_at(&runs, runs::path(&self.shared_mut().parts.paths.held))?;
         runs::written_with(&runs, Arc::clone(&self.shared_mut().steps));
         self.shared_mut().runs = runs;
-        self
+        Ok(self)
     }
 
     pub fn with_move_way(mut self, way: virtax_cluster::configuration::MoveWay) -> Self {

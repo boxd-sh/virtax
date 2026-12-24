@@ -8,6 +8,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
+
+use crate::work::durable;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
@@ -581,7 +583,7 @@ impl Hosts {
             }
         }
         on_this_worker(service)?;
-        let (image, says) = keep_files(&place, service, &*self.fetch)?;
+        let (image, says) = keep_files(&place, service, &*self.fetch, &durable::Disk)?;
         let user = self.users.user(name)?;
         let (variables, kept) = variables(service, &*self.secret, &self.key()?)?;
         let config = place.directory.join(CONFIG);
@@ -745,14 +747,21 @@ fn write_private(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
-const DIGEST: &str = "digest";
+/// The image's digest, written once its files are made safe: files under a
+/// digest kept otherwise (as `digest` was, by a build before) are fetched
+/// again, as they may not be whole after a power loss.
+const DIGEST: &str = "digest.safe";
 const SAYS: &str = "says.json";
 
-/// The service's files as its image has them, and the image's digest.
+/// The service's files as its image has them, and the image's digest. The
+/// files are whole only once made safe: unpacked aside, synced, renamed into
+/// place, and only then are what the image says and its digest written,
+/// synced too.
 fn keep_files(
     place: &Place,
     service: &HostService,
     fetch: &dyn Fetch,
+    steps: &dyn durable::Steps,
 ) -> anyhow::Result<(String, Says)> {
     let digest = fetch
         .resolve(service.image.as_str())
@@ -762,7 +771,7 @@ fn keep_files(
     let digest_file = place.directory.join(DIGEST);
     let digest = match digest {
         Ok(digest) => digest,
-        Err(error) if files.is_dir() && said.is_file() => {
+        Err(error) if files.is_dir() && said.is_file() && digest_file.is_file() => {
             tracing::warn!(service = %service.name, "{error:#}; the files kept before are used");
             let kept = fs::read_to_string(&digest_file).unwrap_or_default();
             return Ok((kept, serde_json::from_slice(&fs::read(&said)?)?));
@@ -779,12 +788,25 @@ fn keep_files(
     let says = fetch
         .unpack(service.image.as_str(), &digest, &making)
         .with_context(|| format!("its image {} cannot be had", service.image))?;
+    durable::sync_tree(steps, &making)?;
     if files.exists() {
         fs::remove_dir_all(&files)?;
     }
-    fs::rename(&making, &files)?;
-    fs::write(&said, serde_json::to_vec(&says)?)?;
-    fs::write(&digest_file, &digest)?;
+    durable::rename_kept(steps, &making, &files)?;
+    durable::replace(
+        steps,
+        &said,
+        &serde_json::to_vec(&says)?,
+        durable::Keeping::Synced,
+    )
+    .map_err(|error| anyhow::anyhow!("{} is not kept: {error}", said.display()))?;
+    durable::replace(
+        steps,
+        &digest_file,
+        digest.as_bytes(),
+        durable::Keeping::Synced,
+    )
+    .map_err(|error| anyhow::anyhow!("{} is not kept: {error}", digest_file.display()))?;
     Ok((digest, says))
 }
 

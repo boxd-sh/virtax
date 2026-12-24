@@ -89,7 +89,7 @@ impl Restartable {
         })
         .unwrap();
         self.runs = crate::work::runs::Runs::default();
-        let worker = worker.with_runs(self.runs.clone());
+        let worker = worker.with_runs(self.runs.clone()).unwrap();
         self.stop = CancellationToken::new();
         self.working = Some(tokio::spawn(worker.work(self.stop.clone())));
     }

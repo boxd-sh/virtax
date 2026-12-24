@@ -461,7 +461,7 @@ async fn a_restarted_worker_replaces_a_copy_whose_tag_moved() {
         2
     );
     assert_eq!(
-        fs::read_to_string(trial.directory().join("digest")).unwrap(),
+        fs::read_to_string(trial.directory().join(DIGEST)).unwrap(),
         "sha256:abc2"
     );
     again.cancel();
@@ -618,5 +618,60 @@ fn the_capability_is_cap_net_bind_service_alone_permitted_and_effective() {
     assert_eq!(
         low_ports(),
         [1, 0, 0, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    );
+}
+
+/// A host service's files are whole only once made safe: after a power loss
+/// of either kind once they are kept, they are as unpacked and are not
+/// fetched again; files a build before kept under a digest not made safe,
+/// which a power loss may have cut, are fetched again.
+#[test]
+fn a_host_service_s_files_are_kept_only_once_made_safe() {
+    use crate::work::durable::power_loss::{Lost, PowerLoss};
+    for lost in [Lost::Names, Lost::Bytes] {
+        let trial = Trial::new();
+        let hosts = trial.hosts();
+        let service = trial.service("");
+        let place = hosts.place(&service);
+        fs::create_dir_all(&place.directory).unwrap();
+        let steps = PowerLoss::default();
+        steps.written_by_others(&place.directory);
+        keep_files(&place, &service, &trial.fake, &steps).unwrap();
+        steps.lose(lost);
+        let (digest, says) = keep_files(&place, &service, &trial.fake, &steps).unwrap();
+        assert_eq!(digest, "sha256:abc1", "{lost:?}");
+        assert_eq!(says.command, ["/bin/serve"], "{lost:?}");
+        assert_eq!(
+            trial.fake.pulls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "{lost:?}: files made safe are kept, not fetched again"
+        );
+        assert_eq!(
+            fs::read_to_string(place.files().join("bin/serve")).unwrap(),
+            SERVE,
+            "{lost:?}: the files are as unpacked"
+        );
+    }
+    let trial = Trial::new();
+    let hosts = trial.hosts();
+    let service = trial.service("");
+    let place = hosts.place(&service);
+    fs::create_dir_all(place.files().join("bin")).unwrap();
+    fs::write(place.files().join("bin/serve"), [0u8; 16]).unwrap();
+    fs::write(
+        place.directory.join("says.json"),
+        b"{\"command\":[],\"args\":[]}",
+    )
+    .unwrap();
+    fs::write(place.directory.join("digest"), "sha256:abc1").unwrap();
+    keep_files(&place, &service, &trial.fake, &crate::work::durable::Disk).unwrap();
+    assert_eq!(
+        trial.fake.pulls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "files under a digest not made safe are fetched again"
+    );
+    assert_eq!(
+        fs::read_to_string(place.files().join("bin/serve")).unwrap(),
+        SERVE
     );
 }
