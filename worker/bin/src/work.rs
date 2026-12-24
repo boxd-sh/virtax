@@ -7853,6 +7853,18 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         if wanted.wanted != Phase::Hibernated || !self.called_off(state, id) {
             lock(&self.called_off).remove(id);
         }
+        // A machine wanted hibernated is made shorter first: a region with
+        // as many layers as a region may have cannot be frozen once more, and
+        // nothing else shortens it while the machine is wanted otherwise than
+        // it is.
+        if wanted.wanted == Phase::Hibernated
+            && self
+                .running
+                .as_ref()
+                .is_some_and(|running| matches!(running.phase, Phase::Running | Phase::Paused))
+        {
+            self.keep_short(state, id).await;
+        }
         use tracing::Instrument;
         let machine_span =
             |name: &'static str, extra_point: Option<&PointId>, extra_node: Option<&NodeName>| {
