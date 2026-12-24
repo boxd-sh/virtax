@@ -686,6 +686,27 @@ struct Ends {
     task: tokio::task::AbortHandle,
     /// The library replacements counted when the asks began.
     from: u64,
+    /// Whether an ask is on its way, its answer not yet reported.
+    asking: Arc<AtomicBool>,
+}
+
+/// How long the asks of how a machine's command ended are given, once its
+/// vmm has ended, to report an answer already on its way.
+const ENDS_LAST_ANSWER: Duration = Duration::from_secs(2);
+
+impl Ends {
+    /// Waits until no ask is on its way, or [`ENDS_LAST_ANSWER`] has passed:
+    /// an end init answered just before the machine went off is reported
+    /// before the machine's own end.
+    async fn last_answer(&self) {
+        let until = Instant::now() + ENDS_LAST_ANSWER;
+        while self.asking.load(Ordering::Acquire)
+            && !self.task.is_finished()
+            && Instant::now() < until
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
 }
 
 impl Drop for Ends {
@@ -8024,9 +8045,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             }
             (Some(Phase::Stopped | Phase::Hibernated), _) => {
                 // No end the machine's init tells is reported after the
-                // vmm's own: what was answered of it is reported already.
-                if let Some(running) = self.running.as_mut() {
-                    running.ends = None;
+                // vmm's own: an answer already on its way is given a moment
+                // to be reported, then the asks end.
+                if let Some(ends) = self
+                    .running
+                    .as_mut()
+                    .and_then(|running| running.ends.take())
+                {
+                    ends.last_answer().await;
                 }
                 self.give_up_machine(id, Leaving::Stays).await?;
                 self.let_disks_go(id, wanted).await?;
@@ -8381,30 +8407,42 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             Arc::clone(&self.shared.parts.cluster),
             id.clone(),
         );
+        let asking = Arc::new(AtomicBool::new(false));
+        let on_its_way = Arc::clone(&asking);
         let task = tokio::spawn(async move {
             let mut after = 0;
             loop {
-                match crate::inside::ended(&socket, after).await {
+                on_its_way.store(true, Ordering::Release);
+                let answered = crate::inside::ended(&socket, after).await;
+                match answered {
                     Ok(Some(end)) => {
                         reported_end(cluster.as_ref(), &machine, &end);
                         after = end.number;
                     }
                     Ok(None) => {}
                     Err(error) if crate::inside::unknown_to_init(&error) => {
+                        on_its_way.store(false, Ordering::Release);
                         tracing::info!(%machine, "the machine's init does not say how its command ended: it is asked again once its library is replaced");
                         return;
                     }
                     Err(error) => {
+                        on_its_way.store(false, Ordering::Release);
+                        if !crate::vmm::listened(&socket) {
+                            return;
+                        }
                         tracing::debug!(%machine, "how the machine's command ended is asked again: {error:#}");
                         tokio::time::sleep(ENDS_AGAIN).await;
+                        continue;
                     }
                 }
+                on_its_way.store(false, Ordering::Release);
             }
         })
         .abort_handle();
         running.ends = Some(Ends {
             task,
             from: replaced,
+            asking,
         });
     }
 

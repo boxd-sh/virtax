@@ -25,6 +25,12 @@ struct Seen {
     /// and a call that proto has not is unimplemented.
     before: bool,
     told: Telltale,
+    /// The ends of the machine's command this init has; an init of the build
+    /// before does not know the question.
+    ends: Vec<init::End>,
+    /// Whether an init of the build before was asked how the command ended.
+    refused_ended: bool,
+    slow_replace: Option<Duration>,
 }
 
 /// A moment init answers only after a while, and what it was asked and
@@ -185,6 +191,10 @@ impl Vmm for ServicesVmm {
         let bytes = said.said.unwrap_or_default().bytes;
         let machine = self.0.lock().unwrap().holding.clone().unwrap_or_default().0;
         if self.0.lock().unwrap().before {
+            let slow = self.0.lock().unwrap().slow_replace;
+            if let Some(slow) = slow.filter(|_| said.method == "/virtax.init.Root/Replace") {
+                tokio::time::sleep(slow).await;
+            }
             return self.as_before(&said.method, &bytes, machine);
         }
         match said.method.as_str() {
@@ -246,6 +256,16 @@ impl Vmm for ServicesVmm {
             "/virtax.init.Init/Stop" => Ok(Self::answer(
                 init::StopAnswer { stopped: true }.encode_to_vec(),
             )),
+            "/virtax.init.Init/Ended" => {
+                let asked = init::EndedRequest::decode(bytes.as_slice())
+                    .map_err(|error| Status::invalid_argument(error.to_string()))?;
+                let ends = self.0.lock().unwrap().ends.clone();
+                let end = ends.into_iter().find(|end| end.number > asked.after);
+                if end.is_none() {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Ok(Self::answer(init::EndedAnswer { end }.encode_to_vec()))
+            }
             _ => Err(Status::invalid_argument("init is asked nothing it knows")),
         }
     }
@@ -261,6 +281,9 @@ impl ServicesVmm {
         machine: String,
     ) -> Result<Response<tonic::codegen::BoxStream<vmm::Characters>>, Status> {
         if !BEFORE_METHODS.contains(&method) {
+            if method == "/virtax.init.Init/Ended" {
+                self.0.lock().unwrap().refused_ended = true;
+            }
             return Err(Status::unimplemented(format!(
                 "the init of the build before has no {method}"
             )));
@@ -305,6 +328,9 @@ impl ServicesVmm {
                 let mut seen = self.0.lock().unwrap();
                 seen.replaced.push(asked.library.clone());
                 seen.library = Some(asked.library.clone());
+                // This worker's library in its place: from now on the
+                // machine's init is this build's.
+                seen.before = false;
                 Ok(Self::answer(
                     before::ReplaceAnswer {
                         library: asked.library,
@@ -328,6 +354,10 @@ struct ServicesProcesses {
     /// Every machine's init is the build before's.
     before: bool,
     told: Telltale,
+    /// The ends of the command every machine's init has.
+    ends: Vec<init::End>,
+    /// How long a replacement of init's library takes.
+    slow_replace: Option<Duration>,
 }
 
 impl ServicesProcesses {
@@ -395,6 +425,8 @@ impl Processes for ServicesProcesses {
             Arc::new(Mutex::new(Seen {
                 before: self.before,
                 told: Arc::clone(&self.told),
+                ends: self.ends.clone(),
+                slow_replace: self.slow_replace,
                 ..Seen::default()
             })),
             self.begun.clone(),
@@ -953,6 +985,94 @@ async fn a_machine_whose_init_is_the_build_befores_is_begun_and_replaced_up_to_t
     .await
     .expect("the init of the build before is told to use this worker's library");
     assert_eq!(seen(&processes).unwrap(), (vec!["init-new".to_owned()], 1));
+    trial.end(working).await;
+}
+
+/// A machine whose init is the build before's, which does not know how its
+/// command ended, is asked again once its library is this worker's: a worker
+/// started again finds it running, asks at once and is refused, then gives it
+/// its library, and asks again; the end after which it goes off is reported.
+#[tokio::test]
+async fn a_machine_whose_init_learns_the_question_by_a_new_library_is_asked_how_its_command_ended()
+{
+    let trial = Trial::new(Vec::new());
+    let processes = Arc::new(ServicesProcesses {
+        before: true,
+        ends: vec![init::End {
+            number: 1,
+            how: Some(init::end::How::Code(7)),
+            goes_off: true,
+        }],
+        slow_replace: Some(Duration::from_millis(500)),
+        ..ServicesProcesses::default()
+    });
+    want(
+        &trial.local,
+        Want::Volume {
+            volume: "m.root".into(),
+            size: 64 * MIB,
+            over: Vec::new(),
+        },
+    )
+    .await;
+    trial.create("m", "m.root", Some("/assets".into())).await;
+    begin(&trial.local, "m", &[]);
+    // A worker with no library of its own: the init of the build before
+    // stays, and does not know the question.
+    let first = CancellationToken::new();
+    let worker = trial.worker(
+        &processes,
+        FakeMemory::default(),
+        None,
+        crate::services::Guests::default(),
+    );
+    let working = tokio::spawn(worker.work(first.clone()));
+    want(&trial.local, phase_of("m", Phase::Running)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    first.cancel();
+    working.await.unwrap().unwrap();
+    assert_eq!(
+        trial.local.state().machines[&MachineId::from("m")].ended,
+        None
+    );
+    // Started again with this build's library: it finds the machine running.
+    let library = crate::services::library::Library::in_assets(Path::new("/assets"), "init-new");
+    let worker = trial
+        .worker(
+            &processes,
+            FakeMemory::default(),
+            None,
+            crate::services::Guests::default(),
+        )
+        .with_library(Some(library));
+    let working = tokio::spawn(worker.work(trial.stop.clone()));
+    let ended = tokio::time::timeout(Duration::from_secs(20), async {
+        while trial.local.state().machines[&MachineId::from("m")]
+            .ended
+            .is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        ended.is_ok(),
+        "the end is reported once the library is replaced: {:?}",
+        trial.local.state().machines[&MachineId::from("m")].ended
+    );
+    assert_eq!(
+        trial.local.state().machines[&MachineId::from("m")].ended,
+        Some(crate::state::Ended::Code(7))
+    );
+    assert!(
+        processes
+            .running
+            .lock()
+            .unwrap()
+            .values()
+            .any(|(_, vmm)| vmm.0.lock().unwrap().refused_ended),
+        "the init of the build before was asked first, and refused"
+    );
     trial.end(working).await;
 }
 

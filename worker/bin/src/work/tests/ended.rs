@@ -11,6 +11,19 @@ use super::*;
 static ENDS: LazyLock<Mutex<BTreeMap<String, Vec<init::End>>>> = LazyLock::new(Mutex::default);
 static ASKED: LazyLock<Mutex<BTreeMap<String, Vec<u64>>>> = LazyLock::new(Mutex::default);
 
+/// The machines whose init answers an end after which they go off only once
+/// they have gone off, that long after; and those whose answer is on its way.
+static SLOWLY: LazyLock<Mutex<BTreeMap<String, Duration>>> = LazyLock::new(Mutex::default);
+static ON_ITS_WAY: LazyLock<Mutex<BTreeSet<String>>> = LazyLock::new(Mutex::default);
+
+pub(super) fn goes_off_slowly(machine: &str) -> Option<Duration> {
+    SLOWLY.lock().unwrap().get(machine).copied()
+}
+
+pub(super) fn on_its_way(machine: &str) {
+    ON_ITS_WAY.lock().unwrap().insert(machine.to_owned());
+}
+
 pub(super) fn ends(machine: &str) -> Option<Vec<init::End>> {
     ENDS.lock().unwrap().get(machine).cloned()
 }
@@ -297,4 +310,53 @@ fn an_end_and_the_machine_stopping_in_either_order_end_the_same() {
             Some(crate::state::Ended::Signal(String::from("KILL")))
         )
     );
+}
+
+/// An end init answers as the machine goes off, the vmm gone before the
+/// answer reaches the worker, is reported all the same, before the vmm's own
+/// end is.
+#[tokio::test]
+async fn an_end_answered_as_the_machine_goes_off_is_reported() {
+    let bench = Bench::new().await;
+    has("m-last", Vec::new());
+    SLOWLY
+        .lock()
+        .unwrap()
+        .insert("m-last".to_owned(), Duration::from_millis(1500));
+    running(&bench, "m-last", "10.64.0.8").await;
+    assert!(
+        until(&bench, "m-last", Duration::from_secs(15), |_| !asks(
+            "m-last"
+        )
+        .is_empty())
+        .await,
+        "its init is asked"
+    );
+    has("m-last", vec![end(1, 9, true)]);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !ON_ITS_WAY.lock().unwrap().contains("m-last") {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the end is on its way");
+    // A change of the machine wakes a pass, which finds its vmm gone while
+    // the answer is still on its way.
+    bench
+        .local
+        .change(|state| {
+            if let Some(found) = state.machines.get_mut(&MachineId::from("m-last")) {
+                found.gently = Some(Duration::from_secs(1));
+            }
+        })
+        .unwrap();
+    assert!(
+        until(&bench, "m-last", Duration::from_secs(15), |found| found
+            .ended
+            == Some(crate::state::Ended::Code(9)))
+        .await,
+        "the end is in the record: {:?}",
+        machine_of(&bench, "m-last")
+    );
+    bench.end().await;
 }

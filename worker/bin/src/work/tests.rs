@@ -1820,6 +1820,15 @@ impl Vmm for FakeVmm {
                     None
                 }
             };
+            if end.as_ref().is_some_and(|end| end.goes_off)
+                && let Some(slowly) = ended::goes_off_slowly(&machine)
+            {
+                // The machine goes off as init answers: the vmm holds it no
+                // more before the answer reaches the worker.
+                self.0.lock().unwrap().holding = None;
+                ended::on_its_way(&machine);
+                tokio::time::sleep(slowly).await;
+            }
             return Ok(Response::new(Box::pin(tokio_stream::iter([Ok(
                 vmm::Characters {
                     bytes: init::EndedAnswer { end }.encode_to_vec(),
