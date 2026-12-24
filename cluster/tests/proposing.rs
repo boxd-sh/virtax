@@ -433,8 +433,9 @@ async fn a_leader_left_alone_under_load_refuses_a_change_it_has_not_put_to_the_o
     let common = common(40);
     let stops: Vec<CancellationToken> = (0..3).map(|_| CancellationToken::new()).collect();
     let mut controls = Vec::new();
-    for n in 0..3 {
-        controls.push(up(&common, n, at(40 + n as u8).into(), keep.path(), &stops[n]).await);
+    for (n, stop) in stops.iter().enumerate() {
+        let address = at(40 + u8::try_from(n).expect("three"));
+        controls.push(up(&common, n, address.into(), keep.path(), stop).await);
     }
     let leader = leading(&controls.iter().collect::<Vec<_>>()).await;
     tokio::time::timeout(PATIENCE, leader.proposer().propose(network("net-first")))
