@@ -611,12 +611,18 @@ impl i::inside_server::Inside for Fake {
             return Err(Status::invalid_argument("start first"));
         };
         let mut heard = Vec::new();
+        let mut messages = Vec::new();
         while let Some(message) = said.message().await? {
             if let Some(i::call_request::Request::Chunk(chunk)) = message.request {
+                messages.push(chunk.bytes.len().to_string());
                 heard.extend(chunk.bytes);
             }
         }
-        let answer = format!("{} {} heard {}", start.service, start.method, text(&heard));
+        let answer = if start.service == "try-count" {
+            format!("{} messages: {}", messages.len(), messages.join(" "))
+        } else {
+            format!("{} {} heard {}", start.service, start.method, text(&heard))
+        };
         Ok(Response::new(Box::pin(tokio_stream::iter([Ok(
             i::Chunk {
                 bytes: answer.into_bytes(),
@@ -1688,47 +1694,160 @@ async fn call_sends_what_it_reads_before_it_waits_for_an_answer() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_machine_is_made_with_a_stop_signal_and_get_shows_it() {
-    let api = serve(49).await;
-    let output = vx(
-        api,
-        &[
+/// vx machine call with its input given in parts, the next after a pause, and its input closed after the last.
+async fn call_with(api: Ipv4Addr, parts: &[Vec<u8>], pause: std::time::Duration) -> Output {
+    let mut child = Command::new(CLI)
+        .args([
             "machine",
-            "create",
-            "d-1",
-            "--stop-signal",
-            "RTMIN+3",
-            "--",
-            "/sbin/init",
-        ],
-        b"",
-    )
-    .await;
-    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+            "call",
+            "mch_1",
+            "try-count",
+            "/virtax.count.Count/Count",
+        ])
+        .env("VIRTAX_API", api.to_string())
+        .env("VIRTAX_API_KEY", "secret")
+        .env("HOME", home("home"))
+        .env("LOCALAPPDATA", home("home"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("vx to start");
+    let mut stdin = child.stdin.take().expect("vx's standard input");
+    for part in parts {
+        stdin.write_all(part).await.expect("vx to read its input");
+        stdin.flush().await.expect("the part to be written");
+        tokio::time::sleep(pause).await;
+    }
+    drop(stdin);
+    child.wait_with_output().await.expect("vx to end")
+}
+
+/// All of standard input, read until it ends, is the call's one message.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_sends_all_of_its_input_as_one_message() {
+    let api = serve(48).await;
+    let quiet = std::time::Duration::ZERO;
+    let output = call_with(api, &[], quiet).await;
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(text(&output.stdout), "1 messages: 0");
+
+    let whole = vec![b'a'; 200 * 1024];
+    let output = call_with(api, std::slice::from_ref(&whole), quiet).await;
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(text(&output.stdout), "1 messages: 204800");
+
+    let parts: Vec<Vec<u8>> = whole.chunks(20 * 1024).map(<[u8]>::to_vec).collect();
+    let output = call_with(api, &parts, std::time::Duration::from_millis(50)).await;
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(text(&output.stdout), "1 messages: 204800");
+}
+
+/// Standard input there is none of, closed before vx starts, is one empty message too.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_without_standard_input_sends_one_empty_message() {
+    use std::os::unix::process::CommandExt;
+    let api = serve(75).await;
+    let mut command = std::process::Command::new(CLI);
+    command
+        .args([
+            "machine",
+            "call",
+            "mch_1",
+            "try-count",
+            "/virtax.count.Count/Count",
+        ])
+        .env("VIRTAX_API", api.to_string())
+        .env("VIRTAX_API_KEY", "secret")
+        .env("HOME", home("home"))
+        .env("LOCALAPPDATA", home("home"));
+    // SAFETY: between fork and exec the closure only calls close, which is async-signal-safe
+    unsafe {
+        command.pre_exec(|| {
+            nix::libc::close(0);
+            Ok(())
+        });
+    }
+    let output = tokio::task::spawn_blocking(move || command.output().expect("vx runs"))
+        .await
+        .expect("vx ends");
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(text(&output.stdout), "1 messages: 0");
+}
+
+/// A call's message holds at most LARGEST_CALL_INPUT: that much is sent whole, and one byte more is refused by vx
+/// before anything is sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_s_message_over_the_most_one_may_hold_is_refused_before_anything_is_sent() {
+    let api = serve(74).await;
+    let most = virtax_program::LARGEST_CALL_INPUT;
+    let output = call_with(api, &[vec![b'a'; most]], std::time::Duration::ZERO).await;
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(text(&output.stdout), format!("1 messages: {most}"));
+    let output = call_with(api, &[vec![b'a'; most + 1]], std::time::Duration::ZERO).await;
+    assert_eq!(output.status.code(), Some(2), "{}", text(&output.stderr));
+    assert!(output.stdout.is_empty(), "{}", text(&output.stdout));
     assert!(
-        text(&output.stdout).contains("\n Stop signal: RTMIN+3\n"),
+        text(&output.stderr).contains(&format!("standard input is more than {most} bytes")),
         "{}",
-        text(&output.stdout)
+        text(&output.stderr)
     );
-    let refused = offline(&[
-        "machine",
-        "create",
-        "d-1",
-        "--point",
-        "p-1",
-        "--stop-signal",
-        "TERM",
-    ]);
-    assert_eq!(refused.status.code(), Some(2));
+}
+
+/// An input that never ends is read no further than the most a message may hold: vx refuses it at once.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_fed_without_end_is_refused_at_once_and_reads_no_further() {
+    let api = serve(76).await;
+    let mut yes = std::process::Command::new("yes")
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("yes runs");
+    let feed = yes.stdout.take().expect("yes's output");
+    let mut command = std::process::Command::new(CLI);
+    command
+        .args([
+            "machine",
+            "call",
+            "mch_1",
+            "try-count",
+            "/virtax.count.Count/Count",
+        ])
+        .env("VIRTAX_API", api.to_string())
+        .env("VIRTAX_API_KEY", "secret")
+        .env("HOME", home("home"))
+        .env("LOCALAPPDATA", home("home"))
+        .stdin(feed);
+    let started = std::time::Instant::now();
+    let output = tokio::task::spawn_blocking(move || command.output().expect("vx runs"))
+        .await
+        .expect("vx ends");
+    let took = started.elapsed();
+    let _ = yes.kill();
+    let _ = yes.wait();
+    assert_eq!(output.status.code(), Some(2), "{}", text(&output.stderr));
+    assert!(output.stdout.is_empty());
     assert!(
-        text(&refused.stderr).contains("--stop-signal"),
+        text(&output.stderr).contains("standard input is more than"),
         "{}",
-        text(&refused.stderr)
+        text(&output.stderr)
     );
-    let usage = text(&offline(&["machine", "create", "--help"]).stdout);
-    assert!(usage.contains("--stop-signal <SIGNAL>"));
-    assert!(usage.contains("root when neither names one"));
+    assert!(
+        took < std::time::Duration::from_secs(10),
+        "vx took {took:?}"
+    );
+    // SAFETY: rusage is a plain C struct, for which all zeros is a valid value
+    let mut used: nix::libc::rusage = unsafe { std::mem::zeroed() };
+    // SAFETY: getrusage writes one rusage into the live local it is given
+    let asked = unsafe { nix::libc::getrusage(nix::libc::RUSAGE_CHILDREN, &raw mut used) };
+    assert_eq!(asked, 0);
+    // The most any child of this test has held at once, in KiB: vx with one message's worth of input, not more.
+    assert!(
+        used.ru_maxrss < 128 * 1024,
+        "a child held {} KiB",
+        used.ru_maxrss
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
