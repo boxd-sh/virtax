@@ -1157,6 +1157,11 @@ struct StartsOf {
     holding_fails: std::sync::atomic::AtomicUsize,
     /// How many times any vmm was asked what it holds.
     holdings: std::sync::atomic::AtomicUsize,
+    /// The machines whose ring a bench guest has started on these vmms'
+    /// storage server and not stopped yet. A vmm's pause answers once its
+    /// machine's is stopped, as a real vmm stops its rings before its save
+    /// answers.
+    rings: Mutex<BTreeSet<String>>,
 }
 
 type Starts = Arc<StartsOf>;
@@ -1486,6 +1491,23 @@ impl Vmm for FakeVmm {
     async fn pause(&self, _: Request<vmm::PauseRequest>) -> Result<Response<vmm::Busy>, Status> {
         self.0.lock().unwrap().pauses += 1;
         let paused = self.to(machine::Phase::Paused);
+        let machine = self
+            .0
+            .lock()
+            .unwrap()
+            .holding
+            .as_ref()
+            .map(|(machine, _)| machine.id.clone());
+        if let Some(machine) = machine {
+            let since = std::time::Instant::now();
+            while self.6.rings.lock().unwrap().contains(&machine) {
+                if since.elapsed() > Duration::from_secs(10) {
+                    tracing::warn!(%machine, "a bench guest's ring still runs 10 s after the pause: the pause answers");
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
         let lost = self
             .0
             .lock()

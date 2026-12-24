@@ -702,6 +702,9 @@ struct Serves {
     name: String,
     blocks: PathBuf,
     runs: Arc<dyn Fn(&str) -> bool + Send + Sync>,
+    /// The machines whose ring the guest has started there and not stopped:
+    /// a vmm's pause there answers once its machine's is stopped.
+    starts: Starts,
 }
 
 impl Writing {
@@ -723,6 +726,7 @@ impl Writing {
                     if asked.lock().unwrap().end {
                         if let Some((side, number, session)) = open.take() {
                             guest.disconnect(session);
+                            sides[side].starts.rings.lock().unwrap().remove(&machine);
                             detach(&runtime, &sides[side], &volume, number);
                         }
                         return;
@@ -736,6 +740,7 @@ impl Writing {
                             // does, every request answered.
                             let (side, number, session) = open.take().expect("open");
                             guest.disconnect(session);
+                            sides[side].starts.rings.lock().unwrap().remove(&machine);
                             detach(&runtime, &sides[side], &volume, number);
                             said.lock()
                                 .unwrap()
@@ -744,6 +749,19 @@ impl Writing {
                             continue;
                         }
                         (None, Some(now)) => {
+                            // Said started before it is, and asked again: a
+                            // pause between the two waits for this ring, or
+                            // the ring is not started on a machine paused.
+                            sides[now]
+                                .starts
+                                .rings
+                                .lock()
+                                .unwrap()
+                                .insert(machine.clone());
+                            if !(sides[now].runs)(&machine) {
+                                sides[now].starts.rings.lock().unwrap().remove(&machine);
+                                continue;
+                            }
                             let number = attach(&runtime, &sides[now], &volume);
                             let socket = virtax_storage::vhost_socket(
                                 &sides[now].blocks,
@@ -918,6 +936,7 @@ impl Bench {
                 let processes = Arc::clone(&side.processes);
                 Serves {
                     name: side.name.clone(),
+                    starts: Arc::clone(&side.processes.starts),
                     blocks: side.directory.join("blocks.sock"),
                     runs: Arc::new(move |machine: &str| {
                         processes.running.lock().unwrap().values().any(|(_, vmm)| {
