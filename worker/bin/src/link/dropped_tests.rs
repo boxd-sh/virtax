@@ -401,3 +401,61 @@ async fn a_volume_given_up_and_ordered_warm_again_is_to_be_given_up_again() {
         assert_eq!(state(&link), (true, true), "given up and dropped again");
     }
 }
+
+/// A layer the storage server says holds nothing while the rules are below
+/// the tenth, as it says each once a run, at the start a roll gives every
+/// worker before the raise, is kept: once the rules are raised it is
+/// relayed, and the record takes it out of every chain, with no restart.
+#[tokio::test]
+async fn a_layer_said_to_hold_nothing_before_the_raise_is_relayed_after_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let cluster = Arc::new(
+        Local::open(
+            "worker-0".into(),
+            directory.path().join("record.json"),
+            || State::new(64 << 20, Vec::new()),
+        )
+        .unwrap(),
+    );
+    let (volume, empty) = (VolumeName::from("dsk_a"), LayerName::from("dsk_a-empty"));
+    cluster
+        .change(|state| {
+            state.volumes.insert(
+                volume.clone(),
+                crate::state::Volume {
+                    size: 64 << 20,
+                    frozen: vec![empty.clone()],
+                    live: Some(LayerName::from("dsk_a-live")),
+                    open: None,
+                    held: None,
+                    left: None,
+                },
+            );
+        })
+        .unwrap();
+    let link = Link::open(directory.path().join("nobody.sock"), cluster.clone());
+    let told =
+        |told: wire::told::Told| wire::talk_answer::Said::Told(wire::Told { told: Some(told) });
+    let chain = || cluster.state().volumes[&volume].frozen.clone();
+    hear(
+        cluster.as_ref(),
+        &link.heard,
+        told(wire::told::Told::Empty(wire::TellEmpty {
+            layers: vec![empty.0.clone()],
+        })),
+    )
+    .await;
+    link.heard.relay_said_empty(cluster.as_ref());
+    assert_eq!(
+        chain(),
+        vec![empty.clone()],
+        "below the tenth rules nothing is taken out"
+    );
+    cluster.at_the_tenth_rules();
+    link.heard.relay_said_empty(cluster.as_ref());
+    assert!(
+        chain().is_empty(),
+        "raised, the layer said before is taken out of the chain: {:?}",
+        chain()
+    );
+}
