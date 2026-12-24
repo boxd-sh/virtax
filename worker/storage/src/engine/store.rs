@@ -407,6 +407,11 @@ pub struct LayerStore {
     /// handed to its readers and not kept.
     dropping: std::sync::atomic::AtomicBool,
     writer: Keeping,
+    /// Set once a sync of this copy failed, for the life of the process: the
+    /// kernel says a failed writeback once and marks its pages clean, so a
+    /// later sync answers well with the bytes not on the disk. The copy is
+    /// never recorded safe again.
+    sync_failed: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -552,6 +557,7 @@ impl LayerStore {
             fetching: Mutex::new(HashMap::new()),
             fetched: Condvar::new(),
             dropping: std::sync::atomic::AtomicBool::new(false),
+            sync_failed: std::sync::atomic::AtomicBool::new(false),
             writer,
         });
         if keep {
@@ -618,6 +624,7 @@ impl LayerStore {
         tests::synced();
         drop(file);
         fs::rename(&temporary, &path).map_err(io(format!("renaming {}", path.display())))?;
+        crate::durable::synced(&path);
         fs::File::open(&self.dir)
             .and_then(|directory| directory.sync_all())
             .map_err(io(format!("syncing {}", self.dir.display())))?;
@@ -962,12 +969,140 @@ impl LayerStore {
     }
 
     pub fn sync(&self, ordinal: u32) -> Result<(), StoreError> {
-        self.file(ordinal)?
-            .sync_data()
-            .map_err(io(format!("syncing layer {} locally", self.name)))?;
+        let synced = match crate::durable::sync_fails(&self.dir.join(ordinal.to_string())) {
+            true => Err(io::Error::other("the disk failed to write the copy out")),
+            false => self.file(ordinal)?.sync_data(),
+        };
+        if let Err(error) = synced {
+            self.sync_failed.store(true, Ordering::Release);
+            return Err(io(format!("syncing layer {} locally", self.name))(error));
+        }
+        crate::durable::synced(&self.dir.join(ordinal.to_string()));
         #[cfg(test)]
         tests::synced_segment(ordinal);
         Ok(())
+    }
+
+    /// Leaves nothing of the copy's log past `end`, where a live layer read
+    /// back carries on: a disk can keep a later batch past one a power loss
+    /// tore, which would read on after the new batches once they reach it.
+    /// The segment `end` lies in is cut there, every later one removed, and
+    /// all of it synced before anything is appended.
+    pub fn cut_past(&self, end: u64) -> Result<(), StoreError> {
+        let at = self.ordinal(end);
+        // What the replay opened of them is let go of: a write to a file
+        // removed here goes to a new one.
+        self.files
+            .write()
+            .map_err(|_| StoreError::Stopped)?
+            .retain(|ordinal, _| *ordinal < at);
+        for ordinal in self.ordinal_files() {
+            let path = self.dir.join(ordinal.to_string());
+            if ordinal > at {
+                fs::remove_file(&path).map_err(io(format!("removing {}", path.display())))?;
+            } else if ordinal == at {
+                let within = end % self.segment;
+                let file = OpenOptions::new()
+                    .write(true)
+                    .open(&path)
+                    .map_err(io(format!("opening {}", path.display())))?;
+                file.set_len(within)
+                    .and_then(|()| file.set_len(self.segment))
+                    .and_then(|()| file.sync_all())
+                    .map_err(io(format!("cutting {} at {within}", path.display())))?;
+                crate::durable::synced(&path);
+            }
+        }
+        fs::File::open(&self.dir)
+            .and_then(|directory| directory.sync_all())
+            .map_err(io(format!("syncing {}", self.dir.display())))
+    }
+
+    /// Whether a sync of this copy ever failed in this process.
+    pub fn sync_failed(&self) -> bool {
+        self.sync_failed.load(Ordering::Acquire)
+    }
+
+    /// Reads what this copy wrote of the layer's own log, from local_from
+    /// on, from the pool from now on: a layer whole in the pool whose copy
+    /// failed to sync. What it fetches is kept as any fetched chunk is.
+    pub fn distrust_own_log(&self, end: u64) {
+        {
+            let mut have = self.have.write().unwrap_or_else(PoisonError::into_inner);
+            let words = end.div_ceil(self.chunk).div_ceil(64) as usize;
+            while have.len() < words {
+                have.push(AtomicU64::new(0));
+            }
+        }
+        self.local_from.store(u64::MAX, Ordering::Release);
+    }
+
+    /// Turns the copy under `root` of whole layer `name`, which an older
+    /// build left without recording it safe, into one that keeps only what
+    /// it made safe: the chunks of its own log wholly below `safe_below` (a
+    /// checkpoint, which syncs what lies before it) are recorded kept, and
+    /// the rest is read from the pool as any chunk not here. Answers whether
+    /// it had a log of its own.
+    pub fn keep_only_safe(
+        root: &Path,
+        name: &str,
+        segment: u64,
+        chunk: u64,
+        safe_below: u64,
+    ) -> Result<bool, StoreError> {
+        let dir = root.join(escaped(name));
+        let Some(state) = fs::read(dir.join("layer"))
+            .ok()
+            .and_then(|record| LayerState::decode(&record).ok())
+            .filter(|state| {
+                state.layer == name && state.segment == segment && state.chunk == chunk
+            })
+        else {
+            return Ok(false);
+        };
+        if state.local_from == u64::MAX {
+            return Ok(false);
+        }
+        // The chunks fetched in the last segment before the copy began are
+        // not kept, as an open with the copy's local_from would not keep
+        // them: its writer may have written on there since.
+        let unsure = (state.local_from != 0).then(|| (state.local_from - 1) / segment);
+        let have = dir.join("have");
+        let fetched: Vec<u64> = fs::read(&have)
+            .unwrap_or_default()
+            .as_chunks::<HAVE_BYTES>()
+            .0
+            .iter()
+            .map_while(|record| decode_have(record))
+            .filter(|kept| Some(kept * chunk / segment) != unsure)
+            .collect();
+        let first = state.local_from.div_ceil(chunk);
+        let own = (first..safe_below / chunk)
+            .filter(|chunk_at| dir.join((chunk_at * chunk / segment).to_string()).exists());
+        let records: Vec<u8> = fetched
+            .into_iter()
+            .chain(own)
+            .flat_map(encode_have)
+            .collect();
+        let temporary = dir.join("have.new");
+        fs::write(&temporary, records)
+            .and_then(|()| fs::File::open(&temporary)?.sync_all())
+            .and_then(|()| fs::rename(&temporary, &have))
+            .map_err(io(format!("recording what {} kept", dir.display())))?;
+        crate::durable::synced(&have);
+        let state = LayerState {
+            local_from: u64::MAX,
+            ..state
+        };
+        let path = dir.join("layer");
+        let temporary = dir.join("layer.new");
+        fs::write(&temporary, state.encode())
+            .and_then(|()| fs::File::open(&temporary)?.sync_all())
+            .and_then(|()| fs::rename(&temporary, &path))
+            .and_then(|()| fs::File::open(&dir)?.sync_all())
+            .map_err(io(format!("writing {}", path.display())))?;
+        crate::durable::synced(&path);
+        Ok(true)
     }
 
     pub fn read_local(&self, address: u64, into: &mut [u8]) -> Result<(), StoreError> {
