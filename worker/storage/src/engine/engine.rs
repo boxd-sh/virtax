@@ -1090,13 +1090,42 @@ impl Engine {
                 .ok()
                 .and_then(|record| Pushed::decode(&record).ok())
                 .is_some_and(|marker| marker.tag == tag(name.as_str()));
-            if state.local_from != u64::MAX && !safe {
+            if state.local_from == u64::MAX || safe {
+                return Ok(());
+            }
+            // A copy of this build that was never recorded safe (a power
+            // loss before, or a sync that failed) is not read at all.
+            if super::layer::recorded_frozen_at(&dir, name.as_str()).is_some() {
                 return Err(format!(
-                    "its copy of the layer's own log, from {}, was not recorded made safe before the layer was told whole (a copy of an older build, or one a power loss may have taken)",
+                    "its copy of the layer's own log, from {}, was not recorded made safe before the layer was told whole",
                     state.local_from
                 ));
             }
-            return Ok(());
+            // A copy an older build left keeps what a checkpoint made safe
+            // (a checkpoint syncs what lies before it); the rest is read
+            // from the pool, as a chunk not here, when it is read.
+            let safe_below = newest_checkpoint(
+                Some(&dir),
+                &found.checkpoint,
+                self.shared.segment,
+                tag(name.as_str()),
+            )
+            .map_or(0, |checkpoint| checkpoint.at);
+            return match LayerStore::keep_only_safe(
+                &self.shared.layers_root,
+                name.as_str(),
+                self.shared.segment,
+                self.shared.chunk,
+                safe_below,
+            ) {
+                Ok(_) => {
+                    tracing::info!(layer = %name, local_from = state.local_from, safe_below, "this worker's copy of a whole layer, which an older build left without recording it safe, keeps what a checkpoint made safe; the rest is read from the pool");
+                    Ok(())
+                }
+                Err(error) => Err(format!(
+                    "its copy, which an older build left without recording it safe, could not be made to keep only what was made safe: {error}"
+                )),
+            };
         }
         let last_local = fs::read_dir(&dir).ok().and_then(|entries| {
             entries
@@ -2187,6 +2216,11 @@ impl Engine {
             end = pooled;
         }
         let segment = self.shared.segment;
+        // Where the copy's log ends, nothing past it is left to be read on
+        // into once the layer carries on.
+        if phase == Phase::Live {
+            store.cut_past(end)?;
+        }
         if phase == Phase::Live && end % segment > BLOCK_U64 {
             let last = store.ordinal(end - 1);
             ends.insert(last, end);
@@ -2527,20 +2561,24 @@ impl Engine {
         let fresh = self.fresh(&live)?;
         fresh.began_here();
         let started = Instant::now();
+        // Sealed first: the guest's writes wait while where the layer ends
+        // is made safe, before anything of the freeze is told.
+        let end = old.seal();
+        let (pushed, _) = old.pushed_and_end();
+        if let Err(why) = self.make_end_safe(&old, end) {
+            old.unseal();
+            if let Err(error) = remove_layer_dir(&fresh) {
+                tracing::warn!(layer = %fresh.name, %error, "the new live layer of a refused freeze was not removed from this worker's disk");
+            }
+            tracing::error!(%volume, layer = %old.name, end, pushed, why, "a freeze is refused: where the live layer ends was made safe neither on this worker's disk nor in the pool; the layer takes writes on");
+            return Err(EngineError::Invalid(format!(
+                "the freeze of volume {volume} is refused: where its live layer {} ends was made safe neither on this worker's disk nor in the pool ({why}); it takes writes on",
+                old.name
+            )));
+        }
         let mut frozen = chain.frozen.clone();
         frozen.push(Arc::clone(&old));
         disk.replace(Chain::new(Some(Arc::clone(&fresh)), frozen));
-        let end = old.seal();
-        // Where the layer ends is made safe before the freeze is told, so
-        // that a power loss can never leave it told whole short of its end:
-        // one that took what the push had not reached leaves it never whole.
-        let (pushed, _) = old.pushed_and_end();
-        if let Err(error) = super::layer::frozen_at(&old, end) {
-            tracing::error!(%volume, frozen = %old.name, end, %error, "where a frozen layer ends was not recorded on this worker's disk; its copy is synced before the freeze is told instead");
-            if let Err(error) = old.sync() {
-                tracing::error!(%volume, frozen = %old.name, end, pushed, %error, "the end of a frozen layer was not made safe on this worker's disk: a power loss before the push reaches it could leave the layer short");
-            }
-        }
         let took = started.elapsed();
         self.remember(&fresh);
         self.start_pushing(&fresh);
@@ -2562,6 +2600,42 @@ impl Engine {
                 });
         }
         Ok(())
+    }
+
+    /// Makes where sealed layer `old` ends, `end`, safe before its freeze
+    /// is told, so that a power loss never leaves it told whole short of it
+    /// (one that took what the push had not reached leaves it never whole):
+    /// recorded on this worker's disk, waited for at most FREEZE_RECORD_WAITS,
+    /// or else in the pool, the push waited for at most FREEZE_PUSH_WAITS.
+    /// Why neither was done, if not. The freeze is the machine's hold, so
+    /// both waits are bounded: a hung disk refuses the freeze.
+    fn make_end_safe(&self, old: &Arc<Layer>, end: u64) -> Result<(), String> {
+        let (done, recorded) = std::sync::mpsc::channel();
+        let recording = Arc::clone(old);
+        let spawned = self
+            .shared
+            .spawn(format!("virtax-end-{}", old.name), move || {
+                let _ = done.send(super::layer::frozen_at(&recording, end));
+            });
+        let why = match spawned {
+            false => "its record could not be begun".to_owned(),
+            true => match recorded.recv_timeout(FREEZE_RECORD_WAITS) {
+                Ok(Ok(())) => return Ok(()),
+                Ok(Err(error)) => error.to_string(),
+                Err(_) => format!(
+                    "its record was not on the disk within {} s",
+                    FREEZE_RECORD_WAITS.as_secs()
+                ),
+            },
+        };
+        tracing::warn!(layer = %old.name, end, why, "where a frozen layer ends was not recorded on this worker's disk; the freeze waits for the pool to have it");
+        match old.wait_pushed(end, FREEZE_PUSH_WAITS) {
+            true => Ok(()),
+            false => Err(format!(
+                "{why}, and the pool did not have it within {} s",
+                FREEZE_PUSH_WAITS.as_secs()
+            )),
+        }
     }
 
     /// Freezes `volume`'s live layer, written or not, for as long as the
@@ -3256,6 +3330,12 @@ impl Engine {
 pub struct Marks(Vec<(Arc<Layer>, u64)>);
 
 pub const STOP_WAITS_MOST: Duration = Duration::from_secs(10);
+
+/// How long a freeze waits for where its layer ends to be recorded on this
+/// worker's disk, and then for the pool to have it: the machine is held
+/// meanwhile.
+const FREEZE_RECORD_WAITS: Duration = Duration::from_secs(5);
+const FREEZE_PUSH_WAITS: Duration = Duration::from_secs(5);
 
 const WRITING: &str = ".new";
 /// Refuses, before the last try, a chain whose first frozen layer that is

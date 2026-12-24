@@ -2227,6 +2227,34 @@ impl Layer {
         Ok(())
     }
 
+    /// Waits, at most `within`, until the push has the log through `end` in
+    /// the pool: whether it has.
+    pub fn wait_pushed(&self, end: u64, within: Duration) -> bool {
+        let until = Instant::now() + within;
+        let mut log = self.log();
+        while log.pushed < end {
+            let now = Instant::now();
+            if now >= until || log.dropped {
+                return false;
+            }
+            log = match self.changed.wait_timeout(log, until - now) {
+                Ok((log, _)) => log,
+                Err(poisoned) => poisoned.into_inner().0,
+            };
+        }
+        true
+    }
+
+    /// Takes writes again after a seal whose freeze was refused.
+    pub fn unseal(&self) {
+        let mut log = self.log();
+        if log.phase == Phase::Sealing {
+            log.phase = Phase::Live;
+        }
+        drop(log);
+        self.changed.notify_all();
+    }
+
     /// This frozen layer reaches less than where its freeze recorded it
     /// ends: it is never told whole.
     pub fn short_of_frozen(&self) {
@@ -4568,7 +4596,12 @@ fn record_safely(layer: &Layer, file: &str, end: u64) -> Result<(), EngineError>
     fs::File::create(&temporary)
         .and_then(|mut file| {
             file.write_all(&marker.encode())?;
-            file.sync_all()
+            match crate::durable::sync_fails(&path) {
+                true => Err(std::io::Error::other(
+                    "the disk failed to write the record out",
+                )),
+                false => file.sync_all(),
+            }
         })
         .and_then(|()| fs::rename(&temporary, &path))
         .and_then(|()| fs::File::open(layer.store.dir())?.sync_all())
@@ -4645,7 +4678,16 @@ fn finish(shared: &Arc<Shared>, layer: &Arc<Layer>) -> Result<(), EngineError> {
     synced
         .map_err(|_| EngineError::Invalid("syncing the layer's copy panicked".to_owned()))?
         .map_err(|error| EngineError::Invalid(error.to_string()))?;
-    made_safe(layer, end)?;
+    // A copy whose sync ever failed is never recorded safe: the layer is
+    // whole in the pool, and what the copy wrote of its own log is read from
+    // there from now on.
+    match layer.store.sync_failed() {
+        true => {
+            tracing::error!(layer = %layer.name, "a sync of this frozen layer's copy failed: the copy is never recorded safe, and the layer is read from the pool");
+            layer.store.distrust_own_log(end);
+        }
+        false => made_safe(layer, end)?,
+    }
     give_back_unreached(shared, layer);
     let any = AnyLayer::Disk(layer.name.clone());
     let of = layer

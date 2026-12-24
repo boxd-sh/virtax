@@ -12,8 +12,15 @@
 #[cfg(not(feature = "testing"))]
 pub fn synced(_path: &std::path::Path) {}
 
+/// Whether a sync of `path` is to fail, as a disk's writeback fails: only
+/// where a test asks it.
+#[cfg(not(feature = "testing"))]
+pub fn sync_fails(_path: &std::path::Path) -> bool {
+    false
+}
+
 #[cfg(feature = "testing")]
-pub use model::{PowerLoss, synced, watch};
+pub use model::{PowerLoss, fail_syncs, sync_fails, synced, watch};
 
 #[cfg(feature = "testing")]
 mod model {
@@ -25,6 +32,12 @@ mod model {
     struct Watched {
         roots: Vec<PathBuf>,
         safe: HashMap<PathBuf, Vec<u8>>,
+        /// Where syncs fail, for now.
+        failing: Vec<PathBuf>,
+        /// Files a sync of failed: as the kernel marks the pages of a failed
+        /// writeback clean, a later sync answers well and makes nothing of
+        /// them safe, so none of the file is counted safe again.
+        failed: std::collections::HashSet<PathBuf>,
     }
 
     static WATCHED: Mutex<Option<Watched>> = Mutex::new(None);
@@ -42,12 +55,35 @@ mod model {
             .push(root.to_path_buf());
     }
 
+    /// Syncs of files under `root` fail from now on, or no more.
+    pub fn fail_syncs(root: &Path, failing: bool) {
+        let mut watched = watched();
+        let watched = watched.get_or_insert_with(Watched::default);
+        watched.failing.retain(|under| under != root);
+        if failing {
+            watched.failing.push(root.to_path_buf());
+        }
+    }
+
+    pub fn sync_fails(path: &Path) -> bool {
+        let mut watched = watched();
+        let Some(watched) = watched.as_mut() else {
+            return false;
+        };
+        if !watched.failing.iter().any(|root| path.starts_with(root)) {
+            return false;
+        }
+        watched.failed.insert(path.to_path_buf());
+        true
+    }
+
     pub fn synced(path: &Path) {
         let mut watched = watched();
         let Some(watched) = watched.as_mut() else {
             return;
         };
-        if !watched.roots.iter().any(|root| path.starts_with(root)) {
+        if !watched.roots.iter().any(|root| path.starts_with(root)) || watched.failed.contains(path)
+        {
             return;
         }
         if let Ok(bytes) = std::fs::read(path) {
