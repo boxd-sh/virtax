@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Writes tenth-replay/seed-N.rules-9 with the build of BASE, a commit whose
+# build applies rules up to the ninth: BASE is checked out on its own, given
+# the replay's runner, this tree's canonical form and the kept logs and
+# starts, and its tests/tenth_replay_write.rs is run there; what it wrote
+# replaces the fixtures here, with the commit that wrote them.
+#
+#   cluster/tests/tenth-replay/make BASE
+set -euo pipefail
+
+base=$(git rev-parse --verify "${1:?the commit of the ninth rules}^{commit}")
+root=$(git rev-parse --show-toplevel)
+here="$root/cluster/tests/tenth-replay"
+work=$(mktemp -d)
+tree="$work/tree"
+out="$work/out"
+cleanup() {
+    git -C "$root" worktree remove --force "$tree" 2>/dev/null || true
+    rm -rf "${work:?}"
+}
+trap cleanup EXIT
+
+if ! git -C "$root" show "$base:cluster/src/lib.rs" | grep -q 'Applies { from: 5, to: 9 }'; then
+    echo "make: $base does not apply rules 5 to 9" >&2
+    exit 2
+fi
+git -C "$root" worktree add --quiet --detach "$tree" "$base"
+mkdir -p "$tree/cluster/tests/ninth_replay" "$tree/cluster/tests/tenth-replay" "$out"
+cp "$root/cluster/tests/ninth_replay/run.rs" "$tree/cluster/tests/ninth_replay/"
+cp "$root/cluster/tests/same_state/canonical.rs" "$tree/cluster/tests/same_state/"
+[ -f "$tree/cluster/tests/same_state/adapter.rs" ] || cp "$root/cluster/tests/same_state/adapter.rs" "$tree/cluster/tests/same_state/"
+cp "$here"/seed-*.log "$here/starts" "$tree/cluster/tests/tenth-replay/"
+cp "$here/write.rs" "$tree/cluster/tests/tenth_replay_write.rs"
+
+VIRTAX_WRITE_TENTH_REPLAY="$out" CARGO_TARGET_DIR="${TENTH_REPLAY_TARGET:-$root/target/tenth-replay-base}" \
+    cargo test --quiet --manifest-path "$tree/Cargo.toml" -p virtax-cluster --test tenth_replay_write
+
+rm -f "$here"/seed-*.rules-9
+cp "$out"/* "$here/"
+echo "$base" > "$here/written-by"
+echo "the chains of the ninth are written by $base"
