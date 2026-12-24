@@ -132,7 +132,7 @@ fn let_go_in_the_record(place: &Place, frozen: &[&str], live: &str, open: &str) 
         .told()
         .into_iter()
         .filter_map(|told| match told {
-            Told::Frozen { volume, live } if volume == VolumeName::from("v") => Some(live),
+            Told::Frozen { volume, live, .. } if volume == VolumeName::from("v") => Some(live),
             _ => None,
         })
         .next_back()
