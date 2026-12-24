@@ -394,8 +394,6 @@ fn runtime_directory(user: &User) -> io::Result<()> {
     runtime_directory_in(Path::new("/"), user)
 }
 
-/// Makes `/run/user/UID` under `root` the user's alone (0700), reaching it by
-/// descriptor: a link put at its place is refused, never followed.
 /// Makes the command's working directory when the machine has none there,
 /// as runc (which containerd and CRI-O run) and Docker make a container's:
 /// with each directory missing on the way, root's and 0755, before the
@@ -439,6 +437,8 @@ fn working_directory_in(root: &Path, cwd: &Path) -> io::Result<()> {
     }
 }
 
+/// Makes `/run/user/UID` under `root` the user's alone (0700), reaching it by
+/// descriptor: a link put at its place is refused, never followed.
 fn runtime_directory_in(root: &Path, user: &User) -> io::Result<()> {
     use nix::fcntl::OFlag;
     let top = nix::fcntl::open(
