@@ -51,6 +51,12 @@ pub fn machine_for_tests() -> VmFd {
     vm
 }
 
+/// arm64's ask for aborts without a syndrome: x86-64's KVM emulates what it
+/// traps, and has none to give.
+pub fn aborts_to_vmm(_vm: &VmFd) -> bool {
+    false
+}
+
 pub struct Psci;
 
 impl Psci {

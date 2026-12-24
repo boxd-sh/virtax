@@ -26,6 +26,7 @@ mod arrived;
 mod back;
 mod behind;
 mod ended;
+mod ended_starting;
 mod ended_states;
 mod fabric;
 
@@ -976,6 +977,8 @@ struct Held {
     refuses_freeing: bool,
     /// How many times it was ordered to pause its machine.
     pauses: usize,
+    /// Why its machine's last run ended by a fault, as it says.
+    why_ended: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1151,6 +1154,9 @@ impl States {
 struct StartsOf {
     refusing: std::sync::atomic::AtomicBool,
     refusing_resume: std::sync::atomic::AtomicBool,
+    /// The vmms' machines end as they start, before they run, with this
+    /// reason, none as a vmm of an older build gives.
+    ending: Mutex<Option<Option<String>>>,
     asked: std::sync::atomic::AtomicUsize,
     /// The vmms are of a build that cannot be built ahead for a machine.
     old: std::sync::atomic::AtomicBool,
@@ -1201,6 +1207,7 @@ impl FakeVmm {
             prepared: held.prepared.is_some()
                 && held.restored.is_none()
                 && !self.9.load(std::sync::atomic::Ordering::SeqCst),
+            why_ended: held.why_ended.clone(),
         }))
     }
 
@@ -1475,6 +1482,14 @@ impl Vmm for FakeVmm {
             return Err(Status::failed_precondition(
                 "the state cannot be read: it is not a state a vmm saved",
             ));
+        }
+        let ending = self.6.ending.lock().unwrap().clone();
+        if let Some(why_ended) = ending {
+            let mut held = self.0.lock().unwrap();
+            held.boots += 1;
+            held.why_ended = why_ended;
+            drop(held);
+            return self.to(machine::Phase::Stopped);
         }
         match request.into_inner().paused {
             Some(true) => self.to(machine::Phase::Paused),
@@ -7296,6 +7311,8 @@ async fn a_layer_of_memory_held_already_from_an_earlier_try_is_brought_again_who
         slowed: None,
         stalls: 0,
         fresh: 0,
+        why_ended: None,
+        ended: None,
     };
     hand.bring(None, std::slice::from_ref(&layer))
         .await

@@ -72,6 +72,8 @@ fn hand_over(worker: &Worker<Local, FakeProcesses>, socket: &Path) -> Hand<Local
         slowed: None,
         stalls: 0,
         fresh: 0,
+        why_ended: None,
+        ended: None,
     }
 }
 

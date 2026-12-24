@@ -39,6 +39,14 @@ pub fn set(vcpu: &VcpuFd, id: u64, value: u64) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Moves a processor past the instruction it stopped at (every arm64
+/// instruction of a 64-bit machine is 4 bytes).
+pub fn step(vcpu: &VcpuFd) -> anyhow::Result<()> {
+    let mut pc = [0_u8; 8];
+    vcpu.get_one_reg(core(PC), &mut pc)?;
+    set(vcpu, core(PC), u64::from_le_bytes(pc) + 4)
+}
+
 pub fn registers(vcpu: &VcpuFd, entry: u64, tree: u64) -> anyhow::Result<()> {
     set(vcpu, core(PSTATE), EL1H_MASKED)?;
     set(vcpu, core(0), tree)?;

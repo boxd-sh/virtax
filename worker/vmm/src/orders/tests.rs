@@ -794,6 +794,65 @@ async fn a_device_its_machine_let_go_of_late_leaves_the_record_and_the_change_is
     );
 }
 
+/// A machine that ended by itself says why in what the vmm holds, while it
+/// is stopped after it: a fault in the vmm's words, a switch-off as such.
+#[tokio::test]
+async fn a_machine_that_ended_by_itself_says_why_while_it_is_stopped() {
+    let two = two();
+    let cache = tempfile::tempdir().expect("a directory");
+    let orders = orders_in(cache.path());
+    orders
+        .take(Request::new(taking(&two.first, None, None)))
+        .await
+        .expect("taken");
+    let stopped = i32::from(machine::Phase::Stopped);
+    assert_eq!(why_ended(&orders).await, (stopped, None));
+    let end = |ending: Ending| {
+        let mut holding = lock(&orders.shared.holding);
+        let Holding::Busy(held) = &mut *holding else {
+            panic!("the machine is taken");
+        };
+        held.phase = Phase::Running;
+        held.why_ended = None;
+        super::stopped_by(held, ending);
+    };
+    end(Ending::Crash(String::from(
+        "cannot run a processor: Function not implemented (os error 38)",
+    )));
+    assert_eq!(
+        why_ended(&orders).await,
+        (
+            stopped,
+            Some(String::from(
+                "cannot run a processor: Function not implemented (os error 38)"
+            ))
+        )
+    );
+    end(Ending::PowerOff);
+    assert_eq!(
+        why_ended(&orders).await,
+        (
+            stopped,
+            Some(String::from("the machine switched itself off"))
+        )
+    );
+}
+
+/// The phase the vmm says its machine is in, and why its last run ended by
+/// itself.
+async fn why_ended(orders: &Orders) -> (i32, Option<String>) {
+    match orders
+        .holding(Request::new(crate::proto::HoldingRequest::default()))
+        .await
+        .expect("it says what it holds")
+        .into_inner()
+        .holding
+    {
+        Some(crate::proto::holding_answer::Holding::Busy(busy)) => (busy.phase, busy.why_ended),
+        other => panic!("the machine is held: {other:?}"),
+    }
+}
+
 /// A Holding that does not ask for the MSRs, as every one but a move's,
 /// reads none: nothing of it is on a start's or a wake's path.
 #[tokio::test]
