@@ -522,7 +522,8 @@ fn write_whole(file: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     ));
     let written = std::fs::write(&making, bytes)
         .and_then(|()| std::fs::File::open(&making)?.sync_all())
-        .and_then(|()| std::fs::rename(&making, file));
+        .and_then(|()| std::fs::rename(&making, file))
+        .inspect(|()| crate::durable::synced(file));
     if written.is_err() {
         let _ = std::fs::remove_file(&making);
     }
@@ -583,7 +584,7 @@ fn unpacked(
         out.sync_all()
     })();
     match written {
-        Ok(()) => std::fs::rename(&making, file),
+        Ok(()) => std::fs::rename(&making, file).inspect(|()| crate::durable::synced(file)),
         Err(error) => {
             let _ = std::fs::remove_file(&making);
             Err(error)

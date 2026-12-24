@@ -3149,8 +3149,11 @@ fn write_checkpoint(
             file.sync_data()
         })
         .and_then(|()| fs::rename(&temporary, &path));
-    if let Err(error) = local {
-        tracing::warn!(layer = %layer.name, %error, "a checkpoint was not kept on this worker's disk; the pool has it");
+    match local {
+        Ok(()) => crate::durable::synced(&path),
+        Err(error) => {
+            tracing::warn!(layer = %layer.name, %error, "a checkpoint was not kept on this worker's disk; the pool has it");
+        }
     }
     Ok(slot)
 }

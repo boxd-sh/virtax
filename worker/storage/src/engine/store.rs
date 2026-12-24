@@ -598,6 +598,7 @@ impl LayerStore {
         tests::synced();
         drop(file);
         fs::rename(&temporary, &path).map_err(io(format!("renaming {}", path.display())))?;
+        crate::durable::synced(&path);
         fs::File::open(&self.dir)
             .and_then(|directory| directory.sync_all())
             .map_err(io(format!("syncing {}", self.dir.display())))?;
@@ -945,6 +946,7 @@ impl LayerStore {
         self.file(ordinal)?
             .sync_data()
             .map_err(io(format!("syncing layer {} locally", self.name)))?;
+        crate::durable::synced(&self.dir.join(ordinal.to_string()));
         #[cfg(test)]
         tests::synced_segment(ordinal);
         Ok(())

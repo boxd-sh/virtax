@@ -1802,7 +1802,8 @@ impl Engine {
         let temporary = path.with_extension("new");
         let written = fs::write(&temporary, kept.encode())
             .and_then(|()| fs::File::open(&temporary).and_then(|file| file.sync_all()))
-            .and_then(|()| fs::rename(&temporary, &path));
+            .and_then(|()| fs::rename(&temporary, &path))
+            .inspect(|()| crate::durable::synced(&path));
         match written {
             // Unpinned meanwhile: what was kept goes, as an unpin removes it.
             Ok(()) if !self.is_pinned(name) => {

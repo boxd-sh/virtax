@@ -194,6 +194,7 @@ impl Identity {
             file.sync_all()?;
         }
         fs::rename(&temporary, &self.path)?;
+        crate::durable::synced(&self.path);
         if let Some(directory) = self.path.parent() {
             fs::File::open(directory)?.sync_all()?;
         }
