@@ -5,10 +5,12 @@ The API here ends the call as control does, the moment the command is over, what
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import Iterator
 from typing import Any
 
 import grpc
+import pytest
 
 import virtax
 from virtax._proto.virtax.control import inside_pb2
@@ -151,15 +153,78 @@ def test_the_parts_of_grpc_aio_a_send_reaches_are_there() -> None:
     asyncio.run(run())
 
 
-def test_without_those_parts_a_send_the_api_no_longer_takes_is_let_fall_still() -> None:
+def test_a_call_without_those_parts_or_with_them_in_another_shape_is_sent_to_through_public_names() -> None:
     import grpc.aio
 
-    from virtax._io.aio import Duplex
+    from virtax._io import aio
 
     class Over:
-        """A call of a grpcio without the parts the asyncio client sends through: only its own write, which fails."""
+        """A call of a grpcio without the parts the asyncio client sends through: only its public names."""
+
+        _cython_call = object()
 
         async def write(self, request: object) -> None:
             raise grpc.aio.AioRpcError(grpc.StatusCode.INTERNAL, grpc.aio.Metadata(), grpc.aio.Metadata(), "over")
 
-    asyncio.run(Duplex(Over()).send(object()))  # type: ignore[arg-type]
+        async def read(self) -> object:
+            return grpc.aio.EOF
+
+        async def done_writing(self) -> None:
+            raise asyncio.InvalidStateError("over")
+
+        def done(self) -> bool:
+            return False
+
+        def cancelled(self) -> bool:
+            return False
+
+        def cancel(self) -> None:
+            pass
+
+    assert not aio.sent_to_itself(Over())
+    assert not aio.sent_to_itself(object())
+
+    async def run() -> None:
+        duplex: aio.Duplex[object, object] = aio.Duplex(Over())  # type: ignore[arg-type]
+        await duplex.send(object())
+        await duplex.end()
+        assert await duplex.next() is None
+        assert await duplex.next() is None
+
+    asyncio.run(run())
+
+
+def test_through_public_names_alone_what_is_said_after_the_end_is_let_fall_and_what_came_is_kept(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from virtax._io import aio
+
+    monkeypatch.setattr(aio, "sent_to_itself", lambda call: False)
+    test_asyncio_what_is_said_to_a_command_that_is_over_is_let_fall()
+    whole = bytes(range(256)) * 4096
+
+    async def run() -> None:
+        with serving() as (fake, at):
+            fake.both_ways(EXEC, _over(whole, pieces=16))  # type: ignore[arg-type]
+            async with virtax.AsyncClient(at) as client:
+                for _ in range(30):
+                    async with await client.inside.exec("mch_1", ["head", "-c", "1048576"]) as command:
+
+                        async def typing() -> None:
+                            for _ in range(200):
+                                await command.send(virtax.Chunk(bytes=b"y\n"))
+                                await asyncio.sleep(0)
+                            await command.end()
+
+                        typed = asyncio.ensure_future(typing())
+                        said: list[virtax.Written] = []
+                        with contextlib.suppress(virtax.Unavailable):
+                            said.extend([one async for one in command])
+                        await typed
+                        output, rest = _read(said)
+                        # What came is kept: all of it with the exit, or, at worst, all that came before a write
+                        # ended the call.
+                        assert whole.startswith(output)
+                        assert rest in ([virtax.Exited(code=0)], [])
+
+    asyncio.run(run())
