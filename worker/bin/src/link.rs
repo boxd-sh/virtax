@@ -1222,9 +1222,20 @@ impl Link {
             | Order::TakeOver { volume, .. } => {
                 let giving_up = matches!(order, Order::GiveUp(_));
                 let taking_over = matches!(order, Order::TakeOver { .. });
+                let warming = matches!(
+                    order,
+                    Order::Warm(_) | Order::WarmHeld(_) | Order::TakeOver { .. }
+                );
                 self.heard.change(|heard| {
                     if taking_over {
                         heard.followed.remove(volume);
+                    }
+                    // A volume opened again here after it was given up is
+                    // to be given up again: a drop then orders it, as the
+                    // dropped heard before is cleared with it.
+                    if warming {
+                        heard.given_up.remove(volume);
+                        heard.giving_up.remove(volume);
                     }
                     heard.warm.remove(volume);
                     heard.dropped.remove(volume);

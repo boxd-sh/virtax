@@ -1290,6 +1290,119 @@ async fn from_the_tenth_rules_a_move_through_a_point_leaves_an_unwritten_disk_as
     bench.down().await;
 }
 
+/// A move undone (worker-1 cannot run the machine, which is brought back to
+/// worker-0) followed at once by a move of the machine to that same worker:
+/// worker-1 expects it within the five seconds it has, and it runs there.
+/// Before, worker-1 could hold the machine's queue for a minute waiting for
+/// its disks to be let go, though the machine was worker-0's again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_undone_is_followed_at_once_by_a_move_to_the_same_worker_that_is_expected() {
+    let bench = Bench::up(14, None).await;
+    let (moved, moved_disk) = (String::from("mch-u"), String::from("dsk-mch-u"));
+    bench.machine(&moved, "worker-0").await;
+    let writing = Writing::start(&moved, &moved_disk, &bench.serves());
+    bench.ok("the first writes", writing.until_written(LEG / 4).await);
+    let starts = &bench.sides[1].processes.starts;
+    starts
+        .unfit
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    starts
+        .refusing
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    if let Err(why) = bench.move_to(&moved, "worker-1").await {
+        bench.fail(&format!("the move to be undone is refused: {why}"));
+    }
+    let back = tokio::time::timeout(PATIENCE, async {
+        loop {
+            if bench.placed(&moved).is_some_and(|placed| {
+                placed.called_off.is_some() && placed.on.as_deref() == Some("worker-0")
+            }) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    starts
+        .unfit
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    starts
+        .refusing
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    if back.is_err() {
+        bench.fail(&format!(
+            "the move is not undone: {:?}",
+            bench.placed(&moved)
+        ));
+    }
+    bench
+        .until_on(&moved, "worker-0", model::Phase::Running)
+        .await;
+    // The undone move is called off twice: once as worker-1 says it cannot
+    // run the machine, and again as worker-0 has taken it back. The next
+    // move is asked after the second, which would call it off too.
+    let taken_back = tokio::time::timeout(PATIENCE, async {
+        while !bench.placed(&moved).is_some_and(|placed| {
+            placed
+                .called_off
+                .is_some_and(|off| off.why.contains("it is taken back here"))
+        }) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    if taken_back.is_err() {
+        bench.fail(&format!(
+            "worker-0 does not say it took the machine back: {:?}",
+            bench.placed(&moved)
+        ));
+    }
+    // Only what is called off after this move is asked counts.
+    let asked = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let after_ask = |at: Option<prost_types::Timestamp>| {
+        at.is_some_and(|at| {
+            Duration::new(
+                u64::try_from(at.seconds).unwrap_or(0),
+                u32::try_from(at.nanos).unwrap_or(0),
+            ) >= asked
+        })
+    };
+    if let Err(why) = bench.move_to(&moved, "worker-1").await {
+        bench.fail(&format!("the move after it is refused: {why}"));
+    }
+    let landed = tokio::time::timeout(PATIENCE, async {
+        loop {
+            let placed = bench.placed(&moved);
+            if let Some(off) = placed.as_ref().and_then(|placed| placed.called_off.clone())
+                && after_ask(off.at)
+            {
+                return Err(off.why);
+            }
+            if placed.is_some_and(|placed| {
+                placed.on.as_deref() == Some("worker-1") && placed.phase() == model::Phase::Running
+            }) {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    match landed {
+        Ok(Ok(())) => {}
+        Ok(Err(why)) => bench.fail(&format!(
+            "the move after the undone one is called off: {why}"
+        )),
+        Err(_) => bench.fail(&format!(
+            "the move after the undone one does not land: {:?}",
+            bench.placed(&moved)
+        )),
+    }
+    let _ = writing.end();
+    bench.down().await;
+}
+
 mod slowed {
     use std::future::Future;
 
