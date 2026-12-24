@@ -1058,7 +1058,13 @@ impl Engine {
     /// worker wrote the layer is never read; the layer is read from the pool.
     /// For a live layer, also nothing of the log in the pool from there on
     /// lies past this copy's last segment.
-    fn local_store_fits(&self, name: &LayerName, found: &Found, live: bool) -> Result<(), String> {
+    fn local_store_fits(
+        &self,
+        name: &LayerName,
+        found: &Found,
+        live: bool,
+        head: Option<&MapHeader>,
+    ) -> Result<(), String> {
         let dir = self.shared.layers_root.join(escaped(name.as_str()));
         let Some(state) = fs::read(dir.join("layer"))
             .ok()
@@ -1101,16 +1107,32 @@ impl Engine {
                     state.local_from
                 ));
             }
-            // A copy an older build left keeps what a checkpoint made safe
-            // (a checkpoint syncs what lies before it); the rest is read
-            // from the pool, as a chunk not here, when it is read.
-            let safe_below = newest_checkpoint(
+            // A copy an older build left is replayed, its batches' checksums
+            // read, from its newest checkpoint (which synced what lies before
+            // it): read whole to the end and the next batch the layer's map
+            // names, it is synced and recorded safe.
+            let newest = newest_checkpoint(
                 Some(&dir),
                 &found.checkpoint,
                 self.shared.segment,
                 tag(name.as_str()),
-            )
-            .map_or(0, |checkpoint| checkpoint.at);
+            );
+            if let Some(head) = head {
+                match self.verify_older_copy(name, found, newest.as_ref(), head) {
+                    Ok(true) => {
+                        tracing::info!(layer = %name, end = head.log_end, "this worker's copy of a whole layer, which an older build left without recording it safe, reads back whole: it is synced and recorded safe");
+                        return Ok(());
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::warn!(layer = %name, %error, "this worker's copy of a whole layer, which an older build left, could not be read back");
+                    }
+                }
+            }
+            // One that does not read back whole keeps what the checkpoint
+            // made safe; the rest is read from the pool, as a chunk not here,
+            // when it is read.
+            let safe_below = newest.map_or(0, |checkpoint| checkpoint.at);
             return match LayerStore::keep_only_safe(
                 &self.shared.layers_root,
                 name.as_str(),
@@ -1271,14 +1293,61 @@ impl Engine {
         name: &LayerName,
         found: &Found,
         live: bool,
+        head: Option<&MapHeader>,
     ) -> Result<bool, EngineError> {
         if !LayerStore::exists(&self.shared.layers_root, name.as_str()) {
             return Ok(false);
         }
-        match self.local_store_fits(name, found, live) {
+        match self.local_store_fits(name, found, live, head) {
             Ok(()) => Ok(true),
             Err(why) => self.set_aside(name, &why).map(|()| false),
         }
+    }
+
+    /// Replays this worker's copy of whole layer `name`, which an older
+    /// build left without recording it safe, from its `newest` checkpoint,
+    /// every batch's checksum read: when it reads back to the end and the
+    /// next batch the layer's map `head` names, it is synced and recorded
+    /// safe. Whether it was.
+    fn verify_older_copy(
+        &self,
+        name: &LayerName,
+        found: &Found,
+        newest: Option<&super::layer::Checkpoint>,
+        head: &MapHeader,
+    ) -> Result<bool, EngineError> {
+        let segment = self.shared.segment;
+        let store = LayerStore::open(
+            &self.shared.layers_root,
+            name.as_str(),
+            segment,
+            self.shared.chunk,
+            Opening::Recover,
+            self.shared.writer()?,
+        )?
+        .ok_or(EngineError::Stopped)?;
+        for (ordinal, place) in &found.log {
+            store.set_place(*ordinal, place.clone());
+        }
+        let mut reading = Replay::starting(tag(name.as_str()), segment, newest);
+        let read = reading.through_end(&store);
+        let whole = read.is_ok() && reading.at == head.log_end && reading.seq == head.next_seq;
+        let synced = whole
+            && (store.ordinal(store.local_from())..=store.ordinal(head.log_end.saturating_sub(1)))
+                .filter(|ordinal| store.has_ordinal(*ordinal))
+                .all(|ordinal| store.sync(ordinal).is_ok())
+            && !store.sync_failed();
+        let dir = store.dir().to_path_buf();
+        store.fetches_ended();
+        drop(store);
+        if synced {
+            super::layer::record_in(&dir, super::layer::SAFE, tag(name.as_str()), head.log_end)
+                .map_err(|source| EngineError::Io {
+                    what: format!("recording layer {name}'s copy safe"),
+                    source,
+                })?;
+        }
+        Ok(synced)
     }
 
     /// Moves this worker's copy of `name` away, to be deleted, as it may not
@@ -1679,7 +1748,7 @@ impl Engine {
             &self.shared.layers_root.join(escaped(name.as_str())),
             name.as_str(),
         );
-        let layer = if self.set_aside_unless_fits(name, &found, true)? {
+        let layer = if self.set_aside_unless_fits(name, &found, true, None)? {
             self.recovered(name, &found, Phase::Sealed)?
         } else if mine && !found.log.is_empty() {
             self.replayed(name, &found, end, Phase::Sealed)?
@@ -1727,7 +1796,16 @@ impl Engine {
                 // another layer's, were this worker's view behind. Nothing is
                 // set aside on the record's account.
                 let fits = match LayerStore::exists(&self.shared.layers_root, name.as_str()) {
-                    true => self.local_store_fits(name, &found, false),
+                    true => self.local_store_fits(
+                        name,
+                        &found,
+                        false,
+                        map.head
+                            .as_ref()
+                            .ok()
+                            .and_then(|head| MapHeader::decode(head).ok())
+                            .as_ref(),
+                    ),
                     false => Err("this worker keeps no copy of it".to_owned()),
                 };
                 match fits.map(|()| self.whole_layer(name, &found, end, map)) {
@@ -2113,7 +2191,7 @@ impl Engine {
             }
             tracing::error!(layer = %name, overwritten = ?found.overwritten, "places sealed for the layer hold another layer; the layer's map reaches none of them, so they are passed over");
         }
-        self.set_aside_unless_fits(name, found, false)?;
+        self.set_aside_unless_fits(name, found, false, Some(&header))?;
         let store = LayerStore::open(
             &self.shared.layers_root,
             name.as_str(),
@@ -2424,7 +2502,7 @@ impl Engine {
             });
         }
         let fits = match recorded {
-            true => self.local_store_fits(name, &found, true),
+            true => self.local_store_fits(name, &found, true, None),
             false => Err("it has no record".to_owned()),
         };
         let held = match &fits {

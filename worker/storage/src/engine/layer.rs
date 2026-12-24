@@ -4587,10 +4587,19 @@ pub fn recorded_frozen_at(dir: &Path, name: &str) -> Option<u64> {
 }
 
 fn record_safely(layer: &Layer, file: &str, end: u64) -> Result<(), EngineError> {
-    let path = layer.store.dir().join(file);
-    let temporary = layer.store.dir().join(format!("{file}.new"));
+    record_in(layer.store.dir(), file, layer.tag, end).map_err(|source| EngineError::Io {
+        what: format!("recording {file} for layer {}", layer.name),
+        source,
+    })
+}
+
+/// Writes record `file` (a layer's tag and an end) in layer dir `dir`, made
+/// safe: synced, renamed into place, its directory synced.
+pub fn record_in(dir: &Path, file: &str, layer_tag: u64, end: u64) -> std::io::Result<()> {
+    let path = dir.join(file);
+    let temporary = dir.join(format!("{file}.new"));
     let marker = Pushed {
-        tag: layer.tag,
+        tag: layer_tag,
         through: end,
     };
     fs::File::create(&temporary)
@@ -4604,11 +4613,7 @@ fn record_safely(layer: &Layer, file: &str, end: u64) -> Result<(), EngineError>
             }
         })
         .and_then(|()| fs::rename(&temporary, &path))
-        .and_then(|()| fs::File::open(layer.store.dir())?.sync_all())
-        .map_err(|source| EngineError::Io {
-            what: format!("recording {file} for layer {}", layer.name),
-            source,
-        })?;
+        .and_then(|()| fs::File::open(dir)?.sync_all())?;
     crate::durable::synced(&path);
     Ok(())
 }
