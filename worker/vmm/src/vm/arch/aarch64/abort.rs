@@ -93,10 +93,15 @@ mod tests {
 
 /// The abort itself, on this host's KVM: a processor with a page of code
 /// runs one instruction on an untouched page of a read-only slot, then
-/// stores to an address outside any slot, which the vmm sees as a write.
+/// stores to an address outside any slot, which the vmm sees as a write. It
+/// runs as a kernel does, its MMU on over an identity map of Normal memory;
+/// an exception it takes is a store to another address outside any slot.
 #[cfg(all(test, target_arch = "aarch64"))]
 mod on_kvm {
-    use kvm_bindings::{KVM_EXIT_ARM_NISV, KVM_MEM_READONLY, kvm_userspace_memory_region};
+    use kvm_bindings::{
+        KVM_EXIT_ARM_NISV, KVM_MEM_READONLY, KVM_REG_ARM64, KVM_REG_ARM64_SYSREG, KVM_REG_SIZE_U64,
+        kvm_userspace_memory_region,
+    };
     use kvm_ioctls::{Kvm, VcpuExit, VcpuFd, VmFd};
 
     use super::super::cpu;
@@ -106,12 +111,50 @@ mod on_kvm {
     const ASSETS: u64 = 0x9000_0000;
     const ASSETS_SIZE: usize = 2 << 20;
     const DONE: u64 = 0xa000_0000;
+    const FAULTED: u64 = 0xa000_1000;
+    /// In the code's page, a table of level 1 for an identity map of 0x8000_0000..0xc000_0000.
+    const TABLE: usize = 0x1000;
+    /// In the code's page, the vectors: each a store of x0 to FAULTED.
+    const VECTORS: usize = 0x800;
+    /// A block of Normal write-back memory, inner shareable, accessed.
+    const BLOCK: u64 = 0x8000_0000 | 1 << 10 | 3 << 8 | 0b01;
+    /// T0SZ 32 (a walk from level 1), write-back walks, inner shareable; no walks from TTBR1.
+    const TCR: u64 = 32 | 1 << 8 | 1 << 10 | 3 << 12 | 1 << 23;
+    /// Attribute 0: Normal write-back.
+    const MAIR: u64 = 0xff;
+    /// SCTLR_EL1's M, C and I.
+    const PAGING: u64 = 1 | 1 << 2 | 1 << 12;
     const DC_CVAU_X1: u32 = 0xd50b_7b21;
     const IC_IVAU_X1: u32 = 0xd50b_7521;
     const DC_ZVA_X1: u32 = 0xd50b_7421;
     const LDP_X3_X4_X2: u32 = 0xa940_1043;
     const STR_X0_X2: u32 = 0xf900_0040;
+    const STR_X0_X5: u32 = 0xf900_00a0;
     const BRANCH_TO_SELF: u32 = 0x1400_0000;
+
+    const fn system(op0: u64, op1: u64, crn: u64, crm: u64, op2: u64) -> u64 {
+        KVM_REG_ARM64
+            | KVM_REG_SIZE_U64
+            | KVM_REG_ARM64_SYSREG as u64
+            | op0 << 14
+            | op1 << 11
+            | crn << 7
+            | crm << 3
+            | op2
+    }
+
+    const SCTLR_EL1: u64 = system(3, 0, 1, 0, 0);
+    const TTBR0_EL1: u64 = system(3, 0, 2, 0, 0);
+    const TCR_EL1: u64 = system(3, 0, 2, 0, 2);
+    const ESR_EL1: u64 = system(3, 0, 5, 2, 0);
+    const MAIR_EL1: u64 = system(3, 0, 10, 2, 0);
+    const VBAR_EL1: u64 = system(3, 0, 12, 0, 0);
+
+    fn get(vcpu: &VcpuFd, id: u64) -> u64 {
+        let mut value = [0_u8; 8];
+        vcpu.get_one_reg(id, &mut value).expect("a register");
+        u64::from_le_bytes(value)
+    }
 
     struct Machine {
         _vm: VmFd,
@@ -160,6 +203,17 @@ mod on_kvm {
             // SAFETY: within the code's mapping, which is writable.
             unsafe { code.0.cast::<u32>().add(at).write(*word) };
         }
+        for vector in 0..16 {
+            // SAFETY: within the code's mapping, which is writable.
+            unsafe {
+                code.0
+                    .cast::<u32>()
+                    .add((VECTORS + vector * 0x80) / 4)
+                    .write(STR_X0_X5)
+            };
+        }
+        // SAFETY: within the code's mapping, which is writable; entry 2 maps 0x8000_0000.
+        unsafe { code.0.cast::<u64>().add(TABLE / 8 + 2).write(BLOCK) };
         let assets = mapped(ASSETS_SIZE, libc::PROT_READ);
         for (slot, at, mapping, flags) in
             [(0, CODE, &code, 0), (1, ASSETS, &assets, KVM_MEM_READONLY)]
@@ -180,6 +234,13 @@ mod on_kvm {
         cpu::registers(&vcpu, CODE, 0).expect("its registers");
         cpu::set(&vcpu, cpu::core(1), ASSETS + 0x3000).expect("x1");
         cpu::set(&vcpu, cpu::core(2), DONE).expect("x2");
+        cpu::set(&vcpu, cpu::core(5), FAULTED).expect("x5");
+        cpu::set(&vcpu, VBAR_EL1, CODE + VECTORS as u64).expect("VBAR_EL1");
+        cpu::set(&vcpu, MAIR_EL1, MAIR).expect("MAIR_EL1");
+        cpu::set(&vcpu, TCR_EL1, TCR).expect("TCR_EL1");
+        cpu::set(&vcpu, TTBR0_EL1, CODE + TABLE as u64).expect("TTBR0_EL1");
+        let sctlr = get(&vcpu, SCTLR_EL1) & !0b10 | PAGING;
+        cpu::set(&vcpu, SCTLR_EL1, sctlr).expect("SCTLR_EL1");
         Machine {
             _vm: vm,
             vcpu,
@@ -196,6 +257,12 @@ mod on_kvm {
         for _ in 0..16 {
             match machine.vcpu.run() {
                 Ok(VcpuExit::MmioWrite(DONE, _)) => return Ok(stepped),
+                Ok(VcpuExit::MmioWrite(FAULTED, _)) => {
+                    let esr = get(&machine.vcpu, ESR_EL1);
+                    return Err(format!(
+                        "the processor took an exception (ESR_EL1 {esr:#x})"
+                    ));
+                }
                 Ok(VcpuExit::Unsupported(KVM_EXIT_ARM_NISV)) => {
                     without_syndrome(&mut machine.vcpu, readonly)?;
                     stepped += 1;
