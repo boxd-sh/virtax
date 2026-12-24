@@ -1423,6 +1423,7 @@ impl Vmm for FakeVmm {
         &self,
         request: Request<vmm::RestoreRequest>,
     ) -> Result<Response<vmm::Busy>, Status> {
+        self.6.gate.pass(overtaken::Step::Restore).await;
         let request = request.into_inner();
         {
             let mut held = self.0.lock().unwrap();

@@ -391,6 +391,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 running.phase = Phase::Paused;
             }
             crate::waiting::over(id, crate::waiting::Source::Moved);
+            super::lock(&self.shared.brought_back).insert(id.clone());
             tracing::info!(%id, %to, "the machine was brought back from {to}, which did not run it: its disks and packets are taken back here and it goes on as it is wanted");
         } else if ran.is_none() {
             if let Some(running) = self.running.as_mut() {

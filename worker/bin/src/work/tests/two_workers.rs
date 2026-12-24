@@ -40,6 +40,9 @@ const WRITES_PER_SECOND: u64 = 4000;
 /// switch's answer.
 const HELD_PAST_THE_SWITCH: Duration = Duration::from_millis(10);
 
+/// Where a side keeps what its program shares, once it has started.
+type SharedSlot = Arc<Mutex<Option<Arc<crate::work::Shared<slowed::Slowed, FakeProcesses>>>>>;
+
 /// One worker: its program, its storage server, its vmms.
 struct Side {
     name: String,
@@ -50,6 +53,9 @@ struct Side {
     processes: Arc<FakeProcesses>,
     storage: Option<Serving>,
     worker: Option<Running>,
+    /// What its program shares between its tasks, once it has started: for
+    /// a test that sets what a missed step would have left.
+    shared: SharedSlot,
     /// Holds one pass of its program when a switch to it arms it.
     hold: Arc<slowed::Hold>,
     /// Every worker's hold, by name: what a switch from this worker arms.
@@ -536,6 +542,7 @@ impl Side {
             processes,
             storage: Some(storage),
             worker: None,
+            shared: Arc::default(),
             hold: holds.of(name),
             holds: Arc::clone(holds),
         };
@@ -576,6 +583,7 @@ impl Side {
         let program_stop = stop;
         let directory = self.directory.clone();
         let (hold, holds) = (Arc::clone(&self.hold), Arc::clone(&self.holds));
+        let shared_slot = Arc::clone(&self.shared);
         let (real, memories, processes, name) = (
             Arc::clone(&self.real),
             self.memories.clone(),
@@ -620,6 +628,7 @@ impl Side {
                 .answering(asked)
                 .with_landing(landing)
                 .with_runs(runs);
+                *shared_slot.lock().unwrap() = Some(Arc::clone(&worker.shared));
                 worker.work(stop).await
             }
         });
@@ -1246,25 +1255,8 @@ async fn a_move_undone_is_followed_at_once_by_a_move_to_the_same_worker_that_is_
     bench
         .until_on(&moved, "worker-0", model::Phase::Running)
         .await;
-    // The undone move is called off twice: once as worker-1 says it cannot
-    // run the machine, and again as worker-0 has taken it back. The next
-    // move is asked after the second, which would call it off too.
-    let taken_back = tokio::time::timeout(PATIENCE, async {
-        while !bench.placed(&moved).is_some_and(|placed| {
-            placed
-                .called_off
-                .is_some_and(|off| off.why.contains("it is taken back here"))
-        }) {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await;
-    if taken_back.is_err() {
-        bench.fail(&format!(
-            "worker-0 does not say it took the machine back: {:?}",
-            bench.placed(&moved)
-        ));
-    }
+    // Asked at once, as the record has the machine back: nothing that
+    // belongs to the undone move calls this one off.
     // Only what is called off after this move is asked counts.
     let asked = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1307,6 +1299,108 @@ async fn a_move_undone_is_followed_at_once_by_a_move_to_the_same_worker_that_is_
             bench.placed(&moved)
         )),
     }
+    let _ = writing.end();
+    bench.down().await;
+}
+
+/// Whether a stand-in vmm of `processes` runs `machine`.
+fn runs_it(processes: &FakeProcesses, machine: &str) -> bool {
+    processes.running.lock().unwrap().values().any(|(_, vmm)| {
+        vmm.0
+            .lock()
+            .unwrap()
+            .holding
+            .as_ref()
+            .is_some_and(|(held, phase)| {
+                held.id == machine && *phase == i32::from(machine::Phase::Running)
+            })
+    })
+}
+
+/// A machine marked brought back whose mark outlived its use (as one
+/// stopped before the pass that takes it back left it) is not taken back by
+/// that mark from a later switch: the record has it on the worker it moved
+/// to, which has not said yet that it runs it, and the worker it moved from
+/// keeps the still copy, held still, with its disks let go. It never runs
+/// the machine again there, and once the other worker runs it, it is that
+/// worker's alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_brought_back_mark_never_takes_back_the_still_copy_of_a_later_switch() {
+    let bench = Bench::up(17, None).await;
+    let (moved, moved_disk) = ("mch-s", "dsk-mch-s");
+    bench.machine(moved, "worker-0").await;
+    let writing = Writing::start(moved, moved_disk, &bench.serves());
+    bench.ok("the first writes", writing.until_written(LEG / 4).await);
+    let receiver = &bench.sides[1].processes.starts;
+    *receiver.gate.at.lock().unwrap() = Some(overtaken::Step::Restore);
+    let source = bench.sides[0]
+        .shared
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("worker-0 runs");
+    let marking = tokio::spawn({
+        let source = Arc::clone(&source);
+        async move {
+            loop {
+                source
+                    .brought_back
+                    .lock()
+                    .unwrap()
+                    .insert(MachineId::from("mch-s"));
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    });
+    if let Err(why) = bench.move_to(moved, "worker-1").await {
+        bench.fail(&format!("the move is refused: {why}"));
+    }
+    let agreed = tokio::time::timeout(PATIENCE, async {
+        while bench
+            .placed(moved)
+            .is_none_or(|placed| placed.on.as_deref() != Some("worker-1"))
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    if agreed.is_err() {
+        bench.fail(&format!(
+            "the switch is not agreed: {:?}",
+            bench.placed(moved)
+        ));
+    }
+    // Past TELLING_RUN (10 s), and so past MOVING_ON, with worker-1 not
+    // saying it runs it: worker-0 keeps the still copy, and its passes see
+    // the mark. Its disk stays let go
+    // there: never resumed, as taking it back would have it written by two.
+    let volume = VolumeName::from(moved_disk);
+    let watching = Instant::now();
+    while watching.elapsed() < Duration::from_secs(16) {
+        let resumed = source
+            .parts
+            .link
+            .heard
+            .read(|heard| heard.resumed.contains(&volume));
+        assert!(
+            !resumed,
+            "worker-0 takes the disk back from a stale mark, while the record has the machine on worker-1"
+        );
+        assert!(
+            !runs_it(&bench.sides[0].processes, moved),
+            "worker-0 runs the machine again from a stale mark, while the record has it on worker-1"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    marking.abort();
+    receiver.gate.released.cancel();
+    bench
+        .until_on(moved, "worker-1", model::Phase::Running)
+        .await;
+    assert!(
+        !runs_it(&bench.sides[0].processes, moved),
+        "worker-1 runs the machine, and worker-0 does not"
+    );
     let _ = writing.end();
     bench.down().await;
 }

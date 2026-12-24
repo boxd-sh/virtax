@@ -1093,6 +1093,11 @@ struct Shared<C, P> {
     /// switch is agreed is never started from its disks for want of what was
     /// sent, which a restart loses.
     arriving: Mutex<BTreeSet<MachineId>>,
+    /// The machines the cluster brought back here from a worker that did not
+    /// run them, whose disks and packets are still to be taken back: their
+    /// switch is settled already, by the bringing back, so nothing of the
+    /// move before is called off any more, whatever move is asked since.
+    brought_back: Mutex<BTreeSet<MachineId>>,
     /// The machines moved here whose disks this worker could not open, while
     /// the cluster still has them on their way here.
     unopened: Mutex<BTreeMap<MachineId, Unopened>>,
@@ -2879,6 +2884,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 arrivals: Mutex::default(),
                 unsettled: Mutex::new(arriving.clone()),
                 arriving: Mutex::new(arriving),
+                brought_back: Mutex::default(),
                 unopened: Mutex::default(),
                 unsettled_said: Mutex::default(),
                 landing: Arc::default(),
@@ -6023,6 +6029,8 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// Lets the disks of a machine that stopped go, so that no other worker
     /// opens them while this one still has them.
     async fn let_disks_go(&self, id: &MachineId, wanted: &Machine) -> anyhow::Result<()> {
+        // Stopped, it is no longer a copy paused here to be taken back.
+        lock(&self.brought_back).remove(id);
         let volumes: Vec<VolumeName> = wanted
             .disks
             .iter()
@@ -10218,6 +10226,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         wanted: &Machine,
         to: &NodeName,
     ) -> anyhow::Result<()> {
+        // A new move of it: whatever it was brought back from is over, and
+        // nothing of this move's switch is taken back as that one was.
+        lock(&self.shared.brought_back).remove(id);
         let point = PointId::from(fresh(&id.0));
         self.attempt = fresh(&id.0);
         self.again = 0;
@@ -11240,6 +11251,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     }
 
     async fn give_up_machine(&mut self, id: &MachineId, leaving: Leaving) -> anyhow::Result<()> {
+        lock(&self.shared.brought_back).remove(id);
         match &self.still {
             Some(still) => still.may_end()?,
             None => self.shared.gate.may_end()?,
