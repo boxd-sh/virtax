@@ -139,6 +139,10 @@ pub struct Layer {
     /// `room_needed` say so while any does, and are cleared by the last one
     /// whose wait ends.
     waiters: std::sync::atomic::AtomicU64,
+    /// How many looks the guest's writes that wait for room have taken, all
+    /// told: each wakes at most every ROOM_LOOK_EVERY on its own, and on
+    /// what changes their room.
+    room_looks: std::sync::atomic::AtomicU64,
     /// The log's end when the first of the writes that wait began to wait,
     /// else `u64::MAX`.
     wait_began_at: std::sync::atomic::AtomicU64,
@@ -251,6 +255,10 @@ const QUEUED_WAIT: Duration = Duration::from_micros(50);
 const ROOM_ASKED_FIRST: Duration = Duration::from_millis(50);
 /// How often a write that waits for room in the pool is said in the log.
 const ROOM_SAID_EVERY: Duration = Duration::from_secs(10);
+
+/// How long a guest's write that waits for room sleeps between its looks,
+/// when nothing that changes its room wakes it first.
+const ROOM_LOOK_EVERY: Duration = Duration::from_millis(20);
 
 fn now_ms() -> u64 {
     static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
@@ -520,6 +528,10 @@ pub struct LogStats {
     pub room_wanted: u64,
     /// The bytes the log takes for the largest write that waits for room.
     pub room_needed: u64,
+    /// How many of the guest's writes wait for room now.
+    pub waiters: u64,
+    /// How many looks the guest's writes that waited for room have taken.
+    pub room_looks: u64,
     /// Whether the worker's room is within the band over what it keeps.
     pub pool_short: bool,
     /// How many times a look has found the pool short: a spell of being
@@ -647,6 +659,7 @@ impl Layer {
             cleaning_refused_at: std::sync::atomic::AtomicU64::new(u64::MAX),
             room_needed: std::sync::atomic::AtomicU64::new(0),
             waiters: std::sync::atomic::AtomicU64::new(0),
+            room_looks: std::sync::atomic::AtomicU64::new(0),
             wait_began_at: std::sync::atomic::AtomicU64::new(u64::MAX),
             room_taking: std::sync::atomic::AtomicBool::new(false),
             room_began_at: std::sync::atomic::AtomicU64::new(u64::MAX),
@@ -1501,6 +1514,8 @@ impl Layer {
             unreached,
             room_wanted: self.room_wanted.load(std::sync::atomic::Ordering::Acquire),
             room_needed: self.room_needed.load(std::sync::atomic::Ordering::Acquire),
+            waiters: self.waiters.load(std::sync::atomic::Ordering::Acquire),
+            room_looks: self.room_looks.load(std::sync::atomic::Ordering::Acquire),
             pool_short: self.pool_short.load(std::sync::atomic::Ordering::Acquire),
             short_spells: self.short_spells.load(std::sync::atomic::Ordering::Acquire),
             guest_begun_while_short: self
@@ -2003,23 +2018,39 @@ impl Layer {
             // The largest of the writes that wait, at each look: a write that
             // waits again after a grant cleared it is guarded again. The room
             // guarded for them is the room each needs.
-            match self.room_wanted.load(std::sync::atomic::Ordering::Acquire) {
-                0 => self
-                    .room_needed
-                    .store(self.needs(writes), std::sync::atomic::Ordering::Release),
+            let needs = self.needs(writes);
+            let needed_more = match self.room_wanted.load(std::sync::atomic::Ordering::Acquire) {
+                0 => {
+                    self.room_needed
+                        .swap(needs, std::sync::atomic::Ordering::AcqRel)
+                        < needs
+                }
                 _ => {
                     self.room_needed
-                        .fetch_max(self.needs(writes), std::sync::atomic::Ordering::AcqRel);
+                        .fetch_max(needs, std::sync::atomic::Ordering::AcqRel)
+                        < needs
                 }
+            };
+            let wanted = u64::from(through) + 1;
+            let wanted_more = self
+                .room_wanted
+                .fetch_max(wanted, std::sync::atomic::Ordering::AcqRel)
+                < wanted;
+            self.room_looks
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // The push and the cleaner hear of a wait, and of one that asks
+            // for more, at once: they ask for that room. Nothing else is said
+            // by a look: the writes that wait beside this one are woken by
+            // what gives them room, and by their own time out, never by each
+            // other's looks, which would wake them in turn without end.
+            if wanted_more || needed_more {
+                self.changed.notify_all();
             }
-            self.room_wanted
-                .fetch_max(u64::from(through) + 1, std::sync::atomic::Ordering::AcqRel);
-            self.changed.notify_all();
             if said.elapsed() >= ROOM_SAID_EVERY {
                 *said = Instant::now();
                 tracing::warn!(layer = %self.name, waited_ms = began.elapsed().as_millis(), "a write waits for room in the pool: the worker's share of the pool is short, and the live layer holds no place for where the write would go");
             }
-            log = match self.changed.wait_timeout(log, Duration::from_millis(20)) {
+            log = match self.changed.wait_timeout(log, ROOM_LOOK_EVERY) {
                 Ok((log, _)) => log,
                 Err(poisoned) => poisoned.into_inner().0,
             };
