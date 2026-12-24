@@ -240,3 +240,172 @@ alone!(
     first_run_cannot_start_and_stops,
     WhenItEnds::Stop
 );
+
+async fn going_off(machine: &Arc<Machine>) -> Duration {
+    let since = Instant::now();
+    within("the machine going off", async {
+        while !machine.state().stopping {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    since.elapsed()
+}
+
+fn said_not_taken(machine: &Machine) -> bool {
+    machine.log.read(None).0.iter().any(|said| {
+        said.line
+            .starts_with("the worker did not take how the command ended")
+    })
+}
+
+fn last_end(machine: &Machine) -> Option<(u64, Ending)> {
+    *machine.told.last.borrow()
+}
+
+/// A command that cannot be started has ended with code 127, the first end;
+/// no worker asks, so the machine goes off without being held.
+async fn cannot_start_ends_with_127_and_nobody_asks(policy: WhenItEnds) {
+    let machine = Machine::booted(Handoff {
+        begun: Some(begun(policy)),
+        ..Handoff::default()
+    });
+    within("begin's first run", async {
+        let _serial = machine.serial.lock().await;
+        machine.run().await;
+    })
+    .await;
+    let took = going_off(&machine).await;
+    assert_eq!(last_end(&machine), Some((1, Ending::Code(127))));
+    assert!(took < HOLD, "not held: {took:?}");
+    assert!(!said_not_taken(&machine));
+}
+
+/// A worker asks: the machine is held until it asks past the end, and goes
+/// off then, without waiting the hold out.
+async fn held_until_the_worker_asks_past_the_end(policy: WhenItEnds) {
+    let machine = Machine::booted(Handoff {
+        begun: Some(begun(policy)),
+        ..Handoff::default()
+    });
+    let asking = tokio::spawn({
+        let machine = Arc::clone(&machine);
+        async move { machine.told.answer(0).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    within("begin's first run", async {
+        let _serial = machine.serial.lock().await;
+        machine.run().await;
+    })
+    .await;
+    let answer = within("the worker's ask", asking).await.unwrap();
+    let number = answer.end.expect("the end is told").number;
+    assert_eq!(number, 1);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !machine.state().stopping,
+        "held until the worker asks past the end"
+    );
+    let again = tokio::spawn({
+        let machine = Arc::clone(&machine);
+        async move { machine.told.answer(number).await }
+    });
+    let took = going_off(&machine).await;
+    again.abort();
+    assert!(took < HOLD, "it goes off once heard: {took:?}");
+    assert!(!said_not_taken(&machine));
+}
+
+/// A worker that asked but does not ask past the end: the machine goes off
+/// after the hold, and its log says the end was not taken.
+async fn the_hold_runs_out_and_is_said(policy: WhenItEnds) {
+    let machine = Machine::booted(Handoff {
+        begun: Some(begun(policy)),
+        asked: true,
+        ..Handoff::default()
+    });
+    let since = Instant::now();
+    within("begin's first run", async {
+        let _serial = machine.serial.lock().await;
+        machine.run().await;
+    })
+    .await;
+    going_off(&machine).await;
+    assert!(
+        since.elapsed() >= HOLD,
+        "held the whole while: {:?}",
+        since.elapsed()
+    );
+    assert!(said_not_taken(&machine));
+}
+
+/// Across a library replaced in place: the number, the last end, what was
+/// heard and that a worker asks all go to the next library, and an end
+/// handed over unanswered is counted once, whether the library before had
+/// counted it (this build) or not (a build before ends were counted).
+async fn the_ends_go_to_the_next_library(policy: WhenItEnds) {
+    let machine = Machine::resume(Handoff {
+        ends: 2,
+        last_end: Some(Ending::Code(5).status()),
+        heard: 2,
+        asked: true,
+        ..Handoff::default()
+    });
+    let answer = machine.told.answer(0).await;
+    let end = answer.end.expect("the last end at once");
+    assert_eq!(end.number, 2);
+    let handed = machine.hand_off().await;
+    assert_eq!(
+        (
+            handed.ends,
+            handed.last_end,
+            handed.heard,
+            handed.asked,
+            handed.unanswered_counted
+        ),
+        (2, Some(Ending::Code(5).status()), 2, true, true)
+    );
+    for (counted, number) in [(true, 3), (false, 4)] {
+        let machine = Machine::resume(Handoff {
+            begun: Some(begun(policy)),
+            runs: 1,
+            unanswered: Some(Ending::Code(1).status()),
+            unanswered_counted: counted,
+            ends: 3,
+            last_end: Some(Ending::Code(1).status()),
+            heard: 3,
+            ..Handoff::default()
+        });
+        going_off(&machine).await;
+        assert_eq!(
+            last_end(&machine),
+            Some((number, Ending::Code(1))),
+            "counted {counted}"
+        );
+    }
+}
+
+alone!(
+    a_command_that_cannot_start_ends_with_127_and_a_machine_nobody_asks_is_not_held,
+    inside_cannot_start_ends_with_127_and_nobody_asks,
+    cannot_start_ends_with_127_and_nobody_asks,
+    WhenItEnds::Stop
+);
+alone!(
+    a_machine_going_off_is_held_until_its_worker_asks_past_the_end,
+    inside_held_until_the_worker_asks_past_the_end,
+    held_until_the_worker_asks_past_the_end,
+    WhenItEnds::Stop
+);
+alone!(
+    a_machine_going_off_whose_worker_does_not_take_the_end_goes_off_after_the_hold_and_says_so,
+    inside_the_hold_runs_out_and_is_said,
+    the_hold_runs_out_and_is_said,
+    WhenItEnds::Stop
+);
+alone!(
+    the_command_s_ends_go_to_the_next_library_and_an_unanswered_one_is_counted_once,
+    inside_the_ends_go_to_the_next_library,
+    the_ends_go_to_the_next_library,
+    WhenItEnds::Stop
+);

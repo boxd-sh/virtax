@@ -255,7 +255,162 @@ impl Changed {
     }
 }
 
+/// How long an ask of how the command ended waits for an end to come.
+const ENDED_WAIT: Duration = Duration::from_secs(30);
+/// How long a machine going off because its command ended waits for its
+/// worker to have heard how the command ended.
+const HOLD: Duration = Duration::from_secs(5);
+/// How long after its last ask a worker counts as asking.
+const ASKING: Duration = Duration::from_secs(60);
+
+/// What a worker hears of the command's ends (initService.ended).
+struct Told {
+    /// The last end, by its number since the machine was started.
+    last: watch::Sender<Option<(u64, Ending)>>,
+    /// The highest end a worker has asked past, so heard.
+    heard: watch::Sender<u64>,
+    /// How many asks wait now, and when one was last made or answered.
+    asking: std::sync::atomic::AtomicUsize,
+    lately: Mutex<Option<tokio::time::Instant>>,
+}
+
+impl Told {
+    fn new(last: Option<(u64, Ending)>, heard: u64, asked: bool) -> Self {
+        Self {
+            heard: watch::channel(heard).0,
+            last: watch::channel(last).0,
+            asking: std::sync::atomic::AtomicUsize::new(0),
+            lately: Mutex::new(asked.then(tokio::time::Instant::now)),
+        }
+    }
+
+    /// Counts an end of the command: its number.
+    fn record(&self, ending: Ending) -> u64 {
+        let mut number = 0;
+        self.last.send_modify(|last| {
+            number = last.map_or(0, |(number, _)| number) + 1;
+            *last = Some((number, ending));
+        });
+        number
+    }
+
+    fn number(&self) -> u64 {
+        self.last.borrow().map_or(0, |(number, _)| number)
+    }
+
+    /// Whether a worker asks: an ask waits now, or one was made or answered
+    /// lately. A worker that never asks (a build before the question) is not
+    /// waited for.
+    fn asked(&self) -> bool {
+        self.asking.load(std::sync::atomic::Ordering::Acquire) > 0
+            || self
+                .lately
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some_and(|at| at.elapsed() < ASKING)
+    }
+
+    fn touched(&self) {
+        *self.lately.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some(tokio::time::Instant::now());
+    }
+
+    /// Waits, at most HOLD, until a worker that asks has asked past end
+    /// `number`: what came of it.
+    async fn held(&self, number: u64) -> Held {
+        if !self.asked() {
+            return Held::NotAsked;
+        }
+        let mut heard = self.heard.subscribe();
+        match tokio::time::timeout(HOLD, heard.wait_for(|heard| *heard >= number)).await {
+            Ok(_) => Held::Heard,
+            Err(_) => Held::NotTaken,
+        }
+    }
+
+    /// A machine made from another machine's point: the command's ends are
+    /// that machine's, not this one's.
+    fn forget(&self) {
+        self.last.send_replace(None);
+        self.heard.send_replace(0);
+    }
+
+    async fn answer(&self, after: u64) -> virtax_init_proto::init::EndedAnswer {
+        use std::sync::atomic::Ordering;
+        self.asking.fetch_add(1, Ordering::AcqRel);
+        self.touched();
+        self.heard.send_if_modified(|heard| {
+            let past = after > *heard && after <= self.number();
+            if past {
+                *heard = after;
+            }
+            past
+        });
+        let mut last = self.last.subscribe();
+        // An end past `after`, or one before it: a caller whose number is
+        // not this machine's (it asked another machine, or before a boot)
+        // is told the last end at once.
+        let waited = tokio::time::timeout(
+            ENDED_WAIT,
+            last.wait_for(|last| last.is_some_and(|(number, _)| number != after)),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .and_then(|last| *last);
+        self.asking.fetch_sub(1, Ordering::AcqRel);
+        self.touched();
+        virtax_init_proto::init::EndedAnswer {
+            end: waited.map(|(number, ending)| end(number, ending)),
+        }
+    }
+}
+
+/// Whether `request` begins another machine than the one init ran for: one
+/// made from that machine's point, whose command's ends are not its own.
+fn made_from_another(begun: Option<&BeginRequest>, request: &BeginRequest) -> bool {
+    begun.is_some_and(|begun| begun.machine != request.machine)
+}
+
+fn end(number: u64, ending: Ending) -> virtax_init_proto::init::End {
+    use virtax_init_proto::init::end::How;
+    virtax_init_proto::init::End {
+        number,
+        how: Some(match ending {
+            Ending::Code(code) => How::Code(code),
+            Ending::Signal(signal) => {
+                How::Signal(nix::sys::signal::Signal::try_from(signal).map_or_else(
+                    |_| signal.to_string(),
+                    |known| known.as_str().trim_start_matches("SIG").to_owned(),
+                ))
+            }
+        }),
+    }
+}
+
+/// What came of holding a machine going off for its worker to hear how the
+/// command ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Held {
+    /// No worker asks: the machine is not held.
+    NotAsked,
+    Heard,
+    /// The worker did not ask past the end in time.
+    NotTaken,
+}
+
+/// How an end of the command is counted: as a new one; as one counted
+/// already, which a library hands over unanswered; or not at all, one whose
+/// way is not known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Counting {
+    New,
+    Counted,
+    Unknown,
+}
+
 pub struct Machine {
+    told: Told,
     state: Mutex<State>,
     services: Services,
     serial: tokio::sync::Mutex<()>,
@@ -584,7 +739,12 @@ impl Machine {
                 errors: adopt(command.errors)?,
             })
         });
+        let last = handoff
+            .last_end
+            .filter(|_| handoff.ends > 0)
+            .map(|status| (handoff.ends, Ending::of(status)));
         let machine = Arc::new(Self {
+            told: Told::new(last, handoff.heard, handoff.asked),
             state: Mutex::new(State {
                 begun: handoff.begun,
                 known: crate::nets::Known::default(),
@@ -631,8 +791,12 @@ impl Machine {
             (Some(running), _) => machine.watch(running, Ran::Before),
             (None, Some(status)) => {
                 let answering = Arc::clone(&machine);
+                let counting = match handoff.unanswered_counted {
+                    true => Counting::Counted,
+                    false => Counting::New,
+                };
                 tokio::spawn(async move {
-                    answering.ended(Ending::of(status)).await;
+                    answering.ended(Ending::of(status), counting).await;
                 });
             }
             (None, None) => machine.unfinished(
@@ -706,6 +870,11 @@ impl Machine {
             runs: state.runs,
             unanswered: state.unanswered.map(Ending::status),
             services: self.services.hand_off(ended),
+            ends: self.told.number(),
+            last_end: self.told.last.borrow().map(|(_, ending)| ending.status()),
+            asked: self.told.asked(),
+            unanswered_counted: true,
+            heard: *self.told.heard.borrow(),
         }
     }
 
@@ -848,7 +1017,7 @@ impl Machine {
         let machine = Arc::clone(self);
         tokio::spawn(async move {
             let status = machine.children.wait(pid).await;
-            machine.ended(Ending::of(status)).await;
+            machine.ended(Ending::of(status), Counting::New).await;
         });
     }
 
@@ -934,6 +1103,9 @@ impl Machine {
                 )),
                 Unmade::Io(error) => internal(error),
             })?;
+            if made_from_another(state.begun.as_ref(), &request) {
+                self.told.forget();
+            }
             state.begun = Some(request.clone());
             state.runs == 0
         };
@@ -959,10 +1131,11 @@ impl Machine {
             }
             state.runs += 1;
             state.unanswered = Some(Ending::Code(127));
+            self.told.record(Ending::Code(127));
         }
         let machine = Arc::clone(self);
         tokio::spawn(async move {
-            machine.ended(Ending::Code(127)).await;
+            machine.ended(Ending::Code(127), Counting::Counted).await;
         });
     }
 
@@ -1093,13 +1266,18 @@ impl Machine {
                     "the previous library handed over a command that had ended without saying how"
                 );
                 tokio::spawn(async move {
-                    machine.ended(Ending::Code(0)).await;
+                    machine.ended(Ending::Code(0), Counting::Unknown).await;
                 });
             }
         }
     }
 
-    async fn ended(self: &Arc<Self>, ending: Ending) {
+    async fn ended(self: &Arc<Self>, ending: Ending, counting: Counting) {
+        let number = match counting {
+            Counting::New => Some(self.told.record(ending)),
+            Counting::Counted => Some(self.told.number()),
+            Counting::Unknown => None,
+        };
         let policy = {
             let mut state = self.state();
             state.command = None;
@@ -1141,10 +1319,27 @@ impl Machine {
                         return;
                     }
                 }
+                if let Some(number) = number {
+                    self.hold(number).await;
+                }
                 tracing::info!(?off, "the machine goes off");
                 let _ = self.release().await;
                 disks::turn(off);
             }
+        }
+    }
+
+    /// Holds a machine going off because its command ended until a worker
+    /// that asks has heard of that end, at most HOLD. A machine whose worker
+    /// does not ask is not held.
+    async fn hold(&self, number: u64) {
+        if self.told.held(number).await == Held::NotTaken {
+            let said = format!(
+                "the worker did not take how the command ended within {}s; the machine goes off",
+                HOLD.as_secs()
+            );
+            tracing::warn!("{said}");
+            self.log.write(Stream::Errors, said.as_bytes());
         }
     }
 
@@ -1338,6 +1533,15 @@ impl Init for Service {
 
     async fn stop(&self, request: Request<StopRequest>) -> Result<Response<StopAnswer>, Status> {
         Ok(Response::new(self.0.stop(request.get_ref().grace).await))
+    }
+
+    async fn ended(
+        &self,
+        request: Request<virtax_init_proto::init::EndedRequest>,
+    ) -> Result<Response<virtax_init_proto::init::EndedAnswer>, Status> {
+        Ok(Response::new(
+            self.0.told.answer(request.get_ref().after).await,
+        ))
     }
 }
 
@@ -1657,3 +1861,6 @@ for turn in itertools.count():
 
 #[cfg(test)]
 mod handed;
+
+#[cfg(test)]
+mod told;
