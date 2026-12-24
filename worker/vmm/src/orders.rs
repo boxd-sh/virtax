@@ -40,8 +40,8 @@ struct Held {
     /// The machine ended itself and its disks are being let go: it is not
     /// yet stopped, and nothing more may be done with it until it is.
     ending: bool,
-    /// Why the machine's last run ended by a fault, until it boots again.
-    crashed: Option<String>,
+    /// Why the machine's last run ended by itself, until it boots again.
+    why_ended: Option<String>,
 }
 
 enum Holding {
@@ -97,8 +97,12 @@ fn with_msrs(answered: &mut proto::HoldingAnswer, msrs: Vec<u32>) {
     }
 }
 
+/// What the vmm says of a machine that switched itself off.
+const SWITCHED_OFF: &str = "the machine switched itself off";
+
 /// The machine of `held` stopped by its own `ending`, which restarts it only
-/// while it runs: why it ended by a fault is kept until it boots again.
+/// while it runs: why it ended, by a fault or by switching itself off, is
+/// kept until it boots again.
 fn stopped_by(held: &mut Held, ending: Ending) {
     match ending {
         Ending::Reset => {
@@ -106,10 +110,11 @@ fn stopped_by(held: &mut Held, ending: Ending) {
         }
         Ending::PowerOff => {
             tracing::info!(machine = %held.machine.id, "the machine powered itself off");
+            held.why_ended = Some(String::from(SWITCHED_OFF));
         }
         Ending::Crash(reason) => {
             tracing::error!(machine = %held.machine.id, %reason, "the machine crashed");
-            held.crashed = Some(reason);
+            held.why_ended = Some(reason);
         }
     }
     held.phase = Phase::Stopped;
@@ -136,7 +141,7 @@ fn busy(held: &Held) -> proto::Busy {
         prepared: held.prepared.is_some(),
         lost: held.vm.as_ref().map_or_else(Vec::new, Vm::lost),
         reset: held.vm.as_ref().map_or_else(Vec::new, Vm::reset),
-        crashed: held.crashed.clone(),
+        why_ended: held.why_ended.clone(),
     }
 }
 
@@ -840,7 +845,7 @@ impl Shared {
         held.vm = Some(vm);
         held.run = run;
         held.boots += 1;
-        held.crashed = None;
+        held.why_ended = None;
         sized(held);
         let runtime = tokio::runtime::Handle::current();
         let shared = self.clone();
@@ -1132,7 +1137,7 @@ impl vmm_server::Vmm for Orders {
                 channel: None,
                 prepared: None,
                 ending: false,
-                crashed: None,
+                why_ended: None,
             };
             if let Some(sink) = &shared.telemetry {
                 sink.set_machine(Some(held.machine.id.as_str().to_owned()));

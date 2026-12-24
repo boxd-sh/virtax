@@ -1491,7 +1491,7 @@ struct EndedStarting {
 impl EndedStarting {
     /// Counts one more end, with the reason the vmm gave, says it as the
     /// machine's waiting, and answers when the machine is started next.
-    fn again(before: Option<Self>, id: &MachineId, crashed: Option<&str>) -> Self {
+    fn again(before: Option<Self>, id: &MachineId, why_ended: Option<&str>) -> Self {
         let (times, since) = before.map_or((0, SystemTime::now()), |before| {
             (before.times, before.since)
         });
@@ -1499,7 +1499,7 @@ impl EndedStarting {
         let pause = ENDED_FIRST
             .saturating_mul(1 << (times - 1).min(16))
             .min(ENDED_MOST);
-        let why = could_not_start(times, since, crashed, pause);
+        let why = could_not_start(times, since, why_ended, SystemTime::now() + pause);
         tracing::warn!(%id, times, pause_ms = pause.as_millis(), "{why}");
         waiting::says(id, waiting::Source::Ended, why);
         Self {
@@ -1513,42 +1513,34 @@ impl EndedStarting {
 /// The waiting words of a machine whose vmm ended as it started, as "its
 /// worker could not start it, 4 times since 21:02 UTC: cannot run a
 /// processor: Function not implemented (os error 38); it is started again
-/// in 2 minutes".
+/// at 21:09 UTC".
 fn could_not_start(
     times: u32,
     since: SystemTime,
-    crashed: Option<&str>,
-    pause: Duration,
+    why_ended: Option<&str>,
+    next: SystemTime,
 ) -> String {
-    let of_day = since
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs() % 86_400);
     let times = match times {
         1 => String::from("once"),
         times => format!("{times} times"),
     };
-    let why = crashed
-        .filter(|crashed| !crashed.is_empty())
-        .map(|crashed| format!(": {crashed}"))
+    let why = why_ended
+        .filter(|why| !why.is_empty())
+        .map(|why| format!(": {why}"))
         .unwrap_or_default();
-    let unit = |n: u64, one: &str| match n {
-        1 => format!("1 {one}"),
-        n => format!("{n} {one}s"),
-    };
-    let next = match (pause.as_secs() / 60, pause.as_secs() % 60) {
-        (0, 0) => unit(
-            u64::try_from(pause.as_millis()).unwrap_or(u64::MAX),
-            "millisecond",
-        ),
-        (0, seconds) => unit(seconds, "second"),
-        (minutes, 0) => unit(minutes, "minute"),
-        (minutes, seconds) => format!("{} {}", unit(minutes, "minute"), unit(seconds, "second")),
-    };
     format!(
-        "its worker could not start it, {times} since {:02}:{:02} UTC{why}; it is started again in {next}",
-        of_day / 3600,
-        of_day % 3600 / 60
+        "its worker could not start it, {times} since {}{why}; it is started again at {}",
+        of_day(since),
+        of_day(next)
     )
+}
+
+/// The time of day of `at`, as "21:02 UTC".
+fn of_day(at: SystemTime) -> String {
+    let seconds = at
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |at| at.as_secs() % 86_400);
+    format!("{:02}:{:02} UTC", seconds / 3600, seconds % 3600 / 60)
 }
 
 /// The work for a machine failed, `tries` times in a row, for what was
@@ -1646,9 +1638,9 @@ struct Hand<C, P> {
     /// each has its own allowance.
     stalls: u32,
     fresh: u32,
-    /// Why the machine's last run ended by a fault, as its vmm said when it
+    /// Why the machine's last run ended by itself, as its vmm said when it
     /// was last looked at: none from a vmm of an older build.
-    crashed: Option<String>,
+    why_ended: Option<String>,
     /// The machine's vmm ended as the machine started, before it ran, with
     /// the reason it gave.
     ended: Option<Option<String>>,
@@ -2896,7 +2888,7 @@ enum Holding {
     Nothing,
     /// The machine, its phase, what it has, its boots, the blocks it lost,
     /// the devices it left needing a reset, whether the vmm holds it built
-    /// ahead, waiting for its state, and why its last run ended by a fault.
+    /// ahead, waiting for its state, and why its last run ended by itself.
     Machine(
         MachineId,
         Phase,
@@ -2966,7 +2958,7 @@ async fn holding(orders: &mut Orders) -> anyhow::Result<Holding> {
                 busy.lost,
                 busy.reset,
                 busy.prepared,
-                busy.crashed,
+                busy.why_ended,
             )
         }
         Some(vmm::holding_answer::Holding::Spare(_)) | None => Holding::Nothing,
@@ -4033,8 +4025,9 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                     slot.running = back.running;
                     slot.quiet = back.quiet;
                     self.captured.extend(back.captured);
-                    if let Some(crashed) = back.ended {
-                        let ended = EndedStarting::again(slot.ended.take(), id, crashed.as_deref());
+                    if let Some(why_ended) = back.ended {
+                        let ended =
+                            EndedStarting::again(slot.ended.take(), id, why_ended.as_deref());
                         let (wake, next) = (self.shared.wake.clone(), ended.next);
                         tokio::spawn(async move {
                             tokio::time::sleep_until(next.into()).await;
@@ -4283,7 +4276,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             slowed: None,
             stalls: 0,
             fresh: 0,
-            crashed: None,
+            why_ended: None,
             ended: None,
         };
         let (id, state) = (id.clone(), Arc::clone(state));
@@ -7684,12 +7677,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             return Ok(());
         };
         match holding(&mut running.orders).await {
-            Ok(Holding::Machine(held, phase, has, boots, lost, reset, _, crashed))
+            Ok(Holding::Machine(held, phase, has, boots, lost, reset, _, why_ended))
                 if held == *id =>
             {
                 running.phase = phase;
                 running.has = has;
-                self.crashed = crashed;
+                self.why_ended = why_ended;
                 if phase == Phase::Paused {
                     runs::paused_said(&self.shared.runs, id);
                 }
@@ -8288,12 +8281,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 let at_start = matches!(wanted.wanted, Phase::Running | Phase::Paused)
                     && !matches!(wanted.phase, Phase::Running | Phase::Paused)
                     && !self.reached(wanted);
-                let crashed = self.crashed.take();
+                let why_ended = self.why_ended.take();
                 self.give_up_machine(id, Leaving::Stays).await?;
                 self.let_disks_go(id, wanted).await?;
                 self.report(id, Phase::Stopped);
                 if at_start {
-                    self.ended = Some(crashed);
+                    self.ended = Some(why_ended);
                 }
             }
             (Some(phase), Phase::Stopped) => {

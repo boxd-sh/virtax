@@ -974,7 +974,7 @@ struct Held {
     /// How many times it was ordered to pause its machine.
     pauses: usize,
     /// Why its machine's last run ended by a fault, as it says.
-    crashed: Option<String>,
+    why_ended: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1203,7 +1203,7 @@ impl FakeVmm {
             prepared: held.prepared.is_some()
                 && held.restored.is_none()
                 && !self.9.load(std::sync::atomic::Ordering::SeqCst),
-            crashed: held.crashed.clone(),
+            why_ended: held.why_ended.clone(),
         }))
     }
 
@@ -1480,10 +1480,10 @@ impl Vmm for FakeVmm {
             ));
         }
         let ending = self.6.ending.lock().unwrap().clone();
-        if let Some(crashed) = ending {
+        if let Some(why_ended) = ending {
             let mut held = self.0.lock().unwrap();
             held.boots += 1;
-            held.crashed = crashed;
+            held.why_ended = why_ended;
             drop(held);
             return self.to(machine::Phase::Stopped);
         }
@@ -7302,7 +7302,7 @@ async fn a_layer_of_memory_held_already_from_an_earlier_try_is_brought_again_who
         slowed: None,
         stalls: 0,
         fresh: 0,
-        crashed: None,
+        why_ended: None,
         ended: None,
     };
     hand.bring(None, std::slice::from_ref(&layer))

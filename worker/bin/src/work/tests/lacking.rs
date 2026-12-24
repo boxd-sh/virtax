@@ -78,7 +78,7 @@ async fn a_layer_the_cluster_lists_here_but_the_host_module_let_go_is_brought_ag
         slowed: None,
         stalls: 0,
         fresh: 0,
-        crashed: None,
+        why_ended: None,
         ended: None,
     };
     hand.bring(None, std::slice::from_ref(&layer))

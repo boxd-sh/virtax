@@ -90,7 +90,7 @@ impl Cluster for Leader {
 }
 
 /// A worker with one machine `name` whose command init does not begin, and
-/// whose vmms end it as it starts, with `crashed` as their reason.
+/// whose vmms end it as it starts, with `why_ended` as their reason.
 struct Ending {
     _directory: tempfile::TempDir,
     local: Arc<Local>,
@@ -102,7 +102,7 @@ struct Ending {
 }
 
 impl Ending {
-    async fn start(name: &str, crashed: Option<&str>) -> Self {
+    async fn start(name: &str, why_ended: Option<&str>) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let local = Arc::new(
             Local::open(
@@ -139,7 +139,7 @@ impl Ending {
         processes
             .silent
             .store(true, std::sync::atomic::Ordering::Release);
-        *processes.starts.ending.lock().unwrap() = Some(crashed.map(String::from));
+        *processes.starts.ending.lock().unwrap() = Some(why_ended.map(String::from));
         let root = VolumeName::from(format!("{name}.root").as_str());
         want(
             &local,
@@ -245,24 +245,40 @@ impl Ending {
     }
 }
 
-/// The words, after their time of day: "its worker could not start it,
-/// {times} since HH:MM UTC{rest}".
-fn after_the_time(words: &str, times: &str) -> String {
+/// Why the words say the vmm ended, in "its worker could not start it,
+/// {times} since HH:MM UTC{why}; it is started again at HH:MM UTC", where
+/// the time it is started again at is a time of day within a second of the
+/// words being seen, as the pauses here are.
+fn why_said(words: &str, times: &str) -> String {
     let start = format!("its worker could not start it, {times} since ");
     let rest = words
         .strip_prefix(&start)
         .unwrap_or_else(|| panic!("{words:?} begins {start:?}"));
-    let (time, rest) = rest.split_at(5);
+    let (since, rest) = rest.split_at(9);
     assert!(
-        time.len() == 5
-            && time.as_bytes()[2] == b':'
-            && time
+        since.ends_with(" UTC")
+            && since.as_bytes()[2] == b':'
+            && since[..5]
                 .bytes()
                 .enumerate()
                 .all(|(at, byte)| at == 2 || byte.is_ascii_digit()),
-        "{words:?} says a time of day as HH:MM"
+        "{words:?} says since when as HH:MM UTC"
     );
-    rest.to_owned()
+    let (why, next) = rest
+        .rsplit_once("; it is started again at ")
+        .unwrap_or_else(|| panic!("{words:?} says at what time it is started again"));
+    let now = SystemTime::now();
+    let near = [
+        now - Duration::from_secs(1),
+        now,
+        now + Duration::from_secs(1),
+    ]
+    .map(of_day);
+    assert!(
+        near.iter().any(|near| near == next),
+        "{words:?} says it is started again at {next}, not about now ({near:?})"
+    );
+    why.to_owned()
 }
 
 #[tokio::test]
@@ -270,27 +286,18 @@ async fn a_machine_whose_vmm_ends_as_it_starts_says_so_and_is_started_again_less
     let ending = Ending::start("ends-as-it-starts", Some(CRASH)).await;
 
     let (once, first) = ending.words("once").await;
-    assert_eq!(
-        after_the_time(&once, "once"),
-        format!(" UTC: {CRASH}; it is started again in 200 milliseconds")
-    );
+    assert_eq!(why_said(&once, "once"), format!(": {CRASH}"));
     assert_eq!(ending.starts(), 1);
     let (twice, second) = ending.words("2 times").await;
-    assert_eq!(
-        after_the_time(&twice, "2 times"),
-        format!(" UTC: {CRASH}; it is started again in 400 milliseconds")
-    );
+    assert_eq!(why_said(&twice, "2 times"), format!(": {CRASH}"));
     assert_eq!(ending.starts(), 2);
     let (thrice, third) = ending.words("3 times").await;
-    assert_eq!(
-        after_the_time(&thrice, "3 times"),
-        format!(" UTC: {CRASH}; it is started again in 800 milliseconds")
-    );
+    assert_eq!(why_said(&thrice, "3 times"), format!(": {CRASH}"));
     assert_eq!(ending.starts(), 3);
     assert_eq!(
-        once.split(" since ").nth(1).map(|at| &at[..5]),
-        thrice.split(" since ").nth(1).map(|at| &at[..5]),
-        "the time is of the first end"
+        once.split(" since ").nth(1).map(|at| &at[..9]),
+        thrice.split(" since ").nth(1).map(|at| &at[..9]),
+        "since when is the time of the first end"
     );
     let (between_first, between_second) = (second - first, third - second);
     assert!(
@@ -382,28 +389,41 @@ async fn a_vmm_of_an_older_build_gives_no_reason_and_the_words_are_said_without_
 
     let (once, _) = ending.words("once").await;
     assert_eq!(
-        after_the_time(&once, "once"),
-        " UTC; it is started again in 200 milliseconds"
+        why_said(&once, "once"),
+        "",
+        "a vmm of an older build gives no reason"
     );
 
     ending.end().await;
 }
 
 #[test]
-fn the_words_say_the_times_the_reason_and_when_it_is_started_next() {
-    let since = SystemTime::UNIX_EPOCH + Duration::from_secs(21 * 3600 + 2 * 60 + 41);
+fn the_words_say_the_times_the_reason_and_at_what_time_it_is_started_next() {
+    let at = |hours: u64, minutes: u64, seconds: u64| {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(hours * 3600 + minutes * 60 + seconds)
+    };
+    let since = at(21, 2, 41);
     assert_eq!(
-        could_not_start(4, since, Some(CRASH), Duration::from_secs(120)),
+        could_not_start(4, since, Some(CRASH), at(21, 9, 5)),
         format!(
-            "its worker could not start it, 4 times since 21:02 UTC: {CRASH}; it is started again in 2 minutes"
+            "its worker could not start it, 4 times since 21:02 UTC: {CRASH}; it is started again at 21:09 UTC"
         )
     );
     assert_eq!(
-        could_not_start(1, since, None, Duration::from_secs(6)),
-        "its worker could not start it, once since 21:02 UTC; it is started again in 6 seconds"
+        could_not_start(
+            2,
+            since,
+            Some("the machine switched itself off"),
+            at(21, 3, 0)
+        ),
+        "its worker could not start it, 2 times since 21:02 UTC: the machine switched itself off; it is started again at 21:03 UTC"
     );
     assert_eq!(
-        could_not_start(5, since, Some(""), Duration::from_secs(96)),
-        "its worker could not start it, 5 times since 21:02 UTC; it is started again in 1 minute 36 seconds"
+        could_not_start(1, since, None, at(23, 59, 59)),
+        "its worker could not start it, once since 21:02 UTC; it is started again at 23:59 UTC"
+    );
+    assert_eq!(
+        could_not_start(5, since, Some(""), at(24, 0, 6)),
+        "its worker could not start it, 5 times since 21:02 UTC; it is started again at 00:00 UTC"
     );
 }
