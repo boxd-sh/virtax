@@ -297,6 +297,43 @@ async fn a_layer_the_record_took_out_before_this_worker_started_is_unchained_at_
     }
 }
 
+/// From the tenth rules a pinned layer the storage server cannot open, and
+/// so refuses to take out of a chain, keeps no other layer in it: each layer
+/// a volume first seen here may have open is ordered out on its own, and
+/// those that open are taken out.
+#[tokio::test]
+async fn at_first_sight_a_pinned_layer_that_does_not_open_keeps_no_other_layer_in_a_chain() {
+    let bench = Bench::new().await;
+    bench.local.at_the_tenth_rules();
+    let (orphan, pinned) = ("dsk-taken-out-before", "dsk-pinned-unopenable");
+    {
+        let mut here = bench.here.lock().unwrap();
+        for layer in [orphan, pinned] {
+            here.local.push(wire::AnyLayer {
+                kind: Some(wire::any_layer::Kind::Disk(layer.to_owned())),
+            });
+        }
+        here.unopenable.insert(pinned.to_owned());
+    }
+    let machine = "m-pinned";
+    create_with_idle_disk(&bench, machine, "10.64.0.13").await;
+    let done = || -> Vec<(String, Vec<String>)> { bench.here.lock().unwrap().unchained.clone() };
+    let since = std::time::Instant::now();
+    while done().len() < 2 && since.elapsed() < Duration::from_secs(5) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut said = done();
+    said.sort();
+    assert_eq!(
+        said,
+        ["data", "root"]
+            .map(|name| (format!("{machine}.{name}"), vec![orphan.to_owned()]))
+            .to_vec(),
+        "each volume first seen here has the layer that opens taken out, the pinned one refused alone"
+    );
+    bench.end().await;
+}
+
 /// A worker at the tenth rules whose storage server is of a build before
 /// them, which reads no freeze's if_written, freezes the idle disk at each
 /// capture as before them: the server answers frozen, the point names the
@@ -308,7 +345,11 @@ async fn at_the_tenth_rules_a_storage_server_of_an_older_build_freezes_as_before
     let bench = Bench::new().await;
     bench.local.at_the_tenth_rules();
     create_with_idle_disk(&bench, "m-old", "10.64.0.6").await;
-    bench.here.lock().unwrap().freezes_whatever = true;
+    {
+        let mut here = bench.here.lock().unwrap();
+        here.freezes_whatever = true;
+        here.says_no_top = true;
+    }
     let data = frozen(&bench, "m-old.data");
     for round in 0..3 {
         captured(&bench, "m-old", &format!("p-old-{round}")).await;
@@ -318,17 +359,23 @@ async fn at_the_tenth_rules_a_storage_server_of_an_older_build_freezes_as_before
         data + 3,
         "an older server freezes the idle disk at each capture"
     );
-    let newest = bench.local.state().points[&PointId::from("p-old-2")].clone();
-    let taken = newest.taken.expect("the newest point is taken");
+    let taken = bench.local.state().points[&PointId::from("p-old-2")]
+        .taken
+        .clone()
+        .expect("the newest point is taken");
     assert_eq!(taken.disks.len(), 2, "the newest point has both disks");
     for disk in &taken.disks {
-        let source = format!("m-old.{}", disk.name);
+        let source = chain(&bench, &format!("m-old.{}", disk.name));
         let named = chain(&bench, disk.volume.0.as_str());
         assert_eq!(
-            named,
-            chain(&bench, &source),
+            named, source,
             "the newest point's disk {} names its disk's chain, the layer just frozen at its top",
             disk.name
+        );
+        assert_eq!(
+            taken.tops.get(&disk.name),
+            source.last(),
+            "with no top said, the top is the layer this worker's freeze froze"
         );
         if disk.name.0 == "data" {
             assert_eq!(
@@ -338,7 +385,11 @@ async fn at_the_tenth_rules_a_storage_server_of_an_older_build_freezes_as_before
             );
         }
     }
-    bench.here.lock().unwrap().freezes_whatever = false;
+    {
+        let mut here = bench.here.lock().unwrap();
+        here.freezes_whatever = false;
+        here.says_no_top = false;
+    }
     for round in 3..6 {
         captured(&bench, "m-old", &format!("p-old-{round}")).await;
     }
@@ -351,52 +402,210 @@ async fn at_the_tenth_rules_a_storage_server_of_an_older_build_freezes_as_before
 }
 
 /// From the tenth rules a capture held while this worker's view is behind
-/// its storage server (the record applied a freeze the view has not yet) is
-/// not asked whether the disk was written: answered from the view, a disk
-/// left as it is would be named under a top that lacks that freeze's layer,
-/// and the point would hold the disk as it was before the capture before.
-/// It is frozen as before, and the point's disk has every layer.
-#[tokio::test]
-async fn from_the_tenth_rules_a_capture_held_with_the_view_behind_keeps_the_freeze_before_it() {
+/// its storage server by `behind` freezes (the record applied them, the view
+/// not yet) is not asked whether the disk was written: answered from the
+/// view, a disk left as it is would be named under a top that lacks those
+/// freezes' layers. It is frozen as before, the point's disk names as its
+/// top the layer its storage server said it froze, the one it wrote, and has
+/// every layer under it.
+async fn held_with_the_view_behind(behind: usize, address: &str) {
     let bench = Bench::new().await;
     bench.local.at_the_tenth_rules();
-    create_with_idle_disk(&bench, "m-lag", "10.64.0.8").await;
-    let root = VolumeName::from("m-lag.root");
-    for point in ["p-lag-0", "p-lag-1"] {
+    let machine = format!("m-lag-{behind}");
+    create_with_idle_disk(&bench, &machine, address).await;
+    let root = VolumeName::from(format!("{machine}.root").as_str());
+    for point in 0..=behind {
         bench.here.lock().unwrap().written.insert(root.0.clone());
-        captured(&bench, "m-lag", point).await;
+        captured(&bench, &machine, &format!("p-{machine}-{point}")).await;
     }
-    let after_p1 = chain(&bench, &root.0);
-    let freeze_of_p1 = after_p1
-        .last()
-        .cloned()
-        .expect("the capture before froze the written disk");
-    // The view as it was before p-lag-1's freeze: that freeze is in the
-    // record, and not yet in this worker's view.
-    let (before_p1, live_before) = (
-        after_p1[..after_p1.len() - 1].to_vec(),
-        Some(freeze_of_p1.clone()),
+    let record = bench.local.record().volumes[&root].clone();
+    let (after, written) = (
+        record.frozen.clone(),
+        record.live.clone().expect("the disk's live layer"),
+    );
+    // The view as it was before the last `behind` freezes, all in the
+    // record and none in this worker's view.
+    let (frozen, live) = (
+        after[..after.len() - behind].to_vec(),
+        Some(after[after.len() - behind].clone()),
     );
     assert!(
-        !before_p1.is_empty(),
+        !frozen.is_empty(),
         "the view behind still has a frozen layer"
     );
-    bench
-        .local
-        .view_behind(root.clone(), before_p1, live_before);
-    captured(&bench, "m-lag", "p-lag-2").await;
+    bench.local.view_behind(root.clone(), frozen, live);
+    let point = format!("p-{machine}-held");
+    captured(&bench, &machine, &point).await;
     bench.local.caught_up();
-    let point = bench.local.state().points[&PointId::from("p-lag-2")].clone();
-    let taken = point.taken.expect("the point is taken");
+    let taken = bench.local.state().points[&PointId::from(point.as_str())]
+        .taken
+        .clone()
+        .expect("the point is taken");
+    assert_eq!(
+        taken.tops.get(&BlockName::from("root")),
+        Some(&written),
+        "the root's top is the layer its storage server wrote and froze"
+    );
     let disk = taken
         .disks
         .iter()
         .find(|disk| disk.name.0 == "root")
         .expect("the point has the root disk");
-    assert!(
-        chain(&bench, &disk.volume.0).contains(&freeze_of_p1),
-        "the point's disk has the layer the capture before froze, {freeze_of_p1}: {:?}",
-        chain(&bench, &disk.volume.0)
+    let mut whole = after.clone();
+    whole.push(written);
+    assert_eq!(
+        chain(&bench, &disk.volume.0),
+        whole,
+        "the point's disk has every layer, those the view lacked too"
     );
     bench.end().await;
+}
+
+#[tokio::test]
+async fn from_the_tenth_rules_a_capture_held_with_the_view_behind_keeps_the_freeze_before_it() {
+    held_with_the_view_behind(1, "10.64.0.8").await;
+}
+
+#[tokio::test]
+async fn from_the_tenth_rules_a_capture_held_with_the_view_two_freezes_behind_keeps_them_all() {
+    held_with_the_view_behind(2, "10.64.0.9").await;
+}
+
+#[tokio::test]
+async fn from_the_tenth_rules_a_capture_held_with_the_view_three_freezes_behind_keeps_them_all() {
+    held_with_the_view_behind(3, "10.64.0.10").await;
+}
+
+/// From the tenth rules a capture held while this worker's storage server is
+/// `behind` freezes behind the record (the record froze the disk while this
+/// worker did not, as copies agreed while its program was down do) steps
+/// through each, and the point's disk names as its top the layer the last
+/// step froze, never the layer the storage server wrote as the hold began:
+/// that top would leave the point without the layers of the steps.
+async fn held_with_the_storage_server_behind(behind: usize, address: &str) {
+    let bench = Bench::new().await;
+    bench.local.at_the_tenth_rules();
+    let machine = format!("m-late-{behind}");
+    create_with_idle_disk(&bench, &machine, address).await;
+    let root = VolumeName::from(format!("{machine}.root").as_str());
+    bench.here.lock().unwrap().written.insert(root.0.clone());
+    captured(&bench, &machine, &format!("p-{machine}-0")).await;
+    let ahead: Vec<LayerName> = (1..=behind)
+        .map(|step| LayerName::from(format!("{machine}.root-ahead-{step}").as_str()))
+        .collect();
+    bench
+        .local
+        .change(|state| {
+            for layer in &ahead {
+                let volume = state.volumes.get_mut(&root).expect("the root volume");
+                let was = volume.live.replace(layer.clone());
+                volume.frozen.extend(was.clone());
+                if let Some(was) = was.and_then(|was| state.layers.get_mut(&was)) {
+                    was.is = crate::state::LayerIs::Frozen { whole: false };
+                }
+                state.layers.insert(
+                    layer.clone(),
+                    crate::state::Layer {
+                        is: crate::state::LayerIs::Live { pushed: 0 },
+                        segments: Vec::new(),
+                    },
+                );
+            }
+        })
+        .unwrap();
+    let after = bench.local.record().volumes[&root].frozen.clone();
+    let point = format!("p-{machine}-held");
+    captured(&bench, &machine, &point).await;
+    let taken = bench.local.state().points[&PointId::from(point.as_str())]
+        .taken
+        .clone()
+        .expect("the point is taken");
+    assert_eq!(
+        taken.tops.get(&BlockName::from("root")),
+        ahead.last(),
+        "the root's top is the layer the last step froze"
+    );
+    let disk = taken
+        .disks
+        .iter()
+        .find(|disk| disk.name.0 == "root")
+        .expect("the point has the root disk");
+    let mut whole = after.clone();
+    whole.extend(ahead.last().cloned());
+    assert_eq!(
+        chain(&bench, &disk.volume.0),
+        whole,
+        "the point's disk has every layer, each step's too"
+    );
+    bench.end().await;
+}
+
+#[tokio::test]
+async fn from_the_tenth_rules_a_capture_held_two_freezes_behind_names_the_last_step_s_layer_its_top()
+ {
+    held_with_the_storage_server_behind(2, "10.64.0.11").await;
+}
+
+#[tokio::test]
+async fn from_the_tenth_rules_a_capture_held_three_freezes_behind_names_the_last_step_s_layer_its_top()
+ {
+    held_with_the_storage_server_behind(3, "10.64.0.12").await;
+}
+
+/// From the tenth rules a disk is asked whether it was written only while
+/// this worker's view has the layer its storage server writes: not when the
+/// storage server has not said which, nor when the view lacks the volume.
+#[test]
+fn a_disk_whose_storage_server_has_not_said_what_it_writes_is_never_asked_if_written() {
+    let volume = crate::state::Volume {
+        size: 64 * MIB,
+        frozen: vec![LayerName::from("v-0")],
+        live: Some(LayerName::from("v-1")),
+        open: None,
+        held: None,
+        left: None,
+    };
+    let has = |found: Option<&crate::state::Volume>, here: Option<&str>| {
+        crate::work::view_has_what_it_writes(found, here.map(LayerName::from).as_ref())
+    };
+    assert!(has(Some(&volume), Some("v-1")), "its live layer");
+    assert!(has(Some(&volume), Some("v-0")), "one of its frozen layers");
+    assert!(!has(Some(&volume), Some("v-2")), "a freeze the view lacks");
+    assert!(!has(Some(&volume), None), "not said which it writes");
+    assert!(!has(None, None), "a volume the view lacks, nothing said");
+    assert!(!has(None, Some("v-1")), "a volume the view lacks");
+}
+
+/// From the tenth rules the top a hold names where its storage server says
+/// none (a build before) is the layer its last step froze, read from the
+/// steps as the hold takes them: one cut at another waiting point's top to
+/// a single step names the layer the storage server wrote, never a step the
+/// hold left to that point's own hold.
+#[test]
+fn the_top_a_hold_names_where_its_storage_server_says_none_is_its_last_taken_step_s() {
+    let layers = |names: &[&str]| -> Vec<LayerName> {
+        names.iter().map(|name| LayerName::from(*name)).collect()
+    };
+    let here = LayerName::from("x1");
+    let froze = |steps: &[&str]| crate::work::last_step_froze(&layers(steps), Some(&here));
+    assert_eq!(
+        froze(&["x2", "x3", "own"]),
+        Some(LayerName::from("x3")),
+        "every step taken: the one before the last"
+    );
+    assert_eq!(
+        froze(&["x2"]),
+        Some(here.clone()),
+        "cut to one step: the layer the storage server wrote"
+    );
+    assert_eq!(
+        froze(&["x2", "x3"]),
+        Some(LayerName::from("x2")),
+        "cut to two steps: the first"
+    );
+    assert_eq!(
+        crate::work::last_step_froze(&[], None),
+        None,
+        "nothing said and no step: none"
+    );
 }

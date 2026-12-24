@@ -194,6 +194,10 @@ message TellHere {
 message TellFrozen {
   string volume = 1;
   string live = 2;
+  // The volume's top frozen layer here as it was frozen into `live`: the
+  // layer this freeze froze. Empty from a storage server of a build before,
+  // which does not say.
+  string top = 3;
 }
 
 // Frozen disk layers whole in the pool that hold nothing (no extent: no
@@ -218,6 +222,8 @@ message TellUnchained {
 message TellUnwritten {
   string volume = 1;
   string live = 2;
+  // The volume's top frozen layer here; empty for a volume with none.
+  string top = 3;
 }
 
 message TellWarm {

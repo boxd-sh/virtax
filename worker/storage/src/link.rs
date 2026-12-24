@@ -43,7 +43,9 @@ struct Said {
     /// unpins what it no longer wants of what it hears pinned.
     pinned: HashMap<AnyLayer, (bool, u64)>,
     fetched: BTreeMap<PointId, (Vec<u8>, Option<SeenFile>)>,
-    frozen: BTreeMap<VolumeName, LayerName>,
+    /// Each volume's last freeze here: the live layer it made and the layer
+    /// it froze.
+    frozen: BTreeMap<VolumeName, (LayerName, Option<LayerName>)>,
     pushed: BTreeMap<LayerName, u64>,
     whole: HashMap<AnyLayer, Option<Vec<(PoolName, u64)>>>,
     /// Frozen layers told to hold nothing: told again on every conversation
@@ -144,8 +146,9 @@ impl Said {
                 self.fetched
                     .insert(point.clone(), (state.clone(), seen.clone()));
             }
-            Told::Frozen { volume, live } => {
-                self.frozen.insert(volume.clone(), live.clone());
+            Told::Frozen { volume, live, top } => {
+                self.frozen
+                    .insert(volume.clone(), (live.clone(), top.clone()));
             }
             Told::Pushed { layer, .. } if heard => {
                 self.pushed.remove(layer);
@@ -201,10 +204,14 @@ impl Said {
     }
 
     fn all(&self) -> impl Iterator<Item = crate::Told> + '_ {
-        let frozen = self.frozen.iter().map(|(volume, live)| Told::Frozen {
-            volume: volume.clone(),
-            live: live.clone(),
-        });
+        let frozen = self
+            .frozen
+            .iter()
+            .map(|(volume, (live, top))| Told::Frozen {
+                volume: volume.clone(),
+                live: live.clone(),
+                top: top.clone(),
+            });
         let pushed = self.pushed.iter().map(|(layer, through)| Told::Pushed {
             layer: layer.clone(),
             through: *through,
@@ -228,7 +235,11 @@ impl Said {
             .iter()
             .map(|(volume, live)| Told::Warm {
                 volume: volume.clone(),
-                live: self.frozen.get(volume).cloned().or_else(|| live.clone()),
+                live: self
+                    .frozen
+                    .get(volume)
+                    .map(|(live, _)| live.clone())
+                    .or_else(|| live.clone()),
                 held: self.held.contains(volume),
             })
             .chain(self.unheard_drops.iter().cloned().map(Told::Dropped))
