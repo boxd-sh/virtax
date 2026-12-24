@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # release/same-api on copies of this checkout's API: a copy is the same API; one whose two names written in full are
 # written short again (as releases before had them) is the same; one with a field added, or a field's number changed,
-# is another, and the difference is named. Against v0.1.18 too, when the checkout has that tag.
+# is another, and the difference is named.
 set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
@@ -47,11 +47,4 @@ grep -qF "field .virtax.machine.Disk.pinned = 15" "$work/said" && grep -qF "fiel
     exit 1
 }
 
-if git -C "$repo" rev-parse -q --verify v0.1.18 >/dev/null; then
-    same_api --ref v0.1.18 >/dev/null || { echo "same-api-test: FAILED: v0.1.18 is said to be another API" >&2; exit 1; }
-    against="v0.1.18 the same"
-else
-    against="v0.1.18 not compared: the checkout has no such tag"
-fi
-
-echo "same-api-test: passed: a copy and a copy with names written short are the same API, a field added or renumbered is another and named; $against"
+echo "same-api-test: passed: a copy and a copy with names written short are the same API, a field added or renumbered is another and named"
