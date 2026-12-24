@@ -1052,12 +1052,19 @@ impl Built {
                 .context("cannot tell the machine it was carried on")?;
         }
         if how != How::Booted {
-            let changed: Vec<usize> = lock(&root)
+            let mut changed: Vec<usize> = lock(&root)
                 .stale()
                 .into_iter()
                 .filter(|(_, label)| label.kind == saved::Kind::Block)
                 .map(|(slot, _)| slot)
                 .collect();
+            // A state that still asked for less memory than it has is asked
+            // for what it has: its guest, which read the lower ask, is told.
+            if memory.as_ref().is_some_and(|plugged| plugged.take_raised())
+                && let Some(slot) = lock(&root).slot_of(saved::Kind::Memory, MEMORY)
+            {
+                changed.push(slot);
+            }
             if !changed.is_empty() {
                 let root = root.clone();
                 std::thread::Builder::new()
@@ -1320,14 +1327,25 @@ impl Vm {
     pub fn resize_memory(&self, memory: u64) -> Result<(), Unresizable> {
         let plugged = self.memory.as_ref().ok_or(Unresizable::NoRoom)?;
         plugged.request((memory.saturating_sub(self.size) / BLOCK * BLOCK).min(plugged.size()));
-        {
-            let mut root = lock(&self.root);
-            if let Some(slot) = root.slot_of(saved::Kind::Memory, MEMORY) {
-                root.config_changed(slot);
-            }
-        }
+        self.memory_config_changed();
         plugged.settle(EJECT_PATIENCE);
+        if plugged.keep_what_is_plugged() {
+            tracing::info!(
+                asked = memory,
+                has = self.size + plugged.plugged(),
+                "the machine's guest did not give up all the memory asked within the wait: it keeps what it holds"
+            );
+            self.memory_config_changed();
+        }
         Ok(())
+    }
+
+    /// Tells the machine that its memory device's sizes changed.
+    fn memory_config_changed(&self) {
+        let mut root = lock(&self.root);
+        if let Some(slot) = root.slot_of(saved::Kind::Memory, MEMORY) {
+            root.config_changed(slot);
+        }
     }
 
     pub fn plug_block(

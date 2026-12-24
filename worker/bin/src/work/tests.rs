@@ -938,6 +938,10 @@ impl Memory for FakeMemory {
 #[derive(Default)]
 struct Held {
     holding: Option<(machine::Machine, i32)>,
+    /// The memory the machine's guest keeps however little is asked, as a
+    /// guest that holds what it would give up: a resize to less answers with
+    /// no less than this of what it had.
+    keeps_memory: Option<u64>,
     taken_with_state: bool,
     taken_state: Option<Vec<u8>>,
     did: Vec<Did>,
@@ -1704,6 +1708,7 @@ impl Vmm for FakeVmm {
     ) -> Result<Response<vmm::Busy>, Status> {
         {
             let mut held = self.0.lock().unwrap();
+            let keeps = held.keeps_memory;
             let (machine, phase) = held
                 .holding
                 .as_mut()
@@ -1720,8 +1725,12 @@ impl Vmm for FakeVmm {
                     "over what the machine can reach",
                 ));
             }
+            let had = machine.memory;
             machine.cpus = cpus;
-            machine.memory = memory;
+            machine.memory = match keeps {
+                Some(keeps) => memory.max(keeps.min(had)),
+                None => memory,
+            };
             held.did.push(Did::Resized { cpus, memory });
         }
         self.busy()

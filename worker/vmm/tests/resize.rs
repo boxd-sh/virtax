@@ -373,6 +373,192 @@ async fn a_running_machine_grows_and_shrinks_and_carries_on_at_its_size() {
     tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();
 }
 
+/// Longer than a guest's virtio-mem driver waits before it tries again an
+/// unplug that failed (50 s at the shortest): what it would take after the
+/// answer, it has tried to take by then.
+const AFTER_A_RETRY: Duration = Duration::from_secs(70);
+
+/// How much memory the machine's kernel says is available, in MiB.
+async fn available(console: &mut Console, vm: &Vm, mark: &str) -> u64 {
+    let line = console
+        .run(
+            vm,
+            "awk '/MemAvailable/ {print int($2 / 1024)}' /proc/meminfo",
+            mark,
+        )
+        .await;
+    line.rsplit(' ')
+        .next()
+        .and_then(|mib| mib.parse().ok())
+        .unwrap_or_else(|| panic!("the machine said {line:?}"))
+}
+
+/// A shrink the machine's guest cannot follow, as it holds what it would give
+/// up, is answered with what the machine has, and the guest is pressed for no
+/// more after the answer: memory it frees later stays its own. So it is too
+/// once carried on from a state saved while the shrink was still asked: the
+/// state is never asked for less than it has.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a machine: needs KVM and VIRTAX_TRY_KERNEL, VIRTAX_TRY_ROOT"]
+async fn a_shrink_its_guest_cannot_follow_takes_nothing_after_the_answer_nor_once_carried_on() {
+    virtax_program::logs();
+    let mib = 1u64 << 20;
+    let directory = tempfile::tempdir().unwrap();
+    let disk = directory.path().join("boot.ext4");
+    std::fs::copy(wanted("VIRTAX_TRY_ROOT"), &disk).unwrap();
+    let boot = BlockName::from("boot");
+    let machine = Machine {
+        id: MachineId::from("virtax-inside-kept"),
+        cpus: 1,
+        memory: Bytes(512 * mib),
+        most: Most {
+            cpus: 1,
+            memory: Bytes(2 * GIB),
+        },
+        blocks: Blocks {
+            first: Block {
+                name: boot.clone(),
+                volume: VolumeName::from("virtax-inside-kept"),
+            },
+            rest: Vec::new(),
+        },
+        boot: Boot {
+            by: By::Kernel,
+            block: boot.clone(),
+        },
+        nets: Vec::new(),
+    };
+    let fittings = Fittings {
+        interrupt_controller: fitting::InterruptController::GicV3,
+        seen: None,
+        boot: fitting::Boot::Kernel {
+            kernel: wanted("VIRTAX_TRY_KERNEL").into(),
+            command_line:
+                "console=ttyS0 root=/dev/vda rw init=/init panic=-1 memhp_default_state=online_movable"
+                    .into(),
+            initramfs: None,
+        },
+        taps: [].into(),
+        memory: None,
+        files: [(boot, disk.display().to_string().into())].into(),
+        state: None,
+        assets: None,
+    };
+    let storage = Storage::new(
+        &directory.path().join("no-storage.sock"),
+        tokio::runtime::Handle::current(),
+    );
+    let held = Arc::new(memory::plain(2 * GIB).unwrap());
+    let backing = Backing::File(held.clone());
+    let (mut console, out) = Console::open();
+    let vm = {
+        let (machine, fittings, backing, storage) = (
+            machine.clone(),
+            fittings.clone(),
+            backing.clone(),
+            storage.clone(),
+        );
+        tokio::task::spawn_blocking(move || {
+            start(&machine, &fittings, &backing, &storage, out, None)
+        })
+        .await
+        .unwrap()
+    };
+    let vm = Arc::new(vm);
+    console.wait(UP).await;
+    resize(&vm, 1, 2 * GIB).await;
+    assert_eq!(vm.size().memory, 2 * GIB, "grown");
+    let filled = console
+        .run(
+            &vm,
+            "mount -t tmpfs -o size=1800m tmpfs /mnt && dd if=/dev/zero of=/mnt/kept bs=1M count=800 2>&1 | tail -1 && dd if=/dev/zero of=/mnt/first bs=1M count=300 2>&1 | tail -1 && dd if=/dev/zero of=/mnt/then bs=1M count=300 2>&1 | tail -1",
+            "filled",
+        )
+        .await;
+    println!("virtax-try: the machine holds 1400 MiB: {filled}");
+
+    let shrinking = {
+        let vm = vm.clone();
+        tokio::spawn(async move { resize(&vm, 1, 512 * mib).await })
+    };
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    // Saved while the shrink is still asked and the guest's driver still
+    // works at it, as any build saves a machine hibernated or captured then.
+    vm.pause();
+    let state = virtax_vmm::saved::decode(&virtax_vmm::saved::encode(
+        &vm.save().expect("the machine is saved"),
+    ))
+    .unwrap();
+    let saved_with = state
+        .devices
+        .iter()
+        .filter_map(|device| device.plugged.as_ref())
+        .map(|plugged| plugged.requested)
+        .collect::<Vec<_>>();
+    assert_eq!(saved_with, [0], "the state keeps the shrink's ask");
+    shrinking.await.expect("the shrink ends");
+    drop(console);
+    tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();
+
+    let (mut console, out) = Console::open();
+    let vm = {
+        let (machine, fittings, backing, storage) = (
+            machine.clone(),
+            fittings.clone(),
+            backing.clone(),
+            storage.clone(),
+        );
+        tokio::task::spawn_blocking(move || {
+            start(&machine, &fittings, &backing, &storage, out, Some(&state))
+        })
+        .await
+        .unwrap()
+    };
+    let vm = Arc::new(vm);
+    let carried = vm.size().memory;
+    assert!(
+        carried > 512 * mib,
+        "carried on at what its state has: {carried}"
+    );
+    console.run(&vm, "rm /mnt/then", "freed").await;
+    tokio::time::sleep(AFTER_A_RETRY).await;
+    let free = available(&mut console, &vm, "carried").await;
+    println!(
+        "virtax-try: carried on, 300 MiB freed; 70 s later the vmm has {} MiB and the machine {free} MiB available",
+        vm.size().memory >> 20
+    );
+    assert_eq!(
+        vm.size().memory,
+        carried,
+        "the state is not asked for less than it has"
+    );
+    assert!(
+        free >= 250,
+        "what it freed is its own: {free} MiB available"
+    );
+
+    let took = resize(&vm, 1, 512 * mib).await;
+    let has = vm.size().memory;
+    println!(
+        "virtax-try: shrinking to 512 MiB answered after {took:?} with {} MiB",
+        has >> 20
+    );
+    assert!(has > 512 * mib, "its guest keeps what it holds: {has}");
+    console.run(&vm, "rm /mnt/first", "freed-again").await;
+    tokio::time::sleep(AFTER_A_RETRY).await;
+    let free = available(&mut console, &vm, "after").await;
+    println!(
+        "virtax-try: 300 MiB freed after the answer; 70 s later the vmm has {} MiB and the machine {free} MiB available",
+        vm.size().memory >> 20
+    );
+    assert_eq!(vm.size().memory, has, "nothing is taken after the answer");
+    assert!(
+        free >= 250,
+        "what it freed is its own: {free} MiB available"
+    );
+    tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();
+}
+
 /// A machine carried on with a disk plugged into it while it ran (as a
 /// hibernated machine woken, or a move): its memory and processors still grow.
 /// The carrying vmm makes its devices in the machine's order, the plugged disk
