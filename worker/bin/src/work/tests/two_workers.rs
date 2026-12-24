@@ -27,15 +27,42 @@ use record::Journal;
 const POOL: u64 = 16 << 30;
 /// A disk's size.
 const DISK: u64 = 1 << 30;
+/// How long a move a test asks may hold its machine still, when the test is
+/// about the record and not about how long the machine is held still: what
+/// a caller asks with `--held-still-at-most`, so that a loaded host's slow
+/// agreement does not call the switch off.
+const GENEROUS_HOLD: Duration = Duration::from_secs(30);
+/// How much longer than the hold's bound a guest may be without its disk:
+/// what the bench takes to give it back, on the worker it moved to or the
+/// one it was held on, once the hold ends.
+const GIVEN_BACK_WITHIN: Duration = Duration::from_secs(1);
+
+/// The bound a test's moves are asked with.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hold {
+    /// [`GENEROUS_HOLD`]: the test is about the record.
+    Generous,
+    /// The cluster's own, a second: the test is about it.
+    Bound,
+}
+
 /// The writes of a leg between two moves: 80 MiB of log, past a
 /// segment's end.
 const LEG: u64 = 20_000;
 /// How long each pass of a worker is held after it takes the state it
 /// decides from: a busy worker's pass, inside which a switch may land.
 const SLOW_PASS: Duration = Duration::from_millis(20);
-/// How fast a guest writes: 4 KiB blocks a second, 16 MiB/s, a busy disk
-/// whose moves still end.
+/// How fast a guest writes between moves: 4 KiB blocks a second, 16 MiB/s.
 const WRITES_PER_SECOND: u64 = 4000;
+/// How fast it writes while it moves: 64 blocks a second, each of which
+/// grows the disk's log by up to about 21 KiB, so about 1.3 MiB/s of log,
+/// which the rule for a disk's tail (`DISK_TAIL`, 4 MiB) follows while the
+/// worker it moves to answers within about three seconds, however loaded the
+/// host. The limit itself is pinned by a test of its own.
+const WRITES_PER_SECOND_MOVING: u64 = 64;
+/// The most writes a guest that fell behind its rate hands over at once:
+/// it does not make up what it did not write while it was held still.
+const WRITES_AHEAD: u64 = 64;
 /// How long the held pass of the worker a machine moves to is kept past its
 /// switch's answer.
 const HELD_PAST_THE_SWITCH: Duration = Duration::from_millis(10);
@@ -371,15 +398,62 @@ impl Bench {
     }
 
     /// Asks `machine` to move to `to`: whether the cluster took the move.
-    async fn move_to(&self, machine: &str, to: &str) -> Result<(), String> {
+    async fn move_to(&self, machine: &str, to: &str, hold: Hold) -> Result<(), String> {
         self.try_propose(cluster::change::Change::MoveMachine(cluster::MoveMachine {
             machine: machine.into(),
             to: to.into(),
-            held_still_at_most: None,
+            held_still_at_most: match hold {
+                Hold::Generous => Some(GENEROUS_HOLD.as_millis() as u64),
+                Hold::Bound => None,
+            },
             draining: String::new(),
         }))
         .await
         .map(drop)
+    }
+
+    /// Waits until `machine` runs on `to`, asking its move again, with
+    /// `hold`, each time it is called off after `before`.
+    async fn until_moved_asking_again(
+        &self,
+        machine: &str,
+        to: &str,
+        mut before: Option<prost_types::Timestamp>,
+        hold: Hold,
+    ) {
+        let moved = tokio::time::timeout(PATIENCE * 3, async {
+            loop {
+                let placed = self.placed(machine);
+                if placed.as_ref().is_some_and(|placed| {
+                    placed.on.as_deref() == Some(to) && placed.phase() == model::Phase::Running
+                }) {
+                    return;
+                }
+                let off = placed.and_then(|placed| placed.called_off);
+                if let Some(off) = off
+                    && off.at != before
+                {
+                    tracing::info!(
+                        machine,
+                        to,
+                        why = off.why,
+                        "a move is called off: it is asked again"
+                    );
+                    before = off.at;
+                    if let Err(why) = self.move_to(machine, to, hold).await {
+                        tracing::info!(machine, to, %why, "the move is not asked again yet");
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        if moved.is_err() {
+            self.fail(&format!(
+                "{machine} is not moved to {to}, asked again each time it was called off: {:?}",
+                self.placed(machine)
+            ));
+        }
     }
 
     /// Stops the control node and starts it again on its keep, of this
@@ -665,6 +739,8 @@ struct Asked {
     read_back: bool,
     /// Write nothing until told to write again.
     paused: bool,
+    /// Write at [`WRITES_PER_SECOND_MOVING`]: the machine moves.
+    moving: bool,
     /// End.
     end: bool,
 }
@@ -687,6 +763,9 @@ struct Said {
     /// The requests answered as failed: through which worker, the write
     /// (none for a read), its status. The guest writes no more after one.
     failed: Vec<(String, Option<u64>, u8)>,
+    /// How long it was without its disk each time its machine was held
+    /// still, from the session's end to the next one's start.
+    gaps: Vec<Duration>,
 }
 
 /// A guest writing on machine `machine`'s disk `volume` through whichever
@@ -720,7 +799,9 @@ impl Writing {
             move || {
                 let _entered = runtime.enter();
                 let mut guest = Guest::new();
-                let began = std::time::Instant::now();
+                let mut allowed = 0.0_f64;
+                let mut paced = std::time::Instant::now();
+                let mut ended: Option<std::time::Instant> = None;
                 // The side whose session is open, its attachment, and the
                 // session.
                 let mut open: Option<(usize, u64, guest::Session)> = None;
@@ -744,6 +825,7 @@ impl Writing {
                             guest.disconnect(session);
                             sides[side].starts.rings.lock().unwrap().remove(&machine);
                             detach(&runtime, &sides[side], &volume, number);
+                            ended = Some(std::time::Instant::now());
                             said.lock()
                                 .unwrap()
                                 .sessions
@@ -770,6 +852,9 @@ impl Writing {
                                 &volume.as_str().into(),
                             );
                             open = Some((now, number, guest.connect(&socket)));
+                            if let Some(ended) = ended.take() {
+                                said.lock().unwrap().gaps.push(ended.elapsed());
+                            }
                         }
                         (None, None) => {
                             std::thread::sleep(Duration::from_millis(1));
@@ -801,10 +886,16 @@ impl Writing {
                         std::thread::sleep(Duration::from_millis(1));
                         continue;
                     }
-                    let allowed = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX)
-                        * WRITES_PER_SECOND
-                        / 1000;
-                    guest.write_on(session, allowed);
+                    let moving = asked.lock().unwrap().moving;
+                    let rate = match moving {
+                        true => WRITES_PER_SECOND_MOVING,
+                        false => WRITES_PER_SECOND,
+                    };
+                    let now = std::time::Instant::now();
+                    allowed = (allowed + rate as f64 * now.duration_since(paced).as_secs_f64())
+                        .min((guest.handed() + WRITES_AHEAD) as f64);
+                    paced = now;
+                    guest.write_on(session, allowed as u64);
                     said.lock().unwrap().answered = guest.answered;
                     std::thread::sleep(Duration::from_micros(200));
                 }
@@ -820,6 +911,11 @@ impl Writing {
     /// Writes nothing more, or writes again, as `paused`.
     fn pause(&self, paused: bool) {
         self.asked.lock().unwrap().paused = paused;
+    }
+
+    /// Has the guest write at [`WRITES_PER_SECOND_MOVING`] while `moving`.
+    fn moving(&self, moving: bool) {
+        self.asked.lock().unwrap().moving = moving;
     }
 
     /// The writes answered so far.
@@ -987,6 +1083,10 @@ struct Scenario {
     /// after it took its state until the switch is agreed: that pass then
     /// decides from a state from before the switch, every time.
     held: bool,
+    /// The bound its moves are asked with. With [`Hold::Bound`] a move
+    /// called off is asked again, and the guest is never without its disk
+    /// past the bound and [`GIVEN_BACK_WITHIN`].
+    hold: Hold,
 }
 
 /// Runs `scenario`: a machine whose disk is written all along moves between
@@ -1004,6 +1104,7 @@ async fn run(scenario: Scenario) {
         undone,
         raised,
         held,
+        hold,
     } = scenario;
     let older = raised.map(|_| cluster::Applies { from: 5, to: 8 });
     let mut bench = Bench::up(place, older).await;
@@ -1066,10 +1167,23 @@ async fn run(scenario: Scenario) {
                 .armed
                 .store(true, std::sync::atomic::Ordering::SeqCst);
         }
-        if let Err(why) = bench.move_to(&moved, to).await {
+        writing.moving(true);
+        let asked_at = bench
+            .placed(&moved)
+            .and_then(|placed| placed.called_off)
+            .and_then(|off| off.at);
+        if let Err(why) = bench.move_to(&moved, to, hold).await {
             bench.fail(&format!("move {n} to {to} is refused: {why}"));
         }
         let ends_on = if undoes { on } else { to };
+        if !undoes {
+            // A move a loaded host calls off (an expect not said in time,
+            // a hold's bound) is asked again: the test is about what the
+            // record holds once the machine has moved.
+            bench
+                .until_moved_asking_again(&moved, to, asked_at, hold)
+                .await;
+        }
         if undoes {
             // Asked back once worker-1 cannot run it: until then it is on
             // worker-1, or still moving there.
@@ -1099,6 +1213,7 @@ async fn run(scenario: Scenario) {
                 .store(false, std::sync::atomic::Ordering::SeqCst);
         }
         bench.until_on(&moved, ends_on, model::Phase::Running).await;
+        writing.moving(false);
         on = ends_on;
         let step = format!("move {n} to {to}{}", if undoes { ", undone" } else { "" });
         bench.check(&step, &[&moved_disk]);
@@ -1130,6 +1245,15 @@ async fn run(scenario: Scenario) {
         );
     }
     let said = writing.end();
+    if hold == Hold::Bound {
+        let longest = said.gaps.iter().max().copied().unwrap_or_default();
+        tracing::info!(gaps = ?said.gaps, "how long the guest was without its disk at each hold");
+        assert!(
+            longest <= Duration::from_secs(1) + GIVEN_BACK_WITHIN,
+            "the guest was without its disk {longest:?} at a hold, past the second a move may hold it still and the bench's {GIVEN_BACK_WITHIN:?}: {:?}",
+            said.gaps
+        );
+    }
     let pressed = pressure.end();
     tracing::info!(sessions = ?said.sessions, pressure = pressed.answered, "the bench's writes are done");
     let layers = bench.layers_of(&moved_disk);
@@ -1189,6 +1313,7 @@ async fn a_disk_written_all_along_moves_six_times_and_the_record_holds_what_it_w
         undone: None,
         raised: None,
         held: false,
+        hold: Hold::Generous,
     })
     .await;
 }
@@ -1202,6 +1327,7 @@ async fn a_move_undone_takes_the_machine_back_and_its_writes_go_on_with_their_pl
         undone: Some(2),
         raised: None,
         held: false,
+        hold: Hold::Generous,
     })
     .await;
 }
@@ -1216,6 +1342,7 @@ async fn a_disk_written_all_along_moves_through_a_raise_of_the_rules_and_the_rec
         undone: None,
         raised: Some(2),
         held: false,
+        hold: Hold::Generous,
     })
     .await;
 }
@@ -1233,6 +1360,7 @@ async fn a_disk_moved_while_its_destination_decides_from_before_each_switch_keep
         undone: None,
         raised: None,
         held: true,
+        hold: Hold::Generous,
     })
     .await;
 }
@@ -1249,6 +1377,9 @@ async fn a_move_undone_is_followed_at_once_by_a_move_to_the_same_worker_that_is_
     bench.machine(&moved, "worker-0").await;
     let writing = Writing::start(&moved, &moved_disk, &bench.serves());
     bench.ok("the first writes", writing.until_written(LEG / 4).await);
+    // Written at the rate a move follows, so that no move here is called
+    // off for its disk's tail: the test is about the marks.
+    writing.moving(true);
     let starts = &bench.sides[1].processes.starts;
     starts
         .unfit
@@ -1256,7 +1387,7 @@ async fn a_move_undone_is_followed_at_once_by_a_move_to_the_same_worker_that_is_
     starts
         .refusing
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    if let Err(why) = bench.move_to(&moved, "worker-1").await {
+    if let Err(why) = bench.move_to(&moved, "worker-1", Hold::Generous).await {
         bench.fail(&format!("the move to be undone is refused: {why}"));
     }
     let back = tokio::time::timeout(PATIENCE, async {
@@ -1299,7 +1430,7 @@ async fn a_move_undone_is_followed_at_once_by_a_move_to_the_same_worker_that_is_
             ) >= asked
         })
     };
-    if let Err(why) = bench.move_to(&moved, "worker-1").await {
+    if let Err(why) = bench.move_to(&moved, "worker-1", Hold::Generous).await {
         bench.fail(&format!("the move after it is refused: {why}"));
     }
     let landed = tokio::time::timeout(PATIENCE, async {
@@ -1361,6 +1492,9 @@ async fn a_stale_brought_back_mark_never_takes_back_the_still_copy_of_a_later_sw
     bench.machine(moved, "worker-0").await;
     let writing = Writing::start(moved, moved_disk, &bench.serves());
     bench.ok("the first writes", writing.until_written(LEG / 4).await);
+    // Written at the rate a move follows, so that no move here is called
+    // off for its disk's tail: the test is about the marks.
+    writing.moving(true);
     let receiver = &bench.sides[1].processes.starts;
     *receiver.gate.at.lock().unwrap() = Some(overtaken::Step::Restore);
     let source = bench.sides[0]
@@ -1382,7 +1516,7 @@ async fn a_stale_brought_back_mark_never_takes_back_the_still_copy_of_a_later_sw
             }
         }
     });
-    if let Err(why) = bench.move_to(moved, "worker-1").await {
+    if let Err(why) = bench.move_to(moved, "worker-1", Hold::Generous).await {
         bench.fail(&format!("the move is refused: {why}"));
     }
     let agreed = tokio::time::timeout(PATIENCE, async {
@@ -1431,6 +1565,95 @@ async fn a_stale_brought_back_mark_never_takes_back_the_still_copy_of_a_later_sw
         !runs_it(&bench.sides[0].processes, moved),
         "worker-1 runs the machine, and worker-0 does not"
     );
+    let _ = writing.end();
+    bench.down().await;
+}
+
+/// The one test about how long a move may hold its machine still: its
+/// moves are asked with the cluster's own bound, a second, while the disk
+/// is written all along. A move the hold's bound calls off, as a loaded host
+/// may, is asked again until it goes; and at no hold is the guest without
+/// its disk past the bound and what the bench takes to give it back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_whose_disk_is_written_all_along_is_never_held_still_past_its_bound() {
+    run(Scenario {
+        place: 12,
+        tag: "s",
+        moves: 4,
+        undone: None,
+        raised: None,
+        held: false,
+        hold: Hold::Bound,
+    })
+    .await;
+}
+
+/// How far behind what it has read the worker a machine moves to says it
+/// reads the disk, in the limit's test, while the rounds run: twice the
+/// tail the switch allows, so that no writer on any host closes it.
+const RECEIVER_READS_BEHIND: u64 = 2 * crate::work::disks::DISK_TAIL;
+
+/// The limit of the rule for a disk's tail as it stands: a machine whose
+/// disk the worker it moves to reads more than `DISK_TAIL` behind the pool,
+/// as one does that is written faster than it is followed, is never switched
+/// straight. The receiver here says it reads [`RECEIVER_READS_BEHIND`] less
+/// than it has, so that how fast a loaded host lets the guest write does not
+/// matter. The move is called off once its rounds have taken as long as
+/// they may, says what the switch waited for, and the machine runs on where
+/// it was. The switch's own answer is as it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disk_written_faster_than_the_worker_it_moves_to_follows_is_called_off_and_says_why() {
+    let bench = Bench::up(10, None).await;
+    let (moved, moved_disk) = (String::from("mch-l"), String::from("dsk-mch-l"));
+    bench.machine(&moved, "worker-0").await;
+    let writing = Writing::start(&moved, &moved_disk, &bench.serves());
+    bench.ok("the first writes", writing.until_written(LEG).await);
+    let receiver = bench.sides[1].directory.join("held.json");
+    crate::work::disks::ANSWERS_PUSHED_BEHIND
+        .lock()
+        .unwrap()
+        .insert(receiver.clone(), RECEIVER_READS_BEHIND);
+    if let Err(why) = bench.move_to(&moved, "worker-1", Hold::Generous).await {
+        bench.fail(&format!("the move is refused: {why}"));
+    }
+    let called_off = tokio::time::timeout(PATIENCE, async {
+        loop {
+            if let Some(off) = bench.placed(&moved).and_then(|placed| placed.called_off) {
+                return off;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    crate::work::disks::ANSWERS_PUSHED_BEHIND
+        .lock()
+        .unwrap()
+        .remove(&receiver);
+    let Ok(called_off) = called_off else {
+        bench.fail(&format!(
+            "the move is not called off: {:?}",
+            bench.placed(&moved)
+        ));
+    };
+    let why = called_off.why;
+    let waited = why.strip_prefix("the switch waited ").and_then(|rest| {
+        rest.split_once(
+            " s, as long as a move's rounds may take, and was still not ready: disk dsk-mch-l ",
+        )
+    });
+    // What follows the disk's name is the disk's own waiting reason, in
+    // whichever of its words a loaded host gives: not followed there (yet,
+    // or for why), read there behind the pool, not yet in the pool.
+    assert!(
+        waited.is_some_and(|(seconds, disk)| seconds.parse::<u64>().is_ok()
+            && (disk.starts_with("is not followed there")
+                || disk.starts_with("is read there ")
+                || disk.starts_with("has "))),
+        "the move says what the switch waited for: {why}"
+    );
+    bench
+        .until_on(&moved, "worker-0", model::Phase::Running)
+        .await;
     let _ = writing.end();
     bench.down().await;
 }
@@ -2016,7 +2239,7 @@ async fn a_machine_moved_while_a_capture_waits_is_held_still_for_the_point_where
         bench.fail("no pass of worker-0 took its state");
     }
     bench.capture(machine, "pnt-m").await;
-    if let Err(why) = bench.move_to(machine, "worker-1").await {
+    if let Err(why) = bench.move_to(machine, "worker-1", Hold::Generous).await {
         bench.fail(&format!("the move is refused: {why}"));
     }
     let through = writing.answered() - u64::from(guest::DEPTH) - 1;
