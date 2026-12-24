@@ -11,21 +11,32 @@ use crate::state::{Images, State, VolumeByLayer, Volumes};
 use proto::chain_layer::Is;
 use std::collections::BTreeSet;
 
-/// A worker's word that the frozen layer `layer` holds nothing.
+/// A worker's word that the frozen layer `layer` holds nothing: taken only
+/// of a layer the record has whole, and changing nothing for a layer no
+/// chain names.
 pub fn said(state: &mut State, layer: &str) -> Applied {
     given(layer, "the layer that holds nothing")?;
     let key = String::from(layer);
-    let live = state
+    let (mut live, mut frozen) = (false, false);
+    for known in state
         .table::<Volumes>()
         .by::<VolumeByLayer>(key.clone()..=key.clone())
-        .any(|volume| {
-            volume
-                .chain
-                .iter()
-                .any(|known| known.layer == layer && known.is() == Is::Live)
-        });
+        .flat_map(|volume| volume.chain.iter())
+        .filter(|known| known.layer == layer)
+    {
+        live |= known.is() == Is::Live;
+        frozen |= known.is() == Is::Frozen;
+    }
     if live {
         return Err(malformed("a layer that no volume has as its live layer"));
+    }
+    if !frozen {
+        return noted();
+    }
+    if !whole_layer(state, &disk_layer(layer)) {
+        return Err(malformed(
+            "a layer the record has whole: a storage server tells it whole before it says it holds nothing",
+        ));
     }
     taken_out(state, &BTreeSet::from([key]));
     noted()

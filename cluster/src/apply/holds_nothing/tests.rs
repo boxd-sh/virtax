@@ -186,6 +186,7 @@ fn from_the_tenth_rules_a_layer_said_to_hold_nothing_leaves_every_chain_and_noth
         pool::has_segments(&state, &disk_layer("d1-base")),
         "its place in the pool is given back only as any layer's is"
     );
+    never_written(&mut state, "d2-base");
     done::<proto::Noted>(holds_nothing(&mut state, "d2-base"));
     assert_eq!(
         layers(&state, "d2"),
@@ -218,8 +219,35 @@ fn a_layer_an_image_names_stays_in_its_chains() {
         layer: String::from("d2-base"),
         ..Default::default()
     });
+    never_written(&mut state, "d2-base");
     done::<proto::Noted>(holds_nothing(&mut state, "d2-base"));
     assert_eq!(layers(&state, "d2"), [frozen("d2-base"), live("d2-live")]);
+}
+
+#[test]
+fn a_layer_the_record_does_not_have_whole_is_refused_and_changes_nothing() {
+    let mut state = cluster(10);
+    grant(&mut state, 3, "d1-base");
+    let before = state.encode();
+    for layer in ["d1-base", "d2-base"] {
+        let refusal = refused(holds_nothing(&mut state, layer));
+        assert_eq!(
+            refusal,
+            malformed(
+                "a layer the record has whole: a storage server tells it whole before it says it holds nothing"
+            ),
+            "{layer}"
+        );
+        assert_eq!(state.encode(), before, "{layer}");
+    }
+}
+
+#[test]
+fn a_layer_no_chain_names_changes_nothing() {
+    let mut state = cluster(10);
+    let before = state.encode();
+    done::<proto::Noted>(holds_nothing(&mut state, "never-heard-of"));
+    assert_eq!(state.encode(), before);
 }
 
 #[test]
