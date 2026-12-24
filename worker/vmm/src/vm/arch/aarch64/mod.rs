@@ -1,5 +1,6 @@
 #![cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 
+mod abort;
 mod clock;
 mod fdt;
 mod image;
@@ -39,6 +40,7 @@ mod machine {
     use tokio::sync::mpsc::UnboundedSender;
     use vm_memory::GuestMemoryMmap;
 
+    pub use super::abort::{Abort, judge};
     pub use super::layout::{COMEBACK, GENERATION, Stretch, ram};
     pub use super::psci::Psci;
     pub use super::shown::{NotShown, Shown};
@@ -226,6 +228,40 @@ mod machine {
                 found
             })
             .clone()
+    }
+
+    /// Asks KVM to hand the vmm a data abort it has no syndrome for (abort.rs)
+    /// rather than fail KVM_RUN with ENOSYS: whether it does. A KVM without
+    /// KVM_CAP_ARM_NISV_TO_USER is left as it is.
+    pub fn aborts_to_vmm(vm: &VmFd) -> bool {
+        let cap = kvm_bindings::KVM_CAP_ARM_NISV_TO_USER;
+        vm.check_extension_raw(cap.into()) > 0
+            && vm
+                .enable_cap(&kvm_bindings::kvm_enable_cap {
+                    cap,
+                    ..Default::default()
+                })
+                .is_ok()
+    }
+
+    /// What a processor's KVM_EXIT_ARM_NISV is: cache maintenance on the
+    /// read-only ranges is stepped over, and anything else gives the words the
+    /// machine ends with.
+    pub fn without_syndrome(
+        vcpu: &mut VcpuFd,
+        readonly: &[std::ops::Range<u64>],
+    ) -> Result<(), String> {
+        // SAFETY: KVM filled arm_nisv for the KVM_EXIT_ARM_NISV it returned.
+        let nisv = unsafe { vcpu.get_kvm_run().__bindgen_anon_1.arm_nisv };
+        match judge(nisv.esr_iss, nisv.fault_ipa, readonly) {
+            Abort::Skipped => cpu::step(vcpu).map_err(|error| {
+                format!(
+                    "cannot step a processor over its cache maintenance at {:#x}: {error}",
+                    nisv.fault_ipa
+                )
+            }),
+            Abort::Ends(words) => Err(words),
+        }
     }
 
     /// The machine's interrupt controller, for a machine built for `cpus`
