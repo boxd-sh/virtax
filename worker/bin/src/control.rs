@@ -300,6 +300,7 @@ pub(crate) async fn answer(local: &Local, request: Request) -> anyhow::Result<Ve
             Ok(vec![format!("net {net} is wanted out of {machine}")])
         }
         Request::Want { machine, phase } => {
+            let tenth = crate::cluster::Cluster::rules(local) >= 10;
             let point = local.change(|state| {
                 let found = state
                     .machines
@@ -336,6 +337,14 @@ pub(crate) async fn answer(local: &Local, request: Request) -> anyhow::Result<Ve
                     _ => {}
                 }
                 if let Some(wanted) = state.machines.get_mut(&machine) {
+                    // As the record has it from the tenth rules: a start
+                    // forgets how the last run's command ended.
+                    if tenth
+                        && wanted.wanted == Phase::Stopped
+                        && matches!(phase, Phase::Running | Phase::Paused)
+                    {
+                        wanted.ended = None;
+                    }
                     wanted.wanted = phase;
                     if phase == Phase::Stopped {
                         wanted.arriving = None;

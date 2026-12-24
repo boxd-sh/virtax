@@ -265,10 +265,13 @@ async fn an_init_that_does_not_know_the_question_is_asked_no_more() {
     bench.end().await;
 }
 
-/// The record takes the end and the vmm's own end in either order, and
-/// ends the same: stopped, with how its command ended.
+/// The record takes the end and the vmm's own end in either order. Before
+/// the tenth rules both end the same: stopped, with how its command ended.
+/// From them, as the record has it (#2022), an end told once the machine is
+/// wanted stopped is not kept: the vmm's own end taken first, then the end,
+/// ends stopped with no end; the end first, with it.
 #[test]
-fn an_end_and_the_machine_stopping_in_either_order_end_the_same() {
+fn an_end_and_the_machine_stopping_in_either_order_end_as_the_record_has_it() {
     let ended = Change::Ended {
         machine: "m".into(),
         how: crate::state::Ended::Signal(String::from("KILL")),
@@ -278,53 +281,71 @@ fn an_end_and_the_machine_stopping_in_either_order_end_the_same() {
         to: Phase::Stopped,
         on: "worker-0".into(),
     };
-    let mut shown = Vec::new();
-    for order in [[&ended, &stopped], [&stopped, &ended]] {
-        let mut state = State::new(64 * MIB, Vec::new());
-        state.machines.insert(
-            "m".into(),
-            Machine {
-                interrupt_controller: crate::state::InterruptController::GicV3,
-                most: None,
-                shape: Shape {
-                    cpus: 1,
-                    memory: 64 * MIB,
-                    boot: "root".into(),
-                    nets: Vec::new(),
-                },
-                boot: Boot::Kernel {
-                    kernel: "/kernel".into(),
-                    command_line: String::new(),
-                    assets: None,
-                },
-                disks: Vec::new(),
-                on: Some("worker-0".into()),
-                phase: Phase::Running,
-                wanted: Phase::Running,
-                from: None,
-                begin: None,
-                regions: Vec::new(),
-                moving: None,
-                gently: None,
-                held_still_at_most: None,
-                ended: None,
-                arriving: None,
-            },
-        );
-        for change in order {
-            state.apply(change).unwrap();
-        }
-        let found = &state.machines[&MachineId::from("m")];
-        shown.push((found.phase, found.ended.clone()));
-    }
-    assert_eq!(shown[0], shown[1]);
-    assert_eq!(
-        shown[0],
-        (
-            Phase::Stopped,
-            Some(crate::state::Ended::Signal(String::from("KILL")))
+    let kill = Some(crate::state::Ended::Signal(String::from("KILL")));
+    for (tenth, order, ends) in [
+        (false, [&ended, &stopped], kill.clone()),
+        (false, [&stopped, &ended], kill.clone()),
+        (true, [&ended, &stopped], kill.clone()),
+        (true, [&stopped, &ended], None),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let local = Local::open(
+            "worker-0".into(),
+            directory.path().join("record.json"),
+            || State::new(64 * MIB, Vec::new()),
         )
-    );
+        .unwrap();
+        if tenth {
+            local.at_the_tenth_rules();
+        }
+        local
+            .change(|state| {
+                state.machines.insert(
+                    "m".into(),
+                    Machine {
+                        interrupt_controller: crate::state::InterruptController::GicV3,
+                        most: None,
+                        shape: Shape {
+                            cpus: 1,
+                            memory: 64 * MIB,
+                            boot: "root".into(),
+                            nets: Vec::new(),
+                        },
+                        boot: Boot::Kernel {
+                            kernel: "/kernel".into(),
+                            command_line: String::new(),
+                            assets: None,
+                        },
+                        disks: Vec::new(),
+                        on: Some("worker-0".into()),
+                        phase: Phase::Running,
+                        wanted: Phase::Running,
+                        from: None,
+                        begin: None,
+                        regions: Vec::new(),
+                        moving: None,
+                        gently: None,
+                        held_still_at_most: None,
+                        ended: None,
+                        arriving: None,
+                    },
+                );
+            })
+            .unwrap();
+        for change in order {
+            local.register(change.clone());
+        }
+        let found = &local.state().machines[&MachineId::from("m")];
+        assert_eq!(
+            (found.phase, found.ended.clone()),
+            (Phase::Stopped, ends.clone()),
+            "tenth rules {tenth}, the end {}",
+            match std::ptr::eq(order[0], &ended) {
+                true => "first",
+                false => "after the vmm's own",
+            }
+        );
+    }
 }
 
 /// An end init answers as the machine goes off, the vmm gone before the
