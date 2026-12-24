@@ -2325,7 +2325,7 @@ async fn two_points_waiting_on_one_machine_each_have_their_top_frozen_by_their_o
 /// still for in the order they were asked.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_points_waiting_on_one_machine_are_held_still_for_in_the_order_they_were_asked() {
-    two_points_waiting(12, "pnt-two-d", "pnt-two-c").await;
+    two_points_waiting(5, "pnt-two-d", "pnt-two-c").await;
 }
 
 async fn two_points_waiting(place: u8, first_point: &str, second_point: &str) {
