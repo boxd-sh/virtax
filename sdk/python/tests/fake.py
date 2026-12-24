@@ -30,15 +30,24 @@ class Failing:
 Answer = Message | Failing | Callable[[bytes, grpc.ServicerContext], object]
 
 
+Duplex = Callable[[Iterator[bytes], grpc.ServicerContext], Iterable[Message]]
+
+
 @dataclass
 class Fake:
     answers: dict[str, list[Answer]] = field(default_factory=dict)
+    duplexes: dict[str, Duplex] = field(default_factory=dict)
     calls: list[tuple[str, bytes, dict[str, str]]] = field(default_factory=list)
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     def answer(self, method: str, *answers: Answer) -> None:
         """METHOD ("virtax.control.disk.Disk/Get") answers these, in turn; the last again and again."""
         self.answers[method] = list(answers)
+
+    def both_ways(self, method: str, answering: Duplex) -> None:
+        """METHOD, a call that is sent a stream and answers one, answers what ANSWERING yields for what it is sent; it
+        ends the call when ANSWERING returns, whatever is still being sent."""
+        self.duplexes[method] = answering
 
     def called(self, method: str) -> list[bytes]:
         return [request for name, request, _ in self.calls if name == method]
@@ -106,6 +115,14 @@ def serving() -> Iterator[tuple[Fake, str]]:
     class Handler(grpc.GenericRpcHandler):
         def service(self, details: grpc.HandlerCallDetails) -> grpc.RpcMethodHandler[Any, Any] | None:
             method = details.method.lstrip("/")
+            if method in fake.duplexes:
+                answering = fake.duplexes[method]
+
+                def both(requests: Iterator[bytes], context: grpc.ServicerContext) -> Iterator[bytes]:
+                    for answer in answering(requests, context):
+                        yield answer.SerializeToString()
+
+                return grpc.stream_stream_rpc_method_handler(both)
             if method in STREAMING:
                 return grpc.unary_stream_rpc_method_handler(fake.stream(method))
             return grpc.unary_unary_rpc_method_handler(fake.unary(method))
