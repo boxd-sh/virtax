@@ -2579,6 +2579,7 @@ async fn reconcile_ingress(
         );
         let restarts = write_ingress_configs(&node.ssh, files).await?;
         run_node_installer(&node.ssh, "ingress", base_url, version, &restarts, None).await?;
+        wait_for_ingress(node).await?;
 
         let claims = runs_release(&node.ssh, "ingress", version).await;
         let joined = session.join_ingress(&node.name, &node.at, claims).await?;
@@ -2611,6 +2612,7 @@ async fn reconcile_ingress(
         );
         let restarts = write_ingress_configs(&node.ssh, files).await?;
         run_node_installer(&node.ssh, "ingress", base_url, version, &restarts, None).await?;
+        wait_for_ingress(node).await?;
     }
 
     for name in &plan.ingress_to_remove {
@@ -2622,6 +2624,28 @@ async fn reconcile_ingress(
         }
     }
 
+    Ok(())
+}
+
+/// Waits until an ingress node its install started listens where the cluster
+/// reaches it, by the ingress's own program, so that a node whose program
+/// does not run is never said to have joined.
+async fn wait_for_ingress(node: &crate::spec::IngressNode) -> Result<()> {
+    let listens = node
+        .listen
+        .map_or_else(|| node.at.clone(), |listen| listen.to_string());
+    let port = virtax_cluster::ports::REPLICA;
+    ssh::run(
+        &node.ssh,
+        &listens_command(&listens, port, 120, Some("virtax-ingress")),
+    )
+    .await
+    .with_context(|| {
+        format!(
+            "ingress '{}' did not listen on {listens}:{port}: its program does not run (journalctl -u virtax-ingress on its host says why)",
+            node.name
+        )
+    })?;
     Ok(())
 }
 
@@ -2946,14 +2970,36 @@ async fn probe_ingress(
 }
 
 async fn wait_for_tcp(target: &str, host: &str, port: u16, node_name: &str) -> Result<()> {
-    let cmd = format!(
-        "sh -eu -c 'host=$1; port=$2; for _ in $(seq 1 120); do out=$(ss -ltn); if printf \"%s\\n\" \"$out\" | grep -qE \"(^|[[:space:]])(\\[?$host\\]?|\\*|0\\.0\\.0\\.0|\\[::\\]):$port([[:space:]]|$)\"; then exit 0; fi; sleep 0.5; done; echo \"timed out waiting for $host:$port\" >&2; exit 1' _ {} {port}",
-        shell_quote(host),
-    );
+    let cmd = listens_command(host, port, 120, None);
     ssh::run(target, &cmd)
         .await
         .with_context(|| format!("node '{node_name}' did not listen on {host}:{port}"))?;
     Ok(())
+}
+
+/// The host's own look, every half second `tries` times, for a listener on
+/// `host` and `port` (or on every address), and, when `program` names one,
+/// that program's own: it ends 0 once there is one.
+pub(crate) fn listens_command(host: &str, port: u16, tries: u32, program: Option<&str>) -> String {
+    const LOOK: &str = r#"host=$1; port=$2; tries=$3; program=$4
+at="(^|[[:space:]])(\[?$host\]?|\*|0\.0\.0\.0|\[::\]):$port([[:space:]]|$)"
+for _ in $(seq 1 "$tries"); do
+    if [ -z "$program" ]; then
+        if ss -ltn | grep -qE "$at"; then exit 0; fi
+    elif sudo -n ss -ltnp | grep -E "$at" | grep -qF "((\"$program\","; then
+        exit 0
+    fi
+    sleep 0.5
+done
+echo "timed out waiting for $host:$port" >&2
+exit 1
+"#;
+    format!(
+        "sh -eu -c {} _ {} {port} {tries} {}",
+        shell_quote(LOOK),
+        shell_quote(host),
+        shell_quote(program.unwrap_or("")),
+    )
 }
 
 /// What the dry run says of each pool volume that is a bucket: its name and prefix, never its key.
