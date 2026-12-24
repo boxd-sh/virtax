@@ -33,7 +33,7 @@ pub(crate) fn checked_without_package(running: &str) -> (bool, String) {
         .arg("-c")
         .arg(format!(
             "uname() {{ echo {running}; }}\n{}",
-            kernel_check("r2", false, false)
+            kernel_check("r2", false, false, false)
         ))
         .output()
         .expect("sh runs");

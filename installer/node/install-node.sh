@@ -1187,13 +1187,14 @@ module_buildable_rpm() {
 # each as driver, configuration symbol and what the worker does with it: the device its machines' gateway is on, the
 # tunnel between the workers, a machine's tap and the kernel's side of its network card, nftables with the nat chain
 # and masquerade of the machines' way out, and, with $2 set (an endpoint in a fabric), the tunnel to the fabric and the
-# boundary's look at where a packet came from. A driver is had when the kernel is built with it, or, as a module or not
+# boundary's look at where a packet came from in a table of nftables' inet family, and with $3 set (a single node's
+# host) the veth between the host and its ingress node. A driver is had when the kernel is built with it, or, as a module or not
 # at all, when modinfo finds a module of that name for this kernel (one DKMS built included); a module the kernel is
 # built to load whose file is not here is not had. The BPF programs of the worker's network, and the links of tc they
 # are attached by, are the kernel's own or not at all. With no configuration to read, module_buildable refuses the
 # host already, and nothing is said here. POSIX sh, as module_buildable.
 worker_drivers() {
-    running=$1 fabric=${2:-}
+    running=$1 fabric=${2:-} single=${3:-}
     config=/lib/modules/$running/build/include/config/auto.conf
     [ -f "$config" ] || config=/boot/config-$running
     [ -f "$config" ] || return 0
@@ -1220,7 +1221,9 @@ vhost_net:VHOST_NET:the kernel's side of a machine's network card
 nf_tables:NF_TABLES:the machines' way out
 nft_chain_nat:NFT_NAT:the machines' way out
 nft_masq:NFT_MASQ:the machines' way out
-$([ -z "$fabric" ] || printf '%s\n' "vxlan:VXLAN:the tunnel to the fabric" "nft_fib_inet:NFT_FIB_INET:the fabric's boundary")
+-:NF_TABLES_IPV4:the machines' way out, a table of nftables' ip family
+$([ -z "$fabric" ] || printf '%s\n' "vxlan:VXLAN:the tunnel to the fabric" "nft_fib_inet:NFT_FIB_INET:the fabric's boundary" "-:NF_TABLES_INET:the fabric's boundary, a table of nftables' inet family")
+$([ -z "$single" ] || printf '%s\n' "veth:VETH:the single node's way between the host and its ingress node")
 -:BPF_SYSCALL:the BPF programs of the worker's network
 -:NET_XGRESS:tc's links (tcx) the worker's programs are attached by
 DRIVERS
