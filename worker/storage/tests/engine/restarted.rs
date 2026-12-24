@@ -207,3 +207,45 @@ fn a_disk_opened_for_the_first_time_here_opens_at_the_record_s_live_layer() {
     drop(disk);
     let _ = second.stop();
 }
+
+/// The operator's way out for a disk that two captures, accepted while its
+/// storage server was away on a build before this one, left with a layer in
+/// the middle that no storage server made, once the copy of the layer it was
+/// writing is gone too: `virtax-control empty` records that layer whole and
+/// empty, the worker leaves a layer whole with nothing in the pool out of the
+/// chain it answers, and what is left opens with everything that was pushed.
+#[test]
+fn a_disk_whose_unmade_layer_was_recorded_empty_opens_with_all_that_was_pushed() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(SIZE);
+    let first = place.worker("worker-0");
+    let disk = first.warm(&volume).expect("warm");
+    scribble(&mut model, &disk, 91, 200);
+    disk.flush().expect("a flush");
+    settle(&first);
+    drop(disk);
+    let _ = first.stop();
+    std::fs::remove_dir_all(place.dir.path().join("worker-0/layers/v-0"))
+        .expect("the copy of the layer it was writing is gone");
+    // Two captures accepted meanwhile froze v-0 and v-1 in the record; v-1,
+    // never made, was then recorded empty, so the chain the worker answers
+    // with leaves it out.
+    place
+        .record
+        .put("v", SIZE, &["v-0"], Some("v-2"), Some("worker-0"));
+    let again = place.worker("worker-0");
+    let disk = again
+        .warm(&volume)
+        .expect("the disk opens once its unmade layer is recorded empty");
+    assert_eq!(again.live_of(&volume), Some(LayerName::from("v-2")));
+    model.check(&disk);
+    scribble(&mut model, &disk, 92, 50);
+    disk.flush().expect("a flush");
+    model.check(&disk);
+    drop(disk);
+    let _ = again.stop();
+}
