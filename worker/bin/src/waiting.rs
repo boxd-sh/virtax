@@ -9,6 +9,9 @@ use crate::names::MachineId;
 pub enum Source {
     /// The worker cannot make the machine as the state wants it.
     Worker,
+    /// The machine's vmm ended as the machine started, before it ran: it is
+    /// started again later.
+    Ended,
     /// A capture of the machine asked for has not gone through on this
     /// worker yet: it is tried again on a later pass.
     Capture,
