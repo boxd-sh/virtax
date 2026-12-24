@@ -333,19 +333,31 @@ impl Shared {
         }
     }
 
+    /// How many times room came back so far: read before an ask, so room
+    /// that comes back while it is refused is not missed.
+    pub(super) fn room_back_count(&self) -> u64 {
+        self.room_back.load(Ordering::Acquire)
+    }
+
     /// Notes `layer`, whose ask for room for a waiting write was refused, to
-    /// be woken when room comes back.
-    pub(super) fn wait_for_room_back(&self, layer: &Arc<super::layer::Layer>) {
-        let mut waiting = self
-            .waiting_for_room
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        waiting.retain(|known| known.strong_count() > 0);
-        if !waiting
-            .iter()
-            .any(|known| std::ptr::eq(known.as_ptr(), Arc::as_ptr(layer)))
+    /// be woken when room comes back; woken now if room came back since
+    /// `back` was read, before the ask.
+    pub(super) fn wait_for_room_back(&self, layer: &Arc<super::layer::Layer>, back: u64) {
         {
-            waiting.push(Arc::downgrade(layer));
+            let mut waiting = self
+                .waiting_for_room
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            waiting.retain(|known| known.strong_count() > 0);
+            if !waiting
+                .iter()
+                .any(|known| std::ptr::eq(known.as_ptr(), Arc::as_ptr(layer)))
+            {
+                waiting.push(Arc::downgrade(layer));
+            }
+        }
+        if self.room_back_count() != back {
+            layer.room_back();
         }
     }
 

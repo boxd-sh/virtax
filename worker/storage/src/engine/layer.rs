@@ -4512,8 +4512,8 @@ fn room_for_waiting(shared: &Shared, layer: &Arc<Layer>) {
             .room_last_asked
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
+        let back = shared.room_back_count();
         let Ok(segment) = shared.segment(any.clone()) else {
-            shared.wait_for_room_back(layer);
             let mut asked = layer
                 .room_asked
                 .lock()
@@ -4530,6 +4530,9 @@ fn room_for_waiting(shared: &Shared, layer: &Arc<Layer>) {
                     std::thread::current().id()
                 )
             });
+            // After the backoff is set, so room that comes back from now on
+            // resets it.
+            shared.wait_for_room_back(layer, back);
             return;
         };
         layer.trace(|| {
