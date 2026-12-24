@@ -46,10 +46,24 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     ) -> anyhow::Result<bool> {
         // Brought back by the cluster: its switch is settled, and a move asked
         // since is a move of its own, which nothing of this one calls off.
+        // The mark is cleared whenever the machine stops being a copy paused
+        // here (a stop, its giving up, a new move begun), so a move it marks
+        // has not begun its switch; and only a machine the record has on
+        // this worker is taken back by it: one the record has elsewhere is
+        // the still copy of a later switch, and goes the way below.
         if super::lock(&self.shared.brought_back).remove(id) {
-            self.take_back(id, wanted).await?;
-            tracing::info!(%id, "a machine brought back is taken back: its disks and packets are here again, and a move asked since goes on");
-            return Ok(true);
+            let node = self.node();
+            let here = self
+                .parts
+                .cluster
+                .placed_where(id)
+                .is_some_and(|(on, _)| on.as_ref() == Some(&node));
+            if here {
+                self.take_back(id, wanted).await?;
+                tracing::info!(%id, "a machine brought back is taken back: its disks and packets are here again, and a move asked since goes on");
+                return Ok(true);
+            }
+            tracing::info!(%id, "a machine marked brought back is not on this worker in the record: the mark is stale, and its switch is settled as any cut short");
         }
         let (stayed, placement) = self
             .parts
