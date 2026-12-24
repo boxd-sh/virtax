@@ -2905,4 +2905,69 @@ mod tests {
             "another worker's share"
         );
     }
+
+    /// The storage server reads a volume through every layer of its chain
+    /// but a frozen one that is whole and has nothing in the pool: such a
+    /// layer holds nothing, and a storage server opens a frozen layer only
+    /// from the pool. A frozen layer not whole yet, or whole with something
+    /// in the pool, and the live layer are all named, in their order.
+    #[test]
+    fn a_volume_is_read_without_its_frozen_layers_that_are_whole_with_nothing_in_the_pool() {
+        let mut state = State::new(64 << 20, Vec::new());
+        let placed = Placed {
+            on: PoolVolumeName::from("p0"),
+            at: 0,
+            by: NodeName::from("worker-0"),
+        };
+        for (name, whole, segments) in [
+            ("v.empty", true, Vec::new()),
+            ("v.full", true, vec![placed.clone()]),
+            ("v.unsealed", false, Vec::new()),
+            ("v.unsealed-full", false, vec![placed]),
+        ] {
+            state.layers.insert(
+                LayerName::from(name),
+                Layer {
+                    is: LayerIs::Frozen { whole },
+                    segments,
+                },
+            );
+        }
+        state.layers.insert(
+            LayerName::from("v.live"),
+            Layer {
+                is: LayerIs::Live { pushed: 0 },
+                segments: Vec::new(),
+            },
+        );
+        state.volumes.insert(
+            VolumeName::from("v"),
+            Volume {
+                size: 64 << 20,
+                frozen: ["v.empty", "v.full", "v.unsealed", "v.unsealed-full"]
+                    .map(LayerName::from)
+                    .to_vec(),
+                live: Some(LayerName::from("v.live")),
+                open: None,
+                held: None,
+                left: None,
+            },
+        );
+        let (read, _) = state.volume(&VolumeName::from("v")).unwrap();
+        let chain: Vec<(&str, wire::layer::Is)> = read
+            .chain
+            .iter()
+            .map(|layer| (layer.layer.as_str(), layer.is()))
+            .collect();
+        assert_eq!(
+            chain,
+            [
+                ("v.full", wire::layer::Is::Frozen),
+                ("v.unsealed", wire::layer::Is::Frozen),
+                ("v.unsealed-full", wire::layer::Is::Frozen),
+                ("v.live", wire::layer::Is::Live),
+            ],
+            "only the whole frozen layer with nothing in the pool is left out"
+        );
+    }
 }
