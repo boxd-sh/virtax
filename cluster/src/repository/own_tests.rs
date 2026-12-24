@@ -78,6 +78,7 @@ fn agreed() -> State {
         ]),
         vec![
             proto::Volume {
+                captures: Vec::new(),
                 name: String::from("d1"),
                 size: 1 << 30,
                 chain: chain(&[("l0", Is::Frozen), ("l1", Is::Live)]),
@@ -86,6 +87,7 @@ fn agreed() -> State {
                 left: None,
             },
             proto::Volume {
+                captures: Vec::new(),
                 name: String::from("c1"),
                 size: 1 << 30,
                 chain: chain(&[("l0", Is::Frozen), ("c1-live", Is::Live)]),

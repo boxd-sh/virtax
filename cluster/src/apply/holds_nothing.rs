@@ -78,12 +78,36 @@ fn taken_out(state: &mut State, layers: &BTreeSet<String>) {
     }
     for volume in &volumes {
         state.update::<Volumes, _>(volume, |volume| {
+            noted_as_left(volume, &layers);
             volume
                 .chain
                 .retain(|known| known.is() != Is::Frozen || !layers.contains(&known.layer));
         });
     }
     settle_points(state);
+}
+
+/// Notes on every capture `volume` waits for which of its frozen layers
+/// leave it among `layers`, each with the frozen layer under it that stays.
+fn noted_as_left(volume: &mut proto::Volume, layers: &BTreeSet<&String>) {
+    if volume.captures.is_empty() {
+        return;
+    }
+    let mut under = String::new();
+    let mut left = Vec::new();
+    for known in volume.chain.iter().filter(|known| known.is() == Is::Frozen) {
+        if layers.contains(&known.layer) {
+            left.push(proto::LeftLayer {
+                layer: known.layer.clone(),
+                under: under.clone(),
+            });
+        } else {
+            under.clone_from(&known.layer);
+        }
+    }
+    for capture in &mut volume.captures {
+        capture.left.extend(left.iter().cloned());
+    }
 }
 
 #[cfg(test)]

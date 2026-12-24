@@ -47,6 +47,7 @@ fn with(
             segments,
         ),
         vec![proto::Volume {
+            captures: Vec::new(),
             name: String::from("d"),
             size: 1 << 30,
             chain: chain
@@ -214,6 +215,7 @@ fn a_frozen_layer_being_sealed_by_the_writer_of_a_volume_sharing_it_is_not_refus
     assert!(
         state
             .put::<crate::state::Volumes>(proto::Volume {
+                captures: Vec::new(),
                 name: String::from("source"),
                 size: 1 << 30,
                 chain: vec![chain_layer("l0", Is::Frozen), chain_layer("l1", Is::Live)],
