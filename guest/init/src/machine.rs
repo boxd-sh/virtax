@@ -1549,6 +1549,54 @@ for turn in itertools.count():
         assert!(!root.path().join("file").is_dir());
     }
 
+    /// A place that cannot be written, a file system mounted read-only: the
+    /// working directory cannot be made there, and that is said.
+    #[test]
+    #[ignore = "run inside a mount namespace of its own by a_working_directory_on_a_read_only_place_is_said_in_a_namespace_of_its_own"]
+    fn inside_a_working_directory_on_a_read_only_place_is_said() {
+        let root = tempfile::tempdir().unwrap();
+        nix::mount::mount(
+            Some("tmpfs"),
+            root.path(),
+            Some("tmpfs"),
+            nix::mount::MsFlags::MS_RDONLY,
+            None::<&str>,
+        )
+        .expect("a read-only tmpfs is mounted");
+        let said = working_directory_in(root.path(), Path::new("/var/lib/etcd"))
+            .expect_err("nothing can be made on a read-only place")
+            .to_string();
+        assert!(
+            said.starts_with("cannot make the working directory /var/lib/etcd: ")
+                && said.contains("Read-only file system"),
+            "{said}"
+        );
+        assert!(!root.path().join("var").exists());
+    }
+
+    #[test]
+    fn a_working_directory_on_a_read_only_place_is_said_in_a_namespace_of_its_own() {
+        let mut child = std::process::Command::new("unshare")
+            .args(["--map-root-user", "--mount"])
+            .arg(std::env::current_exe().expect("the test's own program"))
+            .args([
+                "--exact",
+                "machine::writing::inside_a_working_directory_on_a_read_only_place_is_said",
+                "--ignored",
+            ])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("unshare runs");
+        let mut said = String::new();
+        std::io::Read::read_to_string(
+            child.stdout.as_mut().expect("the child's output"),
+            &mut said,
+        )
+        .expect("the child's output is read");
+        let _ = child.wait();
+        assert!(said.contains("test result: ok. 1 passed"), "{said}");
+    }
+
     fn me() -> User {
         let this = std::fs::metadata("/proc/self").unwrap();
         User {
