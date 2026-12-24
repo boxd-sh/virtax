@@ -611,12 +611,18 @@ impl i::inside_server::Inside for Fake {
             return Err(Status::invalid_argument("start first"));
         };
         let mut heard = Vec::new();
+        let mut messages = Vec::new();
         while let Some(message) = said.message().await? {
             if let Some(i::call_request::Request::Chunk(chunk)) = message.request {
+                messages.push(chunk.bytes.len().to_string());
                 heard.extend(chunk.bytes);
             }
         }
-        let answer = format!("{} {} heard {}", start.service, start.method, text(&heard));
+        let answer = if start.service == "try-count" {
+            format!("{} messages: {}", messages.len(), messages.join(" "))
+        } else {
+            format!("{} {} heard {}", start.service, start.method, text(&heard))
+        };
         Ok(Response::new(Box::pin(tokio_stream::iter([Ok(
             i::Chunk {
                 bytes: answer.into_bytes(),
@@ -1685,6 +1691,74 @@ async fn call_sends_what_it_reads_before_it_waits_for_an_answer() {
     assert_eq!(
         text(&output.stdout),
         "try-echo /virtax.echo.Echo/Say heard said"
+    );
+}
+
+/// vx machine call with its input given in parts, the next after a pause, and its input closed after the last.
+async fn call_with(api: Ipv4Addr, parts: &[Vec<u8>], pause: std::time::Duration) -> Output {
+    let mut child = Command::new(CLI)
+        .args([
+            "machine",
+            "call",
+            "mch_1",
+            "try-count",
+            "/virtax.count.Count/Count",
+        ])
+        .env("VIRTAX_API", api.to_string())
+        .env("VIRTAX_API_KEY", "secret")
+        .env("HOME", home("home"))
+        .env("LOCALAPPDATA", home("home"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("vx to start");
+    let mut stdin = child.stdin.take().expect("vx's standard input");
+    for part in parts {
+        stdin.write_all(part).await.expect("vx to read its input");
+        stdin.flush().await.expect("the part to be written");
+        tokio::time::sleep(pause).await;
+    }
+    drop(stdin);
+    child.wait_with_output().await.expect("vx to end")
+}
+
+/// All of standard input, read until it ends, is the call's one message.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_sends_all_of_its_input_as_one_message() {
+    let api = serve(48).await;
+    let quiet = std::time::Duration::ZERO;
+    let output = call_with(api, &[], quiet).await;
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(text(&output.stdout), "1 messages: 0");
+
+    let whole = vec![b'a'; 200 * 1024];
+    let output = call_with(api, std::slice::from_ref(&whole), quiet).await;
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(text(&output.stdout), "1 messages: 204800");
+
+    let parts: Vec<Vec<u8>> = whole.chunks(20 * 1024).map(<[u8]>::to_vec).collect();
+    let output = call_with(api, &parts, std::time::Duration::from_millis(50)).await;
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(text(&output.stdout), "1 messages: 204800");
+}
+
+/// A message is at most 4 MiB: more is refused in words, and none of it is sent as a part.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_s_message_over_the_most_one_may_be_is_refused_whole() {
+    let api = serve(74).await;
+    let output = call_with(
+        api,
+        &[vec![b'a'; 5 * 1024 * 1024]],
+        std::time::Duration::ZERO,
+    )
+    .await;
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty(), "{}", text(&output.stdout));
+    assert!(
+        text(&output.stderr).contains("too large"),
+        "{}",
+        text(&output.stderr)
     );
 }
 

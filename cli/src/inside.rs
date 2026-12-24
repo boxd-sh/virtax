@@ -484,6 +484,14 @@ impl Tunnel {
 }
 
 #[derive(Args)]
+#[command(
+    long_about = "Call an operation of a guest service the machine has\n\n\
+                  All of standard input, read until it ends, is the operation's one request message: an empty input \
+                  is one empty message. A message may be at most 4 MiB. An operation that takes a stream of messages \
+                  cannot be called from the command line.\n\n\
+                  Each message of the answer is written to standard output as its bytes, one after the other; with \
+                  --json, each is a line of its own."
+)]
 pub struct Call {
     #[arg(help = "the machine", add = completion::thing(Thing::Machine))]
     pub machine: String,
@@ -508,17 +516,23 @@ impl Call {
                 method: self.method,
             })),
         };
-        let (sender, receiver) = mpsc::channel(16);
-        sender.send(start).await.map_err(|_| lost())?;
         let mut interrupt = Interrupt::listen()?;
-        let mut keys = stdin();
-        tokio::spawn(async move {
-            while let Some(bytes) = keys.recv().await {
-                if sender.send(said(bytes)).await.is_err() {
-                    return;
-                }
-            }
+        // A thread of its own, which vx does not wait for when it is interrupted while a terminal is still being read.
+        let (read, whole) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let mut whole = Vec::new();
+            let _ = read.send(std::io::stdin().read_to_end(&mut whole).map(|_| whole));
         });
+        let message = tokio::select! {
+            read = whole => read
+                .map_err(|_| Failure::unavailable("standard input could not be read"))?
+                .map_err(|error| Failure::unavailable(format!("standard input could not be read whole: {error}")))?,
+            _ = interrupt.recv() => return Ok(INTERRUPTED),
+        };
+        let (sender, receiver) = mpsc::channel(2);
+        sender.send(start).await.map_err(|_| lost())?;
+        sender.send(said(message)).await.map_err(|_| lost())?;
+        drop(sender);
         let mut answers = cx
             .control()
             .await?
