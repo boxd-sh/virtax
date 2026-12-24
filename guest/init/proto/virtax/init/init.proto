@@ -252,6 +252,9 @@ message End {
     // The signal that ended it, by its name without SIG, such as KILL.
     string signal = 3;
   }
+  // Whether the machine goes off after this end, as it does unless its
+  // command is started again.
+  bool goes_off = 4;
 }
 
 message StopRequest {

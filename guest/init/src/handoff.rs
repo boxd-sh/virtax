@@ -40,6 +40,9 @@ pub struct Handoff {
     /// The highest end a worker has asked past, so heard.
     #[prost(uint64, tag = "15")]
     pub heard: u64,
+    /// Whether the machine goes off after the last end.
+    #[prost(bool, tag = "16")]
+    pub last_end_goes_off: bool,
 }
 
 /// What init knows of a disk it mounted (disks::Mark), by its path.
@@ -134,6 +137,7 @@ mod tests {
             asked: true,
             unanswered_counted: true,
             heard: 2,
+            last_end_goes_off: true,
         };
         let bytes = handoff.encode_to_vec();
         assert_eq!(Handoff::decode(bytes.as_slice()).unwrap(), handoff);
@@ -176,6 +180,7 @@ mod tests {
             ),
             (0, None, false, false, 0)
         );
+        assert!(!read.last_end_goes_off);
         let after = Handoff {
             dropped: true,
             runs: 2,
@@ -185,6 +190,7 @@ mod tests {
             asked: true,
             unanswered_counted: true,
             heard: 1,
+            last_end_goes_off: true,
             ..Handoff::default()
         };
         assert_eq!(

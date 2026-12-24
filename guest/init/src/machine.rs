@@ -265,8 +265,9 @@ const ASKING: Duration = Duration::from_secs(60);
 
 /// What a worker hears of the command's ends (initService.ended).
 struct Told {
-    /// The last end, by its number since the machine was started.
-    last: watch::Sender<Option<(u64, Ending)>>,
+    /// The last end, by its number since the machine was started, and
+    /// whether the machine goes off after it.
+    last: watch::Sender<Option<(u64, Ending, bool)>>,
     /// The highest end a worker has asked past, so heard.
     heard: watch::Sender<u64>,
     /// How many asks wait now, and when one was last made or answered.
@@ -275,7 +276,7 @@ struct Told {
 }
 
 impl Told {
-    fn new(last: Option<(u64, Ending)>, heard: u64, asked: bool) -> Self {
+    fn new(last: Option<(u64, Ending, bool)>, heard: u64, asked: bool) -> Self {
         Self {
             heard: watch::channel(heard).0,
             last: watch::channel(last).0,
@@ -284,18 +285,19 @@ impl Told {
         }
     }
 
-    /// Counts an end of the command: its number.
-    fn record(&self, ending: Ending) -> u64 {
+    /// Counts an end of the command, after which the machine goes off or
+    /// not: its number.
+    fn record(&self, ending: Ending, goes_off: bool) -> u64 {
         let mut number = 0;
         self.last.send_modify(|last| {
-            number = last.map_or(0, |(number, _)| number) + 1;
-            *last = Some((number, ending));
+            number = last.map_or(0, |(number, _, _)| number) + 1;
+            *last = Some((number, ending, goes_off));
         });
         number
     }
 
     fn number(&self) -> u64 {
-        self.last.borrow().map_or(0, |(number, _)| number)
+        self.last.borrow().map_or(0, |(number, _, _)| number)
     }
 
     /// Whether a worker asks: an ask waits now, or one was made or answered
@@ -352,7 +354,7 @@ impl Told {
         // is told the last end at once.
         let waited = tokio::time::timeout(
             ENDED_WAIT,
-            last.wait_for(|last| last.is_some_and(|(number, _)| number != after)),
+            last.wait_for(|last| last.is_some_and(|(number, _, _)| number != after)),
         )
         .await
         .ok()
@@ -361,7 +363,7 @@ impl Told {
         self.asking.fetch_sub(1, Ordering::AcqRel);
         self.touched();
         virtax_init_proto::init::EndedAnswer {
-            end: waited.map(|(number, ending)| end(number, ending)),
+            end: waited.map(|(number, ending, goes_off)| end(number, ending, goes_off)),
         }
     }
 }
@@ -372,10 +374,11 @@ fn made_from_another(begun: Option<&BeginRequest>, request: &BeginRequest) -> bo
     begun.is_some_and(|begun| begun.machine != request.machine)
 }
 
-fn end(number: u64, ending: Ending) -> virtax_init_proto::init::End {
+fn end(number: u64, ending: Ending, goes_off: bool) -> virtax_init_proto::init::End {
     use virtax_init_proto::init::end::How;
     virtax_init_proto::init::End {
         number,
+        goes_off,
         how: Some(match ending {
             Ending::Code(code) => How::Code(code),
             Ending::Signal(signal) => {
@@ -418,6 +421,22 @@ pub struct Machine {
     children: Arc<Children>,
     ends: watch::Sender<u32>,
     waiting: Arc<Waiting>,
+}
+
+/// Whether the machine goes off after `ending`: unless init starts the
+/// command again (whenItEnds restart, or restart on failure after one that
+/// failed) or the command asked the machine to restart; and always while it
+/// is stopping.
+fn goes_off(state: &State, ending: Ending) -> bool {
+    if state.stopping {
+        return true;
+    }
+    match (ending.asked(), policy(state)) {
+        (Some(off), _) => off == disks::Off::PowerOff,
+        (None, WhenItEnds::Restart) => false,
+        (None, WhenItEnds::RestartOnFailure) => !ending.failed(),
+        (None, WhenItEnds::Stop) => true,
+    }
 }
 
 fn policy(state: &State) -> WhenItEnds {
@@ -742,7 +761,7 @@ impl Machine {
         let last = handoff
             .last_end
             .filter(|_| handoff.ends > 0)
-            .map(|status| (handoff.ends, Ending::of(status)));
+            .map(|status| (handoff.ends, Ending::of(status), handoff.last_end_goes_off));
         let machine = Arc::new(Self {
             told: Told::new(last, handoff.heard, handoff.asked),
             state: Mutex::new(State {
@@ -871,7 +890,16 @@ impl Machine {
             unanswered: state.unanswered.map(Ending::status),
             services: self.services.hand_off(ended),
             ends: self.told.number(),
-            last_end: self.told.last.borrow().map(|(_, ending)| ending.status()),
+            last_end: self
+                .told
+                .last
+                .borrow()
+                .map(|(_, ending, _)| ending.status()),
+            last_end_goes_off: self
+                .told
+                .last
+                .borrow()
+                .is_some_and(|(_, _, goes_off)| goes_off),
             asked: self.told.asked(),
             unanswered_counted: true,
             heard: *self.told.heard.borrow(),
@@ -1131,7 +1159,8 @@ impl Machine {
             }
             state.runs += 1;
             state.unanswered = Some(Ending::Code(127));
-            self.told.record(Ending::Code(127));
+            self.told
+                .record(Ending::Code(127), goes_off(&state, Ending::Code(127)));
         }
         let machine = Arc::clone(self);
         tokio::spawn(async move {
@@ -1273,20 +1302,20 @@ impl Machine {
     }
 
     async fn ended(self: &Arc<Self>, ending: Ending, counting: Counting) {
-        let number = match counting {
-            Counting::New => Some(self.told.record(ending)),
-            Counting::Counted => Some(self.told.number()),
-            Counting::Unknown => None,
-        };
-        let policy = {
+        let (policy, number) = {
             let mut state = self.state();
+            let number = match counting {
+                Counting::New => Some(self.told.record(ending, goes_off(&state, ending))),
+                Counting::Counted => Some(self.told.number()),
+                Counting::Unknown => None,
+            };
             state.command = None;
             let policy = policy(&state);
             let policy = (!state.stopping).then_some(policy);
             if policy.is_some() {
                 state.unanswered = Some(ending);
             }
-            policy
+            (policy, number)
         };
         self.ends.send_modify(|ends| *ends += 1);
         tracing::info!(?ending, "the command ended");
@@ -1319,7 +1348,9 @@ impl Machine {
                         return;
                     }
                 }
-                if let Some(number) = number {
+                // Only an end after which the machine goes off is held for:
+                // the worker reports that one alone.
+                if let (Some(number), disks::Off::PowerOff) = (number, off) {
                     self.hold(number).await;
                 }
                 tracing::info!(?off, "the machine goes off");

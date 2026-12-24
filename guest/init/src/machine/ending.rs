@@ -260,7 +260,11 @@ fn said_not_taken(machine: &Machine) -> bool {
 }
 
 fn last_end(machine: &Machine) -> Option<(u64, Ending)> {
-    *machine.told.last.borrow()
+    machine
+        .told
+        .last
+        .borrow()
+        .map(|(number, ending, _)| (number, ending))
 }
 
 /// A command that cannot be started has ended with code 127, the first end;
@@ -347,13 +351,14 @@ async fn the_ends_go_to_the_next_library(policy: WhenItEnds) {
     let machine = Machine::resume(Handoff {
         ends: 2,
         last_end: Some(Ending::Code(5).status()),
+        last_end_goes_off: true,
         heard: 2,
         asked: true,
         ..Handoff::default()
     });
     let answer = machine.told.answer(0).await;
     let end = answer.end.expect("the last end at once");
-    assert_eq!(end.number, 2);
+    assert_eq!((end.number, end.goes_off), (2, true));
     let handed = machine.hand_off().await;
     assert_eq!(
         (
@@ -365,6 +370,7 @@ async fn the_ends_go_to_the_next_library(policy: WhenItEnds) {
         ),
         (2, Some(Ending::Code(5).status()), 2, true, true)
     );
+    assert!(handed.last_end_goes_off);
     for (counted, number) in [(true, 3), (false, 4)] {
         let machine = Machine::resume(Handoff {
             begun: Some(begun(policy)),
@@ -385,6 +391,41 @@ async fn the_ends_go_to_the_next_library(policy: WhenItEnds) {
     }
 }
 
+/// A command started again when it ends: each end is counted and answered,
+/// with goesOff false, and nothing waits on it though a worker asks.
+async fn a_restarting_command_s_ends_are_answered_and_not_held(policy: WhenItEnds) {
+    let machine = Machine::booted(Handoff {
+        begun: Some(begun(policy)),
+        asked: true,
+        ..Handoff::default()
+    });
+    let mut ends = machine.ends.subscribe();
+    let started = Instant::now();
+    within("begin's first run", async {
+        let _serial = machine.serial.lock().await;
+        machine.run().await;
+    })
+    .await;
+    tries(&machine, &mut ends, 3).await;
+    assert!(
+        started.elapsed() < HOLD,
+        "the tries are not held: {:?}",
+        started.elapsed()
+    );
+    let answer = machine.told.answer(0).await;
+    let end = answer.end.expect("an end is answered");
+    assert!(end.number >= 3, "every end is counted: {}", end.number);
+    assert!(!end.goes_off, "the machine goes on");
+    assert!(!said_not_taken(&machine));
+    stops(&machine).await;
+}
+
+alone!(
+    a_restarting_command_s_ends_are_counted_and_answered_and_not_held,
+    inside_a_restarting_command_s_ends_are_answered_and_not_held,
+    a_restarting_command_s_ends_are_answered_and_not_held,
+    WhenItEnds::Restart
+);
 alone!(
     a_command_that_cannot_start_ends_with_127_and_a_machine_nobody_asks_is_not_held,
     inside_cannot_start_ends_with_127_and_nobody_asks,
