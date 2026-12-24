@@ -4202,8 +4202,12 @@ fn capture(state: &mut State, change: proto::CaptureMachine) -> Applied {
 }
 
 /// Forgets what the volumes of `point`'s machine's disks note of its
-/// capture: the point is removed, or failed before its word came.
+/// capture: the point is removed, or failed before its word came. Nothing
+/// below the tenth rules, which note no capture.
 fn forget_captures(state: &mut State, point: &model::Point) {
+    if !crate::rules::tenth(state) {
+        return;
+    }
     let disks: HashSet<&str> = point.disks.iter().map(|disk| disk.disk.as_str()).collect();
     for block in blocks(point.shape.as_ref()) {
         if volume(state, &block.disk).is_some_and(|volume| {
@@ -5137,7 +5141,9 @@ fn fail_points(state: &mut State) {
         }
     }
     for (id, why) in failed {
-        if let Some(point) = state.table::<Points>().get(&id).cloned() {
+        if crate::rules::tenth(state)
+            && let Some(point) = state.table::<Points>().get(&id).cloned()
+        {
             forget_captures(state, &point);
         }
         fail_frozen(state, &id, &why);
