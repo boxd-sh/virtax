@@ -1225,6 +1225,16 @@ fn a_session_waiting_for_the_writes_before_it_ends_when_it_is_ended() {
     serving.join().unwrap().unwrap();
 }
 
+/// What a disk below says of a write it gave up unwritten.
+#[derive(Debug)]
+struct GaveUp;
+
+impl std::fmt::Display for GaveUp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("given up unwritten")
+    }
+}
+
 /// A disk whose writes wait as the engine's wait for room in the pool: on
 /// and on, until the session they were asked in has ended.
 #[derive(Default)]
@@ -1234,36 +1244,40 @@ struct WaitsForRoom {
 }
 
 impl Block for WaitsForRoom {
-    type Error = std::io::Error;
+    type Error = GaveUp;
 
     fn size(&self) -> u64 {
         1 << 30
     }
 
-    fn read(&self, _: u64, into: &mut [u8]) -> std::io::Result<()> {
+    fn read(&self, _: u64, into: &mut [u8]) -> Result<(), GaveUp> {
         into.fill(0);
         Ok(())
     }
 
-    fn write(&self, _: u64, _: &[u8]) -> std::io::Result<()> {
+    fn write(&self, _: u64, _: &[u8]) -> Result<(), GaveUp> {
         self.started.fetch_add(1, Ordering::SeqCst);
         while !crate::engine::serving::ended() {
             std::thread::sleep(Duration::from_millis(5));
         }
         self.given_up.fetch_add(1, Ordering::SeqCst);
-        Err(std::io::Error::other("the session ended"))
+        Err(GaveUp)
     }
 
-    fn write_zeroes(&self, _: u64, _: u64) -> std::io::Result<()> {
+    fn write_zeroes(&self, _: u64, _: u64) -> Result<(), GaveUp> {
         Ok(())
     }
 
-    fn discard(&self, _: u64, _: u64) -> std::io::Result<()> {
+    fn discard(&self, _: u64, _: u64) -> Result<(), GaveUp> {
         Ok(())
     }
 
-    fn flush(&self) -> std::io::Result<()> {
+    fn flush(&self) -> Result<(), GaveUp> {
         Ok(())
+    }
+
+    fn given_up(_: &GaveUp) -> bool {
+        true
     }
 }
 
@@ -1421,18 +1435,18 @@ struct GivenUpOnce {
 }
 
 impl Block for GivenUpOnce {
-    type Error = std::io::Error;
+    type Error = GaveUp;
 
     fn size(&self) -> u64 {
         1 << 30
     }
 
-    fn read(&self, _: u64, into: &mut [u8]) -> std::io::Result<()> {
+    fn read(&self, _: u64, into: &mut [u8]) -> Result<(), GaveUp> {
         into.fill(0);
         Ok(())
     }
 
-    fn write(&self, _: u64, _: &[u8]) -> std::io::Result<()> {
+    fn write(&self, _: u64, _: &[u8]) -> Result<(), GaveUp> {
         if self.calls.fetch_add(1, Ordering::SeqCst) > 0 {
             self.said.lock().unwrap().push("taken again begins");
             std::thread::sleep(Duration::from_millis(50));
@@ -1444,19 +1458,23 @@ impl Block for GivenUpOnce {
         }
         std::thread::sleep(Duration::from_millis(300));
         self.said.lock().unwrap().push("given up");
-        Err(std::io::Error::other("the session ended"))
+        Err(GaveUp)
     }
 
-    fn write_zeroes(&self, _: u64, _: u64) -> std::io::Result<()> {
+    fn write_zeroes(&self, _: u64, _: u64) -> Result<(), GaveUp> {
         Ok(())
     }
 
-    fn discard(&self, _: u64, _: u64) -> std::io::Result<()> {
+    fn discard(&self, _: u64, _: u64) -> Result<(), GaveUp> {
         Ok(())
     }
 
-    fn flush(&self) -> std::io::Result<()> {
+    fn flush(&self) -> Result<(), GaveUp> {
         Ok(())
+    }
+
+    fn given_up(_: &GaveUp) -> bool {
+        true
     }
 }
 
@@ -1514,4 +1532,172 @@ fn a_write_given_up_at_its_session_s_end_is_taken_again_by_the_next_and_written_
         ["given up", "taken again begins", "written"],
         "the write taken again begins only once the one given up is done with the disk"
     );
+}
+
+/// The vmm, alive, stops the queue to hold its machine still (a move, a
+/// capture, a hibernation) while a write waits for room, its region keeping
+/// what is in flight: the stop is answered at once, the write is given up
+/// unwritten and the guest is told nothing of it, though its memory is still
+/// mapped; whatever serves the disk next takes it up again and writes it
+/// once.
+#[test]
+fn a_queue_stopped_to_hold_its_machine_gives_up_a_write_waiting_for_room_and_the_next_writes_it_once()
+ {
+    let block = Arc::new(GivenUpOnce::default());
+    let file = memfd_named(c"virtax-held-still");
+    let landing = Arc::new(super::Landing::default());
+    let mut region = None;
+    let first = tracked_ring(
+        block.clone(),
+        &file,
+        Arc::new(super::Mapped::of_volume(Arc::clone(&landing))),
+        &mut region,
+        0,
+    );
+    std::thread::sleep(ROOM);
+    first.change(0, OUT, 8);
+    first.submit(1);
+    while block.calls.load(Ordering::SeqCst) == 0 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    let Ring {
+        frontend,
+        serving,
+        memory,
+        ..
+    } = first;
+    let (based, base) = channel();
+    let stopping = std::thread::spawn(move || {
+        let _ = based.send(frontend.get_vring_base(0).unwrap());
+        frontend
+    });
+    let base = base
+        .recv_timeout(Duration::from_secs(3))
+        .expect("the stop is answered though a write waited for room");
+    assert_eq!(base, 1, "the base counts the write as taken");
+    assert_eq!(
+        memory.read_obj::<u16>(GuestAddress(USED + 2)).unwrap(),
+        0,
+        "the guest is told nothing of the write"
+    );
+    assert_eq!(
+        memory
+            .read_obj::<u8>(GuestAddress(BUFFERS + 0x1fff))
+            .unwrap(),
+        0xff,
+        "its status is not written, though the memory is mapped"
+    );
+    assert_eq!(*block.said.lock().unwrap(), ["given up"]);
+    drop(stopping.join().unwrap());
+    serving.join().unwrap().unwrap();
+    let second = tracked_ring(
+        block.clone(),
+        &file,
+        Arc::new(super::Mapped::of_volume(Arc::clone(&landing))),
+        &mut region,
+        u16::try_from(base).unwrap(),
+    );
+    second.until_answered(1, Duration::from_secs(5));
+    std::thread::sleep(ROOM);
+    assert_eq!(second.answered(), 1, "the write is answered once");
+    assert_eq!(second.status(0), 0, "and answered done");
+    assert_eq!(
+        *block.said.lock().unwrap(),
+        ["given up", "taken again begins", "written"]
+    );
+}
+
+/// A disk whose writes wait as the engine's wait for room, until room comes
+/// (`open`) or what they were asked for ends.
+#[derive(Default)]
+struct RoomComes {
+    started: AtomicUsize,
+    open: std::sync::atomic::AtomicBool,
+    given_up: AtomicUsize,
+}
+
+impl Block for RoomComes {
+    type Error = GaveUp;
+
+    fn size(&self) -> u64 {
+        1 << 30
+    }
+
+    fn read(&self, _: u64, into: &mut [u8]) -> Result<(), GaveUp> {
+        into.fill(0);
+        Ok(())
+    }
+
+    fn write(&self, _: u64, _: &[u8]) -> Result<(), GaveUp> {
+        self.started.fetch_add(1, Ordering::SeqCst);
+        loop {
+            if self.open.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            if crate::engine::serving::ended() {
+                self.given_up.fetch_add(1, Ordering::SeqCst);
+                return Err(GaveUp);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn write_zeroes(&self, _: u64, _: u64) -> Result<(), GaveUp> {
+        Ok(())
+    }
+
+    fn discard(&self, _: u64, _: u64) -> Result<(), GaveUp> {
+        Ok(())
+    }
+
+    fn flush(&self) -> Result<(), GaveUp> {
+        Ok(())
+    }
+
+    fn given_up(_: &GaveUp) -> bool {
+        true
+    }
+}
+
+/// Without the vmm's region nothing would take a given up write up again:
+/// a queue stopped by a vmm that is alive waits for a write waiting for
+/// room, as it always has, and answers it done once room comes.
+#[test]
+fn a_queue_stopped_without_the_vmm_s_region_waits_for_a_write_waiting_for_room() {
+    let block = Arc::new(RoomComes::default());
+    let ring = ring(block.clone(), watcher());
+    std::thread::sleep(ROOM);
+    ring.change(0, OUT, 8);
+    ring.submit(1);
+    while block.started.load(Ordering::SeqCst) == 0 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let Ring {
+        frontend,
+        serving,
+        memory,
+        ..
+    } = ring;
+    let (based, base) = channel();
+    let stopping = std::thread::spawn(move || {
+        let _ = based.send(frontend.get_vring_base(0).unwrap());
+        frontend
+    });
+    assert!(
+        base.recv_timeout(Duration::from_millis(500)).is_err(),
+        "the stop waits for the write"
+    );
+    block.open.store(true, Ordering::SeqCst);
+    assert_eq!(base.recv_timeout(Duration::from_secs(3)).unwrap(), 1);
+    assert_eq!(block.given_up.load(Ordering::SeqCst), 0);
+    assert_eq!(memory.read_obj::<u16>(GuestAddress(USED + 2)).unwrap(), 1);
+    assert_eq!(
+        memory
+            .read_obj::<u8>(GuestAddress(BUFFERS + 0x1fff))
+            .unwrap(),
+        0
+    );
+    drop(stopping.join().unwrap());
+    serving.join().unwrap().unwrap();
 }

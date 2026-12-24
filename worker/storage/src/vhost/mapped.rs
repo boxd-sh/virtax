@@ -21,9 +21,6 @@ pub struct Mapped {
     /// request reads it as it is replaced, nor after.
     reading: RwLock<()>,
     rings: std::sync::atomic::AtomicUsize,
-    /// Set once the memory is let go: the session has ended, and a write of
-    /// it that waits in the disk waits no more (see `engine::serving`).
-    ended: Arc<std::sync::atomic::AtomicBool>,
     /// The volume's writes copied and not yet given back by its disk, by
     /// this session and the ones before it.
     landing: Arc<Landing>,
@@ -151,9 +148,9 @@ impl Mapped {
         })
     }
 
-    /// What tells a request's thread that its session has ended.
-    pub(super) fn ended(&self) -> Arc<std::sync::atomic::AtomicBool> {
-        Arc::clone(&self.ended)
+    /// Whether the memory is let go: the session has ended.
+    pub(super) fn gone(&self) -> bool {
+        locked(&self.held).gone
     }
 
     pub(super) fn while_mapped<T>(&self, read: impl FnOnce() -> T) -> Option<T> {
@@ -176,7 +173,6 @@ impl Mapped {
             held.gone = true;
             held.memory.clone()
         };
-        self.ended.store(true, std::sync::atomic::Ordering::Release);
         if let Some(memory) = memory {
             replace(&memory);
         }

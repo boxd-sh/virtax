@@ -37,6 +37,10 @@ struct Shared<B> {
     /// with.
     tracked: Option<Tracked>,
     counter: AtomicU64,
+    /// Set as the queue stops when what it has in flight is kept for what
+    /// serves the disk next (the vmm's region) or the session has ended: a
+    /// write of it still waiting in the disk is given up unwritten.
+    giving_up: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// A ring's start with the vmm's region: its part of it, the heads it marks
@@ -170,10 +174,10 @@ impl<B: Block> Shared<B> {
         let shared = self.clone();
         self.serving.workers.run(move || {
             let serving = &shared.serving;
-            // A write that waits in the disk once the session has ended
-            // (its memory let go) waits no more: it is not written, and not
-            // answered below, so it stays in flight for a next session.
-            let _serving = crate::engine::serving::Serving::begin(serving.mapped.ended());
+            // A write that waits in the disk as the queue stops waits no
+            // more: it is not written, and not answered, so it stays in
+            // flight for whatever serves the disk next.
+            let serving_for = crate::engine::serving::Serving::begin(Arc::clone(&shared.giving_up));
             let answer = request::handle(
                 serving.memory.as_ref(),
                 serving.mapped.as_ref(),
@@ -184,7 +188,11 @@ impl<B: Block> Shared<B> {
             );
             #[cfg(feature = "testing")]
             super::ending::reached(super::ending::Point::Written);
-            shared.answer(head, answer.written);
+            drop(serving_for);
+            match answer.given_up {
+                true => shared.settle_one(),
+                false => shared.answer(head, answer.written),
+            }
             if let Some(done) = done {
                 done();
             }
@@ -303,6 +311,10 @@ impl<B: Block> Waiting for Held<B> {
 pub struct Running {
     stop: EventFd,
     thread: JoinHandle<u16>,
+    giving_up: Arc<std::sync::atomic::AtomicBool>,
+    /// Whether the vmm's region keeps what the queue has in flight.
+    tracked: bool,
+    mapped: Arc<super::Mapped>,
 }
 
 impl Running {
@@ -323,6 +335,9 @@ impl Running {
             }) => (Some(tracked), again, counter),
             None => (None, Vec::new(), 1),
         };
+        let giving_up = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tracked_by_region = tracked.is_some();
+        let mapped = Arc::clone(&serving.mapped);
         let shared = Arc::new(Shared {
             index,
             serving,
@@ -332,6 +347,7 @@ impl Running {
             settled: Condvar::new(),
             tracked,
             counter: AtomicU64::new(counter),
+            giving_up: Arc::clone(&giving_up),
         });
         let stopping = stop.try_clone()?;
         let thread = std::thread::Builder::new()
@@ -340,10 +356,24 @@ impl Running {
                 shared.take_again(&again);
                 run(&shared, &kick, &stopping)
             })?;
-        Ok(Self { stop, thread })
+        Ok(Self {
+            stop,
+            thread,
+            giving_up,
+            tracked: tracked_by_region,
+            mapped,
+        })
     }
 
+    /// Stops the queue once every request taken is done with. A write still
+    /// waiting in the disk for room is given up unwritten and unanswered,
+    /// left in flight, when what serves the disk next takes it up again (the
+    /// vmm's region keeps it) or no one can be answered (the session has
+    /// ended); else the stop waits for it.
     pub fn stop(self) -> u16 {
+        if self.tracked || self.mapped.gone() {
+            self.giving_up.store(true, Ordering::Release);
+        }
         if let Err(error) = self.stop.write(1) {
             tracing::error!(%error, "cannot stop a queue");
         }

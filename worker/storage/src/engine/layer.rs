@@ -180,6 +180,9 @@ struct Queued {
     writes: Vec<Owned>,
     outcome: Mutex<Option<Outcome>>,
     ready: Condvar,
+    /// What says the session the writes were asked for has ended (see
+    /// `serving`): the batch they are appended in waits for room no more.
+    ended: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 enum Owned {
@@ -1579,9 +1582,9 @@ impl Layer {
     pub fn append(&self, writes: &[Write<'_>]) -> Result<(), AppendError> {
         loop {
             match self.append_once(writes) {
-                // Appended with a write whose session ended, and not
-                // appended with it: a write whose own session goes on is
-                // appended again.
+                // Batched with a write whose session ended, and so not
+                // appended: a write whose own session goes on is appended
+                // again.
                 Err(AppendError::Ended) if !super::serving::ended() => {}
                 appended => return appended,
             }
@@ -1613,6 +1616,7 @@ impl Layer {
                     writes: writes.iter().map(Owned::of).collect(),
                     outcome: Mutex::new(None),
                     ready: Condvar::new(),
+                    ended: super::serving::current(),
                 });
                 self.queued
                     .lock()
@@ -1710,7 +1714,14 @@ impl Layer {
         for queued in &drained {
             all.extend(queued.writes.iter().map(Owned::write));
         }
-        let (mut log, saw_short, ended) = self.wait_for_room(log, &all);
+        // The batch waits for room no more once the session of any write in
+        // it has ended: each write whose own session goes on is appended
+        // again (see `append`).
+        let ends: Vec<_> = super::serving::current()
+            .into_iter()
+            .chain(drained.iter().filter_map(|queued| queued.ended.clone()))
+            .collect();
+        let (mut log, saw_short, ended) = self.wait_for_room(log, &all, &ends);
         // A write that waited for the bound and then for room waited since
         // the first.
         drop(stamp);
@@ -1992,12 +2003,13 @@ impl Layer {
     /// the layer gives some back. The wait is said as the bound's is (the
     /// volume is waiting), and in the log every ROOM_SAID_EVERY. Also answers
     /// whether the layer saw the pool short when the write went on, and
-    /// whether it waits no more because the session it was asked in ended
-    /// (see `serving`): then it is not appended.
+    /// whether it waits no more because the session of one of its writes
+    /// ended (any of `ends`, see `serving`): then none is appended.
     fn wait_for_room<'g>(
         &self,
         mut log: MutexGuard<'g, Log>,
         writes: &[Write<'_>],
+        ends: &[Arc<std::sync::atomic::AtomicBool>],
     ) -> (MutexGuard<'g, Log>, bool, bool) {
         let mut since: Option<(Instant, Instant)> = None;
         // Counted among the writes that wait from its first look on, and no
@@ -2011,7 +2023,10 @@ impl Layer {
             let Some(through) = through else {
                 break;
             };
-            if super::serving::ended() {
+            if ends
+                .iter()
+                .any(|ended| ended.load(std::sync::atomic::Ordering::Acquire))
+            {
                 ended = true;
                 break;
             }

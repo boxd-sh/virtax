@@ -40,6 +40,8 @@ enum Status {
     Done = 0,
     Failed = 1,
     Unsupported = 2,
+    /// Given up unwritten as its queue stopped: never said to the guest.
+    GivenUp = 0xff,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -127,6 +129,9 @@ mod once_tests;
 
 pub struct Answer {
     pub written: u32,
+    /// The request was given up unwritten (see `engine::serving`): it is not
+    /// answered, and stays in flight.
+    pub given_up: bool,
 }
 
 /// Whether a request may wait for room, and whether it is a flush.
@@ -195,7 +200,10 @@ pub fn handle<B: Block>(
         }
     }
     let Some(status_at) = writable.len().checked_sub(1) else {
-        return Answer { written: 0 };
+        return Answer {
+            written: 0,
+            given_up: false,
+        };
     };
     let (data_in, status) = writable.split_at(status_at);
     let (_, data_out) = readable.split_at(HEADER);
@@ -216,13 +224,23 @@ pub fn handle<B: Block>(
     };
     let code = match outcome {
         Ok(()) => Status::Done,
+        Err(Status::GivenUp) => {
+            return Answer {
+                written: 0,
+                given_up: true,
+            };
+        }
         Err(status) => status,
     };
     if status.scatter(memory, &[code as u8]).is_err() {
-        return Answer { written: 0 };
+        return Answer {
+            written: 0,
+            given_up: false,
+        };
     }
     Answer {
         written: u32::try_from(written + 1).unwrap_or(u32::MAX),
+        given_up: false,
     }
 }
 
@@ -249,6 +267,14 @@ fn place<B: Block>(disk: &B, sector: u64, len: u64) -> Result<u64, Status> {
 fn failed(error: &impl std::fmt::Display) -> Status {
     tracing::warn!(%error, "a block request failed");
     Status::Failed
+}
+
+/// As [`failed`], but a change given up unwritten is not a failure.
+fn changed_not<B: Block>(error: &B::Error) -> Status {
+    match B::given_up(error) {
+        true => Status::GivenUp,
+        false => failed(error),
+    }
 }
 
 /// What a request asks of the disk: its kind, its sector, and the runs of
@@ -332,7 +358,9 @@ fn write<B: Block>(
         .copy_for_disk(|| data.gather(memory, &mut buffer))
         .ok_or(Status::Failed)?;
     copied?;
-    let written = disk.write(at, &buffer).map_err(|error| failed(&error));
+    let written = disk
+        .write(at, &buffer)
+        .map_err(|error| changed_not::<B>(&error));
     drop(landed);
     written
 }
@@ -365,7 +393,7 @@ fn ranges<B: Block>(
             _ if flags & !UNMAP != 0 => return Err(Status::Unsupported),
             _ => disk.write_zeroes(at, size),
         }
-        .map_err(|error| failed(&error))?;
+        .map_err(|error| changed_not::<B>(&error))?;
     }
     Ok(())
 }
