@@ -1973,9 +1973,24 @@ async fn a_layer_whose_forget_is_refused_as_in_use_is_told_whole_again() {
     worker.order(ordered::Order::Forget(virtax_storage::OrderForget {
         layers: vec![frozen.clone()],
     }));
-    let told::Told::Failed(failed) = worker.told().await else {
-        panic!("a layer of a volume served here is refused");
-    };
+    // Frozen with nothing written, the layer is told to hold nothing too,
+    // right after its whole (rules 10): that tell may come before the
+    // Forget's answer, and nothing else may.
+    let failed = tokio::time::timeout(PATIENCE, async {
+        loop {
+            match worker.told().await {
+                told::Told::Failed(failed) => return failed,
+                told::Told::Empty(empty) => assert_eq!(
+                    empty.layers,
+                    vec![String::from("disk-u-live")],
+                    "only the frozen layer holds nothing"
+                ),
+                other => panic!("a layer of a volume served here is refused, not: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("the Forget is answered");
     assert!(failed.why.contains("served here"), "{}", failed.why);
     let _ = worker.local().await;
     drop(worker);
