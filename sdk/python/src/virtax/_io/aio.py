@@ -7,6 +7,7 @@ awaits out; these few things cannot be made so, and virtax._io.blocking has each
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import socket
 import ssl
 import time
@@ -170,6 +171,14 @@ def sent_to_itself(call: object) -> bool:
     )
 
 
+def _put_last(into: asyncio.Queue[object], item: object) -> None:
+    """Puts the reader's last item without waiting: when nobody reads, the oldest is let go to make room for it."""
+    if into.full():
+        with contextlib.suppress(asyncio.QueueEmpty):
+            into.get_nowait()
+    into.put_nowait(item)
+
+
 class Duplex(Generic[Request, Answer]):
     """A call that is sent a stream and answers one.
 
@@ -261,12 +270,13 @@ class Duplex(Generic[Request, Answer]):
                     return
                 await into.put(item)
         except asyncio.CancelledError:
-            if self._closing:
+            # grpc.aio says a call a failed write ended as cancelled, and leaves the call done; a cancellation of this
+            # task (by cancel, or the loop's at its end) leaves it not done, and goes on.
+            if self._closing or not self._call.done():
                 raise
-            # grpc.aio says a call a failed write ended as cancelled here, not this task: its end, read as a failure.
-            await into.put(_ENDED)
+            _put_last(into, _ENDED)
         except BaseException as error:
-            await into.put(error)
+            _put_last(into, error)
 
     def cancel(self) -> None:
         self._closing = True

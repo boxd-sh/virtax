@@ -249,3 +249,56 @@ def test_a_grpcio_without_the_failure_a_refused_send_raises_is_sent_to_through_p
 
     asyncio.run(run())
     test_asyncio_what_is_said_to_a_command_that_is_over_is_let_fall()
+
+
+def _many(count: int) -> object:
+    """An Exec that writes COUNT lines and exits, reading only its start."""
+
+    def answering(requests: Iterator[bytes], context: grpc.ServicerContext) -> Iterator[inside_pb2.Written]:
+        next(requests)
+        for _ in range(count):
+            yield inside_pb2.Written(output=b"line\n")
+        yield inside_pb2.Written(exited=inside_pb2.Exited(code=0))
+
+    return answering
+
+
+def test_through_public_names_a_program_that_leaves_a_call_unread_ends_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    from virtax._io import aio
+
+    monkeypatch.setattr(aio, "sent_to_itself", lambda call: False)
+
+    with serving() as (fake, at):
+        fake.both_ways(EXEC, _many(500))  # type: ignore[arg-type]
+
+        async def main() -> None:
+            client = virtax.AsyncClient(at)
+            command = await client.inside.exec("mch_1", ["yes"])
+            await command.__anext__()
+            await asyncio.sleep(0.3)
+
+        ended = threading.Event()
+
+        def run() -> None:
+            asyncio.run(main())
+            ended.set()
+
+        threading.Thread(target=run, daemon=True).start()
+        assert ended.wait(1 + 0.3), "asyncio.run did not return once the program ended"
+
+
+def test_the_readers_last_item_is_put_without_waiting_when_nobody_reads() -> None:
+    from virtax._io import aio
+
+    async def run() -> None:
+        into: asyncio.Queue[object] = asyncio.Queue(2)
+        into.put_nowait("first")
+        into.put_nowait("second")
+        aio._put_last(into, "last")
+        assert [into.get_nowait(), into.get_nowait()] == ["second", "last"]
+        aio._put_last(into, "alone")
+        assert into.get_nowait() == "alone"
+
+    asyncio.run(run())
