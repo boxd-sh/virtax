@@ -3852,8 +3852,15 @@ fn remove_layer_dir(layer: &Layer) -> Result<(), EngineError> {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        // A thread left running is said by `Shared::join`, by name.
-        let _ = self.stop();
+        // After a stop, what it left is joined if it has ended and never
+        // waited for again: that stop's wait was the one it is owed. A
+        // thread left running is said by `Shared::join`, by name.
+        let within = if self.shared.is_stopped() {
+            Duration::ZERO
+        } else {
+            STOP_WAITS_MOST
+        };
+        let _ = self.stop_within(within);
     }
 }
 

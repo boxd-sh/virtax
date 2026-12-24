@@ -64,6 +64,9 @@ pub struct Shared {
     pub pieces: Pieces,
     stopped: AtomicBool,
     threads: Mutex<Vec<JoinHandle<()>>>,
+    /// Held by a stop for as long as it waits for the threads: a second
+    /// stop at once waits its turn, and finds what the first left.
+    joining: Mutex<()>,
     whole: Mutex<std::collections::BTreeSet<super::cluster::LayerName>>,
     /// Frozen disk layers said to hold nothing while this program runs.
     empty_said: Mutex<std::collections::BTreeSet<super::cluster::LayerName>>,
@@ -123,6 +126,7 @@ impl Shared {
             pieces,
             stopped: AtomicBool::new(false),
             threads: Mutex::new(Vec::new()),
+            joining: Mutex::new(()),
             whole: Mutex::new(std::collections::BTreeSet::new()),
             empty_said: Mutex::new(std::collections::BTreeSet::new()),
             cleaning_held: AtomicBool::new(false),
@@ -200,6 +204,10 @@ impl Shared {
     /// ended: none is left writing to the pool.
     #[must_use = "a thread left running may still write to the pool"]
     pub fn join(&self, within: Duration) -> bool {
+        let _joining = self
+            .joining
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let threads = self
             .threads
             .lock()
@@ -211,6 +219,9 @@ impl Shared {
         // returns.
         let current = thread::current().id();
         let mut left = Vec::new();
+        // What is not joined now stays to be joined by a later stop, which
+        // never says it ended while it works on.
+        let mut unjoined = Vec::new();
         for thread in threads {
             if thread.thread().id() == current {
                 continue;
@@ -220,11 +231,15 @@ impl Shared {
             }
             if !thread.is_finished() {
                 left.push(thread.thread().name().unwrap_or("unnamed").to_owned());
+                unjoined.push(thread);
                 continue;
             }
             if thread.join().is_err() {
                 tracing::error!("an engine thread panicked");
             }
+        }
+        if let Ok(mut threads) = self.threads.lock() {
+            threads.extend(unjoined);
         }
         if !left.is_empty() {
             tracing::warn!(
