@@ -11023,3 +11023,51 @@ fn a_second_stop_at_once_says_no_thread_ended_while_the_first_waits_for_one() {
     gated.fail();
     assert!(engine.stop(), "the push ended once the pool answered");
 }
+
+/// A bench, by hand: writes that never wait for room, 8 threads of 4 KiB
+/// writes for 5 s at a pool with room, appended together as they meet a
+/// held log. Says the writes a second and how many met the log held.
+#[test]
+#[ignore = "a bench, run by hand"]
+fn small_writes_that_meet_at_the_log_and_never_wait_for_room() {
+    const THREADS: u64 = 8;
+    const EACH: usize = 4 << 10;
+    let place = Place::new(256 * 4 * MIB, 4 * MIB, 2 * MIB);
+    place
+        .record
+        .put("v", 64 * MIB, &[], Some("v-0"), Some("worker-0"));
+    let source = place.worker("worker-0");
+    let disk = source.warm(&VolumeName::from("v")).expect("warm");
+    let started = Instant::now();
+    let writes: u64 = thread::scope(|scope| {
+        let all: Vec<_> = (0..THREADS)
+            .map(|index| {
+                let disk = &disk;
+                scope.spawn(move || {
+                    let data = vec![index as u8 + 1; EACH];
+                    let mut seed = index + 1;
+                    let mut done = 0u64;
+                    while started.elapsed() < Duration::from_secs(5) {
+                        seed = seed
+                            .wrapping_mul(6364136223846793005)
+                            .wrapping_add(1442695040888963407);
+                        let at = (seed >> 20) % (64 * MIB / EACH as u64) * EACH as u64;
+                        disk.write(at, &data).expect("a write");
+                        done += 1;
+                    }
+                    done
+                })
+            })
+            .collect();
+        all.into_iter()
+            .map(|one| one.join().expect("a writer"))
+            .sum()
+    });
+    let took = started.elapsed().as_secs_f64();
+    eprintln!(
+        "BENCH small writes, {THREADS} threads of {EACH} B: {:.0} writes/s, {:.1} MB/s",
+        writes as f64 / took,
+        writes as f64 * EACH as f64 / took / 1e6
+    );
+    let _ = source.stop();
+}
