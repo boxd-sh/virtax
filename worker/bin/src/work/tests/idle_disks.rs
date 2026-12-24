@@ -318,15 +318,25 @@ async fn at_the_tenth_rules_a_storage_server_of_an_older_build_freezes_as_before
         data + 3,
         "an older server freezes the idle disk at each capture"
     );
-    let newest = &bench.local.state().points[&PointId::from("p-old-2")];
-    for disk in &newest.disks {
+    let newest = bench.local.state().points[&PointId::from("p-old-2")].clone();
+    let taken = newest.taken.expect("the newest point is taken");
+    assert_eq!(taken.disks.len(), 2, "the newest point has both disks");
+    for disk in &taken.disks {
         let source = format!("m-old.{}", disk.name);
+        let named = chain(&bench, disk.volume.0.as_str());
         assert_eq!(
-            chain(&bench, disk.volume.0.as_str()),
+            named,
             chain(&bench, &source),
             "the newest point's disk {} names its disk's chain, the layer just frozen at its top",
             disk.name
         );
+        if disk.name.0 == "data" {
+            assert_eq!(
+                named.len(),
+                data + 3,
+                "the point's data disk ends at the layer the older server froze last"
+            );
+        }
     }
     bench.here.lock().unwrap().freezes_whatever = false;
     for round in 3..6 {

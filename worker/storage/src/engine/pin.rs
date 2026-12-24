@@ -253,7 +253,7 @@ impl Engine {
 
     /// The pinned layer `name`, open here: whole in the pool, read from the
     /// places the worker answers for it.
-    fn open_pinned(&self, name: &LayerName) -> Result<Arc<Layer>, String> {
+    pub(super) fn open_pinned(&self, name: &LayerName) -> Result<Arc<Layer>, String> {
         let segments = match self.shared.cluster.disk_layer(name) {
             Ok(segments) => segments,
             Err(Asking::No(no)) => return Err(no.to_string()),
