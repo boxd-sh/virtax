@@ -1832,3 +1832,216 @@ fn the_bench_s_view_forwards_every_method_of_the_cluster() {
         "the bench's view does not forward {missing:?}"
     );
 }
+
+/// The slots of `holds`, a disk's slots as read, that hold an older write
+/// than the last one each was given up to write `through`: (slot, the write
+/// it was given last, the write it holds).
+fn older_than(holds: &[u64], through: u64) -> Vec<(u64, u64, u64)> {
+    holds
+        .iter()
+        .zip(0u64..)
+        .filter(|(_, slot)| *slot <= through)
+        .filter_map(|(held, slot)| {
+            let last = slot + (through - slot) / guest::SLOTS * guest::SLOTS;
+            (*held < last).then_some((slot, last, *held))
+        })
+        .collect()
+}
+
+impl Bench {
+    /// Asks a capture of `machine`, on its boot disk, as point `point`.
+    async fn capture(&self, machine: &str, point: &str) {
+        self.propose(cluster::change::Change::CaptureMachine(
+            cluster::CaptureMachine {
+                machine: machine.into(),
+                point: point.into(),
+                made: None,
+                described: None,
+                disks: vec![cluster::CapturedDisk {
+                    name: String::from("boot"),
+                    disk: format!("{point}-boot"),
+                    live: format!("{point}-after"),
+                }],
+            },
+        ))
+        .await;
+    }
+
+    /// Waits until `point` is ready.
+    async fn until_ready(&self, point: &str) {
+        let ready = tokio::time::timeout(PATIENCE, async {
+            while !self
+                .agreed()
+                .table::<virtax_cluster::state::Points>()
+                .get(&String::from(point))
+                .is_some_and(|found| found.ready)
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        if ready.is_err() {
+            self.fail(&format!("{point} is not ready in time"));
+        }
+    }
+
+    /// What each slot of `point`'s boot disk holds: read through a disk
+    /// copied from it, booted by a machine of its own on worker-0.
+    async fn point_holds(&self, point: &str) -> Vec<u64> {
+        let copy = format!("{point}-copy");
+        self.propose(cluster::change::Change::CopyDisk(cluster::CopyDisk {
+            id: copy.clone(),
+            disk: format!("{point}-boot"),
+            live: format!("{copy}-live"),
+            ..Default::default()
+        }))
+        .await;
+        let machine = format!("mch-{copy}");
+        self.propose(cluster::change::Change::CreateMachine(
+            cluster::CreateMachine {
+                id: machine.clone(),
+                made: None,
+                start: Some(model::Start {
+                    from: Some(model::start::From::Efi(model::FromEfi {
+                        architecture: None,
+                        disk: copy.clone(),
+                        size: Some(model::Size {
+                            cpus: 1,
+                            memory: 64 << 20,
+                            most: None,
+                        }),
+                    })),
+                }),
+                described: None,
+                devices: Vec::new(),
+                on: "worker-0".into(),
+            },
+        ))
+        .await;
+        self.until_on(&machine, "worker-0", model::Phase::Running)
+            .await;
+        let side = self.serves()[0].clone();
+        let runtime = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || {
+            let _entered = runtime.enter();
+            let number = attach(&runtime, &side, &copy);
+            let socket = virtax_storage::vhost_socket(&side.blocks, &copy.as_str().into());
+            let mut guest = Guest::new();
+            let session = guest.connect(&socket);
+            let holds = guest.holds(&session);
+            guest.disconnect(session);
+            detach(&runtime, &side, &copy, number);
+            holds
+        })
+        .await
+        .expect("the copy is read")
+    }
+}
+
+/// A point's disks are frozen only while its machine is held still for it:
+/// a capture refused at its hold (as the host's module refuses a freeze of a
+/// region with as many layers as a region may have) and tried again leaves
+/// the disk as the guest writes it between the tries, though the state names
+/// its next live layer since the ask, and the point's disk holds what the
+/// disk held when its machine was held still for the try that went through.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_capture_tried_again_has_its_disk_frozen_only_while_its_machine_is_held_still() {
+    let bench = Bench::up(15, None).await;
+    let (machine, disk) = ("mch-r", "dsk-mch-r");
+    bench.machine(machine, "worker-0").await;
+    let writing = Writing::start(machine, disk, &bench.serves());
+    bench.ok("the first writes", writing.until_written(LEG / 4).await);
+    let refusing = &bench.sides[0].memories.refusing_freezes;
+    refusing.store(true, std::sync::atomic::Ordering::SeqCst);
+    bench.capture(machine, "pnt-r").await;
+    let refused = tokio::time::timeout(PATIENCE, async {
+        while crate::waiting::reason(&MachineId::from(machine), crate::waiting::Source::Capture)
+            .is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    if refused.is_err() {
+        bench.fail("the capture is not said refused");
+    }
+    bench.ok(
+        "the writes between the tries",
+        writing.until_written(LEG / 4).await,
+    );
+    let through = writing.answered() - u64::from(guest::DEPTH) - 1;
+    refusing.store(false, std::sync::atomic::Ordering::SeqCst);
+    bench.until_ready("pnt-r").await;
+    let holds = bench.point_holds("pnt-r").await;
+    let older = older_than(&holds, through);
+    let _ = writing.end();
+    if !older.is_empty() {
+        bench.fail(&format!(
+            "{} slots of the point's disk hold less than the disk held when its machine was held still, through write {through} (slot, written, held): {:?}",
+            older.len(),
+            &older[..older.len().min(10)]
+        ));
+    }
+    bench.down().await;
+}
+
+/// A point's disks are frozen only while its machine is held still for it:
+/// a machine asked to move in the same pass as a capture of it is captured
+/// where it runs, held still for the point, before it moves, and no move's
+/// freeze ends the point's disk first: the worker it moves to never takes
+/// the point.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_moved_while_a_capture_waits_is_held_still_for_the_point_where_it_runs_first() {
+    let bench = Bench::up(16, None).await;
+    let (machine, disk) = ("mch-m", "dsk-mch-m");
+    bench.machine(machine, "worker-0").await;
+    let writing = Writing::start(machine, disk, &bench.serves());
+    bench.ok("the first writes", writing.until_written(LEG / 4).await);
+    let held = bench.sides[0].hold.arm();
+    if tokio::time::timeout(PATIENCE, held.reached.cancelled())
+        .await
+        .is_err()
+    {
+        bench.fail("no pass of worker-0 took its state");
+    }
+    bench.capture(machine, "pnt-m").await;
+    if let Err(why) = bench.move_to(machine, "worker-1").await {
+        bench.fail(&format!("the move is refused: {why}"));
+    }
+    let through = writing.answered() - u64::from(guest::DEPTH) - 1;
+    held.released.cancel();
+    bench.ok(
+        "the writes after the asks",
+        writing.until_written(LEG / 4).await,
+    );
+    bench.until_ready("pnt-m").await;
+    bench
+        .until_on(machine, "worker-1", model::Phase::Running)
+        .await;
+    let taken_by: Vec<String> = bench
+        .journal
+        .shown()
+        .into_iter()
+        .filter(|shown| shown.contains("Taken(") && shown.contains("\"pnt-m\""))
+        .collect();
+    if !taken_by
+        .iter()
+        .all(|shown| shown.contains("by: \"worker-0\""))
+        || taken_by.is_empty()
+    {
+        bench.fail(&format!(
+            "the point is taken where its machine ran when it was asked, before the move: {taken_by:?}"
+        ));
+    }
+    let holds = bench.point_holds("pnt-m").await;
+    let older = older_than(&holds, through);
+    let _ = writing.end();
+    if !older.is_empty() {
+        bench.fail(&format!(
+            "{} slots of the point's disk hold less than the disk held when its machine was held still, through write {through} (slot, written, held): {:?}",
+            older.len(),
+            &older[..older.len().min(10)]
+        ));
+    }
+    bench.down().await;
+}

@@ -22,7 +22,7 @@ const MEMORY: usize = 1 << 20;
 /// Room in the ring for every request at once: three descriptors each.
 const SIZE: u16 = 64;
 /// How many writes the guest keeps in flight.
-const DEPTH: u16 = 16;
+pub(super) const DEPTH: u16 = 16;
 const TABLE: u64 = 0x0;
 const AVAILABLE: u64 = 0x1000;
 const USED: u64 = 0x2000;
@@ -320,6 +320,18 @@ impl Guest {
             }
         }
         wrong
+    }
+
+    /// The write each slot holds, by its first eight bytes, nothing else in
+    /// flight: 0 for a slot never written, as for write 0.
+    pub(super) fn holds(&mut self, session: &Session) -> Vec<u64> {
+        self.drain(session);
+        (0..SLOTS)
+            .map(|slot| {
+                let block = self.read(session, slot);
+                u64::from_le_bytes(block[..8].try_into().expect("eight bytes"))
+            })
+            .collect()
     }
 
     /// Reads what the used ring has answered since it last looked.
