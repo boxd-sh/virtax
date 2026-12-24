@@ -189,6 +189,8 @@ impl Alone {
             slowed: None,
             stalls: 0,
             fresh: 0,
+            why_ended: None,
+            ended: None,
         }
     }
 

@@ -5324,3 +5324,85 @@ fn a_push_failing_for_the_pools_error_keeps_its_backoff_as_room_comes_back() {
     drop(disk);
     let _ = source.stop_within(Duration::from_secs(1));
 }
+
+/// What `writer` writes the `turn`th time in `round`: each sector says so.
+fn turn_of(round: u64, writer: u64, turn: u64, len: usize) -> Vec<u8> {
+    let name = format!("round {round:>4} writer {writer:>2} turn {turn}");
+    let mut sector = vec![0u8; 512];
+    sector[..name.len()].copy_from_slice(name.as_bytes());
+    sector.repeat(len / 512)
+}
+
+/// Small writes of one disk wait together for room at a pool that has none,
+/// each writer writing its own place again once its write before was
+/// answered. Once room comes, every place reads as the newest answered
+/// write of it: a write is appended once, and never after a newer one.
+#[test]
+fn small_writes_waiting_together_for_room_read_back_as_the_newest_answered() {
+    const WRITERS: u64 = 8;
+    const EACH: usize = 64 << 10;
+    const ROUNDS: u64 = 20;
+    let place = short_place(96);
+    place
+        .record
+        .put("v", DISK, &[], Some("v-0"), Some("worker-0"));
+    let source = place.worker("worker-0");
+    let disk = source.warm(&VolumeName::from("v")).expect("warm");
+    let _watch = watch(
+        "small writes waiting together",
+        WATCHED,
+        &place,
+        &[(&source, "v-0")],
+    );
+    let pad_at = 4 * MIB;
+    let mut older = Vec::new();
+    for round in 0..ROUNDS {
+        // The log a little short of its segment's end, so the writes need
+        // the next one, which the pool has no room for.
+        let end = stats(&source, "v-0").end;
+        let left = SEGMENT - end % SEGMENT;
+        if left > 128 << 10 {
+            let pad = ((left - (128 << 10)) / 512 * 512).min(4 * MIB - 512);
+            disk.write(pad_at, &vec![round as u8 + 1; pad as usize])
+                .expect("a pad");
+        }
+        fill_to(&place, 0);
+        let start = std::sync::Barrier::new(WRITERS as usize);
+        thread::scope(|scope| {
+            for writer in 0..WRITERS {
+                let (disk, start) = (&disk, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    for turn in 1..=3 {
+                        disk.write(writer * EACH as u64, &turn_of(round, writer, turn, EACH))
+                            .expect("a write");
+                    }
+                });
+            }
+            thread::sleep(Duration::from_millis(300));
+            hand_back(&place, usize::MAX);
+        });
+        for writer in 0..WRITERS {
+            let mut read = vec![0; EACH];
+            disk.read(writer * EACH as u64, &mut read).expect("a read");
+            if read != turn_of(round, writer, 3, EACH) {
+                let said = read.split(|byte| *byte == 0).next().unwrap_or_default();
+                older.push(format!(
+                    "round {round}, writer {writer}: reads \"{}\"",
+                    String::from_utf8_lossy(said)
+                ));
+            }
+        }
+    }
+    eprintln!(
+        "virtax-newest: {} of {} places read an older write than the newest answered",
+        older.len(),
+        ROUNDS * WRITERS
+    );
+    assert!(
+        older.is_empty(),
+        "places that read an older write than the newest answered:\n{}",
+        older.join("\n")
+    );
+    let _ = source.stop();
+}
