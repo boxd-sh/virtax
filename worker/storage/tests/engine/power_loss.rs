@@ -618,3 +618,102 @@ fn a_whole_copy_an_older_build_left_is_read_from_the_pool_after_a_power_loss() {
     drop(here);
     let _ = engine.stop();
 }
+
+/// A bench, run by hand, for what the healing of copies an older build left
+/// costs: a worker with `LAYERS` frozen layers it wrote, each whole, kept on
+/// its disk; its first and second read of each, after the upgrade, of copies
+/// recorded made safe and of copies an older build left unrecorded.
+#[test]
+#[ignore = "a bench, run by hand"]
+fn the_costs_of_healing_copies_an_older_build_left() {
+    const LAYERS: usize = 20;
+    const WRITTEN: u64 = 32 * MIB;
+    for older in [false, true] {
+        let place = Place::new(
+            16 << 30,
+            virtax_storage::engine::SEGMENT,
+            virtax_storage::engine::CHUNK,
+        );
+        let root = place.dir.path().join("worker-0");
+        let engine = place.worker("worker-0");
+        for index in 0..LAYERS {
+            let volume = format!("v{index}");
+            let live = format!("v{index}-0");
+            place
+                .record
+                .put(&volume, WRITTEN, &[], Some(&live), Some("worker-0"));
+            let disk = engine
+                .warm(&VolumeName::from(volume.as_str()))
+                .expect("warm");
+            for at in 0..WRITTEN / MIB {
+                disk.write(at * MIB, &pattern(at + index as u64, MIB as usize))
+                    .expect("a write");
+            }
+            drop(disk);
+            let next = format!("v{index}-1");
+            engine
+                .freeze(
+                    &VolumeName::from(volume.as_str()),
+                    LayerName::from(next.as_str()),
+                )
+                .expect("a freeze");
+            place.record.put(
+                &volume,
+                WRITTEN,
+                &[live.as_str()],
+                Some(&next),
+                Some("worker-0"),
+            );
+            until_whole(&place, &live);
+        }
+        let _ = engine.stop();
+        drop(engine);
+        if older {
+            for index in 0..LAYERS {
+                let safe = root.join("layers").join(format!("v{index}-0")).join("safe");
+                std::fs::remove_file(safe).expect("the record of the copy made safe");
+            }
+        }
+        let engine = place.worker("worker-0");
+        let mut first = Duration::ZERO;
+        let mut second = Duration::ZERO;
+        let mut from_pool = 0u64;
+        for index in 0..LAYERS {
+            let volume = format!("r{index}");
+            place.record.put(
+                &volume,
+                WRITTEN,
+                &[format!("v{index}-0").as_str()],
+                None,
+                Some("worker-0"),
+            );
+            let disk = engine
+                .warm(&VolumeName::from(volume.as_str()))
+                .expect("warm");
+            let mut read = vec![0; WRITTEN as usize];
+            let started = Instant::now();
+            disk.read(0, &mut read).expect("a read");
+            first += started.elapsed();
+            let started = Instant::now();
+            disk.read(0, &mut read).expect("a read");
+            second += started.elapsed();
+            from_pool += disk
+                .chunks()
+                .iter()
+                .map(|chunks| chunks.pool_bytes)
+                .sum::<u64>();
+        }
+        eprintln!(
+            "BENCH heal, {LAYERS} layers of {} MB kept, {}: first reads {:.0} ms, second {:.0} ms, {} MB read from the pool",
+            WRITTEN / MIB,
+            match older {
+                true => "an older build's copies",
+                false => "copies recorded safe",
+            },
+            first.as_secs_f64() * 1000.0,
+            second.as_secs_f64() * 1000.0,
+            from_pool / MIB,
+        );
+        let _ = engine.stop();
+    }
+}
