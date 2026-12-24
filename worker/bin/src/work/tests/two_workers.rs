@@ -663,6 +663,8 @@ fn built() -> vmm::AsBuilt {
 struct Asked {
     /// Read back every slot at the next chance, and say what is wrong.
     read_back: bool,
+    /// Write nothing until told to write again.
+    paused: bool,
     /// End.
     end: bool,
 }
@@ -795,6 +797,10 @@ impl Writing {
                             .read_back
                             .push((sides[*side].name.clone(), wrong));
                     }
+                    if asked.lock().unwrap().paused {
+                        std::thread::sleep(Duration::from_millis(1));
+                        continue;
+                    }
                     let allowed = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX)
                         * WRITES_PER_SECOND
                         / 1000;
@@ -809,6 +815,11 @@ impl Writing {
             said,
             thread: Some(thread),
         }
+    }
+
+    /// Writes nothing more, or writes again, as `paused`.
+    fn pause(&self, paused: bool) {
+        self.asked.lock().unwrap().paused = paused;
     }
 
     /// The writes answered so far.
@@ -2034,6 +2045,108 @@ async fn a_machine_moved_while_a_capture_waits_is_held_still_for_the_point_where
         ));
     }
     let holds = bench.point_holds("pnt-m").await;
+    let older = older_than(&holds, through);
+    let _ = writing.end();
+    if !older.is_empty() {
+        bench.fail(&format!(
+            "{} slots of the point's disk hold less than the disk held when its machine was held still, through write {through} (slot, written, held): {:?}",
+            older.len(),
+            &older[..older.len().min(10)]
+        ));
+    }
+    bench.down().await;
+}
+
+/// A point's disks are frozen only while its machine is held still for it:
+/// a capture asked while a pass of the worker is under way, after the pass
+/// took its state and while nothing else of the machine is under way (its
+/// last reconcile changed nothing, and the pass hands it no work), leaves
+/// the disk as the guest writes it at that pass's end, though the newer
+/// state names its next live layer. The point's disk holds what the disk
+/// held when its machine was held still for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_capture_asked_during_a_quiet_pass_has_its_disk_frozen_only_while_its_machine_is_held_still()
+ {
+    let bench = Bench::up(13, None).await;
+    let (machine, disk) = ("mch-q", "dsk-mch-q");
+    bench.machine(machine, "worker-0").await;
+    let writing = Writing::start(machine, disk, &bench.serves());
+    bench.ok("the first writes", writing.until_written(LEG / 4).await);
+    // Nothing of the machine changes the view while it is quiet: no write,
+    // so no push of its live layer is told.
+    writing.pause(true);
+    let real = Arc::clone(&bench.sides[0].real);
+    let still = tokio::time::timeout(PATIENCE, async {
+        let mut seen = real.generation();
+        let mut since = std::time::Instant::now();
+        while since.elapsed() < Duration::from_millis(500) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let now = real.generation();
+            if now != seen {
+                (seen, since) = (now, std::time::Instant::now());
+            }
+        }
+    })
+    .await;
+    if still.is_err() {
+        bench.fail("worker-0's view does not stand still");
+    }
+    let hold = Arc::clone(&bench.sides[0].hold);
+    let reached = |held: &slowed::Held| {
+        let reached = held.reached.clone();
+        async move {
+            tokio::time::timeout(PATIENCE, reached.cancelled())
+                .await
+                .is_ok()
+        }
+    };
+    // A change of the machine: the pass after it hands the machine a
+    // reconcile, which changes nothing, so the machine is quiet in the pass
+    // that follows.
+    let changed = hold.arm();
+    bench
+        .propose(cluster::change::Change::UpdateMachine(
+            cluster::UpdateMachine {
+                machine: machine.into(),
+                described: Some(model::Described {
+                    name: Some(String::from("quiet")),
+                    ..Default::default()
+                }),
+            },
+        ))
+        .await;
+    if !reached(&changed).await {
+        bench.fail("no pass of worker-0 took the change");
+    }
+    let quiet = hold.arm();
+    changed.released.cancel();
+    if !reached(&quiet).await {
+        bench.fail("no next pass of worker-0 took its state");
+    }
+    bench.capture(machine, "pnt-q").await;
+    let seen = tokio::time::timeout(PATIENCE, async {
+        while !real.state().points.contains_key(&PointId::from("pnt-q")) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    if seen.is_err() {
+        bench.fail("worker-0's view does not have the capture");
+    }
+    let before_the_hold = hold.arm();
+    quiet.released.cancel();
+    if !reached(&before_the_hold).await {
+        bench.fail("no pass of worker-0 took the capture");
+    }
+    writing.pause(false);
+    bench.ok(
+        "the writes before the capture's hold",
+        writing.until_written(LEG / 4).await,
+    );
+    let through = writing.answered() - u64::from(guest::DEPTH) - 1;
+    before_the_hold.released.cancel();
+    bench.until_ready("pnt-q").await;
+    let holds = bench.point_holds("pnt-q").await;
     let older = older_than(&holds, through);
     let _ = writing.end();
     if !older.is_empty() {
