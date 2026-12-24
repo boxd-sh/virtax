@@ -350,3 +350,6 @@ fn a_point_s_disk_is_ready_once_its_frozen_layer_is_whole_while_the_point_still_
 
 #[cfg(test)]
 mod held_capture_tests;
+
+#[cfg(test)]
+mod starting_tests;
