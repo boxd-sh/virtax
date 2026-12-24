@@ -545,3 +545,88 @@ async fn an_exec_whose_caller_types_on_ends_at_exited_and_a_join_at_taken() {
         .unwrap();
     assert_eq!(all_within(written).await.last(), Some(&Written::Taken));
 }
+
+/// What a program types to a command that is already over, more input, a signal, a resize, the end of its input, is
+/// let fall: what the command wrote and how it ended are read whole. The fake ends the call as control does, the
+/// moment the command is over, whatever is still being sent.
+#[tokio::test]
+async fn what_is_typed_to_a_command_that_is_over_is_let_fall() {
+    let (fake, client) = Fake::start().await;
+    fake.stream(
+        "Inside.Exec",
+        &[
+            api::Written {
+                written: Some(api::written::Written::Output(b"over\n".to_vec())),
+            },
+            api::Written {
+                written: Some(api::written::Written::Exited(api::Exited {
+                    exited: Some(api::exited::Exited::Code(0)),
+                })),
+            },
+        ],
+    );
+    let late = tokio_stream::iter([
+        Typed::Chunk(b"more".to_vec()),
+        Typed::Signal(Signal::Term),
+        Typed::Resize(Terminal::new(80, 24)),
+        Typed::End,
+        Typed::End,
+    ])
+    .throttle(Duration::from_millis(50));
+    // Nothing until the command is surely over, then each of them.
+    let over = tokio_stream::once(())
+        .then(|()| tokio::time::sleep(Duration::from_millis(200)))
+        .filter_map(|()| None::<Typed>);
+    let typed = over.chain(late);
+    let written = client
+        .machine("mch_1")
+        .exec(Exec::new(["uname"]), typed)
+        .await
+        .unwrap();
+    assert_eq!(
+        all_within(written).await,
+        [
+            Written::Output(b"over\n".to_vec()),
+            Written::Exited(Ended::Code(0))
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_write_racing_the_end_never_loses_what_came() {
+    let (fake, client) = Fake::start().await;
+    let whole: Vec<u8> = (0..(1u32 << 20)).map(|at| (at % 251) as u8).collect();
+    let mut said: Vec<api::Written> = whole
+        .chunks(1 << 16)
+        .map(|piece| api::Written {
+            written: Some(api::written::Written::Output(piece.to_vec())),
+        })
+        .collect();
+    said.push(api::Written {
+        written: Some(api::written::Written::Exited(api::Exited {
+            exited: Some(api::exited::Exited::Code(0)),
+        })),
+    });
+    fake.stream("Inside.Exec", &said);
+    for _ in 0..20 {
+        let typed = tokio_stream::iter((0..200).map(|_| Typed::Chunk(b"y\n".to_vec())))
+            .chain(tokio_stream::iter([Typed::End]));
+        let written = client
+            .machine("mch_1")
+            .exec(Exec::new(["head", "-c", "1048576"]), typed)
+            .await
+            .unwrap();
+        let got = all_within(written).await;
+        let output: Vec<u8> = got
+            .iter()
+            .filter_map(|one| match one {
+                Written::Output(bytes) => Some(bytes.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(output.len(), whole.len());
+        assert!(output == whole);
+        assert_eq!(got.last(), Some(&Written::Exited(Ended::Code(0))));
+    }
+}

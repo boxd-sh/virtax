@@ -10,6 +10,8 @@ pub(super) enum Step {
     Take,
     Start,
     Prepare,
+    /// The vmm built ahead taking a moved machine's state and running it.
+    Restore,
 }
 
 /// Holds the first call of a stand-in vmm at `at`, as a vmm busy with it

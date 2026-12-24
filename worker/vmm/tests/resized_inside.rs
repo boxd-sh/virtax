@@ -1,7 +1,9 @@
 //! A machine resized through virtax's own init, with the guest module from its
 //! assets: on arm64 the module brings the processors given online and takes
 //! the others offline, and shows them; on x86-64 the kernel takes a processor
-//! away on ACPI's notice and init brings each one that comes online.
+//! away on ACPI's notice and init brings each one that comes online. And the
+//! command such a machine runs, started in a working directory its image does
+//! not have, which init makes.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -197,6 +199,58 @@ async fn resize(vm: &Arc<Vm>, cpus: u8) {
     tokio::task::spawn_blocking(move || vm.resize_processors(cpus).expect("the processors change"))
         .await
         .expect("the resize ends");
+}
+
+/// A working directory the image has not, as etcd's image names
+/// /var/lib/etcd: init makes it, with what is missing above it, root's and
+/// 0755, and the command starts there.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a machine with init and the guest module from its assets: needs KVM, VIRTAX_TRY_KERNEL, VIRTAX_TRY_ROOT (with no /var/lib/etcd), VIRTAX_TRY_ASSETS and VIRTAX_TRY_LIBRARY"]
+async fn a_command_starts_in_a_working_directory_its_image_has_not() {
+    LOGS.call_once(virtax_program::logs);
+    let directory = tempfile::tempdir().expect("a directory");
+    let disk = directory.path().join("boot.ext4");
+    std::fs::copy(wanted("VIRTAX_TRY_ROOT"), &disk).expect("the root is copied");
+    let fittings = fittings(&disk);
+    let shown = fittings
+        .assets
+        .as_ref()
+        .expect("the machine is given assets")
+        .shown(&directory.path().join("assets-cache"))
+        .expect("the assets are shown");
+    let backing = Backing::File(Arc::new(memory::plain(GIB).expect("its memory")));
+    let vm = Arc::new(start(machine(1), fittings, &shown, backing, None).await);
+    let channel = reached(&vm).await;
+    InitClient::new(channel.clone())
+        .begin(BeginRequest {
+            run: Some(Run {
+                command: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "pwd > /started-in; sleep 3600".into(),
+                ],
+                workdir: Some("/var/lib/etcd".into()),
+                ..Run::default()
+            }),
+            machine: "virtax-inside-workdir".into(),
+            ..BeginRequest::default()
+        })
+        .await
+        .expect("the machine begins");
+    let asked = Instant::now();
+    let started = loop {
+        let started = run(&channel, &["sh", "-c", "cat /started-in 2>/dev/null"]).await;
+        if !started.is_empty() || asked.elapsed() > PATIENCE {
+            break started;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    let made = run(&channel, &["stat", "-c", "%a %u:%g", "/var/lib/etcd"]).await;
+    tokio::task::spawn_blocking(move || drop(vm))
+        .await
+        .expect("the machine ends");
+    assert_eq!(started, "/var/lib/etcd", "the command started in it");
+    assert_eq!(made, "755 0:0", "root's, 0755");
 }
 
 #[tokio::test(flavor = "multi_thread")]

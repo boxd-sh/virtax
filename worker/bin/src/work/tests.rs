@@ -1158,6 +1158,11 @@ struct StartsOf {
     holding_fails: std::sync::atomic::AtomicUsize,
     /// How many times any vmm was asked what it holds.
     holdings: std::sync::atomic::AtomicUsize,
+    /// The machines whose ring a bench guest has started on these vmms'
+    /// storage server and not stopped yet. A vmm's pause answers once its
+    /// machine's is stopped, as a real vmm stops its rings before its save
+    /// answers.
+    rings: Mutex<BTreeSet<String>>,
 }
 
 type Starts = Arc<StartsOf>;
@@ -1424,6 +1429,7 @@ impl Vmm for FakeVmm {
         &self,
         request: Request<vmm::RestoreRequest>,
     ) -> Result<Response<vmm::Busy>, Status> {
+        self.6.gate.pass(overtaken::Step::Restore).await;
         let request = request.into_inner();
         {
             let mut held = self.0.lock().unwrap();
@@ -1486,6 +1492,23 @@ impl Vmm for FakeVmm {
     async fn pause(&self, _: Request<vmm::PauseRequest>) -> Result<Response<vmm::Busy>, Status> {
         self.0.lock().unwrap().pauses += 1;
         let paused = self.to(machine::Phase::Paused);
+        let machine = self
+            .0
+            .lock()
+            .unwrap()
+            .holding
+            .as_ref()
+            .map(|(machine, _)| machine.id.clone());
+        if let Some(machine) = machine {
+            let since = std::time::Instant::now();
+            while self.6.rings.lock().unwrap().contains(&machine) {
+                if since.elapsed() > Duration::from_secs(10) {
+                    tracing::warn!(%machine, "a bench guest's ring still runs 10 s after the pause: the pause answers");
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
         let lost = self
             .0
             .lock()
@@ -8681,4 +8704,98 @@ fn a_disk_from_a_url_is_logged_without_its_query() {
             "{logged}"
         );
     }
+}
+
+/// A point's disks are frozen only while its machine is held still for it,
+/// and only while the point waits: one neither taken nor failed nor ready.
+/// A point ready before its machine's worker said it took it (its state kept
+/// before the word) has nothing left to freeze, and holds up no freeze of the
+/// machine's disk and no move of it.
+#[test]
+fn a_point_ready_before_it_is_taken_holds_up_no_freeze_and_no_move() {
+    let mut state = State::new(64 * MIB, Vec::new());
+    state.machines.insert(
+        "m".into(),
+        Machine {
+            interrupt_controller: crate::state::InterruptController::GicV3,
+            most: None,
+            shape: Shape {
+                cpus: 1,
+                memory: 64 * MIB,
+                boot: "root".into(),
+                nets: Vec::new(),
+            },
+            boot: Boot::Kernel {
+                kernel: "/kernel".into(),
+                command_line: String::new(),
+                assets: None,
+            },
+            disks: vec![Disk {
+                name: "root".into(),
+                volume: "m.root".into(),
+            }],
+            on: Some("worker-0".into()),
+            phase: Phase::Running,
+            wanted: Phase::Running,
+            from: None,
+            begin: None,
+            regions: Vec::new(),
+            moving: None,
+            gently: None,
+            held_still_at_most: None,
+            arriving: None,
+        },
+    );
+    state.volumes.insert(
+        "p.root".into(),
+        crate::state::Volume {
+            size: 64 * MIB,
+            frozen: vec!["m.root.top".into()],
+            live: None,
+            open: None,
+            held: None,
+            left: None,
+        },
+    );
+    let point = |ready: bool| Point {
+        of: "m".into(),
+        kept: Kept::ForCallers,
+        shape: Shape {
+            cpus: 1,
+            memory: 64 * MIB,
+            boot: "root".into(),
+            nets: Vec::new(),
+        },
+        boot: Boot::Kernel {
+            kernel: "/kernel".into(),
+            command_line: String::new(),
+            assets: None,
+        },
+        taken: None,
+        kept_in_pool: ready,
+        segments: Vec::new(),
+        disks: vec![Disk {
+            name: "root".into(),
+            volume: "p.root".into(),
+        }],
+        ready,
+        failed: false,
+    };
+    state.points.insert("p".into(), point(false));
+    assert_eq!(super::waiting_point(&state, &"m".into()), Some("p".into()));
+    assert_eq!(
+        super::waiting_tops(&state).get(&VolumeName::from("m.root")),
+        Some(&Some(BTreeSet::from([LayerName::from("m.root.top")]))),
+        "a waiting point's top is never frozen on its own"
+    );
+    state.points.insert("p".into(), point(true));
+    assert_eq!(
+        super::waiting_point(&state, &"m".into()),
+        None,
+        "a ready point holds up no move"
+    );
+    assert!(
+        super::waiting_tops(&state).is_empty(),
+        "a ready point holds up no freeze"
+    );
 }

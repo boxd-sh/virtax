@@ -275,10 +275,13 @@ impl Services {
                 first.service
             ))
         })?;
-        let (metadata, answers, _) = client
+        let (mut metadata, answers, _) = client
             .streaming(tonic::Request::new(messages), path, Raw)
             .await?
             .into_parts();
+        for header in OF_THE_BODY {
+            metadata.remove(header);
+        }
         let answers: BoxStream<Chunk> = Box::pin(answers.map(|answer| {
             answer.map(|bytes| Chunk {
                 bytes: bytes.to_vec(),
@@ -551,6 +554,22 @@ async fn configure(places: &Places, name: &str, machine: &str, config: &str, why
 #[derive(Debug, Clone, Copy, Default)]
 struct Raw;
 
+/// The headers of a guest service's answer that speak of its body, its
+/// length or how it is encoded: init's own answer is another body, each
+/// message wrapped anew in a Chunk, never compressed, with its own trailers,
+/// so passed on they would tell the caller of a body it is not reading (Go's
+/// net/http gives a short answer a content-length). What the service accepts
+/// to be sent compressed is not what init accepts either.
+const OF_THE_BODY: [&str; 7] = [
+    "content-length",
+    "transfer-encoding",
+    "content-encoding",
+    "grpc-encoding",
+    "grpc-accept-encoding",
+    "te",
+    "trailer",
+];
+
 impl Codec for Raw {
     type Encode = Bytes;
     type Decode = Bytes;
@@ -723,10 +742,22 @@ mod tests {
 
     #[tonic::async_trait]
     impl Root for Fake {
+        /// Answers as Go's net/http does a short answer: with a
+        /// content-length, the length of its body, one gRPC frame; and with
+        /// headers of how its body is encoded, and one of its own.
         async fn which(&self, _: Request<WhichRequest>) -> Result<Response<WhichAnswer>, Status> {
-            Ok(Response::new(WhichAnswer {
+            let answer = WhichAnswer {
                 library: self.0.lock().unwrap().join("\n"),
-            }))
+            };
+            let length = 5 + answer.encoded_len();
+            let mut answered = Response::new(answer);
+            let headers = answered.metadata_mut();
+            headers.insert("content-length", length.to_string().parse().unwrap());
+            headers.insert("grpc-encoding", "identity".parse().unwrap());
+            headers.insert("grpc-accept-encoding", "identity".parse().unwrap());
+            headers.insert("content-encoding", "identity".parse().unwrap());
+            headers.insert("x-fake", "its own".parse().unwrap());
+            Ok(answered)
         }
     }
 
@@ -855,6 +886,35 @@ mod tests {
         assert_eq!(told.answered, ["fake"]);
         let told = services.told(Hook::AfterWake).await;
         assert!(told.answered.is_empty());
+
+        // The stand-in answers with a content-length and its body's
+        // encodings: none of them is put on init's answer, which is another
+        // body; a header of the service's own is.
+        let answered = services
+            .call(tokio_stream::iter([Ok(CallRequest {
+                service: "fake".to_owned(),
+                method: "/virtax.init.Root/Which".to_owned(),
+                said: Some(Chunk {
+                    bytes: WhichRequest {}.encode_to_vec(),
+                }),
+            })]))
+            .await
+            .expect("the service answers");
+        let headers = answered.metadata();
+        for header in OF_THE_BODY {
+            assert!(
+                headers.get(header).is_none(),
+                "{header} is passed on: {headers:?}"
+            );
+        }
+        assert_eq!(
+            headers.get("x-fake").and_then(|value| value.to_str().ok()),
+            Some("its own")
+        );
+        let mut answers = answered.into_inner();
+        while let Some(chunk) = answers.next().await {
+            chunk.expect("each message comes whole");
+        }
 
         let missing = call(&services, "missing").await.unwrap_err();
         assert_eq!(missing.code(), Code::NotFound);

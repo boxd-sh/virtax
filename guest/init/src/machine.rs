@@ -394,6 +394,49 @@ fn runtime_directory(user: &User) -> io::Result<()> {
     runtime_directory_in(Path::new("/"), user)
 }
 
+/// Makes the command's working directory when the machine has none there,
+/// as runc (which containerd and CRI-O run) and Docker make a container's:
+/// with each directory missing on the way, root's and 0755, before the
+/// command's user is taken. An image may name a working directory none of
+/// its layers has. One that is there is left as it is.
+fn working_directory_in(root: &Path, cwd: &Path) -> io::Result<()> {
+    use nix::fcntl::OFlag;
+    let inside = root.join(cwd.strip_prefix("/").unwrap_or(cwd));
+    match std::fs::metadata(&inside) {
+        Ok(seen) if seen.is_dir() => return Ok(()),
+        Ok(_) => {
+            return Err(io::Error::other(format!(
+                "the working directory {} is not a directory",
+                cwd.display()
+            )));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(io::Error::other(format!(
+                "cannot reach the working directory {}: {error}",
+                cwd.display()
+            )));
+        }
+    }
+    let made = nix::fcntl::open(
+        root,
+        OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+        nix::sys::stat::Mode::empty(),
+    )
+    .map_err(io::Error::from)
+    .and_then(|top| crate::way::directory(&top, cwd.as_os_str().as_bytes()));
+    match made {
+        Ok(_) => {
+            tracing::info!(cwd = %cwd.display(), "the working directory is made, the image having none");
+            Ok(())
+        }
+        Err(error) => Err(io::Error::other(format!(
+            "cannot make the working directory {}: {error}",
+            cwd.display()
+        ))),
+    }
+}
+
 /// Makes `/run/user/UID` under `root` the user's alone (0700), reaching it by
 /// descriptor: a link put at its place is refused, never followed.
 fn runtime_directory_in(root: &Path, user: &User) -> io::Result<()> {
@@ -968,6 +1011,7 @@ impl Machine {
         }
         let command: Vec<String> = run.command.iter().chain(&run.args).cloned().collect();
         let cwd = PathBuf::from(run.workdir.as_deref().unwrap_or("/"));
+        working_directory_in(Path::new("/"), &cwd)?;
         let (output, output_end) = pipe()?;
         let (errors, errors_end) = pipe()?;
         let plan = plan(
@@ -1466,6 +1510,91 @@ for turn in itertools.count():
             leaked.is_empty(),
             "nothing is ever written through the link: {leaked:?}"
         );
+    }
+
+    /// An image may name a working directory none of its layers has (etcd's
+    /// /var/lib/etcd): it is made, with what is missing on the way, 0755,
+    /// as other runtimes make it; one that is there is left as it is.
+    #[test]
+    fn a_working_directory_the_image_has_not_is_made_and_one_it_has_is_left() {
+        use std::os::unix::fs::MetadataExt;
+        let root = tempfile::tempdir().unwrap();
+        working_directory_in(root.path(), Path::new("/var/lib/etcd")).expect("it is made");
+        for made in ["var", "var/lib", "var/lib/etcd"] {
+            let seen = std::fs::metadata(root.path().join(made)).unwrap();
+            assert!(seen.is_dir(), "{made}");
+            assert_eq!(seen.mode() & 0o7777, 0o755, "{made}");
+        }
+        let kept = root.path().join("srv");
+        std::fs::create_dir(&kept).unwrap();
+        std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o700)).unwrap();
+        working_directory_in(root.path(), Path::new("/srv")).expect("one that is there");
+        assert_eq!(std::fs::metadata(&kept).unwrap().mode() & 0o7777, 0o700);
+        working_directory_in(root.path(), Path::new("/")).expect("the root itself");
+    }
+
+    #[test]
+    fn a_working_directory_that_cannot_be_made_is_said() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("file"), b"").unwrap();
+        let said = working_directory_in(root.path(), Path::new("/file"))
+            .expect_err("a file is no working directory")
+            .to_string();
+        assert_eq!(said, "the working directory /file is not a directory");
+        let said = working_directory_in(root.path(), Path::new("/file/below"))
+            .expect_err("nothing can be made below a file")
+            .to_string();
+        assert!(said.starts_with("cannot "), "{said}");
+        assert!(said.contains("/file/below"), "{said}");
+        assert!(!root.path().join("file").is_dir());
+    }
+
+    /// A place that cannot be written, a file system mounted read-only: the
+    /// working directory cannot be made there, and that is said.
+    #[test]
+    #[ignore = "run inside a mount namespace of its own by a_working_directory_on_a_read_only_place_is_said_in_a_namespace_of_its_own"]
+    fn inside_a_working_directory_on_a_read_only_place_is_said() {
+        let root = tempfile::tempdir().unwrap();
+        nix::mount::mount(
+            Some("tmpfs"),
+            root.path(),
+            Some("tmpfs"),
+            nix::mount::MsFlags::MS_RDONLY,
+            None::<&str>,
+        )
+        .expect("a read-only tmpfs is mounted");
+        let said = working_directory_in(root.path(), Path::new("/var/lib/etcd"))
+            .expect_err("nothing can be made on a read-only place")
+            .to_string();
+        assert!(
+            said.starts_with("cannot make the working directory /var/lib/etcd: ")
+                && said.contains("Read-only file system"),
+            "{said}"
+        );
+        assert!(!root.path().join("var").exists());
+    }
+
+    #[test]
+    fn a_working_directory_on_a_read_only_place_is_said_in_a_namespace_of_its_own() {
+        let mut child = std::process::Command::new("unshare")
+            .args(["--map-root-user", "--mount"])
+            .arg(std::env::current_exe().expect("the test's own program"))
+            .args([
+                "--exact",
+                "machine::writing::inside_a_working_directory_on_a_read_only_place_is_said",
+                "--ignored",
+            ])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("unshare runs");
+        let mut said = String::new();
+        std::io::Read::read_to_string(
+            child.stdout.as_mut().expect("the child's output"),
+            &mut said,
+        )
+        .expect("the child's output is read");
+        let _ = child.wait();
+        assert!(said.contains("test result: ok. 1 passed"), "{said}");
     }
 
     fn me() -> User {

@@ -32,6 +32,22 @@ fn free(place: &Place) -> usize {
     place.record.state.lock().expect("record").free()
 }
 
+/// Whether the record has the worker's reserve whole again within 10 s: a
+/// give-back repays its loan and then tells the record, so a test that sees
+/// the loan repaid may look before the place is free in the record.
+fn reserve_whole(place: &Place) -> bool {
+    let since = Instant::now();
+    loop {
+        if free(place) >= KEPT {
+            return true;
+        }
+        if since.elapsed() > Duration::from_secs(10) {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Waits until layer v-0 has placed both checkpoint slots and pushed all it
 /// wrote: what a test that counts places exactly assumes before it fills the
 /// pool. A slot still lacking a place when the pool goes short is lent one
@@ -401,7 +417,7 @@ fn at_the_reserve_slowed(cleaned: bool, paced: bool, slowed: Duration, outside: 
     assert_eq!(now.pushed, now.end, "everything written is pushed: {now:?}");
     assert_eq!(now.owed, 0, "and all it borrowed given back: {now:?}");
     assert_eq!(now.escapes, 0, "no write waited out the bound: {now:?}");
-    assert!(free(&place) >= KEPT, "the reserve is whole again: {now:?}");
+    assert!(reserve_whole(&place), "the reserve is whole again: {now:?}");
     model.check(&disk);
     eprintln!(
         "virtax-at-the-reserve cleaned {cleaned} paced {paced}: borrowed {}, log end {}, waited {}",
@@ -563,7 +579,7 @@ fn a_write_waiting_where_every_segment_is_partly_read_ends_at_the_reserve_of_a_s
     let now = repaid(&source, "v-0");
     assert_eq!(now.pushed, now.end, "everything written is pushed: {now:?}");
     assert_eq!(now.owed, 0, "and all it borrowed given back: {now:?}");
-    assert!(free(&place) >= KEPT, "the reserve is whole again: {now:?}");
+    assert!(reserve_whole(&place), "the reserve is whole again: {now:?}");
     model.check(&disk);
     eprintln!(
         "virtax-short-partly-read: log end {}",
@@ -1364,7 +1380,7 @@ fn live_layers_at_the_reserve_all_drain() {
         assert_eq!(now.owed, 0, "{name} gave back what it borrowed: {now:?}");
         model.check(disk);
     }
-    assert!(free(&place) >= KEPT, "the reserve is whole again");
+    assert!(reserve_whole(&place), "the reserve is whole again");
 }
 
 /// A grant asked of a pool whose reserve is gone too: the guest's writes
@@ -1704,7 +1720,7 @@ fn gradually_short(paced: bool, cleaned: bool) {
         assert_eq!(now.owed, 0, "{name} gave back what it borrowed: {now:?}");
         model.check(disk);
     }
-    assert!(free(&place) >= KEPT, "the reserve is whole again");
+    assert!(reserve_whole(&place), "the reserve is whole again");
     assert!(
         seen_short,
         "the engine saw the pool short while the layers wrote"
@@ -2096,7 +2112,7 @@ fn a_checkpoint_lent_its_place_leaves_nothing_open_at_a_crash() {
         let now = repaid(&again, "v-0");
         assert_eq!(now.pushed, now.end, "{now:?}");
         assert_eq!(now.owed, 0, "{now:?}");
-        assert!(free(&place) >= KEPT, "the reserve is whole again");
+        assert!(reserve_whole(&place), "the reserve is whole again");
         let mut read = vec![0; (2 * MIB) as usize];
         disk.read(0, &mut read).expect("a read");
         assert!(
@@ -2197,7 +2213,7 @@ fn idle_layers_neither_make_the_pool_short_nor_take_its_room() {
         );
         assert!(!idle.short, "{idle:?}");
     }
-    assert!(free(&place) >= KEPT);
+    assert!(reserve_whole(&place));
     model.check(&disk);
 }
 
@@ -2426,7 +2442,7 @@ fn a_quiet_layer_whose_tail_is_lent_nothing_makes_its_own_room_and_pushes_all() 
     let now = repaid(&source, "v-0");
     assert_eq!(now.pushed, now.end, "everything written is pushed: {now:?}");
     assert_eq!(now.owed, 0, "and all it borrowed given back: {now:?}");
-    assert!(free(&place) >= KEPT, "the reserve is whole again: {now:?}");
+    assert!(reserve_whole(&place), "the reserve is whole again: {now:?}");
     model.check(&disk);
     eprintln!("virtax-quiet-layer: {quiet:?}");
 }
@@ -4702,4 +4718,212 @@ fn a_layer_opened_after_no_layer_was_here_is_not_seeded_from_an_old_look() {
         seeded.iter().all(|line| !line.contains("short: true")),
         "b-0 is seeded short from a look before no layer was here: {seeded:?}"
     );
+}
+
+/// `writers` writes of the guest's, each on a thread of its own, wait at once
+/// for room a pool with no reserve left cannot give: while they wait, each
+/// looks at most every ROOM_LOOK_EVERY (20 ms) and they never wake each
+/// other; room from outside lets every one of them go on, each written as it
+/// was asked.
+fn waiting_writes_do_not_wake_each_other(writers: u64) {
+    let place = short_place(32);
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", DISK, &[], Some("v-0"), Some("worker-0"));
+    let source = place.worker("worker-0");
+    source.hold_cleaning(true);
+    let disk = source.warm(&volume).expect("warm");
+    let _watch = watch(
+        "writes that wait together",
+        Duration::from_secs(200),
+        &place,
+        &[(&source, "v-0")],
+    );
+    let mut model = Model::new(DISK);
+    scribble(&mut model, &disk, 7, 50);
+    disk.flush().expect("a flush");
+    settle(&source);
+    fill_to(&place, 0);
+    // The writes begin once the layer has seen the pool short, as a look late
+    // on a loaded host would else let them begin segments first.
+    let since = Instant::now();
+    loop {
+        let now = stats(&source, "v-0");
+        if now.pool_short || now.short {
+            break;
+        }
+        assert!(
+            since.elapsed() < Duration::from_secs(30),
+            "the layer sees the pool short: {now:?}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    let each = DISK / writers;
+    let threads: Vec<_> = (0..writers)
+        .map(|writer| {
+            let disk = Arc::clone(&disk);
+            thread::spawn(move || {
+                disk.write(writer * each, &pattern(writer + 11, each as usize))
+                    .expect("a write");
+            })
+        })
+        .collect();
+    // Writes queued while one waits go in its batch and wait inside it: at
+    // least two wait on their own, and no more than `writers`.
+    let since = Instant::now();
+    while stats(&source, "v-0").waiters < 2 {
+        assert!(
+            since.elapsed() < Duration::from_secs(30),
+            "the writes wait: {:?}",
+            stats(&source, "v-0")
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    thread::sleep(Duration::from_millis(300));
+    let before = stats(&source, "v-0").room_looks;
+    thread::sleep(Duration::from_secs(2));
+    let looks = stats(&source, "v-0").room_looks - before;
+    // On its own a write that waits looks every 20 ms: 100 looks in 2 s,
+    // twice that allowed for a loaded host, for each of at most `writers`.
+    // Writes that woke each other looked thousands of times a second.
+    let waiting = stats(&source, "v-0").waiters;
+    assert!(
+        looks <= writers * 200,
+        "{waiting} writes waiting (of {writers}) looked {looks} times in 2 s"
+    );
+    // Some writes may find room the others' batches left and end; those
+    // still waiting are no fewer than the waiters the layer counts.
+    let unfinished = threads
+        .iter()
+        .filter(|thread| !thread.is_finished())
+        .count() as u64;
+    assert!(
+        unfinished >= 2 && unfinished >= waiting,
+        "the writes wait: {unfinished} of {writers} unfinished, {waiting} waiting"
+    );
+    hand_back(&place, usize::MAX);
+    within_a_minute("the writes once room came", &source, &["v-0"], move || {
+        for thread in threads {
+            thread.join().expect("a write");
+        }
+    });
+    for writer in 0..writers {
+        let mut read = vec![0; each as usize];
+        disk.read(writer * each, &mut read).expect("a read");
+        assert!(
+            read == pattern(writer + 11, each as usize),
+            "write {writer} reads back as it was asked"
+        );
+    }
+}
+
+#[test]
+fn two_writes_waiting_for_room_do_not_wake_each_other() {
+    waiting_writes_do_not_wake_each_other(2);
+}
+
+#[test]
+fn eight_writes_waiting_for_room_do_not_wake_each_other() {
+    waiting_writes_do_not_wake_each_other(8);
+}
+
+/// A write that waits for room at a pool with no reserve left waits no more
+/// once the session it was asked in has ended, and is not written. A write
+/// of no session beside it waits on and is written once room comes.
+#[test]
+fn a_write_waiting_for_room_whose_session_ends_is_not_written_and_others_wait_on() {
+    let place = short_place(32);
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", DISK, &[], Some("v-0"), Some("worker-0"));
+    let source = place.worker("worker-0");
+    source.hold_cleaning(true);
+    let disk = source.warm(&volume).expect("warm");
+    let _watch = watch(
+        "a write whose session ends",
+        Duration::from_secs(200),
+        &place,
+        &[(&source, "v-0")],
+    );
+    let mut model = Model::new(DISK);
+    scribble(&mut model, &disk, 7, 50);
+    disk.flush().expect("a flush");
+    settle(&source);
+    fill_to(&place, 0);
+    let since = Instant::now();
+    loop {
+        let now = stats(&source, "v-0");
+        if now.pool_short || now.short {
+            break;
+        }
+        assert!(
+            since.elapsed() < Duration::from_secs(30),
+            "the layer sees the pool short: {now:?}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    // Each larger than what the live layer holds a place for.
+    let each = DISK / 2;
+    let ended = Arc::new(AtomicBool::new(false));
+    let ending = {
+        let disk = Arc::clone(&disk);
+        let ended = Arc::clone(&ended);
+        thread::spawn(move || {
+            let _serving = virtax_storage::engine::serving::Serving::begin(ended);
+            disk.write(0, &pattern(21, each as usize))
+        })
+    };
+    let since = Instant::now();
+    while stats(&source, "v-0").room_wanted == 0 {
+        assert!(!ending.is_finished(), "the write waits for room");
+        assert!(
+            since.elapsed() < Duration::from_secs(30),
+            "the write waits: {:?}",
+            stats(&source, "v-0")
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    let going_on = {
+        let disk = Arc::clone(&disk);
+        thread::spawn(move || {
+            disk.write(each, &pattern(22, each as usize))
+                .expect("a write of no session");
+        })
+    };
+    thread::sleep(Duration::from_millis(300));
+    assert!(
+        !ending.is_finished() && !going_on.is_finished(),
+        "both writes wait"
+    );
+    let end = stats(&source, "v-0").end;
+    ended.store(true, Ordering::Release);
+    let since = Instant::now();
+    while !ending.is_finished() {
+        assert!(
+            since.elapsed() < Duration::from_secs(1),
+            "the write whose session ended waits no more"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        matches!(ending.join().expect("the write"), Err(DiskError::Ended(_))),
+        "the write whose session ended is not written"
+    );
+    thread::sleep(Duration::from_millis(300));
+    assert!(!going_on.is_finished(), "the write of no session waits on");
+    assert_eq!(
+        stats(&source, "v-0").end,
+        end,
+        "nothing is appended while the other write waits"
+    );
+    hand_back(&place, usize::MAX);
+    within_a_minute("the write once room came", &source, &["v-0"], move || {
+        going_on.join().expect("a write");
+    });
+    // The model has the write of no session and not the other: the disk
+    // reads as it says.
+    model.wrote(each, &pattern(22, each as usize));
+    model.check(&disk);
 }
