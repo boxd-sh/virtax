@@ -25,6 +25,7 @@ mod alter;
 mod arrived;
 mod back;
 mod behind;
+mod ended;
 mod ended_states;
 mod fabric;
 
@@ -1798,6 +1799,43 @@ impl Vmm for FakeVmm {
             .message()
             .await?
             .ok_or_else(|| Status::invalid_argument("init is asked nothing"))?;
+        if said.method == "/virtax.init.Init/Ended" {
+            let asked = init::EndedRequest::decode(said.said.unwrap_or_default().bytes.as_slice())
+                .map_err(|error| Status::invalid_argument(error.to_string()))?;
+            let machine = self
+                .0
+                .lock()
+                .unwrap()
+                .holding
+                .as_ref()
+                .map(|(held, _)| held.id.clone())
+                .unwrap_or_default();
+            ended::asked(&machine, asked.after);
+            let Some(ends) = ended::ends(&machine) else {
+                return Err(Status::unimplemented("this init knows no Ended"));
+            };
+            let end = match ends.into_iter().find(|end| end.number > asked.after) {
+                Some(end) => Some(end),
+                None => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    None
+                }
+            };
+            if end.as_ref().is_some_and(|end| end.goes_off)
+                && let Some(slowly) = ended::goes_off_slowly(&machine)
+            {
+                // The machine goes off as init answers: the vmm holds it no
+                // more before the answer reaches the worker.
+                self.0.lock().unwrap().holding = None;
+                ended::on_its_way(&machine);
+                tokio::time::sleep(slowly).await;
+            }
+            return Ok(Response::new(Box::pin(tokio_stream::iter([Ok(
+                vmm::Characters {
+                    bytes: init::EndedAnswer { end }.encode_to_vec(),
+                },
+            )]))));
+        }
         if said.method == "/virtax.init.Init/Stop" {
             let stop = init::StopRequest::decode(said.said.unwrap_or_default().bytes.as_slice())
                 .map_err(|error| Status::invalid_argument(error.to_string()))?;
@@ -1820,6 +1858,9 @@ impl Vmm for FakeVmm {
         let refused = self.0.lock().unwrap().refuses_begin.clone();
         if let Some(words) = refused {
             return Err(Status::failed_precondition(words));
+        }
+        if ended::begins_later(&begun.machine) {
+            return Err(Status::unavailable("init does not answer its Begin yet"));
         }
         let answer = init::BeginAnswer {
             began: begun.machine.clone(),
@@ -4296,6 +4337,7 @@ async fn init_is_told_the_nets_after_each_start_and_again_only_when_what_it_is_t
                     moving: None,
                     gently: None,
                     held_still_at_most: None,
+                    ended: None,
                     arriving: None,
                     begin: Some(begin_of("n", &[])),
                 },
@@ -4548,6 +4590,7 @@ fn a_running_machine_the_state_places_elsewhere_by_mistake_is_kept() {
         moving: None,
         gently: None,
         held_still_at_most: None,
+        ended: None,
         arriving: None,
     };
     state
@@ -7854,6 +7897,7 @@ fn a_move_carries_each_net_with_its_own_scope_and_never_guesses_one() {
         moving: None,
         gently: None,
         held_still_at_most: None,
+        ended: None,
         arriving: None,
     };
     let id = MachineId::from("m");
@@ -8801,6 +8845,7 @@ fn a_point_ready_before_it_is_taken_holds_up_no_freeze_and_no_move() {
             moving: None,
             gently: None,
             held_still_at_most: None,
+            ended: None,
             arriving: None,
         },
     );
