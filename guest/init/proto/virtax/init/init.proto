@@ -15,6 +15,7 @@ service Init {
   rpc Call(stream CallRequest) returns (stream Chunk);
   rpc Told(ToldRequest) returns (ToldAnswer);
   rpc Stop(StopRequest) returns (StopAnswer);
+  rpc Ended(EndedRequest) returns (EndedAnswer);
 }
 
 message Chunk {
@@ -228,6 +229,32 @@ message ToldRequest {
 
 message ToldAnswer {
   repeated string answered = 1;
+}
+
+// How the machine's command last ended, once it has ended since `after`: at
+// once when an end is past it, else as soon as one comes, else with no end
+// after half a minute. The next ask, with `after` the number answered, is how
+// init knows the end was heard.
+message EndedRequest {
+  uint64 after = 1;
+}
+
+message EndedAnswer {
+  optional End end = 1;
+}
+
+message End {
+  // Which end of the command this is, counted since the machine was started.
+  uint64 number = 1;
+  oneof how {
+    // Its exit code; 127 for a command that could not be started at all.
+    int32 code = 2;
+    // The signal that ended it, by its name without SIG, such as KILL.
+    string signal = 3;
+  }
+  // Whether the machine goes off after this end, as it does unless its
+  // command is started again.
+  bool goes_off = 4;
 }
 
 message StopRequest {
