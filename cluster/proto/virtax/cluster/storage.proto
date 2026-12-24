@@ -31,6 +31,31 @@ message Volume {
   // another worker at a switch: the worker it was handed to carries it on
   // from there.
   optional LiveLeft left = 6;
+  // From rules 10, of a machine's disk: each capture asked while a worker
+  // held the machine, until the worker's word that it took the point names
+  // the point's disk's chain.
+  repeated HeldCapture captures = 7;
+}
+
+// A capture of a machine a worker holds, waiting for the worker's word: the
+// word's top for the point's disk is never below `asked`, since the layers
+// above it are the hold's own freezes.
+message HeldCapture {
+  // The point's disk.
+  string disk = 1;
+  // The top frozen layer the machine's disk had at the ask; empty when it
+  // had none.
+  string asked = 2;
+  // Each frozen layer of the machine's disk that left its chain as holding
+  // nothing while the capture waited: a top or an `asked` that names it is
+  // read as the layer under it.
+  repeated LeftLayer left = 3;
+}
+
+message LeftLayer {
+  string layer = 1;
+  // The frozen layer that was under it in the chain; empty when none was.
+  string under = 2;
 }
 
 message LiveLeft {
@@ -77,6 +102,18 @@ message MemoryRegion {
 message TakenDisk {
   string name = 1;
   string volume = 2;
+  // From rules 10, of a capture that a worker held the machine still for:
+  // the frozen layer that is the top of the point's disk. It is the layer
+  // the machine's disk was frozen into while it was held (told before this
+  // in a Frozen report), or, for a disk not written to since it was last
+  // frozen, the top frozen layer the disk has, left as it is. The point's
+  // disk names the disk's frozen layers up to it. Left out, the disk was not
+  // written to and has no frozen layer, and the point's disk names no layer;
+  // it is refused for a disk that has a frozen layer. Not set below rules 10,
+  // nor for a hibernation, whose disks are the machine's own. The record
+  // keeps none of it: what it keeps of the word has `top` cleared at every
+  // rules, as a build that knows no `top` keeps it.
+  string top = 3;
 }
 
 message Taken {

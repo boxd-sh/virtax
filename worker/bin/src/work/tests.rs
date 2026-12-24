@@ -425,6 +425,7 @@ mod gone;
 mod handover;
 mod held;
 mod hibernation;
+mod idle_disks;
 mod lacking;
 mod last;
 mod layers;
@@ -2032,6 +2033,23 @@ struct FakeStorage {
 #[derive(Default)]
 struct Here {
     local: Vec<wire::AnyLayer>,
+    /// The volumes written since they were last frozen, as a disk's log
+    /// says it: a freeze ordered only if written leaves the others as they
+    /// are, frozen layers or none.
+    written: BTreeSet<String>,
+    /// A storage server of a build before rules 10: it does not read a
+    /// freeze's if_written, and freezes whatever was written.
+    freezes_whatever: bool,
+    /// Says no top in its answers to a freeze, as a build before the tenth
+    /// rules' does not.
+    says_no_top: bool,
+    /// Each volume's top frozen layer here, as its freezes here made it.
+    tops: BTreeMap<String, String>,
+    /// Disk layers pinned here that do not open: an Unchain naming one is
+    /// refused whole, as the storage server refuses it.
+    unopenable: BTreeSet<String>,
+    /// The Unchain orders done: volume, and the layers named.
+    unchained: Vec<(String, Vec<String>)>,
     /// Says it takes LetGo.
     lets_go: bool,
     /// The LetGo orders come: volume, and the layers named with it.
@@ -2105,6 +2123,8 @@ struct Here {
     unanswered_keeps: usize,
     saves: usize,
     freezing_slowly: bool,
+    /// Holds back the answer to every freeze not asked only if written.
+    freezing_slowly_unasked: bool,
     /// How many Freeze and Bring orders came.
     freeze_orders: usize,
     bring_orders: usize,
@@ -2148,7 +2168,9 @@ impl FakeStorage {
         match order {
             O::Warm(warm) => here.warming_slowly.contains(&warm.volume),
             O::Save(_) => here.saving_slowly,
-            O::Freeze(_) => here.freezing_slowly,
+            O::Freeze(freeze) => {
+                here.freezing_slowly || (here.freezing_slowly_unasked && !freeze.if_written)
+            }
             O::Drop(_) => here.dropping_slowly,
             O::Bring(_) => here.bringing_slowly,
             O::Release(release) if release.volume.starts_with("prepared-late") => !here
@@ -2318,6 +2340,32 @@ impl FakeStorage {
                     .push(("resume", resume.volume.clone()));
                 vec![told(wire::told::Told::Resumed(wire::TellResumed {
                     volume: resume.volume,
+                }))]
+            }
+            O::Unchain(unchain)
+                if unchain
+                    .layers
+                    .iter()
+                    .any(|layer| self.here.lock().unwrap().unopenable.contains(layer)) =>
+            {
+                vec![told(wire::told::Told::Failed(wire::TellFailed {
+                    order: Some(wire::Ordered {
+                        order: Some(O::Unchain(unchain)),
+                        trace: None,
+                    }),
+                    why: String::from("a pinned layer does not open here"),
+                    ..Default::default()
+                }))]
+            }
+            O::Unchain(unchain) => {
+                self.here
+                    .lock()
+                    .unwrap()
+                    .unchained
+                    .push((unchain.volume.clone(), unchain.layers.clone()));
+                vec![told(wire::told::Told::Unchained(wire::TellUnchained {
+                    volume: unchain.volume,
+                    layers: unchain.layers,
                 }))]
             }
             O::LetGo(let_go) => {
@@ -2545,8 +2593,53 @@ impl FakeStorage {
                     ..Default::default()
                 }))]
             }
+            O::Freeze(freeze)
+                if freeze.if_written
+                    && !self.here.lock().unwrap().freezes_whatever
+                    && !self.here.lock().unwrap().written.contains(&freeze.volume) =>
+            {
+                let live = self
+                    .lives
+                    .lock()
+                    .unwrap()
+                    .get(&freeze.volume)
+                    .cloned()
+                    .or_else(|| {
+                        self.cluster
+                            .state()
+                            .volumes
+                            .get(&VolumeName::from(freeze.volume.as_str()))
+                            .and_then(|volume| volume.live.clone())
+                            .map(|live| live.0)
+                    })
+                    .unwrap_or_default();
+                let top = self
+                    .here
+                    .lock()
+                    .unwrap()
+                    .tops
+                    .get(&freeze.volume)
+                    .cloned()
+                    .or_else(|| {
+                        self.cluster
+                            .record()
+                            .volumes
+                            .get(&VolumeName::from(freeze.volume.as_str()))
+                            .and_then(|volume| volume.frozen.last().cloned())
+                            .map(|top| top.0)
+                    })
+                    .unwrap_or_default();
+                vec![told(wire::told::Told::Unwritten(wire::TellUnwritten {
+                    volume: freeze.volume,
+                    live,
+                    top,
+                }))]
+            }
             O::Freeze(freeze) => {
-                self.here.lock().unwrap().freezes += 1;
+                let mut here = self.here.lock().unwrap();
+                here.freezes += 1;
+                here.written.remove(&freeze.volume);
+                drop(here);
                 let old = self
                     .lives
                     .lock()
@@ -2560,9 +2653,21 @@ impl FakeStorage {
                             .get(&VolumeName::from(freeze.volume.as_str()))
                             .and_then(|volume| volume.live.clone())
                     });
+                if let Some(old) = &old {
+                    self.here
+                        .lock()
+                        .unwrap()
+                        .tops
+                        .insert(freeze.volume.clone(), old.0.clone());
+                }
                 let mut said = vec![told(wire::told::Told::Frozen(wire::TellFrozen {
                     volume: freeze.volume,
                     live: freeze.live,
+                    top: old
+                        .as_ref()
+                        .filter(|_| !self.here.lock().unwrap().says_no_top)
+                        .map(|old| old.0.clone())
+                        .unwrap_or_default(),
                 }))];
                 said.extend(old.map(|layer| whole(wire::any_layer::Kind::Disk(layer.0))));
                 said

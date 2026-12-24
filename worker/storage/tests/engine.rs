@@ -60,7 +60,7 @@ impl State {
         self.volumes.iter().any(|(volume, found)| {
             found.chain.live.as_ref() == Some(name)
                 && !self.told.iter().any(|(_, told)| {
-                    matches!(told, Told::Frozen { volume: frozen, live } if frozen == volume && live != name)
+                    matches!(told, Told::Frozen { volume: frozen, live, .. } if frozen == volume && live != name)
                 })
         })
     }
@@ -1757,10 +1757,10 @@ fn a_freeze_while_writing_splits_the_writes_at_the_order() {
         }
     }
     assert!(seen_before > 0 && seen_after > 0);
-    assert!(place.record.told().contains(&Told::Frozen {
-        volume: VolumeName::from("v"),
-        live: LayerName::from("v-1"),
-    }));
+    assert!(place.record.told().iter().any(|told| matches!(
+        told,
+        Told::Frozen { volume, live, .. } if volume.as_str() == "v" && live.as_str() == "v-1"
+    )));
 }
 
 #[test]
@@ -2773,6 +2773,7 @@ fn a_dropped_volume_is_pushed_and_given_up_and_warms_again_from_the_pool() {
             Told::Frozen {
                 volume: frozen,
                 live,
+                ..
             } if *frozen == volume && live.as_str() != "v-1" => Some(live.clone()),
             _ => None,
         })
@@ -5144,7 +5145,7 @@ impl Cluster for CrashingAtFrozen {
         {
             let mut state = self.record.state.lock().expect("record");
             match &told {
-                Told::Frozen { volume, live } => {
+                Told::Frozen { volume, live, .. } => {
                     if let Some(found) = state.volumes.get_mut(volume)
                         && let Some(top) = found.chain.live.clone()
                         && top != *live
@@ -10271,6 +10272,523 @@ fn a_drop_waiting_for_its_kept_give_backs_ends_at_a_stop() {
         stopped.elapsed()
     );
     assert!(!told_dropped(&place, &volume), "nothing told dropped");
+}
+
+/// Rules 10: a freeze ordered only if written leaves a live layer unwritten
+/// since it was made as it is, told so, with a frozen layer under it or none,
+/// and freezes it as before when it was written. Said by the layer's own log:
+/// the same after the program starts again. A hundred such freezes of an idle
+/// disk freeze nothing and grow neither its chain nor its places.
+#[test]
+fn a_freeze_if_written_leaves_a_live_layer_unwritten_since_it_was_made_as_it_is() {
+    let place = Place::small();
+    let size = 16 * MIB;
+    let volume = VolumeName::from("v");
+    place.record.put("v", size, &[], Some("v-0"), None);
+    let mut model = Model::new(size);
+    let frozen_into = |place: &Place, live: &str| {
+        place.record.told().iter().any(|told| {
+            matches!(told, Told::Frozen { volume: frozen, live: into, .. } if *frozen == volume && into.as_str() == live)
+        })
+    };
+    let unwritten = |place: &Place| {
+        place
+            .record
+            .told()
+            .iter()
+            .filter(|told| matches!(told, Told::Unwritten { volume: left, .. } if *left == volume))
+            .count()
+    };
+    // The top frozen layer the last answer to a freeze said the volume has.
+    let top = |place: &Place| {
+        place
+            .record
+            .told()
+            .iter()
+            .rev()
+            .find_map(|told| match told {
+                Told::Frozen {
+                    volume: of, top, ..
+                }
+                | Told::Unwritten {
+                    volume: of, top, ..
+                } if *of == volume => Some(top.as_ref().map(LayerName::to_string)),
+                _ => None,
+            })
+            .expect("an answer")
+    };
+    {
+        let engine = place.worker("worker-0");
+        let disk = engine.warm(&volume).expect("warm");
+        // No frozen layer and nothing written: left as it is, named by nothing.
+        engine
+            .freeze_if_written(&volume, LayerName::from("v-1"))
+            .expect("a freeze left undone");
+        assert_eq!(unwritten(&place), 1);
+        assert_eq!(top(&place), None, "no frozen layer");
+        assert!(!frozen_into(&place, "v-1"));
+        assert_eq!(disk.layers(), vec!["v-0"], "its live layer alone");
+        // Written: frozen.
+        scribble(&mut model, &disk, 70, 20);
+        disk.flush().expect("a flush");
+        engine
+            .freeze_if_written(&volume, LayerName::from("v-1"))
+            .expect("freeze");
+        assert!(frozen_into(&place, "v-1"), "a written live layer is frozen");
+        assert_eq!(top(&place).as_deref(), Some("v-0"), "the layer frozen");
+        place.record.put("v", size, &["v-0"], Some("v-1"), None);
+        // Not written since: left as it is, told so, again and again.
+        settle(&engine);
+        let told_before = place.record.told().len();
+        for _ in 0..100 {
+            engine
+                .freeze_if_written(&volume, LayerName::from("v-2"))
+                .expect("a freeze left undone");
+        }
+        assert_eq!(unwritten(&place), 101);
+        assert_eq!(top(&place).as_deref(), Some("v-0"), "its top frozen layer");
+        assert!(!frozen_into(&place, "v-2"));
+        assert!(
+            place.record.told()[told_before..]
+                .iter()
+                .all(|told| matches!(told, Told::Unwritten { .. })),
+            "nothing but the answers is told: nothing frozen, made whole or granted"
+        );
+        assert_eq!(disk.layers(), vec!["v-0", "v-1"], "the chain is as it was");
+        // Written: frozen as before.
+        scribble(&mut model, &disk, 71, 50);
+        disk.flush().expect("a flush");
+        engine
+            .freeze_if_written(&volume, LayerName::from("v-2"))
+            .expect("freeze");
+        assert!(frozen_into(&place, "v-2"), "a written live layer is frozen");
+        assert_eq!(top(&place).as_deref(), Some("v-1"));
+        place
+            .record
+            .put("v", size, &["v-0", "v-1"], Some("v-2"), None);
+        settle(&engine);
+        model.check(&disk);
+        let _ = engine.stop();
+    }
+    // The program starts again: v-2 was not written, and its log says so.
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&volume).expect("warm again");
+    let before = unwritten(&place);
+    engine
+        .freeze_if_written(&volume, LayerName::from("v-3"))
+        .expect("a freeze left undone");
+    assert_eq!(
+        unwritten(&place),
+        before + 1,
+        "an unwritten live layer opened again is still unwritten"
+    );
+    assert_eq!(top(&place).as_deref(), Some("v-1"));
+    scribble(&mut model, &disk, 72, 20);
+    disk.flush().expect("a flush");
+    engine
+        .freeze_if_written(&volume, LayerName::from("v-3"))
+        .expect("freeze");
+    assert!(frozen_into(&place, "v-3"));
+    assert_eq!(top(&place).as_deref(), Some("v-2"));
+    model.check(&disk);
+    let _ = engine.stop();
+}
+
+/// Rules 10: an empty frozen layer the record took out of a volume's chain
+/// is taken out of the open disk's chain here, with the disk running and no
+/// read changed; ordered again, it is answered as done; a layer that holds
+/// something, or the live one, is refused with nothing changed; and once out,
+/// the layer is no longer in use here, so a forget lets it go.
+#[test]
+fn an_empty_frozen_layer_is_taken_out_of_a_running_disks_chain_and_no_read_changes() {
+    let place = Place::small();
+    let size = 16 * MIB;
+    let volume = VolumeName::from("v");
+    place.record.put("v", size, &[], Some("v-0"), None);
+    let mut model = Model::new(size);
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&volume).expect("warm");
+    scribble(&mut model, &disk, 81, 200);
+    engine
+        .freeze(&volume, LayerName::from("v-1"))
+        .expect("freeze");
+    place.record.put("v", size, &["v-0"], Some("v-1"), None);
+    // v-1 is frozen with nothing written to it.
+    engine
+        .freeze(&volume, LayerName::from("v-2"))
+        .expect("freeze an empty layer");
+    place
+        .record
+        .put("v", size, &["v-0", "v-1"], Some("v-2"), None);
+    scribble(&mut model, &disk, 82, 200);
+    disk.flush().expect("a flush");
+    settle(&engine);
+    model.check(&disk);
+    assert_eq!(disk.layers(), vec!["v-0", "v-1", "v-2"]);
+    // Refused, nothing changed: one that holds something, and the live one.
+    assert!(engine.unchain(&volume, &[LayerName::from("v-0")]).is_err());
+    assert!(engine.unchain(&volume, &[LayerName::from("v-2")]).is_err());
+    assert!(
+        engine
+            .unchain(&volume, &[LayerName::from("v-1"), LayerName::from("v-0")])
+            .is_err(),
+        "one refused refuses the order whole"
+    );
+    assert_eq!(disk.layers(), vec!["v-0", "v-1", "v-2"]);
+    // The record takes v-1 out; so does the disk, while it is written.
+    place.record.put("v", size, &["v-0"], Some("v-2"), None);
+    let out = std::thread::scope(|scope| {
+        let writer = scope.spawn(|| scribble(&mut model, &disk, 83, 200));
+        let out = engine
+            .unchain(&volume, &[LayerName::from("v-1")])
+            .expect("unchain");
+        writer.join().expect("the writer");
+        out
+    });
+    assert_eq!(out, vec![LayerName::from("v-1")]);
+    assert_eq!(disk.layers(), vec!["v-0", "v-2"]);
+    model.check(&disk);
+    // Ordered again, after a restart of the worker's program say: done.
+    assert_eq!(
+        engine
+            .unchain(&volume, &[LayerName::from("v-1")])
+            .expect("unchain again"),
+        Vec::<LayerName>::new()
+    );
+    // No longer in use here: a forget lets it go.
+    let refused = engine
+        .forget(&[LocalLayer::Disk(LayerName::from("v-1"))])
+        .expect("forget");
+    assert!(refused.is_empty(), "{refused:?}");
+    model.check(&disk);
+    let _ = engine.stop();
+}
+
+/// A volume whose chain has no layer at all (a point's disk the record's
+/// sweep left with none) opens and reads as zeroes; one with its live layer
+/// alone (a fresh disk) opens, is written and reads back.
+#[test]
+fn a_volume_with_no_layer_or_its_live_layer_alone_opens() {
+    let place = Place::small();
+    let size = 16 * MIB;
+    place.record.put("bare", size, &[], None, None);
+    place.record.put("fresh", size, &[], Some("fresh-0"), None);
+    let engine = place.worker("worker-0");
+    let bare = engine
+        .warm(&VolumeName::from("bare"))
+        .expect("warm a volume with no layer");
+    let mut read = vec![1u8; 64 * 1024];
+    bare.read(0, &mut read).expect("read");
+    assert!(
+        read.iter().all(|byte| *byte == 0),
+        "no layer reads as zeroes"
+    );
+    assert!(bare.layers().is_empty());
+    let mut model = Model::new(size);
+    let fresh = engine
+        .warm(&VolumeName::from("fresh"))
+        .expect("warm a live layer alone");
+    scribble(&mut model, &fresh, 91, 50);
+    fresh.flush().expect("a flush");
+    model.check(&fresh);
+    let _ = engine.stop();
+}
+
+/// Rules 10: a frozen layer made whole holding nothing is said to hold
+/// nothing, once; one that holds something is not; and the same layer opened
+/// whole by another worker's storage server is said so there too.
+#[test]
+fn a_frozen_layer_whole_and_holding_nothing_is_said_so_where_it_is_made_and_where_it_is_opened() {
+    let place = Place::small();
+    let size = 16 * MIB;
+    let volume = VolumeName::from("v");
+    place.record.put("v", size, &[], Some("v-0"), None);
+    let mut model = Model::new(size);
+    let empties = |place: &Place| -> Vec<LayerName> {
+        place
+            .record
+            .told()
+            .iter()
+            .filter_map(|told| match told {
+                Told::Empty(layers) => Some(layers.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    };
+    {
+        let engine = place.worker("worker-0");
+        let disk = engine.warm(&volume).expect("warm");
+        scribble(&mut model, &disk, 91, 100);
+        engine
+            .freeze(&volume, LayerName::from("v-1"))
+            .expect("freeze");
+        place.record.put("v", size, &["v-0"], Some("v-1"), None);
+        engine
+            .freeze(&volume, LayerName::from("v-2"))
+            .expect("freeze an empty layer");
+        place
+            .record
+            .put("v", size, &["v-0", "v-1"], Some("v-2"), None);
+        settle(&engine);
+        assert_eq!(
+            empties(&place),
+            vec![LayerName::from("v-1")],
+            "v-1 alone, once"
+        );
+        model.check(&disk);
+        engine.drop_volume(&volume).expect("drop");
+        let _ = engine.stop();
+    }
+    let told = empties(&place).len();
+    let other = place.worker("worker-1");
+    let disk = other.warm(&volume).expect("warm on another worker");
+    model.check(&disk);
+    let said: Vec<LayerName> = empties(&place)[told..].to_vec();
+    assert!(
+        said.contains(&LayerName::from("v-1")) && !said.contains(&LayerName::from("v-0")),
+        "opened whole elsewhere, the empty one is said there: {said:?}"
+    );
+    let _ = other.stop();
+}
+
+/// Makes on worker-0 volume v with v-0 written, then v-1 frozen with nothing
+/// written, v-2 live; settled, so v-1 is whole; the record has the chain so.
+fn a_chain_with_an_empty_layer(place: &Place, model: &mut Model) -> Arc<Engine> {
+    let volume = VolumeName::from("v");
+    place.record.put("v", 16 * MIB, &[], Some("v-0"), None);
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&volume).expect("warm");
+    scribble(model, &disk, 95, 100);
+    engine
+        .freeze(&volume, LayerName::from("v-1"))
+        .expect("freeze");
+    place.record.put("v", 16 * MIB, &["v-0"], Some("v-1"), None);
+    engine
+        .freeze(&volume, LayerName::from("v-2"))
+        .expect("freeze an empty layer");
+    place
+        .record
+        .put("v", 16 * MIB, &["v-0", "v-1"], Some("v-2"), None);
+    disk.flush().expect("a flush");
+    settle(&engine);
+    engine
+}
+
+/// Rules 10: a frozen layer of only zero writes, and one of only discards,
+/// holds something (each hides what is under it): neither is said to hold
+/// nothing, and an unchain of either is refused with nothing changed.
+#[test]
+fn a_layer_of_only_zeroes_or_only_discards_is_never_said_to_hold_nothing() {
+    let place = Place::small();
+    let size = 16 * MIB;
+    let volume = VolumeName::from("v");
+    place.record.put("v", size, &[], Some("v-0"), None);
+    let mut model = Model::new(size);
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&volume).expect("warm");
+    scribble(&mut model, &disk, 96, 100);
+    engine
+        .freeze(&volume, LayerName::from("v-1"))
+        .expect("freeze");
+    place.record.put("v", size, &["v-0"], Some("v-1"), None);
+    disk.write_zeroes(0, MIB).expect("zeroes");
+    model.bytes[..MIB as usize].fill(0);
+    engine
+        .freeze(&volume, LayerName::from("v-2"))
+        .expect("freeze the zeroes");
+    place
+        .record
+        .put("v", size, &["v-0", "v-1"], Some("v-2"), None);
+    disk.discard(2 * MIB, MIB).expect("a discard");
+    model.bytes[2 * MIB as usize..3 * MIB as usize].fill(0);
+    engine
+        .freeze(&volume, LayerName::from("v-3"))
+        .expect("freeze the discard");
+    place
+        .record
+        .put("v", size, &["v-0", "v-1", "v-2"], Some("v-3"), None);
+    disk.flush().expect("a flush");
+    settle(&engine);
+    model.check(&disk);
+    let said: Vec<Told> = place
+        .record
+        .told()
+        .into_iter()
+        .filter(|told| matches!(told, Told::Empty(_)))
+        .collect();
+    assert!(said.is_empty(), "nothing is said to hold nothing: {said:?}");
+    for layer in ["v-1", "v-2"] {
+        assert!(
+            engine.unchain(&volume, &[LayerName::from(layer)]).is_err(),
+            "{layer} holds something: its unchain is refused"
+        );
+    }
+    assert_eq!(
+        disk.layers(),
+        vec!["v-0", "v-1", "v-2", "v-3"],
+        "nothing changed"
+    );
+    model.check(&disk);
+    let _ = engine.stop();
+}
+
+/// Rules 10: a volume followed here whose record took an empty layer out of
+/// its chain: the unchain lets the follow go, the next follow is made again
+/// from the record's chain, and the layer is then in no use here.
+#[test]
+fn an_unchain_lets_a_follow_go_and_the_next_follow_is_made_from_the_record() {
+    let place = Place::small();
+    let mut model = Model::new(16 * MIB);
+    let volume = VolumeName::from("v");
+    let source = a_chain_with_an_empty_layer(&place, &mut model);
+    let follower = place.worker("worker-1");
+    follower.follow(&volume, None).expect("a follow");
+    assert!(
+        follower
+            .followed_volumes()
+            .expect("followed")
+            .contains(&volume)
+    );
+    place.record.put("v", 16 * MIB, &["v-0"], Some("v-2"), None);
+    follower
+        .unchain(&volume, &[LayerName::from("v-1")])
+        .expect("unchain");
+    assert!(
+        !follower
+            .followed_volumes()
+            .expect("followed")
+            .contains(&volume),
+        "the follow naming the layer is let go of"
+    );
+    follower.follow(&volume, None).expect("followed again");
+    assert!(
+        follower
+            .followed_volumes()
+            .expect("followed")
+            .contains(&volume)
+    );
+    let refused = follower
+        .forget(&[LocalLayer::Disk(LayerName::from("v-1"))])
+        .expect("forget");
+    assert!(
+        refused.is_empty(),
+        "the layer is in no use here: {refused:?}"
+    );
+    let _ = follower.stop();
+    let _ = source.stop();
+}
+
+/// Rules 10: a pinned copy of an empty layer the record took out of a
+/// volume's chain is let go of by the unchain: unpinned, and then forgotten.
+#[test]
+fn an_unchain_lets_go_of_a_pinned_copy_of_the_empty_layer() {
+    let place = Place::small();
+    let mut model = Model::new(16 * MIB);
+    let volume = VolumeName::from("v");
+    let source = a_chain_with_an_empty_layer(&place, &mut model);
+    let keeper = place.worker("worker-1");
+    let empty = AnyLayer::Disk(LayerName::from("v-1"));
+    keeper.pin(std::slice::from_ref(&empty));
+    let whole = (0..600).any(|_| {
+        let told = place
+            .record
+            .told()
+            .into_iter()
+            .any(|told| matches!(told, Told::Pinned { of, whole: true, .. } if of == empty));
+        if !told {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        told
+    });
+    assert!(whole, "the empty layer is pinned whole");
+    assert!(keeper.is_pinned(&LayerName::from("v-1")));
+    place.record.put("v", 16 * MIB, &["v-0"], Some("v-2"), None);
+    keeper
+        .unchain(&volume, &[LayerName::from("v-1")])
+        .expect("unchain");
+    assert!(!keeper.is_pinned(&LayerName::from("v-1")), "unpinned");
+    let refused = keeper
+        .forget(&[LocalLayer::Disk(LayerName::from("v-1"))])
+        .expect("forget");
+    assert!(refused.is_empty(), "the copy is forgotten: {refused:?}");
+    let _ = keeper.stop();
+    let _ = source.stop();
+}
+
+/// A chain naming a frozen layer that was never written and has no place in
+/// the pool does not open here: the layer is not whole in the pool, and the
+/// warm says which. (From rules 10 the record takes such a layer out of every
+/// chain at the raise, so no chain names one after it.)
+#[test]
+fn a_chain_naming_a_never_written_layer_with_no_place_does_not_open() {
+    let place = Place::small();
+    place
+        .record
+        .put("v", 16 * MIB, &["never"], Some("v-0"), None);
+    let engine = place.worker("worker-0");
+    assert!(matches!(
+        engine.warm(&VolumeName::from("v")),
+        Err(EngineError::NotWhole(AnyLayer::Disk(layer))) if layer.as_str() == "never"
+    ));
+    let _ = engine.stop();
+}
+
+/// Rules 10: after a restart, with its pins ordered again and nothing of them
+/// open yet, an unchain naming a pinned layer that holds something is refused
+/// with its pin kept and nothing changed; one naming the pinned empty layer
+/// opens it as its pin does, finds it empty and lets its pin go.
+#[test]
+fn after_a_restart_an_unchain_checks_a_pinned_layer_not_open_here_before_it_unpins() {
+    let place = Place::small();
+    let mut model = Model::new(16 * MIB);
+    let volume = VolumeName::from("v");
+    let source = a_chain_with_an_empty_layer(&place, &mut model);
+    let written = AnyLayer::Disk(LayerName::from("v-0"));
+    let empty = AnyLayer::Disk(LayerName::from("v-1"));
+    let pinned_whole = |place: &Place, layer: &AnyLayer| {
+        (0..600).any(|_| {
+            let told =
+                place.record.told().into_iter().any(
+                    |told| matches!(told, Told::Pinned { of, whole: true, .. } if of == *layer),
+                );
+            if !told {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            told
+        })
+    };
+    {
+        let keeper = place.worker("worker-1");
+        keeper.pin(&[written.clone(), empty.clone()]);
+        assert!(pinned_whole(&place, &written) && pinned_whole(&place, &empty));
+        let _ = keeper.stop();
+    }
+    place.record.put("v", 16 * MIB, &["v-0"], Some("v-2"), None);
+    let keeper = place.worker("worker-1");
+    keeper.pin(&[written.clone(), empty.clone()]);
+    assert!(
+        keeper.unchain(&volume, &[LayerName::from("v-0")]).is_err(),
+        "a pinned layer that holds something is not unchained"
+    );
+    assert!(keeper.is_pinned(&LayerName::from("v-0")), "its pin is kept");
+    assert!(
+        keeper.is_pinned(&LayerName::from("v-1")),
+        "nothing else changed"
+    );
+    keeper
+        .unchain(&volume, &[LayerName::from("v-1")])
+        .expect("unchain the empty one");
+    assert!(
+        !keeper.is_pinned(&LayerName::from("v-1")),
+        "the empty one is unpinned"
+    );
+    assert!(
+        keeper.is_pinned(&LayerName::from("v-0")),
+        "the other keeps its pin"
+    );
+    let _ = keeper.stop();
+    let _ = source.stop();
 }
 
 /// A write that waits behind the log's bound in the pool (a pool that holds

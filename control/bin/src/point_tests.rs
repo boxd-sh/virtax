@@ -157,6 +157,7 @@ fn two_points_failed() -> Vec<proto::change::Change> {
             base: String::from("dsk_1_base"),
         }),
         reported(Reported::Ready(proto::ReadyDisk {
+            layer: String::new(),
             disk: String::from("dsk_1"),
             size: 0,
             says: None,

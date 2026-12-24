@@ -473,6 +473,10 @@ message ReadyDisk {
   string disk = 1;
   uint64 size = 2;
   virtax.machine.ImageSays says = 3;
+  // From rules 10, of a disk made from an image: the layer the worker made.
+  // The record takes the disk as ready only when it is the layer the image
+  // has; otherwise the disk fails, saying both layers.
+  string layer = 4;
 }
 
 message TakenHere {
@@ -625,6 +629,10 @@ message Reported {
     GivenBack given_back = 22;
     Dropped dropped = 23;
     Local local = 24;
+    // From rules 10: a whole frozen layer of a disk, by its name, that the
+    // reporter's storage server found holds nothing. The record takes it out
+    // of every chain that names it.
+    string holds_nothing = 25;
   }
   string by = 100;
   uint64 incarnation = 101;

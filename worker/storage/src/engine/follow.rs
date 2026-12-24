@@ -284,6 +284,21 @@ impl Engine {
         Ok(followed)
     }
 
+    /// Lets go of the follow of `volume` if its frozen layers include any of
+    /// `layers`, which the record has taken out of the volume's chain: the
+    /// next follow is made from the record's chain as it is, as for any
+    /// other change of it. Whether one was let go of.
+    pub(super) fn unfollow_chain(&self, volume: &VolumeName, layers: &[LayerName]) -> bool {
+        let mut followers = self.followers();
+        let named = followers
+            .get(volume)
+            .is_some_and(|follower| follower.frozen.iter().any(|layer| layers.contains(layer)));
+        if named {
+            followers.remove(volume);
+        }
+        named
+    }
+
     pub(super) fn followed_layers(&self) -> BTreeSet<LayerName> {
         self.followers()
             .values()

@@ -159,9 +159,28 @@ pub enum Told {
         live: Option<LayerName>,
         held: bool,
     },
+    /// The volume's live layer is frozen into `live`; `top` is the layer
+    /// that freeze froze, its top frozen layer here then.
     Frozen {
         volume: VolumeName,
         live: LayerName,
+        top: Option<LayerName>,
+    },
+    /// A freeze ordered only if the volume's live layer was written since it
+    /// was made: it was not, so `live` goes on as it is and nothing is
+    /// frozen. `top` is the volume's top frozen layer here, if it has one.
+    Unwritten {
+        volume: VolumeName,
+        live: LayerName,
+        top: Option<LayerName>,
+    },
+    /// Frozen disk layers whole in the pool that hold nothing: no extent at
+    /// all, so that no read of a chain changes without them.
+    Empty(Vec<LayerName>),
+    /// An unchain done: `layers` are in the volume's chain here no more.
+    Unchained {
+        volume: VolumeName,
+        layers: Vec<LayerName>,
     },
     Pushed {
         layer: LayerName,
