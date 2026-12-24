@@ -662,6 +662,50 @@ struct Running {
     after: After,
     library_checked: Arc<AtomicBool>,
     boots: u64,
+    /// The asks of how the machine's command ended, while init answers them.
+    ends: Option<Ends>,
+    /// Whether init has answered this run's Begin: its ends are asked only
+    /// from then, as init forgets the ends of another machine whose point
+    /// this one was made from only as it hears this machine's Begin.
+    told_begin: Arc<AtomicBool>,
+    /// How many times the machine's init library was replaced: an init that
+    /// did not know how the command ended is asked again once it is.
+    replaced: Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// The asks of how an oci machine's command ended, made of its init while
+/// its vmm runs here, from the beginning: ended once dropped.
+struct Ends {
+    task: tokio::task::AbortHandle,
+    /// The library replacements counted when the asks began.
+    from: u64,
+    /// Whether an ask is on its way, its answer not yet reported.
+    asking: Arc<AtomicBool>,
+}
+
+/// How long the asks of how a machine's command ended are given, once its
+/// vmm has ended, to report an answer already on its way.
+const ENDS_LAST_ANSWER: Duration = Duration::from_secs(2);
+
+impl Ends {
+    /// Waits until no ask is on its way, or [`ENDS_LAST_ANSWER`] has passed:
+    /// an end init answered just before the machine went off is reported
+    /// before the machine's own end.
+    async fn last_answer(&self) {
+        let until = Instant::now() + ENDS_LAST_ANSWER;
+        while self.asking.load(Ordering::Acquire)
+            && !self.task.is_finished()
+            && Instant::now() < until
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+impl Drop for Ends {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 type Given = Arc<Mutex<BTreeSet<String>>>;
@@ -2030,6 +2074,9 @@ fn found_running(
         given: Given::default(),
         after: After::default(),
         library_checked: Arc::default(),
+        ends: None,
+        told_begin: Arc::default(),
+        replaced: Arc::default(),
     }
 }
 
@@ -7527,8 +7574,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     running.boots = boots;
                     running.telling = None;
                     running.begun = Arc::new(AtomicBool::new(false));
+                    running.told_begin = Arc::default();
                     running.after.send_replace(Moment::None);
                     running.library_checked = Arc::default();
+                    running.ends = None;
                     running.given = Given::default();
                     running.altered = alter::Altered::default();
                 }
@@ -8053,6 +8102,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     unless_stopped(&stopping, self.start(state, id, wanted)).await?;
                     if wanted.wanted == Phase::Running {
                         self.tell(id, wanted);
+                        self.ask_ends(id, wanted);
                     }
                     match wanted.wanted {
                         Phase::Paused => {
@@ -8099,6 +8149,16 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 }
             }
             (Some(Phase::Stopped | Phase::Hibernated), _) => {
+                // No end the machine's init tells is reported after the
+                // vmm's own: an answer already on its way is given a moment
+                // to be reported, then the asks end.
+                if let Some(ends) = self
+                    .running
+                    .as_mut()
+                    .and_then(|running| running.ends.take())
+                {
+                    ends.last_answer().await;
+                }
                 self.give_up_machine(id, Leaving::Stays).await?;
                 self.let_disks_go(id, wanted).await?;
                 self.report(id, Phase::Stopped);
@@ -8139,6 +8199,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 if phase == Phase::Running {
                     self.alter(state, id, wanted).await;
                     self.tell(id, wanted);
+                    self.ask_ends(id, wanted);
                 }
             }
             (Some(_), Phase::Hibernated) => {
@@ -8191,6 +8252,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     self.order(id, Steer::Resume).await?;
                     self.alter(state, id, wanted).await;
                     self.tell(id, wanted);
+                    self.ask_ends(id, wanted);
                     if self.reached(wanted) {
                         self.report(id, Phase::Running);
                     }
@@ -8246,6 +8308,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 if phase == Phase::Running {
                     self.alter(state, id, wanted).await;
                     self.tell(id, wanted);
+                    self.ask_ends(id, wanted);
                 }
                 if wanted.phase != phase && (phase == Phase::Paused || self.reached(wanted)) {
                     self.report(id, phase);
@@ -8415,6 +8478,54 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .is_some_and(|running| running.reached(wanted))
     }
 
+    /// Asks the machine's init how its command ended while it runs here,
+    /// from the beginning (the first end on: this vmm's, a move's or a
+    /// wake's, after this worker's own start), and again each time it is
+    /// answered, the end answered being what init takes as heard. An end
+    /// after which the machine goes off is reported as it comes (see
+    /// [`reported_end`]). An init that does not know the question is asked
+    /// again only once its library is replaced. Nothing is asked of a
+    /// machine on its way here that has not run here, nor before init has
+    /// answered this run's Begin: a machine made from another's point has
+    /// that machine's ends in its init until init hears its own Begin.
+    fn ask_ends(&mut self, id: &MachineId, wanted: &Machine) {
+        let node = self.node();
+        if wanted.begin.is_none() || wanted.arriving.is_some() || wanted.on.as_ref() != Some(&node)
+        {
+            return;
+        }
+        let Some(running) = self.running.as_mut() else {
+            return;
+        };
+        if !running.told_begin.load(Ordering::Acquire) {
+            return;
+        }
+        let replaced = running.replaced.load(Ordering::Acquire);
+        if running
+            .ends
+            .as_ref()
+            .is_some_and(|ends| !ends.task.is_finished() || ends.from == replaced)
+        {
+            return;
+        }
+        let (socket, cluster, machine) = (
+            running.socket.clone(),
+            Arc::clone(&self.shared.parts.cluster),
+            id.clone(),
+        );
+        let asking = Arc::new(AtomicBool::new(false));
+        let on_its_way = Arc::clone(&asking);
+        let task = tokio::spawn(async move {
+            ask_ends_until_gone(&socket, cluster.as_ref(), &machine, &on_its_way).await;
+        })
+        .abort_handle();
+        running.ends = Some(Ends {
+            task,
+            from: replaced,
+            asking,
+        });
+    }
+
     fn tell(&mut self, id: &MachineId, wanted: &Machine) {
         let told = match self.told(wanted) {
             Some(Ok(told)) => told,
@@ -8460,7 +8571,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .clone()
             .filter(|_| !running.library_checked.load(Ordering::Acquire));
         let library_checked = Arc::clone(&running.library_checked);
+        let replaced = Arc::clone(&running.replaced);
         let begun = Arc::clone(&running.begun);
+        let told_begin = Arc::clone(&running.told_begin);
         let beginning = Arc::clone(&running.beginning);
         let answered = Arc::new(AtomicBool::new(false));
         let answering = Arc::clone(&answered);
@@ -8498,6 +8611,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             async move {
             gaining.await;
             telling.await;
+            told_begin.store(true, Ordering::Release);
             beginning.answered();
             answering.store(true, Ordering::Release);
             moment_told(&machine, &after, &told_orders).await;
@@ -8512,7 +8626,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             };
             if let Some(library) = library {
                 match crate::services::library::ensure(&machine, &mut told_orders, &library).await {
-                    Ok(_) => library_checked.store(true, Ordering::Release),
+                    Ok(swapped) => {
+                        if swapped {
+                            replaced.fetch_add(1, Ordering::AcqRel);
+                        }
+                        library_checked.store(true, Ordering::Release);
+                    }
                     Err(error) => {
                         tracing::warn!(%machine, "the machine's init library could not be checked: {error:#}");
                     }
@@ -9595,6 +9714,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             )),
             after: After::default(),
             library_checked: Arc::default(),
+            ends: None,
+            told_begin: Arc::default(),
+            replaced: Arc::default(),
         })
     }
 
@@ -9719,6 +9841,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 )),
                 after: After::default(),
                 library_checked: Arc::default(),
+                ends: None,
+                told_begin: Arc::default(),
+                replaced: Arc::default(),
             }),
             Err(error) => {
                 socket.end().await?;
@@ -12112,6 +12237,117 @@ fn waiting_point(state: &State, id: &MachineId) -> Option<PointId> {
                 && !point.ready
         })
         .map(|(point, _)| point.clone())
+}
+
+/// How long an ask of how a machine's command ended waits before it is
+/// made again after one that failed: doubled after each failure in a row, up
+/// to [`ENDS_AGAIN_AT_MOST`], and back to this once one is answered.
+const ENDS_AGAIN: Duration = Duration::from_secs(1);
+const ENDS_AGAIN_AT_MOST: Duration = Duration::from_secs(30);
+
+/// Asks init through `socket` how `machine`'s command ended, again and
+/// again, reporting each end as [`reported_end`] says, until init says it
+/// does not know the question or the vmm listens no more. A failed ask (the
+/// vmm refuses one while the machine is paused or held still, a call that
+/// breaks) is made again after a pause that doubles to half a minute, so a
+/// machine paused for long costs a call a half minute. `asking` is set while
+/// an ask is on its way.
+async fn ask_ends_until_gone<C: Cluster>(
+    socket: &std::path::Path,
+    cluster: &C,
+    machine: &MachineId,
+    asking: &AtomicBool,
+) {
+    let mut after = 0;
+    let mut pause = ENDS_AGAIN;
+    loop {
+        asking.store(true, Ordering::Release);
+        let answered = crate::inside::ended(socket, after).await;
+        // An answer is reported before the ask counts as done: a stop waits
+        // for an end already on its way to be in the record first.
+        if let Ok(Some(end)) = &answered {
+            reported_end(cluster, machine, end);
+            after = end.number;
+        }
+        asking.store(false, Ordering::Release);
+        match answered {
+            Ok(_) => pause = ENDS_AGAIN,
+            Err(error) if crate::inside::unknown_to_init(&error) => {
+                tracing::info!(%machine, "the machine's init does not say how its command ended: it is asked again once its library is replaced");
+                return;
+            }
+            Err(error) => {
+                if !crate::vmm::listened(socket) {
+                    tracing::debug!(%machine, "the machine's vmm listens no more: how its command ended is asked no more");
+                    return;
+                }
+                tracing::debug!(%machine, again_s = pause.as_secs(), "how the machine's command ended is asked again: {error:#}");
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(ENDS_AGAIN_AT_MOST);
+            }
+        }
+    }
+}
+
+/// Reports `end` of `machine`'s command, as its init answered it, when the
+/// machine goes off after it, while the view wants the machine running or
+/// paused (a machine a person stopped shows no end), and when it differs
+/// from what the cluster's record has (an end asked again from the
+/// beginning is not reported twice). An end after which init starts the
+/// command again is not reported, nor one whose how is not an exit code or a
+/// signal's name ([`ended_as`]).
+fn reported_end<C: Cluster>(cluster: &C, machine: &MachineId, end: &virtax_init_proto::init::End) {
+    let Some(how) = ended_as(end) else {
+        tracing::warn!(%machine, number = end.number, how = ?end.how, "the machine's init tells an end that is no exit code and no signal's name: it is not reported");
+        return;
+    };
+    if !end.goes_off {
+        tracing::debug!(%machine, number = end.number, ?how, "the machine's command ended and is started again: not reported");
+        return;
+    }
+    let view = cluster.state();
+    let Some(found) = view.machines.get(machine) else {
+        return;
+    };
+    if !matches!(found.wanted, Phase::Running | Phase::Paused) || found.ended.as_ref() == Some(&how)
+    {
+        return;
+    }
+    tracing::info!(%machine, number = end.number, ?how, "the machine's command ended, and the machine goes off after it");
+    cluster.register(Change::Ended {
+        machine: machine.clone(),
+        how,
+    });
+}
+
+/// The most bytes of a signal's name, as init tells it: every Linux signal's
+/// name, RTMIN+15 included, is shorter.
+const SIGNAL_NAME_AT_MOST: usize = 16;
+
+/// How `end` ended, as the record keeps it: an exit code, 0 to 255 (127 for
+/// a command that could not be started), or a signal's name without SIG,
+/// capital letters and digits with `+` or `-`, at most
+/// [`SIGNAL_NAME_AT_MOST`] bytes. The name is the guest's own text: anything
+/// else is none, and is not reported.
+fn ended_as(end: &virtax_init_proto::init::End) -> Option<crate::state::Ended> {
+    use virtax_init_proto::init::end::How;
+    match end.how.as_ref()? {
+        How::Code(code) if (0..=255).contains(code) => Some(crate::state::Ended::Code(*code)),
+        How::Code(_) => None,
+        How::Signal(name)
+            if !name.is_empty()
+                && name.len() <= SIGNAL_NAME_AT_MOST
+                && name.bytes().all(|byte| {
+                    byte.is_ascii_uppercase()
+                        || byte.is_ascii_digit()
+                        || byte == b'+'
+                        || byte == b'-'
+                }) =>
+        {
+            Some(crate::state::Ended::Signal(name.clone()))
+        }
+        How::Signal(_) => None,
+    }
 }
 
 /// The layers a machine held still freezes a volume to, in turn, ending
