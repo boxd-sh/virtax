@@ -146,12 +146,18 @@ fn a_host_is_reached_with_the_computer_s_ssh() {
             .map(|pair| pair[1].as_str())
             .collect();
         assert!(options.contains(&"BatchMode=yes"), "{args:?}");
-        let shared = options.iter().any(|option| option.starts_with("Control"));
+        let shared = options.contains(&"ControlMaster=auto");
         assert_eq!(
             shared,
             cfg!(unix) && !args.iter().any(|arg| arg == "-N"),
-            "a connection is shared where the client can: {args:?}"
+            "the installer's own connection is shared where the client can, by no tunnel: {args:?}"
         );
+        if !shared {
+            assert!(
+                options.contains(&"ControlMaster=no") && options.contains(&"ControlPath=none"),
+                "a call that shares nothing takes no master of the person's either: {args:?}"
+            );
+        }
         let at = args
             .iter()
             .position(|arg| arg == "c1")
