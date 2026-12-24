@@ -1198,6 +1198,98 @@ async fn a_disk_moved_while_its_destination_decides_from_before_each_switch_keep
     .await;
 }
 
+/// The frozen layers the record's chain of `disk` has.
+fn frozen_of(bench: &Bench, disk: &str) -> Vec<String> {
+    bench
+        .agreed()
+        .table::<virtax_cluster::state::Volumes>()
+        .get(&disk.to_owned())
+        .map(|volume| {
+            volume
+                .chain
+                .iter()
+                .filter(|layer| layer.is() == cluster::chain_layer::Is::Frozen)
+                .map(|layer| layer.layer.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// From the tenth rules, a move through a point freezes a machine's disk
+/// that was written and leaves one that was not as it is: a machine whose
+/// boot disk is written all along and whose second disk never is moves to a
+/// worker that cannot have its vmm built ahead, so through a point; its
+/// boot disk has one frozen layer more, its second disk the chain it had,
+/// and it runs there.
+#[tokio::test(flavor = "multi_thread")]
+async fn from_the_tenth_rules_a_move_through_a_point_leaves_an_unwritten_disk_as_it_is() {
+    let bench = Bench::up(16, None).await;
+    assert!(
+        virtax_cluster::rules_of(&bench.agreed()) >= 10,
+        "the bench's cluster is at the tenth rules"
+    );
+    let (moved, boot, idle) = ("mch-p", "dsk-mch-p", "dsk-mch-p-idle");
+    bench.disk(boot, DISK).await;
+    bench.disk(idle, DISK).await;
+    bench
+        .propose(cluster::change::Change::CreateMachine(
+            cluster::CreateMachine {
+                id: moved.into(),
+                made: None,
+                start: Some(model::Start {
+                    from: Some(model::start::From::Efi(model::FromEfi {
+                        architecture: None,
+                        disk: boot.into(),
+                        size: Some(model::Size {
+                            cpus: 1,
+                            memory: 64 << 20,
+                            most: None,
+                        }),
+                    })),
+                }),
+                described: None,
+                devices: vec![cluster::NewDevice {
+                    kind: Some(cluster::new_device::Kind::Block(model::BlockDevice {
+                        name: "idle".into(),
+                        disk: idle.into(),
+                        mount_at: None,
+                    })),
+                }],
+                on: "worker-0".into(),
+            },
+        ))
+        .await;
+    bench
+        .until_on(moved, "worker-0", model::Phase::Running)
+        .await;
+    let writing = Writing::start(moved, boot, &bench.serves());
+    bench.ok("the first writes", writing.until_written(LEG / 4).await);
+    let (boot_before, idle_before) = (frozen_of(&bench, boot), frozen_of(&bench, idle));
+    bench.sides[1]
+        .processes
+        .starts
+        .old
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    if let Err(why) = bench.move_to(moved, "worker-1").await {
+        bench.fail(&format!("the move is refused: {why}"));
+    }
+    bench
+        .until_on(moved, "worker-1", model::Phase::Running)
+        .await;
+    let (boot_after, idle_after) = (frozen_of(&bench, boot), frozen_of(&bench, idle));
+    assert_eq!(
+        boot_after.len(),
+        boot_before.len() + 1,
+        "the written disk is frozen by the point: {boot_before:?} then {boot_after:?}"
+    );
+    assert_eq!(
+        idle_after, idle_before,
+        "the disk not written is left as it is"
+    );
+    let _ = writing.end();
+    bench.down().await;
+}
+
 mod slowed {
     use std::future::Future;
 
