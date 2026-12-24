@@ -1043,19 +1043,31 @@ impl LayerStore {
         if state.local_from == u64::MAX {
             return Ok(false);
         }
+        // The chunks fetched in the last segment before the copy began are
+        // not kept, as an open with the copy's local_from would not keep
+        // them: its writer may have written on there since.
+        let unsure = (state.local_from != 0).then(|| (state.local_from - 1) / segment);
+        let have = dir.join("have");
+        let fetched: Vec<u64> = fs::read(&have)
+            .unwrap_or_default()
+            .as_chunks::<HAVE_BYTES>()
+            .0
+            .iter()
+            .map_while(|record| decode_have(record))
+            .filter(|kept| Some(kept * chunk / segment) != unsure)
+            .collect();
         let first = state.local_from.div_ceil(chunk);
-        let kept: Vec<u8> = (first..safe_below / chunk)
-            .filter(|chunk_at| dir.join((chunk_at * chunk / segment).to_string()).exists())
+        let own = (first..safe_below / chunk)
+            .filter(|chunk_at| dir.join((chunk_at * chunk / segment).to_string()).exists());
+        let records: Vec<u8> = fetched
+            .into_iter()
+            .chain(own)
             .flat_map(encode_have)
             .collect();
-        let have = dir.join("have");
-        let mut file = OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(&have)
-            .map_err(io(format!("opening {}", have.display())))?;
-        file.write_all(&kept)
-            .and_then(|()| file.sync_all())
+        let temporary = dir.join("have.new");
+        fs::write(&temporary, records)
+            .and_then(|()| fs::File::open(&temporary)?.sync_all())
+            .and_then(|()| fs::rename(&temporary, &have))
             .map_err(io(format!("recording what {} kept", dir.display())))?;
         crate::durable::synced(&have);
         let state = LayerState {
