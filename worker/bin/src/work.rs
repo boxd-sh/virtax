@@ -4462,7 +4462,9 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     /// a freeze to the layer the storage server already writes makes none.
     /// Nothing is ordered for the disks of a machine whose work is under way
     /// here: a capture or a hibernation orders the freezes it needs itself,
-    /// stepping through the same layers first.
+    /// stepping through the same layers first. Nor for those of a machine
+    /// with a point neither taken nor failed: a point's disks are frozen
+    /// only while its machine is held still for it.
     fn freeze_what_the_state_froze(&self, state: &State) {
         let node = self.shared.node();
         let ours: BTreeSet<VolumeName> = self
@@ -4528,6 +4530,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .flat_map(|machine| machine.disks.iter().map(|disk| disk.volume.clone()))
             .collect();
         let now = self.shared.parts.cluster.state();
+        let waiting = waiting_tops(&now);
         let behind: Vec<(VolumeName, LayerName, bool)> = open
             .iter()
             .filter(|volume| warm.contains(*volume) && !working.contains(*volume))
@@ -4535,6 +4538,17 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 let found = now.volumes.get(volume)?;
                 let named = found.live.clone()?;
                 let here = lives.get(volume);
+                // A point's disks are frozen only while its machine is held
+                // still for it: the layer a point neither taken nor failed
+                // names as its disk's top is never frozen here on its own,
+                // nor anything of a disk whose point's top is not known here.
+                // Layers under it are stepped through as before.
+                if let Some(tops) = waiting.get(volume) {
+                    match (tops, here) {
+                        (Some(tops), Some(here)) if !tops.contains(here) => {}
+                        _ => return None,
+                    }
+                }
                 let next = steps(&found.frozen, here, &named).into_iter().next()?;
                 Some((volume.clone(), next, here.is_some()))
             })
@@ -8045,6 +8059,13 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         .is_some_and(|to| *to != self.shared.node()) =>
             {
                 let to = wanted.moving.clone().expect("the machine is moving");
+                // A point asked before the move is taken first, here, while
+                // the machine is held still for it: its disks are frozen only
+                // then, never by the move's freeze.
+                if let Some(point) = waiting_point(&self.parts.cluster.state(), id) {
+                    tracing::info!(%id, %to, %point, "the machine's move waits until its capture is taken here: a point's disks are frozen only while its machine is held still for it");
+                    return Ok(());
+                }
                 let span = machine_span(
                     virtax_program::telemetry::metrics::spans::MACHINE_MOVE,
                     None,
@@ -11672,6 +11693,57 @@ fn runs_elsewhere_by_mistake(state: &State, id: &MachineId, phase: Phase) -> boo
         && state.machines.get(id).is_some_and(|machine| {
             matches!(machine.wanted, Phase::Running | Phase::Paused) && machine.on.is_some()
         })
+}
+
+/// Of each disk of a machine that has a point neither taken nor failed, as
+/// `state` has them: the frozen layer each such point names as its disk's
+/// top, which is frozen only while the machine is held still for the point;
+/// None where a point's disk, or its top, is not known.
+fn waiting_tops(state: &State) -> BTreeMap<VolumeName, Option<BTreeSet<LayerName>>> {
+    let mut waiting: BTreeMap<VolumeName, Option<BTreeSet<LayerName>>> = BTreeMap::new();
+    for point in state
+        .points
+        .values()
+        .filter(|point| point.kept == Kept::ForCallers && point.taken.is_none() && !point.failed)
+    {
+        let Some(machine) = state.machines.get(&point.of) else {
+            continue;
+        };
+        for disk in &machine.disks {
+            let top = point
+                .disks
+                .iter()
+                .find(|taken| taken.name == disk.name)
+                .and_then(|taken| state.volumes.get(&taken.volume))
+                .and_then(|volume| volume.frozen.last().cloned());
+            let tops = waiting
+                .entry(disk.volume.clone())
+                .or_insert_with(|| Some(BTreeSet::new()));
+            match (tops.as_mut(), top) {
+                (Some(tops), Some(top)) => {
+                    tops.insert(top);
+                }
+                _ => *tops = None,
+            }
+        }
+    }
+    waiting
+}
+
+/// The first point of machine `id` neither taken nor failed, as `state` has
+/// it: a move of the machine waits until it is taken, as a point's disks are
+/// frozen only while its machine is held still for it.
+fn waiting_point(state: &State, id: &MachineId) -> Option<PointId> {
+    state
+        .points
+        .iter()
+        .find(|(_, point)| {
+            point.of == *id
+                && point.kept == Kept::ForCallers
+                && point.taken.is_none()
+                && !point.failed
+        })
+        .map(|(point, _)| point.clone())
 }
 
 /// The layers a machine held still freezes a volume to, in turn, ending

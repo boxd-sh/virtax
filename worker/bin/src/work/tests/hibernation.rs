@@ -110,6 +110,9 @@ struct Kept {
 #[derive(Clone, Default)]
 pub(super) struct Memories {
     kept: Arc<Mutex<Kept>>,
+    /// Every freeze is refused as the host's module refuses one of a region
+    /// that has as many layers as a region may have.
+    pub(super) refusing_freezes: Arc<AtomicBool>,
     holding_saves: Arc<AtomicBool>,
     saves_begun: Arc<AtomicUsize>,
     holding_brings: Arc<AtomicBool>,
@@ -157,6 +160,12 @@ impl Memory for Memories {
     }
 
     fn freeze(&self, region: &RegionName, own: &MemoryLayerName) -> anyhow::Result<Made> {
+        if self
+            .refusing_freezes
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(std::io::Error::from_raw_os_error(libc::ENOSPC).into());
+        }
         let mut kept = self.kept.lock().unwrap();
         let (mut under, old, size) = kept
             .regions
