@@ -3123,6 +3123,70 @@ fn started(state: &State, start: Option<model::Start>) -> Result<Started, Refusa
 #[cfg(test)]
 mod point_inside_tests;
 
+/// Why a machine to be made from `point`, over the boot disk `boot` and the
+/// blocks `blocks` (each by its name and its disk), is refused for its disks:
+/// each block the point names is given only a disk of the same size as the
+/// point's disk of that name, that holds what it holds and to which nothing
+/// has been written since: a copy of it, or the very disk the point was
+/// taken of. Any other disk is refused as not lining up with the point,
+/// naming the block. A block the point does not name, a point there is
+/// none of and one not ready are left to the change, which refuses them.
+/// Control asks it before it proposes the machine.
+pub fn point_disks_refused<'a>(
+    state: &State,
+    point: &str,
+    boot: &'a str,
+    blocks: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Option<Refusal> {
+    let point = state.table::<Points>().get(&String::from(point))?;
+    let given: HashMap<&str, &str> = std::iter::once((BOOT_BLOCK, boot)).chain(blocks).collect();
+    point.disks.iter().find_map(|own| {
+        let disk = given.get(own.name.as_str())?;
+        (!holds_what_it_holds(state, &own.disk, disk)).then(|| {
+            model::Mismatch {
+                device: own.name.clone(),
+            }
+            .into()
+        })
+    })
+}
+
+/// Whether `disk` is of the same size as the point's disk `own`, holds what
+/// it holds and has nothing written to it since: its frozen layers, but for
+/// those that hold nothing, are `own`'s, no worker has it or may still write
+/// to it, and its live layer holds nothing.
+fn holds_what_it_holds(state: &State, own: &str, disk: &str) -> bool {
+    let disks = state.table::<Disks>();
+    let (Some(of_point), Some(given)) = (
+        disks.get(&String::from(own)),
+        disks.get(&String::from(disk)),
+    ) else {
+        return false;
+    };
+    if of_point.size != given.size {
+        return false;
+    }
+    let holding = |volume: &proto::Volume| -> Vec<String> {
+        volume
+            .chain
+            .iter()
+            .filter(|layer| layer.is() == Is::Frozen)
+            .filter(|layer| pool::has_segments(state, &disk_layer(&layer.layer)))
+            .map(|layer| layer.layer.clone())
+            .collect()
+    };
+    let (Some(of_point), Some(given)) = (volume(state, own), volume(state, disk)) else {
+        return false;
+    };
+    let unwritten = !written_by_a_worker(given)
+        && given
+            .chain
+            .last()
+            .filter(|top| top.is() == Is::Live)
+            .is_none_or(|top| !pool::has_segments(state, &disk_layer(&top.layer)));
+    unwritten && holding(given) == holding(of_point)
+}
+
 fn lines_up(point: &model::Point, ours: &[model::device::Kind]) -> Result<(), Refusal> {
     let theirs: Vec<&model::device::Kind> = devices(point.shape.as_ref())
         .filter(|kind| device_name(kind) != BOOT_BLOCK)

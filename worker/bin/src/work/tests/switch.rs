@@ -1092,34 +1092,53 @@ async fn a_move_reads_its_last_through_its_rounds_reader_and_lets_go_of_it_after
 /// rounds' rule before the pause: here the round before sent nothing (no
 /// rate to judge by), so a page written meanwhile takes one more round.
 /// Once only: the page written again during that round goes with the last,
-/// and no further round is taken for it.
+/// and no further round is taken for it. The page is written from the
+/// guard's ask on, whatever rounds the switch waited for before it.
 #[tokio::test]
 async fn what_is_written_while_the_switch_is_readied_takes_one_more_round_once() {
-    let name = "prepared-written-meanwhile";
+    one_more_round_once("prepared-written-meanwhile").await;
+}
+
+/// As [`what_is_written_while_the_switch_is_readied_takes_one_more_round_once`],
+/// after rounds the switch waited for (here until the other worker has built
+/// its vmm ahead, from round 3): the guard's round is judged by the rounds'
+/// rule, not as one more round the switch waits for.
+#[tokio::test]
+async fn what_is_written_while_the_switch_is_readied_after_it_waited_takes_one_more_round_once() {
+    one_more_round_once("late-prepared-written-meanwhile").await;
+}
+
+async fn one_more_round_once(name: &str) {
     let handed = hand_over_shaped(name, Some(built()), "worker-1", |module| {
-        module.asks = [
-            Vec::new(),
-            Vec::new(),
-            vec![(0, 4096)],
-            vec![(0, 4096)],
-            vec![(0, 4096)],
-        ]
-        .into();
+        module.from_guard = Some(super::FromGuard::new(name, vec![(0, 4096)]));
     })
     .await;
     assert_eq!(
         handed.state.machines[&MachineId::from(name)].on,
         Some("worker-1".into())
     );
+    let [guard, after_one_more, last] = handed.guard_rounds.as_slice() else {
+        panic!(
+            "asked at the guard, after the one more round, and for the last: {:?}, of {:?}",
+            handed.guard_rounds, handed.asked
+        );
+    };
+    assert_eq!(
+        (*after_one_more, *last),
+        (guard + 1, guard + 1),
+        "one more round after the guard, and none after it: {:?}",
+        handed.asked
+    );
     let written: Vec<&Seen> = handed
         .asked
         .iter()
         .filter(|seen| matches!(seen, Seen::Written(_)))
         .collect();
-    assert_eq!(
-        written.len(),
-        5,
-        "asked before the rounds, after round 0, before the pause (the guard), after the one more round, and for the last: {written:?}"
+    assert!(
+        written[written.len() - 3..]
+            .iter()
+            .all(|seen| **seen == Seen::Written(vec![(0, 4096)])),
+        "the page is told at each of the three: {written:?}"
     );
 }
 

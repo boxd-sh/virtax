@@ -34,6 +34,35 @@ const VRINGS: u64 = VERSION_1 | RING_EVENT_IDX | RING_INDIRECT_DESC | MRG_RXBUF;
 
 pub type Mac = [u8; 6];
 
+/// The host's device every pair of a net is served through.
+pub const VHOST_NET: &str = "/dev/vhost-net";
+
+/// Why the device of [`VHOST_NET`] cannot serve a net: it cannot be opened,
+/// or it refuses to be set up once it is.
+fn unmade(error: vhost::Error) -> Unmade {
+    match error {
+        vhost::Error::VhostOpen(error) => Unmade::Vhost {
+            path: VHOST_NET.to_owned(),
+            error,
+        },
+        error => Unmade::Owned {
+            path: VHOST_NET.to_owned(),
+            error: error.into(),
+        },
+    }
+}
+
+/// Why a net cannot be made for a machine.
+#[derive(Debug, thiserror::Error)]
+pub enum Unmade {
+    #[error("cannot open {path}: {error}")]
+    Vhost { path: String, error: std::io::Error },
+    #[error("cannot set up {path}: {error:#}")]
+    Owned { path: String, error: anyhow::Error },
+    #[error("cannot open the tap: {0}")]
+    Tap(std::io::Error),
+}
+
 pub fn mac(address: Ipv4Addr) -> Mac {
     let [a, b, c, d] = address.octets();
     [0x02, 0x00, a, b, c, d]
@@ -63,14 +92,32 @@ pub struct Net {
 }
 
 impl Net {
-    pub fn new(mac: Mac, largest: u16, tap: &str, pairs: usize) -> std::io::Result<Self> {
+    /// A net of `pairs` queue pairs on `tap`, each served through a device
+    /// of [`VHOST_NET`] opened and owned now, as the machine is built: a host
+    /// that cannot give them fails the machine's start, and never leaves a
+    /// machine running with a net that carries nothing.
+    pub fn new(
+        mac: Mac,
+        largest: u16,
+        tap: &str,
+        pairs: usize,
+        memory: &GuestMemoryMmap,
+    ) -> Result<Self, Unmade> {
+        let pairs = pairs.max(1);
+        let idle = (0..pairs)
+            .map(|_| {
+                let device = Vhost::new(Arc::new(memory.clone())).map_err(unmade)?;
+                device.set_owner().map_err(unmade)?;
+                Ok(device)
+            })
+            .collect::<Result<Vec<_>, Unmade>>()?;
         Ok(Self {
             mac,
             largest,
             tap: tap.to_owned(),
-            taps: Queues::open(tap, pairs.max(1))?,
+            taps: Queues::open(tap, pairs).map_err(Unmade::Tap)?,
             pairs: Vec::new(),
-            idle: Vec::new(),
+            idle,
             control: None,
         })
     }
@@ -211,28 +258,32 @@ impl Backend for Net {
         self.taps.offload(offload)?;
         let memory = Arc::new(activation.memory);
         let pairs = usize::from(self.pairs());
-        let mut queues = activation.queues.into_iter();
-        let mut started = Vec::with_capacity(pairs);
-        for pair in 0..pairs {
-            let (Some(Some(receive)), Some(Some(transmit))) = (queues.next(), queues.next()) else {
-                continue;
-            };
-            started.push(Pair {
-                first: pair * 2,
-                vhost: self.start_pair(&memory, features, pair, [receive, transmit])?,
-            });
-        }
-        self.pairs = started;
-        if let Some(Some(control)) = queues.next() {
+        let mut queues = activation.queues;
+        // The control queue is served first, and whatever becomes of the
+        // pairs: a guest waits on its answer, spinning, and is never left
+        // waiting for one that does not come.
+        if let Some(Some(control)) = queues.get_mut(pairs * 2).map(Option::take) {
             let stop = Stop::new()?;
             let watching = stop.clone();
+            let serving = Arc::clone(&memory);
             let thread = std::thread::Builder::new()
                 .name("virtax-net-control".into())
-                .spawn(move || serve_control(&memory, control, &watching))?;
+                .spawn(move || serve_control(&serving, control, &watching))?;
             self.control = Some(Control {
                 index: pairs * 2,
                 stop,
                 thread,
+            });
+        }
+        let mut queues = queues.into_iter();
+        for pair in 0..pairs {
+            let (Some(Some(receive)), Some(Some(transmit))) = (queues.next(), queues.next()) else {
+                continue;
+            };
+            let vhost = self.start_pair(&memory, features, pair, [receive, transmit])?;
+            self.pairs.push(Pair {
+                first: pair * 2,
+                vhost,
             });
         }
         Ok(())
@@ -353,6 +404,20 @@ fn serve_control(memory: &GuestMemoryMmap, mut active: Active, stop: &Stop) -> Q
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A host with no vhost-net device gives no net: the words name the
+    /// device and why it cannot be opened, not the vhost crate's own.
+    #[test]
+    fn a_vhost_net_that_cannot_be_opened_is_said_by_its_path_and_why() {
+        let unmade = unmade(vhost::Error::VhostOpen(std::io::Error::from_raw_os_error(
+            libc::ENOENT,
+        )));
+        assert!(matches!(unmade, Unmade::Vhost { .. }), "{unmade:?}");
+        assert_eq!(
+            unmade.to_string(),
+            "cannot open /dev/vhost-net: No such file or directory (os error 2)"
+        );
+    }
 
     #[test]
     fn the_hardware_address_is_made_from_the_address() {
