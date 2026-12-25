@@ -3105,6 +3105,7 @@ fn a_write_that_waits_again_after_a_grant_has_its_room_guarded_again() {
             disk.flush().expect("a flush");
         })
     };
+    let start = stats(&source, "v-0").end;
     let first = write(0, FIRST, 93);
     let second = write(5 * MIB, SECOND, 94);
     let mut moving = Moving::traced(&source, "v-0");
@@ -3121,26 +3122,98 @@ fn a_write_that_waits_again_after_a_grant_has_its_room_guarded_again() {
         moving.goes_on("both writes coming to wait", &stats(&source, "v-0"));
         thread::sleep(Duration::from_millis(5));
     }
+    let begun = stats(&source, "v-0").guest_begun_while_short;
+    let granted_before = source
+        .traced(&LayerName::from("v-0"))
+        .iter()
+        .filter(|line| line.contains("the push is granted segment"))
+        .count();
     hand_back(&place, 1);
+    // Who has the segment: the waiting writes (one lands, the other waits
+    // again), or the push, for the tail's place (both wait on: the pool is
+    // at its reserve again). Both landing would be writes let go on with no
+    // room; the rule then still bounds the log and the layer says it waits.
+    enum Then {
+        OneWaitsAgain { landed: u64, waits: u64 },
+        PushTookIt,
+        BothLanded,
+    }
     let mut moving = Moving::traced(&source, "v-0");
-    let (landed, waits) = loop {
+    let then = loop {
         let now = stats(&source, "v-0");
+        if first.is_finished() && second.is_finished() {
+            break Then::BothLanded;
+        }
         if now.room_wanted != 0 && (first.is_finished() || second.is_finished()) {
             break match first.is_finished() {
-                true => (FIRST, SECOND),
-                false => (SECOND, FIRST),
+                true => Then::OneWaitsAgain {
+                    landed: FIRST,
+                    waits: SECOND,
+                },
+                false => Then::OneWaitsAgain {
+                    landed: SECOND,
+                    waits: FIRST,
+                },
             };
         }
-        moving.goes_on("one write landing, the other waiting again", &now);
+        let push_took_it = now.unplaced == 0
+            && source
+                .traced(&LayerName::from("v-0"))
+                .iter()
+                .filter(|line| line.contains("the push is granted segment"))
+                .count()
+                > granted_before;
+        if push_took_it && now.room_wanted != 0 {
+            break Then::PushTookIt;
+        }
+        moving.goes_on("the segment going to the writes or to the push", &now);
         thread::sleep(Duration::from_millis(5));
     };
-    // At least its need: the largest need of the writes that waited stays
-    // until the last wait ends.
     let now = stats(&source, "v-0");
-    assert!(
-        now.room_needed >= waits + 2 * 4096,
-        "the write that waits again ({waits} bytes, after one of {landed} landed) has its room guarded: {now:?}"
+    eprintln!(
+        "short-pool ending: {}",
+        match then {
+            Then::OneWaitsAgain { .. } => "one write waits again",
+            Then::PushTookIt => "the push took the segment",
+            Then::BothLanded => "both landed",
+        }
     );
+    match then {
+        // At least its need: the largest need of the writes that waited
+        // stays until the last wait ends.
+        Then::OneWaitsAgain { landed, waits } => assert!(
+            now.room_needed >= waits + 2 * 4096,
+            "the write that waits again ({waits} bytes, after one of {landed} landed) has its room guarded: {now:?}"
+        ),
+        Then::PushTookIt => assert!(
+            now.short && now.room_needed >= FIRST.max(SECOND),
+            "the pool is short still, and the writes' room guarded: {now:?}"
+        ),
+        Then::BothLanded => {
+            // Both may land only in room they were granted: neither begins
+            // a segment with no place while the pool is short.
+            assert_eq!(
+                now.guest_begun_while_short, begun,
+                "both writes landed, neither beginning a segment with no place: {now:?}"
+            );
+            assert!(
+                now.end <= start + FIRST + SECOND + 2 * SEGMENT,
+                "the log's end within its start, the writes and two segments: {now:?}"
+            );
+            let saying = Instant::now();
+            while !source
+                .waiting_volumes(Duration::from_secs(1))
+                .contains(&VolumeName::from("v"))
+            {
+                assert!(
+                    saying.elapsed() < Duration::from_secs(30),
+                    "the layer waits for room for its tail and says so: {:?}",
+                    stats(&source, "v-0")
+                );
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
     source.hold_cleaning(false);
     let began = Instant::now();
     while !(first.is_finished() && second.is_finished()) {
@@ -3154,6 +3227,115 @@ fn a_write_that_waits_again_after_a_grant_has_its_room_guarded_again() {
         assert!(
             began.elapsed() < Duration::from_secs(60),
             "the write that waited again lands, or the layer says it waits: {now:?}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Two writes wait behind a tail lent nothing, their own asks for room held;
+/// the one segment that comes back from outside is granted to the push, for
+/// the tail's place. The pool is at its reserve again: it is short still; a
+/// write may land in the room the tail's segment has, and none begins a
+/// segment with no place. Room once their asks go on, and both land.
+#[test]
+fn a_segment_the_push_takes_at_the_reserve_leaves_the_pool_short_and_the_writes_waiting() {
+    let Quiet {
+        place,
+        source,
+        disk,
+        ..
+    } = quiet_layer("a segment the push takes at the reserve", true);
+    const FIRST: u64 = 2 * MIB;
+    const SECOND: u64 = 3 * MIB / 2;
+    let write = |at: u64, len: u64, seed: u64| {
+        let disk = Arc::clone(&disk);
+        let mut model = Model::new(8 * MIB);
+        thread::spawn(move || {
+            model.write(&disk, at, &pattern(seed, len as usize));
+            disk.flush().expect("a flush");
+        })
+    };
+    let first = write(0, FIRST, 95);
+    let second = write(5 * MIB, SECOND, 96);
+    let mut moving = Moving::traced(&source, "v-0");
+    loop {
+        let traced = source.traced(&LayerName::from("v-0"));
+        if traced
+            .iter()
+            .filter(|line| line.contains("guest waits through"))
+            .count()
+            >= 2
+        {
+            break;
+        }
+        moving.goes_on("both writes coming to wait", &stats(&source, "v-0"));
+        thread::sleep(Duration::from_millis(5));
+    }
+    let begun = stats(&source, "v-0").guest_begun_while_short;
+    // No look at the worker's room meanwhile, as when one is late: only the
+    // layer's own word that the pool is short holds the writes back.
+    source.hold_looks(true);
+    source.hold_room_asks(true);
+    hand_back(&place, 1);
+    let mut moving = Moving::traced(&source, "v-0");
+    loop {
+        let now = stats(&source, "v-0");
+        if now.unplaced == 0 || first.is_finished() || second.is_finished() {
+            break;
+        }
+        moving.goes_on("the push granted the tail's place", &now);
+        thread::sleep(Duration::from_millis(5));
+    }
+    // A while for the writes to look again: a write let go on would begin
+    // a segment with no place within it.
+    let watching = Instant::now();
+    while watching.elapsed() < Duration::from_secs(2) {
+        let now = stats(&source, "v-0");
+        if now.unplaced > 0 || (first.is_finished() && second.is_finished()) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    let now = stats(&source, "v-0");
+    assert_eq!(free(&place), KEPT, "the pool is at its reserve again");
+    // The grant itself left the pool short: the layer's own decision, before
+    // any later refusal says so again.
+    let traced = source.traced(&LayerName::from("v-0"));
+    let granted: Vec<&String> = traced
+        .iter()
+        .filter(|line| line.contains("the push is granted segment"))
+        .collect();
+    assert!(
+        granted
+            .last()
+            .is_some_and(|line| line.ends_with("the pool is short still: true")),
+        "the push's grant at the reserve leaves the pool short: {granted:?}"
+    );
+    assert!(now.short, "the pool is short still: {now:?}");
+    // One may land in the room the tail's segment has now; none begins a
+    // segment with no place, so one waits on.
+    assert!(
+        !(first.is_finished() && second.is_finished()),
+        "a write waits on: {now:?}"
+    );
+    assert_ne!(now.room_wanted, 0, "it waits for room: {now:?}");
+    assert_eq!(
+        now.unplaced, 0,
+        "no segment is begun with no place: {now:?}"
+    );
+    assert_eq!(
+        now.guest_begun_while_short, begun,
+        "nothing begun with no place while short: {now:?}"
+    );
+    source.hold_looks(false);
+    source.hold_room_asks(false);
+    hand_back(&place, 3);
+    let began = Instant::now();
+    while !(first.is_finished() && second.is_finished()) {
+        assert!(
+            began.elapsed() < Duration::from_secs(60),
+            "both writes land once room comes back: {:?}",
+            stats(&source, "v-0")
         );
         thread::sleep(Duration::from_millis(20));
     }
