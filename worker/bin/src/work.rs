@@ -10125,10 +10125,21 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .points
             .get(point)
             .filter(|_| *kept == Kept::ForCallers && held_for == HeldFor::Point);
+        // A paused machine's own hibernation is saved as its vmm holds it: a
+        // net or a disk given or taken while it was paused is made when it
+        // wakes, which is when a resume would have made it, the vmm carrying
+        // on a state kept with other devices than its machine has.
+        let paused_hibernation = *kept == Kept::ForTheMachineAlone
+            && held_for == HeldFor::Point
+            && self
+                .running
+                .as_ref()
+                .is_some_and(|running| running.phase == Phase::Paused);
         if let Some(why) = self.running.as_ref().and_then(|running| match point_named {
             Some(named) => alter::Named::point(named).and_then(|named| {
                 alter::capture_waits(&running.has, running.phase, &named, &found)
             }),
+            None if paused_hibernation => None,
             None => alter::change_under_way(&running.has, running.phase, &found),
         }) {
             return Err(anyhow::Error::new(ChangeUnderWay(why)));
@@ -10155,6 +10166,17 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     .cloned()
                     .collect()
             }
+            // A paused machine's hibernation: the disks its record has that
+            // its vmm holds as they are. One given while it was paused was
+            // never served here, and is given at the wake; one taken while
+            // it was paused is not this machine's any more, is not frozen
+            // for it, and is let go here for whoever has it next.
+            (None, Some(running)) if paused_hibernation => found
+                .disks
+                .iter()
+                .filter(|disk| running.has.blocks.contains(disk))
+                .cloned()
+                .collect(),
             _ => found.disks.clone(),
         };
         let held = lock(&self.held)
