@@ -2631,7 +2631,7 @@ impl Engine {
         }
         // Opened live here, the layer is written again from now: a layer a
         // freeze of an older life of it made follows nothing any more.
-        super::layer::forget_followers(&self.shared.layers_root, name);
+        self.shared.followers.forget(name);
         self.remember(&layer);
         self.start_pushing(&layer);
         Ok(layer)
@@ -2807,7 +2807,7 @@ impl Engine {
         let mut followed: Vec<LayerName> = Vec::new();
         let mut at = live.clone();
         loop {
-            let next = match super::layer::followed_by(root, &at).as_slice() {
+            let next = match self.shared.followers.followed_by(&at).as_slice() {
                 [] => break,
                 [next] => next.clone(),
                 [first, second, ..] => {
@@ -3033,7 +3033,7 @@ impl Engine {
         fresh.began_here();
         // Which layer the new one follows, on its own disk, so that a restart
         // goes on in it whatever the cluster heard of this freeze.
-        if let Err(error) = super::layer::follows(&fresh, &old.name) {
+        if let Err(error) = super::layer::follows(&self.shared.followers, &fresh, &old.name) {
             let _ = remove_layer_dir(&fresh);
             return Err(EngineError::Io {
                 what: format!("recording which layer {live} follows"),
@@ -3065,8 +3065,10 @@ impl Engine {
             // Its record of what it follows goes first: a dir that is left
             // never says it follows the layer.
             match fs::remove_file(fresh.store.dir().join(super::layer::FOLLOWS)) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(()) => self.shared.followers.remove(&old.name, &fresh.name),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    self.shared.followers.remove(&old.name, &fresh.name);
+                }
                 Err(error) => {
                     tracing::error!(layer = %fresh.name, %error, "the record of what the new live layer of a refused freeze follows was not removed");
                 }

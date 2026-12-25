@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
@@ -4764,60 +4764,126 @@ pub const FOLLOWS: &str = "follows";
 /// [`Layer::make_follows_safe`]). A link torn or left empty (the program
 /// ended between the file's making and its write, before the layer took any
 /// write) reads as no link: the layer it would name holds nothing.
-pub fn follows(next: &Layer, frozen: &LayerName) -> std::io::Result<()> {
-    fs::write(
-        next.store.dir().join(FOLLOWS),
-        format!("{frozen}\n{}\n", next.name),
-    )?;
+pub fn follows(followers: &Followers, next: &Layer, frozen: &LayerName) -> std::io::Result<()> {
+    let path = next.store.dir().join(FOLLOWS);
+    followers.add(frozen, &next.name, path.clone());
+    fs::write(path, format!("{frozen}\n{}\n", next.name))?;
     next.follows_unsafe
         .store(true, std::sync::atomic::Ordering::Release);
     Ok(())
 }
 
-/// The layers whose dirs under `root` record that they follow `frozen`:
-/// the live layer a freeze here made of it, one at the most.
-pub fn followed_by(root: &Path, frozen: &LayerName) -> Vec<LayerName> {
-    let Ok(dirs) = fs::read_dir(root) else {
-        return Vec::new();
-    };
-    let mut followers: Vec<LayerName> = dirs
-        .filter_map(Result::ok)
-        .filter_map(|entry| fs::read_to_string(entry.path().join(FOLLOWS)).ok())
-        .filter_map(|record| {
-            let mut lines = record.lines();
-            match (lines.next(), lines.next()) {
-                (Some(follows), Some(name)) if follows == frozen.as_str() => {
-                    Some(LayerName::from(name))
-                }
-                _ => None,
-            }
-        })
-        .collect();
-    followers.sort();
-    followers.dedup();
-    followers
+/// The link a `follows` file at `path` records: the layer followed, and the
+/// one that follows it. Torn, empty or gone, none.
+fn link_at(path: &Path) -> Option<(LayerName, LayerName)> {
+    let record = fs::read_to_string(path).ok()?;
+    let mut lines = record.lines();
+    match (lines.next(), lines.next()) {
+        (Some(frozen), Some(follower)) => {
+            Some((LayerName::from(frozen), LayerName::from(follower)))
+        }
+        _ => None,
+    }
 }
 
-/// Takes away every record under `root` that a layer follows `live`,
-/// which is opened live and written again: a layer a freeze made of an
-/// older life of it is never gone on in.
-pub fn forget_followers(root: &Path, live: &LayerName) {
-    let Ok(dirs) = fs::read_dir(root) else {
-        return;
-    };
-    for entry in dirs.filter_map(Result::ok) {
-        let path = entry.path().join(FOLLOWS);
-        let Some(record) = fs::read_to_string(&path).ok() else {
-            continue;
-        };
-        let mut lines = record.lines();
-        if lines.next() != Some(live.as_str()) {
-            continue;
+/// Which layers here follow which, by the `follows` files in their dirs:
+/// read from every dir once, as the storage server starts, and kept in step
+/// by the freezes that make links and the openings that forget them, so that
+/// opening a disk reads no dir but those a link names. What it holds is
+/// every link on the disk and perhaps more: a dir let go takes its link with
+/// it, and a link asked for is read again from its file, so one gone (or
+/// torn) is no link and leaves the table as it is found.
+#[derive(Default)]
+pub struct Followers {
+    by_frozen: Mutex<BTreeMap<LayerName, BTreeMap<LayerName, PathBuf>>>,
+}
+
+impl Followers {
+    /// Every link in the layers' dirs under `root`.
+    pub fn read(root: &Path) -> Self {
+        let followers = Self::default();
+        let started = Instant::now();
+        let mut dirs = 0usize;
+        if let Ok(entries) = fs::read_dir(root) {
+            for entry in entries.filter_map(Result::ok) {
+                dirs += 1;
+                let path = entry.path().join(FOLLOWS);
+                if let Some((frozen, follower)) = link_at(&path) {
+                    followers.add(&frozen, &follower, path);
+                }
+            }
         }
-        let follower = lines.next().unwrap_or("");
-        tracing::warn!(layer = %live, follower, "a layer this worker froze, and the cluster did not hear of, is written again here: the layer the freeze made is left on this worker's disk, never told and never served; what was written to it was lost when another worker went on with the layer");
-        if let Err(error) = fs::remove_file(&path) {
-            tracing::error!(layer = %live, follower, %error, "the record that a layer follows one opened live again was not taken away");
+        tracing::info!(dirs, took = ?started.elapsed(), "the links of the layers here to those they follow are read");
+        followers
+    }
+
+    fn links(
+        &self,
+    ) -> std::sync::MutexGuard<'_, BTreeMap<LayerName, BTreeMap<LayerName, PathBuf>>> {
+        self.by_frozen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn add(&self, frozen: &LayerName, follower: &LayerName, path: PathBuf) {
+        self.links()
+            .entry(frozen.clone())
+            .or_default()
+            .insert(follower.clone(), path);
+    }
+
+    /// Takes away the link of `follower` to `frozen`, whose file is removed.
+    pub fn remove(&self, frozen: &LayerName, follower: &LayerName) {
+        let mut links = self.links();
+        if let Some(followers) = links.get_mut(frozen) {
+            followers.remove(follower);
+            if followers.is_empty() {
+                links.remove(frozen);
+            }
+        }
+    }
+
+    /// The links to `frozen` whose files still say so, the table cleared of
+    /// the rest.
+    fn of(&self, frozen: &LayerName) -> Vec<(LayerName, PathBuf)> {
+        let mut links = self.links();
+        let Some(followers) = links.get_mut(frozen) else {
+            return Vec::new();
+        };
+        followers.retain(|follower, path| {
+            link_at(path).is_some_and(|(to, by)| to == *frozen && by == *follower)
+        });
+        let found = followers
+            .iter()
+            .map(|(follower, path)| (follower.clone(), path.clone()))
+            .collect();
+        if followers.is_empty() {
+            links.remove(frozen);
+        }
+        found
+    }
+
+    /// The layers here that record that they follow `frozen`: the live
+    /// layer a freeze here made of it, one at the most.
+    pub fn followed_by(&self, frozen: &LayerName) -> Vec<LayerName> {
+        self.of(frozen)
+            .into_iter()
+            .map(|(follower, _)| follower)
+            .collect()
+    }
+
+    /// Takes away every record here that a layer follows `live`, which is
+    /// opened live and written again: a layer a freeze made of an older
+    /// life of it is never gone on in.
+    pub fn forget(&self, live: &LayerName) {
+        for (follower, path) in self.of(live) {
+            tracing::warn!(layer = %live, %follower, "a layer this worker froze, and the cluster did not hear of, is written again here: the layer the freeze made is left on this worker's disk, never told and never served; what was written to it was lost when another worker went on with the layer");
+            match fs::remove_file(&path) {
+                Ok(()) => self.remove(live, &follower),
+                Err(error) => {
+                    tracing::error!(layer = %live, %follower, %error, "the record that a layer follows one opened live again was not taken away");
+                }
+            }
         }
     }
 }
