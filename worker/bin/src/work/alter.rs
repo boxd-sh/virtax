@@ -524,8 +524,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     fn remember_volumes(&mut self, id: &MachineId, wanted: &Machine) {
         let has = self.has();
         let mut volumes: Vec<VolumeName> = Vec::new();
+        // A block that stands in for one a woken state had and its record
+        // no longer has has no volume of its own: nothing is kept for it.
         for disk in wanted.disks.iter().chain(&has.blocks) {
-            if !volumes.contains(&disk.volume) {
+            if !disk.volume.0.is_empty() && !volumes.contains(&disk.volume) {
                 volumes.push(disk.volume.clone());
             }
         }
