@@ -3,8 +3,8 @@
 # are run on a stand-in of the operations stage's Operations (its timings given here) and a stand-in stage. Checked:
 # each part's figures under their own names, as p50, p90 and worst (nearest rank) with the count; the memory checked
 # after each wake and the worker's part read for each; a part that runs out of its share of the budget stops and says
-# how many samples it took; each point removed once ready; the writer's machine running the stress stage's loop and
-# removed; the moves skipped, in words, without two workers alive, serving and included, and timed with two; and the
+# how many samples it took; each point removed once ready; the memory writer running the stress stage's loop and the
+# disk writer its 4 KiB synced writes on a disk of its own, each removed, the disk writer seen to have written; the moves skipped, in words, without two workers alive, serving and included, and timed with two; and the
 # parts after the wakes left out when the wakes' machine was not made.
 #
 #   worker/try/nightly/perf-test
@@ -65,16 +65,24 @@ class Ops:
     label = "virtax.test=nightly-t"
     WAKES = [0.120, 0.125, 0.130, 0.122, 0.180]
 
-    def __init__(self, stage, held=True):
+    def __init__(self, stage, held=True, writes=7):
         self.stage, self.held, self.made, self.n, self.waking, self.on = stage, held, [], 0, 0, "worker-0"
+        self.writes = writes
         self.commands = []
 
     def disk_from_image(self, image):
         return "dsk", 1.0
 
-    def machine(self, disk, memory="2G", command=("sleep", "infinity")):
-        self.commands.append(command)
+    def machine(self, disk, *extra, memory="2G", command=("sleep", "infinity")):
+        self.commands.append((extra, command))
         return f"mch-{len(self.commands)}", 1.0
+
+    def disk_empty(self, size):
+        return f"dsk-{size}", 1.0
+
+    def inside(self, machine, script, timeout=120):
+        self.reads = getattr(self, "reads", 0) + 1
+        return True, str(self.reads * self.writes)
 
     def marked(self, machine):
         return "marker"
@@ -152,18 +160,33 @@ check("a part with no time left takes no sample, and its count says 0",
       s.figures.get("perf_wake_answer_ms_count", (None,))[0] == 0 and "perf_wake_answer_ms_p50" not in s.figures
       and any("wakes: 0 of 5 samples" in note for note in s.notes))
 
-# The captures: idle and with the stress stage's writer, each point removed once ready.
+# The captures: idle, with the stress stage's writer and with a disk writer, each point removed once ready.
 s = Stage()
 p = perf.Perf(s)
 p.ops = Ops(s)
 p.machine = "mch0"
 p.captures(far)
-check("the captures' waits have their own figures, idle and with a writer",
+check("the captures' waits have their own figures: idle, writing to memory, writing to disk",
       s.figures.get("perf_point_wait_ms_idle_p50", (None,))[0] == 2000.0
-      and s.figures.get("perf_point_wait_ms_writer_count", (None,))[0] == 5)
-check("each point is removed once ready", [k for k, _ in s.removed].count("point") == 10)
-check("the writer's machine runs the stress stage's loop, and is removed",
-      p.ops.commands == [("sh", "-c", perf.stress.LOOP)] and ("machine", "mch-1") in s.removed)
+      and s.figures.get("perf_point_wait_ms_writer_count", (None,))[0] == 5
+      and s.figures.get("perf_point_wait_ms_disk_writer_count", (None,))[0] == 5)
+check("each point is removed once ready", [k for k, _ in s.removed].count("point") == 15)
+check("the memory writer runs the stress stage's loop, and is removed",
+      p.ops.commands[0] == ((), ("sh", "-c", perf.stress.LOOP)) and ("machine", "mch-1") in s.removed)
+check("the disk writer has a 4 GiB disk of its own at /data, writes 4 KiB pieces with an fsync, and is removed",
+      p.ops.commands[1] == (("--block", "data=dsk-4G:/data"), ("sh", "-c", perf.DISK_WRITER))
+      and "bs=4096 count=1024" in perf.DISK_WRITER and "conv=notrunc,fsync" in perf.DISK_WRITER
+      and ("machine", "mch-2") in s.removed)
+check("the disk writer's having written is a passed check",
+      ("the disk writer wrote while its machine was captured", True,
+       "7 seconds of 4 MiB written before the captures, 14 after") in s.checks)
+s = Stage()
+p = perf.Perf(s)
+p.ops = Ops(s, writes=0)
+p.machine = "mch0"
+p.captures(far)
+check("a disk writer that wrote nothing fails its check",
+      any(name == "the disk writer wrote while its machine was captured" and not ok for name, ok, _ in s.checks))
 
 # The moves: skipped without two workers, timed with them.
 one = {"members": [{"kind": "worker", "name": "worker-0", "health": "alive", "membership": "serving",

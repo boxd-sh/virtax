@@ -7,9 +7,11 @@ own; it never touches a machine it did not make (none labelled virtax.beside, no
   wakes      a 2 GiB machine of alpine, idle, hibernated (--wait) and woken N times; after each wake its memory is
              checked (a marker in /dev/shm). perf_hibernate_seconds, perf_wake_answer_ms (call until its guest
              answers an exec) and perf_wake_worker_ms (the worker's own part, from its log).
-  captures   N points of the running machine, each removed once ready: perf_point_wait_ms_idle (the machine idle)
-             and perf_point_wait_ms_writer (a second 2 GiB machine running the stress stage's loop: a counter
-             written into its memory, /dev/shm, every second), from the ask until the point is ready.
+  captures   N points of the running machine, each removed once ready, from the ask until the point is ready:
+             perf_point_wait_ms_idle (the machine idle); perf_point_wait_ms_writer (a second 2 GiB machine running
+             the stress stage's loop: a counter written into its memory, /dev/shm, every second); and
+             perf_point_wait_ms_disk_writer (a third, writing to a 4 GiB disk of its own, at /data, 4 MiB a second
+             in 4 KiB writes with an fsync each second, over a 256 MiB file, which must have grown by the end).
   moves      when two x86-64 workers are alive, serving and included: MOVES live moves of the idle machine, each to
              the other worker: perf_move_seconds (call until done) and perf_move_held_ms (how long the source worker
              says it held the guest still, from its log); else skipped, and the notes say why.
@@ -49,7 +51,17 @@ stress = stage_module("stress")
 SAMPLES = int(os.environ.get("NIGHTLY_PERF_SAMPLES", "50"))
 MOVES = int(os.environ.get("NIGHTLY_PERF_MOVES", "10"))
 # Each part's share of the time left for the work, in this order.
-SHARES = (("wakes", 0.40), ("captures", 0.40), ("moves", 0.20))
+SHARES = (("wakes", 0.30), ("captures", 0.55), ("moves", 0.15))
+# The disk writer: each second, 1024 writes of 4 KiB from a piece of random bytes, then one fsync (dd's conv=fsync),
+# into a 256 MiB file on the machine's own data disk, round and round; how far it got is in /dev/shm/written.
+DISK_WRITER = (
+    "head -c 4194304 /dev/urandom > /dev/shm/piece; "
+    "until mount | grep -q ' /data '; do sleep 0.2; done; "
+    "i=0; while :; do "
+    "dd if=/dev/shm/piece of=/data/written bs=4096 count=1024 seek=$(( (i % 64) * 1024 )) conv=notrunc,fsync "
+    "2>/dev/null; i=$((i + 1)); echo $i > /dev/shm/written; sleep 1; done"
+)
+DATA_DISK = "4G"
 
 
 def spread(stage, name, values, unit):
@@ -72,10 +84,15 @@ class Perf:
         self.ops = operations.Operations(stage)
         self.machine = None
 
-    def alpine(self, command=("sleep", "infinity")):
+    def alpine(self, *extra, command=("sleep", "infinity")):
         disk, _ = self.ops.disk_from_image(operations.IMAGE)
-        machine, _ = self.ops.machine(disk, memory="2G", command=command)
+        machine, _ = self.ops.machine(disk, *extra, memory="2G", command=command)
         return machine
+
+    def written(self, machine):
+        """How many seconds of 4 MiB the disk writer in MACHINE has written, or None."""
+        ok, said = self.ops.inside(machine, "cat /dev/shm/written 2>/dev/null || echo 0")
+        return int(said) if ok and said.isdigit() else None
 
     def wakes(self, until):
         self.machine = self.alpine()
@@ -111,15 +128,28 @@ class Perf:
         return waits
 
     def captures(self, until):
-        middle = time.monotonic() + (until - time.monotonic()) / 2
-        idle = self.points(self.machine, middle, SAMPLES)
+        """The points' waits of three machines, each given a third of the time left: idle, writing to its memory,
+        and writing to its disk."""
+        third = (until - time.monotonic()) / 3
+        idle = self.points(self.machine, time.monotonic() + third, SAMPLES)
         spread(self.stage, "perf_point_wait_ms_idle", idle, "ms")
         self.short("captures of the idle machine", len(idle), SAMPLES)
         writer = self.alpine(command=("sh", "-c", stress.LOOP))
-        busy = self.points(writer, until, SAMPLES)
+        busy = self.points(writer, time.monotonic() + third, SAMPLES)
         spread(self.stage, "perf_point_wait_ms_writer", busy, "ms")
-        self.short("captures of the machine with a writer", len(busy), SAMPLES)
+        self.short("captures of the machine writing to its memory", len(busy), SAMPLES)
         self.stage.remove("machine", writer)
+        data, _ = self.ops.disk_empty(DATA_DISK)
+        disk_writer = self.alpine("--block", f"data={data}:/data", command=("sh", "-c", DISK_WRITER))
+        before = self.written(disk_writer)
+        synced = self.points(disk_writer, until, SAMPLES)
+        after = self.written(disk_writer)
+        spread(self.stage, "perf_point_wait_ms_disk_writer", synced, "ms")
+        self.short("captures of the machine writing to its disk", len(synced), SAMPLES)
+        self.stage.check("the disk writer wrote while its machine was captured",
+                         before is not None and after is not None and after > before,
+                         f"{before} seconds of 4 MiB written before the captures, {after} after")
+        self.stage.remove("machine", disk_writer)
 
     def two_workers(self):
         """The names of two x86-64 workers alive, serving and included, or why there are not two."""
