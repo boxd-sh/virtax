@@ -1,3 +1,8 @@
+/// What this library was built from (its tree and init's sources there),
+/// kept in it for init's tests to know it by; nothing reads it at run time.
+#[used]
+static BUILT: &str = concat!("virtax-init built: ", env!("VIRTAX_INIT_BUILT"), ";");
+
 #[allow(dead_code)]
 mod abi;
 mod afresh;
