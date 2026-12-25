@@ -3123,6 +3123,9 @@ fn started(state: &State, start: Option<model::Start>) -> Result<Started, Refusa
 #[cfg(test)]
 mod point_inside_tests;
 
+#[cfg(test)]
+mod point_secrets_tests;
+
 fn lines_up(point: &model::Point, ours: &[model::device::Kind]) -> Result<(), Refusal> {
     let theirs: Vec<&model::device::Kind> = devices(point.shape.as_ref())
         .filter(|kind| device_name(kind) != BOOT_BLOCK)
@@ -4348,6 +4351,117 @@ fn refers_to_secret(state: &State, secret: &model::SecretRef) -> bool {
                 matches!(&credentials.password,
                         Some(proto::image_credentials::Password::Secret(named)) if named == secret)
             })
+}
+
+/// The environment `point` keeps: its machine's when the point was taken.
+fn point_environment(point: &model::Point) -> Option<&model::Environment> {
+    point.inside.as_ref()?.environment.as_ref()
+}
+
+/// The points that name `secret`, as an env value or as a secret file, in
+/// the environment their machine had when each was taken.
+pub fn points_naming<'a>(
+    state: &'a State,
+    secret: &'a model::SecretRef,
+) -> impl Iterator<Item = &'a model::Point> {
+    state.table::<Points>().in_order().filter(move |point| {
+        point_environment(point).is_some_and(|environment| {
+            environment
+                .env
+                .values()
+                .filter_map(|value| match &value.env_value {
+                    Some(model::env_value::EnvValue::Secret(named)) => Some(named),
+                    _ => None,
+                })
+                .chain(
+                    environment
+                        .files
+                        .iter()
+                        .filter_map(|file| file.secret.as_ref()),
+                )
+                .any(|named| named == secret)
+        })
+    })
+}
+
+/// The points whose environment, as their machine had it when each was
+/// taken, is taken from the store `store`.
+pub fn points_taking_from<'a>(
+    state: &'a State,
+    store: &'a str,
+) -> impl Iterator<Item = &'a model::Point> {
+    state.table::<Points>().in_order().filter(move |point| {
+        point_environment(point)
+            .is_some_and(|environment| environment.env_from.iter().any(|from| from == store))
+    })
+}
+
+/// Why the secret `secret` is not removed: something refers to it, a point
+/// as a machine. Control asks it before it proposes the removal.
+pub fn secret_removal_refused(state: &State, secret: &model::SecretRef) -> Option<Refusal> {
+    (refers_to_secret(state, secret) || points_naming(state, secret).next().is_some()).then(|| {
+        model::SecretInUse {
+            secret: Some(secret.clone()),
+        }
+        .into()
+    })
+}
+
+/// Why the store `store` is not removed: something refers to a secret in
+/// it or takes its environment from it, a point as a machine. Control asks
+/// it before it proposes the removal; a store there is none of is left to
+/// the change.
+pub fn store_removal_refused(state: &State, store: &str) -> Option<Refusal> {
+    let kept = state.table::<Stores>().get(&String::from(store))?;
+    let store_seen = store_of(kept);
+    let by_a_point = points_taking_from(state, store).next().is_some()
+        || store_seen.secrets.iter().any(|name| {
+            let secret = model::SecretRef {
+                store: String::from(store),
+                name: name.clone(),
+            };
+            points_naming(state, &secret).next().is_some()
+        });
+    (refers_to_store(state, &store_seen) || by_a_point).then(|| {
+        model::StoreInUse {
+            store: String::from(store),
+        }
+        .into()
+    })
+}
+
+/// Why setting the store `store` to hold the secrets `kept` alone is
+/// refused: a secret it would drop is referred to, by a point as by a
+/// machine. Control asks it before it proposes the change.
+pub fn secrets_dropped_refused<'a>(
+    state: &State,
+    store: &str,
+    kept: impl IntoIterator<Item = &'a str>,
+) -> Option<Refusal> {
+    let kept: HashSet<&str> = kept.into_iter().collect();
+    let before = store_of(state.table::<Stores>().get(&String::from(store))?);
+    before
+        .secrets
+        .iter()
+        .filter(|name| !kept.contains(name.as_str()))
+        .find_map(|name| {
+            secret_removal_refused(
+                state,
+                &model::SecretRef {
+                    store: String::from(store),
+                    name: name.clone(),
+                },
+            )
+        })
+}
+
+/// Why a machine made from `point` is refused for its secrets: a secret or a
+/// store the environment the point keeps names is gone, as for any machine
+/// that names one. A point there is none of is left to the change. Control
+/// asks it before it proposes the machine.
+pub fn point_secrets_refused(state: &State, point: &str) -> Option<Refusal> {
+    let point = state.table::<Points>().get(&String::from(point))?;
+    environment_refers(state, point_environment(point)?).err()
 }
 
 fn refers_to_store(state: &State, store: &model::SecretStore) -> bool {

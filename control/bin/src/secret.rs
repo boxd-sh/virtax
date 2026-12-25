@@ -39,7 +39,8 @@ fn no_such_secret(secret: SecretRef) -> Status {
     )
 }
 
-/// The ids of what refers to `secret` in `state`: machines, certificates and
+/// The ids of what refers to `secret` in `state`: machines, points (by the
+/// environment their machine had when each was taken), certificates and
 /// registry credentials. An issuer keeps its keys in the configuration and
 /// never refers to a secret.
 fn used_by(state: &virtax_cluster::state::State, secret: &SecretRef) -> Vec<String> {
@@ -55,8 +56,10 @@ fn used_by(state: &virtax_cluster::state::State, secret: &SecretRef) -> Vec<Stri
         .table::<virtax_cluster::state::Credentials>()
         .on::<virtax_cluster::state::CredentialBySecret>(&named)
         .filter_map(|kept| kept.credential.as_ref());
+    let points = virtax_cluster::apply::points_naming(state, secret);
     let mut ids: Vec<String> = machines
         .map(|machine| machine.id.clone())
+        .chain(points.map(|point| point.id.clone()))
         .chain(certificates.map(|certificate| certificate.id.clone()))
         .chain(credentials.map(|credential| credential.id.clone()))
         .collect();
@@ -204,6 +207,11 @@ impl Service for Api {
     ) -> Result<Response<SecretStore>, Status> {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
+        refused_here(virtax_cluster::apply::secrets_dropped_refused(
+            &self.state(),
+            &request.store,
+            request.secrets.keys().map(String::as_str),
+        ))?;
         self.propose(Change::SetAllSecrets(SetAllSecrets {
             store: request.store,
             sealed: self.seal_all(request.secrets)?,
@@ -218,6 +226,12 @@ impl Service for Api {
         request: Request<RemoveRequest>,
     ) -> Result<Response<SecretStore>, Status> {
         crate::given::Given::given(request.get_ref())?;
+        if let Some(secret) = &request.get_ref().secret {
+            refused_here(virtax_cluster::apply::secret_removal_refused(
+                &self.state(),
+                secret,
+            ))?;
+        }
         self.propose(Change::RemoveSecret(RemoveSecret {
             secret: request.into_inner().secret,
         }))
@@ -230,6 +244,10 @@ impl Service for Api {
         request: Request<RemoveStoreRequest>,
     ) -> Result<Response<RemoveStoreAnswer>, Status> {
         crate::given::Given::given(request.get_ref())?;
+        refused_here(virtax_cluster::apply::store_removal_refused(
+            &self.state(),
+            &request.get_ref().store,
+        ))?;
         let removed: Removed = self
             .propose(Change::RemoveStore(RemoveStore {
                 store: request.into_inner().store,
@@ -238,6 +256,17 @@ impl Service for Api {
         Ok(Response::new(RemoveStoreAnswer {
             removed: removed.removed,
         }))
+    }
+}
+
+/// A refusal this node makes of its own before it proposes anything: what a
+/// point refers to is counted as what a machine does. Below the rules that
+/// count it at the change too, apply takes the change as every build before
+/// did, so the refusal is this node's.
+fn refused_here(refusal: Option<virtax_cluster::apply::Refusal>) -> Result<(), Status> {
+    match refusal {
+        Some(refusal) => Err(crate::failure::of_refusal(refusal)),
+        None => Ok(()),
     }
 }
 
