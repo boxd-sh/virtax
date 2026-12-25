@@ -8,6 +8,7 @@ use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use http::header::{self, HeaderMap, HeaderName, HeaderValue};
+use http::uri::Authority;
 use http::{Request, Response, StatusCode, Uri, Version};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
@@ -20,9 +21,9 @@ use tokio::net::TcpStream;
 
 use super::control::{self, Controls};
 use super::machine::{self, Preface, Unanswered, Unreachable};
-use super::standing::{Holds, Standing};
+use super::standing::{Current, Holds, Standing};
 use super::wake::Wakes;
-use crate::state::{DnsName, Learned};
+use crate::state::{DnsName, Learned, Served};
 
 type Body = BoxBody<Bytes, hyper::Error>;
 
@@ -98,7 +99,7 @@ impl Forwarding {
     }
 
     async fn pass(&self, mut request: Request<Incoming>) -> Response<Body> {
-        let (at, held) = match &self.to {
+        let (at, held, sent) = match &self.to {
             Upstream::Machine { standing, wakes } => {
                 let current = match standing.now() {
                     Ok(current) => current,
@@ -107,15 +108,26 @@ impl Forwarding {
                         return unanswered(Gone::Nowhere);
                     }
                 };
+                let asking = match asked(request.headers(), request.uri()) {
+                    Asked::Differ => return unanswered(Gone::TwoNames),
+                    Asked::Malformed => return malformed_request(),
+                    Asked::NotAName => return unanswered(Gone::AnotherName),
+                    Asked::Name(None) => None,
+                    Asked::Name(Some(asking)) => match self.ours(&current, &asking.name) {
+                        true => Some(asking),
+                        false => return unanswered(Gone::AnotherName),
+                    },
+                };
                 match wakes.reach(&self.learned, current.host()).await {
                     Ok(at) => (
                         at.to_string(),
                         Some((standing.clone(), Holds::Target(current.host().to.clone()))),
+                        Sent::Machine(asking),
                     ),
                     Err(unreachable) => return unanswered(Gone::from(&unreachable)),
                 }
             }
-            Upstream::Console(_) => (CONSOLES.to_owned(), None),
+            Upstream::Console(_) => (CONSOLES.to_owned(), None, Sent::Console),
         };
         let upgrading = upgrading(&request);
         let downstream = match upgrading {
@@ -123,21 +135,36 @@ impl Forwarding {
             Upgrading::No => None,
         };
         let (mut parts, body) = request.into_parts();
-        let host = parts
-            .headers
-            .get(header::HOST)
-            .cloned()
-            .or_else(|| {
-                parts
-                    .uri
-                    .authority()
-                    .and_then(|authority| HeaderValue::from_str(authority.as_str()).ok())
-            })
-            .or_else(|| HeaderValue::from_str(self.name.as_str()).ok());
+        let (host, forwarded_host) = match &sent {
+            Sent::Machine(Some(asking)) => (
+                HeaderValue::from_str(&asking.sent()).ok(),
+                HeaderValue::from_str(asking.name.as_str()).ok(),
+            ),
+            Sent::Machine(None) => {
+                let own = HeaderValue::from_str(self.name.as_str()).ok();
+                (own.clone(), own)
+            }
+            Sent::Console => {
+                let host = parts
+                    .headers
+                    .get(header::HOST)
+                    .cloned()
+                    .or_else(|| {
+                        parts
+                            .uri
+                            .authority()
+                            .and_then(|authority| HeaderValue::from_str(authority.as_str()).ok())
+                    })
+                    .or_else(|| HeaderValue::from_str(self.name.as_str()).ok());
+                (host.clone(), host)
+            }
+        };
         strip(&mut parts.headers, upgrading);
         if let Some(host) = host {
-            parts.headers.insert(header::HOST, host.clone());
-            parts.headers.insert(X_FORWARDED_HOST, host);
+            parts.headers.insert(header::HOST, host);
+        }
+        if let Some(forwarded_host) = forwarded_host {
+            parts.headers.insert(X_FORWARDED_HOST, forwarded_host);
         }
         let caller = self.caller.to_string();
         let forwarded_for = match parts.headers.get(X_FORWARDED_FOR).map(HeaderValue::to_str) {
@@ -170,6 +197,104 @@ impl Forwarding {
             _ => strip(response.headers_mut(), Upgrading::No),
         }
         response.map(BodyExt::boxed)
+    }
+}
+
+impl Forwarding {
+    /// Whether a request that names `asked` is for the connection's host:
+    /// its own name, or one its wildcard covers that no other host has, in
+    /// the view the connection's host was last looked up in.
+    fn ours(&self, current: &Current, asked: &DnsName) -> bool {
+        asked == &self.name
+            || matches!(
+                current.view().served_for(asked),
+                Some(Served::Host(serving)) if serving.id == current.host().id
+            )
+    }
+}
+
+/// What a request's Host is made of: for a machine, the name it asked for
+/// as it was checked, or the connection's own; for the console, what the
+/// caller sent, as before.
+enum Sent {
+    Machine(Option<Asking>),
+    Console,
+}
+
+/// The name a request asks for: its Host, or its authority when it has no
+/// Host; the two of HTTP/2 are one name, and a request has one Host at most.
+enum Asked {
+    Name(Option<Asking>),
+    NotAName,
+    Differ,
+    /// Not a host and an optional numeric port, as Host's grammar has it:
+    /// no user, no port that is not a number.
+    Malformed,
+}
+
+/// A name a request asks for, and the port it gave with it.
+struct Asking {
+    name: DnsName,
+    port: Option<u16>,
+}
+
+impl Asking {
+    fn of(authority: &Authority) -> Option<Self> {
+        Some(Self {
+            name: authority.host().parse().ok()?,
+            port: authority.port_u16(),
+        })
+    }
+
+    /// The Host the machine is sent: the name as it was checked, never as
+    /// the caller spelled it.
+    fn sent(&self) -> String {
+        match self.port {
+            Some(port) => format!("{}:{port}", self.name),
+            None => self.name.to_string(),
+        }
+    }
+}
+
+fn malformed(authority: &Authority) -> bool {
+    let text = authority.as_str();
+    let after_host = text.rfind(']').map_or(text, |at| &text[at + 1..]);
+    text.contains('@')
+        || after_host.rfind(':').is_some_and(|at| {
+            let port = &after_host[at + 1..];
+            !port.is_empty() && port.parse::<u16>().is_err()
+        })
+}
+
+fn asked(headers: &HeaderMap, uri: &Uri) -> Asked {
+    if headers.get_all(header::HOST).iter().nth(1).is_some() {
+        return Asked::Differ;
+    }
+    let host = headers.get(header::HOST).map(|host| {
+        host.to_str()
+            .ok()
+            .and_then(|host| host.parse::<Authority>().ok())
+    });
+    if host
+        .as_ref()
+        .is_some_and(|host| host.as_ref().is_none_or(malformed))
+        || uri.authority().is_some_and(malformed)
+    {
+        return Asked::Malformed;
+    }
+    match (host, uri.authority()) {
+        (Some(None), _) => Asked::Malformed,
+        (Some(Some(host)), Some(authority)) => match (Asking::of(&host), Asking::of(authority)) {
+            (Some(host), Some(authority)) if host.name == authority.name => Asked::Name(Some(host)),
+            (Some(_) | None, Some(_) | None) => Asked::Differ,
+        },
+        (Some(Some(host)), None) => {
+            Asking::of(&host).map_or(Asked::NotAName, |host| Asked::Name(Some(host)))
+        }
+        (None, Some(authority)) => {
+            Asking::of(authority).map_or(Asked::NotAName, |asking| Asked::Name(Some(asking)))
+        }
+        (None, None) => Asked::Name(None),
     }
 }
 
@@ -302,6 +427,8 @@ enum Gone {
     Nowhere,
     Silent,
     NoConsole,
+    AnotherName,
+    TwoNames,
 }
 
 impl From<&Unreachable> for Gone {
@@ -314,12 +441,26 @@ impl From<&Unreachable> for Gone {
     }
 }
 
+/// A request whose Host or authority is not one: 400, with nothing more
+/// said, as for any request the node cannot read.
+fn malformed_request() -> Response<Body> {
+    let mut response = Response::new(
+        Full::new(Bytes::new())
+            .map_err(|never| match never {})
+            .boxed(),
+    );
+    *response.status_mut() = StatusCode::BAD_REQUEST;
+    response
+}
+
 fn unanswered(gone: Gone) -> Response<Body> {
     let words = match gone {
         Gone::Stopped => "the machine is not running\n",
         Gone::Nowhere => "the machine cannot be reached\n",
         Gone::Silent => "the machine does not answer\n",
         Gone::NoConsole => "the console cannot be reached\n",
+        Gone::AnotherName => "this connection is for another name\n",
+        Gone::TwoNames => "the request names two hosts\n",
     };
     let mut response = Response::new(
         Full::new(Bytes::from_static(words.as_bytes()))
@@ -329,6 +470,8 @@ fn unanswered(gone: Gone) -> Response<Body> {
     *response.status_mut() = match gone {
         Gone::Stopped | Gone::Nowhere | Gone::Silent => StatusCode::BAD_GATEWAY,
         Gone::NoConsole => StatusCode::SERVICE_UNAVAILABLE,
+        Gone::AnotherName => StatusCode::MISDIRECTED_REQUEST,
+        Gone::TwoNames => StatusCode::BAD_REQUEST,
     };
     response.headers_mut().insert(
         header::CONTENT_TYPE,
