@@ -187,7 +187,7 @@ pub use networks::{
 };
 pub use pins::PinsHeld;
 pub use places::{Places, PoolPlaces, first_places_missed};
-pub use points::{ByDisk, ByMachine, ByOf, Points, Taken, Unready};
+pub use points::{ByDisk, ByMachine, ByOf, PointEnvFrom, PointSecret, Points, Taken, Unready};
 #[cfg(test)]
 pub(crate) use streamed::each_row_as_before;
 pub(crate) use streamed::{PIECE_BYTES, Summed, each_row};

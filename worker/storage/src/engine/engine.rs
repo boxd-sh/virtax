@@ -3087,7 +3087,10 @@ impl Engine {
                 // Its link goes first: a dir that is left never says it
                 // follows the layer.
                 let dir = LayerStore::dir_of(&self.shared.layers_root, live.as_str());
-                let _ = fs::remove_file(dir.join(super::layer::FOLLOWS));
+                if let Err(left) = super::store::remove_link(&dir) {
+                    tracing::error!(layer = %live, %left, "the link of the new live layer of a freeze that could not make it was not removed");
+                }
+                crate::durable::dir_removed(&dir);
                 if let Err(left) = remove_dir(&dir, &live) {
                     tracing::warn!(layer = %live, %left, "the new live layer of a freeze that could not make it was not removed from this worker's disk");
                 }
@@ -3120,15 +3123,13 @@ impl Engine {
             old.unseal();
             // Its record of what it follows goes first: a dir that is left
             // never says it follows the layer.
-            match fs::remove_file(fresh.store.dir().join(super::layer::FOLLOWS)) {
+            match super::store::remove_link(fresh.store.dir()) {
                 Ok(()) => self.shared.followers.remove(&old.name, &fresh.name),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    self.shared.followers.remove(&old.name, &fresh.name);
-                }
                 Err(error) => {
                     tracing::error!(layer = %fresh.name, %error, "the record of what the new live layer of a refused freeze follows was not removed");
                 }
             }
+            crate::durable::dir_removed(fresh.store.dir());
             if let Err(error) = remove_layer_dir(&fresh) {
                 tracing::warn!(layer = %fresh.name, %error, "the new live layer of a refused freeze was not removed from this worker's disk");
             }
@@ -3160,7 +3161,9 @@ impl Engine {
                 .spawn(format!("virtax-sync-{}", old.name), move || {
                     // The new layer's link first: its push waits for it.
                     crate::durable::start_waits(&linked.store.dir().join(super::layer::FOLLOWS));
-                    linked.make_follows_safe();
+                    // A link whose sync fails is tried again by its push,
+                    // which waits for it.
+                    let _ = linked.make_follows_safe();
                     // Off the hold: the record still says the copy is this
                     // build's, which the next open holds to `safe`.
                     if !behind
@@ -3168,7 +3171,13 @@ impl Engine {
                     {
                         tracing::warn!(layer = %syncing.name, %error, "where a frozen layer ends was not recorded on this worker's disk; the pool holds it");
                     }
-                    if let Err(error) = syncing.sync() {
+                    // The frozen layer's own link before its log: a layer frozen
+                    // soon after a freeze made it may not have its link safe
+                    // yet, and its log on the disk without it would be found
+                    // by nothing.
+                    if !syncing.make_follows_safe() {
+                        tracing::warn!(layer = %syncing.name, "a frozen layer's copy was not synced on this worker's disk: the record of the layer it follows was not made safe; it is synced again before the layer is told whole");
+                    } else if let Err(error) = syncing.sync() {
                         tracing::warn!(layer = %syncing.name, %error, "a frozen layer's copy was not synced on this worker's disk; it is synced again before the layer is told whole");
                     }
                 });
@@ -3760,6 +3769,13 @@ impl Engine {
             .map(|layers| layers.values().cloned().collect())
             .unwrap_or_default();
         for layer in layers {
+            // What a layer follows is safe before anything of it is: its log
+            // written out here would else be on the disk with a link a power
+            // loss tears, and nothing to find it.
+            if !layer.make_follows_safe() {
+                tracing::warn!(layer = %layer.name, "a layer was not written out to this worker's disk: the record of the layer it follows was not made safe");
+                continue;
+            }
             if let Err(error) = layer.sync() {
                 tracing::warn!(layer = %layer.name, %error, "a layer was not written out to this worker's disk");
             }

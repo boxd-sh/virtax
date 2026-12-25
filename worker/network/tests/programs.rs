@@ -4109,3 +4109,121 @@ fn a_frame_too_short_for_an_ip_header_is_dropped_as_short() {
         Err(error) => panic!("BPF_PROG_TEST_RUN: {error}"),
     }
 }
+
+/// What the program that takes a packet costs, in nanoseconds, the kernel's
+/// mean of RUNS runs, ROUNDS rounds: between two machines here, to the
+/// outside under a net's rules (none, two, and 32 matching at the last), and
+/// a public port's segment in and answer out. Each line also says the
+/// packet's action and reason, so that versions compared are seen to take the
+/// same path. Printed, for the figures before and after a change.
+#[test]
+#[ignore = "a measure, needs CAP_BPF: run by hand with sudo"]
+fn what_a_packet_costs_by_where_it_goes_and_its_nets_rules() {
+    const RUNS: u32 = 1_000_000;
+    const ROUNDS: usize = 5;
+    let mut kernel = Kernel::new();
+    let at_the_machine = SkBuff {
+        ifindex: LOOPBACK,
+        ..SkBuff::default()
+    };
+    let between = [
+        (
+            "between machines, segment",
+            from_machine(
+                SENDER,
+                NEIGHBOUR,
+                protocol::TCP,
+                &tcp_flagged(51000, PUBLISHED_PORT, ACK),
+            ),
+        ),
+        (
+            "between machines, opening",
+            from_machine(
+                SENDER,
+                NEIGHBOUR,
+                protocol::TCP,
+                &tcp_flagged(51000, PUBLISHED_PORT, SYN),
+            ),
+        ),
+        (
+            "between machines, datagram",
+            from_machine(
+                SENDER,
+                NEIGHBOUR,
+                protocol::UDP,
+                &udp(51000, PUBLISHED_PORT, &[0; 8]),
+            ),
+        ),
+    ];
+    let mut everything = rules(&[]);
+    everything.verdict = verdict::EVERYTHING;
+    let allow_web = rule(true, (OUTSIDE, 24), protocol::TCP, (443, 443));
+    let deny_all = rule(false, (UNSPECIFIED, 0), protocol::ANY, every_port());
+    let mut full = vec![rule(false, (FAR_OUTSIDE, 32), protocol::TCP, (1, 1)); MOST_RULES - 1];
+    full.push(allow_web);
+    let egresses = [
+        ("to the outside, everything", everything),
+        (
+            "to the outside, 2 rules, the first matching",
+            rules(&[allow_web, deny_all]),
+        ),
+        ("to the outside, 32 rules, the last matching", rules(&full)),
+    ];
+    let outside = tcp_from_sender(OUTSIDE, 443);
+    // A public port's flow.
+    redirected(
+        &kernel.sent_by_another_host(
+            &call(OUTSIDE, 51000, protocol::TCP),
+            INGRESS,
+            wrapped::PUBLIC,
+        ),
+        LOOPBACK,
+    );
+    let mut through = SkBuff::default();
+    through.cb[0] = u32::from_be_bytes(INGRESS);
+    through.cb[1] = wrapped::PUBLIC;
+    let segment_in = frame(
+        [0x02, 0, 0, 0, 0, 0x99],
+        [0x02, 0, 0, 0, 0, 0x98],
+        ETHERNET_IPV4,
+        &ipv4(
+            OUTSIDE,
+            SENDER,
+            protocol::TCP,
+            &tcp_flagged(51000, PUBLISHED_PORT, ACK),
+        ),
+    );
+    let answer_out = answer(OUTSIDE, 51000, protocol::TCP);
+    for round in 0..ROUNDS {
+        for (what, packet) in &between {
+            let run = kernel.run(Program::AtTheMachine, packet, &at_the_machine);
+            let mean = kernel.timed(Program::AtTheMachine, packet, &at_the_machine, RUNS);
+            eprintln!(
+                "COSTS {round} {what}: {mean} ns (action {} reason {})",
+                run.action, run.trace.reason
+            );
+        }
+        for (what, egress) in &egresses {
+            kernel.egress(SENDER, *egress);
+            let run = kernel.run(Program::AtTheMachine, &outside, &at_the_machine);
+            let mean = kernel.timed(Program::AtTheMachine, &outside, &at_the_machine, RUNS);
+            eprintln!(
+                "COSTS {round} {what}: {mean} ns (action {} reason {})",
+                run.action, run.trace.reason
+            );
+        }
+        kernel.egress(SENDER, everything);
+        let run = kernel.run(Program::FromOtherHosts, &segment_in, &through);
+        let mean = kernel.timed(Program::FromOtherHosts, &segment_in, &through, RUNS);
+        eprintln!(
+            "COSTS {round} public, segment in: {mean} ns (action {} reason {})",
+            run.action, run.trace.reason
+        );
+        let run = kernel.run(Program::AtTheMachine, &answer_out, &at_the_machine);
+        let mean = kernel.timed(Program::AtTheMachine, &answer_out, &at_the_machine, RUNS);
+        eprintln!(
+            "COSTS {round} public, answer out: {mean} ns (action {} reason {})",
+            run.action, run.trace.reason
+        );
+    }
+}
