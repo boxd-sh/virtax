@@ -1137,11 +1137,11 @@ build_reach() {
 median_worst() {
     sort -n | awk '{ v[NR] = $1 } END { if (NR == 0) { print "? ?"; exit } print v[int((NR + 1) / 2)], v[NR] }'
 }
-# The milliseconds an "answered ... ms=MS" line says.
-ms_of() { sed -n 's/.* ms=\([0-9]*\).*/\1/p' <<<"$1"; }
+# The microseconds an "answered ... us=US" line says.
+us_of() { sed -n 's/.* us=\([0-9]*\).*/\1/p' <<<"$1"; }
 # One case of the way back, ten times, each from a source port of its own: B calls FIRST then SECOND by TRANSPORT
 # from one port; each answer must be "answered from=" the address it was called at, and the direct one must have
-# seen B's own address and port ($reach_b_address, prove_reach's). The direct answer's milliseconds go to $run/reach.TRANSPORT.ms when the direct
+# seen B's own address and port ($reach_b_address, prove_reach's). The direct answer's microseconds go to $run/reach.TRANSPORT.us when the direct
 # call is the second. LABEL names the case in its line.
 reach_case() {
     local label=$1 transport=$2 b=$3 first=$4 second=$5 direct=$6 base=$7 i sp r1 r2 bad=""
@@ -1153,7 +1153,7 @@ reach_case() {
         [[ "$r2" == "answered from=$second "* ]] || { bad="call $i, then to $second from port $sp: ${r2:-nothing}"; break; }
         if [ "$second" = "$direct" ]; then
             [[ "$r2" == *" seen=$reach_b_address:$sp "* ]] || { bad="call $i: A saw the direct call as other than B's own $reach_b_address:$sp: $r2"; break; }
-            ms_of "$r2" >>"$run/reach.$transport.ms"
+            us_of "$r2" >>"$run/reach.$transport.us"
         elif [[ "$r1" != *" seen=$reach_b_address:$sp "* ]]; then
             bad="call $i: A saw the direct call as other than B's own $reach_b_address:$sp: $r1"
             break
@@ -1188,7 +1188,7 @@ prove_reach() {
     [ -n "$id" ] && echo "port $id" >>"$run/made" && pu=$(vxq --json port get "$id" | jq -r .port)
     [ -n "${pt:-}" ] && [ -n "${pu:-}" ] || { failed "reach: no public ports to A's 7000 (tcp ${pt:-none}, udp ${pu:-none})"; return; }
     say "reach: A $aa, B $reach_b_address, A's public ports $address:$pt (tcp) and $address:$pu (udp)"
-    rm -f "$run/reach.tcp.ms" "$run/reach.udp.ms"
+    rm -f "$run/reach.tcp.us" "$run/reach.udp.us"
     reach_case "TCP, public then direct" tcp "$b" "$address:$pt" "$aa:7000" "$aa:7000" 41000
     reach_case "TCP, direct then public" tcp "$b" "$aa:7000" "$address:$pt" "$aa:7000" 42000
     reach_case "UDP, public then direct" udp "$b" "$address:$pu" "$aa:7000" "$aa:7000" 43000
@@ -1198,7 +1198,7 @@ prove_reach() {
         in_m "$a" "rm -f /tmp/late; nohup /reach watch 7000 late-$sp 10 >/tmp/late 2>&1 &"
         sleep 1
         r=$(in_m "$b" "/reach late $sp $address:$pt $aa:7000 late-$sp" 2>&1)
-        [[ "$r" == "answered ms="* ]] || { bad="call $i from port $sp: ${r:-nothing}"; break; }
+        [[ "$r" == "answered us="* ]] || { bad="call $i from port $sp: ${r:-nothing}"; break; }
         late=""
         for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
             late=$(in_m "$a" 'cat /tmp/late 2>/dev/null')
@@ -1212,15 +1212,15 @@ prove_reach() {
     else
         failed "reach: TCP, a late segment: $bad"
     fi
-    read -r -a mw <<<"$(median_worst <"$run/reach.tcp.ms" 2>/dev/null)"
-    figure reach_direct_after_public_tcp_ms_median "${mw[0]:-?}"
-    figure reach_direct_after_public_tcp_ms_worst "${mw[1]:-?}"
-    read -r -a mw <<<"$(median_worst <"$run/reach.udp.ms" 2>/dev/null)"
-    figure reach_direct_after_public_udp_ms_median "${mw[0]:-?}"
-    figure reach_direct_after_public_udp_ms_worst "${mw[1]:-?}"
+    read -r -a mw <<<"$(median_worst <"$run/reach.tcp.us" 2>/dev/null)"
+    figure reach_direct_after_public_tcp_us_median "${mw[0]:-?}"
+    figure reach_direct_after_public_tcp_us_worst "${mw[1]:-?}"
+    read -r -a mw <<<"$(median_worst <"$run/reach.udp.us" 2>/dev/null)"
+    figure reach_direct_after_public_udp_us_median "${mw[0]:-?}"
+    figure reach_direct_after_public_udp_us_worst "${mw[1]:-?}"
     r=$(in_m "$a" "/reach tcp 0 $address:$pt" 2>&1)
     [[ "$r" == "answered from=$address:$pt "* ]] && ok "reach: A reaches its own public port by TCP, answered from $address:$pt" &&
-        figure own_port_round_trip_ms "$(ms_of "$r")" || failed "reach: A at its own public port by TCP: ${r:-nothing}"
+        figure own_port_round_trip_us "$(us_of "$r")" || failed "reach: A at its own public port by TCP: ${r:-nothing}"
     r=$(in_m "$a" "/reach udp 0 $address:$pu" 2>&1)
     [[ "$r" == "answered from=$address:$pu "* ]] && ok "reach: A reaches its own public port by UDP, answered from $address:$pu" ||
         failed "reach: A at its own public port by UDP: ${r:-nothing}"

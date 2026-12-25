@@ -7,12 +7,12 @@
 //	                                     "take N" with the sha256 of the N bytes that follow, and "give N" with the N
 //	                                     bytes of stream N; a datagram is answered "seen ADDRESS:PORT"
 //	reach tcp FROM TO                    connects from source port FROM (0: any) to TO and exchanges a line:
-//	                                     "answered from=TO seen=CALLER ms=MS" (MS: from the connect to "seen")
-//	reach udp FROM TO                    sends a datagram from FROM to TO: "answered from=WHO seen=CALLER ms=MS",
+//	                                     "answered from=TO seen=CALLER us=US" (US: microseconds from the connect to "seen")
+//	reach udp FROM TO                    sends a datagram from FROM to TO: "answered from=WHO seen=CALLER us=US",
 //	                                     WHO being where the answer came from
 //	reach late FROM PUBLIC DIRECT MARK   a call to PUBLIC from FROM, closed; a call to DIRECT from FROM, kept; a
 //	                                     late segment of the first, carrying MARK, sent by hand; then a line on the
-//	                                     second: "answered ms=MS" when it is still answered
+//	                                     second: "answered us=US" when it is still answered
 //	reach watch PORT MARK SECONDS        waits for a TCP segment to PORT carrying MARK: "seen from=ADDRESS:PORT"
 //	reach bulk TO BYTES                  BYTES up and BYTES down through one connection to TO, each compared by
 //	                                     its sha256: "same seconds=S"
@@ -240,7 +240,7 @@ func callTCP(from int, to string) error {
 	if err := echo(conn, reader, "ok"); err != nil {
 		return err
 	}
-	fmt.Printf("answered from=%s seen=%s ms=%d\n", conn.RemoteAddr(), seen, took.Milliseconds())
+	fmt.Printf("answered from=%s seen=%s us=%d\n", conn.RemoteAddr(), seen, took.Microseconds())
 	return nil
 }
 
@@ -269,7 +269,7 @@ func callUDP(from int, to string) error {
 	if !ok {
 		return fmt.Errorf("%s answered %q", who, buffer[:n])
 	}
-	fmt.Printf("answered from=%s seen=%s ms=%d\n", who, seen, time.Since(began).Milliseconds())
+	fmt.Printf("answered from=%s seen=%s us=%d\n", who, seen, time.Since(began).Microseconds())
 	return nil
 }
 
@@ -307,7 +307,7 @@ func late(from int, public, direct, mark string) error {
 	if err := echo(conn, reader, "after"); err != nil {
 		return fmt.Errorf("the direct call after the late segment: %w", err)
 	}
-	fmt.Printf("answered ms=%d\n", time.Since(began).Milliseconds())
+	fmt.Printf("answered us=%d\n", time.Since(began).Microseconds())
 	return nil
 }
 

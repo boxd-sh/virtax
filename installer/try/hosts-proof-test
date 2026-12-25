@@ -299,7 +299,7 @@ reach_node() {
             bulk) echo "same seconds=0.120"; return 0 ;;
             late)
                 echo "$sp" >"$run/late-port"
-                if [ "$node" = old ]; then echo "unanswered: the direct call after the public one: i/o timeout"; else echo "answered ms=1"; fi
+                if [ "$node" = old ]; then echo "unanswered: the direct call after the public one: i/o timeout"; else echo "answered us=1"; fi
                 return 0
                 ;;
             esac
@@ -308,7 +308,7 @@ reach_node() {
                 return 0
             fi
             [ "$to" = 10.64.0.2:7000 ] || touch "$run/public.$verb.$sp"
-            echo "answered from=$to seen=$from:$sp ms=3"
+            echo "answered from=$to seen=$from:$sp us=342"
         }
         prove_reach x86-64 net_web 192.0.2.10 198.51.100.10
         echo "failures $(wc -l <"$run/failed" 2>/dev/null || echo 0)"
@@ -317,7 +317,7 @@ reach_node() {
 reach_node new
 reach_node old
 check "on a node answering each call the way it came, every reach check passes" "grep -qx 'failures 0' '$here/reach-new.out' && [ \$(grep -c 'ok: reach: ' '$here/reach-new.out') = 11 ]"
-check "and its figures are said" "grep -q 'figure: reach_direct_after_public_tcp_ms_median 3' '$here/reach-new.out' && grep -q 'figure: reach_direct_after_public_udp_ms_worst 3' '$here/reach-new.out' && grep -q 'figure: own_port_round_trip_ms 3' '$here/reach-new.out' && grep -q 'figure: own_port_4mib_seconds 0.120' '$here/reach-new.out'"
+check "and its figures are said" "grep -q 'figure: reach_direct_after_public_tcp_us_median 342' '$here/reach-new.out' && grep -q 'figure: reach_direct_after_public_udp_us_worst 342' '$here/reach-new.out' && grep -q 'figure: own_port_round_trip_us 342' '$here/reach-new.out' && grep -q 'figure: own_port_4mib_seconds 0.120' '$here/reach-new.out'"
 check "on 0.1.21's answers exactly the cases of 2070 fail: TCP and UDP public then direct, and the late segment" "grep -qx 'failures 3' '$here/reach-old.out' && grep -q 'FAILED: reach: TCP, public then direct: call 1, then to 10.64.0.2:7000 from port 41001: unanswered' '$here/reach-old.out' && grep -q 'FAILED: reach: UDP, public then direct: call 1, then to 10.64.0.2:7000 from port 43001' '$here/reach-old.out' && grep -q 'FAILED: reach: TCP, a late segment: call 1 from port 45001: unanswered: the direct call after the public one' '$here/reach-old.out' && [ \$(grep -c 'ok: reach: ' '$here/reach-old.out') = 8 ]"
 check "the own port is asked at the host's public address too, the cases of 2070 at the ingress node's alone" "grep -q 'ok: reach: A reaches its own public port at the host.s public address by UDP, answered from 198.51.100.10:30002' '$here/reach-new.out' && ! grep -q 'public then direct.*198.51.100.10' '$here/reach-new.out'"
 check "the median and the worst" "[ \"\$(printf '5\n1\n3\n9\n7\n' | median_worst)\" = '5 9' ] && [ \"\$(median_worst </dev/null)\" = '? ?' ]"
