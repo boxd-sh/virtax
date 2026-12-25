@@ -400,6 +400,30 @@ pub struct Certificate {
     pub hostnames: Vec<HostName>,
     pub chain: String,
     pub key: String,
+    /// The names in DNS the pair is for, its certificate's DNS names, for
+    /// one made elsewhere: none when its certificate has none, and then it
+    /// covers no host. Nothing at all for one the cluster issued, which is
+    /// for every host it is on.
+    #[serde(default)]
+    pub names: Option<Vec<String>>,
+    /// The pairs it was shown with before this one, newest first: a host
+    /// this pair does not cover goes on with the newest of them that does.
+    #[serde(default)]
+    pub before: Vec<Certificate>,
+}
+
+impl Certificate {
+    /// Whether this pair is for `host`: one the cluster issued always is;
+    /// one made elsewhere by one of its names, or one level under a `*.`
+    /// one, as TLS matches it, and never with no name.
+    pub fn covers(&self, host: &str) -> bool {
+        match &self.names {
+            None => true,
+            Some(names) => names
+                .iter()
+                .any(|name| virtax_cluster::apply::covers(name, host)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -601,6 +625,17 @@ impl View {
         self.certificates
             .iter()
             .find(|certificate| &certificate.id == id)
+    }
+
+    /// The pair certificate `id` shows for `host`: its own when it covers
+    /// the host, else the newest pair before it that does, else none. A new
+    /// pair never takes TLS away from the hosts it covers, nor from one it
+    /// does not while a pair before still covers it.
+    pub fn certificate_for(&self, id: &CertificateId, host: &str) -> Option<&Certificate> {
+        let certificate = self.certificate(id)?;
+        std::iter::once(certificate)
+            .chain(certificate.before.iter())
+            .find(|pair| pair.covers(host))
     }
 
     fn index(&self) -> &Index {
