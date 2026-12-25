@@ -740,3 +740,43 @@ fn a_write_flushed_after_a_freeze_the_cluster_missed_reads_back_with_the_frozen_
 fn a_write_flushed_after_a_freeze_the_cluster_missed_reads_back_after_a_let_go_with_no_warm() {
     a_freeze_the_cluster_missed_then(Away::Stopped, true, false);
 }
+
+/// Two layers on the worker's disk say they follow the record's live layer
+/// (a refused freeze's dir left behind, and a missed freeze's): which a
+/// freeze made is not known, so the disk is refused in words naming both,
+/// never opened at either.
+#[test]
+fn a_disk_two_layers_here_say_they_follow_is_refused_naming_both() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let deaf = Arc::new(AtomicBool::new(false));
+    let first = deaf_server(&place, place.base() as Arc<dyn PoolIo>, &deaf);
+    let disk = first.warm(&volume).expect("warm");
+    let mut model = Model::new(SIZE);
+    scribble(&mut model, &disk, 81, 50);
+    deaf.store(true, Ordering::SeqCst);
+    first
+        .freeze(&volume, LayerName::from("v-1"))
+        .expect("a freeze the cluster does not hear of");
+    scribble(&mut model, &disk, 82, 50);
+    drop(disk);
+    let _ = first.stop();
+    drop(first);
+    // A second layer's dir that says it follows v-0, as one a refused
+    // freeze could not remove would have.
+    let layers = place.dir.path().join("worker-0").join("layers");
+    let left = layers.join("v-9");
+    std::fs::create_dir_all(&left).expect("a left dir");
+    std::fs::write(left.join("follows"), "v-0\nv-9\n").expect("its record");
+    let again = place.worker("worker-0");
+    let refused = again.warm(&volume).err().expect("the disk is refused");
+    let said = refused.to_string();
+    assert!(
+        said.contains("v-1") && said.contains("v-9") && said.contains("v-0"),
+        "the refusal names both layers and the one they follow: {said}"
+    );
+    let _ = again.stop();
+}

@@ -4771,14 +4771,16 @@ pub fn follows(next: &Layer, frozen: &LayerName) -> std::io::Result<()> {
     Ok(())
 }
 
-/// The layer whose dir under `root` records that it follows `frozen`, if
-/// one does: the live layer a freeze here made of it.
-pub fn followed_by(root: &Path, frozen: &LayerName) -> Option<LayerName> {
-    fs::read_dir(root)
-        .ok()?
+/// The layers whose dirs under `root` record that they follow `frozen`:
+/// the live layer a freeze here made of it, one at the most.
+pub fn followed_by(root: &Path, frozen: &LayerName) -> Vec<LayerName> {
+    let Ok(dirs) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut followers: Vec<LayerName> = dirs
         .filter_map(Result::ok)
         .filter_map(|entry| fs::read_to_string(entry.path().join(FOLLOWS)).ok())
-        .find_map(|record| {
+        .filter_map(|record| {
             let mut lines = record.lines();
             match (lines.next(), lines.next()) {
                 (Some(follows), Some(name)) if follows == frozen.as_str() => {
@@ -4787,6 +4789,10 @@ pub fn followed_by(root: &Path, frozen: &LayerName) -> Option<LayerName> {
                 _ => None,
             }
         })
+        .collect();
+    followers.sort();
+    followers.dedup();
+    followers
 }
 
 impl Layer {

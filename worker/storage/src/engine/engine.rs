@@ -857,7 +857,7 @@ impl Engine {
         // write since, told frozen again as the record would have it.
         let followed = match (&record.open, &record.chain.live) {
             (Some(on), Some(live)) if *on == self.shared.pools.node && record.left.is_none() => {
-                self.made_by_freezes_here(live, &chain)
+                self.made_by_freezes_here(live, &chain)?
             }
             _ => Vec::new(),
         };
@@ -2764,15 +2764,28 @@ impl Engine {
     /// cluster did not hear so.
     /// The layers a freeze here made of `live`, each of the one before, in
     /// order, that the record does not name yet.
+    /// The layers a freeze here made of `live`, each of the one before, in
+    /// order, that the record does not name yet. Refused when two layers
+    /// here say they follow one: which a freeze made is not known.
     fn made_by_freezes_here(
         &self,
         live: &LayerName,
         chain: &super::cluster::Chain,
-    ) -> Vec<LayerName> {
+    ) -> Result<Vec<LayerName>, EngineError> {
         let root = &self.shared.layers_root;
         let mut followed: Vec<LayerName> = Vec::new();
         let mut at = live.clone();
-        while let Some(next) = super::layer::followed_by(root, &at) {
+        loop {
+            let next = match super::layer::followed_by(root, &at).as_slice() {
+                [] => break,
+                [next] => next.clone(),
+                [first, second, ..] => {
+                    tracing::error!(layer = %at, %first, %second, "two layers on this worker's disk say they follow one layer: which a freeze here made is not known, and the disk is not opened");
+                    return Err(EngineError::Invalid(format!(
+                        "layers {first} and {second} on this worker's disk both say they follow layer {at}: which a freeze here made is not known, so the disk is not opened"
+                    )));
+                }
+            };
             if next == *live
                 || chain.frozen.contains(&next)
                 || followed.contains(&next)
@@ -2783,7 +2796,7 @@ impl Engine {
             followed.push(next.clone());
             at = next;
         }
-        followed
+        Ok(followed)
     }
 
     fn froze_here(&self, name: &LayerName, segments: &[Segment]) -> Result<bool, EngineError> {
@@ -3015,6 +3028,15 @@ impl Engine {
                     super::layer::not_frozen(&refused, attempt);
                 });
             old.unseal();
+            // Its record of what it follows goes first: a dir that is left
+            // never says it follows the layer.
+            match fs::remove_file(fresh.store.dir().join(super::layer::FOLLOWS)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    tracing::error!(layer = %fresh.name, %error, "the record of what the new live layer of a refused freeze follows was not removed");
+                }
+            }
             if let Err(error) = remove_layer_dir(&fresh) {
                 tracing::warn!(layer = %fresh.name, %error, "the new live layer of a refused freeze was not removed from this worker's disk");
             }
@@ -3195,7 +3217,7 @@ impl Engine {
             // of, holds writes: the disk is opened and let go as it is below.
             if let Some(live) = &record.chain.live
                 && (record.open.as_ref() != Some(&self.shared.pools.node)
-                    || self.made_by_freezes_here(live, &record.chain).is_empty())
+                    || self.made_by_freezes_here(live, &record.chain)?.is_empty())
                 && self.froze_here(live, &segments)?
             {
                 let fresh = fresh_live(volume);
