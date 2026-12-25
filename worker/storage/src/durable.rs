@@ -3,6 +3,8 @@
 //! read back as zeros, at the length the file has. A directory's entries
 //! (a rename, a create, a removal) are taken to stay as they are: the model
 //! is of the data a power loss takes, the harm the kernel's cache does.
+//! Only a removal the code says with [`removed`] is taken back by a power
+//! loss, until its directory is said synced with [`dir_synced`].
 //!
 //! The code that makes a file safe says so with [`synced`]; outside tests it
 //! does nothing.
@@ -29,10 +31,19 @@ pub fn sync_waits(_path: &std::path::Path) {}
 #[cfg(not(feature = "testing"))]
 pub fn start_waits(_path: &std::path::Path) {}
 
+/// Says that `path` was removed, its directory not synced since: a power
+/// loss puts it back as it was last made safe.
+#[cfg(not(feature = "testing"))]
+pub fn removed(_path: &std::path::Path) {}
+
+/// Says that directory `dir` was synced: the removals in it are for good.
+#[cfg(not(feature = "testing"))]
+pub fn dir_synced(_dir: &std::path::Path) {}
+
 #[cfg(feature = "testing")]
 pub use model::{
-    PowerLoss, fail_syncs, slow_starts, slow_syncs, start_waits, sync_fails, sync_waits, synced,
-    watch,
+    PowerLoss, dir_synced, fail_syncs, removed, slow_starts, slow_syncs, start_waits, sync_fails,
+    sync_waits, synced, watch,
 };
 
 #[cfg(feature = "testing")]
@@ -55,6 +66,9 @@ mod model {
         /// writeback clean, a later sync answers well and makes nothing of
         /// them safe, so none of the file is counted safe again.
         failed: std::collections::HashSet<PathBuf>,
+        /// Files removed whose directory was not synced since, with what
+        /// each was last made safe as: a power loss puts them back.
+        unlinked: HashMap<PathBuf, Vec<u8>>,
     }
 
     static WATCHED: Mutex<Option<Watched>> = Mutex::new(None);
@@ -142,6 +156,26 @@ mod model {
         true
     }
 
+    pub fn removed(path: &Path) {
+        let mut watched = watched();
+        let Some(watched) = watched.as_mut() else {
+            return;
+        };
+        if let Some(bytes) = watched.safe.remove(path) {
+            watched.unlinked.insert(path.to_path_buf(), bytes);
+        }
+    }
+
+    pub fn dir_synced(dir: &Path) {
+        let mut watched = watched();
+        let Some(watched) = watched.as_mut() else {
+            return;
+        };
+        watched
+            .unlinked
+            .retain(|path, _| path.parent() != Some(dir));
+    }
+
     pub fn synced(path: &Path) {
         let mut watched = watched();
         let Some(watched) = watched.as_mut() else {
@@ -161,6 +195,7 @@ mod model {
     pub struct PowerLoss {
         root: PathBuf,
         safe: HashMap<PathBuf, Vec<u8>>,
+        unlinked: HashMap<PathBuf, Vec<u8>>,
     }
 
     impl PowerLoss {
@@ -177,9 +212,17 @@ mod model {
                 .map(|(path, bytes)| (path.clone(), bytes.clone()))
                 .collect();
             watched.safe.retain(|path, _| !path.starts_with(root));
+            let unlinked = watched
+                .unlinked
+                .iter()
+                .filter(|(path, _)| path.starts_with(root))
+                .map(|(path, bytes)| (path.clone(), bytes.clone()))
+                .collect();
+            watched.unlinked.retain(|path, _| !path.starts_with(root));
             Self {
                 root: root.to_path_buf(),
                 safe,
+                unlinked,
             }
         }
 
@@ -188,6 +231,13 @@ mod model {
         /// when it comes back. Answers how many files lost what they held.
         pub fn come_back(self) -> std::io::Result<usize> {
             let mut lost = 0;
+            // A removal whose directory was never synced did not happen.
+            for (path, bytes) in &self.unlinked {
+                if !path.exists() && path.parent().is_some_and(Path::exists) {
+                    std::fs::write(path, bytes)?;
+                    lost += 1;
+                }
+            }
             let mut dirs = vec![self.root.clone()];
             while let Some(dir) = dirs.pop() {
                 for entry in std::fs::read_dir(&dir)? {

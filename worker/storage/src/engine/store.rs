@@ -568,12 +568,20 @@ pub fn link_of(dir: &Path) -> io::Result<Option<(String, String)>> {
         .and_then(|state| Some((state.follows?, state.layer))))
 }
 
-/// Takes away the link of the layer whose dir is `dir`: its `follows` file,
-/// and the link in its record if the record carries one, the record written
-/// again without it and made safe.
+/// Takes away the link of the layer whose dir is `dir`, for good: its
+/// `follows` file, its removal made safe, and the link in its record if the
+/// record carries one, the record written again without it and made safe.
 pub fn forget_link(dir: &Path) -> std::io::Result<()> {
-    match fs::remove_file(dir.join(FOLLOWS)) {
-        Ok(()) => {}
+    let link = dir.join(FOLLOWS);
+    match fs::remove_file(&link) {
+        Ok(()) => {
+            crate::durable::removed(&link);
+            // For good before the layer it named is written again: a power
+            // loss that put the link back would have the next start go on
+            // in the layer the freeze made, over what was written since.
+            fs::File::open(dir)?.sync_all()?;
+            crate::durable::dir_synced(dir);
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }

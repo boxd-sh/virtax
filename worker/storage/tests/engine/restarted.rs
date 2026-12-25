@@ -1114,6 +1114,81 @@ fn a_disk_open_nowhere_whose_live_layer_another_worker_wrote_last_is_let_go_unop
     let _ = again.stop();
 }
 
+/// This worker froze v-0 into v-1 and the cluster never heard of it;
+/// another worker took v-0 over and wrote it; back here, v-0 is opened live
+/// again, which forgets v-1's link, and written and flushed. A power loss
+/// then: the link stays forgotten, and every flushed write reads back, not
+/// what v-1 holds.
+#[test]
+fn a_link_forgotten_stays_forgotten_across_a_power_loss() {
+    use virtax_storage::durable::{PowerLoss, watch};
+    let place = Place::small();
+    let root = place.dir.path().join("worker-0");
+    std::fs::create_dir_all(&root).expect("the worker's disk");
+    watch(&root);
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let deaf = Arc::new(AtomicBool::new(false));
+    // Nothing pushed: v-0 never whole, so another worker takes it over.
+    let gated = Arc::new(WritesHeld::new(place.base()));
+    let first = deaf_server(&place, Arc::clone(&gated) as Arc<dyn PoolIo>, &deaf);
+    let disk = first.warm(&volume).expect("warm");
+    let mut stale = Model::new(SIZE);
+    scribble(&mut stale, &disk, 41, 4);
+    deaf.store(true, Ordering::SeqCst);
+    first
+        .freeze(&volume, LayerName::from("v-1"))
+        .expect("a freeze the cluster does not hear of");
+    scribble(&mut stale, &disk, 42, 4);
+    disk.flush().expect("a flush");
+    // The freeze's sync thread makes v-1's link safe meanwhile.
+    thread::sleep(Duration::from_millis(500));
+    drop(disk);
+    let _ = first.stop_within(Duration::ZERO);
+    gated.fail();
+    assert!(first.stop(), "the halted engine's threads have ended");
+    drop(first);
+    let link = root.join("layers").join("v-1").join("follows");
+    assert!(link.exists(), "v-1 says it follows v-0");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-1"));
+    let other = place.worker("worker-1");
+    let disk = other.warm(&volume).expect("taken over on worker-1");
+    let mut model = Model::new(SIZE);
+    disk.read(0, &mut model.bytes).expect("what worker-1 has");
+    scribble(&mut model, &disk, 43, 20);
+    disk.flush().expect("a flush");
+    drop(disk);
+    settle(&other);
+    away(&other, Away::Killed);
+    drop(other);
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let again = place.worker("worker-0");
+    let disk = again.warm(&volume).expect("v-0 opened live here again");
+    assert!(!link.exists(), "v-1's link is forgotten");
+    scribble(&mut model, &disk, 44, 20);
+    disk.flush().expect("a flush");
+    drop(disk);
+    let loss = PowerLoss::cut(&root);
+    let _ = again.stop();
+    drop(again);
+    loss.come_back().expect("the worker's disk comes back");
+    assert!(
+        !link.exists(),
+        "a power loss does not put the forgotten link back"
+    );
+    let after = place.worker("worker-0");
+    let disk = after.warm(&volume).expect("the disk is had again");
+    model.check(&disk);
+    drop(disk);
+    let _ = after.stop();
+}
+
 /// This worker froze its disk's live layer into another the cluster never
 /// heard of, and went away before the layer was whole; another worker took
 /// the layer over and wrote it, and the disk is then open nowhere. Back
