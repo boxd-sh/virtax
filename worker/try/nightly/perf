@@ -17,7 +17,7 @@ own; it never touches a machine it did not make (none labelled virtax.beside, no
              says it held the guest still, from its log); else skipped, and the notes say why.
 
 Each figure X is given as X_p50, X_p90 and X_worst (nearest rank), and X_count, how many samples it has. A part
-stops early when its share of the budget is spent, and says how many it took. N is NIGHTLY_PERF_SAMPLES (50
+stops early when its share of the budget is spent, and says how many it took. N is NIGHTLY_PERF_SAMPLES (200
 unless set), MOVES NIGHTLY_PERF_MOVES (10).
 
     perf --out DIR --budget SECONDS --run RUN
@@ -48,10 +48,10 @@ def stage_module(name):
 operations = stage_module("operations")
 stress = stage_module("stress")
 
-SAMPLES = int(os.environ.get("NIGHTLY_PERF_SAMPLES", "50"))
+SAMPLES = int(os.environ.get("NIGHTLY_PERF_SAMPLES", "200"))
 MOVES = int(os.environ.get("NIGHTLY_PERF_MOVES", "10"))
 # Each part's share of the time left for the work, in this order.
-SHARES = (("wakes", 0.30), ("captures", 0.55), ("moves", 0.15))
+SHARES = (("wakes", 0.45), ("captures", 0.40), ("moves", 0.15))
 # The disk writer: each second, 1024 writes of 4 KiB from a piece of random bytes, then one fsync (dd's conv=fsync),
 # into a 256 MiB file on the machine's own data disk, round and round; how far it got is in /dev/shm/written.
 DISK_WRITER = (
