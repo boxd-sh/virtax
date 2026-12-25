@@ -622,3 +622,178 @@ fn measure_tellings() {
         );
     }
 }
+
+fn identity(path: &Path) -> (u64, u64) {
+    let seen = std::fs::metadata(path).unwrap();
+    (
+        std::os::unix::fs::MetadataExt::dev(&seen),
+        std::os::unix::fs::MetadataExt::ino(&seen),
+    )
+}
+
+/// A telling that renamed its files into place and failed before it synced
+/// their directories may have left them in memory only: the next telling
+/// writes every file again, as one that compares nothing, and once one has
+/// settled a telling leaves what is there as told.
+#[test]
+fn a_telling_after_one_that_failed_once_placed_writes_every_file_again() {
+    use std::os::unix::fs::PermissionsExt;
+    if nix::unistd::geteuid().is_root() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    tell(
+        root.path(),
+        &[file("/etc/k1", b"VAL_1"), file("/srv/k2", b"VAL_2")],
+        &[],
+    )
+    .unwrap();
+    let told = [file("/etc/k1", b"NEW_1")];
+    let srv = at(root.path(), "/srv");
+    std::fs::set_permissions(&srv, std::fs::Permissions::from_mode(0o555)).unwrap();
+    assert!(
+        tell(root.path(), &told, &[]).is_err(),
+        "k1 placed, then k2 cannot go"
+    );
+    std::fs::set_permissions(&srv, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let k1 = status(&at(root.path(), "/etc/k1"));
+    tell(root.path(), &told, &[]).unwrap();
+    let again = status(&at(root.path(), "/etc/k1"));
+    assert_ne!(again.0, k1.0, "k1 written again, though it is as told");
+    assert_eq!(std::fs::read(at(root.path(), "/etc/k1")).unwrap(), b"NEW_1");
+    assert!(!at(root.path(), "/srv/k2").exists());
+    tell(root.path(), &told, &[]).unwrap();
+    assert_eq!(status(&at(root.path(), "/etc/k1")), again, "settled: left");
+}
+
+/// An init's first telling knows nothing of one before it in this boot, nor
+/// what is in memory: it writes every file as told.
+#[test]
+fn an_inits_first_telling_writes_every_file_as_told() {
+    let root = tempfile::tempdir().unwrap();
+    let told = [file("/etc/k1", b"VAL_1")];
+    tell(root.path(), &told, &[]).unwrap();
+    let k1 = status(&at(root.path(), "/etc/k1"));
+    super::settled_roots().remove(&identity(root.path()));
+    tell(root.path(), &told, &told).unwrap();
+    let again = status(&at(root.path(), "/etc/k1"));
+    assert_ne!(again.0, k1.0, "written");
+    tell(root.path(), &told, &told).unwrap();
+    assert_eq!(status(&at(root.path(), "/etc/k1")), again, "settled: left");
+}
+
+/// A file whose bytes are no longer in memory costs as much to read as to
+/// write: it is written, not read. Once its bytes are in memory again, it
+/// is left. (On a file system that is memory itself it is always left.)
+#[test]
+fn a_file_whose_bytes_are_not_in_memory_is_written_not_read() {
+    let beside = std::env::current_exe().unwrap();
+    let root = tempfile::tempdir_in(beside.parent().unwrap()).unwrap();
+    let told = [file("/etc/k1", &[7; 1 << 16])];
+    tell(root.path(), &told, &[]).unwrap();
+    let k1 = at(root.path(), "/etc/k1");
+    let opened = std::fs::File::open(&k1).unwrap();
+    nix::fcntl::posix_fadvise(
+        &opened,
+        0,
+        0,
+        nix::fcntl::PosixFadviseAdvice::POSIX_FADV_DONTNEED,
+    )
+    .unwrap();
+    drop(opened);
+    let before = status(&k1);
+    tell(root.path(), &told, &told).unwrap();
+    let on_memory =
+        nix::sys::statfs::statfs(&k1).unwrap().filesystem_type() == nix::sys::statfs::TMPFS_MAGIC;
+    match on_memory {
+        true => assert_eq!(status(&k1), before, "read, and left"),
+        false => assert_ne!(status(&k1).0, before.0, "written"),
+    }
+    let written = status(&k1);
+    tell(root.path(), &told, &told).unwrap();
+    assert_eq!(status(&k1), written, "in memory again: left");
+}
+
+/// A mode told with a file's type in it is the mode of its last twelve
+/// bits, as it is applied: told again, the file is left.
+#[test]
+fn a_mode_told_with_its_type_is_left_when_told_again() {
+    let root = tempfile::tempdir().unwrap();
+    let mut told = file("/etc/k1", b"VAL_1");
+    told.mode = Some(0o100_400);
+    tell(root.path(), std::slice::from_ref(&told), &[]).unwrap();
+    let k1 = status(&at(root.path(), "/etc/k1"));
+    tell(root.path(), std::slice::from_ref(&told), &[]).unwrap();
+    assert_eq!(status(&at(root.path(), "/etc/k1")), k1);
+}
+
+/// With no owner told, a file in a directory that gives its own group has
+/// that group, as one init makes there: told again, it is left.
+#[test]
+fn a_file_with_no_owner_told_in_a_directory_giving_its_group_is_left() {
+    use std::os::unix::fs::PermissionsExt;
+    let ours = nix::unistd::getegid();
+    let Some(other) = nix::unistd::getgroups()
+        .unwrap()
+        .into_iter()
+        .find(|group| *group != ours)
+    else {
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let etc = at(root.path(), "/etc");
+    std::fs::create_dir_all(&etc).unwrap();
+    nix::unistd::chown(&etc, None, Some(other)).unwrap();
+    std::fs::set_permissions(&etc, std::fs::Permissions::from_mode(0o2755)).unwrap();
+    let told = [file("/etc/k1", b"VAL_1")];
+    tell(root.path(), &told, &[]).unwrap();
+    let k1 = status(&at(root.path(), "/etc/k1"));
+    tell(root.path(), &told, &[]).unwrap();
+    assert_eq!(status(&at(root.path(), "/etc/k1")), k1);
+}
+
+/// Measurement only, as root: tellings of files left as they are, at a
+/// root on the file system TMPDIR is on, warm and cold. Cold is an init's
+/// start after a stop: nothing in memory, no telling before it.
+#[test]
+#[ignore = "a measurement, as root"]
+fn measure_tellings_cold_and_warm() {
+    let cases: [(&str, usize, usize); 3] = [
+        ("100 of 1 MiB", 100, 1 << 20),
+        ("1,000 of 4 KiB", 1000, 4 << 10),
+        ("100 of 200 B", 100, 200),
+    ];
+    let median = |mut took: Vec<f64>| {
+        took.sort_by(f64::total_cmp);
+        (took[took.len() / 2], took[0], took[took.len() - 1])
+    };
+    for (what, count, size) in cases {
+        let root = tempfile::tempdir().unwrap();
+        let told: Vec<File> = (0..count)
+            .map(|n| file(&format!("/etc/app/secret-{n}"), &vec![b'a'; size]))
+            .collect();
+        tell(root.path(), &told, &[]).unwrap();
+        let (mut cold, mut warm, mut let_go) = (Vec::new(), Vec::new(), Vec::new());
+        for _ in 0..9 {
+            nix::unistd::sync();
+            std::fs::write("/proc/sys/vm/drop_caches", b"3").unwrap();
+            super::settled_roots().clear();
+            let started = std::time::Instant::now();
+            tell(root.path(), &told, &told).unwrap();
+            cold.push(started.elapsed().as_secs_f64() * 1000.0);
+            let started = std::time::Instant::now();
+            tell(root.path(), &told, &told).unwrap();
+            warm.push(started.elapsed().as_secs_f64() * 1000.0);
+            nix::unistd::sync();
+            std::fs::write("/proc/sys/vm/drop_caches", b"3").unwrap();
+            let started = std::time::Instant::now();
+            tell(root.path(), &told, &told).unwrap();
+            let_go.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        let (cold, warm, let_go) = (median(cold), median(warm), median(let_go));
+        println!(
+            "MEASURED {what}: cold {:.1} ms ({:.1}..{:.1}), warm {:.2} ms ({:.2}..{:.2}), let go {:.1} ms ({:.1}..{:.1})",
+            cold.0, cold.1, cold.2, warm.0, warm.1, warm.2, let_go.0, let_go.1, let_go.2
+        );
+    }
+}
