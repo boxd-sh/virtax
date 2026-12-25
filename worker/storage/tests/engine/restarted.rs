@@ -591,3 +591,139 @@ fn a_drop_of_a_disk_whose_lower_layer_is_only_not_whole_yet_is_refused() {
     );
     let _ = again.stop();
 }
+
+/// The record's view for worker-0, deaf to every Frozen once `deaf` is set:
+/// a freeze the cluster never hears of.
+struct DeafToFrozen {
+    inner: Arc<View>,
+    deaf: Arc<AtomicBool>,
+}
+
+impl Cluster for DeafToFrozen {
+    fn volume(&self, volume: &VolumeName) -> Result<(Volume, Vec<Segment>), Asking<NoSuchVolume>> {
+        self.inner.volume(volume)
+    }
+    fn segment(&self, layer: AnyLayer) -> Result<Segment, Asking<PoolFull>> {
+        self.inner.segment(layer)
+    }
+    fn lend(&self, layer: AnyLayer, count: u32, returns: u32) -> Vec<Segment> {
+        self.inner.lend(layer, count, returns)
+    }
+    fn layer(&self, layer: &MemoryLayerName) -> Result<Vec<Segment>, Asking<NoSuchLayer>> {
+        self.inner.layer(layer)
+    }
+    fn state(&self, point: &PointId) -> Result<Vec<Segment>, Asking<NoSuchPoint>> {
+        self.inner.state(point)
+    }
+    fn place(&self, on: &PoolName, at: u64) -> Result<Vec<Segment>, String> {
+        self.inner.place(on, at)
+    }
+    fn tell(&self, told: Told) {
+        if matches!(told, Told::Frozen { .. }) && self.deaf.load(Ordering::SeqCst) {
+            return;
+        }
+        self.inner.tell(told);
+    }
+}
+
+/// worker-0's storage server over `pool`, its cluster deaf to Frozen while
+/// `deaf` is set.
+fn deaf_server(place: &Place, pool: Arc<dyn PoolIo>, deaf: &Arc<AtomicBool>) -> Arc<Engine> {
+    Engine::new(EngineConfig {
+        node: NodeName::from("worker-0"),
+        local: place.dir.path().join("worker-0"),
+        pools: HashMap::from([(PoolName::from("pool-a"), pool)]),
+        chunk: place.chunk,
+        segment: place.segment,
+        cluster: Arc::new(DeafToFrozen {
+            inner: place.record.view("worker-0"),
+            deaf: Arc::clone(deaf),
+        }),
+        pieces: virtax_storage::engine::PIECES,
+    })
+    .expect("an engine")
+}
+
+/// The storage server freezes the disk's live layer and the cluster never
+/// hears of it; the machine writes on and flushes; the storage server goes
+/// away and starts again. Every flushed write reads back, on the disk had
+/// again and, once it is let go, on another worker. `pushed`: the frozen
+/// layer was all in the pool before the server went away, or not (its
+/// pushes held).
+fn a_freeze_the_cluster_missed(how: Away, pushed: bool) {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let deaf = Arc::new(AtomicBool::new(false));
+    // Not pushed: the pool holds every push of this storage server.
+    let gated = Arc::new(WritesHeld::new(place.base()));
+    if pushed {
+        gated.let_go();
+    }
+    let first = deaf_server(&place, Arc::clone(&gated) as Arc<dyn PoolIo>, &deaf);
+    let disk = first.warm(&volume).expect("warm");
+    let mut model = Model::new(SIZE);
+    // Few writes while nothing is pushed: each waits at the layer's bound.
+    let writes = if pushed { 100 } else { 6 };
+    scribble(&mut model, &disk, 71, writes);
+    disk.flush().expect("a flush");
+    deaf.store(true, Ordering::SeqCst);
+    first
+        .freeze(&volume, LayerName::from("v-1"))
+        .expect("a freeze the cluster does not hear of");
+    scribble(&mut model, &disk, 73, writes);
+    disk.flush()
+        .expect("a flush: the writes after the freeze are answered");
+    if pushed {
+        settle(&first);
+    }
+    drop(disk);
+    match pushed {
+        true => away(&first, how),
+        false => {
+            let _ = first.stop_within(Duration::ZERO);
+            gated.fail();
+            assert!(first.stop(), "the halted engine's threads have ended");
+        }
+    }
+    drop(first);
+    deaf.store(false, Ordering::SeqCst);
+    let again = place.worker("worker-0");
+    let disk = again
+        .warm(&volume)
+        .expect("the disk is had again after its storage server started again");
+    model.check(&disk);
+    scribble(&mut model, &disk, 74, 50);
+    disk.flush().expect("a flush");
+    model.check(&disk);
+    drop(disk);
+    again.drop_volume(&volume).expect("the disk is let go");
+    let _ = again.stop();
+    // The record as the told-again freeze has it: v-0 frozen, v-1 live.
+    let_go_in_the_record(&place, &["v-0"], "v-1", "worker-2");
+    let elsewhere = place.worker("worker-2");
+    let disk = elsewhere
+        .warm(&volume)
+        .expect("the disk opens on another worker");
+    model.check(&disk);
+    drop(disk);
+    let _ = elsewhere.stop();
+}
+
+#[test]
+fn a_write_flushed_after_a_freeze_the_cluster_missed_reads_back_after_a_stop() {
+    a_freeze_the_cluster_missed(Away::Stopped, true);
+}
+
+#[test]
+fn a_write_flushed_after_a_freeze_the_cluster_missed_reads_back_after_a_kill() {
+    a_freeze_the_cluster_missed(Away::Killed, true);
+}
+
+#[test]
+fn a_write_flushed_after_a_freeze_the_cluster_missed_reads_back_with_the_frozen_layer_not_yet_pushed()
+ {
+    a_freeze_the_cluster_missed(Away::Killed, false);
+}

@@ -852,11 +852,32 @@ impl Engine {
             });
         }
         let mut chain = record.chain.clone();
+        // A freeze this storage server made that the cluster never heard of:
+        // the disk goes on in the layer the freeze made, which holds every
+        // write since, told frozen again as the record would have it.
+        let followed = match (&record.open, &record.chain.live) {
+            (Some(on), Some(live)) if *on == self.shared.pools.node && record.left.is_none() => {
+                self.made_by_freezes_here(live, &chain)
+            }
+            _ => Vec::new(),
+        };
+        for next in &followed {
+            let top = chain.live.take();
+            tracing::warn!(%volume, frozen = ?top, live = %next, "this storage server froze the volume's live layer and the cluster did not hear of it: the disk goes on in the layer the freeze made, told frozen again");
+            self.shared.tell(Told::Frozen {
+                volume: volume.clone(),
+                live: next.clone(),
+                top: top.clone(),
+            });
+            chain.frozen.extend(top);
+            chain.live = Some(next.clone());
+        }
         // A live layer made here and now is new by construction: nothing of
         // it was ever in a store this server had, and a store new to it does
         // not refuse it.
         let mut made_here = false;
         if let Some(live) = &record.chain.live
+            && followed.is_empty()
             && self.froze_here(live, &segments)?
         {
             made_here = true;
@@ -2741,6 +2762,30 @@ impl Engine {
     /// Whether layer `name`, which the volume's record has live, is whole in
     /// the pool from a map this worker wrote: this worker froze it, and the
     /// cluster did not hear so.
+    /// The layers a freeze here made of `live`, each of the one before, in
+    /// order, that the record does not name yet.
+    fn made_by_freezes_here(
+        &self,
+        live: &LayerName,
+        chain: &super::cluster::Chain,
+    ) -> Vec<LayerName> {
+        let root = &self.shared.layers_root;
+        let mut followed: Vec<LayerName> = Vec::new();
+        let mut at = live.clone();
+        while let Some(next) = super::layer::followed_by(root, &at) {
+            if next == *live
+                || chain.frozen.contains(&next)
+                || followed.contains(&next)
+                || !LayerStore::exists(root, next.as_str())
+            {
+                break;
+            }
+            followed.push(next.clone());
+            at = next;
+        }
+        followed
+    }
+
     fn froze_here(&self, name: &LayerName, segments: &[Segment]) -> Result<bool, EngineError> {
         // Only who wrote its map is read: a checkpoint slot with two places
         // is its writer's to settle as it opens the layer, not refused here.
@@ -2939,6 +2984,15 @@ impl Engine {
         }
         let fresh = self.fresh(&live)?;
         fresh.began_here();
+        // Which layer the new one follows, on its own disk, so that a restart
+        // goes on in it whatever the cluster heard of this freeze.
+        if let Err(error) = super::layer::follows(&fresh, &old.name) {
+            let _ = remove_layer_dir(&fresh);
+            return Err(EngineError::Io {
+                what: format!("recording which layer {live} follows"),
+                source: error,
+            });
+        }
         let started = Instant::now();
         // Sealed first: the guest's writes wait while where the layer ends
         // is made safe, before anything of the freeze is told.
