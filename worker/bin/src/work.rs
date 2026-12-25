@@ -10106,16 +10106,23 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         // it and one gone since is missing from its word; the machine's, as
         // its record has them, for any other hold.
         let disks: Vec<Disk> = match (
-            point_named.filter(|named| !named.disks.is_empty()),
+            point_named.filter(|named| !named.disks.is_empty() || !named.blocks.is_empty()),
             self.running.as_ref(),
         ) {
-            (Some(named), Some(running)) => running
-                .has
-                .blocks
-                .iter()
-                .filter(|held| named.disks.iter().any(|disk| disk.name == held.name))
-                .cloned()
-                .collect(),
+            (Some(point), Some(running)) => {
+                let named = alter::Named::point(point);
+                running
+                    .has
+                    .blocks
+                    .iter()
+                    .filter(|held| {
+                        named
+                            .as_ref()
+                            .is_some_and(|named| named.names_as_it_is(held))
+                    })
+                    .cloned()
+                    .collect()
+            }
             _ => found.disks.clone(),
         };
         let held = lock(&self.held)

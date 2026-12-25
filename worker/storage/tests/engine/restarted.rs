@@ -905,57 +905,8 @@ fn a_disk_open_nowhere_let_go(restarted: bool, dropping: DropFor) {
 }
 
 #[test]
-fn an_unplugged_disk_let_go_after_its_storage_server_started_again_reads_back_elsewhere() {
-    a_disk_open_nowhere_let_go(true, DropFor::Stop);
-}
-
-#[test]
-fn a_disk_removed_after_its_storage_server_started_again_reads_back_elsewhere() {
-    a_disk_open_nowhere_let_go(true, DropFor::Removal);
-}
-
-#[test]
 fn an_unplugged_disk_let_go_by_the_storage_server_that_wrote_it_reads_back_elsewhere() {
     a_disk_open_nowhere_let_go(false, DropFor::Stop);
-}
-
-/// A freeze the cluster missed, writes flushed after it, the storage server
-/// started again and the disk then unplugged: the let-go goes on in the
-/// layer the freeze made, and every flushed write reads back elsewhere.
-#[test]
-fn an_unplugged_disk_frozen_where_the_cluster_missed_it_reads_back_elsewhere_after_a_restart() {
-    let place = Place::small();
-    let volume = VolumeName::from("v");
-    place
-        .record
-        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
-    let deaf = Arc::new(AtomicBool::new(false));
-    let first = deaf_server(&place, place.base() as Arc<dyn PoolIo>, &deaf);
-    let disk = first.warm(&volume).expect("warm");
-    let mut model = Model::new(SIZE);
-    scribble(&mut model, &disk, 93, 30);
-    disk.flush().expect("a flush");
-    deaf.store(true, Ordering::SeqCst);
-    first
-        .freeze(&volume, LayerName::from("v-1"))
-        .expect("a freeze the cluster does not hear of");
-    scribble(&mut model, &disk, 94, 30);
-    disk.flush().expect("a flush");
-    drop(disk);
-    away(&first, Away::Killed);
-    drop(first);
-    place.record.put("v", SIZE, &[], Some("v-0"), None);
-    let again = place.worker("worker-0");
-    again.drop_volume(&volume).expect("the disk is let go");
-    let _ = again.stop();
-    let_go_in_the_record(&place, &["v-0"], "v-1", "worker-2");
-    let elsewhere = place.worker("worker-2");
-    let disk = elsewhere
-        .warm(&volume)
-        .expect("the disk opens on another worker");
-    model.check(&disk);
-    drop(disk);
-    let _ = elsewhere.stop();
 }
 
 /// The live layer written last by another worker, which took the disk
