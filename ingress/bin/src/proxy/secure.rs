@@ -225,6 +225,7 @@ async fn hosted(
                 Ok((tls, machine))
             })
             .await?;
+            standing.still(&holds)?;
             held(&mut tls, &mut machine, &standing, holds, &host).await?;
         }
         Mode::Http { certificate } => {
@@ -280,11 +281,12 @@ where
     B: AsyncRead + AsyncWrite + Unpin,
 {
     tokio::select! {
-        copied = copy(outside, machine) => copied,
+        biased;
         lost = standing.lost(holds) => {
             tracing::info!(host = %host.id, reason = %lost, "ending the connection");
             Ok(())
         }
+        copied = copy(outside, machine) => copied,
     }
 }
 

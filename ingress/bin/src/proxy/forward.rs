@@ -306,12 +306,13 @@ where
         .initial_connection_window_size(CONNECTION_WINDOW);
     let serving = server.serve_connection_with_upgrades(TokioIo::new(outside), service);
     tokio::select! {
-        served = serving => if let Err(error) = served {
-            tracing::debug!(error = %error, "an https connection ended");
-        },
+        biased;
         lost = lost(standing.as_ref(), Holds::Host) => {
             tracing::info!(reason = %lost, "ending the connection");
         }
+        served = serving => if let Err(error) = served {
+            tracing::debug!(error = %error, "an https connection ended");
+        },
     }
 }
 
@@ -389,12 +390,13 @@ async fn join(
         None => (None, Holds::Host),
     };
     tokio::select! {
-        copied = copied => if let Err(error) = copied {
-            tracing::debug!(%error, "an upgraded connection broke");
-        },
+        biased;
         lost = lost(standing.as_ref(), holds) => {
             tracing::info!(reason = %lost, "ending an upgraded connection");
         }
+        copied = copied => if let Err(error) = copied {
+            tracing::debug!(%error, "an upgraded connection broke");
+        },
     }
 }
 

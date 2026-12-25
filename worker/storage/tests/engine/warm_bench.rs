@@ -46,3 +46,46 @@ fn warm_bench() {
         warm_with(dirs);
     }
 }
+
+/// A bench, not a check: a hibernation as the worker makes one, a hold (the
+/// freeze) and the disk let go after it, `mb` MB written since the warm and
+/// flushed. Three runs each.
+#[test]
+#[ignore = "a bench: --ignored warm_bench"]
+fn hibernate_bench() {
+    for mb in [0u64, 200] {
+        for run in 0..3 {
+            let place = Place::small();
+            let name = format!("h{run}");
+            place.record.put(
+                &name,
+                512 * MIB,
+                &[],
+                Some(&format!("{name}-0")),
+                Some("worker-0"),
+            );
+            let volume = VolumeName::from(name.as_str());
+            let worker = place.worker("worker-0");
+            let disk = worker.warm(&volume).expect("warm");
+            let piece = vec![7u8; MIB as usize];
+            for at in 0..mb {
+                disk.write(at * MIB, &piece).expect("a write");
+            }
+            disk.flush().expect("a flush");
+            let began = Instant::now();
+            worker
+                .freeze(&volume, LayerName::from(format!("{name}-1").as_str()))
+                .expect("the hold");
+            let held = began.elapsed();
+            drop(disk);
+            worker.drop_volume(&volume).expect("let go");
+            let all = began.elapsed();
+            eprintln!(
+                "BENCH hibernate, {mb} MB: hold {:.1} ms, let go {:.1} ms",
+                held.as_secs_f64() * 1e3,
+                (all - held).as_secs_f64() * 1e3
+            );
+            let _ = worker.stop();
+        }
+    }
+}
