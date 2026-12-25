@@ -115,8 +115,7 @@ fn missing_kinds(kinds: &[&str]) -> Vec<String> {
 }
 
 /// Whether TEST is skipped on this machine for want of a kind of link among
-/// `kinds`: said with the kinds it lacks, and written down in the file
-/// VIRTAX_CHECK_SKIPPED names, so that ./check says how many it skipped.
+/// `kinds`: said with the kinds it lacks ([`crate::stubs::say_skipped`]).
 fn skipped(test: &str, kinds: &[&str]) -> bool {
     let missing = missing_kinds(kinds);
     if missing.is_empty() {
@@ -126,15 +125,7 @@ fn skipped(test: &str, kinds: &[&str]) -> bool {
         "SKIPPED {test}: this kernel makes no link of the kinds {}; worker/kernel/try/in-stock-vm runs it in a stock kernel",
         missing.join(", ")
     );
-    eprintln!("{line}");
-    if let Ok(file) = std::env::var("VIRTAX_CHECK_SKIPPED") {
-        use std::io::Write as _;
-        // Opened, never made: root may not make a file of another user's in /tmp (protected_regular), and
-        // ./check makes it.
-        if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(file) {
-            drop(writeln!(file, "{line}"));
-        }
-    }
+    crate::stubs::say_skipped(&line);
     true
 }
 

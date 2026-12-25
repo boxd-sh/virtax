@@ -1,7 +1,8 @@
+use std::collections::HashMap;
 use std::fmt;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Deserializer, Serialize};
@@ -513,6 +514,65 @@ pub struct View {
     /// answered in the order of their keys, not in the order they were set.
     #[serde(default)]
     pub keyed: bool,
+    #[serde(skip)]
+    pub names: Names,
+}
+
+/// Where in a view each name is served: made once for a view, the first
+/// time a name is asked of it, so that a name is found as fast among 5,000
+/// hosts as among one. A view made from another with `..` keeps the other's;
+/// its hosts and own names must then be the other's too.
+#[derive(Debug, Clone, Default)]
+pub struct Names(OnceLock<Index>);
+
+impl PartialEq for Names {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Names {}
+
+#[derive(Debug, Clone, Default)]
+struct Index {
+    own: HashMap<String, usize>,
+    exact: HashMap<String, usize>,
+    under: HashMap<String, usize>,
+}
+
+/// Where a name is served in a view: the own name, or the host, at that
+/// place in its list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServedAt {
+    Own(usize),
+    Host(usize),
+}
+
+impl Index {
+    fn of(view: &View) -> Self {
+        let mut index = Self::default();
+        for (at, own) in view.own_names.iter().enumerate() {
+            index
+                .own
+                .entry(own.hostname.as_str().to_owned())
+                .or_insert(at);
+        }
+        for (at, host) in view.hosts.iter().enumerate() {
+            let (names, name) = match &host.hostname {
+                HostName::Exact(name) => (&mut index.exact, name),
+                HostName::Wildcard(under) => (&mut index.under, under),
+            };
+            names.entry(name.as_str().to_owned()).or_insert(at);
+        }
+        index
+    }
+
+    fn host(&self, name: &DnsName) -> Option<usize> {
+        self.exact.get(name.as_str()).copied().or_else(|| {
+            let (_, parent) = name.as_str().split_once('.')?;
+            self.under.get(parent).copied()
+        })
+    }
 }
 
 impl View {
@@ -543,20 +603,32 @@ impl View {
             .find(|certificate| &certificate.id == id)
     }
 
+    fn index(&self) -> &Index {
+        self.names.0.get_or_init(|| Index::of(self))
+    }
+
+    /// The host for a name: the one of exactly that name, else the
+    /// wildcard just above it; the first in the list where two are written
+    /// for one.
     pub fn host_for(&self, name: &DnsName) -> Option<&Host> {
-        self.hosts
-            .iter()
-            .filter_map(|host| host.hostname.covers(name).map(|cover| (cover, host)))
-            .min_by_key(|(cover, _)| *cover)
-            .map(|(_, host)| host)
+        self.index().host(name).map(|at| &self.hosts[at])
+    }
+
+    pub fn served_at(&self, name: &DnsName) -> Option<ServedAt> {
+        let index = self.index();
+        index
+            .own
+            .get(name.as_str())
+            .copied()
+            .map(ServedAt::Own)
+            .or_else(|| index.host(name).map(ServedAt::Host))
     }
 
     pub fn served_for(&self, name: &DnsName) -> Option<Served<'_>> {
-        self.own_names
-            .iter()
-            .find(|own| &own.hostname == name)
-            .map(Served::Own)
-            .or_else(|| self.host_for(name).map(Served::Host))
+        self.served_at(name).map(|at| match at {
+            ServedAt::Own(at) => Served::Own(&self.own_names[at]),
+            ServedAt::Host(at) => Served::Host(&self.hosts[at]),
+        })
     }
 
     pub fn challenge(&self, token: &str) -> Option<&Challenge> {
@@ -712,6 +784,56 @@ mod tests {
         assert_eq!(wild.mode, Mode::Pass);
         assert!(wild.proxy_protocol);
         assert!(view.host_for(&name("preview.example.com")).is_none());
+    }
+
+    #[test]
+    fn a_name_is_served_by_an_own_name_first_then_the_first_host_written_for_it() {
+        let written = r#"
+            [[own-names]]
+            program = "console"
+            hostname = "console.example.com"
+            certificate = "c1"
+
+            [[hosts]]
+            id = "taken"
+            hostname = "console.example.com"
+            mode = "pass"
+            to = { machine = "m1", port = 1 }
+
+            [[hosts]]
+            id = "first"
+            hostname = "*.example.com"
+            mode = "pass"
+            to = { machine = "m1", port = 1 }
+
+            [[hosts]]
+            id = "second"
+            hostname = "*.example.com"
+            mode = "pass"
+            to = { machine = "m1", port = 2 }
+
+            [[hosts]]
+            id = "exact"
+            hostname = "a.example.com"
+            mode = "pass"
+            to = { machine = "m1", port = 3 }
+        "#;
+        let view: View = toml::from_str(written).unwrap();
+        let served = |text: &str| match view.served_for(&name(text)) {
+            Some(Served::Own(own)) => format!("own {}", own.hostname),
+            Some(Served::Host(host)) => host.id.to_string(),
+            None => "none".to_owned(),
+        };
+        assert_eq!(served("console.example.com"), "own console.example.com");
+        assert_eq!(served("b.example.com"), "first");
+        assert_eq!(served("A.example.com."), "exact");
+        assert_eq!(served("a.b.example.com"), "none");
+        assert_eq!(served("example.com"), "none");
+        assert_eq!(
+            view.clone(),
+            view,
+            "the index takes no part in comparing views"
+        );
     }
 
     #[test]

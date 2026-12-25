@@ -719,11 +719,12 @@ impl Shared {
             .memory
             .clone()
             .map_or(Backing::Plain, Backing::Module);
+        let storage = self.storage.for_machine(&held.machine.id);
         let setup = Setup {
             machine: &held.machine,
             fittings: &held.fittings,
             memory: &memory,
-            storage: &self.storage,
+            storage: &storage,
             assets,
             out: self.out.clone(),
             endings,
@@ -768,11 +769,12 @@ impl Shared {
             .memory
             .clone()
             .map_or(Backing::Plain, Backing::Module);
+        let storage = self.storage.for_machine(&held.machine.id);
         let setup = Setup {
             machine: &held.machine,
             fittings: &held.fittings,
             memory: &memory,
-            storage: &self.storage,
+            storage: &storage,
             assets,
             out: self.out.clone(),
             endings,
@@ -1798,13 +1800,17 @@ impl vmm_server::Vmm for Orders {
                     }
                     let file = file.map(virtax_machine::HostFile::from);
                     if let Some(vm) = running {
-                        vm.plug_block(&block, file.as_ref(), &shared.storage)
-                            .map_err(|error| {
-                                Status::unavailable(format!(
-                                    "cannot plug the block {}: {error:#}",
-                                    block.name
-                                ))
-                            })?;
+                        vm.plug_block(
+                            &block,
+                            file.as_ref(),
+                            &shared.storage.for_machine(&held.machine.id),
+                        )
+                        .map_err(|error| {
+                            Status::unavailable(format!(
+                                "cannot plug the block {}: {error:#}",
+                                block.name
+                            ))
+                        })?;
                     }
                     if let Some(file) = file {
                         held.fittings.files.insert(block.name.clone(), file);

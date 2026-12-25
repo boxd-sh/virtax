@@ -1020,6 +1020,7 @@ fn attach(runtime: &tokio::runtime::Handle, side: &Serves, volume: &str) -> u64 
             .attach(virtax_storage::AttachRequest {
                 volume: volume.to_owned(),
                 r#as: "boot".to_owned(),
+                machine: String::new(),
             }),
         );
         match attached {
