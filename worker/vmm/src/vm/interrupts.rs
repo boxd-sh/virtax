@@ -33,7 +33,17 @@ pub struct Routes {
     /// The gsis given back by devices that went, given again before any new.
     free: Mutex<BTreeSet<u32>>,
     held: Held,
-    msi: Mutex<BTreeMap<u32, Msi>>,
+    table: Mutex<Table>,
+}
+
+#[derive(Default)]
+struct Table {
+    msi: BTreeMap<u32, Msi>,
+    /// KVM routes as `msi` says: the last table sent was taken.
+    taken: bool,
+    /// The gsis of devices gone, which KVM may still route: given back, with
+    /// the vectors held for them, once it has taken a table without them.
+    going: Vec<u32>,
 }
 
 impl Routes {
@@ -54,9 +64,10 @@ impl Routes {
                     .most()
                     .map_or(ROUTES - PINS, |most| most.min(ROUTES - PINS)),
             )),
-            msi: Mutex::new(BTreeMap::new()),
+            table: Mutex::new(Table::default()),
         };
         routes.commit(&BTreeMap::new())?;
+        lock(&routes.table).taken = true;
         Ok(routes)
     }
 
@@ -106,28 +117,63 @@ impl Routes {
     /// changed are as they were again (one taken away stays away), so that
     /// one refused route fails no later change of another.
     fn update(&self, changes: impl IntoIterator<Item = (u32, Option<Msi>)>) {
-        let mut msi = lock(&self.msi);
-        let mut before = Vec::new();
+        let mut table = lock(&self.table);
+        let changed = table.change(changes);
+        self.settle(&mut table, changed);
+    }
+
+    /// Takes away the routes of a device gone, whose irqfds are gone: its
+    /// gsis and the vectors held for them are given back once KVM has taken
+    /// a table without them, now or at the next table it takes.
+    fn retire(&self, gsis: &[u32]) {
+        let mut table = lock(&self.table);
+        let changed = table.change(gsis.iter().map(|gsi| (*gsi, None)));
+        table.going.extend_from_slice(gsis);
+        self.settle(&mut table, changed);
+    }
+
+    fn settle(&self, table: &mut Table, changed: Vec<(u32, Option<Msi>, bool)>) {
+        if !changed.is_empty() || !table.taken {
+            match self.commit(&table.msi) {
+                Ok(()) => table.taken = true,
+                Err(error) => {
+                    tracing::warn!(%error, "cannot route interrupts");
+                    table.taken = false;
+                    for (gsi, was, _) in changed.into_iter().rev().filter(|(_, _, put)| *put) {
+                        match was {
+                            Some(route) => table.msi.insert(gsi, route),
+                            None => table.msi.remove(&gsi),
+                        };
+                    }
+                    return;
+                }
+            }
+        }
+        let going = std::mem::take(&mut table.going);
+        let count = u32::try_from(going.len()).unwrap_or(u32::MAX);
+        self.release(going);
+        self.give_back(count);
+    }
+}
+
+impl Table {
+    /// Sets the routes `changes` name: each one changed, with what it was
+    /// and whether it is put (not taken away).
+    fn change(
+        &mut self,
+        changes: impl IntoIterator<Item = (u32, Option<Msi>)>,
+    ) -> Vec<(u32, Option<Msi>, bool)> {
+        let mut changed = Vec::new();
         for (gsi, route) in changes {
             let was = match route {
-                Some(route) => msi.insert(gsi, route),
-                None => msi.remove(&gsi),
+                Some(route) => self.msi.insert(gsi, route),
+                None => self.msi.remove(&gsi),
             };
             if was != route {
-                before.push((gsi, was, route.is_some()));
+                changed.push((gsi, was, route.is_some()));
             }
         }
-        if !before.is_empty()
-            && let Err(error) = self.commit(&msi)
-        {
-            tracing::warn!(%error, "cannot route interrupts");
-            for (gsi, was, _) in before.into_iter().rev().filter(|(_, _, put)| *put) {
-                match was {
-                    Some(route) => msi.insert(gsi, route),
-                    None => msi.remove(&gsi),
-                };
-            }
-        }
+        changed
     }
 }
 
@@ -467,12 +513,8 @@ impl Drop for Msix {
         for vector in &self.vectors {
             let _ = self.routes.vm().unregister_irqfd(&vector.event, vector.gsi);
         }
-        self.routes
-            .update(self.vectors.iter().map(|vector| (vector.gsi, None)));
-        self.routes
-            .release(self.vectors.iter().map(|vector| vector.gsi));
-        self.routes
-            .give_back(u32::try_from(self.vectors.len()).unwrap_or(u32::MAX));
+        let gsis: Vec<u32> = self.vectors.iter().map(|vector| vector.gsi).collect();
+        self.routes.retire(&gsis);
     }
 }
 
@@ -511,11 +553,39 @@ mod held_tests {
 mod gsi_tests {
     use std::sync::Arc;
 
-    use super::{Msix, PINS, Routes, lock};
+    use super::{Msi, Msix, PINS, Routes, lock};
 
     fn routes() -> Arc<Routes> {
         let vm = crate::vm::arch::machine_for_tests();
         Arc::new(Routes::new(Arc::new(vm), Default::default()).expect("routes"))
+    }
+
+    /// Opens as many files as `files` more than this process has open now,
+    /// raising its own soft limit up to the hard one; false, in a line that
+    /// says why, where the hard limit is short of them.
+    fn room_for_files(files: u64) -> bool {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: getrlimit writes only the rlimit it is given.
+        let got = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
+        assert_eq!(got, 0);
+        let open = std::fs::read_dir("/proc/self/fd").map_or(64, |fds| fds.count() as u64);
+        let wanted = open + files + 64;
+        if limit.rlim_max < wanted {
+            println!(
+                "virtax-try: skipped: it needs {wanted} open files and the hard limit is {}",
+                limit.rlim_max
+            );
+            return false;
+        }
+        if limit.rlim_cur < wanted {
+            limit.rlim_cur = wanted;
+            // SAFETY: setrlimit reads only the rlimit it is given.
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+        }
+        true
     }
 
     /// Routes a device's first vector, as its driver does.
@@ -559,7 +629,7 @@ mod gsi_tests {
             "the gsis given are those given back: {most}"
         );
         routes
-            .commit(&lock(&routes.msi))
+            .commit(&lock(&routes.table).msi)
             .expect("KVM takes the machine's routes");
     }
 
@@ -569,8 +639,11 @@ mod gsi_tests {
     #[test]
     #[ignore = "needs /dev/kvm"]
     fn a_machine_holds_no_more_vectors_at_once_than_kvm_has_routes() {
-        let routes = routes();
         let room = 4096 - PINS;
+        if !room_for_files(u64::from(room)) {
+            return;
+        }
+        let routes = routes();
         let devices: Vec<Msix> = (0..room / 500)
             .map(|_| Msix::new(routes.clone(), 500, 0).expect("a device"))
             .collect();
@@ -593,8 +666,63 @@ mod gsi_tests {
         route_first(&again);
         assert!(again.vectors[0].gsi < 4096);
         routes
-            .commit(&lock(&routes.msi))
+            .commit(&lock(&routes.table).msi)
             .expect("KVM takes the machine's routes");
         drop(devices);
+    }
+
+    /// A device whose routes KVM still has, since it refused the table
+    /// without them, keeps its gsis until a table without them is taken:
+    /// none is given to another device while KVM routes it as the gone one's.
+    #[test]
+    #[ignore = "needs /dev/kvm"]
+    fn a_gone_devices_gsis_are_given_again_only_once_kvm_has_let_them_go() {
+        let routes = routes();
+        let gone = Msix::new(routes.clone(), 4, 0).expect("a device");
+        route_first(&gone);
+        let gsis: Vec<u32> = gone.vectors.iter().map(|vector| vector.gsi).collect();
+        let refused = Msi {
+            address_lo: 0xfee0_0000,
+            address_hi: 0,
+            data: 0x30,
+            device: 0,
+        };
+        lock(&routes.table).msi.insert(4096, refused);
+        drop(gone);
+        {
+            let table = lock(&routes.table);
+            assert!(!table.taken, "KVM refuses a route past its 4096");
+            assert_eq!(table.going, gsis);
+        }
+        let other = Msix::new(routes.clone(), 4, 0).expect("another device");
+        assert!(
+            other
+                .vectors
+                .iter()
+                .all(|vector| !gsis.contains(&vector.gsi)),
+            "a gsi KVM still routes as the gone device's is given: {:?} of {gsis:?}",
+            other
+                .vectors
+                .iter()
+                .map(|vector| vector.gsi)
+                .collect::<Vec<_>>()
+        );
+        lock(&routes.table).msi.remove(&4096);
+        route_first(&other);
+        {
+            let table = lock(&routes.table);
+            assert!(table.taken);
+            assert!(table.going.is_empty());
+        }
+        let again = Msix::new(routes.clone(), 4, 0).expect("a third device");
+        assert_eq!(
+            again
+                .vectors
+                .iter()
+                .map(|vector| vector.gsi)
+                .collect::<Vec<_>>(),
+            gsis,
+            "once KVM has let them go, the gsis are given again"
+        );
     }
 }
