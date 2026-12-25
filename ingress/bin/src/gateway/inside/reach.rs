@@ -391,9 +391,11 @@ impl Reach {
     ) -> Result<Connection, Status> {
         let (send, said) = mpsc::channel(SAID_WAITING);
         let _ = send.send(Bytes::from(first.encode_to_vec())).await;
-        let mut answers = self.call(method, said).await?;
+        let answers = self.call(method, said).await?;
         let (ours, theirs) = tokio::io::duplex(PIPE);
-        let (mut reading, mut writing) = tokio::io::split(ours);
+        let cut = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cutting = std::sync::Arc::clone(&cut);
+        let (mut reading, writing) = tokio::io::split(ours);
         tokio::spawn(async move {
             let mut buffer = vec![0; PIPE];
             loop {
@@ -408,18 +410,8 @@ impl Reach {
                 }
             }
         });
-        tokio::spawn(async move {
-            while let Ok(Some(chunk)) = answers.message().await {
-                let Ok(said) = wire::Chunk::decode(chunk.bytes.as_slice()) else {
-                    return;
-                };
-                if writing.write_all(&said.bytes).await.is_err() {
-                    return;
-                }
-            }
-            let _ = writing.shutdown().await;
-        });
-        Ok(Box::new(theirs))
+        tokio::spawn(from_the_machine(answers, writing, cutting));
+        Ok(Box::new(Cuttable { pipe: theirs, cut }))
     }
 
     pub async fn tunnel(
@@ -499,8 +491,20 @@ impl Reach {
                     () = arrived.closed() => return,
                     answer = answers.message() => answer,
                 };
-                let Ok(Some(chunk)) = answer else {
-                    return;
+                // A listen that stops takes no more connections and says
+                // nothing into anyone's stream; the log says why.
+                let chunk = match answer {
+                    Ok(Some(chunk)) => chunk,
+                    Ok(None) => {
+                        tracing::info!(
+                            "a forwarded listen in the machine ended there; it takes no more connections"
+                        );
+                        return;
+                    }
+                    Err(status) => {
+                        tracing::warn!(%status, "a forwarded listen's call broke; it takes no more connections");
+                        return;
+                    }
                 };
                 let Ok(said) = wire::ListenAnswer::decode(chunk.bytes.as_slice()) else {
                     continue;
@@ -958,5 +962,157 @@ mod gone {
             "it ended after {:?}",
             silenced.elapsed()
         );
+    }
+}
+
+/// Passes what comes from the machine to `writing`, until it ends there: a
+/// call that breaks, or an answer that cannot be read, cuts the connection
+/// (its reader reads a reset, `cut` is marked first), never ends it as if it
+/// were whole.
+async fn from_the_machine<S>(
+    mut answers: S,
+    mut writing: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    cut: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) where
+    S: tokio_stream::Stream<Item = Result<Chunk, Status>> + Unpin,
+{
+    loop {
+        let said = match answers.next().await {
+            Some(Ok(chunk)) => wire::Chunk::decode(chunk.bytes.as_slice()).ok(),
+            None => {
+                let _ = writing.shutdown().await;
+                return;
+            }
+            Some(Err(status)) => {
+                tracing::debug!(%status, "a forwarded connection's call broke");
+                None
+            }
+        };
+        let Some(said) = said else {
+            cut.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = writing.shutdown().await;
+            return;
+        };
+        if writing.write_all(&said.bytes).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// A connection forwarded into the machine, read as it came: where its call
+/// broke it reads a reset, never the end that a whole one reads, so that
+/// what it is passed to is cut too (an SSH channel closed without its EOF).
+struct Cuttable {
+    pipe: tokio::io::DuplexStream,
+    cut: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl tokio::io::AsyncRead for Cuttable {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let read = std::task::ready!(std::pin::Pin::new(&mut self.pipe).poll_read(cx, buf));
+        let ended = read.is_ok() && buf.filled().len() == before && buf.remaining() > 0;
+        std::task::Poll::Ready(
+            match ended && self.cut.load(std::sync::atomic::Ordering::SeqCst) {
+                true => Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "the call into the machine broke",
+                )),
+                false => read,
+            },
+        )
+    }
+}
+
+impl tokio::io::AsyncWrite for Cuttable {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.pipe).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.pipe).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.pipe).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod forwarded_tests {
+    use tokio::io::AsyncReadExt;
+
+    use super::*;
+
+    fn chunk(bytes: &[u8]) -> Result<Chunk, Status> {
+        Ok(Chunk {
+            bytes: wire::Chunk {
+                bytes: bytes.to_vec(),
+            }
+            .encode_to_vec(),
+        })
+    }
+
+    async fn read(answers: Vec<Result<Chunk, Status>>) -> (Vec<u8>, std::io::Result<usize>) {
+        let (ours, theirs) = tokio::io::duplex(64);
+        let cut = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (_reading, writing) = tokio::io::split(ours);
+        tokio::spawn(from_the_machine(
+            tokio_stream::iter(answers),
+            writing,
+            std::sync::Arc::clone(&cut),
+        ));
+        let mut connection = Cuttable { pipe: theirs, cut };
+        let mut got = Vec::new();
+        let mut buffer = [0; 16];
+        loop {
+            match connection.read(&mut buffer).await {
+                Ok(0) => return (got, Ok(0)),
+                Ok(count) => got.extend_from_slice(&buffer[..count]),
+                Err(error) => return (got, Err(error)),
+            }
+        }
+    }
+
+    /// A forwarded connection whose call into the machine ends there reads
+    /// all it carried, then its end.
+    #[tokio::test]
+    async fn a_forwarded_connection_that_ended_in_the_machine_reads_its_end() {
+        let (got, ended) = read(vec![chunk(b"all "), chunk(b"of it")]).await;
+        assert_eq!(got, b"all of it");
+        assert_eq!(ended.unwrap(), 0);
+    }
+
+    /// One whose call broke reads what came, then a reset, never an end, so
+    /// that the SSH channel it is bridged to is closed without its EOF.
+    #[tokio::test]
+    async fn a_forwarded_connection_whose_call_broke_reads_a_reset_not_its_end() {
+        for broken in [
+            Err(Status::unavailable("the worker went away")),
+            Ok(Chunk {
+                bytes: vec![0xff; 3],
+            }),
+        ] {
+            let (got, ended) = read(vec![chunk(b"some"), broken]).await;
+            assert_eq!(got, b"some");
+            assert_eq!(
+                ended.map_err(|error| error.kind()),
+                Err(std::io::ErrorKind::ConnectionReset)
+            );
+        }
     }
 }

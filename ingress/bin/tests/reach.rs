@@ -327,6 +327,49 @@ async fn reaches_init_through_the_worker_the_machine_is_on() {
     stream.read_exact(&mut answer).await.unwrap();
     assert_eq!(&answer, b"pong");
 
+    // A connection inside that breaks while it is forwarded is cut on the SSH
+    // side too: what came arrives, then the channel closes with no EOF,
+    // never the end that a whole one has.
+    let breaking = TcpListener::bind(SocketAddr::new(on_worker, 0))
+        .await
+        .unwrap();
+    let breaks = breaking.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut socket, _) = breaking.accept().await.unwrap();
+        socket.write_all(b"part").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        socket.set_zero_linger().unwrap();
+        drop(socket);
+    });
+    let mut broken = handle
+        .channel_open_direct_tcpip(
+            breaks.ip().to_string(),
+            u32::from(breaks.port()),
+            "127.0.0.1",
+            1,
+        )
+        .await
+        .unwrap();
+    let mut came = Vec::new();
+    let mut eof = false;
+    let closed = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match broken.wait().await {
+                Some(russh::ChannelMsg::Data { data }) => came.extend_from_slice(&data),
+                Some(russh::ChannelMsg::Eof) => eof = true,
+                Some(russh::ChannelMsg::Close) | None => return,
+                Some(_) => {}
+            }
+        }
+    })
+    .await;
+    assert!(closed.is_ok(), "the broken connection's channel is closed");
+    assert_eq!(came, b"part");
+    assert!(
+        !eof,
+        "a connection that broke inside is closed without an EOF"
+    );
+
     let closed = std::net::TcpListener::bind(SocketAddr::new(on_worker, 0))
         .unwrap()
         .local_addr()
