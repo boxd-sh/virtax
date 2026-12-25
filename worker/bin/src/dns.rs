@@ -3,7 +3,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hickory_proto::op::{Edns, Header, Message, MessageType, Metadata, OpCode, ResponseCode};
 use hickory_proto::rr::rdata::A;
@@ -466,12 +466,27 @@ impl Directory {
 
 /// What each asker holds of one kind at the resolver, at most `most` each,
 /// whatever its scope and its nets: what one holds takes nothing from
-/// another's.
+/// another's. All askers together hold at most `ceiling`, sized against what
+/// the host needs to go on working: at it, a new one is refused as over an
+/// asker's own bound.
 #[derive(Debug)]
 struct Held {
+    what: &'static str,
     most: usize,
-    by: Mutex<HashMap<Asker, usize>>,
+    ceiling: usize,
+    holding: Mutex<Holding>,
 }
+
+#[derive(Debug, Default)]
+struct Holding {
+    by: HashMap<Asker, usize>,
+    all: usize,
+    /// When the log last said the ceiling was reached.
+    said: Option<Instant>,
+}
+
+/// How often at most the log says the resolver is at a ceiling.
+const SAID_AGAIN: Duration = Duration::from_secs(60);
 
 /// One of an asker's places, given back when dropped.
 struct Place {
@@ -480,21 +495,35 @@ struct Place {
 }
 
 impl Held {
-    fn new(most: usize) -> Arc<Self> {
+    fn new(what: &'static str, most: usize, ceiling: usize) -> Arc<Self> {
         Arc::new(Self {
+            what,
             most,
-            by: Mutex::new(HashMap::new()),
+            ceiling,
+            holding: Mutex::new(Holding::default()),
         })
     }
 
-    /// A place for `asker`, or none when it holds its most.
+    /// A place for `asker`, or none when it holds its most or all askers
+    /// together hold the ceiling.
     fn take(self: &Arc<Self>, asker: Asker) -> Option<Place> {
-        let mut by = self.by.lock().unwrap_or_else(PoisonError::into_inner);
-        let holds = by.entry(asker.clone()).or_default();
-        if *holds >= self.most {
+        let mut holding = self.holding.lock().unwrap_or_else(PoisonError::into_inner);
+        if holding.by.get(&asker).copied().unwrap_or_default() >= self.most {
             return None;
         }
-        *holds += 1;
+        if holding.all >= self.ceiling {
+            if holding.said.is_none_or(|said| said.elapsed() >= SAID_AGAIN) {
+                holding.said = Some(Instant::now());
+                tracing::warn!(
+                    what = self.what,
+                    ceiling = self.ceiling,
+                    "the resolver is at its ceiling for all machines together: new ones are refused until some end"
+                );
+            }
+            return None;
+        }
+        *holding.by.entry(asker.clone()).or_default() += 1;
+        holding.all += 1;
         Some(Place {
             held: Arc::clone(self),
             asker,
@@ -503,38 +532,118 @@ impl Held {
 
     #[cfg(test)]
     fn of(&self, asker: &Asker) -> usize {
-        let by = self.by.lock().unwrap_or_else(PoisonError::into_inner);
-        by.get(asker).copied().unwrap_or_default()
+        let holding = self.holding.lock().unwrap_or_else(PoisonError::into_inner);
+        holding.by.get(asker).copied().unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    fn all(&self) -> usize {
+        self.holding
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .all
     }
 }
 
 impl Drop for Place {
     fn drop(&mut self) {
-        let mut by = self.held.by.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(holds) = by.get_mut(&self.asker) {
+        let mut holding = self
+            .held
+            .holding
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(holds) = holding.by.get_mut(&self.asker) {
             *holds -= 1;
             if *holds == 0 {
-                by.remove(&self.asker);
+                holding.by.remove(&self.asker);
             }
+            holding.all -= 1;
         }
     }
 }
 
 /// The bounds of every machine at the resolver, one for each kind, kept
-/// across every scope a worker answers in.
+/// across every scope a worker answers in, and the ceilings of all machines
+/// together.
 #[derive(Debug, Clone)]
 struct Bounds {
     conversations: Arc<Held>,
     forwarded: Arc<Held>,
 }
 
+/// The ceilings when the host does not say what it has: as for this many
+/// machines at their bounds.
+const MACHINES_WHEN_UNSAID: usize = 64;
+
 impl Bounds {
-    fn new() -> Self {
+    fn within(conversations: usize, forwarded: usize) -> Self {
         Self {
-            conversations: Held::new(CONVERSATIONS),
-            forwarded: Held::new(FORWARDED),
+            conversations: Held::new("connections", CONVERSATIONS, conversations),
+            forwarded: Held::new("questions waiting on a name server", FORWARDED, forwarded),
         }
     }
+
+    /// The ceilings this host allows, read as the resolver starts:
+    /// - the questions waiting on a name server, each on a port of the
+    ///   host's own, at half the host's ephemeral ports, so that the host
+    ///   keeps the other half for its own connections (to the storage
+    ///   server, the control nodes, the other workers);
+    /// - the connections at a quarter of the worker's descriptors: each
+    ///   holds its own, and one to a name server while it is forwarded, so
+    ///   they take at most half, and the worker keeps the rest.
+    fn of_this_host() -> Self {
+        let forwarded = match ephemeral_ports() {
+            Ok(ports) => ports / 2,
+            Err(error) => {
+                tracing::warn!(error = %error, "cannot read the host's ephemeral ports; the resolver's ceiling is kept small");
+                FORWARDED * MACHINES_WHEN_UNSAID
+            }
+        };
+        let conversations = match descriptors() {
+            Ok(descriptors) => descriptors / 4,
+            Err(error) => {
+                tracing::warn!(error = %error, "cannot read the worker's descriptor limit; the resolver's ceiling is kept small");
+                CONVERSATIONS * MACHINES_WHEN_UNSAID
+            }
+        };
+        tracing::info!(
+            conversations,
+            forwarded,
+            "the resolver's ceilings for all machines together"
+        );
+        Self::within(conversations, forwarded)
+    }
+}
+
+/// How many ephemeral ports the host has: the span its kernel gives out
+/// for connections that name none.
+fn ephemeral_ports() -> io::Result<usize> {
+    let said = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")?;
+    ports_in(&said).ok_or_else(|| io::Error::other(format!("not a range of ports: {said:?}")))
+}
+
+/// The span of a range of ports as the kernel writes it: its first and its
+/// last, both given out.
+fn ports_in(said: &str) -> Option<usize> {
+    let mut ends = said.split_whitespace().map(str::parse::<u16>);
+    let (Some(Ok(first)), Some(Ok(last)), None) = (ends.next(), ends.next(), ends.next()) else {
+        return None;
+    };
+    (first <= last).then(|| usize::from(last - first) + 1)
+}
+
+/// The worker's own limit of open descriptors.
+fn descriptors() -> io::Result<usize> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit writes one rlimit into the one it is given.
+    let read = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) };
+    if read != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(usize::try_from(limit.rlim_cur).unwrap_or(usize::MAX))
 }
 
 /// Answers names at `gateway`: the cluster's own nets' questions on the
@@ -557,7 +666,7 @@ pub async fn serve<C: Cluster>(
     };
     tracing::info!(%at, device = device.as_deref().unwrap_or("any"), ?upstream, "answering names for the machines");
     let current = follow(cluster, upstream, stop.clone());
-    let bounds = Bounds::new();
+    let bounds = Bounds::of_this_host();
     tokio::join!(
         answer(
             Scope::Cluster,
@@ -1381,7 +1490,7 @@ mod tests {
             Scope::Cluster,
             socket,
             current,
-            Held::new(FORWARDED),
+            Held::new("questions", FORWARDED, usize::MAX),
             stop.clone(),
         ));
         let machine = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1823,7 +1932,7 @@ mod tests {
             Scope::Cluster,
             socket,
             current,
-            Held::new(FORWARDED),
+            Held::new("questions", FORWARDED, usize::MAX),
             stop.clone(),
         ));
         let machine = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1879,12 +1988,26 @@ mod tests {
         watch::Sender<Arc<Directory>>,
         Bounds,
     ) {
+        served_within(directory, upstream, Bounds::within(usize::MAX, usize::MAX)).await
+    }
+
+    /// The same within `bounds`.
+    async fn served_within(
+        directory: Directory,
+        upstream: Vec<SocketAddr>,
+        bounds: Bounds,
+    ) -> (
+        SocketAddr,
+        SocketAddr,
+        CancellationToken,
+        watch::Sender<Arc<Directory>>,
+        Bounds,
+    ) {
         let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let at = (udp.local_addr().unwrap(), tcp.local_addr().unwrap());
         let (keep, current) = watch::channel(Arc::new(directory.with_name_servers(&upstream)));
         let stop = CancellationToken::new();
-        let bounds = Bounds::new();
         tokio::spawn(answer(
             Scope::Cluster,
             udp,
@@ -2156,5 +2279,109 @@ mod tests {
         assert_eq!(bounds.forwarded.of(&Asker::Machine(Arc::from("mch_y"))), 0);
         stop.cancel();
         serving.abort();
+    }
+
+    #[test]
+    fn the_host_s_ephemeral_ports_are_read_as_its_kernel_writes_them() {
+        assert_eq!(ports_in("32768\t60999\n"), Some(28_232));
+        assert_eq!(ports_in("1024 65535"), Some(64_512));
+        assert_eq!(ports_in("5000 5000"), Some(1));
+        for unread in ["", "32768", "60999 32768", "a b", "1 2 3", "1 70000"] {
+            assert_eq!(ports_in(unread), None, "{unread:?}");
+        }
+        assert!(ephemeral_ports().is_ok_and(|ports| ports > 0));
+        assert!(descriptors().is_ok_and(|descriptors| descriptors > 0));
+    }
+
+    /// More machines at their bounds than the ceiling allows: all together
+    /// hold the ceiling and no more; a machine below its own bound is
+    /// refused while it is reached, and given a place as soon as one is free.
+    #[test]
+    fn all_machines_together_hold_at_most_the_ceiling() {
+        const CEILING: usize = 40;
+        let held = Held::new("questions", FORWARDED, CEILING);
+        let machine = |n: usize| Asker::Machine(Arc::from(format!("mch_{n}").as_str()));
+        let mut places = Vec::new();
+        for n in 0..4 {
+            places.extend((0..FORWARDED).filter_map(|_| held.take(machine(n))));
+        }
+        assert_eq!(held.all(), CEILING);
+        assert_eq!(places.len(), CEILING);
+        assert_eq!(
+            (0..4).map(|n| held.of(&machine(n))).collect::<Vec<_>>(),
+            vec![FORWARDED, FORWARDED, CEILING - 2 * FORWARDED, 0]
+        );
+        assert!(
+            held.take(machine(3)).is_none(),
+            "at the ceiling, below its own bound"
+        );
+        drop(places.swap_remove(0));
+        let place = held.take(machine(3));
+        assert!(place.is_some(), "a place is free");
+        assert_eq!(held.of(&machine(3)), 1);
+        assert_eq!(held.all(), CEILING);
+        assert!(held.take(machine(3)).is_none());
+        drop(places);
+        drop(place);
+        assert_eq!(held.all(), 0);
+        assert_eq!(held.of(&machine(0)), 0);
+    }
+
+    #[tokio::test]
+    async fn at_the_ceiling_a_new_connection_is_closed_and_answered_once_a_place_is_free() {
+        const CEILING: usize = 40;
+        let at: Vec<Ipv4Addr> = (5..9).map(|n| Ipv4Addr::new(127, 0, 0, n)).collect();
+        let machines: Vec<cluster::Placed> = at
+            .iter()
+            .enumerate()
+            .map(|(n, address)| {
+                let names: &[&str] = if n == 0 { &["db"] } else { &[] };
+                machine(
+                    &format!("mch_{n}"),
+                    model::Phase::Running,
+                    "net_a",
+                    &address.to_string(),
+                    names,
+                )
+            })
+            .collect();
+        let directory = Directory::new(
+            &crate::machines_held::with(cluster::State::default(), machines),
+            "worker-0",
+        );
+        let (_, tcp, stop, _keep, bounds) =
+            served_within(directory, Vec::new(), Bounds::within(CEILING, usize::MAX)).await;
+        let mut held = Vec::new();
+        for from in &at[..3] {
+            for _ in 0..CONVERSATIONS {
+                held.push(connected(*from, tcp).await);
+            }
+        }
+        for _ in 0..100 {
+            if bounds.conversations.all() == CEILING {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(bounds.conversations.all(), CEILING);
+        let mut refused = connected(at[3], tcp).await;
+        assert!(
+            closed(&mut refused).await,
+            "at the ceiling, a machine below its own bound is closed"
+        );
+        drop(held.swap_remove(0));
+        for _ in 0..100 {
+            if bounds.conversations.all() < CEILING {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let mut answered = connected(at[3], tcp).await;
+        let reply = asked_over(&mut answered, "db.")
+            .await
+            .expect("answered once a place is free");
+        assert_eq!(addresses(&reply), vec!["127.0.0.5"]);
+        drop(held);
+        stop.cancel();
     }
 }
