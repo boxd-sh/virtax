@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::unix::AsyncFd;
 use tonic::transport::server::UdsConnectInfo;
 use tonic::{Request, Response, Status};
-use virtax_machine::{BlockName, VolumeName};
+use virtax_machine::{BlockName, MachineId, VolumeName};
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
 use crate::engine::{Disk, Engine, EngineError};
@@ -83,6 +83,9 @@ impl LetGo {
 
 struct Attachment {
     pid: Pid,
+    /// The machine the vmm said it is of; none from a vmm of the build
+    /// before.
+    machine: Option<MachineId>,
     generation: u64,
     /// The number the last Attach of this vmm was answered, which a Detach
     /// names: a new one at every Attach, also by a vmm that has the volume.
@@ -193,6 +196,11 @@ enum Refused {
     CannotServe(#[source] Cause),
     #[error("the caller cannot be told apart from other programs on the worker")]
     UnknownCaller,
+    #[error("its disk {volume} is served here to machine {machine}, which still runs")]
+    Attached {
+        volume: VolumeName,
+        machine: MachineId,
+    },
 }
 
 impl From<Cause> for Refused {
@@ -224,6 +232,15 @@ impl Refused {
                     &crate::CannotServe { volume },
                 )
             }
+            Self::Attached { machine, .. } => virtax_program::failure(
+                tonic::Code::FailedPrecondition,
+                self,
+                "virtax.storage.VolumeAttached",
+                &crate::VolumeAttached {
+                    volume,
+                    machine: machine.to_string(),
+                },
+            ),
             Self::UnknownCaller => virtax_program::failure(
                 tonic::Code::PermissionDenied,
                 self,
@@ -256,6 +273,14 @@ pub fn socket_name(volume: &VolumeName) -> String {
 
 pub fn socket(vhost: &Path, volume: &VolumeName) -> PathBuf {
     vhost.join(socket_name(volume))
+}
+
+/// Whether process `pid` still runs: a vmm whose end the watcher has not
+/// seen yet holds nothing.
+fn alive(pid: Pid) -> bool {
+    // SAFETY: kill with signal 0 only asks whether the process exists; it sends nothing.
+    let answer = unsafe { libc::kill(pid.0, 0) };
+    answer == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
 fn pidfd(pid: Pid) -> std::io::Result<OwnedFd> {
@@ -352,7 +377,13 @@ impl Blocks {
     /// server before it was started again. A vmm that has the volume already
     /// keeps its link and gets a new number, so that a Detach of the number it
     /// had, still on its way, lets go of nothing.
-    async fn attach(&self, pid: Pid, volume: VolumeName, block: BlockName) -> Result<u64, Refused> {
+    async fn attach(
+        &self,
+        pid: Pid,
+        machine: Option<MachineId>,
+        volume: VolumeName,
+        block: BlockName,
+    ) -> Result<u64, Refused> {
         let engine = self.inner.engine.clone();
         let warming = volume.clone();
         let disk = tokio::task::spawn_blocking(move || engine.warm(&warming))
@@ -372,7 +403,19 @@ impl Blocks {
                     tracing::info!(%volume, %pid, attachment = attachment.number, "the vmm attaches again: the same link is served under a new number");
                     return Ok(attachment.number);
                 }
-                Some(_) => attached.remove(&volume),
+                Some(attachment) => {
+                    if let (Some(holding), Some(asking)) = (&attachment.machine, &machine)
+                        && holding != asking
+                        && alive(attachment.pid)
+                    {
+                        tracing::warn!(%volume, earlier = %attachment.pid, machine = %holding, %pid, asking = %asking, "a vmm of another machine asks for a volume a live vmm here has: it is refused, and the volume stays where it is");
+                        return Err(Refused::Attached {
+                            volume: volume.clone(),
+                            machine: holding.clone(),
+                        });
+                    }
+                    attached.remove(&volume)
+                }
                 None => None,
             }
         };
@@ -425,6 +468,7 @@ impl Blocks {
             volume.clone(),
             Attachment {
                 pid,
+                machine,
                 generation,
                 number: generation + 1,
                 ending,
@@ -666,9 +710,12 @@ impl crate::storage_server::Storage for Blocks {
     ) -> Result<Response<crate::AttachAnswer>, Status> {
         let volume = VolumeName::from(request.get_ref().volume.clone());
         let block = block_name(&volume, &request.get_ref().r#as);
+        let machine = Some(request.get_ref().machine.as_str())
+            .filter(|machine| !machine.is_empty())
+            .map(MachineId::from);
         let attached = async {
             let pid = peer(&request)?;
-            Blocks::attach(self, pid, volume.clone(), block).await
+            Blocks::attach(self, pid, machine, volume.clone(), block).await
         }
         .await;
         let attachment = attached.map_err(|refused| refused.status(&volume))?;
