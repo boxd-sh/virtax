@@ -1144,3 +1144,49 @@ fn a_freeze_refused_before_its_record_began_leaves_no_record() {
         Duration::from_secs(4),
     );
 }
+
+/// The freeze's sync thread held past LINK_WAITS (5 s) before it makes the
+/// new layer's link safe: the new layer's push makes it safe itself and goes
+/// on, no sooner, and a power loss then leaves the link whole.
+#[test]
+fn a_new_layers_push_makes_its_link_safe_itself_when_the_sync_thread_is_late() {
+    let place = Place::small();
+    let root = watched(&place, "worker-0");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    let mut model = Model::new(SIZE);
+    scribble(&mut model, &disk, 98, 12);
+    disk.flush().expect("a flush");
+    let link = root.join("layers").join("v-1").join("follows");
+    slow_starts(&link, Duration::from_secs(9));
+    engine
+        .freeze(&VolumeName::from("v"), LayerName::from("v-1"))
+        .expect("a freeze");
+    let since = Instant::now();
+    let before = stats(&engine, "v-1").pushed;
+    model.write(&disk, 0, &pattern(99, 4096));
+    disk.flush().expect("a flush");
+    while stats(&engine, "v-1").pushed == before {
+        assert!(
+            since.elapsed() < Duration::from_secs(30),
+            "the new layer's push goes on"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    let after = since.elapsed();
+    assert!(
+        after >= Duration::from_millis(4900) && after < Duration::from_secs(9),
+        "the push waits for the link, and makes it safe itself after 5 s: {after:?}"
+    );
+    drop(disk);
+    power_lost(&root, engine);
+    slow_starts(&link, Duration::ZERO);
+    assert_eq!(
+        std::fs::read_to_string(&link).expect("the link"),
+        "v-0\nv-1\n",
+        "the link was made safe before the push went on"
+    );
+}

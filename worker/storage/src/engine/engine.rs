@@ -2890,6 +2890,29 @@ impl Engine {
             self.shared.writer()?,
         )?
         .ok_or(EngineError::Stopped)?;
+        Ok(Self::new_live(name, store))
+    }
+
+    /// As [`Engine::fresh`], for the new live layer a freeze makes of
+    /// `follows`, its link in its dir.
+    fn fresh_following(
+        &self,
+        name: &LayerName,
+        follows: &LayerName,
+    ) -> Result<Arc<Layer>, EngineError> {
+        let store = LayerStore::open_following(
+            &self.shared.layers_root,
+            name.as_str(),
+            self.shared.segment,
+            self.shared.chunk,
+            self.shared.writer()?,
+            follows.as_str(),
+        )?
+        .ok_or(EngineError::Stopped)?;
+        Ok(Self::new_live(name, store))
+    }
+
+    fn new_live(name: &LayerName, store: Arc<LayerStore>) -> Arc<Layer> {
         let log = Log {
             end: BLOCK_U64,
             seq: 0,
@@ -2903,7 +2926,7 @@ impl Engine {
             held: false,
             quiet: false,
         };
-        Ok(Layer::new(name.clone(), store, ExtentMap::default(), log))
+        Layer::new(name.clone(), store, ExtentMap::default(), log)
     }
 
     /// Takes `layers` out of `volume`'s chain here, as the record has: each
@@ -3055,17 +3078,24 @@ impl Engine {
                 "layer {live} is already a layer on this worker and cannot be a new live layer"
             )));
         }
-        let fresh = self.fresh(&live)?;
-        fresh.began_here();
         // Which layer the new one follows, on its own disk, so that a restart
-        // goes on in it whatever the cluster heard of this freeze.
-        if let Err(error) = super::layer::follows(&self.shared.followers, &fresh, &old.name) {
-            let _ = remove_layer_dir(&fresh);
-            return Err(EngineError::Io {
-                what: format!("recording which layer {live} follows"),
-                source: error,
-            });
-        }
+        // goes on in it whatever the cluster heard of this freeze: written in
+        // its dir before its record, whose syncs make the file's place safe.
+        let fresh = match self.fresh_following(&live, &old.name) {
+            Ok(fresh) => fresh,
+            Err(error) => {
+                // Its link goes first: a dir that is left never says it
+                // follows the layer.
+                let dir = LayerStore::dir_of(&self.shared.layers_root, live.as_str());
+                let _ = fs::remove_file(dir.join(super::layer::FOLLOWS));
+                if let Err(left) = remove_dir(&dir, &live) {
+                    tracing::warn!(layer = %live, %left, "the new live layer of a freeze that could not make it was not removed from this worker's disk");
+                }
+                return Err(error);
+            }
+        };
+        fresh.began_here();
+        super::layer::follows(&self.shared.followers, &fresh, &old.name);
         let started = Instant::now();
         // Sealed first: the guest's writes wait while where the layer ends
         // is made safe, before anything of the freeze is told.
@@ -3125,8 +3155,12 @@ impl Engine {
         // this): begun now, alongside the push of what is left of the log.
         {
             let syncing = Arc::clone(&old);
+            let linked = Arc::clone(&fresh);
             self.shared
                 .spawn(format!("virtax-sync-{}", old.name), move || {
+                    // The new layer's link first: its push waits for it.
+                    crate::durable::start_waits(&linked.store.dir().join(super::layer::FOLLOWS));
+                    linked.make_follows_safe();
                     // Off the hold: the record still says the copy is this
                     // build's, which the next open holds to `safe`.
                     if !behind
