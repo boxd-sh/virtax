@@ -1212,6 +1212,109 @@ fn a_link_forgotten_then(sync_fails_first: bool) {
     let _ = after.stop();
 }
 
+/// A freeze the cluster never hears of, writes into the new layer, and a
+/// stop whose push deadline ends before the freeze's sync thread has made
+/// the new layer's link safe: the stop writes the layer's log out to this
+/// worker's disk, and its link with it. A power loss then: every write
+/// reads back, in the layer the freeze made.
+#[test]
+fn a_stop_soon_after_a_missed_freeze_writes_out_the_new_layers_link_with_its_log() {
+    use virtax_storage::durable::{PowerLoss, slow_starts, watch};
+    let place = Place::small();
+    let root = place.dir.path().join("worker-0");
+    std::fs::create_dir_all(&root).expect("the worker's disk");
+    watch(&root);
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let deaf = Arc::new(AtomicBool::new(false));
+    let first = deaf_server(&place, place.base(), &deaf);
+    let disk = first.warm(&volume).expect("warm");
+    let mut model = Model::new(SIZE);
+    scribble(&mut model, &disk, 55, 8);
+    settle(&first);
+    let link = root.join("layers").join("v-1").join("follows");
+    // The freeze's sync thread late: the link's bytes wait for it.
+    slow_starts(&link, Duration::from_secs(3));
+    deaf.store(true, Ordering::SeqCst);
+    first
+        .freeze(&volume, LayerName::from("v-1"))
+        .expect("a freeze the cluster does not hear of");
+    scribble(&mut model, &disk, 56, 8);
+    drop(disk);
+    // A stop's push to its marks, its deadline passed before the link is
+    // safe, and its write-out (as `push_to_then_stop`); the power goes
+    // before the stop has waited for the freeze's sync thread.
+    let marks = first.mark();
+    let _ = first.settle_to(&marks, Duration::from_millis(200));
+    first.write_out();
+    let loss = PowerLoss::cut(&root);
+    away(&first, Away::Killed);
+    drop(first);
+    slow_starts(&link, Duration::ZERO);
+    loss.come_back().expect("the worker's disk comes back");
+    deaf.store(false, Ordering::SeqCst);
+    let again = place.worker("worker-0");
+    let disk = again
+        .warm(&volume)
+        .expect("the disk is had again after the power loss");
+    model.check(&disk);
+    drop(disk);
+    let _ = again.stop();
+}
+
+/// Two freezes the cluster never hears of, the second soon after the first
+/// (v-0 into v-1, then v-1 into v-2), writes into v-1 between them, and v-1's
+/// own link not made safe yet by the first freeze's sync thread: the second
+/// freeze's sync thread writes v-1's log out, and its link with it. A power
+/// loss then: every write before the second freeze reads back.
+#[test]
+fn a_layer_frozen_soon_after_its_freeze_has_its_link_safe_with_its_log() {
+    use virtax_storage::durable::{PowerLoss, slow_starts, watch};
+    let place = Place::small();
+    let root = place.dir.path().join("worker-0");
+    std::fs::create_dir_all(&root).expect("the worker's disk");
+    watch(&root);
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let deaf = Arc::new(AtomicBool::new(false));
+    let first = deaf_server(&place, place.base(), &deaf);
+    let disk = first.warm(&volume).expect("warm");
+    let mut model = Model::new(SIZE);
+    scribble(&mut model, &disk, 57, 8);
+    settle(&first);
+    let link = root.join("layers").join("v-1").join("follows");
+    // The first freeze's sync thread late: v-1's link waits for it.
+    slow_starts(&link, Duration::from_secs(3));
+    deaf.store(true, Ordering::SeqCst);
+    first
+        .freeze(&volume, LayerName::from("v-1"))
+        .expect("a freeze the cluster does not hear of");
+    scribble(&mut model, &disk, 58, 8);
+    first
+        .freeze(&volume, LayerName::from("v-2"))
+        .expect("a second freeze the cluster does not hear of");
+    // The second freeze's sync thread: v-2's link, then v-1's log.
+    thread::sleep(Duration::from_millis(500));
+    let loss = PowerLoss::cut(&root);
+    drop(disk);
+    away(&first, Away::Killed);
+    drop(first);
+    slow_starts(&link, Duration::ZERO);
+    loss.come_back().expect("the worker's disk comes back");
+    deaf.store(false, Ordering::SeqCst);
+    let again = place.worker("worker-0");
+    let disk = again
+        .warm(&volume)
+        .expect("the disk is had again after the power loss");
+    model.check(&disk);
+    drop(disk);
+    let _ = again.stop();
+}
+
 /// This worker froze its disk's live layer into another the cluster never
 /// heard of, and went away before the layer was whole; another worker took
 /// the layer over and wrote it, and the disk is then open nowhere. Back

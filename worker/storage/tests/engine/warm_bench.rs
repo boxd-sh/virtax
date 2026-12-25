@@ -150,3 +150,56 @@ fn forget_bench() {
         );
     }
 }
+
+/// A bench, not a check: a stop's write-out on a server with `n` layers
+/// made by freezes in the last moments, their links not made safe yet (the
+/// freezes' sync threads held): what the stop adds to make each safe.
+#[test]
+#[ignore = "a bench: --ignored warm_bench"]
+fn stop_bench() {
+    for n in [1usize, 100, 1000] {
+        let place = Place::new((n as u64 + 8) * 16 * MIB * 4, 4 * MIB, 2 * MIB);
+        let root = place.dir.path().join("worker-0");
+        std::fs::create_dir_all(&root).expect("the worker's disk");
+        let engine = place.worker("worker-0");
+        let mut disks = Vec::new();
+        for at in 0..n {
+            let name = format!("s{at}");
+            place.record.put(
+                &name,
+                4 * MIB,
+                &[],
+                Some(&format!("{name}-0")),
+                Some("worker-0"),
+            );
+            let disk = engine.warm(&VolumeName::from(name.as_str())).expect("warm");
+            disk.write(0, &pattern(at as u64, 4096)).expect("a write");
+            disks.push(disk);
+        }
+        virtax_storage::durable::watch(&root);
+        virtax_storage::durable::slow_starts(&root.join("layers"), Duration::from_secs(20));
+        for (at, disk) in disks.iter().enumerate() {
+            let name = format!("s{at}");
+            engine
+                .freeze(
+                    &VolumeName::from(name.as_str()),
+                    LayerName::from(format!("{name}-1").as_str()),
+                )
+                .expect("a freeze");
+            disk.write(4096, &pattern(at as u64 + 1, 4096))
+                .expect("a write");
+        }
+        let marks = engine.mark();
+        let began = Instant::now();
+        let _ = engine.settle_to(&marks, Duration::ZERO);
+        engine.write_out();
+        let took = began.elapsed();
+        eprintln!(
+            "BENCH a stop's write-out, {n} layers made since their links' syncs: {:.1} ms",
+            took.as_secs_f64() * 1e3
+        );
+        virtax_storage::durable::slow_starts(&root.join("layers"), Duration::ZERO);
+        drop(disks);
+        let _ = engine.stop();
+    }
+}

@@ -40,9 +40,9 @@ pub fn removed(_path: &std::path::Path) {}
 #[cfg(not(feature = "testing"))]
 pub fn dir_synced(_dir: &std::path::Path) {}
 
-/// Says that directory `dir` was removed with all it held, its parent not
-/// synced since: a power loss puts it back with each file as it was last
-/// made safe.
+/// Says that directory `dir` is about to be removed with all it holds, its
+/// parent not synced after: a power loss puts it back with each file as it
+/// was last made safe.
 #[cfg(not(feature = "testing"))]
 pub fn dir_removed(_dir: &std::path::Path) {}
 
@@ -197,7 +197,13 @@ mod model {
         let Some(watched) = watched.as_mut() else {
             return;
         };
-        if let (Some(bytes), Some(dir)) = (watched.safe.remove(path), path.parent()) {
+        if !watched.roots.iter().any(|root| path.starts_with(root)) {
+            return;
+        }
+        // Its bytes as last made safe, or none: its entry may be safe where
+        // its bytes never were (a dir's sync after its making).
+        let bytes = watched.safe.remove(path).unwrap_or_default();
+        if let Some(dir) = path.parent() {
             watched
                 .unlinked
                 .insert(path.to_path_buf(), (bytes, dir.to_path_buf()));
@@ -212,16 +218,21 @@ mod model {
         let Some(parent) = dir.parent() else {
             return;
         };
-        let gone: Vec<PathBuf> = watched
-            .safe
-            .keys()
-            .filter(|path| path.starts_with(dir))
-            .cloned()
+        if !watched.roots.iter().any(|root| dir.starts_with(root)) {
+            return;
+        }
+        // Every file it holds now (said before it goes), as last made safe
+        // or with no bytes.
+        let held: Vec<PathBuf> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.is_file())
             .collect();
-        for path in gone {
-            if let Some(bytes) = watched.safe.remove(&path) {
-                watched.unlinked.insert(path, (bytes, parent.to_path_buf()));
-            }
+        for path in held {
+            let bytes = watched.safe.remove(&path).unwrap_or_default();
+            watched.unlinked.insert(path, (bytes, parent.to_path_buf()));
         }
         // A file removed in it before, its removal not safe, now goes or
         // stays with the directory.
