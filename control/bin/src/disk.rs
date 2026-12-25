@@ -196,6 +196,10 @@ impl Service for Api {
     ) -> Result<Response<RemoveAnswer>, Status> {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
+        if let Some(refusal) = virtax_cluster::apply::held_for_another(&self.state(), &request.disk)
+        {
+            return Err(crate::failure::refused(&refusal));
+        }
         self.propose::<Removed>(Change::RemoveDisk(RemoveDisk { disk: request.disk }))
             .await
             .map(|removed| {
