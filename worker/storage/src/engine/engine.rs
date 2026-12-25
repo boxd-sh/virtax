@@ -317,6 +317,13 @@ impl Engine {
             });
         engine.clear_dropped();
         engine.put_back_held()?;
+        // Once every copy an open held aside is back: a follower among them
+        // keeps its link.
+        if let Err(error) = engine.shared.followers.read(&engine.shared.layers_root) {
+            tracing::error!(%error, "the storage server does not start: which layers here follow which could not be read");
+            let _ = engine.stop();
+            return Err(error);
+        }
         Engine::keep_room(&engine);
         engine.find_copies();
         Engine::keep_pins(&engine);
@@ -1252,7 +1259,8 @@ impl Engine {
         fs::rename(held, &dir).map_err(|source| EngineError::Io {
             what: format!("putting {} back", dir.display()),
             source,
-        })
+        })?;
+        self.shared.followers.add_dir(&dir)
     }
 
     /// Puts back, as this engine starts, every copy an open that a crash cut
@@ -2532,6 +2540,12 @@ impl Engine {
             return Ok(layer);
         }
         self.refuse_while_held(volume, name)?;
+        // Opened live here, the layer is written again from now: a layer a
+        // freeze of an older life of it made follows nothing any more.
+        // Forgotten before anything of it is opened, the layer to open live
+        // being decided by now: a link that cannot be read fails the open
+        // with nothing opened, to be read again at the next.
+        self.shared.followers.forget(name)?;
         let identity = self.shared.identity.get();
         if identity.is_some_and(|identity| identity.is_behind(name)) {
             return Err(EngineError::Behind {
@@ -2644,9 +2658,6 @@ impl Engine {
             }
             false => self.give_back_strays(name, &found),
         }
-        // Opened live here, the layer is written again from now: a layer a
-        // freeze of an older life of it made follows nothing any more.
-        super::layer::forget_followers(&self.shared.layers_root, name);
         self.remember(&layer);
         self.start_pushing(&layer);
         Ok(layer)
@@ -2822,7 +2833,7 @@ impl Engine {
         let mut followed: Vec<LayerName> = Vec::new();
         let mut at = live.clone();
         loop {
-            let next = match super::layer::followed_by(root, &at).as_slice() {
+            let next = match self.shared.followers.followed_by(&at)?.as_slice() {
                 [] => break,
                 [next] => next.clone(),
                 [first, second, ..] => {
@@ -2879,6 +2890,29 @@ impl Engine {
             self.shared.writer()?,
         )?
         .ok_or(EngineError::Stopped)?;
+        Ok(Self::new_live(name, store))
+    }
+
+    /// As [`Engine::fresh`], for the new live layer a freeze makes of
+    /// `follows`, its link in its dir.
+    fn fresh_following(
+        &self,
+        name: &LayerName,
+        follows: &LayerName,
+    ) -> Result<Arc<Layer>, EngineError> {
+        let store = LayerStore::open_following(
+            &self.shared.layers_root,
+            name.as_str(),
+            self.shared.segment,
+            self.shared.chunk,
+            self.shared.writer()?,
+            follows.as_str(),
+        )?
+        .ok_or(EngineError::Stopped)?;
+        Ok(Self::new_live(name, store))
+    }
+
+    fn new_live(name: &LayerName, store: Arc<LayerStore>) -> Arc<Layer> {
         let log = Log {
             end: BLOCK_U64,
             seq: 0,
@@ -2892,7 +2926,7 @@ impl Engine {
             held: false,
             quiet: false,
         };
-        Ok(Layer::new(name.clone(), store, ExtentMap::default(), log))
+        Layer::new(name.clone(), store, ExtentMap::default(), log)
     }
 
     /// Takes `layers` out of `volume`'s chain here, as the record has: each
@@ -3044,17 +3078,27 @@ impl Engine {
                 "layer {live} is already a layer on this worker and cannot be a new live layer"
             )));
         }
-        let fresh = self.fresh(&live)?;
-        fresh.began_here();
         // Which layer the new one follows, on its own disk, so that a restart
-        // goes on in it whatever the cluster heard of this freeze.
-        if let Err(error) = super::layer::follows(&fresh, &old.name) {
-            let _ = remove_layer_dir(&fresh);
-            return Err(EngineError::Io {
-                what: format!("recording which layer {live} follows"),
-                source: error,
-            });
-        }
+        // goes on in it whatever the cluster heard of this freeze: written in
+        // its dir before its record, whose syncs make the file's place safe.
+        let fresh = match self.fresh_following(&live, &old.name) {
+            Ok(fresh) => fresh,
+            Err(error) => {
+                // Its link goes first: a dir that is left never says it
+                // follows the layer.
+                let dir = LayerStore::dir_of(&self.shared.layers_root, live.as_str());
+                if let Err(left) = super::store::remove_link(&dir) {
+                    tracing::error!(layer = %live, %left, "the link of the new live layer of a freeze that could not make it was not removed");
+                }
+                crate::durable::dir_removed(&dir);
+                if let Err(left) = remove_dir(&dir, &live) {
+                    tracing::warn!(layer = %live, %left, "the new live layer of a freeze that could not make it was not removed from this worker's disk");
+                }
+                return Err(error);
+            }
+        };
+        fresh.began_here();
+        super::layer::follows(&self.shared.followers, &fresh, &old.name);
         let started = Instant::now();
         // Sealed first: the guest's writes wait while where the layer ends
         // is made safe, before anything of the freeze is told.
@@ -3079,13 +3123,13 @@ impl Engine {
             old.unseal();
             // Its record of what it follows goes first: a dir that is left
             // never says it follows the layer.
-            match fs::remove_file(fresh.store.dir().join(super::layer::FOLLOWS)) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            match super::store::remove_link(fresh.store.dir()) {
+                Ok(()) => self.shared.followers.remove(&old.name, &fresh.name),
                 Err(error) => {
                     tracing::error!(layer = %fresh.name, %error, "the record of what the new live layer of a refused freeze follows was not removed");
                 }
             }
+            crate::durable::dir_removed(fresh.store.dir());
             if let Err(error) = remove_layer_dir(&fresh) {
                 tracing::warn!(layer = %fresh.name, %error, "the new live layer of a refused freeze was not removed from this worker's disk");
             }
@@ -3112,8 +3156,14 @@ impl Engine {
         // this): begun now, alongside the push of what is left of the log.
         {
             let syncing = Arc::clone(&old);
+            let linked = Arc::clone(&fresh);
             self.shared
                 .spawn(format!("virtax-sync-{}", old.name), move || {
+                    // The new layer's link first: its push waits for it.
+                    crate::durable::start_waits(&linked.store.dir().join(super::layer::FOLLOWS));
+                    // A link whose sync fails is tried again by its push,
+                    // which waits for it.
+                    let _ = linked.make_follows_safe();
                     // Off the hold: the record still says the copy is this
                     // build's, which the next open holds to `safe`.
                     if !behind
@@ -3121,7 +3171,13 @@ impl Engine {
                     {
                         tracing::warn!(layer = %syncing.name, %error, "where a frozen layer ends was not recorded on this worker's disk; the pool holds it");
                     }
-                    if let Err(error) = syncing.sync() {
+                    // The frozen layer's own link before its log: a layer frozen
+                    // soon after a freeze made it may not have its link safe
+                    // yet, and its log on the disk without it would be found
+                    // by nothing.
+                    if !syncing.make_follows_safe() {
+                        tracing::warn!(layer = %syncing.name, "a frozen layer's copy was not synced on this worker's disk: the record of the layer it follows was not made safe; it is synced again before the layer is told whole");
+                    } else if let Err(error) = syncing.sync() {
                         tracing::warn!(layer = %syncing.name, %error, "a frozen layer's copy was not synced on this worker's disk; it is synced again before the layer is told whole");
                     }
                 });
@@ -3713,6 +3769,13 @@ impl Engine {
             .map(|layers| layers.values().cloned().collect())
             .unwrap_or_default();
         for layer in layers {
+            // What a layer follows is safe before anything of it is: its log
+            // written out here would else be on the disk with a link a power
+            // loss tears, and nothing to find it.
+            if !layer.make_follows_safe() {
+                tracing::warn!(layer = %layer.name, "a layer was not written out to this worker's disk: the record of the layer it follows was not made safe");
+                continue;
+            }
             if let Err(error) = layer.sync() {
                 tracing::warn!(layer = %layer.name, %error, "a layer was not written out to this worker's disk");
             }

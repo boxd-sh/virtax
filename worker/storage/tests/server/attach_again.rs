@@ -23,6 +23,7 @@ async fn a_volume_the_cluster_has_open_on_another_worker_is_not_served_to_a_vmm_
                 .attach(AttachRequest {
                     volume: "disk-elsewhere".to_owned(),
                     r#as: "data".to_owned(),
+                    machine: String::new(),
                 })
                 .await
         }
@@ -61,6 +62,7 @@ async fn a_vmm_that_attaches_again_after_a_drop_that_was_called_off_is_served_at
                 .attach(AttachRequest {
                     volume: "disk-back".to_owned(),
                     r#as: "data".to_owned(),
+                    machine: String::new(),
                 })
                 .await
         }
@@ -116,6 +118,7 @@ async fn a_late_detach_of_an_earlier_attachment_lets_go_of_no_later_one() {
                 .attach(AttachRequest {
                     volume: "disk-twice".to_owned(),
                     r#as: "data".to_owned(),
+                    machine: String::new(),
                 })
                 .await
                 .expect("served")
@@ -196,6 +199,7 @@ async fn attachment_numbers_go_on_growing_across_a_storage_server_started_again(
             .attach(AttachRequest {
                 volume: "disk-again".to_owned(),
                 r#as: "data".to_owned(),
+                machine: String::new(),
             })
             .await
             .expect("served")
@@ -248,6 +252,7 @@ async fn a_storage_server_says_what_it_serves_and_follows_now() {
         .attach(AttachRequest {
             volume: "disk-served".to_owned(),
             r#as: "data".to_owned(),
+            machine: String::new(),
         })
         .await
         .expect("served");
@@ -299,6 +304,7 @@ async fn a_volume_a_vmm_attaches_to_a_storage_server_started_again_is_told_warm_
                 .attach(AttachRequest {
                     volume: "disk-reattached".to_owned(),
                     r#as: "data".to_owned(),
+                    machine: String::new(),
                 })
                 .await
         }
@@ -381,6 +387,7 @@ async fn a_volume_frozen_here_and_unheard_and_attached_again_is_told_warm() {
                 .attach(AttachRequest {
                     volume: "disk-unheard".to_owned(),
                     r#as: "data".to_owned(),
+                    machine: String::new(),
                 })
                 .await
         }
@@ -420,6 +427,7 @@ async fn a_volume_ordered_warm_and_held_and_attached_meanwhile_is_told_only_as_o
                 .attach(AttachRequest {
                     volume: "disk-held".to_owned(),
                     r#as: "data".to_owned(),
+                    machine: String::new(),
                 })
                 .await
         }

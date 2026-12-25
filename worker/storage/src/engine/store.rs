@@ -412,6 +412,10 @@ pub struct LayerStore {
     /// later sync answers well with the bytes not on the disk. The copy is
     /// never recorded safe again.
     sync_failed: std::sync::atomic::AtomicBool,
+    /// The layer this one follows, made by a freeze here, as its record or
+    /// its `follows` file had it when it was opened: kept in every record
+    /// written of it.
+    follows: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -486,6 +490,160 @@ pub fn unescaped(file: &str) -> Option<String> {
     (!name.is_empty() && escaped(&name) == file).then_some(name)
 }
 
+/// The file in a live layer's dir, made by a freeze, that names the layer
+/// it follows: what a restart goes on in when the cluster never heard of
+/// the freeze.
+pub const FOLLOWS: &str = "follows";
+
+/// What a `follows` file holds: the layer followed, and the one that
+/// follows it.
+fn link_text(follows: &str, name: &str) -> String {
+    format!("{follows}\n{name}\n")
+}
+
+/// The layer `name`'s `follows` file in `dir` says it follows, if it names
+/// `name` and is whole.
+fn link_in_file(dir: &Path, name: &str) -> Option<String> {
+    let record = fs::read_to_string(dir.join(FOLLOWS)).ok()?;
+    let mut lines = record.lines();
+    match (lines.next(), lines.next()) {
+        (Some(follows), Some(by)) if by == name && !follows.is_empty() => Some(follows.to_owned()),
+        _ => None,
+    }
+}
+
+/// Before a record of `state` without its link is written over one that
+/// may have carried it: the link, if any, in a `follows` file of its own,
+/// made safe, where this build reads and keeps it.
+fn keep_link(dir: &Path, state: &LayerState) -> Result<(), StoreError> {
+    let Some(follows) = &state.follows else {
+        return Ok(());
+    };
+    if link_in_file(dir, &state.layer).as_deref() == Some(follows.as_str()) {
+        return Ok(());
+    }
+    let path = dir.join(FOLLOWS);
+    fs::write(&path, link_text(follows, &state.layer))
+        .and_then(|()| fs::File::open(&path)?.sync_all())
+        .map_err(io(format!("recording which layer {} follows", state.layer)))?;
+    crate::durable::synced(&path);
+    Ok(())
+}
+
+/// Whether a failed read of a file in a layer's dir says only that it
+/// holds no link: it is not there, the root's entry is not a dir, or its
+/// bytes are not text (a link torn inside a name).
+fn absent(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory | io::ErrorKind::InvalidData
+    )
+}
+
+/// The link of the layer whose dir is `dir`: the layer it follows and its
+/// own name, from its `follows` file, or else from its record. None when
+/// neither says one (gone, torn or empty); a failure to read either
+/// otherwise is said as such, never taken as no link.
+pub fn link_of(dir: &Path) -> io::Result<Option<(String, String)>> {
+    match fs::read_to_string(dir.join(FOLLOWS)) {
+        Ok(record) => {
+            let mut lines = record.lines();
+            if let (Some(follows), Some(name)) = (lines.next(), lines.next())
+                && !follows.is_empty()
+                && !name.is_empty()
+            {
+                return Ok(Some((follows.to_owned(), name.to_owned())));
+            }
+        }
+        Err(error) if absent(&error) => {}
+        Err(error) => return Err(error),
+    }
+    let record = match fs::read(dir.join("layer")) {
+        Ok(record) => record,
+        Err(error) if absent(&error) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    Ok(LayerState::decode(&record)
+        .ok()
+        .and_then(|state| Some((state.follows?, state.layer))))
+}
+
+/// Takes away the link of the layer whose dir is `dir`, for good: its
+/// `follows` file, its removal made safe, and the link in its record if the
+/// record carries one, the record written again without it and made safe.
+/// Removes the `follows` file of the layer whose dir is `dir`, for good: the
+/// dir is synced after, so that a power loss never puts the file back. Every
+/// removal of a link goes through here: a file put back, whole or torn,
+/// beside the layer's record would be taken as a link again.
+pub fn remove_link(dir: &Path) -> std::io::Result<()> {
+    let link = dir.join(FOLLOWS);
+    match fs::remove_file(&link) {
+        Ok(()) => {
+            crate::durable::removed(&link);
+            sync_dir(dir)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Syncs layer dir `dir`: what was removed from it is removed for good.
+pub fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    if crate::durable::sync_fails(dir) {
+        return Err(io::Error::other("the sync of the layer's dir failed"));
+    }
+    fs::File::open(dir)?.sync_all()?;
+    crate::durable::dir_synced(dir);
+    Ok(())
+}
+
+pub fn forget_link(dir: &Path) -> std::io::Result<()> {
+    // For good before the layer it named is written again: a power loss that
+    // put the link back would have the next start go on in the layer the
+    // freeze made, over what was written since.
+    remove_link(dir)?;
+    let path = dir.join("layer");
+    let Some(state) = fs::read(&path)
+        .ok()
+        .and_then(|record| LayerState::decode(&record).ok())
+        .filter(|state| state.follows.is_some())
+    else {
+        return Ok(());
+    };
+    let temporary = dir.join("layer.new");
+    let unlinked = LayerState {
+        follows: None,
+        ..state
+    };
+    fs::write(&temporary, unlinked.encode())
+        .and_then(|()| fs::File::open(&temporary)?.sync_all())
+        .and_then(|()| fs::rename(&temporary, &path))
+        .and_then(|()| fs::File::open(dir)?.sync_all())?;
+    crate::durable::synced(&path);
+    Ok(())
+}
+
+/// For a test of a disk a later build wrote: the link of layer `name` under
+/// `root` moved from its `follows` file into its record, as that build
+/// writes it. Whether it had one.
+#[cfg(feature = "testing")]
+pub fn link_into_record(root: &Path, name: &str) -> io::Result<bool> {
+    let dir = root.join(escaped(name));
+    let Some(follows) = link_in_file(&dir, name) else {
+        return Ok(false);
+    };
+    let path = dir.join("layer");
+    let state = LayerState::decode(&fs::read(&path)?)
+        .map_err(|error| io::Error::other(format!("{error:?}")))?;
+    let linked = LayerState {
+        follows: Some(follows),
+        ..state
+    };
+    fs::write(&path, linked.encode_with_link())?;
+    fs::remove_file(dir.join(FOLLOWS))?;
+    Ok(true)
+}
+
 impl LayerStore {
     pub fn open(
         root: &Path,
@@ -494,6 +652,41 @@ impl LayerStore {
         chunk: u64,
         opening: Opening,
         writer: Keeping,
+    ) -> Result<Option<Arc<Self>>, StoreError> {
+        Self::open_with(root, name, segment, chunk, opening, writer, None)
+    }
+
+    /// As [`LayerStore::open`] for a fresh layer a freeze makes of `follows`:
+    /// the link is written into the layer's dir before its record, so that
+    /// the record's own syncs make the file's place safe; what the file holds
+    /// is synced later, off the hold (see [`LayerStore::sync_link`]).
+    pub fn open_following(
+        root: &Path,
+        name: &str,
+        segment: u64,
+        chunk: u64,
+        writer: Keeping,
+        follows: &str,
+    ) -> Result<Option<Arc<Self>>, StoreError> {
+        Self::open_with(
+            root,
+            name,
+            segment,
+            chunk,
+            Opening::Fresh { local_from: 0 },
+            writer,
+            Some(follows),
+        )
+    }
+
+    fn open_with(
+        root: &Path,
+        name: &str,
+        segment: u64,
+        chunk: u64,
+        opening: Opening,
+        writer: Keeping,
+        link: Option<&str>,
     ) -> Result<Option<Arc<Self>>, StoreError> {
         let dir = root.join(escaped(name));
         let found = fs::read(dir.join("layer"))
@@ -524,11 +717,24 @@ impl LayerStore {
             #[cfg(test)]
             tests::synced();
         }
+        let follows = match (link, keep) {
+            (Some(link), _) => {
+                fs::write(dir.join(FOLLOWS), link_text(link, name))
+                    .map_err(io(format!("recording which layer {name} follows")))?;
+                Some(link.to_owned())
+            }
+            (None, true) => found
+                .as_ref()
+                .and_then(|state| state.follows.clone())
+                .or_else(|| link_in_file(&dir, name)),
+            (None, false) => None,
+        };
         let state = LayerState {
             layer: name.to_owned(),
             segment,
             chunk,
             local_from,
+            follows: follows.clone(),
         };
         let pooled_chunks = pooled_end.min(local_from).div_ceil(chunk);
         let have: Vec<AtomicU64> = (0..pooled_chunks.div_ceil(64))
@@ -549,6 +755,7 @@ impl LayerStore {
             dropping: std::sync::atomic::AtomicBool::new(false),
             sync_failed: std::sync::atomic::AtomicBool::new(false),
             writer,
+            follows,
         });
         if keep {
             store.load_have()?;
@@ -565,6 +772,11 @@ impl LayerStore {
         // and xfs have already committed the dir's making, so this one most
         // often finds nothing left to write.
         if made && record == Record::Synced {
+            if crate::durable::record_fails(store.dir()) {
+                return Err(io(format!("syncing {}", root.display()))(io::Error::other(
+                    "the sync of the layers' root failed",
+                )));
+            }
             fs::File::open(root)
                 .and_then(|parent| parent.sync_all())
                 .map_err(io(format!("syncing {}", root.display())))?;
@@ -608,6 +820,9 @@ impl LayerStore {
     /// directory and reads from the pool again. A directory such an open
     /// cleared was synced away before the record is written.
     fn save_state(&self, state: &LayerState, record: Record) -> Result<(), StoreError> {
+        if record == Record::Synced {
+            keep_link(&self.dir, state)?;
+        }
         let path = self.dir.join("layer");
         let temporary = self.dir.join("layer.new");
         let mut file =
@@ -761,6 +976,7 @@ impl LayerStore {
                     segment: self.segment,
                     chunk: self.chunk,
                     local_from,
+                    follows: self.follows.clone(),
                 },
                 Record::Synced,
             )?;
@@ -1102,6 +1318,7 @@ impl LayerStore {
             local_from: u64::MAX,
             ..state
         };
+        keep_link(&dir, &state)?;
         let path = dir.join("layer");
         let temporary = dir.join("layer.new");
         fs::write(&temporary, state.encode())
@@ -1505,6 +1722,44 @@ impl LayerStore {
 mod tests {
     use super::*;
 
+    /// A link removed by `remove_link` stays removed across a power loss:
+    /// its dir is synced after the file goes. Removed without that sync,
+    /// the power loss puts it back.
+    #[cfg(feature = "testing")]
+    #[test]
+    fn a_link_removed_stays_removed_across_a_power_loss() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        crate::durable::watch(root.path());
+        for synced in [true, false] {
+            let dir = root.path().join(format!("v-{synced}"));
+            fs::create_dir_all(&dir).expect("a layer's dir");
+            let link = dir.join(FOLLOWS);
+            fs::write(&link, "v-0\nv-1\n").expect("a link");
+            fs::File::open(&link)
+                .and_then(|file| file.sync_all())
+                .expect("made safe");
+            crate::durable::synced(&link);
+            match synced {
+                true => remove_link(&dir).expect("removed"),
+                false => {
+                    fs::remove_file(&link).expect("removed");
+                    crate::durable::removed(&link);
+                }
+            }
+        }
+        crate::durable::PowerLoss::cut(root.path())
+            .come_back()
+            .expect("the disk comes back");
+        assert!(
+            !root.path().join("v-true").join(FOLLOWS).exists(),
+            "a link remove_link removed stays removed"
+        );
+        assert!(
+            root.path().join("v-false").join(FOLLOWS).exists(),
+            "a removal its dir's sync never made safe is put back (the model's control)"
+        );
+    }
+
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum Event {
         Synced,
@@ -1744,6 +1999,7 @@ mod tests {
             segment: RECORDED_SEGMENT,
             chunk: RECORDED_CHUNK,
             local_from: u64::MAX,
+            follows: None,
         };
         let older = [
             LayerState {
@@ -1791,6 +2047,7 @@ mod tests {
             segment: RECORDED_SEGMENT,
             chunk: RECORDED_CHUNK,
             local_from: u64::MAX,
+            follows: None,
         };
         let older = [
             LayerState {

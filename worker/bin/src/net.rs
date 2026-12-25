@@ -96,7 +96,7 @@ fn ipv6_block(text: &str) -> bool {
 /// nothing lets nothing out, and the worker says so: an older build stored
 /// one when an Egress call gave none or an empty one, or a create or a plug
 /// gave an empty one (a net made without one gets everything).
-fn egress(egress: Option<&model::Egress>) -> Egress {
+pub(crate) fn egress(egress: Option<&model::Egress>) -> Egress {
     match egress.and_then(|egress| egress.egress.as_ref()) {
         Some(model::egress::Egress::Everything(true)) => Egress::Everything,
         Some(model::egress::Egress::Everything(false)) => Egress::Nothing,

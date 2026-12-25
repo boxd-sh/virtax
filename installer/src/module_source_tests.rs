@@ -82,6 +82,8 @@ fn preflight_package_reaching(
     let dir = TempDir::new().expect("temp dir");
     let bin = dir.path().join("bin");
     std::fs::create_dir_all(&bin).expect("bin dir");
+    let config = format!("{config}{}", crate::drivers_tests::A_WORKER_S_KERNEL);
+    let config = config.as_str();
     std::fs::write(dir.path().join("config"), config).expect("the kernel's configuration");
     let candidates = apt
         .iter()
@@ -149,7 +151,7 @@ fn preflight_package_reaching(
         )
         .expect("a list");
     }
-    let script = crate::up::kernel_check("r2", true)
+    let script = crate::up::kernel_check("r2", true, false, false)
         .replace(
             "/lib/modules/$running/build/include/config/auto.conf",
             &dir.path().join("no-headers").display().to_string(),
@@ -233,7 +235,7 @@ fn a_release_without_the_modules_package_is_refused_for_every_worker_in_words() 
         .arg("-c")
         .arg(format!(
             "set -eu\nuname() {{ echo 7.0.0-44-generic; }}\n{}",
-            crate::up::kernel_check("0.1.9", false)
+            crate::up::kernel_check("0.1.9", false, false, false)
         ))
         .output()
         .expect("sh runs");

@@ -1525,6 +1525,242 @@ async fn a_machine_stopped_without_force_during_a_capture_s_hold_is_let_shut_dow
     trial.end().await;
 }
 
+/// A capture asked once a disk was given to a paused machine waits until
+/// the disk is the machine's, saying so: it is never taken without a disk
+/// its point names that is still coming. Resumed, the machine is given the
+/// disk and the point is taken with it.
+#[tokio::test]
+async fn a_capture_after_a_plug_while_paused_waits_for_the_disk_and_is_then_taken_with_it() {
+    let name = "captured-after-a-plug-while-paused";
+    let trial = running_named(name, None).await;
+    trial.local.at_the_tenth_rules();
+    wanted_in(&trial, name, Phase::Paused).await;
+    want(&trial.local, phase_of(name, Phase::Paused)).await;
+    data_plugged(&trial, name);
+    captured(&trial, name, "p-paused-plug").await;
+    let id = MachineId::from(name);
+    let said = tokio::time::timeout(Duration::from_secs(9), async {
+        loop {
+            if let Some(words) = waiting::reason(&id, waiting::Source::Capture) {
+                return words;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the capture says why it waits");
+    assert_eq!(
+        said,
+        "its capture as point p-paused-plug has not gone through yet, and is tried again: a change made while it was paused has not taken effect: resume it first"
+    );
+    assert!(
+        trial.local.state().points[&PointId::from("p-paused-plug")]
+            .taken
+            .is_none()
+    );
+    wanted_in(&trial, name, Phase::Running).await;
+    let taken = tokio::time::timeout(Duration::from_secs(9), async {
+        loop {
+            if let Some(taken) = trial.local.state().points[&PointId::from("p-paused-plug")]
+                .taken
+                .clone()
+            {
+                return taken;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("taken once the machine runs with its disk");
+    assert!(
+        taken
+            .disks
+            .iter()
+            .any(|disk| disk.name == BlockName::from("data")),
+        "taken with the disk its point names: {:?}",
+        taken.disks
+    );
+    trial.end().await;
+}
+
+/// `name` running with the block data, and the net eth2, then paused.
+async fn paused_with_data_and_eth2(trial: &Trial, name: &str) {
+    data_plugged(trial, name);
+    change_named(&trial.local, name, &|m| {
+        m.shape.nets.push(Net {
+            name: "eth2".into(),
+            address: "10.64.2.3".into(),
+            scope: None,
+            routes: Vec::new(),
+        });
+    });
+    until_did(&trial.processes, name, |did| {
+        did.contains(&Did::Plugged("data".into())) && did.contains(&Did::Plugged("eth2".into()))
+    })
+    .await;
+    wanted_in(trial, name, Phase::Paused).await;
+    want(&trial.local, phase_of(name, Phase::Paused)).await;
+}
+
+/// Asks a capture `point` of `name` and waits until it says why it waits:
+/// the words, and whether it was taken meanwhile.
+async fn capture_waits_with(trial: &Trial, name: &str, point: &str) -> (String, bool) {
+    captured(trial, name, point).await;
+    let id = MachineId::from(name);
+    let said = tokio::time::timeout(Duration::from_secs(9), async {
+        loop {
+            if let Some(words) = waiting::reason(&id, waiting::Source::Capture) {
+                return words;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the capture {point} never says why it waits"));
+    let taken = trial.local.state().points[&PointId::from(point)]
+        .taken
+        .is_some();
+    (said, taken)
+}
+
+fn waits_while_paused(point: &str) -> String {
+    format!(
+        "its capture as point {point} has not gone through yet, and is tried again: a change made while it was paused has not taken effect: resume it first"
+    )
+}
+
+/// A capture asked once a disk was taken from a paused machine waits, saying
+/// so: the machine still has the disk, which its point does not name.
+#[tokio::test]
+async fn a_capture_after_an_unplug_while_paused_waits_and_says_so() {
+    let name = "captured-after-an-unplug-while-paused";
+    let trial = running_named(name, None).await;
+    trial.local.at_the_tenth_rules();
+    paused_with_data_and_eth2(&trial, name).await;
+    change_named(&trial.local, name, &|m| {
+        m.disks.retain(|disk| disk.name != BlockName::from("data"));
+        m.begin = Some(begin_mounting(name, &[]));
+    });
+    assert_eq!(
+        capture_waits_with(&trial, name, "p-paused-unplug").await,
+        (waits_while_paused("p-paused-unplug"), false)
+    );
+    trial.end().await;
+}
+
+/// A capture asked once a net was given to a paused machine waits for it,
+/// saying so.
+#[tokio::test]
+async fn a_capture_after_a_net_given_while_paused_waits_and_says_so() {
+    let name = "captured-after-a-net-given-while-paused";
+    let trial = running_named(name, None).await;
+    trial.local.at_the_tenth_rules();
+    wanted_in(&trial, name, Phase::Paused).await;
+    want(&trial.local, phase_of(name, Phase::Paused)).await;
+    change_named(&trial.local, name, &|m| {
+        m.shape.nets.push(Net {
+            name: "eth2".into(),
+            address: "10.64.2.3".into(),
+            scope: None,
+            routes: Vec::new(),
+        });
+    });
+    assert_eq!(
+        capture_waits_with(&trial, name, "p-paused-net").await,
+        (waits_while_paused("p-paused-net"), false)
+    );
+    trial.end().await;
+}
+
+/// A capture asked once a net was taken from a paused machine waits, saying
+/// so: the machine still has the net, which its point does not name.
+#[tokio::test]
+async fn a_capture_after_a_net_taken_while_paused_waits_and_says_so() {
+    let name = "captured-after-a-net-taken-while-paused";
+    let trial = running_named(name, None).await;
+    trial.local.at_the_tenth_rules();
+    paused_with_data_and_eth2(&trial, name).await;
+    change_named(&trial.local, name, &|m| {
+        m.shape.nets.retain(|net| net.name != NetName::from("eth2"));
+    });
+    assert_eq!(
+        capture_waits_with(&trial, name, "p-paused-net-gone").await,
+        (waits_while_paused("p-paused-net-gone"), false)
+    );
+    trial.end().await;
+}
+
+/// A capture asked of a running machine whose disk the record has and its
+/// vmm has not plugged yet waits for the disk, saying so; once the plug
+/// goes through, the point is taken with the disk.
+#[tokio::test]
+async fn a_capture_of_a_running_machine_waits_for_a_plug_not_made_yet_and_is_then_taken_with_it() {
+    let name = "captured-before-a-plug-answers";
+    let trial = running_named(name, None).await;
+    trial.local.at_the_tenth_rules();
+    until_did(&trial.processes, name, |did| {
+        did.contains(&began(&["eth0"], &[]))
+    })
+    .await;
+    let refusing = |refuses: bool| {
+        trial
+            .processes
+            .running
+            .lock()
+            .unwrap()
+            .values()
+            .for_each(|(_, vmm)| vmm.0.lock().unwrap().refuses_plugs = refuses);
+    };
+    refusing(true);
+    data_plugged(&trial, name);
+    captured(&trial, name, "p-plug-not-yet").await;
+    let id = MachineId::from(name);
+    let said = tokio::time::timeout(Duration::from_secs(9), async {
+        loop {
+            if let Some(words) = waiting::reason(&id, waiting::Source::Capture) {
+                return words;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the capture says why it waits");
+    assert_eq!(
+        said,
+        "its capture as point p-plug-not-yet has not gone through yet, and is tried again: its disk data has not been given to it yet"
+    );
+    assert!(
+        trial.local.state().points[&PointId::from("p-plug-not-yet")]
+            .taken
+            .is_none()
+    );
+    refusing(false);
+    change_named(&trial.local, name, &|_| {});
+    let taken = tokio::time::timeout(Duration::from_secs(9), async {
+        loop {
+            if let Some(taken) = trial.local.state().points[&PointId::from("p-plug-not-yet")]
+                .taken
+                .clone()
+            {
+                return taken;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("taken once the plug goes through");
+    assert!(
+        taken
+            .disks
+            .iter()
+            .any(|disk| disk.name == BlockName::from("data")),
+        "taken with the disk: {:?}",
+        taken.disks
+    );
+    assert!(did_of(&trial.processes, name).contains(&Did::Plugged("data".into())));
+    trial.end().await;
+}
+
 /// `name` paused, hibernated, and woken: the blocks and nets its vmm held
 /// when it saved the machine, and what the vmm that woke it did.
 async fn hibernated_and_woken(trial: &Trial, name: &str) -> (Vec<String>, Vec<Did>) {

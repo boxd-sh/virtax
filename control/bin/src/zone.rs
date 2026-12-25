@@ -1,7 +1,7 @@
 use tonic::{Request, Response, Status};
 use virtax_cluster::proto::{
-    CreateZone, NoSuchZone, RemoveZone, Removed, SetRecord, UnsetRecord, UpdateZone, Zone,
-    change::Change,
+    CreateZone, MadeByCluster, NoSuchZone, RecordKind, RemoveZone, Removed, SetRecord, UnsetRecord,
+    UpdateZone, Zone, change::Change, dns_record::By,
 };
 use virtax_control_api::zone::zone_server::Zone as Service;
 use virtax_control_api::zone::{
@@ -12,6 +12,38 @@ use virtax_control_api::zone::{
 use crate::api::{Api, Kind, new_id, now};
 use crate::failure::refused;
 use crate::things::matches;
+
+/// A caller's alias never hides what the cluster answers: it is refused on
+/// a name the cluster made a record of, and at the zone's own name, whose
+/// name servers' records are the cluster's.
+fn alone(state: &virtax_cluster::state::State, request: &SetRequest) -> Result<(), Status> {
+    if request.kind != RecordKind::Cname as i32 {
+        return Ok(());
+    }
+    // A zone this node does not know of yet is left for the cluster to say.
+    let Some(zone) = state
+        .table::<virtax_cluster::state::Zones>()
+        .get(&request.zone)
+    else {
+        return Ok(());
+    };
+    let name = virtax_cluster::apply::dns_name(&request.name);
+    let at_top = name == virtax_cluster::apply::dns_name(&zone.domain);
+    let by_cluster = zone
+        .records
+        .iter()
+        .any(|record| record.name == name && record.by() == By::Cluster);
+    match at_top || by_cluster {
+        true => Err(refused(&MadeByCluster {
+            name,
+            kind: RecordKind::Cname as i32,
+        })),
+        false => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod alone_tests;
 
 #[tonic::async_trait]
 impl Service for Api {
@@ -67,6 +99,7 @@ impl Service for Api {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
         crate::limits::values(request.kind(), &request.values)?;
+        alone(&self.state(), &request)?;
         self.propose(Change::SetRecord(SetRecord {
             zone: request.zone,
             name: request.name,
