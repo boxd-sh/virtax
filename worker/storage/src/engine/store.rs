@@ -530,21 +530,41 @@ fn keep_link(dir: &Path, state: &LayerState) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// Whether a failed read of a file in a layer's dir says only that it is
+/// not there: none, or an entry of the root that is not a dir.
+fn absent(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
+}
+
 /// The link of the layer whose dir is `dir`: the layer it follows and its
-/// own name, from its `follows` file, or else from its record. Torn, empty
-/// or gone, none.
-pub fn link_of(dir: &Path) -> Option<(String, String)> {
-    if let Ok(record) = fs::read_to_string(dir.join(FOLLOWS)) {
-        let mut lines = record.lines();
-        if let (Some(follows), Some(name)) = (lines.next(), lines.next())
-            && !follows.is_empty()
-            && !name.is_empty()
-        {
-            return Some((follows.to_owned(), name.to_owned()));
+/// own name, from its `follows` file, or else from its record. None when
+/// neither says one (gone, torn or empty); a failure to read either
+/// otherwise is said as such, never taken as no link.
+pub fn link_of(dir: &Path) -> io::Result<Option<(String, String)>> {
+    match fs::read_to_string(dir.join(FOLLOWS)) {
+        Ok(record) => {
+            let mut lines = record.lines();
+            if let (Some(follows), Some(name)) = (lines.next(), lines.next())
+                && !follows.is_empty()
+                && !name.is_empty()
+            {
+                return Ok(Some((follows.to_owned(), name.to_owned())));
+            }
         }
+        Err(error) if absent(&error) => {}
+        Err(error) => return Err(error),
     }
-    let state = LayerState::decode(&fs::read(dir.join("layer")).ok()?).ok()?;
-    Some((state.follows?, state.layer))
+    let record = match fs::read(dir.join("layer")) {
+        Ok(record) => record,
+        Err(error) if absent(&error) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    Ok(LayerState::decode(&record)
+        .ok()
+        .and_then(|state| Some((state.follows?, state.layer))))
 }
 
 /// Takes away the link of the layer whose dir is `dir`: its `follows` file,
