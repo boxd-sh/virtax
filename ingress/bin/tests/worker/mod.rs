@@ -16,7 +16,7 @@ use tonic::{Request, Response, Status, Streaming};
 use virtax_ingress::gateway::inside::reach::proto as worker;
 use virtax_ingress::gateway::inside::{
     AcceptFailed, Backend, ConnectionId, Entry, EntryType, Exec, ExecFailed, Exited, FileFailed,
-    Files, Init, ListenFailed, Place, Signal, Size, TunnelFailed, Typed, Written,
+    Files, Init, ListenFailed, Opening, Place, Signal, Size, TunnelFailed, Typed, Written,
 };
 use virtax_init_proto::files as wire_files;
 use virtax_init_proto::init as wire;
@@ -27,7 +27,12 @@ type Answers<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
 const WAITING: usize = 64;
 const PIECE: usize = 32 * 1024;
 
+/// A file in the fake init's root that makes its Files a build from before
+/// `Open`, which answers it UNIMPLEMENTED.
+pub const BEFORE_OPEN: &str = ".before-open";
+
 pub async fn start(address: IpAddr, root: PathBuf) -> SocketAddr {
+    let before_open = root.join(BEFORE_OPEN);
     let init = Backend::fake(root).init(&MachineId::from("m1"));
     let inside = TcpListener::bind(SocketAddr::new(address, 0))
         .await
@@ -38,6 +43,7 @@ pub async fn start(address: IpAddr, root: PathBuf) -> SocketAddr {
             .add_service(wire::init_server::InitServer::new(FakeInit(init.clone())))
             .add_service(wire_files::files_server::FilesServer::new(FakeFiles(
                 init.files(None),
+                before_open,
             )))
             .serve_with_incoming(TcpListenerStream::new(inside)),
     );
@@ -378,7 +384,7 @@ impl wire::init_server::Init for FakeInit {
     }
 }
 
-struct FakeFiles(Files);
+struct FakeFiles(Files, PathBuf);
 
 fn file_status(failed: FileFailed) -> Status {
     let reason = failed.to_string();
@@ -436,6 +442,54 @@ fn entry(entry: Entry) -> wire_files::Entry {
 
 #[tonic::async_trait]
 impl wire_files::files_server::Files for FakeFiles {
+    async fn open(
+        &self,
+        request: Request<Streaming<wire_files::OpenRequest>>,
+    ) -> Result<Response<Answers<wire_files::Opened>>, Status> {
+        if self.1.exists() {
+            return Err(Status::unimplemented("unknown method Open"));
+        }
+        let mut asked = request.into_inner();
+        let Some(wire_files::OpenRequest {
+            request: Some(wire_files::open_request::Request::Start(start)),
+        }) = asked.message().await?
+        else {
+            return Err(Status::invalid_argument("an open begins with its path"));
+        };
+        let Opening::Held(mut held) = self.0.open(start.path).await.map_err(file_status)? else {
+            return Err(Status::unimplemented("unknown method Open"));
+        };
+        let (answers, answered) = mpsc::channel(4);
+        let _ = answers
+            .send(Ok(wire_files::Opened {
+                opened: Some(wire_files::opened::Opened::Entry(entry(
+                    held.entry().clone(),
+                ))),
+            }))
+            .await;
+        tokio::spawn(async move {
+            while let Ok(Some(wire_files::OpenRequest {
+                request: Some(wire_files::open_request::Request::Piece(piece)),
+            })) = asked.message().await
+            {
+                let length = u32::try_from(piece.length).unwrap_or(u32::MAX);
+                let answer = held
+                    .piece(piece.offset, length)
+                    .await
+                    .map(|bytes| wire_files::Opened {
+                        opened: Some(wire_files::opened::Opened::Chunk(wire_files::Chunk {
+                            bytes: bytes.to_vec(),
+                        })),
+                    })
+                    .map_err(file_status);
+                if answers.send(answer).await.is_err() {
+                    return;
+                }
+            }
+        });
+        Ok(Response::new(Box::pin(ReceiverStream::new(answered))))
+    }
+
     async fn read(
         &self,
         request: Request<wire_files::ReadRequest>,

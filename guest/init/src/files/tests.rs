@@ -1296,3 +1296,176 @@ async fn a_user_can_be_named_by_number() {
     let written = machine.write(b"/open/theirs", b"x").await.unwrap();
     assert_eq!((written.uid, written.gid), (65534, 65534));
 }
+
+/// Whether this process holds the file at `path` open: what an opened file
+/// is let go by.
+fn held(path: &Path) -> bool {
+    let wanted = path.as_os_str().as_bytes();
+    fs::read_dir("/proc/self/fd").unwrap().flatten().any(|fd| {
+        fs::read_link(fd.path()).is_ok_and(|to| {
+            let to = to.as_os_str().as_bytes();
+            to == wanted || to.strip_prefix(wanted) == Some(b" (deleted)")
+        })
+    })
+}
+
+fn piece(offset: u64, length: u64) -> proto::OpenRequest {
+    proto::OpenRequest {
+        request: Some(proto::open_request::Request::Piece(proto::Piece {
+            offset,
+            length,
+        })),
+    }
+}
+
+async fn chunk(answers: &mut tonic::Streaming<proto::Opened>) -> Vec<u8> {
+    match answers
+        .message()
+        .await
+        .unwrap()
+        .and_then(|opened| opened.opened)
+    {
+        Some(proto::opened::Opened::Chunk(chunk)) => chunk.bytes,
+        other => panic!("a piece, not {other:?}"),
+    }
+}
+
+/// An opened file is the file that was at the path at its opening, read at
+/// the offsets asked in any order, whatever is renamed over the path or
+/// removed from it meanwhile; it is let go when the caller ends what it asks,
+/// and when the call is cut.
+#[tokio::test]
+async fn an_opened_file_is_the_one_at_its_path_at_the_opening_until_it_is_let_go() {
+    const SIZE: usize = 3 << 20;
+    let machine = Machine::start().await;
+    let at = machine.at("/home/me/state");
+    fs::write(&at, vec![b'A'; SIZE]).unwrap();
+
+    let (ask, asked) = mpsc::channel(4);
+    ask.send(proto::OpenRequest {
+        request: Some(proto::open_request::Request::Start(proto::OpenStart {
+            path: b"state".to_vec(),
+            user: None,
+        })),
+    })
+    .await
+    .unwrap();
+    let mut answers = machine
+        .client
+        .clone()
+        .open(ReceiverStream::new(asked))
+        .await
+        .unwrap()
+        .into_inner();
+    let Some(proto::opened::Opened::Entry(entry)) = answers
+        .message()
+        .await
+        .unwrap()
+        .and_then(|opened| opened.opened)
+    else {
+        panic!("an open answers its entry first");
+    };
+    assert_eq!(entry.size, SIZE as u64);
+    ask.send(piece(0, 1 << 15)).await.unwrap();
+    assert_eq!(chunk(&mut answers).await, vec![b'A'; 1 << 15]);
+
+    fs::write(machine.at("/home/me/state.new"), vec![b'B'; SIZE / 2]).unwrap();
+    fs::rename(machine.at("/home/me/state.new"), &at).unwrap();
+    ask.send(piece(2 << 20, 1 << 15)).await.unwrap();
+    assert_eq!(
+        chunk(&mut answers).await,
+        vec![b'A'; 1 << 15],
+        "renamed over"
+    );
+    fs::remove_file(&at).unwrap();
+    ask.send(piece(1 << 20, 5)).await.unwrap();
+    assert_eq!(
+        chunk(&mut answers).await,
+        b"AAAAA",
+        "removed, and asked out of order"
+    );
+    ask.send(piece(SIZE as u64 - 3, 10)).await.unwrap();
+    assert_eq!(chunk(&mut answers).await, b"AAA", "fewer at the end");
+    ask.send(piece(SIZE as u64, 10)).await.unwrap();
+    assert!(chunk(&mut answers).await.is_empty(), "none past it");
+    ask.send(piece(0, 8 << 20)).await.unwrap();
+    assert_eq!(
+        chunk(&mut answers).await.len(),
+        1 << 20,
+        "a piece is a MiB at most"
+    );
+
+    assert!(held(&at));
+    drop(ask);
+    assert!(
+        answers.message().await.unwrap().is_none(),
+        "ended as its caller ended"
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!held(&at), "let go once its caller ended what it asks");
+
+    // A call cut: what its caller asks never ends, and the call is dropped.
+    fs::write(&at, vec![b'C'; 10]).unwrap();
+    let start = proto::OpenRequest {
+        request: Some(proto::open_request::Request::Start(proto::OpenStart {
+            path: b"/home/me/state".to_vec(),
+            user: None,
+        })),
+    };
+    let socket = machine._dir.path().join("files.sock");
+    let connection = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+    let cut = connection.try_clone().unwrap();
+    connection.set_nonblocking(true).unwrap();
+    let connection = std::sync::Mutex::new(Some(connection));
+    let channel = tonic::transport::Endpoint::from_static("http://localhost")
+        .connect_with_connector(tower::service_fn(move |_: tonic::transport::Uri| {
+            let taken = connection.lock().unwrap().take();
+            async move {
+                let taken = taken.ok_or_else(|| std::io::Error::other("one connection only"))?;
+                tokio::net::UnixStream::from_std(taken).map(hyper_util::rt::TokioIo::new)
+            }
+        }))
+        .await
+        .unwrap();
+    let _answers = FilesClient::new(channel)
+        .open(tokio_stream::iter([start]).chain(tokio_stream::pending()))
+        .await
+        .unwrap()
+        .into_inner();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(held(&at));
+    cut.shutdown(std::net::Shutdown::Both).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!held(&at), "let go once the call was cut");
+}
+
+/// Only a regular file that is there is opened.
+#[tokio::test]
+async fn only_a_regular_file_is_opened() {
+    let machine = Machine::start().await;
+    fs::create_dir(machine.at("/home/me/dir")).unwrap();
+    for (path, code) in [
+        (&b"nothing-here"[..], Code::NotFound),
+        (&b"dir"[..], Code::FailedPrecondition),
+    ] {
+        let start = proto::OpenRequest {
+            request: Some(proto::open_request::Request::Start(proto::OpenStart {
+                path: path.to_vec(),
+                user: None,
+            })),
+        };
+        let refused = machine
+            .client
+            .clone()
+            .open(tokio_stream::iter([start]))
+            .await
+            .map(|_| ())
+            .expect_err("refused");
+        assert_eq!(
+            refused.code(),
+            code,
+            "{}: {refused:?}",
+            String::from_utf8_lossy(path)
+        );
+    }
+}

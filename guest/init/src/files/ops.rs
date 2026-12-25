@@ -47,13 +47,10 @@ pub(crate) fn realpath(place: &Place, given: &Given) -> Result<Vec<u8>, Failure>
         .at(given.bytes())
 }
 
-pub(crate) fn read(
-    place: &Place,
-    given: &Given,
-    offset: u64,
-    length: Option<u64>,
-    items: &Items<Read>,
-) -> Result<(), Failure> {
+/// The regular file at `given`, opened once to be read, with its entry: the
+/// file that is at the path now, whatever is renamed over the path or
+/// removed from it after.
+pub(crate) fn opened(place: &Place, given: &Given) -> Result<(File, Entry), Failure> {
     let absolute = given.absolute(place.home());
     let path = given.bytes();
     let found = open(place.root(), &absolute, OFlag::O_PATH).at(path)?;
@@ -69,10 +66,37 @@ pub(crate) fn read(
         return Err(Failure::At(Kind::NotFound, path.to_vec()));
     }
     let described = entry(place.root(), &absolute, path.to_vec(), given.name()).at(path)?;
+    Ok((File::from(opened), described))
+}
+
+/// At most `length` bytes of `file` from `offset`: fewer only at its end.
+pub(crate) fn piece_of(file: &File, offset: u64, length: usize) -> std::io::Result<Vec<u8>> {
+    let mut bytes = vec![0; length];
+    let mut filled = 0;
+    while filled < length {
+        match file.read_at(&mut bytes[filled..], offset.saturating_add(filled as u64)) {
+            Ok(0) => break,
+            Ok(count) => filled += count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    bytes.truncate(filled);
+    Ok(bytes)
+}
+
+pub(crate) fn read(
+    place: &Place,
+    given: &Given,
+    offset: u64,
+    length: Option<u64>,
+    items: &Items<Read>,
+) -> Result<(), Failure> {
+    let path = given.bytes();
+    let (file, described) = opened(place, given)?;
     if !said(items, piece(read::Read::Entry(described))) {
         return Ok(());
     }
-    let file = File::from(opened);
     let mut at = offset;
     let mut left = length;
     let mut sent = 0u64;

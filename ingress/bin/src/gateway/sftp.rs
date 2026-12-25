@@ -10,10 +10,13 @@ use russh_sftp::server::{Handler, StatusReply};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 
-use super::inside::{Entry, EntryType, FileFailed, FilePath, Files};
+use super::inside::{Entry, EntryType, FileFailed, FilePath, Files, Held, Opening};
 
 const MOST_BUFFERED: u64 = 1 << 30;
 const MOST_READ: u32 = 256 * 1024;
+/// The most files a session holds open to be read at once: one more is
+/// refused as a server whose process has run out of open files refuses it.
+const MOST_HELD: usize = 64;
 const LISTED_AT_ONCE: usize = 100;
 const SENT_AT_ONCE: usize = 1 << 20;
 const NEW_FILE_MODE: u32 = 0o644;
@@ -27,6 +30,7 @@ where
         init,
         opened: HashMap::new(),
         made: 0,
+        opens_unknown: false,
     };
     tokio::spawn(russh_sftp::server::run(stream, files));
 }
@@ -35,12 +39,23 @@ struct Answering {
     init: Files,
     opened: HashMap<Vec<u8>, Opened>,
     made: u64,
+    /// The machine's init is of a build before `Open`: its files are read at
+    /// their path anew for each piece, as they were then.
+    opens_unknown: bool,
 }
 
 enum Opened {
-    Reading(FilePath),
+    Reading(Reading),
     Writing(Writing),
     Listing(Listing),
+}
+
+/// A file opened to be read: held by init, so that every piece is of the
+/// file that was at the path at the opening; or, under an init of a build
+/// before `Open`, its path.
+enum Reading {
+    Held(Box<Held>),
+    Path(FilePath),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -250,6 +265,28 @@ impl Answering {
         })))
     }
 
+    /// The file at `path` opened to be read: held by init when it can, so
+    /// that every piece is of this one file; else its path, as before.
+    async fn open_for_reading(&mut self, path: FilePath) -> Answer<Reading> {
+        if !self.opens_unknown {
+            let held = self
+                .opened
+                .values()
+                .filter(|opened| matches!(opened, Opened::Reading(Reading::Held(_))))
+                .count();
+            if held >= MOST_HELD {
+                return Err(failure("Too many open files"));
+            }
+            match self.init.open(path.clone()).await {
+                Ok(Opening::Held(held)) => return Ok(Reading::Held(held)),
+                Ok(Opening::Unknown) => self.opens_unknown = true,
+                Err(failed) => return Err(refused(&failed)),
+            }
+        }
+        must_be_regular(&self.entry(path.clone()).await?)?;
+        Ok(Reading::Path(path))
+    }
+
     async fn flush(&self, writing: Writing) -> Answer<()> {
         let Writing {
             path,
@@ -300,8 +337,8 @@ impl Handler for Answering {
         let handle = if writes {
             self.open_for_writing(path, pflags, &attrs).await?
         } else {
-            must_be_regular(&self.entry(path.clone()).await?)?;
-            self.keep(Opened::Reading(path))
+            let reading = self.open_for_reading(path).await?;
+            self.keep(Opened::Reading(reading))
         };
         Ok(Handle { id, handle })
     }
@@ -313,6 +350,7 @@ impl Handler for Answering {
             .ok_or_else(|| failure("no such handle"))?;
         match opened {
             Opened::Writing(writing) => self.flush(writing).await?,
+            // A file held is let go as its handle is dropped here.
             Opened::Reading(_) | Opened::Listing(_) => {}
         }
         Ok(ok(id))
@@ -322,7 +360,12 @@ impl Handler for Answering {
         let length = len.min(MOST_READ);
         let init = self.init.clone();
         let data = match self.opened(&handle)? {
-            Opened::Reading(path) => init
+            Opened::Reading(Reading::Held(held)) => held
+                .piece(offset, length)
+                .await
+                .map_err(|failed| refused(&failed))?
+                .to_vec(),
+            Opened::Reading(Reading::Path(path)) => init
                 .read(path.clone(), Some(offset), Some(u64::from(length)))
                 .await
                 .map_err(|failed| refused(&failed))?
@@ -390,7 +433,8 @@ impl Handler for Answering {
     async fn fstat(&mut self, id: u32, handle: SftpHandle) -> Answer<Attrs> {
         let init = self.init.clone();
         let attrs = match self.opened(&handle)? {
-            Opened::Reading(path) => {
+            Opened::Reading(Reading::Held(held)) => attributes(held.entry(), Follow::Resolved),
+            Opened::Reading(Reading::Path(path)) => {
                 let entry = init
                     .stat(path.clone())
                     .await
@@ -627,6 +671,127 @@ mod tests {
         sftp.remove_dir("/notes").await.unwrap();
         assert!(!root.path().join("notes").exists());
         assert_eq!(sftp.canonicalize(".").await.unwrap().as_bytes(), b"/");
+    }
+
+    /// A file fetched is one file from its opening to its end: a new file
+    /// renamed over its path, or its path removed, between two pieces changes
+    /// nothing of what the pieces come from, nor of what fstat says of it.
+    #[tokio::test]
+    async fn a_file_read_is_the_one_opened_whatever_is_renamed_over_its_path() {
+        const SIZE: usize = 3 << 20;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("state"), vec![b'A'; SIZE]).unwrap();
+        let sftp = session(root.path()).await;
+
+        let mut file = sftp.open("/state").await.unwrap();
+        let mut first = vec![0u8; 1 << 15];
+        file.read_exact(&mut first).await.unwrap();
+        assert!(first.iter().all(|byte| *byte == b'A'));
+
+        std::fs::write(root.path().join("state.new"), vec![b'B'; SIZE / 2]).unwrap();
+        std::fs::rename(root.path().join("state.new"), root.path().join("state")).unwrap();
+
+        let size = file.metadata().await.unwrap().size;
+        assert_eq!(
+            size,
+            Some(SIZE as u64),
+            "fstat says what the file opened is"
+        );
+        file.seek(std::io::SeekFrom::Start(2 << 20)).await.unwrap();
+        let mut later = vec![0u8; 1 << 15];
+        file.read_exact(&mut later).await.unwrap();
+        assert!(
+            later.iter().all(|byte| *byte == b'A'),
+            "a piece after the rename came from the file renamed over the path: {:?}",
+            String::from_utf8_lossy(&later[..8])
+        );
+
+        std::fs::remove_file(root.path().join("state")).unwrap();
+        file.seek(std::io::SeekFrom::Start((SIZE - (1 << 15)) as u64))
+            .await
+            .unwrap();
+        let mut last = vec![0u8; 1 << 15];
+        file.read_exact(&mut last).await.unwrap();
+        assert!(
+            last.iter().all(|byte| *byte == b'A'),
+            "nor did its removal end it"
+        );
+    }
+
+    /// Under an init of a build before `Open`, a file is read at its path
+    /// anew for each piece, as it was before: every read still answers, and
+    /// what was renamed over the path is what the pieces after come from.
+    #[tokio::test]
+    async fn under_an_init_without_open_a_file_is_read_at_its_path_as_before() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("state"), vec![b'A'; 1 << 20]).unwrap();
+        let init = Backend::fake_without_open(root.path().to_path_buf())
+            .init(&MachineId::from("m"))
+            .files(None);
+        let (client, server) = tokio::io::duplex(1 << 20);
+        serve(init, server);
+        let sftp = SftpSession::new(client).await.unwrap();
+
+        let mut file = sftp.open("/state").await.unwrap();
+        let mut first = vec![0u8; 1 << 15];
+        file.read_exact(&mut first).await.unwrap();
+        assert!(first.iter().all(|byte| *byte == b'A'));
+        std::fs::write(root.path().join("state.new"), vec![b'B'; 1 << 20]).unwrap();
+        std::fs::rename(root.path().join("state.new"), root.path().join("state")).unwrap();
+        file.seek(std::io::SeekFrom::Start(3 << 18)).await.unwrap();
+        let mut later = vec![0u8; 1 << 15];
+        file.read_exact(&mut later).await.unwrap();
+        assert!(
+            later.iter().all(|byte| *byte == b'B'),
+            "read at its path, as before"
+        );
+        // Other files still open, without a bound on how many: none is held.
+        let mut many = Vec::new();
+        for _ in 0..(MOST_HELD + 1) {
+            many.push(sftp.open("/state").await.unwrap());
+        }
+    }
+
+    /// A session holds at most MOST_HELD files open to be read; one more is
+    /// refused as a server out of open files refuses it, and closing one
+    /// lets another be opened.
+    #[tokio::test]
+    async fn a_session_holds_at_most_so_many_files_open_to_be_read() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("f"), b"contents").unwrap();
+        let sftp = session(root.path()).await;
+        let mut held = Vec::new();
+        for _ in 0..MOST_HELD {
+            held.push(sftp.open("/f").await.unwrap());
+        }
+        let refused = sftp.open("/f").await.err().expect("refused");
+        assert!(
+            refused.to_string().contains("Too many open files"),
+            "{refused}"
+        );
+        drop(held.pop());
+        settle().await;
+        sftp.open("/f").await.expect("one closed, another opened");
+    }
+
+    /// A file written through sftp is one file from its opening to its close:
+    /// what is renamed over its path meanwhile is replaced by it, whole.
+    #[tokio::test]
+    async fn a_file_written_is_whole_whatever_is_renamed_over_its_path_meanwhile() {
+        let root = tempfile::tempdir().unwrap();
+        let sftp = session(root.path()).await;
+        let mut file = sftp.create("/put").await.unwrap();
+        file.write_all(&vec![b'A'; 1 << 20]).await.unwrap();
+        std::fs::write(root.path().join("other"), vec![b'B'; 10]).unwrap();
+        std::fs::rename(root.path().join("other"), root.path().join("put")).unwrap();
+        file.write_all(&vec![b'A'; 1 << 20]).await.unwrap();
+        file.shutdown().await.unwrap();
+        drop(file);
+        settle().await;
+        assert_eq!(
+            std::fs::read(root.path().join("put")).unwrap(),
+            vec![b'A'; 2 << 20]
+        );
     }
 
     #[tokio::test]

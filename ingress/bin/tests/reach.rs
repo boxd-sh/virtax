@@ -11,7 +11,7 @@ use russh::client::{self, Handle};
 use russh::keys::ssh_key::LineEnding;
 use russh::keys::ssh_key::private::{Ed25519Keypair, KeypairData};
 use russh::keys::{PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use virtax_program::testing::{Running, loopback};
 
@@ -300,7 +300,38 @@ async fn reaches_init_through_the_worker_the_machine_is_on() {
         .collect();
     assert_eq!(listed, ["hello.txt"]);
     assert!(sftp.metadata("/nothing-here").await.is_err());
+    // A file fetched is the one opened, through the worker as well: a file
+    // renamed over its path between two pieces changes nothing of it.
+    std::fs::write(root.join("state"), vec![b'A'; 3 << 20]).unwrap();
+    let mut file = sftp.open("/state").await.unwrap();
+    let mut piece = vec![0u8; 1 << 15];
+    file.read_exact(&mut piece).await.unwrap();
+    std::fs::write(root.join("state.new"), vec![b'B'; 1 << 20]).unwrap();
+    std::fs::rename(root.join("state.new"), root.join("state")).unwrap();
+    file.seek(std::io::SeekFrom::Start(2 << 20)).await.unwrap();
+    file.read_exact(&mut piece).await.unwrap();
+    assert!(
+        piece.iter().all(|byte| *byte == b'A'),
+        "the piece after the rename is of the file opened"
+    );
+    drop(file);
     drop(sftp);
+
+    // Under an init from before `Open`, a session reads its files at their
+    // path, as before: they are read all the same.
+    std::fs::write(root.join(worker::BEFORE_OPEN), b"").unwrap();
+    let channel = handle.channel_open_session().await.unwrap();
+    channel.request_subsystem(true, "sftp").await.unwrap();
+    let sftp = russh_sftp::client::SftpSession::new(channel.into_stream())
+        .await
+        .unwrap();
+    let mut file = sftp.open("/inside.txt").await.unwrap();
+    let mut read = Vec::new();
+    file.read_to_end(&mut read).await.unwrap();
+    assert_eq!(read, b"made inside");
+    drop(file);
+    drop(sftp);
+    std::fs::remove_file(root.join(worker::BEFORE_OPEN)).unwrap();
 
     let inside = TcpListener::bind(SocketAddr::new(on_worker, 0))
         .await
