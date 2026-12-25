@@ -146,6 +146,11 @@ impl Reach for Fake {
         else {
             return Err(Status::invalid_argument("no start"));
         };
+        if start.method == "/virtax.files.Files/List" {
+            // A listing of a directory so large that it is still under way
+            // when its control node stops.
+            return Ok(Response::new(Box::pin(tokio_stream::pending())));
+        }
         if start.method == "/virtax.init.Init/Join" {
             let Some(call_request::Request::Chunk(first)) =
                 said.message().await?.and_then(|next| next.request)
@@ -560,6 +565,48 @@ async fn files_and_the_console_reach_a_machine_through_its_worker() {
             Ok(answers) => refused(answers.into_inner()).await,
         };
         not_given("start.exec", left_out);
+
+        // A stream the node still answers when it is told to stop ends as a
+        // failure of the class unavailable, never as finished: a tunnel and a
+        // listing have no last word of their own that a caller could miss.
+        let tunnel = inside
+            .tunnel(
+                tokio_stream::iter([inside::TunnelRequest {
+                    request: Some(inside::tunnel_request::Request::Start(
+                        inside::TunnelStart {
+                            machine: placed.id.clone(),
+                            to: Some(inside::tunnel_start::To::Port(inside::Port {
+                                port: 9100,
+                                address: None,
+                            })),
+                        },
+                    )),
+                }])
+                .chain(tokio_stream::pending()),
+            )
+            .await
+            .expect("the tunnel opens")
+            .into_inner();
+        let listing = fs
+            .list(fs::ListRequest {
+                machine: placed.id.clone(),
+                path: b"/big".to_vec(),
+                user: None,
+            })
+            .await
+            .expect("the listing begins")
+            .into_inner();
+        async fn its_end<T>(mut answers: Streaming<T>) -> Result<(), Status> {
+            loop {
+                if answers.message().await?.is_none() {
+                    return Ok(());
+                }
+            }
+        }
+        let tunnel = tokio::spawn(its_end(tunnel));
+        let listing = tokio::spawn(its_end(listing));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
         let answers = inside
             .tunnel(tokio_stream::iter([
                 inside::TunnelRequest {
@@ -624,6 +671,14 @@ async fn files_and_the_console_reach_a_machine_through_its_worker() {
 
         drop((fs, machines, cluster, written, api, inside));
         assert!(running.stop().await.success());
+        for (what, ended) in [("the tunnel", tunnel), ("the listing", listing)] {
+            let ended = ended.await.expect("the stream is read to its end");
+            assert_eq!(
+                ended.as_ref().map_err(Status::code),
+                Err(Code::Unavailable),
+                "{what} open as its node stopped ends as unavailable, not finished: {ended:?}"
+            );
+        }
     })
     .await
     .expect("the test finishes within two minutes");

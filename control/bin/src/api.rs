@@ -33,16 +33,17 @@ impl Api {
         }
     }
 
-    /// A stream that ends the moment this node is told to stop, so that a
-    /// follower does not hold the node's stop for its grace period; it asks
-    /// again, with `after` for events.
-    pub fn ending<S>(&self, stream: S) -> Ending<S>
+    /// A stream that fails (unavailable) the moment this node is told to
+    /// stop, so that no caller holds the node's stop for its grace period and
+    /// none takes what was cut for the whole: a follower asks again, of
+    /// another node, with `after` for events.
+    pub fn ending<S, T>(&self, stream: S) -> Ending<S>
     where
-        S: tokio_stream::Stream + Send + 'static,
+        S: tokio_stream::Stream<Item = Result<T, Status>> + Send + 'static,
     {
         Ending {
             stream: Box::pin(stream),
-            stop: Box::pin(self.stop.clone().cancelled_owned()),
+            stop: Some(Box::pin(self.stop.clone().cancelled_owned())),
         }
     }
 
@@ -205,21 +206,37 @@ pub mod lagging;
 #[cfg(test)]
 mod lagging_tests;
 
-/// A stream that ends once its node is told to stop; see [`Api::ending`].
+/// A stream that fails once its node is told to stop; see [`Api::ending`].
 pub struct Ending<S> {
     stream: std::pin::Pin<Box<S>>,
-    stop: std::pin::Pin<Box<tokio_util::sync::WaitForCancellationFutureOwned>>,
+    /// The node's stop, until it has come; then the stream has failed and
+    /// gives nothing more.
+    stop: Option<std::pin::Pin<Box<tokio_util::sync::WaitForCancellationFutureOwned>>>,
 }
 
-impl<S: tokio_stream::Stream> tokio_stream::Stream for Ending<S> {
-    type Item = S::Item;
+/// What a stream a stopping node still answers fails with: unavailable, with
+/// no detail of its own, as a connection that broke, so that its caller
+/// moves to another node.
+pub fn stopping() -> Status {
+    Status::unavailable("the control node is stopping; ask another")
+}
+
+impl<S, T> tokio_stream::Stream for Ending<S>
+where
+    S: tokio_stream::Stream<Item = Result<T, Status>>,
+{
+    type Item = Result<T, Status>;
 
     fn poll_next(
         mut self: std::pin::Pin<&mut Self>,
         context: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
-        if std::future::Future::poll(self.stop.as_mut(), context).is_ready() {
+        let Some(stop) = self.stop.as_mut() else {
             return std::task::Poll::Ready(None);
+        };
+        if std::future::Future::poll(stop.as_mut(), context).is_ready() {
+            self.stop = None;
+            return std::task::Poll::Ready(Some(Err(stopping())));
         }
         self.stream.as_mut().poll_next(context)
     }
