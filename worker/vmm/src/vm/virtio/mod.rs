@@ -6,6 +6,7 @@ pub mod mem;
 pub mod net;
 pub mod pmem;
 mod ring;
+pub mod stand_in;
 #[cfg(test)]
 mod waiting_tests;
 

@@ -485,7 +485,9 @@ impl Service for Api {
             self.known_services(oci.inside.iter().flat_map(|inside| &inside.services))?;
         }
         stops_by_a_signal(&state, request.start.as_ref())?;
+        not_held_for_another(&state, request.start.as_ref(), &kinds)?;
         own_disks(&state, request.start.as_ref(), &kinds)?;
+        point_secrets(&state, request.start.as_ref())?;
         if let Some(start::From::Efi(efi)) =
             request.start.as_ref().and_then(|start| start.from.as_ref())
             && efi.architecture.is_some_and(|architecture| {
@@ -714,6 +716,7 @@ impl Service for Api {
         let kinds = kinds(request.device.as_slice());
         crate::limits::devices(&request.device)?;
         let state = self.state();
+        not_held_for_another(&state, None, &kinds)?;
         if let Some(refusal) = arriving(&state, &request.machine) {
             return Err(refusal);
         }
@@ -917,6 +920,47 @@ fn stops_by_a_signal(
 #[cfg(test)]
 mod stop_signal_tests;
 
+/// The disks a machine to be made, or a device to be plugged, is given: the
+/// one it starts from and each block's.
+fn disks_given<'a>(
+    start: Option<&'a virtax_machine::proto::Start>,
+    kinds: &'a [device::Kind],
+) -> impl Iterator<Item = &'a str> {
+    let from = start
+        .and_then(|start| start.from.as_ref())
+        .map(|from| match from {
+            start::From::Oci(oci) => oci.disk.as_str(),
+            start::From::Efi(efi) => efi.disk.as_str(),
+            start::From::Point(point) => point.disk.as_str(),
+        });
+    from.into_iter()
+        .chain(kinds.iter().filter_map(|kind| match kind {
+            device::Kind::Block(block) => Some(block.disk.as_str()),
+            device::Kind::Net(_) => None,
+        }))
+}
+
+/// A machine made, or a block plugged, over a disk a worker still holds for
+/// the machine it was taken from, refused as the request comes in
+/// ([`virtax_cluster::apply::held_for_another`]): below the rules that judge
+/// it at the change too, apply gives such a disk as every build before did,
+/// so the refusal is this node's own.
+fn not_held_for_another(
+    state: &virtax_cluster::state::State,
+    start: Option<&virtax_machine::proto::Start>,
+    kinds: &[device::Kind],
+) -> Result<(), Status> {
+    match disks_given(start, kinds)
+        .find_map(|disk| virtax_cluster::apply::held_for_another(state, disk))
+    {
+        Some(refusal) => Err(crate::failure::refused(&refusal)),
+        None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod held_for_another_tests;
+
 /// A machine to be made from a point over a disk that is not the point's own
 /// for its block, refused as the request comes in
 /// ([`virtax_cluster::apply::point_disks_refused`]): below the rules that
@@ -943,3 +987,24 @@ fn own_disks(
 
 #[cfg(test)]
 mod own_disks_tests;
+
+/// A machine to be made from a point whose environment names a secret or a
+/// store that is gone, refused as the request comes in, as one that names
+/// it itself is ([`virtax_cluster::apply::point_secrets_refused`]): below
+/// the rules that judge it at the change too, apply makes such a machine as
+/// every build before did, so the refusal is this node's own.
+fn point_secrets(
+    state: &virtax_cluster::state::State,
+    start: Option<&virtax_machine::proto::Start>,
+) -> Result<(), Status> {
+    let Some(start::From::Point(from)) = start.and_then(|start| start.from.as_ref()) else {
+        return Ok(());
+    };
+    match virtax_cluster::apply::point_secrets_refused(state, &from.point) {
+        Some(refusal) => Err(crate::failure::of_refusal(refusal)),
+        None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod point_secrets_tests;
