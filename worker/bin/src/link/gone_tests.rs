@@ -85,6 +85,7 @@ fn a_point() -> crate::state::Point {
         },
         taken: None,
         kept_in_pool: false,
+        blocks: Vec::new(),
         segments: Vec::new(),
         disks: Vec::new(),
         ready: false,
