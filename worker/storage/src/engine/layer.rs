@@ -4878,16 +4878,33 @@ pub struct Followers {
 
 impl Followers {
     /// Adds every link in the layers' dirs under `root`.
+    /// The dirs are looked in from up to READERS threads at once: on a cold
+    /// cache each look is a read of the disk, and the disk answers many at
+    /// once faster than one after another. The table is the same in any
+    /// order, and a failure in any one fails the read.
     pub fn read(&self, root: &Path) -> Result<(), EngineError> {
+        const READERS: usize = 16;
         let started = Instant::now();
-        let mut dirs = 0usize;
-        let entries = fs::read_dir(root).map_err(|source| unread(root, source))?;
-        for entry in entries {
-            let entry = entry.map_err(|source| unread(root, source))?;
-            dirs += 1;
-            self.add_dir(&entry.path())?;
-        }
-        tracing::info!(dirs, took = ?started.elapsed(), "the links of the layers here to those they follow are read");
+        let dirs = fs::read_dir(root)
+            .map_err(|source| unread(root, source))?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<Result<Vec<PathBuf>, _>>()
+            .map_err(|source| unread(root, source))?;
+        let each = dirs.len().div_ceil(READERS).max(1);
+        std::thread::scope(|scope| {
+            let readers: Vec<_> = dirs
+                .chunks(each)
+                .map(|dirs| scope.spawn(move || dirs.iter().try_for_each(|dir| self.add_dir(dir))))
+                .collect();
+            readers.into_iter().try_for_each(|reader| {
+                reader.join().unwrap_or_else(|_| {
+                    Err(EngineError::Invalid(
+                        "a reader of the links of the layers here panicked".to_owned(),
+                    ))
+                })
+            })
+        })?;
+        tracing::info!(dirs = dirs.len(), took = ?started.elapsed(), "the links of the layers here to those they follow are read");
         Ok(())
     }
 
