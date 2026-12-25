@@ -317,6 +317,13 @@ impl Engine {
             });
         engine.clear_dropped();
         engine.put_back_held()?;
+        // Once every copy an open held aside is back: a follower among them
+        // keeps its link.
+        if let Err(error) = engine.shared.followers.read(&engine.shared.layers_root) {
+            tracing::error!(%error, "the storage server does not start: which layers here follow which could not be read");
+            let _ = engine.stop();
+            return Err(error);
+        }
         Engine::keep_room(&engine);
         engine.find_copies();
         Engine::keep_pins(&engine);
@@ -1249,7 +1256,8 @@ impl Engine {
         fs::rename(held, &dir).map_err(|source| EngineError::Io {
             what: format!("putting {} back", dir.display()),
             source,
-        })
+        })?;
+        self.shared.followers.add_dir(&dir)
     }
 
     /// Puts back, as this engine starts, every copy an open that a crash cut
@@ -2521,6 +2529,10 @@ impl Engine {
             return Ok(layer);
         }
         self.refuse_while_held(volume, name)?;
+        // The links to it, which an opening here forgets, are readable before
+        // anything of it is opened: one that cannot be read fails the open,
+        // with nothing changed, to be read again at the next.
+        self.shared.followers.followed_by(name)?;
         let identity = self.shared.identity.get();
         if identity.is_some_and(|identity| identity.is_behind(name)) {
             return Err(EngineError::Behind {
@@ -2631,7 +2643,7 @@ impl Engine {
         }
         // Opened live here, the layer is written again from now: a layer a
         // freeze of an older life of it made follows nothing any more.
-        self.shared.followers.forget(name);
+        self.shared.followers.forget(name)?;
         self.remember(&layer);
         self.start_pushing(&layer);
         Ok(layer)
@@ -2807,7 +2819,7 @@ impl Engine {
         let mut followed: Vec<LayerName> = Vec::new();
         let mut at = live.clone();
         loop {
-            let next = match self.shared.followers.followed_by(&at).as_slice() {
+            let next = match self.shared.followers.followed_by(&at)?.as_slice() {
                 [] => break,
                 [next] => next.clone(),
                 [first, second, ..] => {

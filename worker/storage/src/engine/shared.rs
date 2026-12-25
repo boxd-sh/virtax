@@ -59,7 +59,8 @@ pub struct Shared {
     /// each woken once as room comes back (see [`Shared::room_came_back`]).
     waiting_for_room: Mutex<Vec<std::sync::Weak<super::layer::Layer>>>,
     pub layers_root: PathBuf,
-    /// Which layers here follow which, read once at the start.
+    /// Which layers here follow which, read once at the start (see
+    /// [`super::Engine::new`]).
     pub followers: super::layer::Followers,
     pub memory_root: PathBuf,
     pub pools: Pools,
@@ -134,7 +135,7 @@ impl Shared {
             room_woken: (Mutex::new(()), std::sync::Condvar::new()),
             room_pause_wakes: AtomicU64::new(0),
             waiting_for_room: Mutex::new(Vec::new()),
-            followers: super::layer::Followers::read(&layers_root),
+            followers: super::layer::Followers::default(),
             layers_root,
             memory_root,
             segment: pools.segment,
