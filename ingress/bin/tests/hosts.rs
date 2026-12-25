@@ -405,6 +405,7 @@ async fn get(send: &mut SendRequest<Empty<Bytes>>, host: &str, path: &str) -> (S
         .header("x-forwarded-for", "192.0.2.7")
         .body(Empty::new())
         .unwrap();
+    send.ready().await.unwrap();
     let response = send.send_request(request).await.unwrap();
     let status = response.status();
     let body = response.into_body().collect().await.unwrap().to_bytes();
@@ -1039,3 +1040,9 @@ async fn the_handshake_ends_at_once_and_a_control_node_that_starts_late_is_waite
     assert!(body.starts_with("console\n/late\n"), "{body}");
     ingress.stop().await;
 }
+
+#[path = "hosts/names.rs"]
+mod names;
+
+#[path = "hosts/bench.rs"]
+mod bench;
