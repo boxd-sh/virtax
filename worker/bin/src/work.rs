@@ -10337,6 +10337,26 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 return Err(error);
             }
         };
+        // What the worker holds is known whole once the memory is frozen: a
+        // point's synced keep of it is begun now, beside the disks' freezes,
+        // ahead of the syncs the storage server makes once they are frozen,
+        // and the Taken waits for it below as before.
+        if let Some(entry) = lock(&self.held).0.get_mut(id) {
+            for (region, made) in entry.regions.iter_mut().zip(&frozen) {
+                region.under.clone_from(&made.under);
+                region.own = made.own.clone();
+                region.unsure = false;
+            }
+        }
+        let held_kept = match held_for {
+            HeldFor::Move(..) => None,
+            HeldFor::Point => {
+                let shared = Arc::clone(&self.shared);
+                Some(tokio::task::spawn_blocking(move || {
+                    shared.keep_held(durable::Keeping::Synced);
+                }))
+            }
+        };
         let now = self.parts.cluster.state();
         let tenth = self.parts.cluster.rules() >= 10;
         // Nothing but a point's own hold freezes the layer it names as a
@@ -10496,17 +10516,16 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 }
             }
         }
-        if let Some(entry) = lock(&self.held).0.get_mut(id) {
-            for (region, made) in entry.regions.iter_mut().zip(&frozen) {
-                region.under.clone_from(&made.under);
-                region.own = made.own.clone();
-                region.unsure = false;
+        match held_kept {
+            Some(kept) => {
+                if let Err(error) = kept.await
+                    && error.is_panic()
+                {
+                    std::panic::resume_unwind(error.into_panic());
+                }
             }
+            None => self.keep_held(durable::Keeping::InHeldStill),
         }
-        self.keep_held(match held_for {
-            HeldFor::Move(..) => durable::Keeping::InHeldStill,
-            HeldFor::Point => durable::Keeping::Synced,
-        });
         waited?;
         let taken = Taken {
             on: self.shared.node(),
