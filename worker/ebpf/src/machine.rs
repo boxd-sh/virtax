@@ -157,6 +157,16 @@ fn route(
         if !one_network {
             return Decision::Drop(Reason::OtherNetwork);
         }
+        // On a single node a machine's call to a neighbour's public port is
+        // handed across and comes back from its own address, the flow noted
+        // as one to answer through the ingress node: the same addresses and
+        // ports opened again directly are answered directly.
+        if maps::single_node_address().is_some()
+            && packet.opens()
+            && let Some(flow) = &flow
+        {
+            maps::opened_directly(&flow.of_the_caller());
+        }
         return deliver::to_net(
             frame,
             config,
