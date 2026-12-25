@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { connect, type Client } from "virtax";
-import { fake, type Fake, type Handlers } from "../src/testing/fake.js";
+import { fake, Failed, type Fake, type Handlers } from "../src/testing/fake.js";
 
 const open: Fake[] = [];
 const clients: Client[] = [];
@@ -16,6 +16,12 @@ const member = (membership: string) => ({ node: { worker: { name: "worker-1", at
 
 const never = () => new Promise(() => {});
 const endsAtOnce = async () => {};
+// The events of a control node that stops while it answers them: an event, then unavailable, never an end.
+const cutAfterOne = async (call: any) => {
+  call.write({ at: 1, time: { seconds: 10, nanos: 0 }, machine_called_off: { machine: "mch_m1", doing: "DOING_START", why: "a test" } });
+  await new Promise((later) => setTimeout(later, 50));
+  throw new Failed("unavailable", "the control node that answered is stopping: this was cut short, not ended; ask again");
+};
 
 async function serve(handlers: Handlers): Promise<Client> {
   open.push(await fake(handlers));
@@ -81,4 +87,27 @@ test("a disk waited for and given up is not answered as ready", async () => {
   const client = await serve({ "Disk.Ready": never });
   const ended = await outcome(client.waitForReady({ id: "dsk_d1", size: 1, ready: false, frozen: false }, { signal: AbortSignal.timeout(300) }));
   expect("rejected" in ended).toBe(true);
+});
+
+test("watch goes on when its events are cut by a control node that stops", async () => {
+  let now = placed("PHASE_RUNNING");
+  const client = await serve({ "Machine.Get": () => now, "Cluster.Events": cutAfterOne });
+  const changes = client.machine.watch("mch_m1", { signal: AbortSignal.timeout(5_000) })[Symbol.asyncIterator]();
+  expect((await changes.next()).value?.name).toBe("m");
+  setTimeout(() => (now = placed("PHASE_RUNNING", "renamed")), 300);
+  const next = await changes.next();
+  expect(next.done).toBe(false);
+  expect(next.value?.name).toBe("renamed");
+  await changes.return?.();
+});
+
+test("a drain waited on follows again when its events are cut by a control node that stops", async () => {
+  let membership = "MEMBERSHIP_DRAINING";
+  const client = await serve({
+    "Cluster.Drain": () => member("MEMBERSHIP_DRAINING"),
+    "Cluster.Node": () => ({ member: member(membership) }),
+    "Cluster.Events": cutAfterOne,
+  });
+  setTimeout(() => (membership = "MEMBERSHIP_DRAINED"), 400);
+  expect((await client.node.drain("worker-1", { signal: AbortSignal.timeout(10_000) })).membership).toBe("drained");
 });
