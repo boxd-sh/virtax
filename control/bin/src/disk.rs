@@ -274,3 +274,6 @@ fn in_use(state: &virtax_cluster::state::State, disk: &str) -> bool {
 
 #[cfg(test)]
 mod in_use_tests;
+
+#[cfg(test)]
+mod held_remove_tests;
