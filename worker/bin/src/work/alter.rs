@@ -763,6 +763,22 @@ pub(super) fn change_under_way(has: &Has, phase: Phase, record: &Machine) -> Opt
     Some(why)
 }
 
+/// A disk the vmm still holds that the record no longer has, in the words a
+/// hibernation waits with: the guest lets go of it, and writes out what it
+/// held for it, only when it runs. Even a paused machine's hibernation waits
+/// for it; none when there is no such disk.
+pub(super) fn disk_leaving(has: &Has, phase: Phase, record: &Machine) -> Option<String> {
+    if !said(has) {
+        return None;
+    }
+    let named = Named::record(record);
+    has.blocks
+        .iter()
+        .any(|disk| disk.name != *named.boot && !named.names_disk(disk))
+        .then(|| change_under_way(has, phase, record))
+        .flatten()
+}
+
 /// Why a capture of a machine whose vmm holds `has` is not taken now, when
 /// its point names `named` and the machine's record has `record`: its vmm
 /// holds a device the point does not name, which came after the point was

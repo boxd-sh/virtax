@@ -10126,9 +10126,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .get(point)
             .filter(|_| *kept == Kept::ForCallers && held_for == HeldFor::Point);
         // A paused machine's own hibernation is saved as its vmm holds it: a
-        // net or a disk given or taken while it was paused is made when it
-        // wakes, which is when a resume would have made it, the vmm carrying
-        // on a state kept with other devices than its machine has.
+        // net given or taken while it was paused, or a disk given, is made
+        // when it wakes, which is when a resume would have made it, the vmm
+        // carrying on a state kept with other devices than its machine has.
+        // A disk taken from it, paused or not, is waited for: only a guest
+        // that runs lets go of it and writes out what it held for it.
         let paused_hibernation = *kept == Kept::ForTheMachineAlone
             && held_for == HeldFor::Point
             && self
@@ -10139,7 +10141,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             Some(named) => alter::Named::point(named).and_then(|named| {
                 alter::capture_waits(&running.has, running.phase, &named, &found)
             }),
-            None if paused_hibernation => None,
+            None if paused_hibernation => alter::disk_leaving(&running.has, running.phase, &found),
             None => alter::change_under_way(&running.has, running.phase, &found),
         }) {
             return Err(anyhow::Error::new(ChangeUnderWay(why)));
@@ -10168,9 +10170,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             }
             // A paused machine's hibernation: the disks its record has that
             // its vmm holds as they are. One given while it was paused was
-            // never served here, and is given at the wake; one taken while
-            // it was paused is not this machine's any more, is not frozen
-            // for it, and is let go here for whoever has it next.
+            // never served here, and is given at the wake.
             (None, Some(running)) if paused_hibernation => found
                 .disks
                 .iter()

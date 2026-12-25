@@ -1583,12 +1583,13 @@ async fn a_paused_machine_given_a_disk_is_hibernated_as_held_and_given_it_at_its
     trial.end().await;
 }
 
-/// A paused machine whose disk is taken from it, then hibernated, is saved as
-/// its vmm holds it, with the disk, which is not frozen for it and is let go
-/// here for whoever has it next; woken, what stands in for the disk is taken
-/// away, and the disk is never opened for this machine again.
+/// A paused machine whose disk is taken from it, then hibernated: the
+/// hibernation waits, saying so, since only a guest that runs lets go of the
+/// disk and writes out what it held for it. The disk is not let go, nothing
+/// is saved; once the machine is resumed the disk leaves, and the
+/// hibernation goes through without it.
 #[tokio::test]
-async fn a_paused_machine_whose_disk_is_taken_is_hibernated_as_held_and_lets_it_go() {
+async fn a_paused_machine_whose_disk_is_taken_waits_to_hibernate_until_the_disk_has_left() {
     let name = "hibernated-as-held-disk-taken";
     let trial = running_named(name, None).await;
     data_plugged(&trial, name);
@@ -1601,79 +1602,60 @@ async fn a_paused_machine_whose_disk_is_taken_is_hibernated_as_held_and_lets_it_
         m.begin = Some(begin_mounting(name, &[]));
     });
     wanted_in(&trial, name, Phase::Hibernated).await;
-    want(&trial.local, phase_of(name, Phase::Hibernated)).await;
+    assert_eq!(
+        hibernation_waits(name).await,
+        "its hibernation waits: a change made while it was paused has not taken effect: resume it first"
+    );
     let data = format!("{name}.data");
     assert!(
-        trial.here.lock().unwrap().dropped.contains(&data),
-        "the disk taken while paused is let go here: {:?}",
-        trial.here.lock().unwrap().dropped
+        !trial.here.lock().unwrap().dropped.contains(&data),
+        "the disk is not let go while its guest may still hold it"
     );
-    // While it sleeps, the disk is given to another machine.
-    let other = "hibernated-as-held-other";
-    want(
-        &trial.local,
-        Want::Volume {
-            volume: format!("{other}.root").as_str().into(),
-            size: 64 * MIB,
-            over: Vec::new(),
-        },
-    )
-    .await;
-    want(
-        &trial.local,
-        Want::Create {
-            machine: other.into(),
-            shape: Shape {
-                cpus: 1,
-                memory: 64 * MIB,
-                boot: "root".into(),
-                nets: eth0("10.64.0.4"),
-            },
-            boot: Boot::Kernel {
-                kernel: "/kernel".into(),
-                command_line: String::new(),
-                assets: None,
-            },
-            disks: vec![
-                Disk {
-                    name: "root".into(),
-                    volume: format!("{other}.root").as_str().into(),
-                },
-                Disk {
-                    name: "data".into(),
-                    volume: data.as_str().into(),
-                },
-            ],
-            begin: None,
-        },
-    )
-    .await;
-    want(&trial.local, phase_of(other, Phase::Running)).await;
-    assert_eq!(
-        held_volume(&trial, other, "data").as_deref(),
-        Some(data.as_str())
+    assert!(
+        super::SAVED_DEVICES.lock().unwrap().get(name).is_none(),
+        "nothing is saved"
     );
-    let (blocks, _) = super::SAVED_DEVICES.lock().unwrap()[name].clone();
-    assert_eq!(blocks, ["root", "data"], "saved with the disk its vmm held");
     wanted_in(&trial, name, Phase::Running).await;
     want(&trial.local, phase_of(name, Phase::Running)).await;
-    let woken = until_did(&trial.processes, name, |did| {
+    until_did(&trial.processes, name, |did| {
         did.contains(&Did::Unplugged("data".into()))
     })
     .await;
+    wanted_in(&trial, name, Phase::Hibernated).await;
+    want(&trial.local, phase_of(name, Phase::Hibernated)).await;
+    let (blocks, _) = super::SAVED_DEVICES.lock().unwrap()[name].clone();
+    assert_eq!(blocks, ["root"], "saved once the disk has left");
+    trial.end().await;
+}
+
+/// A disk taken from a running machine that its guest has not let go of yet
+/// (a file open on it), the machine then paused and hibernated: the
+/// hibernation waits for the disk, as for any disk taken, and the disk is not
+/// let go mid-release.
+#[tokio::test]
+async fn a_disk_taken_before_a_pause_and_still_held_holds_the_paused_machine_s_hibernation() {
+    let name = "hibernated-as-held-disk-in-use";
+    let trial = running_named(name, None).await;
+    data_in_use_unplugged(&trial, name).await;
+    wanted_in(&trial, name, Phase::Paused).await;
+    want(&trial.local, phase_of(name, Phase::Paused)).await;
+    wanted_in(&trial, name, Phase::Hibernated).await;
+    assert_eq!(
+        hibernation_waits(name).await,
+        "its hibernation waits: a change made while it was paused has not taken effect: resume it first"
+    );
     assert!(
-        !woken.contains(&Did::Plugged("data".into())),
-        "the disk is never given to this machine again: {woken:?}"
+        !trial
+            .here
+            .lock()
+            .unwrap()
+            .dropped
+            .contains(&format!("{name}.data")),
+        "the disk is not let go mid-release"
     );
-    assert_eq!(
-        held_volume(&trial, name, "data"),
-        None,
-        "what stood in for it is gone"
-    );
-    assert_eq!(
-        held_volume(&trial, other, "data").as_deref(),
-        Some(data.as_str()),
-        "the other machine keeps the disk"
+    assert!(
+        super::SAVED_DEVICES.lock().unwrap().get(name).is_none(),
+        "nothing is saved"
     );
     trial.end().await;
 }
