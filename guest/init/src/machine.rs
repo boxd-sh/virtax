@@ -743,17 +743,20 @@ pub(crate) enum Durable {
 
 /// A file init has written whole under its staged name, beside where it
 /// goes: put in place by [`Staged::place`] or [`Staged::place_in`], or taken
-/// away when dropped unplaced. It holds its directory (by an `O_PATH`
-/// descriptor, which the files of a telling in one directory share, see
-/// [`Staged::share`]) until it is placed or taken away, wherever that
-/// directory goes meanwhile; its file only until [`Staged::let_go`].
+/// away when dropped unplaced. It holds its file only until
+/// [`Staged::let_go`], and its directory (by an `O_PATH` descriptor, which
+/// the files of a telling in one directory share, see [`Staged::share`])
+/// until it is placed or taken away, wherever that directory goes meanwhile;
+/// a directory past the most a telling holds is taken again by its way each
+/// time, and only while it is the same.
 pub(crate) struct Staged {
     pub wrote: crate::told::Wrote,
     pub name: Vec<u8>,
     /// The way to its directory from the root, as told.
     pub parent: Vec<u8>,
+    root: std::path::PathBuf,
     within: (u64, u64),
-    directory: std::sync::Arc<OwnedFd>,
+    directory: Option<std::sync::Arc<OwnedFd>>,
     staged: Vec<u8>,
     handle: Option<std::fs::File>,
     placed: bool,
@@ -768,15 +771,51 @@ impl Staged {
 
     /// Holds its directory by the one descriptor `directories` has of it,
     /// so that the files of a telling in one directory hold one between
-    /// them.
+    /// them; when `directories` holds `most` others already, it lets go of
+    /// it, and takes it again by its way.
     pub fn share(
         &mut self,
         directories: &mut std::collections::BTreeMap<(u64, u64), std::sync::Arc<OwnedFd>>,
+        most: usize,
     ) {
-        let shared = directories
-            .entry(self.within)
-            .or_insert_with(|| std::sync::Arc::clone(&self.directory));
-        self.directory = std::sync::Arc::clone(shared);
+        let held = self.directory.take();
+        self.directory = match (directories.get(&self.within), held) {
+            (Some(shared), _) => Some(std::sync::Arc::clone(shared)),
+            (None, Some(own)) if directories.len() < most => {
+                directories.insert(self.within, std::sync::Arc::clone(&own));
+                Some(own)
+            }
+            (None, _) => None,
+        };
+    }
+
+    /// Runs `with` in its directory: the one it holds, or the one at its way
+    /// while that is still the one it was written in.
+    fn in_directory<T>(&self, with: impl FnOnce(&OwnedFd) -> io::Result<T>) -> io::Result<T> {
+        if let Some(directory) = &self.directory {
+            return with(directory);
+        }
+        let top = nix::fcntl::open(
+            self.root.as_path(),
+            nix::fcntl::OFlag::O_PATH
+                | nix::fcntl::OFlag::O_DIRECTORY
+                | nix::fcntl::OFlag::O_CLOEXEC,
+            nix::sys::stat::Mode::empty(),
+        )?;
+        let directory = crate::way::existing(&top, &self.parent)?;
+        self.check_within(&directory)?;
+        with(&directory)
+    }
+
+    fn check_within(&self, directory: &OwnedFd) -> io::Result<()> {
+        let at = nix::sys::stat::fstat(directory)?;
+        match (at.st_dev, at.st_ino) == self.within {
+            true => Ok(()),
+            false => Err(io::Error::other(format!(
+                "/{} is no longer the directory a file was written in",
+                String::from_utf8_lossy(&self.parent)
+            ))),
+        }
     }
 
     /// Makes the file's own data last, never what other programs wrote on
@@ -784,33 +823,41 @@ impl Staged {
     /// let go: opened again under its staged name in its directory, only
     /// while it is the file written.
     pub fn sync_data_again(&self) -> io::Result<()> {
-        let opened = std::fs::File::from(nix::fcntl::openat(
-            self.directory.as_ref(),
-            self.staged.as_slice(),
-            nix::fcntl::OFlag::O_RDONLY
-                | nix::fcntl::OFlag::O_NOFOLLOW
-                | nix::fcntl::OFlag::O_NONBLOCK
-                | nix::fcntl::OFlag::O_CLOEXEC,
-            nix::sys::stat::Mode::empty(),
-        )?);
-        if nix::sys::stat::fstat(&opened)?.st_ino != self.wrote.inode {
-            return Err(io::Error::other(format!(
-                "the file staged for /{}/{} is no longer the one written",
-                String::from_utf8_lossy(&self.parent),
-                String::from_utf8_lossy(&self.name)
-            )));
-        }
-        opened.sync_data()
+        self.in_directory(|directory| {
+            let opened = std::fs::File::from(nix::fcntl::openat(
+                directory,
+                self.staged.as_slice(),
+                nix::fcntl::OFlag::O_RDONLY
+                    | nix::fcntl::OFlag::O_NOFOLLOW
+                    | nix::fcntl::OFlag::O_NONBLOCK
+                    | nix::fcntl::OFlag::O_CLOEXEC,
+                nix::sys::stat::Mode::empty(),
+            )?);
+            if nix::sys::stat::fstat(&opened)?.st_ino != self.wrote.inode {
+                return Err(io::Error::other(format!(
+                    "the file staged for /{}/{} is no longer the one written",
+                    String::from_utf8_lossy(&self.parent),
+                    String::from_utf8_lossy(&self.name)
+                )));
+            }
+            opened.sync_data()
+        })
     }
 
     /// Renames the file into place in the directory it was written in: what
     /// is at its name from now on. The rename is made to last only once its
     /// directory is synced.
     #[cfg(test)]
-    pub fn place(self) -> io::Result<(OwnedFd, Vec<u8>)> {
-        let directory = self.directory.try_clone()?;
+    pub fn place(mut self) -> io::Result<(OwnedFd, Vec<u8>)> {
+        let directory = self.in_directory(|directory| directory.try_clone())?;
         let name = self.name.clone();
-        self.place_in(&directory)?;
+        nix::fcntl::renameat(
+            &directory,
+            self.staged.as_slice(),
+            &directory,
+            name.as_slice(),
+        )?;
+        self.placed = true;
         Ok((directory, name))
     }
 
@@ -818,19 +865,9 @@ impl Staged {
     /// is still the one the file was written in: never elsewhere, and never
     /// in that one gone elsewhere. Refused, the staged copy is taken away.
     pub fn place_in(mut self, directory: &OwnedFd) -> io::Result<()> {
-        let at = nix::sys::stat::fstat(directory)?;
-        if (at.st_dev, at.st_ino) != self.within {
-            return Err(io::Error::other(format!(
-                "/{} is no longer the directory a file was written in",
-                String::from_utf8_lossy(&self.parent)
-            )));
-        }
-        nix::fcntl::renameat(
-            self.directory.as_ref(),
-            self.staged.as_slice(),
-            self.directory.as_ref(),
-            self.name.as_slice(),
-        )?;
+        self.check_within(directory)?;
+        let held = self.directory.as_deref().unwrap_or(directory);
+        nix::fcntl::renameat(held, self.staged.as_slice(), held, self.name.as_slice())?;
         self.placed = true;
         Ok(())
     }
@@ -839,11 +876,13 @@ impl Staged {
 impl Drop for Staged {
     fn drop(&mut self) {
         if !self.placed {
-            let _ = nix::unistd::unlinkat(
-                self.directory.as_ref(),
-                self.staged.as_slice(),
-                nix::unistd::UnlinkatFlags::NoRemoveDir,
-            );
+            let _ = self.in_directory(|directory| {
+                Ok(nix::unistd::unlinkat(
+                    directory,
+                    self.staged.as_slice(),
+                    nix::unistd::UnlinkatFlags::NoRemoveDir,
+                )?)
+            });
         }
     }
 }
@@ -926,8 +965,9 @@ fn stage_file_whole(
         wrote: crate::told::Wrote::default(),
         name: name.to_vec(),
         parent: parent.to_vec(),
+        root: root.to_path_buf(),
         within: (within.st_dev, within.st_ino),
-        directory: std::sync::Arc::new(directory),
+        directory: Some(std::sync::Arc::new(directory)),
         staged,
         handle: None,
         placed: false,
