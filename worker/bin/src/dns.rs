@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use hickory_proto::op::{Edns, Header, Message, MessageType, Metadata, OpCode, ResponseCode};
@@ -11,7 +11,7 @@ use hickory_proto::rr::{DNSClass, LowerName, Name, RData, Record, RecordType};
 use hickory_proto::serialize::binary::BinDecodable;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use virtax_cluster::proto as cluster;
 use virtax_machine::proto as model;
@@ -26,9 +26,17 @@ const UPSTREAM: Duration = Duration::from_secs(2);
 const PLAIN_UDP: u16 = 512;
 const MOST_UDP: u16 = 1232;
 const LARGEST: usize = 65_535;
-const TCP_IDLE: Duration = Duration::from_secs(10);
-const CONVERSATIONS: usize = 256;
-const FORWARDED: usize = 256;
+/// How long a TCP connection may wait for each question, its first among
+/// them: one that asks nothing in that while is closed.
+const TCP_IDLE: Duration = Duration::from_secs(3);
+/// The most TCP connections one machine holds open at the resolver: more are
+/// closed as they come, and take nothing from another machine's.
+const CONVERSATIONS: usize = 16;
+/// The most of one machine's questions by UDP waiting on a name server: more
+/// are dropped, as a name server too busy drops them, and take nothing from
+/// another machine's. Each waits on a socket of its own, on a port of the
+/// host's: 1,000 machines at this bound take 16,000 of its 28,232.
+const FORWARDED: usize = 16;
 const BIND_AGAIN: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +48,8 @@ enum Transport {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Directory {
     networks: HashMap<(Scope, Ipv4Addr), String>,
+    /// The machine of each net, by the scope and the address it asks from.
+    machines: HashMap<(Scope, Ipv4Addr), Arc<str>>,
     names: HashMap<String, HashMap<LowerName, Vec<Ipv4Addr>>>,
     shut: HashSet<(Scope, Ipv4Addr)>,
     /// The routed networks with a net of a machine on this worker: those
@@ -114,6 +124,9 @@ impl Directory {
                 directory
                     .networks
                     .insert((scope, address), net.network.clone());
+                directory
+                    .machines
+                    .insert((scope, address), Arc::from(machine.id.as_str()));
                 if lets_nothing_out(net) {
                     directory.shut.insert((scope, address));
                 }
@@ -322,11 +335,19 @@ async fn over_udp(question: &[u8], id: &[u8], server: SocketAddr) -> io::Result<
     let socket = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)).await?;
     socket.connect(server).await?;
     socket.send(question).await?;
-    let mut answer = vec![0; LARGEST];
+    // The room for an answer is taken only once one is there: a question
+    // waiting holds none of it.
     loop {
-        let length = socket.recv(&mut answer).await?;
+        socket.readable().await?;
+        let mut answer = vec![0; LARGEST];
+        let length = match socket.try_recv(&mut answer) {
+            Ok(length) => length,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(error) => return Err(error),
+        };
         if answer.get(..length.min(2)) == Some(id) {
             answer.truncate(length);
+            answer.shrink_to_fit();
             return Ok(answer);
         }
     }
@@ -350,6 +371,96 @@ async fn over_tcp(question: &[u8], id: &[u8], server: SocketAddr) -> io::Result<
 
 type Current = watch::Receiver<Arc<Directory>>;
 
+/// Who asks: the machine of the net at an address, or the address itself
+/// where no machine's net has it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Asker {
+    Machine(Arc<str>),
+    Address(Scope, Ipv4Addr),
+}
+
+impl Directory {
+    fn asker(&self, scope: Scope, from: Ipv4Addr) -> Asker {
+        match self.machines.get(&(scope, from)) {
+            Some(machine) => Asker::Machine(Arc::clone(machine)),
+            None => Asker::Address(scope, from),
+        }
+    }
+}
+
+/// What each asker holds of one kind at the resolver, at most `most` each,
+/// whatever its scope and its nets: what one holds takes nothing from
+/// another's.
+#[derive(Debug)]
+struct Held {
+    most: usize,
+    by: Mutex<HashMap<Asker, usize>>,
+}
+
+/// One of an asker's places, given back when dropped.
+struct Place {
+    held: Arc<Held>,
+    asker: Asker,
+}
+
+impl Held {
+    fn new(most: usize) -> Arc<Self> {
+        Arc::new(Self {
+            most,
+            by: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// A place for `asker`, or none when it holds its most.
+    fn take(self: &Arc<Self>, asker: Asker) -> Option<Place> {
+        let mut by = self.by.lock().unwrap_or_else(PoisonError::into_inner);
+        let holds = by.entry(asker.clone()).or_default();
+        if *holds >= self.most {
+            return None;
+        }
+        *holds += 1;
+        Some(Place {
+            held: Arc::clone(self),
+            asker,
+        })
+    }
+
+    #[cfg(test)]
+    fn of(&self, asker: &Asker) -> usize {
+        let by = self.by.lock().unwrap_or_else(PoisonError::into_inner);
+        by.get(asker).copied().unwrap_or_default()
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut by = self.held.by.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(holds) = by.get_mut(&self.asker) {
+            *holds -= 1;
+            if *holds == 0 {
+                by.remove(&self.asker);
+            }
+        }
+    }
+}
+
+/// The bounds of every machine at the resolver, one for each kind, kept
+/// across every scope a worker answers in.
+#[derive(Debug, Clone)]
+struct Bounds {
+    conversations: Arc<Held>,
+    forwarded: Arc<Held>,
+}
+
+impl Bounds {
+    fn new() -> Self {
+        Self {
+            conversations: Held::new(CONVERSATIONS),
+            forwarded: Held::new(FORWARDED),
+        }
+    }
+}
+
 /// Answers names at `gateway`: the cluster's own nets' questions on the
 /// worker's own device `device`, or by any device on a worker whose host has
 /// no endpoint, as before there were routed networks, and each routed
@@ -371,6 +482,7 @@ pub async fn serve<C: Cluster>(
     let current = follow(cluster, stop.clone());
     tracing::info!(%at, device = device.as_deref().unwrap_or("any"), ?upstream, "answering names for the machines");
     let upstream: Arc<[SocketAddr]> = upstream.into();
+    let bounds = Bounds::new();
     tokio::join!(
         answer(
             Scope::Cluster,
@@ -378,9 +490,10 @@ pub async fn serve<C: Cluster>(
             tcp,
             current.clone(),
             upstream.clone(),
+            bounds.clone(),
             stop.clone()
         ),
-        scopes(at, current, upstream, stop),
+        scopes(at, current, upstream, bounds, stop),
     );
 }
 
@@ -392,6 +505,7 @@ async fn scopes(
     at: SocketAddr,
     mut current: Current,
     upstream: Arc<[SocketAddr]>,
+    bounds: Bounds,
     stop: CancellationToken,
 ) {
     // By routed network, the device the sockets are bound to and what ends
@@ -431,6 +545,7 @@ async fn scopes(
                         tcp,
                         current.clone(),
                         upstream.clone(),
+                        bounds.clone(),
                         serves.clone(),
                     ));
                     tracing::info!(%vni, %device, "answering names of a routed network with a net here");
@@ -455,6 +570,7 @@ async fn answer(
     tcp: TcpListener,
     current: Current,
     upstream: Arc<[SocketAddr]>,
+    bounds: Bounds,
     stop: CancellationToken,
 ) {
     tokio::join!(
@@ -463,9 +579,10 @@ async fn answer(
             Arc::new(udp),
             current.clone(),
             upstream.clone(),
+            Arc::clone(&bounds.forwarded),
             stop.clone()
         ),
-        streams(scope, tcp, current, upstream, stop),
+        streams(scope, tcp, current, upstream, bounds.conversations, stop),
     );
 }
 
@@ -584,9 +701,9 @@ async fn datagrams(
     socket: Arc<UdpSocket>,
     current: Current,
     upstream: Arc<[SocketAddr]>,
+    forwarded: Arc<Held>,
     stop: CancellationToken,
 ) {
-    let room = Arc::new(Semaphore::new(FORWARDED));
     let mut buffer = vec![0; LARGEST];
     loop {
         let received = tokio::select! {
@@ -615,8 +732,9 @@ async fn datagrams(
             Reply::Answer(reply) => send(&socket, &reply, from).await,
             Reply::Silence => {}
             Reply::Forward => {
-                let Ok(place) = room.clone().try_acquire_owned() else {
-                    tracing::debug!(%from, "too many questions for names waiting; dropping one");
+                let asker = current.borrow().asker(scope, *asker.ip());
+                let Some(place) = forwarded.take(asker) else {
+                    tracing::debug!(%from, "a machine has its most questions for names waiting; dropping one");
                     continue;
                 };
                 let (socket, upstream, question) =
@@ -643,9 +761,9 @@ async fn streams(
     listener: TcpListener,
     current: Current,
     upstream: Arc<[SocketAddr]>,
+    conversations: Arc<Held>,
     stop: CancellationToken,
 ) {
-    let room = Arc::new(Semaphore::new(CONVERSATIONS));
     loop {
         let accepted = tokio::select! {
             () = stop.cancelled() => return,
@@ -661,8 +779,8 @@ async fn streams(
         let SocketAddr::V4(asker) = from else {
             continue;
         };
-        let Ok(place) = room.clone().try_acquire_owned() else {
-            tracing::debug!(%from, "too many connections for names; closing a new one");
+        let Some(place) = conversations.take(current.borrow().asker(scope, *asker.ip())) else {
+            tracing::debug!(%from, "a machine has its most connections for names open; closing a new one");
             continue;
         };
         let (current, upstream, stop) = (current.clone(), upstream.clone(), stop.clone());
@@ -1180,6 +1298,7 @@ mod tests {
             socket,
             current,
             Arc::from([upstream]),
+            Held::new(FORWARDED),
             stop.clone(),
         ));
         let machine = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1357,6 +1476,7 @@ mod tests {
             socket,
             current,
             Arc::from([upstream]),
+            Held::new(FORWARDED),
             stop.clone(),
         ));
         let machine = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1382,6 +1502,313 @@ mod tests {
         assert_eq!(buffer[..length], upstream_answer(&elsewhere));
         stop.cancel();
         answering.await.unwrap();
+        serving.abort();
+    }
+
+    /// The resolver at two loopback ports, as a worker serves it, for these
+    /// tests: its UDP and TCP addresses, what stops it, and what keeps its
+    /// directory.
+    async fn served(
+        directory: Directory,
+        upstream: Vec<SocketAddr>,
+    ) -> (
+        SocketAddr,
+        SocketAddr,
+        CancellationToken,
+        watch::Sender<Arc<Directory>>,
+    ) {
+        let (udp, tcp, stop, keep, _) = served_with_bounds(directory, upstream).await;
+        (udp, tcp, stop, keep)
+    }
+
+    /// The same, and the bounds it keeps.
+    async fn served_with_bounds(
+        directory: Directory,
+        upstream: Vec<SocketAddr>,
+    ) -> (
+        SocketAddr,
+        SocketAddr,
+        CancellationToken,
+        watch::Sender<Arc<Directory>>,
+        Bounds,
+    ) {
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = (udp.local_addr().unwrap(), tcp.local_addr().unwrap());
+        let (keep, current) = watch::channel(Arc::new(directory));
+        let stop = CancellationToken::new();
+        let bounds = Bounds::new();
+        tokio::spawn(answer(
+            Scope::Cluster,
+            udp,
+            tcp,
+            current,
+            upstream.into(),
+            bounds.clone(),
+            stop.clone(),
+        ));
+        (at.0, at.1, stop, keep, bounds)
+    }
+
+    /// A holder and a bystander of another network: X at 127.0.0.2 on net_a,
+    /// Y at 127.0.0.3 on net_b, known as db.tenantb.
+    const HOLDER: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
+    const BYSTANDER: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 3);
+
+    fn holder_and_bystander() -> Directory {
+        Directory::new(
+            &crate::machines_held::with(
+                cluster::State::default(),
+                vec![
+                    machine("mch_x", model::Phase::Running, "net_a", "127.0.0.2", &[]),
+                    machine(
+                        "mch_y",
+                        model::Phase::Running,
+                        "net_b",
+                        "127.0.0.3",
+                        &["db.tenantb"],
+                    ),
+                ],
+            ),
+            "worker-0",
+        )
+    }
+
+    /// A TCP connection to `at` from `from`.
+    async fn connected(from: Ipv4Addr, at: SocketAddr) -> TcpStream {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind(SocketAddr::from((from, 0))).unwrap();
+        socket.connect(at).await.unwrap()
+    }
+
+    /// The answer to `asked` over `stream`, or nothing within two seconds:
+    /// the connection closed, cut or silent.
+    async fn asked_over(stream: &mut TcpStream, asked: &str) -> Option<Message> {
+        let question = question(asked, RecordType::A);
+        let mut framed = u16::try_from(question.len())
+            .unwrap()
+            .to_be_bytes()
+            .to_vec();
+        framed.extend_from_slice(&question);
+        let answer = async {
+            stream.write_all(&framed).await.ok()?;
+            let length = stream.read_u16().await.ok()?;
+            let mut answer = vec![0; usize::from(length)];
+            stream.read_exact(&mut answer).await.ok()?;
+            Message::from_vec(&answer).ok()
+        };
+        tokio::time::timeout(Duration::from_secs(2), answer)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// The most TCP connections the resolver held open for all its askers
+    /// together before each machine had a bound of its own.
+    const SHARED_BEFORE: usize = 256;
+
+    #[tokio::test]
+    async fn one_machine_s_idle_connections_take_nothing_from_another_machine_s_questions_by_tcp() {
+        let (_, tcp, stop, _keep) = served(holder_and_bystander(), Vec::new()).await;
+        let mut held = Vec::new();
+        for _ in 0..SHARED_BEFORE {
+            held.push(connected(HOLDER, tcp).await);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        for round in 0..3 {
+            let mut stream = connected(BYSTANDER, tcp).await;
+            let reply = asked_over(&mut stream, "db.tenantb.").await;
+            let reply = reply.unwrap_or_else(|| {
+                panic!("round {round}: the bystander's question by TCP is unanswered")
+            });
+            assert_eq!(addresses(&reply), vec!["127.0.0.3"], "round {round}");
+        }
+        drop(held);
+        stop.cancel();
+    }
+
+    /// A name server that answers only questions for fast.example. and
+    /// keeps every other waiting for good.
+    async fn slow_upstream() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let at = socket.local_addr().unwrap();
+        let serving = tokio::spawn(async move {
+            let mut buffer = vec![0; LARGEST];
+            loop {
+                let (length, from) = socket.recv_from(&mut buffer).await.unwrap();
+                let asked = Message::from_vec(&buffer[..length]).unwrap();
+                if asked.queries.first().map(|query| query.name().to_ascii())
+                    == Some(String::from("fast.example."))
+                {
+                    socket
+                        .send_to(&upstream_answer(&buffer[..length]), from)
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+        (at, serving)
+    }
+
+    #[tokio::test]
+    async fn one_machine_s_questions_waiting_upstream_take_nothing_from_another_machine_s_by_udp() {
+        let (upstream, serving) = slow_upstream().await;
+        let (udp, _, stop, _keep) = served(holder_and_bystander(), vec![upstream]).await;
+        let holder = UdpSocket::bind(SocketAddr::from((HOLDER, 0)))
+            .await
+            .unwrap();
+        for n in 0..SHARED_BEFORE {
+            let mut asked = question(&format!("slow{n}.example."), RecordType::A);
+            asked[..2].copy_from_slice(&u16::try_from(n).unwrap().to_be_bytes());
+            holder.send_to(&asked, udp).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let bystander = UdpSocket::bind(SocketAddr::from((BYSTANDER, 0)))
+            .await
+            .unwrap();
+        let asked = question("fast.example.", RecordType::A);
+        bystander.send_to(&asked, udp).await.unwrap();
+        let mut buffer = vec![0; LARGEST];
+        let answer =
+            tokio::time::timeout(Duration::from_secs(1), bystander.recv(&mut buffer)).await;
+        let length = answer
+            .expect("the bystander's question by UDP is answered while the holder's wait upstream")
+            .unwrap();
+        assert_eq!(buffer[..length], upstream_answer(&asked));
+        stop.cancel();
+        serving.abort();
+    }
+
+    /// Whether the resolver closed `stream` within two seconds, asking nothing.
+    async fn closed(stream: &mut TcpStream) -> bool {
+        let mut byte = [0];
+        matches!(
+            tokio::time::timeout(Duration::from_secs(2), stream.read(&mut byte)).await,
+            Ok(Ok(0) | Err(_))
+        )
+    }
+
+    /// A machine of two nets in the cluster's scope, at 127.0.0.2 and
+    /// 127.0.0.4, and the bystander.
+    fn holder_of_two_nets_and_bystander() -> Directory {
+        let mut holder = machine("mch_x", model::Phase::Running, "net_a", "127.0.0.2", &[]);
+        let mut second = machine("mch_x", model::Phase::Running, "net_c", "127.0.0.4", &[]);
+        if let (Some(shape), Some(other)) = (holder.shape.as_mut(), second.shape.take()) {
+            shape.devices.extend(other.devices);
+        }
+        Directory::new(
+            &crate::machines_held::with(
+                cluster::State::default(),
+                vec![
+                    holder,
+                    machine(
+                        "mch_y",
+                        model::Phase::Running,
+                        "net_b",
+                        "127.0.0.3",
+                        &["db.tenantb"],
+                    ),
+                ],
+            ),
+            "worker-0",
+        )
+    }
+
+    #[tokio::test]
+    async fn a_machine_holds_its_most_connections_by_all_its_nets_and_gets_them_back_as_they_close()
+    {
+        const SECOND_NET: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 4);
+        let (_, tcp, stop, _keep, bounds) =
+            served_with_bounds(holder_of_two_nets_and_bystander(), Vec::new()).await;
+        let mut held = Vec::new();
+        for n in 0..CONVERSATIONS {
+            let from = if n % 2 == 0 { HOLDER } else { SECOND_NET };
+            held.push(connected(from, tcp).await);
+        }
+        let holder = Asker::Machine(Arc::from("mch_x"));
+        for _ in 0..50 {
+            if bounds.conversations.of(&holder) == CONVERSATIONS {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(bounds.conversations.of(&holder), CONVERSATIONS);
+        for from in [HOLDER, SECOND_NET] {
+            let mut more = connected(from, tcp).await;
+            assert!(closed(&mut more).await, "one more from {from} is closed");
+        }
+        let reply = asked_over(&mut held[0], "db.tenantb.").await;
+        assert!(
+            reply.is_some_and(|reply| addresses(&reply).is_empty()),
+            "its own are answered"
+        );
+        let mut bystander = connected(BYSTANDER, tcp).await;
+        let reply = asked_over(&mut bystander, "db.tenantb.")
+            .await
+            .expect("answered");
+        assert_eq!(addresses(&reply), vec!["127.0.0.3"]);
+        drop(held);
+        for _ in 0..100 {
+            if bounds.conversations.of(&holder) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            bounds.conversations.of(&holder),
+            0,
+            "given back as they close"
+        );
+        let mut again = connected(HOLDER, tcp).await;
+        assert!(
+            asked_over(&mut again, "db.tenantb.").await.is_some(),
+            "and taken again"
+        );
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_asks_nothing_is_closed_after_a_short_while() {
+        let (_, tcp, stop, _keep) = served(holder_and_bystander(), Vec::new()).await;
+        let mut idle = connected(HOLDER, tcp).await;
+        tokio::time::sleep(TCP_IDLE - Duration::from_millis(500)).await;
+        let mut kept = connected(HOLDER, tcp).await;
+        assert!(asked_over(&mut kept, "db.tenantb.").await.is_some());
+        assert!(
+            closed(&mut idle).await,
+            "closed once TCP_IDLE has passed with no question"
+        );
+        let began = tokio::time::Instant::now();
+        while began.elapsed() < TCP_IDLE * 2 {
+            assert!(
+                asked_over(&mut kept, "db.tenantb.").await.is_some(),
+                "a connection that asks is kept: the while begins again at each answer"
+            );
+            tokio::time::sleep(TCP_IDLE / 2).await;
+        }
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_machine_has_at_most_its_own_questions_waiting_upstream() {
+        let (upstream, serving) = slow_upstream().await;
+        let (udp, _, stop, _keep, bounds) =
+            served_with_bounds(holder_and_bystander(), vec![upstream]).await;
+        let holder = UdpSocket::bind(SocketAddr::from((HOLDER, 0)))
+            .await
+            .unwrap();
+        for n in 0..FORWARDED + 5 {
+            let mut asked = question(&format!("slow{n}.example."), RecordType::A);
+            asked[..2].copy_from_slice(&u16::try_from(n).unwrap().to_be_bytes());
+            holder.send_to(&asked, udp).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            bounds.forwarded.of(&Asker::Machine(Arc::from("mch_x"))),
+            FORWARDED
+        );
+        assert_eq!(bounds.forwarded.of(&Asker::Machine(Arc::from("mch_y"))), 0);
+        stop.cancel();
         serving.abort();
     }
 }
