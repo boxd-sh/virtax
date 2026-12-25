@@ -780,3 +780,71 @@ fn a_disk_two_layers_here_say_they_follow_is_refused_naming_both() {
     );
     let _ = again.stop();
 }
+
+/// A freeze the cluster never hears of, and the program ended between its
+/// link's making and its write, inside the hold: the new layer's `follows`
+/// is empty, and it holds no write. It reads as no link, and the disk opens
+/// with every flushed write, on the disk had again and on another worker.
+#[test]
+fn a_disk_whose_link_was_left_empty_opens_with_every_flushed_write() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let deaf = Arc::new(AtomicBool::new(false));
+    let first = deaf_server(&place, place.base() as Arc<dyn PoolIo>, &deaf);
+    let disk = first.warm(&volume).expect("warm");
+    let mut model = Model::new(SIZE);
+    scribble(&mut model, &disk, 91, 50);
+    disk.flush().expect("a flush");
+    deaf.store(true, Ordering::SeqCst);
+    first
+        .freeze(&volume, LayerName::from("v-1"))
+        .expect("a freeze the cluster does not hear of");
+    drop(disk);
+    let _ = first.stop();
+    drop(first);
+    let link = place
+        .dir
+        .path()
+        .join("worker-0")
+        .join("layers")
+        .join("v-1")
+        .join("follows");
+    std::fs::write(&link, "").expect("the link left empty");
+    let again = place.worker("worker-0");
+    let disk = again
+        .warm(&volume)
+        .expect("the disk is had again after its storage server started again");
+    model.check(&disk);
+    drop(disk);
+    again.drop_volume(&volume).expect("the disk is let go");
+    let _ = again.stop();
+    let named = place
+        .record
+        .told()
+        .into_iter()
+        .filter_map(|told| match told {
+            Told::Frozen { volume, live, top } if volume == VolumeName::from("v") => {
+                Some((live, top))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    // As the record would have it: v-0 frozen under the layer the restart
+    // told frozen again.
+    let (live, _) = named
+        .iter()
+        .find(|(_, top)| top.as_ref().is_some_and(|top| top.as_str() == "v-0"))
+        .cloned()
+        .expect("v-0 told frozen again");
+    let_go_in_the_record(&place, &["v-0"], live.as_str(), "worker-2");
+    let elsewhere = place.worker("worker-2");
+    let disk = elsewhere
+        .warm(&volume)
+        .expect("the disk opens on another worker");
+    model.check(&disk);
+    drop(disk);
+    let _ = elsewhere.stop();
+}

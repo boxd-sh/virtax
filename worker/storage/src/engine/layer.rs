@@ -4760,12 +4760,15 @@ pub const FROZEN: &str = "frozen";
 pub const FOLLOWS: &str = "follows";
 
 /// Records in new live layer `next`'s dir that it follows `frozen`: written
-/// on the freeze's hold, not synced there (see [`Layer::make_follows_safe`]).
+/// in place on the freeze's hold, not synced there (see
+/// [`Layer::make_follows_safe`]). A link torn or left empty (the program
+/// ended between the file's making and its write, before the layer took any
+/// write) reads as no link: the layer it would name holds nothing.
 pub fn follows(next: &Layer, frozen: &LayerName) -> std::io::Result<()> {
-    let dir = next.store.dir();
-    let temporary = dir.join(format!("{FOLLOWS}.new"));
-    fs::write(&temporary, format!("{frozen}\n{}\n", next.name))?;
-    fs::rename(&temporary, dir.join(FOLLOWS))?;
+    fs::write(
+        next.store.dir().join(FOLLOWS),
+        format!("{frozen}\n{}\n", next.name),
+    )?;
     next.follows_unsafe
         .store(true, std::sync::atomic::Ordering::Release);
     Ok(())
