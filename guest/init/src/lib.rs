@@ -1,3 +1,9 @@
+/// What this library was built from (a digest of the guest's crates'
+/// sources, see build.rs), kept in it for init's tests to know it by;
+/// nothing reads it at run time.
+#[used]
+static BUILT: &str = include_str!(concat!(env!("OUT_DIR"), "/built"));
+
 #[allow(dead_code)]
 mod abi;
 mod afresh;
