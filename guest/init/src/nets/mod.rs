@@ -548,6 +548,12 @@ impl Known {
             let before = before
                 .get_or_insert_with(|| found.iter().map(|interface| interface.index).collect());
             let late = started.elapsed() >= self.patience;
+            // Before every look, the one that takes a card by order once the
+            // patience is over among them: a newer telling says the whole
+            // truth, and this one sets nothing more.
+            if newer() {
+                return Err(Unset::Superseded);
+            }
             match choose(&self.interfaces, &wanted, &found, late, before) {
                 Ok(chosen) => break (found, chosen),
                 Err(Unset::NoInterface(_)) if newer() => return Err(Unset::Superseded),
@@ -1801,6 +1807,43 @@ mod tests {
         assert!(
             passes_inside_a_namespace_of_its_own(
                 "nets::tests::inside_an_older_telling_gives_up_as_a_newer_one_comes_and_sets_nothing"
+            ),
+            "the test failed inside a namespace of its own"
+        );
+    }
+
+    /// The last look, once the patience is over, takes a card by order: a
+    /// newer telling that came by then makes the older one give up before
+    /// that look, not set its address on the newer net's card.
+    #[test]
+    #[ignore = "run inside a net namespace of its own by a_newer_telling_by_the_last_look_takes_no_card_by_order_in_a_namespace_of_its_own"]
+    fn inside_a_newer_telling_by_the_last_look_takes_no_card_by_order() {
+        let patience = Duration::from_millis(500);
+        let mut older = the_machine_s_nets(patience);
+        let since = std::time::Instant::now();
+        let coming = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(100));
+            tap("vxa", "10.64.0.2");
+            ip("link set vxa up");
+        });
+        // The newer telling comes just as the patience runs out.
+        let done = older.set_unless(&[net("eth0", "10.64.1.2", &[])], &|| {
+            since.elapsed() >= patience
+        });
+        coming.join().unwrap();
+        assert!(matches!(done, Err(Unset::Superseded)), "{done:?}");
+        assert!(
+            !addresses_of("vxa").contains("10.64.1.2"),
+            "{}",
+            addresses_of("vxa")
+        );
+    }
+
+    #[test]
+    fn a_newer_telling_by_the_last_look_takes_no_card_by_order_in_a_namespace_of_its_own() {
+        assert!(
+            passes_inside_a_namespace_of_its_own(
+                "nets::tests::inside_a_newer_telling_by_the_last_look_takes_no_card_by_order"
             ),
             "the test failed inside a namespace of its own"
         );

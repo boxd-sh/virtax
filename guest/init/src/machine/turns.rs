@@ -132,6 +132,49 @@ async fn ends_a_wait(machine: &Arc<Machine>, word: &str) {
     );
 }
 
+/// A machine going off because its command ended ends a begin's wait for a
+/// net's device: the power-off is not held for the device's patience.
+async fn going_off_ends_a_wait() {
+    let machine = Machine::booted(Handoff {
+        begun: Some(BeginRequest {
+            machine: "mch_turns".into(),
+            run: Some(virtax_init_proto::init::Run {
+                command: vec!["/bin/true".into()],
+                user: Some("virtax-test-no-such-user".into()),
+                when_it_ends: WhenItEnds::Stop.into(),
+                ..virtax_init_proto::init::Run::default()
+            }),
+            ..BeginRequest::default()
+        }),
+        ..Handoff::default()
+    });
+    let seen: Seen = Arc::default();
+    let older = tokio::spawn({
+        let machine = Arc::clone(&machine);
+        let work = waits_for_a_device(Arc::clone(&seen));
+        async move { machine.in_turn(work).await }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    machine.run().await;
+    tokio::time::timeout(WAITS * 2, async {
+        while !machine.state().stopping {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the machine goes off");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        ["the older gave up"],
+        "going off ended the begin's wait, not its patience"
+    );
+    let answer = older.await.expect("the begin's caller");
+    assert_eq!(
+        answer.map_err(|status| status.code()),
+        Err(tonic::Code::Aborted)
+    );
+}
+
 #[test]
 fn a_begin_given_up_mid_wait_ends_before_a_newer_one_and_a_stop_or_a_hand_off_ends_its_wait() {
     assert!(
@@ -149,6 +192,7 @@ async fn inside_turns() {
     ordered(&Machine::booted(Handoff::default())).await;
     ends_a_wait(&Machine::booted(Handoff::default()), "stop").await;
     ends_a_wait(&Machine::booted(Handoff::default()), "hand-off").await;
+    going_off_ends_a_wait().await;
 }
 
 fn changed() -> Changed {

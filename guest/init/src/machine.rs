@@ -1454,6 +1454,10 @@ impl Machine {
                     }
                     self.hold(number).await;
                 }
+                // Going off is a newer word: a begin left waiting for a
+                // net's device gives up, and does not hold the power-off for
+                // its patience.
+                self.newer_word();
                 let _serial = self.serial.lock().await;
                 if off_already() {
                     return;
