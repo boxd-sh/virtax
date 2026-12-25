@@ -252,6 +252,7 @@ async fn each_regions_pages_stand_in_place_of_its_own_round_0_layer_on_a_machine
                         tops: std::collections::BTreeMap::new(),
                     }),
                     kept_in_pool: true,
+                    blocks: Vec::new(),
                     segments: Vec::new(),
                     disks: Vec::new(),
                     ready: true,

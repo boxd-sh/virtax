@@ -8916,6 +8916,7 @@ fn a_point_ready_before_it_is_taken_holds_up_no_freeze_and_no_move() {
         },
         taken: None,
         kept_in_pool: ready,
+        blocks: Vec::new(),
         segments: Vec::new(),
         disks: vec![Disk {
             name: "root".into(),
