@@ -11,6 +11,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
 use http_body::Frame;
@@ -65,7 +66,7 @@ where
                     }
                 }
                 Err(status) => {
-                    let _ = fail.send(status);
+                    let _ = fail.send(answered(status));
                     let _ = send.send(Passed::Failed).await;
                     send.closed().await;
                     return;
@@ -74,6 +75,16 @@ where
         }
     });
     Failed(failed)
+}
+
+/// What an operation whose stream failed answers: a caller that cancelled
+/// its own stream left it, which is no failure of the operation (CANCELLED);
+/// any other way a stream fails is answered as it failed.
+fn answered(status: Status) -> Status {
+    match std::error::Error::source(&status).is_some_and(|source| source.is::<CallerCancelled>()) {
+        true => Status::cancelled("the caller cancelled its stream before its end"),
+        false => status,
+    }
 }
 
 /// The answers of a call whose request was passed on: they come as they
@@ -183,6 +194,26 @@ where
 
 struct Uncancelled(tonic::body::Body);
 
+/// What the ABORTED a caller's cancel is read as carries, so that the
+/// operation it fails answers CANCELLED (`answered`) while the body below it
+/// still fails, never ends.
+#[derive(Debug)]
+struct CallerCancelled;
+
+impl std::fmt::Display for CallerCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the caller cancelled its stream")
+    }
+}
+
+impl std::error::Error for CallerCancelled {}
+
+fn caller_cancelled() -> Status {
+    let mut status = Status::aborted("the caller cancelled its stream before its end");
+    status.set_source(Arc::new(CallerCancelled));
+    status
+}
+
 impl http_body::Body for Uncancelled {
     type Data = Bytes;
     type Error = Status;
@@ -192,9 +223,9 @@ impl http_body::Body for Uncancelled {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Status>>> {
         Poll::Ready(match ready!(Pin::new(&mut self.0).poll_frame(cx)) {
-            Some(Err(status)) if status.code() == tonic::Code::Cancelled => Some(Err(
-                Status::aborted("the caller cancelled its stream before its end"),
-            )),
+            Some(Err(status)) if status.code() == tonic::Code::Cancelled => {
+                Some(Err(caller_cancelled()))
+            }
             other => other,
         })
     }
@@ -205,5 +236,32 @@ impl http_body::Body for Uncancelled {
 
     fn size_hint(&self) -> http_body::SizeHint {
         self.0.size_hint()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// What a copy of this file says beyond its header and its tests.
+    fn body(file: &str) -> &str {
+        let start = file
+            .lines()
+            .take_while(|line| line.starts_with("//!") || line.is_empty())
+            .map(|line| line.len() + 1)
+            .sum::<usize>();
+        let end = file.find("\n#[cfg(test)]").unwrap_or(file.len());
+        file[start..end].trim_end()
+    }
+
+    /// The guest cannot use this crate, so init keeps a copy of this file:
+    /// the two say the same, header and tests left out.
+    #[test]
+    fn inits_copy_is_kept_in_step() {
+        let here = body(include_str!("passed.rs"));
+        let init = body(include_str!("../../guest/init/src/passed.rs"));
+        assert!(here.starts_with("use "), "the header is left out");
+        assert_eq!(
+            here, init,
+            "guest/init/src/passed.rs says what program/src/passed.rs says"
+        );
     }
 }

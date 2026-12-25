@@ -15,6 +15,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
 use http_body::Frame;
@@ -69,7 +70,7 @@ where
                     }
                 }
                 Err(status) => {
-                    let _ = fail.send(status);
+                    let _ = fail.send(answered(status));
                     let _ = send.send(Passed::Failed).await;
                     send.closed().await;
                     return;
@@ -78,6 +79,16 @@ where
         }
     });
     Failed(failed)
+}
+
+/// What an operation whose stream failed answers: a caller that cancelled
+/// its own stream left it, which is no failure of the operation (CANCELLED);
+/// any other way a stream fails is answered as it failed.
+fn answered(status: Status) -> Status {
+    match std::error::Error::source(&status).is_some_and(|source| source.is::<CallerCancelled>()) {
+        true => Status::cancelled("the caller cancelled its stream before its end"),
+        false => status,
+    }
 }
 
 /// The answers of a call whose request was passed on: they come as they
@@ -187,6 +198,26 @@ where
 
 struct Uncancelled(tonic::body::Body);
 
+/// What the ABORTED a caller's cancel is read as carries, so that the
+/// operation it fails answers CANCELLED (`answered`) while the body below it
+/// still fails, never ends.
+#[derive(Debug)]
+struct CallerCancelled;
+
+impl std::fmt::Display for CallerCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the caller cancelled its stream")
+    }
+}
+
+impl std::error::Error for CallerCancelled {}
+
+fn caller_cancelled() -> Status {
+    let mut status = Status::aborted("the caller cancelled its stream before its end");
+    status.set_source(Arc::new(CallerCancelled));
+    status
+}
+
 impl http_body::Body for Uncancelled {
     type Data = Bytes;
     type Error = Status;
@@ -196,9 +227,9 @@ impl http_body::Body for Uncancelled {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Status>>> {
         Poll::Ready(match ready!(Pin::new(&mut self.0).poll_frame(cx)) {
-            Some(Err(status)) if status.code() == tonic::Code::Cancelled => Some(Err(
-                Status::aborted("the caller cancelled its stream before its end"),
-            )),
+            Some(Err(status)) if status.code() == tonic::Code::Cancelled => {
+                Some(Err(caller_cancelled()))
+            }
             other => other,
         })
     }
@@ -249,6 +280,34 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// A Files whose write passes its stream on, as a hop does, and notes
+    /// what the operation answers once the stream failed.
+    #[derive(Clone, Default)]
+    struct Passing(Arc<Mutex<Vec<tonic::Code>>>);
+
+    #[tonic::async_trait]
+    impl Files for Passing {
+        async fn write(
+            &self,
+            request: tonic::Request<tonic::Streaming<WriteRequest>>,
+        ) -> Result<tonic::Response<Entry>, Status> {
+            // In a task of its own, as a hop whose answers already flow
+            // goes on: hyper drops this future at the caller's reset.
+            let noted = Arc::clone(&self.0);
+            let (send, mut receive) = mpsc::channel(16);
+            let mut failed = pass_on(request.into_inner(), Some, send);
+            tokio::spawn(async move {
+                while let Some(Passed::Message(_)) = receive.recv().await {}
+                drop(receive);
+                let answered = failed.now().expect("the stream failed");
+                noted.lock().unwrap().push(answered.code());
+            })
+            .await
+            .expect("the passing on runs");
+            Err(Status::unknown("noted"))
         }
     }
 
@@ -346,6 +405,44 @@ mod tests {
                 "with CutIsFailure: {cut_is_failure}"
             );
         }
+    }
+
+    /// A caller that cancels its own stream is answered CANCELLED by the
+    /// operation that passes it on, no failure of it, while what it passes
+    /// the stream on to still sees it fail.
+    #[tokio::test]
+    async fn a_caller_that_cancels_is_answered_cancelled_where_its_stream_is_passed_on() {
+        let place = tempfile::tempdir().unwrap();
+        let at = place.path().join("files.sock");
+        let passing = Passing::default();
+        let router = tonic::transport::Server::builder()
+            .add_service(CutIsFailure(FilesServer::new(passing.clone())));
+        let serving = at.clone();
+        let stop = CancellationToken::new();
+        tokio::spawn(async move { virtax_guest_program::serve_unix(router, &serving, stop).await });
+        for _ in 0..100 {
+            if at.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let messages =
+            tokio_stream::iter([Passed::Message(piece(true)), Passed::Message(piece(false))])
+                .chain(tokio_stream::pending());
+        let _ = written(
+            virtax_guest_program::unix_channel(at),
+            messages,
+            Some(Duration::from_millis(300)),
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while passing.0.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the operation answers");
+        assert_eq!(*passing.0.lock().unwrap(), [tonic::Code::Cancelled]);
     }
 
     /// A stream passed on that fails fails the call (its Failed refused by
