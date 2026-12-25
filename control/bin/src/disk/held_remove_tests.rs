@@ -144,7 +144,6 @@ async fn a_disk_a_worker_still_holds_is_not_removed_until_it_lets_it_go() {
         let remove = || {
             api.remove(tonic::Request::new(RemoveRequest {
                 disk: String::from("dsk_2"),
-                ..Default::default()
             }))
         };
         let refused = remove().await.expect_err("refused while w1 holds it");
