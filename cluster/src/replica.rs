@@ -17,6 +17,31 @@ use crate::raft::{Raft, Types};
 
 pub struct Replica(Option<Raft>, Arc<Heard>, Option<Receiving>);
 
+/// How long a node taking in a state sent row by row waits for its next
+/// piece before it gives the state up, and with it the lock that holds the
+/// next sender off: twice as long as a sender goes with none of its pieces
+/// taken before it gives a send up itself. A sender still at work is never
+/// cut; one whose host went without a word is, and a later leader's send
+/// then goes through.
+#[cfg(not(test))]
+const NEXT_PIECE: std::time::Duration = virtax_program::WATCH_UNACKNOWLEDGED.saturating_mul(2);
+#[cfg(test)]
+pub(crate) const NEXT_PIECE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The next piece of a state sent row by row, waited for at most
+/// [`NEXT_PIECE`].
+async fn next_piece(pieces: &mut tonic::Streaming<RestorePiece>) -> Result<Option<Piece>, Status> {
+    let next = tokio::time::timeout(NEXT_PIECE, pieces.message())
+        .await
+        .map_err(|_| {
+            Status::deadline_exceeded(format!(
+                "no piece of the state sent row by row came for {} s: it is given up",
+                NEXT_PIECE.as_secs()
+            ))
+        })?;
+    Ok(next?.and_then(|piece| piece.piece))
+}
+
 /// Where a state sent row by row is written, one at a time.
 pub(crate) struct Receiving {
     at: PathBuf,
@@ -112,8 +137,7 @@ impl replica_server::Replica for Replica {
             .as_ref()
             .ok_or_else(|| Status::unimplemented("this node takes no state row by row"))?;
         let mut pieces = request.into_inner();
-        let Some(Piece::Header(header)) = pieces.message().await?.and_then(|first| first.piece)
-        else {
+        let Some(Piece::Header(header)) = next_piece(&mut pieces).await? else {
             return Err(Status::invalid_argument(
                 "a state sent row by row starts with its header",
             ));
@@ -129,7 +153,7 @@ impl replica_server::Replica for Replica {
         let failed = |error: std::io::Error| Status::internal(error.to_string());
         let mut store = crate::state::Keeper::receive(&receiving.at).map_err(failed)?;
         loop {
-            match pieces.message().await?.and_then(|piece| piece.piece) {
+            match next_piece(&mut pieces).await? {
                 Some(Piece::Rows(rows)) => store
                     .rows(
                         rows.rows

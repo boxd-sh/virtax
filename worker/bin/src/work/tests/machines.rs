@@ -789,6 +789,7 @@ fn lone_machine(state: &mut State, id: &str, point: Option<&str>) {
                     tops: std::collections::BTreeMap::new(),
                 }),
                 kept_in_pool: true,
+                blocks: Vec::new(),
                 segments: Vec::new(),
                 disks: Vec::new(),
                 ready: true,

@@ -27,6 +27,8 @@ mod follows_tests;
 #[cfg(all(test, unix))]
 mod forward_tests;
 #[cfg(test)]
+mod ingress_answers_tests;
+#[cfg(test)]
 mod join_tests;
 #[cfg(test)]
 mod kernels_tests;

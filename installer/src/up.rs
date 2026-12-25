@@ -2719,6 +2719,7 @@ async fn reconcile_ingress(
         );
         let restarts = write_ingress_configs(&node.ssh, files).await?;
         run_node_installer(&node.ssh, "ingress", base_url, version, &restarts, None).await?;
+        wait_for_ingress(node, spec.single_node.is_some()).await?;
 
         let claims = runs_release(&node.ssh, "ingress", version).await;
         let joined = session.join_ingress(&node.name, &node.at, claims).await?;
@@ -2751,6 +2752,7 @@ async fn reconcile_ingress(
         );
         let restarts = write_ingress_configs(&node.ssh, files).await?;
         run_node_installer(&node.ssh, "ingress", base_url, version, &restarts, None).await?;
+        wait_for_ingress(node, spec.single_node.is_some()).await?;
     }
 
     for name in &plan.ingress_to_remove {
@@ -2762,6 +2764,34 @@ async fn reconcile_ingress(
         }
     }
 
+    Ok(())
+}
+
+/// Waits until an ingress node its install started listens where the cluster
+/// reaches it, by the ingress's own program, so that a node whose program
+/// does not run is never said to have joined: in the ingress's network
+/// namespace on a single node's host (`single`), where it runs, and as long as
+/// a worker's join is waited for, since the ingress first opens its keep and
+/// replays its log.
+async fn wait_for_ingress(node: &crate::spec::IngressNode, single: bool) -> Result<()> {
+    let listens = node
+        .listen
+        .map_or_else(|| node.at.clone(), |listen| listen.to_string());
+    let port = virtax_cluster::ports::REPLICA;
+    let look = Look::Program {
+        name: "virtax-ingress",
+        namespace: single.then_some(crate::one_host::INGRESS_NAMESPACE),
+    };
+    let tries = u32::try_from(WORKER_READY_TIMEOUT.as_millis() / 500).unwrap_or(u32::MAX);
+    ssh::run(&node.ssh, &listens_command(&listens, port, tries, look))
+        .await
+        .with_context(|| {
+            format!(
+                "ingress '{}' did not listen on {listens}:{port} within {} s: its program does not run, or is still starting (journalctl -u virtax-ingress on its host says which)",
+                node.name,
+                WORKER_READY_TIMEOUT.as_secs()
+            )
+        })?;
     Ok(())
 }
 
@@ -3086,14 +3116,57 @@ async fn probe_ingress(
 }
 
 async fn wait_for_tcp(target: &str, host: &str, port: u16, node_name: &str) -> Result<()> {
-    let cmd = format!(
-        "sh -eu -c 'host=$1; port=$2; for _ in $(seq 1 120); do out=$(ss -ltn); if printf \"%s\\n\" \"$out\" | grep -qE \"(^|[[:space:]])(\\[?$host\\]?|\\*|0\\.0\\.0\\.0|\\[::\\]):$port([[:space:]]|$)\"; then exit 0; fi; sleep 0.5; done; echo \"timed out waiting for $host:$port\" >&2; exit 1' _ {} {port}",
-        shell_quote(host),
-    );
+    let cmd = listens_command(host, port, 120, Look::Any);
     ssh::run(target, &cmd)
         .await
         .with_context(|| format!("node '{node_name}' did not listen on {host}:{port}"))?;
     Ok(())
+}
+
+/// Whose listener the host's look waits for.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Look<'a> {
+    /// Any program's.
+    Any,
+    /// The program `name`'s own, in the network namespace `namespace` when it
+    /// runs in one (a single node's ingress), else in the host's.
+    Program {
+        name: &'a str,
+        namespace: Option<&'a str>,
+    },
+}
+
+/// The host's own look, every half second `tries` times, for a listener on
+/// `host` and `port` (or on every address), whose `look` says: it ends 0 once
+/// there is one.
+pub(crate) fn listens_command(host: &str, port: u16, tries: u32, look: Look<'_>) -> String {
+    const LOOK: &str = r#"host=$1; port=$2; tries=$3; program=$4; namespace=$5
+host=$(printf '%s\n' "$host" | sed 's/[.]/\\./g')
+at="(^|[[:space:]])(\[?$host\]?|\*|0\.0\.0\.0|\[::\]):$port([[:space:]]|$)"
+for _ in $(seq 1 "$tries"); do
+    if [ -z "$program" ]; then
+        if ss -ltn | grep -qE "$at"; then exit 0; fi
+    elif [ -z "$namespace" ]; then
+        if sudo -n ss -ltnp | grep -E "$at" | grep -qF "((\"$program\","; then exit 0; fi
+    elif sudo -n ss -N "$namespace" -ltnp | grep -E "$at" | grep -qF "((\"$program\","; then
+        exit 0
+    fi
+    sleep 0.5
+done
+echo "timed out waiting for $1:$port" >&2
+exit 1
+"#;
+    let (program, namespace) = match look {
+        Look::Any => ("", ""),
+        Look::Program { name, namespace } => (name, namespace.unwrap_or("")),
+    };
+    format!(
+        "sh -eu -c {} _ {} {port} {tries} {} {}",
+        shell_quote(LOOK),
+        shell_quote(host),
+        shell_quote(program),
+        shell_quote(namespace),
+    )
 }
 
 /// What the dry run says of each pool volume that is a bucket: its name and prefix, never its key.

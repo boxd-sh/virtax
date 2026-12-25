@@ -2856,6 +2856,7 @@ impl Cluster for Real {
             .repository()
             .said_held()
             .or_else(|| self.gic.held())
+            .or_else(|| crate::vhost_net::held(std::path::Path::new(crate::vhost_net::PATH)))
             .or_else(|| {
                 virtax_cluster::held_for_architecture(
                     &self.cluster.repository().agreed().1,
@@ -3320,7 +3321,7 @@ fn listed_point(agreed: &Agreed, point: &model::Point, fitted: &Fitted) -> Point
     let found = agreed
         .table::<PointsTaken>()
         .get(&carrier_of(agreed, &point.id));
-    let (shape, _) = shape(agreed, point.shape.as_ref());
+    let (shape, blocks) = shape(agreed, point.shape.as_ref());
     Point {
         of: point.of.as_str().into(),
         kept: Kept::ForCallers,
@@ -3328,6 +3329,7 @@ fn listed_point(agreed: &Agreed, point: &model::Point, fitted: &Fitted) -> Point
         boot: fitted.boot(point.shape.as_ref().map_or(0, |shape| shape.kind)),
         taken: found.and_then(|found| found.taken.as_ref()).map(made_of),
         kept_in_pool: found.is_some_and(|found| found.kept),
+        blocks,
         segments: Vec::new(),
         ready: point.ready,
         failed: point.failed.is_some(),
@@ -3380,6 +3382,7 @@ fn taken_point(
         boot: fitted.boot(placed.shape.as_ref().map_or(0, |shape| shape.kind)),
         taken: found.taken.as_ref().map(made_of),
         kept_in_pool: found.kept,
+        blocks: Vec::new(),
         segments: Vec::new(),
         ready: found.kept,
         failed: false,

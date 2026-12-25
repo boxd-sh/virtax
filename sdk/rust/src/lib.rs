@@ -21,6 +21,7 @@ mod machines;
 mod moving;
 mod network;
 mod nodes;
+mod pieces;
 mod point;
 mod ports;
 mod registry;

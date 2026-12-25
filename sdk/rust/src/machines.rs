@@ -162,8 +162,10 @@ impl MachineHandle {
                 self.id.clone().into(),
             )),
         };
-        let typed = typed.map(|bytes| api::ConsoleRequest {
-            request: Some(api::console_request::Request::Typed(api::Chunk { bytes })),
+        let typed = crate::pieces::pieces(Box::pin(typed), crate::pieces::cut).map(|bytes| {
+            api::ConsoleRequest {
+                request: Some(api::console_request::Request::Typed(api::Chunk { bytes })),
+            }
         });
         let written = self
             .client

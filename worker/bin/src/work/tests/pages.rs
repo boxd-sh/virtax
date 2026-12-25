@@ -427,6 +427,7 @@ async fn the_pages_sent_straight_stand_in_place_of_the_layer_they_were_sent_from
                         tops: std::collections::BTreeMap::new(),
                     }),
                     kept_in_pool: true,
+                    blocks: Vec::new(),
                     segments: Vec::new(),
                     disks: Vec::new(),
                     ready: true,

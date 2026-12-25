@@ -909,7 +909,14 @@ fn captured_and_taken() -> Vec<Change> {
         }),
         reported(Reported::Taken(proto::TakenHere {
             point: String::from("pnt-1"),
-            of: Some(proto::Taken::default()),
+            of: Some(proto::Taken {
+                memory: Vec::new(),
+                disks: vec![proto::TakenDisk {
+                    name: String::from(virtax_cluster::apply::BOOT_BLOCK),
+                    volume: String::from("dsk-1"),
+                    top: String::from("dsk-1-base"),
+                }],
+            }),
             machine: String::new(),
         })),
     ]
