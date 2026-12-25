@@ -1643,3 +1643,110 @@ async fn a_capture_after_a_plug_while_paused_waits_for_the_disk_and_is_then_take
     );
     trial.end().await;
 }
+
+/// `name` running with the block data, and the net eth2, then paused.
+async fn paused_with_data_and_eth2(trial: &Trial, name: &str) {
+    data_plugged(trial, name);
+    change_named(&trial.local, name, &|m| {
+        m.shape.nets.push(Net {
+            name: "eth2".into(),
+            address: "10.64.2.3".into(),
+            scope: None,
+            routes: Vec::new(),
+        });
+    });
+    until_did(&trial.processes, name, |did| {
+        did.contains(&Did::Plugged("data".into())) && did.contains(&Did::Plugged("eth2".into()))
+    })
+    .await;
+    wanted_in(trial, name, Phase::Paused).await;
+    want(&trial.local, phase_of(name, Phase::Paused)).await;
+}
+
+/// Asks a capture `point` of `name` and waits until it says why it waits:
+/// the words, and whether it was taken meanwhile.
+async fn capture_waits_with(trial: &Trial, name: &str, point: &str) -> (String, bool) {
+    captured(trial, name, point).await;
+    let id = MachineId::from(name);
+    let said = tokio::time::timeout(Duration::from_secs(9), async {
+        loop {
+            if let Some(words) = waiting::reason(&id, waiting::Source::Capture) {
+                return words;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the capture {point} never says why it waits"));
+    let taken = trial.local.state().points[&PointId::from(point)]
+        .taken
+        .is_some();
+    (said, taken)
+}
+
+fn waits_while_paused(point: &str) -> String {
+    format!(
+        "its capture as point {point} has not gone through yet, and is tried again: a change made while it was paused has not taken effect: resume it first"
+    )
+}
+
+/// A capture asked once a disk was taken from a paused machine waits, saying
+/// so: the machine still has the disk, which its point does not name.
+#[tokio::test]
+async fn a_capture_after_an_unplug_while_paused_waits_and_says_so() {
+    let name = "captured-after-an-unplug-while-paused";
+    let trial = running_named(name, None).await;
+    trial.local.at_the_tenth_rules();
+    paused_with_data_and_eth2(&trial, name).await;
+    change_named(&trial.local, name, &|m| {
+        m.disks.retain(|disk| disk.name != BlockName::from("data"));
+        m.begin = Some(begin_mounting(name, &[]));
+    });
+    assert_eq!(
+        capture_waits_with(&trial, name, "p-paused-unplug").await,
+        (waits_while_paused("p-paused-unplug"), false)
+    );
+    trial.end().await;
+}
+
+/// A capture asked once a net was given to a paused machine waits for it,
+/// saying so.
+#[tokio::test]
+async fn a_capture_after_a_net_given_while_paused_waits_and_says_so() {
+    let name = "captured-after-a-net-given-while-paused";
+    let trial = running_named(name, None).await;
+    trial.local.at_the_tenth_rules();
+    wanted_in(&trial, name, Phase::Paused).await;
+    want(&trial.local, phase_of(name, Phase::Paused)).await;
+    change_named(&trial.local, name, &|m| {
+        m.shape.nets.push(Net {
+            name: "eth2".into(),
+            address: "10.64.2.3".into(),
+            scope: None,
+            routes: Vec::new(),
+        });
+    });
+    assert_eq!(
+        capture_waits_with(&trial, name, "p-paused-net").await,
+        (waits_while_paused("p-paused-net"), false)
+    );
+    trial.end().await;
+}
+
+/// A capture asked once a net was taken from a paused machine waits, saying
+/// so: the machine still has the net, which its point does not name.
+#[tokio::test]
+async fn a_capture_after_a_net_taken_while_paused_waits_and_says_so() {
+    let name = "captured-after-a-net-taken-while-paused";
+    let trial = running_named(name, None).await;
+    trial.local.at_the_tenth_rules();
+    paused_with_data_and_eth2(&trial, name).await;
+    change_named(&trial.local, name, &|m| {
+        m.shape.nets.retain(|net| net.name != NetName::from("eth2"));
+    });
+    assert_eq!(
+        capture_waits_with(&trial, name, "p-paused-net-gone").await,
+        (waits_while_paused("p-paused-net-gone"), false)
+    );
+    trial.end().await;
+}
