@@ -154,3 +154,48 @@ async fn a_finish_of_a_sign_in_the_cluster_does_not_have_proposes_nothing() {
     assert_eq!(after, before, "nothing was proposed for it");
     cluster.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finish_waits_for_its_sign_in_whatever_pairings_are_waited_for() {
+    let keep = tempfile::tempdir().expect("a directory");
+    let cluster = control_node(keep.path()).await;
+    leading(&cluster).await;
+    let api = std::sync::Arc::new(crate::api::Api::new(std::sync::Arc::clone(&cluster)));
+    // As many unseen pairings waited for as may be.
+    super::UNSEEN_WAITING.fetch_add(super::UNSEEN_AT_ONCE, std::sync::atomic::Ordering::AcqRel);
+    let finishing = tokio::spawn({
+        let api = std::sync::Arc::clone(&api);
+        async move {
+            api.finish(tonic::Request::new(FinishRequest {
+                attempt: String::from("att_soon"),
+                answer: String::from("https://console.example/?state=att_soon&code=c"),
+            }))
+            .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let begun = virtax_cluster::proto::Change {
+        change: Some(virtax_cluster::proto::change::Change::BeginSignIn(
+            virtax_cluster::proto::BeginSignIn {
+                attempt: Some(virtax_cluster::proto::SignInAttempt {
+                    id: String::from("att_soon"),
+                    nonce: String::from("n"),
+                    until: Some(prost_types::Timestamp::from(
+                        std::time::SystemTime::now() + Duration::from_secs(600),
+                    )),
+                }),
+                made: Some(prost_types::Timestamp::from(std::time::SystemTime::now())),
+            },
+        )),
+    };
+    cluster.proposer().propose(begun).await.expect("begun");
+    let finished = finishing.await.expect("it ran");
+    super::UNSEEN_WAITING.fetch_sub(super::UNSEEN_AT_ONCE, std::sync::atomic::Ordering::AcqRel);
+    let refused = finished.expect_err("the provider is not there to redeem the code");
+    assert_ne!(
+        crate::failure::detail_name(&refused).as_deref(),
+        Some("virtax.control.access.NoSuchAttempt"),
+        "the sign-in that came while it waited is taken, not refused as none: {refused:?}"
+    );
+    cluster.stop().await;
+}

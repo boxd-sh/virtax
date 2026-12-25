@@ -33,6 +33,9 @@ pub enum Source {
     Resize,
     /// Init could not set some of the variables of the machine's command.
     Variables,
+    /// A disk's writes wait for room on this worker's own disk, which keeps
+    /// a reserve: said before Begin, which it holds up.
+    DiskRoom,
     /// Init has not begun what the machine runs, though the worker keeps asking.
     Begin,
     /// The cluster refused a place in the pool the worker had granted for one

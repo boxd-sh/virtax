@@ -248,10 +248,16 @@ pub enum Told {
     /// whose program started again grants none of them before each is told
     /// deleted.
     Deleting(Vec<(PoolName, u64)>),
-    /// The volumes a machine's write has waited more than a second on, for
-    /// their logs to come within their bound in the pool; all of them, each
-    /// time the set changes.
-    Waiting(Vec<VolumeName>),
+    /// What a machine's writes have waited more than a second on, each time
+    /// it changes: the volumes whose logs wait to come within their bound in
+    /// the pool, and those that wait for room on the worker's own disk, with
+    /// what that disk had free and the reserve it keeps.
+    Waiting {
+        pool: Vec<VolumeName>,
+        disk: Vec<VolumeName>,
+        free: u64,
+        reserve: u64,
+    },
     /// How far a layer ordered pinned is on this worker's disk: whole once
     /// all of it is here; else what the disk lacks for it, 0 while it is
     /// being fetched.
