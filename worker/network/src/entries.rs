@@ -142,6 +142,34 @@ pub(crate) fn egress(address: Ipv4Addr, egress: &Egress) -> Result<maps::Egress,
     Ok(entry)
 }
 
+/// Whether a net with `egress` may reach `to` on `port` by `transport`, as
+/// the tap's program judges what the machine itself sends: the first rule
+/// that matches decides, and none matching lets it out. Rules that cannot be
+/// carried out let nothing out, as the tap holds them.
+pub fn lets_reach(egress: &Egress, to: Ipv4Addr, transport: Transport, port: u16) -> bool {
+    let Ok(entry) = self::egress(to, egress) else {
+        return false;
+    };
+    match entry.verdict {
+        maps::verdict::EVERYTHING => true,
+        maps::verdict::RULES => {
+            let to = u32::from(to);
+            let protocol = protocol(transport);
+            entry.rules[..usize::from(entry.count)]
+                .iter()
+                .find(|rule| {
+                    let mask = u32::from_be_bytes(rule.block.mask);
+                    to & mask == u32::from_be_bytes(rule.block.address) & mask
+                        && (rule.protocol == maps::protocol::ANY || rule.protocol == protocol)
+                        && ((rule.first == 0 && rule.last == u16::MAX)
+                            || (rule.first <= port && port <= rule.last))
+                })
+                .is_none_or(|rule| rule.allow != 0)
+        }
+        _ => false,
+    }
+}
+
 fn block(block: Block) -> maps::Block {
     let mask = block.mask();
     maps::Block {
@@ -373,7 +401,9 @@ mod tests {
 
     use virtax_network_maps::{self as maps, MOST_RULES};
 
-    use super::{Changes, Located, always, changes, egress, egresses, net, number, replaces};
+    use super::{
+        Changes, Located, always, changes, egress, egresses, lets_reach, net, number, replaces,
+    };
     use crate::{
         Action, Block, Egress, Error, NetRoute, NetworkId, Place, Ports, Position, Protocol, Rule,
     };
@@ -403,6 +433,60 @@ mod tests {
         assert_eq!(number(&NetworkId::new("")), 0xcbf2_9ce4_8422_2325);
         assert_eq!(number(&NetworkId::new("a")), 0xaf63_dc4c_8601_ec8c);
         assert_ne!(number(&one), 0);
+    }
+
+    /// A net reaches a destination as the tap judges what its machine sends:
+    /// the first rule that matches decides, none matching lets it out, and
+    /// rules that cannot be carried out let nothing out.
+    #[test]
+    fn a_net_reaches_what_its_first_matching_rule_allows() {
+        use crate::Transport::{Tcp, Udp};
+        let server = Ipv4Addr::new(1, 1, 1, 1);
+        let other = Ipv4Addr::new(8, 8, 8, 8);
+        let everywhere = (Ipv4Addr::UNSPECIFIED, 0);
+        let only = |address| (address, 32);
+        assert!(lets_reach(&Egress::Everything, server, Udp, 53));
+        assert!(!lets_reach(&Egress::Nothing, server, Udp, 53));
+        assert!(!lets_reach(&Egress::Unsaid, server, Udp, 53));
+        let unread = Egress::Unread {
+            rule: 0,
+            why: String::from("no prefix"),
+        };
+        assert!(!lets_reach(&unread, server, Udp, 53));
+        let deny_all = Egress::Rules(vec![rule(Action::Deny, everywhere, None, &[])]);
+        assert!(!lets_reach(&deny_all, server, Udp, 53));
+        assert!(!lets_reach(&deny_all, server, Tcp, 53));
+        let names_by_udp = Egress::Rules(vec![
+            rule(
+                Action::Allow,
+                only(server),
+                Some(Protocol::Udp),
+                &[(53, 53)],
+            ),
+            rule(Action::Deny, everywhere, None, &[]),
+        ]);
+        assert!(lets_reach(&names_by_udp, server, Udp, 53));
+        assert!(!lets_reach(&names_by_udp, server, Tcp, 53));
+        assert!(!lets_reach(&names_by_udp, other, Udp, 53));
+        assert!(!lets_reach(&names_by_udp, server, Udp, 54));
+        let some_denied = Egress::Rules(vec![rule(
+            Action::Deny,
+            (Ipv4Addr::new(10, 0, 0, 0), 8),
+            None,
+            &[],
+        )]);
+        assert!(lets_reach(&some_denied, server, Tcp, 53));
+        assert!(!lets_reach(
+            &some_denied,
+            Ipv4Addr::new(10, 1, 2, 3),
+            Tcp,
+            53
+        ));
+        let too_many = Egress::Rules(vec![
+            rule(Action::Allow, only(server), None, &[(53, 53)]);
+            MOST_RULES + 1
+        ]);
+        assert!(!lets_reach(&too_many, server, Udp, 53));
     }
 
     #[test]
