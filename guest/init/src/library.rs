@@ -145,11 +145,13 @@ async fn serve(root: &Root) -> (Ended, Handoff) {
     let server = tonic::transport::Server::builder()
         .max_frame_size(FRAME)
         .add_service(RootServer::new(swap))
-        .add_service(machine.service())
-        .add_service({
+        // A caller's stream it cancelled is not ended (rules/grpc `cut`): a
+        // write it cancels leaves the file as it was.
+        .add_service(crate::passed::CutIsFailure(machine.service()))
+        .add_service(crate::passed::CutIsFailure({
             let machine = Arc::clone(&machine);
             crate::files::Files::new(move || machine.place()).server()
-        })
+        }))
         .serve_with_incoming_shutdown(incoming, shutdown);
     let told = async {
         let reason = tokio::select! {
