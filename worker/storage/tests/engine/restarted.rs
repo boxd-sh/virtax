@@ -1197,19 +1197,21 @@ fn a_link_forgotten_then(sync_fails_first: bool) {
     scribble(&mut model, &disk, 44, 20);
     disk.flush().expect("a flush");
     drop(disk);
+    // In the pool before the power goes: a flush makes nothing safe here.
+    settle(&again);
     let loss = PowerLoss::cut(&root);
     let _ = again.stop();
     drop(again);
     loss.come_back().expect("the worker's disk comes back");
-    assert!(
-        !link.exists(),
-        "a power loss does not put the forgotten link back"
-    );
     let after = place.worker("worker-0");
     let disk = after.warm(&volume).expect("the disk is had again");
     model.check(&disk);
     drop(disk);
     let _ = after.stop();
+    assert!(
+        !link.exists(),
+        "a power loss does not put the forgotten link back"
+    );
 }
 
 /// A freeze the cluster never hears of, writes into the new layer, and a
