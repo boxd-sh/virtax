@@ -364,6 +364,55 @@ async fn reaches_init_through_the_worker_the_machine_is_on() {
     drop(sftp);
     std::fs::remove_file(root.join(worker::OTHER_OFFSET)).unwrap();
 
+    // A listing cut short is a failure, at the READDIR it is found at and at
+    // every one after: never an end, and no name told twice.
+    let listed = root.join("listed");
+    std::fs::create_dir(&listed).unwrap();
+    for n in 0..300 {
+        std::fs::write(listed.join(format!("f{n}")), b"").unwrap();
+    }
+    std::fs::write(root.join(worker::CUT_LISTING), b"").unwrap();
+    let channel = handle.channel_open_session().await.unwrap();
+    channel.request_subsystem(true, "sftp").await.unwrap();
+    let raw = russh_sftp::client::RawSftpSession::new(channel.into_stream());
+    raw.init().await.unwrap();
+    let listing = raw.opendir("/listed").await.unwrap().handle;
+    let mut names = std::collections::BTreeSet::new();
+    let failed = loop {
+        match raw.readdir(listing.clone()).await {
+            Ok(answer) => {
+                for file in answer.files {
+                    assert!(
+                        names.insert(file.filename.as_bytes().to_vec()),
+                        "told twice"
+                    );
+                }
+            }
+            Err(error) => break error,
+        }
+    };
+    let not_an_end = |error: &russh_sftp::client::error::Error| {
+        !matches!(
+            error,
+            russh_sftp::client::error::Error::Status(status)
+                if status.status_code == russh_sftp::protocol::StatusCode::Eof
+        )
+    };
+    assert!(not_an_end(&failed), "a cut is a failure: {failed}");
+    assert!(
+        names.len() <= worker::LISTED_BEFORE_THE_CUT,
+        "{}",
+        names.len()
+    );
+    let again = raw
+        .readdir(listing.clone())
+        .await
+        .err()
+        .expect("still failed");
+    assert!(not_an_end(&again), "and still one after: {again}");
+    drop(raw);
+    std::fs::remove_file(root.join(worker::CUT_LISTING)).unwrap();
+
     // A read answered with more than was asked fails: what comes past the
     // length asked is never kept, nor handed to the client.
     std::fs::write(root.join(worker::BEFORE_OPEN), b"").unwrap();

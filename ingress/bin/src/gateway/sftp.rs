@@ -179,11 +179,14 @@ struct Writing {
 }
 
 /// A directory opened to be listed: its path until the first READDIR, then
-/// init's listing, taken a READDIR's worth at a time, until its end.
+/// init's listing, taken a READDIR's worth at a time, until its end; or how
+/// it failed, which every READDIR after is told again: a listing cut short
+/// never reads as one at its end.
 enum Listing {
     Unread(FilePath),
     Reading(Listed),
     Read,
+    Failed(FileFailed),
 }
 
 enum Follow {
@@ -683,8 +686,10 @@ impl Handler for Answering {
                 .map_err(|failed| refused(&failed))?;
             *listing = Listing::Reading(listed);
         }
-        let Listing::Reading(listed) = listing else {
-            return Err(StatusCode::Eof.into());
+        let listed = match listing {
+            Listing::Reading(listed) => listed,
+            Listing::Failed(failed) => return Err(refused(failed)),
+            Listing::Unread(_) | Listing::Read => return Err(StatusCode::Eof.into()),
         };
         let mut files = Vec::with_capacity(LISTED_AT_ONCE);
         while files.len() < LISTED_AT_ONCE {
@@ -694,8 +699,9 @@ impl Handler for Answering {
                     attributes(&entry, Follow::Own),
                 )),
                 Some(Err(failed)) => {
-                    *listing = Listing::Read;
-                    return Err(refused(&failed));
+                    let answer = refused(&failed);
+                    *listing = Listing::Failed(failed);
+                    return Err(answer);
                 }
                 None => {
                     *listing = Listing::Read;

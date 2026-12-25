@@ -39,6 +39,13 @@ pub const ALL_HELD: &str = ".all-held";
 /// opened file as if it were the piece after: its offset is not the one asked.
 pub const OTHER_OFFSET: &str = ".other-offset";
 
+/// A file in the fake init's root that makes a listing break after its
+/// first names, as one does when the machine's worker stops answering.
+pub const CUT_LISTING: &str = ".cut-listing";
+
+/// How many names a listing gives before it breaks, under CUT_LISTING.
+pub const LISTED_BEFORE_THE_CUT: usize = 150;
+
 /// A file in the fake init's root that makes it answer a read with a byte
 /// more than was asked, as an init that is not one might.
 pub const MORE_THAN_ASKED: &str = ".more-than-asked";
@@ -600,7 +607,13 @@ impl wire_files::files_server::Files for FakeFiles {
             .list(request.into_inner().path)
             .await
             .map_err(file_status)?;
-        let entries: Vec<_> = entries.into_iter().map(|found| Ok(entry(found))).collect();
+        let mut entries: Vec<_> = entries.into_iter().map(|found| Ok(entry(found))).collect();
+        if self.1.with_file_name(CUT_LISTING).exists() {
+            entries.truncate(LISTED_BEFORE_THE_CUT);
+            entries.push(Err(Status::unavailable(
+                "the machine's vmm cannot be reached",
+            )));
+        }
         Ok(Response::new(Box::pin(tokio_stream::iter(entries))))
     }
 
