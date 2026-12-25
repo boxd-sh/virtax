@@ -4,6 +4,7 @@ pub mod configuration;
 pub mod dns;
 pub mod gateway;
 mod metered;
+mod pair;
 pub mod proxy;
 pub mod public;
 pub mod report;

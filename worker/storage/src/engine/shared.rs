@@ -94,6 +94,9 @@ pub struct Shared {
     pub looks_held: AtomicBool,
     /// Set by a test: no live layer gives back segments of its log.
     pub give_back_held: AtomicBool,
+    /// Set by a test: a guest's write that waits for room does not ask the
+    /// pool for it, so what comes back goes to the push.
+    pub room_asks_held: AtomicBool,
     /// The identity of the local store, once the server has it: an engine
     /// made without one refuses nothing for its store.
     pub identity: std::sync::OnceLock<Arc<crate::identity::Identity>>,
@@ -152,6 +155,7 @@ impl Shared {
             cleaning_held: AtomicBool::new(false),
             looks_held: AtomicBool::new(false),
             give_back_held: AtomicBool::new(false),
+            room_asks_held: AtomicBool::new(false),
             droppable: writer.droppable,
             identity: std::sync::OnceLock::new(),
             given_back_later: Mutex::new(Vec::new()),
