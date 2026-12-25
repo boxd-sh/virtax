@@ -465,13 +465,7 @@ fn as_root_a_node_starts_once_the_single_node_s_network_is_made_and_outlives_its
         "as_root_a_node_starts_once_the_single_node_s_network_is_made_and_outlives_its_restart";
     if !Path::new("/run/systemd/system").is_dir() {
         let line = format!("SKIPPED {test}: no systemd manages this machine");
-        eprintln!("{line}");
-        if let Ok(file) = std::env::var("VIRTAX_CHECK_SKIPPED") {
-            use std::io::Write as _;
-            if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(file) {
-                drop(writeln!(file, "{line}"));
-            }
-        }
+        crate::stubs::say_skipped(&line);
         return;
     }
     let units = Path::new("/run/systemd/system");
