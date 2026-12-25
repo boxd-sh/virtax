@@ -8247,8 +8247,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 .instrument(span)
                 .await;
                 crate::metered::operation(op, started, crate::metered::Outcome::of(&res));
+                // Only a start of a machine the record has not seen run is an
+                // end at its start: one the record says runs (carried on here,
+                // or whose vmm went) fails as any work does, and is backed off.
                 match res {
-                    Err(error) if error.downcast_ref::<CannotBuild>().is_some() => {
+                    Err(error)
+                        if error.downcast_ref::<CannotBuild>().is_some()
+                            && !matches!(wanted.phase, Phase::Running | Phase::Paused) =>
+                    {
                         tracing::warn!(%id, "{error:#}");
                         waiting::over(id, waiting::Source::Worker);
                         self.ended = Some(

@@ -1,6 +1,5 @@
 use std::net::Ipv4Addr;
 use std::os::fd::AsRawFd;
-use std::path::Path;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
@@ -37,6 +36,21 @@ pub type Mac = [u8; 6];
 
 /// The host's device every pair of a net is served through.
 pub const VHOST_NET: &str = "/dev/vhost-net";
+
+/// Why the device of [`VHOST_NET`] cannot serve a net: it cannot be opened,
+/// or it refuses to be set up once it is.
+fn unmade(error: vhost::Error) -> Unmade {
+    match error {
+        vhost::Error::VhostOpen(error) => Unmade::Vhost {
+            path: VHOST_NET.to_owned(),
+            error,
+        },
+        error => Unmade::Owned {
+            path: VHOST_NET.to_owned(),
+            error: error.into(),
+        },
+    }
+}
 
 /// Why a net cannot be made for a machine.
 #[derive(Debug, thiserror::Error)]
@@ -79,8 +93,8 @@ pub struct Net {
 
 impl Net {
     /// A net of `pairs` queue pairs on `tap`, each served through a device
-    /// of `vhost` opened and owned now, as the machine is built: a host that
-    /// cannot give them fails the machine's start, and never leaves a
+    /// of [`VHOST_NET`] opened and owned now, as the machine is built: a host
+    /// that cannot give them fails the machine's start, and never leaves a
     /// machine running with a net that carries nothing.
     pub fn new(
         mac: Mac,
@@ -88,29 +102,12 @@ impl Net {
         tap: &str,
         pairs: usize,
         memory: &GuestMemoryMmap,
-        vhost: &Path,
     ) -> Result<Self, Unmade> {
         let pairs = pairs.max(1);
-        let path = || vhost.display().to_string();
         let idle = (0..pairs)
             .map(|_| {
-                std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(vhost)
-                    .map_err(|error| Unmade::Vhost {
-                        path: path(),
-                        error,
-                    })?;
-                let device =
-                    Vhost::new(Arc::new(memory.clone())).map_err(|error| Unmade::Owned {
-                        path: path(),
-                        error: error.into(),
-                    })?;
-                device.set_owner().map_err(|error| Unmade::Owned {
-                    path: path(),
-                    error: error.into(),
-                })?;
+                let device = Vhost::new(Arc::new(memory.clone())).map_err(unmade)?;
+                device.set_owner().map_err(unmade)?;
                 Ok(device)
             })
             .collect::<Result<Vec<_>, Unmade>>()?;
@@ -408,24 +405,17 @@ fn serve_control(memory: &GuestMemoryMmap, mut active: Active, stop: &Stop) -> Q
 mod tests {
     use super::*;
 
-    /// A host with no vhost-net device gives no net: the machine is not
-    /// built, and the words name the device and why it cannot be opened.
+    /// A host with no vhost-net device gives no net: the words name the
+    /// device and why it cannot be opened, not the vhost crate's own.
     #[test]
-    fn a_net_is_not_made_where_the_host_has_no_vhost_net() {
-        let directory = tempfile::tempdir().unwrap();
-        let missing = directory.path().join("vhost-net");
-        let memory =
-            GuestMemoryMmap::from_ranges(&[(vm_memory::GuestAddress(0), 1 << 20)]).unwrap();
-        let unmade = Net::new([0; 6], 1500, "vx-none", 2, &memory, &missing)
-            .err()
-            .expect("no net is made");
+    fn a_vhost_net_that_cannot_be_opened_is_said_by_its_path_and_why() {
+        let unmade = unmade(vhost::Error::VhostOpen(std::io::Error::from_raw_os_error(
+            libc::ENOENT,
+        )));
         assert!(matches!(unmade, Unmade::Vhost { .. }), "{unmade:?}");
         assert_eq!(
             unmade.to_string(),
-            format!(
-                "cannot open {}: No such file or directory (os error 2)",
-                missing.display()
-            )
+            "cannot open /dev/vhost-net: No such file or directory (os error 2)"
         );
     }
 

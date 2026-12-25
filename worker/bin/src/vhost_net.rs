@@ -14,20 +14,28 @@ pub const PATH: &str = "/dev/vhost-net";
 pub const PATH: &str = "/dev/null";
 
 /// What holds this worker up for the device at `path`: why it cannot be
-/// opened, in words, or nothing once it can. It is opened and closed again,
-/// each time it is asked.
+/// opened, in words, when the host has no such device or may not open it,
+/// or nothing once it can. It is opened and closed again each time it is
+/// asked. A passing want, such as of file descriptors or memory, holds
+/// nothing: it is the machines' own starts' to say.
 pub fn held(path: &Path) -> Option<String> {
-    std::fs::OpenOptions::new()
+    let error = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open(path)
-        .err()
-        .map(|error| {
-            format!(
+        .err()?;
+    match error.raw_os_error() {
+        Some(libc::ENOENT | libc::ENODEV | libc::ENXIO | libc::EACCES | libc::EPERM) => {
+            Some(format!(
                 "this host cannot open {} ({error}), so it runs no machine",
                 path.display()
-            )
-        })
+            ))
+        }
+        _ => {
+            tracing::warn!(path = %path.display(), "{error}: the worker is not held up for it");
+            None
+        }
+    }
 }
 
 #[cfg(test)]
@@ -50,6 +58,16 @@ mod tests {
             held(&device),
             None,
             "once it opens, nothing holds the worker up"
+        );
+    }
+
+    #[test]
+    fn an_open_that_fails_for_another_reason_holds_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        assert_eq!(
+            held(directory.path()),
+            None,
+            "a directory opened for writing fails with EISDIR, which says nothing of vhost-net"
         );
     }
 }

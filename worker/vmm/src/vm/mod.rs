@@ -393,7 +393,6 @@ impl Maker {
             tap.tap.as_str(),
             usize::from(self.cpus),
             &self.guest,
-            std::path::Path::new(virtio::net::VHOST_NET),
         )
         .map_err(|unmade| match unmade {
             virtio::net::Unmade::Tap(error) => anyhow::anyhow!(

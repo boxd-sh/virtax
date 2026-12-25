@@ -485,3 +485,45 @@ async fn a_start_the_vmm_cannot_build_is_counted_as_an_end_at_the_start() {
 
     ending.end().await;
 }
+
+/// A start the vmm cannot build while the record says the machine runs, as
+/// on a worker a machine is carried on to or whose vmm went: no end at its
+/// start, but failed work, backed off and given up as any is, and said in
+/// the worker's words, never started again at every pass.
+#[tokio::test]
+async fn a_start_the_vmm_cannot_build_while_the_record_says_it_runs_is_failed_work() {
+    const NO_VHOST: &str =
+        "cannot open /dev/vhost-net for the net eth0: No such file or directory (os error 2)";
+    let ending = Ending::with("cannot-be-built-running", |starts| {
+        *starts.cannot_build.lock().unwrap() = Some(String::from(NO_VHOST));
+    })
+    .await;
+
+    ending.words("once").await;
+    let before = ending.starts();
+    ending
+        .local
+        .change(|state| {
+            if let Some(machine) = state.machines.get_mut(&ending.id) {
+                machine.phase = Phase::Running;
+            }
+        })
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let tried = ending.starts() - before;
+    assert!(
+        tried <= TRIES as usize,
+        "{tried} starts in 2 s: started again at every pass"
+    );
+    assert!(
+        !waiting::holds(&ending.id, waiting::Source::Ended),
+        "a machine the record says runs has no end at its start"
+    );
+    assert_eq!(
+        waiting::reason(&ending.id, waiting::Source::Worker),
+        Some(format!("the vmm cannot build the machine: {NO_VHOST}")),
+        "the failed start is said in the worker's words"
+    );
+
+    ending.end().await;
+}
