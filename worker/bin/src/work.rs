@@ -1921,10 +1921,10 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             .lock()
             .expect("the network is not poisoned")
             .outside_written();
-        let Some((card, nets)) = written else {
+        let Some((card, nets, unanswered)) = written else {
             return;
         };
-        let held = virtax_network::outside_holds(&card, &nets);
+        let held = virtax_network::outside_holds(&card, &nets, unanswered);
         if held.is_ok() && self.outside_unread.swap(false, Ordering::SeqCst) {
             tracing::info!(%card, "the outside card's table is read back again");
         }
@@ -1934,7 +1934,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 let mut network = network.lock().expect("the network is not poisoned");
                 // An apply between the copy and the look wrote another set:
                 // the look compared the host with what is no longer meant.
-                if network.outside_written() != Some((card.clone(), nets.clone())) {
+                if network.outside_written() != Some((card.clone(), nets.clone(), unanswered)) {
                     return;
                 }
                 tracing::warn!(%card, nets = nets.len(), "the outside card's table is not on the host as the worker wrote it (something else on the host changed or wiped it): it is written again, and machines reach the outside again");

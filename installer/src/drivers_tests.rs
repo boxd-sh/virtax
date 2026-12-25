@@ -82,9 +82,14 @@ fn judged_with(
         ))
         .output()
         .expect("sh runs");
+    let said = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stderr).trim(),
+        String::from_utf8_lossy(&output.stdout).trim()
+    );
     (
         output.status.success(),
-        String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        said.trim().to_owned(),
         std::fs::read_to_string(&asked).unwrap_or_default(),
     )
 }
@@ -277,23 +282,45 @@ fn the_kernel_s_build_directory_s_configuration_is_read_before_the_one_in_boot()
 }
 
 #[test]
-fn the_socket_match_is_asked_of_every_worker_and_a_module_of_it_is_had() {
+fn a_kernel_without_the_socket_match_is_warned_of_and_never_refused() {
     for (symbol, driver) in [
         ("NFT_SOCKET", "nft_socket"),
         ("NF_SOCKET_IPV4", "nf_socket_ipv4"),
     ] {
         let config = without(&[symbol]);
         let (passed, said, _) = judged(Some(&config), &[], WORKER);
-        assert!(!passed, "{symbol}");
-        assert!(
-            said.contains(&format!(
-                "the kernel's {driver} driver, for the host's silence for its machines' connections it has no record of, which this kernel is built without (CONFIG_{symbol})"
-            )),
-            "{said}"
+        assert!(passed, "an install or an upgrade goes on: {said}");
+        assert_eq!(
+            said,
+            format!(
+                "warning: kernel {RUNNING} has no {driver} (CONFIG_{symbol}): the worker runs without the rule that keeps its host from answering a machine's connection to the outside, so the host may answer one with a reset after a boot"
+            )
         );
+        let (passed, said, _) = judged(Some(&config), &[driver], WORKER);
         assert!(
-            judged(Some(&config), &[driver], WORKER).0,
-            "a module of {driver} is had"
+            passed && said.is_empty(),
+            "a module of {driver} is had: {said}"
         );
     }
+    let (passed, said, _) = judged(
+        Some(&without(&["NFT_SOCKET", "NF_SOCKET_IPV4"])),
+        &[],
+        WORKER,
+    );
+    assert!(passed);
+    assert!(
+        said.contains(
+            "has no nft_socket (CONFIG_NFT_SOCKET), nf_socket_ipv4 (CONFIG_NF_SOCKET_IPV4): "
+        ),
+        "{said}"
+    );
+    let (passed, said, _) = judged(Some(&without(&["NFT_SOCKET", "DUMMY"])), &[], WORKER);
+    assert!(
+        !passed,
+        "what is needed is still refused, and the warning said beside it: {said}"
+    );
+    assert!(
+        said.contains("warning: kernel") && said.contains("CONFIG_DUMMY"),
+        "{said}"
+    );
 }

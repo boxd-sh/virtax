@@ -3808,9 +3808,9 @@ fn a_single_nodes_masquerade_keeps_its_source_ports_off_the_range() {
             matches!((within, plain), (Some(within), Some(plain)) if within < plain),
             "the rest is translated plainly, after TCP and UDP took the span: {text}"
         );
-        let (_, nets) = network.outside_written().expect("written");
+        let (_, nets, _) = network.outside_written().expect("written");
         assert!(
-            crate::outside_holds(&card, &nets).expect("nft runs"),
+            crate::outside_holds(&card, &nets, true).expect("nft runs"),
             "the look over the table still finds it whole"
         );
     });
@@ -3833,7 +3833,8 @@ fn the_outside_table_wiped_behind_the_network_is_found_and_written_again_with_it
             .tap(&first, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
             .expect("a tap");
         network.apply(&routes(&first)).expect("apply");
-        let (written_card, nets) = network.outside_written().expect("written");
+        let (written_card, nets, unanswered) = network.outside_written().expect("written");
+        assert!(unanswered, "this kernel takes the table");
         assert_eq!(written_card, card);
         assert_eq!(
             nets,
@@ -3841,7 +3842,7 @@ fn the_outside_table_wiped_behind_the_network_is_found_and_written_again_with_it
                 .into_iter()
                 .collect::<BTreeSet<_>>()
         );
-        assert!(crate::outside_holds(&card, &nets).expect("nft runs"));
+        assert!(crate::outside_holds(&card, &nets, true).expect("nft runs"));
         let wiped = std::process::Command::new("nft")
             .args(["flush", "ruleset"])
             .status()
@@ -3851,12 +3852,12 @@ fn the_outside_table_wiped_behind_the_network_is_found_and_written_again_with_it
             "something else on the host wipes every rule"
         );
         assert!(
-            !crate::outside_holds(&card, &nets).expect("nft runs"),
+            !crate::outside_holds(&card, &nets, true).expect("nft runs"),
             "the look finds the table gone"
         );
         network.outside_again().expect("written again");
         assert!(
-            crate::outside_holds(&card, &nets).expect("nft runs"),
+            crate::outside_holds(&card, &nets, true).expect("nft runs"),
             "back, with its rule and its nets"
         );
         let unanswered = std::process::Command::new("nft")
@@ -3868,12 +3869,12 @@ fn the_outside_table_wiped_behind_the_network_is_found_and_written_again_with_it
             "the table that answers nothing taken away alone"
         );
         assert!(
-            !crate::outside_holds(&card, &nets).expect("nft runs"),
+            !crate::outside_holds(&card, &nets, true).expect("nft runs"),
             "the look finds it gone"
         );
         network.outside_again().expect("written again");
         assert!(
-            crate::outside_holds(&card, &nets).expect("nft runs"),
+            crate::outside_holds(&card, &nets, true).expect("nft runs"),
             "back"
         );
     });
@@ -3896,8 +3897,8 @@ fn an_outside_net_deleted_from_the_set_behind_the_network_is_found_and_written_a
             .tap(&first, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
             .expect("a tap");
         network.apply(&routes(&first)).expect("apply");
-        let (_, nets) = network.outside_written().expect("written");
-        assert!(crate::outside_holds(&card, &nets).expect("nft runs"));
+        let (_, nets, _) = network.outside_written().expect("written");
+        assert!(crate::outside_holds(&card, &nets, true).expect("nft runs"));
         let deleted = std::process::Command::new("nft")
             .args([
                 "delete",
@@ -3914,11 +3915,11 @@ fn an_outside_net_deleted_from_the_set_behind_the_network_is_found_and_written_a
             "one net taken from the set, the table left"
         );
         assert!(
-            !crate::outside_holds(&card, &nets).expect("nft runs"),
+            !crate::outside_holds(&card, &nets, true).expect("nft runs"),
             "the look finds the set short of a net"
         );
         network.outside_again().expect("written again");
-        assert!(crate::outside_holds(&card, &nets).expect("nft runs"));
+        assert!(crate::outside_holds(&card, &nets, true).expect("nft runs"));
     });
 }
 
@@ -4684,7 +4685,7 @@ fn what_could_be_a_machine_s_and_no_socket_of_the_host_s_takes_is_not_answered()
             public: vec!["203.0.113.0/24".parse().expect("a block")],
             kept_for_boot: kept.clone(),
         };
-        crate::outside::keep(&card).expect("the table");
+        assert!(crate::outside::keep(&card).expect("the table"));
         let listening =
             std::net::TcpListener::bind((HOST, 2222)).expect("a listener of the host's");
         let answered = |to: (Ipv4Addr, u16), flags: u8| {
@@ -4722,7 +4723,7 @@ fn what_could_be_a_machine_s_and_no_socket_of_the_host_s_takes_is_not_answered()
             public: Vec::new(),
             ..card.clone()
         };
-        crate::outside::keep(&single).expect("the table, of a single node");
+        assert!(crate::outside::keep(&single).expect("the table, of a single node"));
         assert!(
             !answered((HOST, 50000), ACK),
             "in the span the machines' connections take theirs from: dropped"
@@ -4879,4 +4880,70 @@ fn a_machine_s_connection_through_a_host_that_boots_goes_on_with_the_table_kept_
         taken,
         "the machine sends again and takes what the outside sends"
     );
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_kernel_that_refuses_the_table_that_answers_nothing_still_gives_machines_their_way_out() {
+    isolated("unanswered-refused", |mut settings| {
+        let made = tempfile::tempdir().expect("a directory");
+        let refusing = made.path().join("nft");
+        std::fs::write(
+            &refusing,
+            "#!/bin/sh\n\
+             if [ \"$1\" = -f ]; then\n\
+             \tinput=$(cat)\n\
+             \tcase \"$input\" in *'socket transparent'*) echo 'Error: Could not process rule: No such file or directory' >&2; exit 1 ;; esac\n\
+             \tprintf '%s\\n' \"$input\" | exec nft \"$@\"\n\
+             fi\n\
+             exec nft \"$@\"\n",
+        )
+        .expect("an nft of a kernel without nft_socket");
+        std::fs::set_permissions(
+            &refusing,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .expect("runnable");
+        crate::outside::NFT.with(|nft| *nft.borrow_mut() = Some(refusing));
+        let mut netlink = Netlink::open().expect("a netlink socket");
+        netlink
+            .make_pair("vx-refused", "vx-refused-peer")
+            .expect("a card");
+        let card: CardName = "vx-refused".parse().expect("a device name");
+        let kept = kept_for_boot();
+        std::fs::write(&kept, "kept by a kernel that took it once").expect("kept before");
+        settings.outside = Some(Outside {
+            card: card.clone(),
+            source_ports: None,
+            public: Vec::new(),
+            kept_for_boot: kept.clone(),
+        });
+        let mut network = Network::open(settings).expect("the network opens all the same");
+        let first = tap("vx-refused-1");
+        network
+            .tap(&first, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
+            .expect("a tap");
+        network.apply(&routes(&first)).expect("apply");
+        let table = nft(&["list", "table", "ip", "virtax-net"]).expect("the machines' way out");
+        assert!(
+            table.contains("oifname \"vx-refused\" ip saddr @nets masquerade")
+                && table.contains("10.1.2.3"),
+            "{table}"
+        );
+        assert!(nft(&["list", "table", "ip", "virtax-unanswered"]).is_err());
+        assert!(
+            !kept.exists(),
+            "nothing is left for the boot to load and the kernel to refuse"
+        );
+        let (_, nets, unanswered) = network.outside_written().expect("written");
+        assert!(!unanswered);
+        assert!(
+            crate::outside_holds(&card, &nets, false).expect("nft runs"),
+            "the look counts only what the host took"
+        );
+        network
+            .outside_again()
+            .expect("written again, the refusal said once and not failed");
+        assert!(!kept.exists());
+    });
 }

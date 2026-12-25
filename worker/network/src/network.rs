@@ -230,6 +230,10 @@ pub struct Network {
     /// them, so a move's applies write nothing; none until the first write,
     /// and none again after a write that failed.
     translated: Option<BTreeSet<Ipv4Addr>>,
+    /// Whether the host took the table that keeps it from answering its
+    /// machines' connections at its last write: a kernel without nft_socket
+    /// does not, and is then never asked for it.
+    unanswered: bool,
     /// How many times the translation was written, for the tests.
     pub(crate) translations: u64,
     _watch: Watch,
@@ -414,6 +418,7 @@ impl Network {
             dropped: Vec::new(),
             nodes,
             translated: None,
+            unanswered: false,
             translations: 0,
             _watch: watch,
             #[cfg(test)]
@@ -434,7 +439,7 @@ impl Network {
         )?;
         network.fabric = network.open_fabric()?;
         if let Some(outside) = &network.settings.outside {
-            outside::keep(outside)?;
+            network.unanswered = outside::keep(outside)?;
         }
         network.edge = match network.settings.edges.as_slice() {
             [] => {
@@ -1258,12 +1263,18 @@ impl Network {
         Ok(())
     }
 
-    /// The outside card and the nets its translation was last written for:
-    /// what a look at the host, outside the network's lock, compares the
-    /// host's table with. None without an outside card or a write yet.
-    pub fn outside_written(&self) -> Option<(CardName, BTreeSet<Ipv4Addr>)> {
+    /// The outside card, the nets its translation was last written for, and
+    /// whether the host took the table that keeps it from answering its
+    /// machines' connections: what a look at the host, outside the network's
+    /// lock, compares the host's tables with. None without an outside card or
+    /// a write yet.
+    pub fn outside_written(&self) -> Option<(CardName, BTreeSet<Ipv4Addr>, bool)> {
         let outside = self.settings.outside.as_ref()?;
-        Some((outside.card.clone(), self.translated.clone()?))
+        Some((
+            outside.card.clone(),
+            self.translated.clone()?,
+            self.unanswered,
+        ))
     }
 
     /// Writes the outside card's table and its translation again, for the
@@ -1272,7 +1283,7 @@ impl Network {
         let (Some(outside), Some(nets)) = (&self.settings.outside, &self.translated) else {
             return Ok(());
         };
-        outside::keep(outside)?;
+        self.unanswered = outside::keep(outside)?;
         self.translations += 1;
         outside::translate(nets.iter().copied())
     }
