@@ -316,6 +316,11 @@ host_id = "00000000-0000-4000-8000-000000000001"
 [worker.storage.pools.storage-1]
 nguid = "00000000-0000-4000-8000-0000000000aa"
 
+[[cluster.ranges]]
+name = "hosts"
+use = "hosts"
+blocks = ["203.0.113.0/24"]
+
 [[ingress]]
 name = "ingress-0"
 ssh = "ubuntu@10.0.0.3"
@@ -1103,6 +1108,11 @@ at = "10.0.0.20"
 file = "/var/lib/virtax/pool.img"
 size = "32GiB"
 
+[[cluster.ranges]]
+name = "hosts"
+use = "hosts"
+blocks = ["203.0.113.0/24"]
+
 [[ingress]]
 name = "ingress-0"
 ssh = "ubuntu@10.0.0.30"
@@ -1177,6 +1187,11 @@ at = "10.0.0.20"
 [worker.storage.pools.local-file]
 file = "/var/lib/virtax/pool.img"
 size = "32GiB"
+
+[[cluster.ranges]]
+name = "hosts"
+use = "hosts"
+blocks = ["203.0.113.0/24"]
 
 [[ingress]]
 name = "ingress-0"
