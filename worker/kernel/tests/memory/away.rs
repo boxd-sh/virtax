@@ -2904,3 +2904,135 @@ fn reads_of_pages_put_away_go_at_the_files_rate() {
     );
     stop_putting_away(&control);
 }
+
+/// With the file full, a fault waits for room only for the memory it takes:
+/// a read of a page no layer has maps the zero page and takes none, so it
+/// never waits; a write onto a page laid as zeros makes a page for it, so it
+/// waits as any write does, and the machines hold no more than keep.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn with_the_file_full_a_fault_waits_for_room_only_for_the_memory_it_takes() {
+    const FILLER: u64 = 256 * MIB / PAGE;
+    const SMALL: u64 = 16;
+    const KEEP: u64 = 32 * MIB;
+    let run = std::process::id();
+    let control = crate::common::open().unwrap();
+    let file = File::made("full-needed", 32 * MIB);
+    // The small region's first half laid as zeros before its memory is taken.
+    let small = control
+        .create(Bytes(SMALL * PAGE), &[], &crate::common::own())
+        .unwrap()
+        .unwrap();
+    let name = crate::common::memory(&format!("full-needed-small-{run}"));
+    control.map(&small.name, &name, Bytes(0)).unwrap().unwrap();
+    control
+        .write_zeros(
+            &small.name,
+            Pages {
+                from: Bytes(0),
+                size: Bytes(SMALL / 2 * PAGE),
+            },
+        )
+        .unwrap()
+        .unwrap();
+    let small_mapping = Mapping::of(Memory::take(&name).unwrap().unwrap());
+    let away = put_away(&control, &file, KEEP);
+    let (filler_region, filler_mapping) =
+        mapped(&control, FILLER, &[], &format!("full-needed-{run}"));
+    let host = file.host();
+    let written = std::sync::atomic::AtomicU64::new(0);
+    let stop = AtomicBool::new(false);
+    let (read_at_once, write_waited, most_held) = std::thread::scope(|scope| {
+        let (written, stop, address) = (&written, &stop, filler_mapping.address());
+        let filler = scope.spawn(move || {
+            for index in 0..FILLER {
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                address.write(index, 0x61);
+                written.store(index + 1, Ordering::Release);
+            }
+        });
+        // Until the filler waits for room: the file is full.
+        let mut seen = 0;
+        let mut since = Instant::now();
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while since.elapsed() < Duration::from_millis(500) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+            let now = written.load(Ordering::Acquire);
+            assert!(
+                !filler.is_finished(),
+                "the region was written whole: nothing waited for room"
+            );
+            if now != seen {
+                (seen, since) = (now, Instant::now());
+            }
+        }
+        assert_eq!(held(&control).room, Bytes(0), "the file is full");
+        let (reading, writing) = (small_mapping.address(), small_mapping.address());
+        let reader = scope.spawn(move || reading.read(SMALL - 1));
+        let started = Instant::now();
+        while !reader.is_finished() && started.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let read_at_once = reader.is_finished();
+        let writer = scope.spawn(move || writing.write(0, 0x62));
+        let mut most_held = 0;
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(1) {
+            most_held = most_held.max(held(&control).in_memory.0);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let write_waited = !writer.is_finished();
+        stop.store(true, Ordering::Release);
+        control.put_away(Some(&host), None).unwrap();
+        filler.join().unwrap();
+        assert_eq!(
+            reader.join().unwrap(),
+            0,
+            "a page no layer has reads as zeros"
+        );
+        writer.join().unwrap();
+        (read_at_once, write_waited, most_held)
+    });
+    println!(
+        "virtax-try: with the file full, a read of a page no layer has {}; a write onto a page laid as zeros {}; the machines held at most {} KiB against a keep of {} KiB",
+        if read_at_once {
+            "returned at once"
+        } else {
+            "waited for room"
+        },
+        if write_waited {
+            "waited for room"
+        } else {
+            "went through at once"
+        },
+        most_held >> 10,
+        KEEP >> 10
+    );
+    assert!(
+        read_at_once,
+        "a read that takes no memory never waits for room"
+    );
+    assert!(
+        write_waited,
+        "a write onto a page laid as zeros waits for room, as any write that takes memory"
+    );
+    assert!(
+        most_held <= KEEP,
+        "the machines hold no more than keep: {} KiB against {} KiB",
+        most_held >> 10,
+        KEEP >> 10
+    );
+    assert_eq!(
+        small_mapping.page(0)[100],
+        0x62,
+        "the write went in once there was room"
+    );
+    removed(
+        &control,
+        vec![(filler_region, filler_mapping), (small, small_mapping)],
+    );
+    drop(away);
+    stop_putting_away(&control);
+}
