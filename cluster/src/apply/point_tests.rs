@@ -356,3 +356,6 @@ mod starting_tests;
 
 #[cfg(test)]
 mod ended_tests;
+
+#[cfg(test)]
+mod own_disks_tests;
