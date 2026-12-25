@@ -823,6 +823,18 @@ async fn preflight(
         if let Some(outside) = &node.outside {
             check.push_str(&outside_check(&name, outside));
         }
+        let file_pools: Vec<(&str, u64)> = node
+            .storage
+            .pools
+            .values()
+            .filter_map(|pool| match pool {
+                crate::spec::StoragePoolSpec::File { file, size, .. } => {
+                    Some((file.as_str(), size.0))
+                }
+                _ => None,
+            })
+            .collect();
+        check.push_str(&crate::disk::disk_check(&node.storage.local, &file_pools));
         if let Some(put_away) = &node.put_away {
             let file = put_away
                 .file
@@ -874,6 +886,7 @@ async fn preflight(
     let mut single = Vec::new();
     let mut hosts = BTreeMap::new();
     let mut memory = BTreeMap::new();
+    let mut disks = BTreeMap::new();
     while let Some(joined) = checks.join_next().await {
         match joined.context("preflight task panicked")? {
             Ok(((name, said, asked), host)) => {
@@ -896,6 +909,9 @@ async fn preflight(
                 if let Some(said) = host.memory {
                     memory.insert(name.clone(), said);
                 }
+                if let Some(look) = host.disk {
+                    disks.insert(name.clone(), look);
+                }
                 hosts.insert(name, host.host);
             }
             Err(error) => failed.push(format!("{error:#}")),
@@ -907,8 +923,21 @@ async fn preflight(
     failed.extend(listens_by_host(&hosts, &listening));
     failed.extend(reached_by_host(&hosts, &addresses(spec), &listening));
     failed.extend(ingress_beside_worker(spec, &hosts));
-    let (short, below) = memory_by_host(spec, &hosts, &memory);
+    let (short, mut below) = memory_by_host(spec, &hosts, &memory);
     failed.extend(short);
+    for node in &spec.worker {
+        let Some(look) = disks.get(&node.name) else {
+            continue;
+        };
+        let installs = installed
+            .iter()
+            .find(|(name, ..)| *name == node.name)
+            .is_none_or(|(_, _, release)| release.is_none());
+        let (refused, said) =
+            crate::disk::disk_judged(&node.name, &node.storage.local, look, installs);
+        failed.extend(refused);
+        below.extend(said);
+    }
     if !strict.is_empty() {
         let known = known_of(base_url, &installed, &manifest.version).await;
         failed.extend(strict_refusals(
@@ -2126,14 +2155,18 @@ sudo -n true >/dev/null 2>&1 || { echo "passwordless sudo is required" >&2; exit
     for warning in warnings(&output.stdout) {
         println!("  warning: {name} ({target}): {warning}");
     }
-    Ok(HostLooked { host, memory })
+    let disk = crate::disk::disk_look(&output.stdout);
+    Ok(HostLooked { host, memory, disk })
 }
 
 /// What the preflight found of the host a node is on: the host, as the host
-/// tells it, and its memory as the kernel counts it (MemTotal), when it says.
+/// tells it, its memory as the kernel counts it (MemTotal), and for a worker
+/// the room of its layers' file system, when it says them.
 pub(crate) struct HostLooked {
     host: String,
     memory: Option<u64>,
+    /// What a worker's host said of the file system its layers are on.
+    disk: Option<crate::disk::DiskLook>,
 }
 
 const MIB: u64 = 1 << 20;
@@ -2153,7 +2186,10 @@ fn has(memory: u64, size: u64) -> bool {
 }
 
 /// A size as a person says it: MiB under a GiB, GiB with a tenth above.
-fn shown(bytes: u64) -> String {
+pub(crate) fn shown(bytes: u64) -> String {
+    if bytes == 0 {
+        return "0 B".to_owned();
+    }
     match bytes < GIB {
         true => format!("{} MiB", bytes / MIB),
         false => {
