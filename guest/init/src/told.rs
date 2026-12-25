@@ -227,6 +227,9 @@ pub fn tell(root: &Path, told: &[File], earlier: &[File]) -> io::Result<()> {
         by_path.entry(wrote.path.as_str()).or_default().push(wrote);
     }
     let mut directory = None;
+    // One descriptor for each directory files are written in, shared by them
+    // until each is placed or taken away.
+    let mut directories = BTreeMap::new();
     let mut comparing = settled;
     for file in last.into_values() {
         // A file already there as told is left as it is, once a telling of
@@ -241,10 +244,11 @@ pub fn tell(root: &Path, told: &[File], earlier: &[File]) -> io::Result<()> {
             }
         }
         // Written, then let go: whatever its size, a telling holds none of
-        // the files it wrote open.
+        // the files it wrote open, only their directories.
         let mut written =
             crate::machine::stage_file(root, file, refuse, crate::machine::Durable::Later)?;
         written.let_go();
+        written.share(&mut directories);
         staged.push(written);
     }
     let recorded_paths: BTreeSet<&str> = recorded.iter().map(|wrote| wrote.path.as_str()).collect();
@@ -299,13 +303,12 @@ pub fn tell(root: &Path, told: &[File], earlier: &[File]) -> io::Result<()> {
     // record's too, all at once, so that the file system takes their syncs
     // together.
     record.let_go();
-    synced_together(&top, staged.iter().chain([&record]))?;
+    synced_together(staged.iter().chain([&record]))?;
     // From the first rename until this telling settles, what it placed may
     // be in memory only: a telling until then writes every file again.
     settled_roots().remove(&root_at);
-    let (directory, name) = record.place()?;
-    touched.add(&directory, record_parent, &name)?;
-    drop(directory);
+    record.place_in(&record_directory)?;
+    touched.add(&record_directory, record_parent, record_name)?;
     // Each directory taken again by its way once for the files after one
     // another in it; a file is placed only in the directory it was written in.
     let mut within: Option<(Vec<u8>, OwnedFd)> = None;
@@ -535,13 +538,9 @@ fn holds(opened: &OwnedFd, told: &[u8]) -> bool {
     }
 }
 
-/// Syncs the data of every staged file, a few at once: each thread takes a
-/// file's directory again by its way once for the files after one another
-/// in it, and holds that directory and one file open at a time.
-fn synced_together<'a>(
-    top: &OwnedFd,
-    staged: impl Iterator<Item = &'a crate::machine::Staged>,
-) -> io::Result<()> {
+/// Syncs the data of every staged file, a few at once, each opened again
+/// in the directory it holds and let go once synced.
+fn synced_together<'a>(staged: impl Iterator<Item = &'a crate::machine::Staged>) -> io::Result<()> {
     const AT_ONCE: usize = 16;
     let staged: Vec<&crate::machine::Staged> = staged.collect();
     let share = staged.len().div_ceil(AT_ONCE).max(1);
@@ -549,19 +548,7 @@ fn synced_together<'a>(
         let syncing: Vec<_> = staged
             .chunks(share)
             .map(|some| {
-                scope.spawn(move || {
-                    let mut within: Option<(&[u8], OwnedFd)> = None;
-                    some.iter().try_for_each(|staged| {
-                        let parent = staged.parent.as_slice();
-                        let directory = match within.take() {
-                            Some((way, directory)) if way == parent => directory,
-                            _ => crate::way::existing(top, parent)?,
-                        };
-                        staged.sync_data_in(&directory)?;
-                        within = Some((parent, directory));
-                        Ok(())
-                    })
-                })
+                scope.spawn(move || some.iter().try_for_each(|staged| staged.sync_data_again()))
             })
             .collect();
         syncing.into_iter().try_for_each(|syncing| {
