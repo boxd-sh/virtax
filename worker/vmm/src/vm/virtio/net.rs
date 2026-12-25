@@ -43,6 +43,12 @@ const MQ_VQ_PAIRS_SET: u8 = 0;
 /// The most of a command a device reads: its class, its command and the
 /// pairs of VQ_PAIRS_SET.
 const COMMAND: usize = 4;
+/// The least time between two changes of the queues a net's tap gives packets
+/// to. Each change detaches or attaches a queue under the host's rtnl, and
+/// each detach waits out an expedited RCU grace period, which interrupts every
+/// CPU of the host: a driver that changes its pairs over and over is answered
+/// no faster than this, so that only its machine waits.
+const APART: std::time::Duration = std::time::Duration::from_millis(10);
 
 pub type Mac = [u8; 6];
 
@@ -93,12 +99,29 @@ struct Control {
 struct Used {
     taps: Arc<Queues>,
     attached: Vec<bool>,
+    /// When the tap's queues last changed.
+    changed: Option<std::time::Instant>,
+    /// The queues attached or detached since the net was made.
+    changes: u64,
 }
 
 impl Used {
     fn new(taps: Arc<Queues>) -> Self {
         let attached = vec![true; taps.0.len()];
-        Self { taps, attached }
+        Self {
+            taps,
+            attached,
+            changed: None,
+            changes: 0,
+        }
+    }
+
+    /// Giving packets to the first `pairs` queues only changes the tap.
+    fn changes(&self, pairs: usize) -> bool {
+        self.attached
+            .iter()
+            .enumerate()
+            .any(|(index, attached)| *attached != (index < pairs))
     }
 
     fn pairs(&self) -> usize {
@@ -121,6 +144,8 @@ impl Used {
         for (index, attached) in self.attached.iter_mut().enumerate() {
             let wanted = index < pairs;
             if *attached != wanted {
+                self.changed = Some(std::time::Instant::now());
+                self.changes += 1;
                 self.taps.attach(index, wanted)?;
                 *attached = wanted;
             }
@@ -429,11 +454,12 @@ impl Drop for Net {
     fn drop(&mut self) {
         self.reset().end();
         let unread = self.taps.unread();
+        let changes = lock(&self.used).changes;
         let dropped =
             std::fs::read_to_string(format!("/sys/class/net/{}/statistics/tx_dropped", self.tap))
                 .ok()
                 .and_then(|text| text.trim().parse::<u64>().ok());
-        tracing::info!(tap = %self.tap, unread, ?dropped, "the frames left unread on the tap as the vmm lets it go, and those it dropped");
+        tracing::info!(tap = %self.tap, unread, ?dropped, changes, "the frames left unread on the tap as the vmm lets it go, those it dropped, and the tap's queues attached or detached");
     }
 }
 
@@ -449,7 +475,9 @@ impl Commands {
     /// follows): VQ_PAIRS_SET is carried out before it is answered OK, so
     /// that the tap gives no packet to a pair the driver no longer reads;
     /// every other command is of a feature the net does not offer, and is
-    /// answered ERR.
+    /// answered ERR. A change comes no sooner than [`APART`] after the last,
+    /// so a driver that changes its pairs over and over waits for its
+    /// answers; one that asks for the pairs it has is answered at once.
     fn answer(&self, said: &[u8]) -> u8 {
         let [CTRL_MQ, MQ_VQ_PAIRS_SET, low, high, ..] = *said else {
             return ERR;
@@ -458,11 +486,22 @@ impl Commands {
             return ERR;
         }
         let pairs = usize::from(u16::from_le_bytes([low, high]));
-        let mut used = lock(&self.used);
-        if pairs == 0 || pairs > used.attached.len() {
-            return ERR;
+        let wait = {
+            let used = lock(&self.used);
+            if pairs == 0 || pairs > used.attached.len() {
+                return ERR;
+            }
+            if !used.changes(pairs) {
+                return OK;
+            }
+            used.changed
+                .map(|changed| APART.saturating_sub(changed.elapsed()))
+        };
+        if let Some(wait) = wait.filter(|wait| !wait.is_zero()) {
+            std::thread::sleep(wait);
         }
-        match used.only(pairs) {
+        let done = lock(&self.used).only(pairs);
+        match done {
             Ok(()) => OK,
             Err(error) => {
                 tracing::warn!(%error, pairs, "the tap cannot give packets to the queue pairs the guest asks");
@@ -753,6 +792,11 @@ mod tests {
             4,
             "until its driver says, a net carries packets on every pair"
         );
+        assert_eq!(
+            lock(&net.used).changes,
+            0,
+            "a net started by its driver changes nothing on the tap"
+        );
         for (n, (said, answer, pairs)) in [
             (&[4u8, 0, 4, 0][..], 0u8, 4usize),
             (&[4, 0, 2, 0], 0, 2),
@@ -774,6 +818,13 @@ mod tests {
                 pairs,
                 "the tap's queues given packets after {said:?}"
             );
+            if n == 0 {
+                assert_eq!(
+                    lock(&net.used).changes,
+                    0,
+                    "a driver that says, as it starts, all the pairs it has changes nothing"
+                );
+            }
         }
         let began = std::time::Instant::now();
         for _ in 0..100 {
@@ -794,6 +845,57 @@ mod tests {
             "a driver started again is given every pair again"
         );
         net.quiesce().expect("quiet");
+    }
+
+    /// A driver that changes its pairs over and over, as fast as it is
+    /// answered, gets through no more than one change in [`APART`]: what its
+    /// changes cost the host is bounded, and it is the one that waits. One
+    /// that asks for the pairs it has changes nothing and waits for nothing.
+    #[test]
+    #[ignore = "makes a tap: needs root"]
+    fn a_driver_that_changes_its_pairs_over_and_over_is_answered_no_faster_than_the_host_can_bear()
+    {
+        let tap = Tap::new("l");
+        let commands = Commands {
+            used: Arc::new(Mutex::new(Used::new(Arc::new(
+                Queues::open(&tap.0, 4).expect("the tap's queues"),
+            )))),
+            multi: true,
+        };
+        let began = std::time::Instant::now();
+        for _ in 0..10_000 {
+            assert_eq!(commands.answer(&[4, 0, 4, 0]), OK);
+        }
+        assert_eq!(
+            lock(&commands.used).changes,
+            0,
+            "asking for the pairs it has changes nothing"
+        );
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(1),
+            "and waits for nothing: {:?}",
+            began.elapsed()
+        );
+        let second = std::time::Duration::from_secs(1);
+        let began = std::time::Instant::now();
+        let mut rounds = 0u32;
+        while began.elapsed() < second {
+            assert_eq!(commands.answer(&[4, 0, 1, 0]), OK);
+            assert_eq!(commands.answer(&[4, 0, 4, 0]), OK);
+            rounds += 1;
+        }
+        let elapsed = began.elapsed();
+        let changes = lock(&commands.used).changes;
+        println!(
+            "virtax-try: a driver looping 1 and 4 pairs got {rounds} rounds and {changes} attaches or detaches in {elapsed:?}"
+        );
+        let most =
+            u64::from(u32::try_from(elapsed.as_millis() / APART.as_millis()).unwrap() + 1) * 3;
+        assert!(
+            changes <= most,
+            "{changes} changes of the tap's queues in {elapsed:?}, past {most}"
+        );
+        assert_eq!(attached(&tap.0), 4, "the last answer is carried out");
     }
 
     /// The pairs a driver uses go with the machine's state: a net started
@@ -843,6 +945,11 @@ mod tests {
         ))
         .expect("activated again");
         assert_eq!(attached(&tap.0), 3, "and goes on so after a pause");
+        assert_eq!(
+            lock(&net.used).changes,
+            1,
+            "a wake changes the tap only to the pairs of the state, and a pause not at all"
+        );
         net.quiesce().expect("quiet");
         net.restore_more(&saved::Device::default())
             .expect("restored");
