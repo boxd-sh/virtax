@@ -625,7 +625,11 @@ fn a_region_a_write_lays_into_is_mapped_only_once_the_write_has_ended() {
         std::thread::spawn(move || {
             let control = crate::common::open().unwrap();
             control
-                .write(&region, Bytes(0), &vec![0x44u8; usize::try_from(4 * PAGE).unwrap()])
+                .write(
+                    &region,
+                    Bytes(0),
+                    &vec![0x44u8; usize::try_from(4 * PAGE).unwrap()],
+                )
                 .unwrap()
                 .is_ok()
         })
@@ -638,7 +642,10 @@ fn a_region_a_write_lays_into_is_mapped_only_once_the_write_has_ended() {
     let during = control.map(&region.name, &name, Bytes(0));
     let refused = matches!(&during, Err(error) if error.raw_os_error() == Some(libc::EBUSY));
     std::fs::write(&hold, "0\n").expect("the module lets the write go");
-    assert!(writing.join().expect("the write ends"), "the write lays its pages");
+    assert!(
+        writing.join().expect("the write ends"),
+        "the write lays its pages"
+    );
     if refused {
         control.map(&region.name, &name, Bytes(0)).unwrap().unwrap();
     }
@@ -652,16 +659,37 @@ fn a_region_a_write_lays_into_is_mapped_only_once_the_write_has_ended() {
     let returned = seal.recv_timeout(std::time::Duration::from_secs(10));
     println!(
         "virtax-try: a map during a write() into a region of no memory was {}; the seal of the memory {}",
-        if refused { "answered busy" } else { "let through" },
-        if returned.is_ok() { "returned" } else { "did not return in 10 s" }
+        if refused {
+            "answered busy"
+        } else {
+            "let through"
+        },
+        if returned.is_ok() {
+            "returned"
+        } else {
+            "did not return in 10 s"
+        }
     );
-    assert!(refused, "a map during a write into the region is answered busy");
+    assert!(
+        refused,
+        "a map during a write into the region is answered busy"
+    );
     assert_eq!(returned, Ok(true), "the memory's seal returns at once");
     let mut read = vec![0u8; usize::try_from(SIZE * PAGE).unwrap()];
     control
-        .read(&region.name, Pages { from: Bytes(0), size: Bytes(SIZE * PAGE) }, &mut read)
+        .read(
+            &region.name,
+            Pages {
+                from: Bytes(0),
+                size: Bytes(SIZE * PAGE),
+            },
+            &mut read,
+        )
         .unwrap()
         .unwrap();
     assert_eq!(read[100], 0x44, "the region holds what the write laid");
-    assert_eq!(control.remove(&region.name).unwrap(), Ok(region.name.clone()));
+    assert_eq!(
+        control.remove(&region.name).unwrap(),
+        Ok(region.name.clone())
+    );
 }
