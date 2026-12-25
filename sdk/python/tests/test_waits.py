@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
+from collections.abc import Iterator
 
 import grpc
 import pytest
@@ -191,6 +192,53 @@ def test_a_move_called_off_ends_with_the_workers_words_once_it_is_known_to_be_th
         arrival = client.machine.move("mch_1", to="worker-2", wait=True)
         assert isinstance(arrival, virtax.CalledOff)
         assert arrival.doing == "move" and arrival.why == "worker-2 did not take the machine in time"
+
+
+def test_a_call_off_told_after_another_event_of_its_change_ends_the_wait_though_the_events_broke_between_them() -> None:
+    """Several events can share one position, the events of one change: events that break between two of them are
+    followed again from the position before, so the second still comes, here the call-off's, the only thing that tells
+    a call-off the node behind the move still shows is this move's."""
+    from virtax._proto.virtax.control import cluster_pb2
+
+    from .fake import Failing
+
+    with serving() as (fake, at), virtax.Client(at) as client:
+        off = _placed(on="worker-1")
+        off.called_off.doing = cluster_model.DOING_MOVE
+        off.called_off.why = "worker-2 did not take the machine in time"
+        fake.answer("virtax.control.machine.Machine/Move", _placed(on="worker-1", moving="worker-2"))
+        fake.answer("virtax.control.machine.Machine/Get", off)
+        ready = cluster_pb2.Event(at=7)
+        ready.disk_ready.disk = "dsk_1"
+        called_off = cluster_pb2.Event(at=7)
+        called_off.machine_called_off.machine = "mch_1"
+        asked: list[int | None] = []
+
+        def logged(request: bytes, context: grpc.ServicerContext) -> Iterator[object]:
+            given = cluster_pb2.EventsRequest.FromString(request)
+            after = given.after if given.HasField("after") else None
+            asked.append(after)
+            time.sleep(0.2)
+            for event in (ready, called_off):
+                if after is not None and after != 0 and event.at <= after:
+                    continue
+                yield event
+                if len(asked) == 1:
+                    yield Failing(grpc.StatusCode.UNAVAILABLE, "the connection broke")
+            time.sleep(10)
+
+        fake.answer("virtax.control.cluster.Cluster/Events", logged)
+        ended: list[object] = []
+        waiting = threading.Thread(
+            target=lambda: ended.append(client.machine.move("mch_1", to="worker-2", wait=True)), daemon=True
+        )
+        waiting.start()
+        waiting.join(5)
+        assert ended, "the wait ends: the call-off's event came though the events broke before it"
+        arrival = ended[0]
+        assert isinstance(arrival, virtax.CalledOff), arrival
+        assert arrival.doing == "move" and arrival.why == "worker-2 did not take the machine in time"
+        assert asked[:2] == [None, 6]
 
 
 def _stopped_then_running() -> tuple[cluster_model.Placed, cluster_model.Placed]:
