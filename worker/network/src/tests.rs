@@ -1569,6 +1569,8 @@ fn the_outside_card_translates_every_net_and_no_other_table_is_touched() {
         settings.outside = Some(Outside {
             card,
             source_ports: None,
+            public: Vec::new(),
+            kept_for_boot: kept_for_boot(),
         });
         let mut network = Network::open(settings.clone()).expect("the network opens");
         let first = tap("vx-outside");
@@ -3722,6 +3724,8 @@ fn the_outside_cards_translation_is_written_only_when_the_nets_it_names_change_a
         settings.outside = Some(Outside {
             card: "vx-out".parse::<CardName>().expect("a card's name"),
             source_ports: None,
+            public: Vec::new(),
+            kept_for_boot: kept_for_boot(),
         });
         let mut network = Network::open(settings).expect("the network opens");
         let first = tap("vx-out-1");
@@ -3775,6 +3779,8 @@ fn a_single_nodes_masquerade_keeps_its_source_ports_off_the_range() {
         settings.outside = Some(Outside {
             card: card.clone(),
             source_ports: crate::widest_outside(&[30_000..=32_767, 80..=80]),
+            public: Vec::new(),
+            kept_for_boot: kept_for_boot(),
         });
         let mut network = Network::open(settings).expect("the network opens");
         let first = tap("vx-span-1");
@@ -3802,9 +3808,9 @@ fn a_single_nodes_masquerade_keeps_its_source_ports_off_the_range() {
             matches!((within, plain), (Some(within), Some(plain)) if within < plain),
             "the rest is translated plainly, after TCP and UDP took the span: {text}"
         );
-        let (_, nets) = network.outside_written().expect("written");
+        let (_, nets, _) = network.outside_written().expect("written");
         assert!(
-            crate::outside_holds(&card, &nets).expect("nft runs"),
+            crate::outside_holds(&card, &nets, true).expect("nft runs"),
             "the look over the table still finds it whole"
         );
     });
@@ -3818,6 +3824,8 @@ fn the_outside_table_wiped_behind_the_network_is_found_and_written_again_with_it
         settings.outside = Some(Outside {
             card: card.clone(),
             source_ports: None,
+            public: Vec::new(),
+            kept_for_boot: kept_for_boot(),
         });
         let mut network = Network::open(settings).expect("the network opens");
         let first = tap("vx-wiped-1");
@@ -3825,7 +3833,8 @@ fn the_outside_table_wiped_behind_the_network_is_found_and_written_again_with_it
             .tap(&first, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
             .expect("a tap");
         network.apply(&routes(&first)).expect("apply");
-        let (written_card, nets) = network.outside_written().expect("written");
+        let (written_card, nets, unanswered) = network.outside_written().expect("written");
+        assert!(unanswered, "this kernel takes the table");
         assert_eq!(written_card, card);
         assert_eq!(
             nets,
@@ -3833,7 +3842,7 @@ fn the_outside_table_wiped_behind_the_network_is_found_and_written_again_with_it
                 .into_iter()
                 .collect::<BTreeSet<_>>()
         );
-        assert!(crate::outside_holds(&card, &nets).expect("nft runs"));
+        assert!(crate::outside_holds(&card, &nets, true).expect("nft runs"));
         let wiped = std::process::Command::new("nft")
             .args(["flush", "ruleset"])
             .status()
@@ -3843,13 +3852,30 @@ fn the_outside_table_wiped_behind_the_network_is_found_and_written_again_with_it
             "something else on the host wipes every rule"
         );
         assert!(
-            !crate::outside_holds(&card, &nets).expect("nft runs"),
+            !crate::outside_holds(&card, &nets, true).expect("nft runs"),
             "the look finds the table gone"
         );
         network.outside_again().expect("written again");
         assert!(
-            crate::outside_holds(&card, &nets).expect("nft runs"),
+            crate::outside_holds(&card, &nets, true).expect("nft runs"),
             "back, with its rule and its nets"
+        );
+        let unanswered = std::process::Command::new("nft")
+            .args(["delete", "table", "ip", "virtax-unanswered"])
+            .status()
+            .expect("nft runs");
+        assert!(
+            unanswered.success(),
+            "the table that answers nothing taken away alone"
+        );
+        assert!(
+            !crate::outside_holds(&card, &nets, true).expect("nft runs"),
+            "the look finds it gone"
+        );
+        network.outside_again().expect("written again");
+        assert!(
+            crate::outside_holds(&card, &nets, true).expect("nft runs"),
+            "back"
         );
     });
 }
@@ -3862,6 +3888,8 @@ fn an_outside_net_deleted_from_the_set_behind_the_network_is_found_and_written_a
         settings.outside = Some(Outside {
             card: card.clone(),
             source_ports: None,
+            public: Vec::new(),
+            kept_for_boot: kept_for_boot(),
         });
         let mut network = Network::open(settings).expect("the network opens");
         let first = tap("vx-element-1");
@@ -3869,8 +3897,8 @@ fn an_outside_net_deleted_from_the_set_behind_the_network_is_found_and_written_a
             .tap(&first, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
             .expect("a tap");
         network.apply(&routes(&first)).expect("apply");
-        let (_, nets) = network.outside_written().expect("written");
-        assert!(crate::outside_holds(&card, &nets).expect("nft runs"));
+        let (_, nets, _) = network.outside_written().expect("written");
+        assert!(crate::outside_holds(&card, &nets, true).expect("nft runs"));
         let deleted = std::process::Command::new("nft")
             .args([
                 "delete",
@@ -3887,11 +3915,11 @@ fn an_outside_net_deleted_from_the_set_behind_the_network_is_found_and_written_a
             "one net taken from the set, the table left"
         );
         assert!(
-            !crate::outside_holds(&card, &nets).expect("nft runs"),
+            !crate::outside_holds(&card, &nets, true).expect("nft runs"),
             "the look finds the set short of a net"
         );
         network.outside_again().expect("written again");
-        assert!(crate::outside_holds(&card, &nets).expect("nft runs"));
+        assert!(crate::outside_holds(&card, &nets, true).expect("nft runs"));
     });
 }
 
@@ -4473,5 +4501,449 @@ fn the_looks_full_apply_of_six_hundred_nets_holds_the_lock_briefly() {
             took[took.len() - 1]
         );
         assert!(took[took.len() - 1] < Duration::from_secs(1), "{took:?}");
+    });
+}
+
+/// A place of its own, for one network a test opens, to keep the table the
+/// host loads as it boots.
+fn kept_for_boot() -> std::path::PathBuf {
+    static OPENED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let opened = OPENED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "virtax-unanswered-{}-{opened}.nft",
+        std::process::id()
+    ))
+}
+
+/// A network namespace of its own name, which other threads may enter;
+/// deleted when dropped.
+struct Named(String);
+
+impl Named {
+    fn new(name: &str) -> Self {
+        let named = Self(format!("{name}-{}", std::process::id()));
+        let _ = std::process::Command::new("ip")
+            .args(["netns", "del", &named.0])
+            .status();
+        sh(&format!(
+            "ip netns add {0}\nip -n {0} link set lo up",
+            named.0
+        ));
+        named
+    }
+
+    /// Runs `inside` on a thread of its own in this namespace.
+    fn within<T: Send>(&self, inside: impl FnOnce() -> T + Send) -> T {
+        let path = format!("/run/netns/{}", self.0);
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let namespace = std::fs::File::open(&path).expect("the namespace");
+                    // SAFETY: setns touches no memory; it moves only this thread into the namespace whose descriptor it is given.
+                    let entered = unsafe {
+                        libc::setns(
+                            std::os::fd::AsRawFd::as_raw_fd(&namespace),
+                            libc::CLONE_NEWNET,
+                        )
+                    };
+                    assert_eq!(entered, 0, "setns: {}", io::Error::last_os_error());
+                    inside()
+                })
+                .join()
+                .expect("the thread in the namespace")
+        })
+    }
+}
+
+impl Drop for Named {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("ip")
+            .args(["netns", "del", &self.0])
+            .status();
+    }
+}
+
+const FIN: u8 = 0x01;
+const SYN: u8 = 0x02;
+const RST: u8 = 0x04;
+const ACK: u8 = 0x10;
+
+/// Whether the host at `to` answers a TCP segment of `flags` that `from`
+/// sends it, out of nowhere, with a reset, within a short while: what it
+/// does for a segment of a connection it has no record of.
+fn reset_for(from: (Ipv4Addr, u16), to: (Ipv4Addr, u16), flags: u8) -> bool {
+    let raw = tcp_taken();
+    let mut segment = Vec::with_capacity(20);
+    segment.extend(from.1.to_be_bytes());
+    segment.extend(to.1.to_be_bytes());
+    segment.extend(0x1234_5678_u32.to_be_bytes());
+    segment.extend(0x0000_1000_u32.to_be_bytes());
+    segment.extend([0x50, flags]);
+    segment.extend(1024_u16.to_be_bytes());
+    segment.extend([0, 0, 0, 0]);
+    let mut pseudo = Vec::with_capacity(32);
+    pseudo.extend(from.0.octets());
+    pseudo.extend(to.0.octets());
+    pseudo.extend([0, 6]);
+    pseudo.extend(u16::try_from(segment.len()).expect("small").to_be_bytes());
+    pseudo.extend(&segment);
+    let sum = checksum(&pseudo);
+    segment[16..18].copy_from_slice(&sum.to_be_bytes());
+    let towards = libc::sockaddr_in {
+        sin_family: libc::sa_family_t::try_from(libc::AF_INET).expect("a family"),
+        sin_port: 0,
+        sin_addr: libc::in_addr {
+            s_addr: u32::from_ne_bytes(to.0.octets()),
+        },
+        sin_zero: [0; 8],
+    };
+    // SAFETY: segment and towards live across the call, their sizes given.
+    let sent = unsafe {
+        libc::sendto(
+            std::os::fd::AsRawFd::as_raw_fd(&raw),
+            segment.as_ptr().cast(),
+            segment.len(),
+            0,
+            (&raw const towards).cast(),
+            libc::socklen_t::try_from(size_of::<libc::sockaddr_in>()).expect("a length"),
+        )
+    };
+    assert_eq!(
+        usize::try_from(sent).ok(),
+        Some(segment.len()),
+        "sendto: {}",
+        io::Error::last_os_error()
+    );
+    let began = std::time::Instant::now();
+    let mut taken = [0_u8; 1500];
+    while began.elapsed() < Duration::from_millis(600) {
+        // SAFETY: taken is a buffer of its given size that lives across the call.
+        let read = unsafe {
+            libc::recv(
+                std::os::fd::AsRawFd::as_raw_fd(&raw),
+                taken.as_mut_ptr().cast(),
+                taken.len(),
+                0,
+            )
+        };
+        let Ok(read) = usize::try_from(read) else {
+            continue;
+        };
+        let ip = &taken[..read];
+        let header = usize::from(ip[0] & 0x0f) * 4;
+        if read < header + 14 {
+            continue;
+        }
+        let tcp = &ip[header..];
+        let source = Ipv4Addr::new(ip[12], ip[13], ip[14], ip[15]);
+        if source == to.0
+            && u16::from_be_bytes([tcp[0], tcp[1]]) == to.1
+            && u16::from_be_bytes([tcp[2], tcp[3]]) == from.1
+            && tcp[13] & RST != 0
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// The host as a worker's outside card has it: `vx-un` at 198.51.100.1, with
+/// a public address 203.0.113.10 on it too, and the other end of its cable
+/// in a namespace of the outside's own at 198.51.100.2.
+fn cabled_to_the_outside() -> Named {
+    let outside = Named::new("vx-un-outside");
+    sh(&format!(
+        "ip link add vx-un type veth peer name vx-un-o netns {0}
+ip addr add 198.51.100.1/24 dev vx-un
+ip addr add 203.0.113.10/32 dev vx-un
+ip link set vx-un up
+ip -n {0} addr add 198.51.100.2/24 dev vx-un-o
+ip -n {0} link set vx-un-o up
+ip -n {0} route add 203.0.113.0/24 via 198.51.100.1",
+        outside.0
+    ));
+    outside
+}
+
+const CALLER: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 2);
+const HOST: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 1);
+const PUBLIC: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 10);
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN: ./check runs it with sudo"]
+fn what_could_be_a_machine_s_and_no_socket_of_the_host_s_takes_is_not_answered() {
+    isolated("unanswered", |_| {
+        let outside = cabled_to_the_outside();
+        let kept = kept_for_boot();
+        assert!(
+            outside.within(|| reset_for((CALLER, 9000), (HOST, 50000), ACK)),
+            "before the worker's table, the host resets a segment of a connection it has no record of"
+        );
+        let card = Outside {
+            card: "vx-un".parse().expect("a card's name"),
+            source_ports: None,
+            public: vec!["203.0.113.0/24".parse().expect("a block")],
+            kept_for_boot: kept.clone(),
+        };
+        assert!(crate::outside::keep(&card).expect("the table"));
+        let listening =
+            std::net::TcpListener::bind((HOST, 2222)).expect("a listener of the host's");
+        let answered = |to: (Ipv4Addr, u16), flags: u8| {
+            outside.within(|| reset_for((CALLER, 9001), to, flags))
+        };
+        assert!(
+            !answered((HOST, 50000), ACK),
+            "a machine's, as after a boot: dropped"
+        );
+        assert!(!answered((HOST, 50000), ACK | FIN), "and its last segment");
+        assert!(
+            answered((HOST, 2222), ACK),
+            "a caller's old session to a listener of the host's: answered, as before"
+        );
+        assert!(
+            answered((PUBLIC, 50000), ACK),
+            "for a public port: answered, as before"
+        );
+        assert!(
+            answered((HOST, 50001), SYN),
+            "an opening: answered, as before"
+        );
+        drop(listening);
+        assert!(
+            !answered((HOST, 2222), ACK),
+            "the listener gone, nothing of the host's takes it"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&kept).expect("kept for the boot"),
+            crate::outside::unanswered(&card)
+        );
+
+        let single = Outside {
+            source_ports: Some(32_768..=65_535),
+            public: Vec::new(),
+            ..card.clone()
+        };
+        assert!(crate::outside::keep(&single).expect("the table, of a single node"));
+        assert!(
+            !answered((HOST, 50000), ACK),
+            "in the span the machines' connections take theirs from: dropped"
+        );
+        assert!(
+            answered((HOST, 30001), ACK),
+            "a public port of a single node, outside the span: answered"
+        );
+
+        crate::outside::remove(&single).expect("removed");
+        assert!(nft(&["list", "table", "ip", "virtax-unanswered"]).is_err());
+        assert!(!kept.exists());
+    });
+}
+
+/// A machine's connection to the outside leaves through the host, which
+/// translates it; the host goes down and comes back with nothing it had, as a
+/// worker's host after a boot, while the outside still has something the
+/// machine has not taken. With `kept` the host loads what the worker kept for
+/// its boot before its address answers. The outside sends again before the
+/// worker is back; then the worker is, and the machine sends. Says whether the outside's side of
+/// the connection was reset, and whether the machine took anything after.
+fn through_a_boot(kept: bool) -> (bool, bool) {
+    let out = Named::new("vx-boot-o");
+    let host = Named::new("vx-boot-w");
+    let machine = Named::new("vx-boot-m");
+    let file = kept_for_boot();
+    let card = Outside {
+        card: "card".parse().expect("a card's name"),
+        source_ports: None,
+        public: Vec::new(),
+        kept_for_boot: file.clone(),
+    };
+    let cable = |host: &Named, booted: bool| {
+        sh(&format!(
+            "ip -n {h} link add card type veth peer name cable netns {o}
+ip -n {h} link add mach type veth peer name eth0 netns {m}",
+            h = host.0,
+            o = out.0,
+            m = machine.0
+        ));
+        if booted && kept {
+            sh(&format!(
+                "ip netns exec {} nft -f {}",
+                host.0,
+                file.display()
+            ));
+        }
+        sh(&format!(
+            "ip netns exec {h} sysctl -qw net.ipv4.ip_forward=1
+ip -n {h} addr add 198.51.100.1/24 dev card
+ip -n {h} link set card up
+ip -n {h} addr add 10.64.0.1/24 dev mach
+ip -n {h} link set mach up
+ip -n {o} addr replace 198.51.100.2/24 dev cable
+ip -n {o} link set cable up
+ip -n {m} addr replace 10.64.0.6/24 dev eth0
+ip -n {m} link set eth0 up
+ip -n {m} route replace default via 10.64.0.1",
+            h = host.0,
+            o = out.0,
+            m = machine.0
+        ));
+        if !booted {
+            host.within(|| {
+                crate::outside::keep(&card).expect("the worker's table");
+                crate::outside::translate([Ipv4Addr::new(10, 64, 0, 6)])
+                    .expect("the machine's net");
+            });
+        }
+    };
+    cable(&host, false);
+    let (said, reset) = std::sync::mpsc::channel();
+    let (send, sends) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        let listener = out
+            .within(|| std::net::TcpListener::bind((CALLER, 9000)).expect("the outside listens"));
+        scope.spawn(move || {
+            let (mut stream, _) = listener.accept().expect("the machine's connection");
+            stream
+                .set_write_timeout(Some(Duration::from_millis(200)))
+                .expect("a timeout");
+            let began = std::time::Instant::now();
+            while began.elapsed() < Duration::from_secs(20) {
+                match std::io::Write::write(&mut stream, &[b'x'; 1000]) {
+                    Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {
+                        said.send(true).expect("said");
+                        return;
+                    }
+                    _ => {}
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            said.send(false).expect("said");
+        });
+        let mut stream = machine
+            .within(|| std::net::TcpStream::connect((CALLER, 9000)).expect("the machine connects"));
+        stream
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .expect("a timeout");
+        let taken_after = scope.spawn(move || {
+            let mut buffer = [0_u8; 65536];
+            let mut after = 0_usize;
+            let mut sent = false;
+            let began = std::time::Instant::now();
+            while began.elapsed() < Duration::from_secs(20) {
+                if !sent && sends.try_recv().is_ok() {
+                    let _ = std::io::Write::write_all(&mut stream, b"!");
+                    sent = true;
+                }
+                match std::io::Read::read(&mut stream, &mut buffer) {
+                    Ok(0) => break,
+                    Ok(read) if sent => after += read,
+                    Ok(_) => {}
+                    Err(error)
+                        if error.kind() == io::ErrorKind::WouldBlock
+                            || error.kind() == io::ErrorKind::TimedOut => {}
+                    Err(_) => break,
+                }
+            }
+            after
+        });
+        std::thread::sleep(Duration::from_secs(2));
+        sh(&format!(
+            "ip netns del {0}\nip netns add {0}\nip -n {0} link set lo up",
+            host.0
+        ));
+        std::thread::sleep(Duration::from_secs(3));
+        cable(&host, true);
+        std::thread::sleep(Duration::from_secs(5));
+        host.within(|| {
+            crate::outside::keep(&card).expect("the worker's table, the worker back");
+            crate::outside::translate([Ipv4Addr::new(10, 64, 0, 6)]).expect("the machine's net");
+        });
+        send.send(()).expect("the machine sends again");
+        let reset = reset.recv().expect("the outside says");
+        (reset, taken_after.join().expect("the machine") > 0)
+    })
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN: ./check runs it with sudo"]
+fn a_machine_s_connection_through_a_host_that_boots_is_reset_without_the_table_kept_for_the_boot() {
+    let (reset, _) = through_a_boot(false);
+    assert!(reset, "the host answers the outside's repeat with a reset");
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN: ./check runs it with sudo"]
+fn a_machine_s_connection_through_a_host_that_boots_goes_on_with_the_table_kept_for_the_boot() {
+    let (reset, taken) = through_a_boot(true);
+    assert!(!reset, "nothing of the outside's is answered with a reset");
+    assert!(
+        taken,
+        "the machine sends again and takes what the outside sends"
+    );
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_kernel_that_refuses_the_table_that_answers_nothing_still_gives_machines_their_way_out() {
+    isolated("unanswered-refused", |mut settings| {
+        let made = tempfile::tempdir().expect("a directory");
+        let refusing = made.path().join("nft");
+        std::fs::write(
+            &refusing,
+            "#!/bin/sh\n\
+             if [ \"$1\" = -f ]; then\n\
+             \tinput=$(cat)\n\
+             \tcase \"$input\" in *'socket transparent'*) echo 'Error: Could not process rule: No such file or directory' >&2; exit 1 ;; esac\n\
+             \tprintf '%s\\n' \"$input\" | exec nft \"$@\"\n\
+             fi\n\
+             exec nft \"$@\"\n",
+        )
+        .expect("an nft of a kernel without nft_socket");
+        std::fs::set_permissions(
+            &refusing,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .expect("runnable");
+        crate::outside::NFT.with(|nft| *nft.borrow_mut() = Some(refusing));
+        let mut netlink = Netlink::open().expect("a netlink socket");
+        netlink
+            .make_pair("vx-refused", "vx-refused-peer")
+            .expect("a card");
+        let card: CardName = "vx-refused".parse().expect("a device name");
+        let kept = kept_for_boot();
+        std::fs::write(&kept, "kept by a kernel that took it once").expect("kept before");
+        settings.outside = Some(Outside {
+            card: card.clone(),
+            source_ports: None,
+            public: Vec::new(),
+            kept_for_boot: kept.clone(),
+        });
+        let mut network = Network::open(settings).expect("the network opens all the same");
+        let first = tap("vx-refused-1");
+        network
+            .tap(&first, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
+            .expect("a tap");
+        network.apply(&routes(&first)).expect("apply");
+        let table = nft(&["list", "table", "ip", "virtax-net"]).expect("the machines' way out");
+        assert!(
+            table.contains("oifname \"vx-refused\" ip saddr @nets masquerade")
+                && table.contains("10.1.2.3"),
+            "{table}"
+        );
+        assert!(nft(&["list", "table", "ip", "virtax-unanswered"]).is_err());
+        assert!(
+            !kept.exists(),
+            "nothing is left for the boot to load and the kernel to refuse"
+        );
+        let (_, nets, unanswered) = network.outside_written().expect("written");
+        assert!(!unanswered);
+        assert!(
+            crate::outside_holds(&card, &nets, false).expect("nft runs"),
+            "the look counts only what the host took"
+        );
+        network
+            .outside_again()
+            .expect("written again, the refusal said once and not failed");
+        assert!(!kept.exists());
     });
 }
