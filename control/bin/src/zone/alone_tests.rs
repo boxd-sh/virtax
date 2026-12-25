@@ -22,6 +22,12 @@ fn state() -> State {
         domain: "example.com".to_owned(),
         records: vec![
             record("app.example.com", RecordKind::A, By::Cluster),
+            record("*.app.example.com", RecordKind::A, By::Cluster),
+            record(
+                "_acme-challenge.x.example.com",
+                RecordKind::Txt,
+                By::Cluster,
+            ),
             record("mine.example.com", RecordKind::A, By::Caller),
         ],
         ..Default::default()
@@ -40,7 +46,8 @@ fn set(name: &str, kind: RecordKind) -> SetRequest {
 }
 
 /// A caller's alias is refused, before anything is proposed, on a name the
-/// cluster made a record of and at the zone's own name, both as the
+/// cluster made a record of (a host's, a wildcard host's, a proof's) and at
+/// the zone's own name, both as the
 /// cluster's (MadeByCluster); elsewhere, and any other kind, is left to
 /// the cluster to apply.
 #[test]
@@ -51,6 +58,8 @@ fn a_callers_alias_never_hides_what_the_cluster_answers() {
         "App.Example.Com.",
         "example.com",
         "EXAMPLE.com.",
+        "*.app.example.com",
+        "_acme-challenge.x.example.com",
     ] {
         let refused = alone(&state, &set(name, RecordKind::Cname)).expect_err(name);
         assert_eq!(
