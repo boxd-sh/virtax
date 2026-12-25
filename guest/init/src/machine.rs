@@ -277,6 +277,21 @@ impl Changed {
 
 /// How long an ask of how the command ended waits for an end to come.
 const ENDED_WAIT: Duration = Duration::from_secs(30);
+
+/// How long an ask of how the command ended waits: [`ENDED_WAIT`]; a debug
+/// build (init's own benches) may be given a shorter one by
+/// `VIRTAX_INIT_ENDED_WAIT_MS`, so that a test of what its answer does
+/// takes no half minute. A release build reads nothing of it.
+fn ended_wait() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(wait) = std::env::var("VIRTAX_INIT_ENDED_WAIT_MS")
+        .ok()
+        .and_then(|wait| wait.parse().ok())
+    {
+        return Duration::from_millis(wait);
+    }
+    ENDED_WAIT
+}
 /// How long a machine going off because its command ended waits for its
 /// worker to have heard how the command ended.
 const HOLD: Duration = Duration::from_secs(5);
@@ -373,7 +388,7 @@ impl Told {
         // not this machine's (it asked another machine, or before a boot)
         // is told the last end at once.
         let waited = tokio::time::timeout(
-            ENDED_WAIT,
+            ended_wait(),
             last.wait_for(|last| last.is_some_and(|(number, _, _)| number != after)),
         )
         .await
@@ -718,7 +733,7 @@ pub(crate) fn write_file(
 
 /// How a staged file is made to last before it is renamed into place:
 /// whole, as it is written; or later, by its caller, its own data with
-/// [`Staged::sync_data`] and what describes it with its directory's sync
+/// [`Staged::sync_data_again`] and what describes it with its directory's sync
 /// after the rename.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Durable {
@@ -727,39 +742,97 @@ pub(crate) enum Durable {
 }
 
 /// A file init has written whole under its staged name, beside where it
-/// goes: put in place by [`Staged::place`], or taken away when dropped
-/// unplaced.
+/// goes: put in place by [`Staged::place`] or [`Staged::place_in`], or taken
+/// away when dropped unplaced. It holds its directory (by an `O_PATH`
+/// descriptor, which the files of a telling in one directory share, see
+/// [`Staged::share`]) until it is placed or taken away, wherever that
+/// directory goes meanwhile; its file only until [`Staged::let_go`].
 pub(crate) struct Staged {
     pub wrote: crate::told::Wrote,
-    pub directory: OwnedFd,
     pub name: Vec<u8>,
+    /// The way to its directory from the root, as told.
+    pub parent: Vec<u8>,
+    within: (u64, u64),
+    directory: std::sync::Arc<OwnedFd>,
     staged: Vec<u8>,
     handle: Option<std::fs::File>,
     placed: bool,
 }
 
 impl Staged {
-    /// Makes the file's own data last: never what other programs wrote on
-    /// the same file system, which a sync of all of it would wait for.
-    pub fn sync_data(&self) -> io::Result<()> {
-        match &self.handle {
-            Some(handle) => handle.sync_data(),
-            None => Ok(()),
-        }
+    /// Lets go of its file: its data is made to last later by
+    /// [`Staged::sync_data_again`].
+    pub fn let_go(&mut self) {
+        self.handle = None;
     }
 
-    /// Renames the file into place: what is at its name from now on. The
-    /// rename is made to last only once its directory is synced.
-    pub fn place(mut self) -> io::Result<(OwnedFd, Vec<u8>)> {
-        nix::fcntl::renameat(
-            &self.directory,
+    /// Holds its directory by the one descriptor `directories` has of it,
+    /// so that the files of a telling in one directory hold one between
+    /// them.
+    pub fn share(
+        &mut self,
+        directories: &mut std::collections::BTreeMap<(u64, u64), std::sync::Arc<OwnedFd>>,
+    ) {
+        let shared = directories
+            .entry(self.within)
+            .or_insert_with(|| std::sync::Arc::clone(&self.directory));
+        self.directory = std::sync::Arc::clone(shared);
+    }
+
+    /// Makes the file's own data last, never what other programs wrote on
+    /// the same file system (which a sync of all of it would wait for), once
+    /// let go: opened again under its staged name in its directory, only
+    /// while it is the file written.
+    pub fn sync_data_again(&self) -> io::Result<()> {
+        let opened = std::fs::File::from(nix::fcntl::openat(
+            self.directory.as_ref(),
             self.staged.as_slice(),
-            &self.directory,
+            nix::fcntl::OFlag::O_RDONLY
+                | nix::fcntl::OFlag::O_NOFOLLOW
+                | nix::fcntl::OFlag::O_NONBLOCK
+                | nix::fcntl::OFlag::O_CLOEXEC,
+            nix::sys::stat::Mode::empty(),
+        )?);
+        if nix::sys::stat::fstat(&opened)?.st_ino != self.wrote.inode {
+            return Err(io::Error::other(format!(
+                "the file staged for /{}/{} is no longer the one written",
+                String::from_utf8_lossy(&self.parent),
+                String::from_utf8_lossy(&self.name)
+            )));
+        }
+        opened.sync_data()
+    }
+
+    /// Renames the file into place in the directory it was written in: what
+    /// is at its name from now on. The rename is made to last only once its
+    /// directory is synced.
+    #[cfg(test)]
+    pub fn place(self) -> io::Result<(OwnedFd, Vec<u8>)> {
+        let directory = self.directory.try_clone()?;
+        let name = self.name.clone();
+        self.place_in(&directory)?;
+        Ok((directory, name))
+    }
+
+    /// As [`Staged::place`], only when `directory`, taken again by its way,
+    /// is still the one the file was written in: never elsewhere, and never
+    /// in that one gone elsewhere. Refused, the staged copy is taken away.
+    pub fn place_in(mut self, directory: &OwnedFd) -> io::Result<()> {
+        let at = nix::sys::stat::fstat(directory)?;
+        if (at.st_dev, at.st_ino) != self.within {
+            return Err(io::Error::other(format!(
+                "/{} is no longer the directory a file was written in",
+                String::from_utf8_lossy(&self.parent)
+            )));
+        }
+        nix::fcntl::renameat(
+            self.directory.as_ref(),
+            self.staged.as_slice(),
+            self.directory.as_ref(),
             self.name.as_slice(),
         )?;
         self.placed = true;
-        let directory = self.directory.try_clone()?;
-        Ok((directory, std::mem::take(&mut self.name)))
+        Ok(())
     }
 }
 
@@ -767,7 +840,7 @@ impl Drop for Staged {
     fn drop(&mut self) {
         if !self.placed {
             let _ = nix::unistd::unlinkat(
-                &self.directory,
+                self.directory.as_ref(),
                 self.staged.as_slice(),
                 nix::unistd::UnlinkatFlags::NoRemoveDir,
             );
@@ -837,24 +910,29 @@ fn stage_file_whole(
         staged.as_slice(),
         nix::unistd::UnlinkatFlags::NoRemoveDir,
     );
-    let mut made = Staged {
-        wrote: crate::told::Wrote::default(),
-        directory,
-        name: name.to_vec(),
-        staged,
-        handle: None,
-        placed: false,
-    };
-    let mut handle = std::fs::File::from(nix::fcntl::openat(
-        &made.directory,
-        made.staged.as_slice(),
+    let within = nix::sys::stat::fstat(&directory)?;
+    // Made anew or not at all: nothing to take away when it fails.
+    let opened = nix::fcntl::openat(
+        &directory,
+        staged.as_slice(),
         nix::fcntl::OFlag::O_WRONLY
             | nix::fcntl::OFlag::O_CREAT
             | nix::fcntl::OFlag::O_EXCL
             | nix::fcntl::OFlag::O_NOFOLLOW
             | nix::fcntl::OFlag::O_CLOEXEC,
         nix::sys::stat::Mode::from_bits_truncate(0o600),
-    )?);
+    )?;
+    let mut made = Staged {
+        wrote: crate::told::Wrote::default(),
+        name: name.to_vec(),
+        parent: parent.to_vec(),
+        within: (within.st_dev, within.st_ino),
+        directory: std::sync::Arc::new(directory),
+        staged,
+        handle: None,
+        placed: false,
+    };
+    let mut handle = std::fs::File::from(opened);
     if let Some(owner) = &owner {
         std::os::unix::fs::fchown(&handle, Some(owner.identity.uid), Some(owner.identity.gid))?;
     }
