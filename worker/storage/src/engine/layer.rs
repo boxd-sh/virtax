@@ -4879,17 +4879,41 @@ impl Followers {
             .map_err(|source| unread(root, source))?;
         let each = dirs.len().div_ceil(READERS).max(1);
         std::thread::scope(|scope| {
-            let readers: Vec<_> = dirs
-                .chunks(each)
-                .map(|dirs| scope.spawn(move || dirs.iter().try_for_each(|dir| self.add_dir(dir))))
-                .collect();
-            readers.into_iter().try_for_each(|reader| {
-                reader.join().unwrap_or_else(|_| {
-                    Err(EngineError::Invalid(
-                        "a reader of the links of the layers here panicked".to_owned(),
-                    ))
-                })
-            })
+            // Every reader is joined, whatever an earlier one answered: the
+            // first failure is the read's.
+            let mut failed = None;
+            let mut readers = Vec::new();
+            for (at, dirs) in dirs.chunks(each).enumerate() {
+                let reader = std::thread::Builder::new()
+                    .name(format!("virtax-links-{at}"))
+                    .spawn_scoped(scope, move || {
+                        dirs.iter().try_for_each(|dir| self.add_dir(dir))
+                    });
+                let reader = match reader {
+                    Ok(reader) => reader,
+                    // No thread for these: they are read here.
+                    Err(_) => {
+                        if let Err(error) = dirs.iter().try_for_each(|dir| self.add_dir(dir)) {
+                            failed.get_or_insert(error);
+                        }
+                        continue;
+                    }
+                };
+                readers.push((reader, dirs));
+            }
+            for (reader, dirs) in readers {
+                let read = reader.join().unwrap_or_else(|_| {
+                    Err(EngineError::Invalid(format!(
+                        "a reader of the links of the layers here panicked, reading the dirs from {} to {}",
+                        dirs.first().map_or_else(String::new, |dir| dir.display().to_string()),
+                        dirs.last().map_or_else(String::new, |dir| dir.display().to_string()),
+                    )))
+                });
+                if let Err(error) = read {
+                    failed.get_or_insert(error);
+                }
+            }
+            failed.map_or(Ok(()), Err)
         })?;
         tracing::info!(dirs = dirs.len(), took = ?started.elapsed(), "the links of the layers here to those they follow are read");
         Ok(())
