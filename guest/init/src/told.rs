@@ -12,9 +12,10 @@
 //! written, its size and a digest of its bytes as init left it: a program
 //! that replaced it or wrote into it has made it its own, and it is left.
 //!
-//! A telling syncs each file system it wrote on once, before its renames,
-//! and each directory it touched once, at its end, before init answers:
-//! what it answered is what a stop that comes at once leaves.
+//! A telling syncs each file's own data before its rename, and each
+//! directory it touched once, at its end, before init answers: what it
+//! answered is what a stop that comes at once leaves. It never waits for
+//! what other programs wrote on the same file system.
 //!
 //! A program that holds a removed or replaced file open reads what it opened
 //! until it closes it: nothing takes an open file away.
@@ -141,8 +142,8 @@ impl Touched {
 /// told now, is removed only while it holds exactly what init was told of it.
 ///
 /// Every file is first written whole under its staged name, the record with
-/// them, and each file system synced once; only then is each renamed into
-/// place, the record first. The record holds what is written now and every
+/// them, and their own data synced, all at once; only then is each renamed
+/// into place, the record first, and each directory touched synced once. The record holds what is written now and every
 /// file of the record before that is still as init left it (one to go, or
 /// one about to be written over), so a telling cut anywhere leaves all of
 /// them known to the next, and a file is only ever seen whole.
@@ -183,9 +184,13 @@ pub fn tell(root: &Path, told: &[File], earlier: &[File]) -> io::Result<()> {
         )?);
     }
     let recorded = recorded.unwrap_or_default();
+    // What is written now, every file the record held at a path told now
+    // (until its rename, init's file is still there: the next telling sees
+    // by its status alone that it is gone), and every one to go that is
+    // still as init left it.
     let mut kept: Vec<Wrote> = staged.iter().map(|staged| staged.wrote.clone()).collect();
     for old in &recorded {
-        if still(&top, old)? {
+        if told_paths.contains(&old.path) || still(&top, old)? {
             kept.push(old.clone());
         }
     }
@@ -200,16 +205,9 @@ pub fn tell(root: &Path, told: &[File], earlier: &[File]) -> io::Result<()> {
         |_, _| Ok(()),
         crate::machine::Durable::Later,
     )?;
-    let mut systems = BTreeSet::new();
-    for directory in staged
-        .iter()
-        .map(|staged| &staged.directory)
-        .chain([&record.directory])
-    {
-        if systems.insert(nix::sys::stat::fstat(directory)?.st_dev) {
-            whole_on(directory)?;
-        }
-    }
+    // Each file's own data made to last, all at once, so that the file
+    // system takes their syncs together.
+    synced_together(staged.iter().chain([&record]))?;
     let mut touched = Touched::default();
     let (directory, name) = record.place()?;
     touched.add(directory, &name)?;
@@ -243,7 +241,26 @@ pub fn tell(root: &Path, told: &[File], earlier: &[File]) -> io::Result<()> {
     touched.settle()
 }
 
-/// Whether the file a record names is still as init left it.
+/// Syncs the data of every staged file, a few at once.
+fn synced_together<'a>(staged: impl Iterator<Item = &'a crate::machine::Staged>) -> io::Result<()> {
+    const AT_ONCE: usize = 16;
+    let staged: Vec<&crate::machine::Staged> = staged.collect();
+    let share = staged.len().div_ceil(AT_ONCE).max(1);
+    std::thread::scope(|scope| {
+        let syncing: Vec<_> = staged
+            .chunks(share)
+            .map(|some| scope.spawn(move || some.iter().try_for_each(|staged| staged.sync_data())))
+            .collect();
+        syncing.into_iter().try_for_each(|syncing| {
+            syncing
+                .join()
+                .unwrap_or_else(|_| Err(io::Error::other("a sync of a staged file panicked")))
+        })
+    })
+}
+
+/// Whether the file a record names is still as init left it: by its status
+/// first, its bytes read only when that is so.
 fn still(top: &OwnedFd, wrote: &Wrote) -> io::Result<bool> {
     let (parent, name) = split(&wrote.path);
     let directory = match crate::way::existing(top, parent) {
@@ -256,23 +273,15 @@ fn still(top: &OwnedFd, wrote: &Wrote) -> io::Result<bool> {
         Err(Errno::ENOENT) => return Ok(false),
         Err(errno) => return Err(errno.into()),
     };
-    let bytes = match regular(&found) {
-        true => read_at(&directory, name).ok(),
-        false => None,
+    let seen = Wrote {
+        digest: wrote.digest.clone(),
+        ..Wrote::of(&wrote.path, &found, &[])
     };
+    if !regular(&found) || seen != *wrote {
+        return Ok(false);
+    }
+    let bytes = read_at(&directory, name).ok();
     Ok(wrote.is(&found, bytes.as_deref()))
-}
-
-/// Makes all that is written on `directory`'s file system whole there: one
-/// sync, for all a telling staged on it.
-fn whole_on(directory: &OwnedFd) -> io::Result<()> {
-    let opened = nix::fcntl::openat(
-        directory,
-        ".",
-        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
-        Mode::empty(),
-    )?;
-    Ok(nix::unistd::syncfs(&opened)?)
 }
 
 fn top(root: &Path) -> io::Result<OwnedFd> {

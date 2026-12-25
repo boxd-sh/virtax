@@ -673,8 +673,10 @@ pub(crate) fn write_file(
     Ok(wrote)
 }
 
-/// Whether a staged file's bytes are synced as it is written, or later,
-/// with all of a telling's, by a sync of its file system.
+/// How a staged file is made to last before it is renamed into place:
+/// whole, as it is written; or later, by its caller, its own data with
+/// [`Staged::sync_data`] and what describes it with its directory's sync
+/// after the rename.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Durable {
     Now,
@@ -689,10 +691,20 @@ pub(crate) struct Staged {
     pub directory: OwnedFd,
     pub name: Vec<u8>,
     staged: Vec<u8>,
+    handle: Option<std::fs::File>,
     placed: bool,
 }
 
 impl Staged {
+    /// Makes the file's own data last: never what other programs wrote on
+    /// the same file system, which a sync of all of it would wait for.
+    pub fn sync_data(&self) -> io::Result<()> {
+        match &self.handle {
+            Some(handle) => handle.sync_data(),
+            None => Ok(()),
+        }
+    }
+
     /// Renames the file into place: what is at its name from now on. The
     /// rename is made to last only once its directory is synced.
     pub fn place(mut self) -> io::Result<(OwnedFd, Vec<u8>)> {
@@ -787,6 +799,7 @@ fn stage_file_whole(
         directory,
         name: name.to_vec(),
         staged,
+        handle: None,
         placed: false,
     };
     let mut handle = std::fs::File::from(nix::fcntl::openat(
@@ -808,6 +821,7 @@ fn stage_file_whole(
         handle.sync_all()?;
     }
     made.wrote = crate::told::Wrote::of(&file.path, &nix::sys::stat::fstat(&handle)?, &file.bytes);
+    made.handle = Some(handle);
     Ok(made)
 }
 

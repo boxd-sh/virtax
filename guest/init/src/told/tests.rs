@@ -352,6 +352,7 @@ fn as_root_a_file_told_is_there_under_its_name_after_a_stop_at_once() {
     mount();
     let etc = names(&mounted.join("etc"));
     let record = names(&mounted.join("var/lib/virtax"));
+    let held = std::fs::read(mounted.join("etc/k1_disk")).unwrap_or_default();
     run(Command::new("umount").arg(&mounted));
     run(Command::new("losetup").arg("--detach").arg(&device));
     assert_eq!(
@@ -364,4 +365,5 @@ fn as_root_a_file_told_is_there_under_its_name_after_a_stop_at_once() {
         ["written"],
         "init's record is kept under its own name too"
     );
+    assert_eq!(held, b"VAL_1", "and it is whole");
 }
