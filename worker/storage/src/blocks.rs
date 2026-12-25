@@ -86,6 +86,9 @@ struct Attachment {
     /// The machine the vmm said it is of; none from a vmm of the build
     /// before.
     machine: Option<MachineId>,
+    /// The vmm's own process, as a pidfd: it answers for that process alone,
+    /// whatever has its pid later.
+    process: OwnedFd,
     generation: u64,
     /// The number the last Attach of this vmm was answered, which a Detach
     /// names: a new one at every Attach, also by a vmm that has the volume.
@@ -275,12 +278,18 @@ pub fn socket(vhost: &Path, volume: &VolumeName) -> PathBuf {
     vhost.join(socket_name(volume))
 }
 
-/// Whether process `pid` still runs: a vmm whose end the watcher has not
-/// seen yet holds nothing.
-fn alive(pid: Pid) -> bool {
-    // SAFETY: kill with signal 0 only asks whether the process exists; it sends nothing.
-    let answer = unsafe { libc::kill(pid.0, 0) };
-    answer == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+/// Whether the process of pidfd `process` still runs: a vmm whose end the
+/// watcher has not seen yet holds nothing. A pidfd is readable once its
+/// process has ended.
+fn alive(process: &OwnedFd) -> bool {
+    let mut asked = libc::pollfd {
+        fd: process.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one pollfd, owned here for the call, and no wait.
+    let ready = unsafe { libc::poll(&raw mut asked, 1, 0) };
+    !(ready > 0 && asked.revents & libc::POLLIN != 0)
 }
 
 fn pidfd(pid: Pid) -> std::io::Result<OwnedFd> {
@@ -406,7 +415,7 @@ impl Blocks {
                 Some(attachment) => {
                     if let (Some(holding), Some(asking)) = (&attachment.machine, &machine)
                         && holding != asking
-                        && alive(attachment.pid)
+                        && alive(&attachment.process)
                     {
                         tracing::warn!(%volume, earlier = %attachment.pid, machine = %holding, %pid, asking = %asking, "a vmm of another machine asks for a volume a live vmm here has: it is refused, and the volume stays where it is");
                         return Err(Refused::Attached {
@@ -426,6 +435,7 @@ impl Blocks {
                 .map_err(|_| Cause::Stopping)?;
         }
         let process = pidfd(pid).map_err(io)?;
+        let kept = process.try_clone().map_err(io)?;
         let generation = self.inner.generations.fetch_add(1, Ordering::Relaxed);
         let path = socket(&self.inner.vhost, &volume);
         if path.as_os_str().len() > SOCKET_PATH {
@@ -469,6 +479,7 @@ impl Blocks {
             Attachment {
                 pid,
                 machine,
+                process: kept,
                 generation,
                 number: generation + 1,
                 ending,
@@ -748,6 +759,22 @@ impl crate::storage_server::Storage for Blocks {
 mod tests {
     use super::*;
     use crate::storage_server::Storage as _;
+
+    /// The pidfd an attachment keeps answers for its own process: alive while
+    /// it runs, and not once it has ended, whatever takes its pid after.
+    #[test]
+    fn a_kept_pidfd_says_whether_its_own_process_runs() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("a process");
+        let pid = i32::try_from(child.id()).expect("a pid");
+        let process = pidfd(Pid(pid)).expect("its pidfd");
+        assert!(alive(&process), "it runs");
+        child.kill().expect("ended");
+        child.wait().expect("waited for");
+        assert!(!alive(&process), "it has ended");
+    }
 
     struct Plenty;
 
