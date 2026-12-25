@@ -206,3 +206,38 @@ fn the_reserve_is_the_storage_server_s_own_figure_two_percent_of_a_large_disk() 
     );
     let _: DiskLook = look;
 }
+
+#[test]
+fn a_figure_under_what_a_worker_keeps_never_reads_as_that_figure() {
+    const MIB: u64 = 1 << 20;
+    let look = disk_look(&format!("disk {} {}\n", 20 * GIB - MIB, 72 * GIB)).expect("said");
+    let (refused, _) = disk_judged("worker-0", "/var/lib/virtax/storage", &look, true);
+    assert!(
+        refused.as_deref().is_some_and(|refused| refused.contains(
+            "on a file system with 20479 MiB free of 72 GiB, and a worker keeps 20 GiB of it free"
+        )),
+        "{refused:?}"
+    );
+    let (_, said) = disk_judged("worker-0", "/var/lib/virtax/storage", &look, false);
+    assert!(said[0].contains("has 20479 MiB free where"), "{said:?}");
+    let pooled = disk_look(&format!(
+        "disk {} {}\npool 1 {} /var/lib/virtax/pool.img\n",
+        36 * GIB,
+        200 * GIB,
+        16 * GIB + MIB
+    ))
+    .expect("said");
+    let (_, said) = disk_judged("worker-0", "/var/lib/virtax/storage", &pooled, true);
+    assert!(
+        said[0].contains("which would leave 20479 MiB of the 20 GiB"),
+        "{said:?}"
+    );
+    let far = disk_look(&format!("disk {} {}\n", 13 * GIB + 990 * MIB, 72 * GIB)).expect("said");
+    let (refused, _) = disk_judged("worker-0", "/var/lib/virtax/storage", &far, true);
+    assert!(
+        refused
+            .as_deref()
+            .is_some_and(|refused| refused.contains("with 13.9 GiB free of 72 GiB")),
+        "rounded down to its tenth, not up to 14: {refused:?}"
+    );
+}

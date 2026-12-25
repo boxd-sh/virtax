@@ -2187,9 +2187,6 @@ fn has(memory: u64, size: u64) -> bool {
 
 /// A size as a person says it: MiB under a GiB, GiB with a tenth above.
 pub(crate) fn shown(bytes: u64) -> String {
-    if bytes == 0 {
-        return "0 B".to_owned();
-    }
     match bytes < GIB {
         true => format!("{} MiB", bytes / MIB),
         false => {

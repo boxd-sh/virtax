@@ -60,6 +60,25 @@ if dir=$(nearest "$layers") && seen=$(sudo -n stat -f -c '%a %S %b' "$dir" 2>/de
     script
 }
 
+/// A size under `kept`, shown so that it never reads as `kept` itself:
+/// rounded down, to the MiB when it is within a GiB of it, else to the tenth
+/// of a GiB.
+fn shown_under(bytes: u64, kept: u64) -> String {
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    if bytes >= kept || bytes < GIB {
+        return shown(bytes);
+    }
+    if kept - bytes < GIB {
+        return format!("{} MiB", bytes / MIB);
+    }
+    let tenths = bytes * 10 / GIB;
+    match tenths % 10 {
+        0 => format!("{} GiB", tenths / 10),
+        tenth => format!("{}.{tenth} GiB", tenths / 10),
+    }
+}
+
 /// What the host's look said, from the preflight's output; none when it said
 /// nothing of the file system.
 pub(crate) fn disk_look(said: &str) -> Option<DiskLook> {
@@ -95,7 +114,7 @@ pub(crate) fn disk_judged(
 ) -> (Option<String>, Vec<String>) {
     let kept = virtax_program::kept_free::kept_free(look.total);
     if look.free < kept {
-        let free = shown(look.free);
+        let free = shown_under(look.free, kept);
         return match installs {
             true => (
                 Some(format!(
@@ -123,7 +142,7 @@ pub(crate) fn disk_judged(
                 "worker '{worker}''s pool file {}, on the same file system as its layers, may still grow by {}, which would leave {} of the {} the worker keeps free: once it has grown, its machines' writes wait for room",
                 pool.file,
                 shown(pool.grows),
-                shown(look.free.saturating_sub(pool.grows)),
+                shown_under(look.free.saturating_sub(pool.grows), kept),
                 shown(kept)
             )
         })
