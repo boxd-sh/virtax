@@ -1801,6 +1801,8 @@ pub(crate) fn test_hooks() {
     hook("hold_writebacks");
     hook("probe_stack");
     hook("refuse_runs_buffer");
+    hook("hold_written_taken");
+    hook("hold_written_protected");
 }
 
 pub(crate) fn fail_writebacks(count: u32) {

@@ -1,4 +1,5 @@
-# The tests that need the module's test hooks (fail_writebacks, hold_writebacks, probe_stack, refuse_runs_buffer),
+# The tests that need the module's test hooks (fail_writebacks, hold_writebacks, probe_stack, refuse_runs_buffer,
+# hold_written_taken, hold_written_protected),
 # one full name a line: a run on a module without them (try/gate-module) skips
 # exactly these, and a run with them checks that these are the tests that say so.
 away::a_batch_whose_write_back_fails_loses_nothing_and_its_pages_go_back_into_memory
@@ -9,3 +10,4 @@ given_back::a_slot_is_given_back_once_when_a_batch_fails_while_a_removal_empties
 given_back::a_slot_is_given_back_once_when_a_batch_fails_while_a_saves_close_empties_its_layer
 away::a_fault_that_puts_pages_away_inside_a_system_call_leaves_a_quarter_of_the_stack
 holds::a_layers_runs_are_told_whole_when_the_heap_has_no_room_to_gather_them
+freeze::two_written_calls_at_once_never_let_a_write_into_the_layer_a_freeze_froze

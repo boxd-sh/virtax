@@ -131,7 +131,8 @@ fn mergeLayers(argument: *abi.Merge) c_int {
 /// Finds the region under the module's lock and pins it, so that it is not
 /// removed, then tells its written pages without that lock: the runs are
 /// copied to the caller, which may fault on a region's mapping, and such a
-/// fault takes the module's lock when pages are put away.
+/// fault takes the module's lock when pages are put away. One call at a
+/// time tells a region's pages; another waits for it.
 fn writtenPages(argument: *abi.Written) c_int {
     kernel.lock.hold();
     const region = Region.find(&argument.region) orelse {
@@ -141,6 +142,8 @@ fn writtenPages(argument: *abi.Written) c_int {
     region.pin();
     kernel.lock.release();
     defer region.unpin();
+    region.beginListing();
+    defer region.endListing();
     const answer = written.list(region, argument.from, argument.runs, argument.capacity, &argument.count, &argument.next);
     if (answer != 0) return answer;
     return done(argument);

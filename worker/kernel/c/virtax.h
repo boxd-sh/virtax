@@ -59,6 +59,8 @@ bool virtax_kept_copy(u64 slot, struct page *into);
 bool virtax_fail_writeback(void);
 void virtax_hold_writeback(void);
 bool virtax_refuse_runs_buffer(void);
+void virtax_hold_written_taken(void);
+void virtax_hold_written_protected(void);
 void virtax_fault_release(struct vm_fault *vmf);
 u32 virtax_fault_retry(void);
 u32 virtax_fault_nopage(void);

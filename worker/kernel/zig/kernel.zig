@@ -204,6 +204,10 @@ pub const fault = struct {
 pub const hooks = struct {
     extern fn virtax_refuse_runs_buffer() bool;
     pub const refuseRunsBuffer = virtax_refuse_runs_buffer;
+    extern fn virtax_hold_written_taken() void;
+    extern fn virtax_hold_written_protected() void;
+    pub const holdWrittenTaken = virtax_hold_written_taken;
+    pub const holdWrittenProtected = virtax_hold_written_protected;
 };
 
 pub const away = struct {
