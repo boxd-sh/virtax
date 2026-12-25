@@ -272,7 +272,7 @@ impl Bench {
 /// disk fails as the unplug asked, and the stand-in is taken away by an
 /// unplug as any block is.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "boots a machine: needs KVM and VIRTAX_TRY_KERNEL, VIRTAX_TRY_ROOT"]
+#[ignore = "boots a machine: needs KVM and VIRTAX_TRY_KERNEL, VIRTAX_TRY_ROOT; on arm64 the root must load virtax's guest module, by which a block is plugged and unplugged there"]
 async fn a_state_with_a_block_its_machine_no_longer_has_is_carried_on_with_a_stand_in() {
     let bench = Bench::new();
     let state = bench.saved(&bench.machine(vec![block("data")])).await;
@@ -321,7 +321,7 @@ async fn a_state_with_a_block_its_machine_no_longer_has_is_carried_on_with_a_sta
 /// machine was paused) is carried on with that block left out; the block is
 /// given to the machine after, as any plug, and the guest finds it.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "boots a machine: needs KVM and VIRTAX_TRY_KERNEL, VIRTAX_TRY_ROOT"]
+#[ignore = "boots a machine: needs KVM and VIRTAX_TRY_KERNEL, VIRTAX_TRY_ROOT; on arm64 the root must load virtax's guest module, by which a block is plugged and unplugged there"]
 async fn a_state_without_a_block_its_machine_has_is_carried_on_without_it_and_given_it_after() {
     let bench = Bench::new();
     let state = bench.saved(&bench.machine(Vec::new())).await;

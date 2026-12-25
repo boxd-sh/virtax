@@ -10,7 +10,7 @@ use std::thread::JoinHandle;
 
 use anyhow::Context;
 use virtio_queue::{Queue, QueueT};
-use vm_memory::{Bytes, GuestMemoryMmap};
+use vm_memory::{Address, Bytes, GuestMemoryMmap};
 
 use super::ring::{self, Stop};
 use super::{Activation, Active, Backend, Ending, Interrupt, Position, Positions, VERSION_1};
@@ -259,20 +259,7 @@ impl Serving {
                     );
                     return Ok(());
                 };
-                let answer = match self.role {
-                    Role::Fails => Some(FAILED),
-                    Role::Answers => Some(DONE),
-                    Role::Drops | Role::Keeps => None,
-                };
-                let written = match (answer, descriptors.last()) {
-                    (Some(answer), Some(last)) if last.is_write_only() => {
-                        match memory.write_obj(answer, last.addr()) {
-                            Ok(()) => 1,
-                            Err(_) => 0,
-                        }
-                    }
-                    _ => 0,
-                };
+                let written = answer(memory, self.role, &descriptors);
                 queue.add_used(memory, head, written)?;
             }
             if self.stop.is_set() {
@@ -286,6 +273,36 @@ impl Serving {
             notify(&self.active.interrupt);
         }
         Ok(())
+    }
+}
+
+/// What the stand-in answers a request of `role`, made of `descriptors`, and
+/// how many bytes of it it wrote: a block's status and a net command's
+/// answer are the last byte of the request's last part the driver lets the
+/// device write, wherever the driver laid the rest; a packet sent is taken
+/// and nothing is written.
+fn answer(
+    memory: &GuestMemoryMmap,
+    role: Role,
+    descriptors: &[virtio_queue::desc::split::Descriptor],
+) -> u32 {
+    let said = match role {
+        Role::Fails => FAILED,
+        Role::Answers => DONE,
+        Role::Drops | Role::Keeps => return 0,
+    };
+    let Some(last) = descriptors
+        .last()
+        .filter(|last| last.is_write_only() && last.len() > 0)
+    else {
+        return 0;
+    };
+    let at = last
+        .addr()
+        .unchecked_add(u64::from(last.len().saturating_sub(1)));
+    match memory.write_obj(said, at) {
+        Ok(()) => 1,
+        Err(_) => 0,
     }
 }
 
@@ -350,6 +367,90 @@ mod tests {
         );
         let plain = StandIn::of(&device(saved::Kind::Net, 2, 0)).unwrap();
         assert_eq!((plain.role(0), plain.role(1)), (Role::Keeps, Role::Drops));
+    }
+
+    use vm_memory::GuestAddress;
+
+    const TABLE: u64 = 0x1000;
+    const AVAILABLE: u64 = 0x2000;
+    const USED: u64 = 0x3000;
+    const SIZE: u16 = 16;
+    const WRITE: u16 = 2;
+    const NEXT: u16 = 1;
+
+    /// Writes descriptor `index` of the table.
+    fn descriptor(memory: &GuestMemoryMmap, index: u64, at: u64, len: u32, flags: u16, next: u16) {
+        let place = GuestAddress(TABLE + index * 16);
+        memory.write_obj(at, place).unwrap();
+        memory.write_obj(len, GuestAddress(place.0 + 8)).unwrap();
+        memory.write_obj(flags, GuestAddress(place.0 + 12)).unwrap();
+        memory.write_obj(next, GuestAddress(place.0 + 14)).unwrap();
+    }
+
+    /// What the stand-in answers, as `role`, the one request whose parts
+    /// are `parts` (where, how long, writable), and the guest's memory then.
+    fn answered(role: Role, parts: &[(u64, u32, bool)]) -> (u32, GuestMemoryMmap) {
+        let memory = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
+        for (index, (at, len, writable)) in parts.iter().enumerate() {
+            let last = index + 1 == parts.len();
+            let flags = if *writable { WRITE } else { 0 } | if last { 0 } else { NEXT };
+            descriptor(&memory, index as u64, *at, *len, flags, index as u16 + 1);
+            memory
+                .write_slice(&vec![0xAA; *len as usize], GuestAddress(*at))
+                .unwrap();
+        }
+        let mut queue = virtio_queue::Queue::new(SIZE).unwrap();
+        queue.set_desc_table_address(Some(TABLE as u32), Some(0));
+        queue.set_avail_ring_address(Some(AVAILABLE as u32), Some(0));
+        queue.set_used_ring_address(Some(USED as u32), Some(0));
+        queue.set_ready(true);
+        memory.write_obj(0u16, GuestAddress(AVAILABLE + 4)).unwrap();
+        memory.write_obj(1u16, GuestAddress(AVAILABLE + 2)).unwrap();
+        let stop = Stop::new().unwrap();
+        let mut pass = ring::Pass::new(&stop);
+        let chain = pass.next(&mut queue, &memory).expect("a request");
+        let descriptors = ring::parts(chain, queue.size()).expect("its parts");
+        (answer(&memory, role, &descriptors), memory)
+    }
+
+    fn byte(memory: &GuestMemoryMmap, at: u64) -> u8 {
+        memory.read_obj(GuestAddress(at)).unwrap()
+    }
+
+    #[test]
+    fn a_block_s_request_fails_in_its_status_byte_wherever_the_driver_laid_it() {
+        // Header, data and a status byte of their own, as Linux lays them.
+        let (written, memory) = answered(
+            Role::Fails,
+            &[(0x8000, 16, false), (0x9000, 512, true), (0xa000, 1, true)],
+        );
+        assert_eq!((written, byte(&memory, 0xa000)), (1, FAILED));
+        // The data and the status in one part: the status is its last byte,
+        // and the data before it is left as the guest's buffer had it.
+        let (written, memory) = answered(Role::Fails, &[(0x8000, 16, false), (0x9000, 513, true)]);
+        assert_eq!(
+            (written, byte(&memory, 0x9000 + 512), byte(&memory, 0x9000)),
+            (1, FAILED, 0xAA),
+            "the status is the last byte of the last part, never its first"
+        );
+    }
+
+    #[test]
+    fn a_net_s_command_is_answered_done_and_a_packet_it_sends_is_taken_and_written_nothing() {
+        let (written, memory) = answered(Role::Answers, &[(0x8000, 2, false), (0x8100, 1, true)]);
+        assert_eq!((written, byte(&memory, 0x8100)), (1, DONE));
+        let (written, memory) = answered(Role::Answers, &[(0x8000, 2, false), (0x8100, 8, true)]);
+        assert_eq!(
+            (written, byte(&memory, 0x8107), byte(&memory, 0x8100)),
+            (1, DONE, 0xAA),
+            "a command's answer is the last byte of its last part"
+        );
+        let (written, memory) = answered(Role::Drops, &[(0x8000, 64, false)]);
+        assert_eq!(
+            (written, byte(&memory, 0x8000)),
+            (0, 0xAA),
+            "a packet sent is dropped"
+        );
     }
 
     #[test]
