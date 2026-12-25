@@ -856,14 +856,18 @@ impl Engine {
         // the disk goes on in the layer the freeze made, which holds every
         // write since, told frozen again as the record would have it.
         let followed = match (&record.open, &record.chain.live) {
-            // Only a layer this worker wrote last: one another worker took
-            // over and wrote since is followed by nothing of this worker's.
             (open, Some(live))
                 if open.as_ref().is_none_or(|on| *on == self.shared.pools.node)
-                    && record.left.is_none()
-                    && self.wrote_live_here(&record.chain, &segments)? =>
+                    && record.left.is_none() =>
             {
-                self.made_by_freezes_here(live, &chain)?
+                let followed = self.made_by_freezes_here(live, &chain)?;
+                // Only of a layer this worker wrote last: one another worker
+                // took over and wrote since is followed by nothing of this
+                // worker's. The pool is read for it only when a link is here.
+                match followed.is_empty() || self.wrote_live_here(&record.chain, &segments)? {
+                    true => followed,
+                    false => Vec::new(),
+                }
             }
             _ => Vec::new(),
         };
