@@ -1151,3 +1151,102 @@ async fn a_move_while_a_disk_in_use_leaves_is_called_off_before_it_begins() {
     assert_eq!(stayed, ["its disk data is still in use inside the machine"]);
     trial.end().await;
 }
+
+/// A point of `name` asked now, as the bench's cluster asks one, naming the
+/// machine's disks and nets as they are now, as the real cluster's does.
+fn asked_now(trial: &Trial, name: &str, point: &str) {
+    trial
+        .local
+        .change(|state| {
+            let machine = &state.machines[&MachineId::from(name)];
+            let found = Point {
+                of: name.into(),
+                kept: Kept::ForCallers,
+                shape: machine.shape.clone(),
+                boot: machine.boot.clone(),
+                taken: None,
+                kept_in_pool: false,
+                segments: Vec::new(),
+                disks: machine
+                    .disks
+                    .iter()
+                    .map(|disk| Disk {
+                        name: disk.name.clone(),
+                        volume: format!("{point}.{}", disk.name).as_str().into(),
+                    })
+                    .collect(),
+                ready: false,
+                failed: false,
+            };
+            state.points.insert(PointId::from(point), found);
+        })
+        .unwrap();
+}
+
+/// A capture asked before a plug and one asked after it, seen in one pass:
+/// both are taken, each with the devices it names, whichever of the two
+/// points' ids comes first.
+async fn two_captures_around_a_plug(name: &str, before: &str, after: &str) {
+    let trial = running_named(name, None).await;
+    trial.local.at_the_tenth_rules();
+    until_did(&trial.processes, name, |did| {
+        did.contains(&began(&["eth0"], &[]))
+    })
+    .await;
+    asked_now(&trial, name, before);
+    data_plugged(&trial, name);
+    asked_now(&trial, name, after);
+    tokio::time::timeout(Duration::from_secs(9), async {
+        loop {
+            let state = trial.local.state();
+            if [before, after]
+                .iter()
+                .all(|point| state.points[&PointId::from(*point)].taken.is_some())
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "both points are not taken: {:?}, {:?}; the vmm did {:?}",
+            waiting::reason(&MachineId::from(name), waiting::Source::Capture),
+            [before, after].map(|point| trial.local.state().points[&PointId::from(point)]
+                .taken
+                .is_some()),
+            did_of(&trial.processes, name)
+        )
+    });
+    let saved: Vec<Vec<String>> = did_of(&trial.processes, name)
+        .into_iter()
+        .filter_map(|did| match did {
+            Did::Saved(devices) => Some(devices),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        saved,
+        [
+            vec![String::from("root"), String::from("eth0")],
+            vec![
+                String::from("root"),
+                String::from("data"),
+                String::from("eth0")
+            ],
+        ],
+        "the point asked before the plug first, without the disk; the one after, with it"
+    );
+    trial.end().await;
+}
+
+#[tokio::test]
+async fn two_captures_around_a_plug_are_both_taken_when_the_one_asked_first_has_the_lower_id() {
+    two_captures_around_a_plug("around-plug-a", "p-a-before", "p-z-after").await;
+}
+
+#[tokio::test]
+async fn two_captures_around_a_plug_are_both_taken_when_the_one_asked_first_has_the_higher_id() {
+    two_captures_around_a_plug("around-plug-z", "p-z-before", "p-a-after").await;
+}

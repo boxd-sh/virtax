@@ -7574,25 +7574,22 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     captures.reverse();
                 }
                 // A capture asked before a change of the machine's devices names
-                // the devices its vmm holds now: those first in order are taken
-                // before the change is made, the rest after it.
-                let first = match (&looked, self.running.as_ref()) {
+                // the devices its vmm holds now: every one that does is taken
+                // before the change is made, the rest after it, each in the
+                // order above.
+                let (captures, later): (Vec<_>, Vec<_>) = match (&looked, self.running.as_ref()) {
                     (Ok(()), Some(running))
                         if alter::change_under_way(&running.has, running.phase, &wanted)
                             .is_some() =>
                     {
-                        captures
-                            .iter()
-                            .take_while(|(_, found)| {
-                                alter::Named::point(found).is_some_and(|named| {
-                                    alter::holds_what_is_named(&running.has, &named)
-                                })
+                        captures.into_iter().partition(|(_, found)| {
+                            alter::Named::point(found).is_some_and(|named| {
+                                alter::holds_what_is_named(&running.has, &named)
                             })
-                            .count()
+                        })
                     }
-                    _ => 0,
+                    _ => (Vec::new(), captures),
                 };
-                let later = captures.split_off(first);
                 let rest = self
                     .take_captures(captures, &mut captured, &mut failures)
                     .await;
