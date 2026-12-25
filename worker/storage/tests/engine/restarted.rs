@@ -4,6 +4,7 @@
 //! written up to then, and no layer the record names is left unmade.
 
 use super::*;
+use virtax_storage::engine::DropFor;
 
 const SIZE: u64 = 16 * MIB;
 
@@ -847,4 +848,155 @@ fn a_disk_whose_link_was_left_empty_opens_with_every_flushed_write() {
     model.check(&disk);
     drop(disk);
     let _ = elsewhere.stop();
+}
+
+/// A write flushed on worker-0 while the pool does not answer; the record
+/// then has the disk open nowhere (an unplug, or its machine removed), and
+/// worker-0 lets it go for `dropping`, its storage server started again in
+/// between with `restarted`. The pool answers again before the let-go.
+/// Every flushed write reads back on worker-1.
+fn a_disk_open_nowhere_let_go(restarted: bool, dropping: DropFor) {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let gated = Arc::new(WritesHeld::new(place.base()));
+    let mut server = place.worker_on("worker-0", Arc::clone(&gated) as Arc<dyn PoolIo>);
+    let disk = server.warm(&volume).expect("warm");
+    let mut model = Model::new(SIZE);
+    scribble(&mut model, &disk, 91, 20);
+    disk.flush().expect("a flush: the writes are answered");
+    drop(disk);
+    if restarted {
+        let _ = server.stop_within(Duration::ZERO);
+        gated.fail();
+        assert!(server.stop(), "the halted server's threads have ended");
+        drop(server);
+        server = place.worker("worker-0");
+    } else {
+        gated.let_go();
+    }
+    place.record.put("v", SIZE, &[], Some("v-0"), None);
+    let before = place.record.told().len();
+    server
+        .drop_volume_for(&volume, dropping)
+        .expect("the disk is let go");
+    let mut layers = vec!["v-0".to_owned()];
+    for told in &place.record.told()[before..] {
+        if let Told::Frozen { live, .. } = told {
+            layers.push(live.as_str().to_owned());
+        }
+    }
+    let _ = server.stop();
+    drop(server);
+    let (live, frozen) = layers.split_last().expect("a live layer");
+    let frozen: Vec<&str> = frozen.iter().map(String::as_str).collect();
+    place
+        .record
+        .put("v", SIZE, &frozen, Some(live), Some("worker-1"));
+    let elsewhere = place.worker("worker-1");
+    let disk = elsewhere
+        .warm(&volume)
+        .expect("the disk opens on another worker");
+    model.check(&disk);
+    drop(disk);
+    let _ = elsewhere.stop();
+}
+
+#[test]
+fn an_unplugged_disk_let_go_after_its_storage_server_started_again_reads_back_elsewhere() {
+    a_disk_open_nowhere_let_go(true, DropFor::Stop);
+}
+
+#[test]
+fn a_disk_removed_after_its_storage_server_started_again_reads_back_elsewhere() {
+    a_disk_open_nowhere_let_go(true, DropFor::Removal);
+}
+
+#[test]
+fn an_unplugged_disk_let_go_by_the_storage_server_that_wrote_it_reads_back_elsewhere() {
+    a_disk_open_nowhere_let_go(false, DropFor::Stop);
+}
+
+/// A freeze the cluster missed, writes flushed after it, the storage server
+/// started again and the disk then unplugged: the let-go goes on in the
+/// layer the freeze made, and every flushed write reads back elsewhere.
+#[test]
+fn an_unplugged_disk_frozen_where_the_cluster_missed_it_reads_back_elsewhere_after_a_restart() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let deaf = Arc::new(AtomicBool::new(false));
+    let first = deaf_server(&place, place.base() as Arc<dyn PoolIo>, &deaf);
+    let disk = first.warm(&volume).expect("warm");
+    let mut model = Model::new(SIZE);
+    scribble(&mut model, &disk, 93, 30);
+    disk.flush().expect("a flush");
+    deaf.store(true, Ordering::SeqCst);
+    first
+        .freeze(&volume, LayerName::from("v-1"))
+        .expect("a freeze the cluster does not hear of");
+    scribble(&mut model, &disk, 94, 30);
+    disk.flush().expect("a flush");
+    drop(disk);
+    away(&first, Away::Killed);
+    drop(first);
+    place.record.put("v", SIZE, &[], Some("v-0"), None);
+    let again = place.worker("worker-0");
+    again.drop_volume(&volume).expect("the disk is let go");
+    let _ = again.stop();
+    let_go_in_the_record(&place, &["v-0"], "v-1", "worker-2");
+    let elsewhere = place.worker("worker-2");
+    let disk = elsewhere
+        .warm(&volume)
+        .expect("the disk opens on another worker");
+    model.check(&disk);
+    drop(disk);
+    let _ = elsewhere.stop();
+}
+
+/// The live layer written last by another worker, which took the disk
+/// over, and the disk then open nowhere: this worker lets it go without
+/// opening it, and tells no freeze of a layer that is not its own.
+#[test]
+fn a_disk_open_nowhere_whose_live_layer_another_worker_wrote_last_is_let_go_unopened() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let first = place.worker("worker-0");
+    let disk = first.warm(&volume).expect("warm");
+    let mut model = Model::new(SIZE);
+    scribble(&mut model, &disk, 95, 30);
+    disk.flush().expect("a flush");
+    drop(disk);
+    settle(&first);
+    away(&first, Away::Killed);
+    drop(first);
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-1"));
+    let other = place.worker("worker-1");
+    let disk = other.warm(&volume).expect("taken over on worker-1");
+    scribble(&mut model, &disk, 96, 30);
+    disk.flush().expect("a flush");
+    drop(disk);
+    settle(&other);
+    away(&other, Away::Killed);
+    drop(other);
+    place.record.put("v", SIZE, &[], Some("v-0"), None);
+    let before = place.record.told().len();
+    let again = place.worker("worker-0");
+    again.drop_volume(&volume).expect("the disk is let go");
+    assert!(
+        !place.record.told()[before..]
+            .iter()
+            .any(|told| matches!(told, Told::Frozen { .. })),
+        "no freeze is told of a layer another worker wrote last"
+    );
+    let _ = again.stop();
 }
