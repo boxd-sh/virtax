@@ -485,6 +485,7 @@ impl Service for Api {
             self.known_services(oci.inside.iter().flat_map(|inside| &inside.services))?;
         }
         stops_by_a_signal(&state, request.start.as_ref())?;
+        own_disks(&state, request.start.as_ref(), &kinds)?;
         point_secrets(&state, request.start.as_ref())?;
         if let Some(start::From::Efi(efi)) =
             request.start.as_ref().and_then(|start| start.from.as_ref())
@@ -916,6 +917,33 @@ fn stops_by_a_signal(
 
 #[cfg(test)]
 mod stop_signal_tests;
+
+/// A machine to be made from a point over a disk that is not the point's own
+/// for its block, refused as the request comes in
+/// ([`virtax_cluster::apply::point_disks_refused`]): below the rules that
+/// judge it at the change too, apply makes such a machine as every build
+/// before did, so the refusal is this node's own, before anything is
+/// proposed.
+fn own_disks(
+    state: &virtax_cluster::state::State,
+    start: Option<&virtax_machine::proto::Start>,
+    kinds: &[device::Kind],
+) -> Result<(), Status> {
+    let Some(start::From::Point(from)) = start.and_then(|start| start.from.as_ref()) else {
+        return Ok(());
+    };
+    let blocks = kinds.iter().filter_map(|kind| match kind {
+        device::Kind::Block(block) => Some((block.name.as_str(), block.disk.as_str())),
+        device::Kind::Net(_) => None,
+    });
+    match virtax_cluster::apply::point_disks_refused(state, &from.point, &from.disk, blocks) {
+        Some(refusal) => Err(crate::failure::of_refusal(refusal)),
+        None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod own_disks_tests;
 
 /// A machine to be made from a point whose environment names a secret or a
 /// store that is gone, refused as the request comes in, as one that names

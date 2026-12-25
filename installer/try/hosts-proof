@@ -991,6 +991,19 @@ prove_plugged_wake() {
 }
 
 # The blink host service answers on the worker the machine runs on.
+# A stop and a start of machine M, timed from the stop's ask to the start's answer (stop_start_ms), and M answering
+# inside after it.
+prove_stop_start() {
+    local m=$1 began
+    began=$(date +%s%3N)
+    if vxq machine stop "$m" --wait >/dev/null && vxq machine start "$m" --wait >/dev/null; then
+        figure stop_start_ms $(($(date +%s%3N) - began))
+        until_in "$m" 60 true >/dev/null && ok "a machine stopped and started answers inside again" ||
+            failed "a machine stopped and started does not answer inside within 60 s"
+    else
+        failed "a machine's stop or start is refused: $(vxq machine get "$m" 2>&1 | grep -iE 'phase|state' | head -2 | tr -s ' ' | tr '\n' ' ')"
+    fi
+}
 prove_blink() {
     local m=$1 worker=$2 answer
     [ -n "$blink_image" ] || return 0
@@ -1211,6 +1224,7 @@ stage_single() {
     net=$(vxq --json network create --name web | jq -r .id) && echo "network $net" >>"$run/made"
     machine_steps "$arch" "$pub" "$net" "" SINGLE
     prove_blink "$(cat "$run/machine.m1")" worker-0
+    prove_stop_start "$(cat "$run/machine.m1")"
 }
 
 stage_mixed() {

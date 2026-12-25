@@ -742,6 +742,145 @@ fn a_write_flushed_after_a_freeze_the_cluster_missed_reads_back_after_a_let_go_w
     a_freeze_the_cluster_missed_then(Away::Stopped, true, false);
 }
 
+/// worker-0's storage server, as [`deaf_server`] with its cluster hearing
+/// everything: the start's refusal, if it is refused.
+fn started(place: &Place) -> Result<Arc<Engine>, virtax_storage::engine::EngineError> {
+    Engine::new(EngineConfig {
+        node: NodeName::from("worker-0"),
+        local: place.dir.path().join("worker-0"),
+        pools: HashMap::from([(PoolName::from("pool-a"), place.base())]),
+        chunk: place.chunk,
+        segment: place.segment,
+        cluster: Arc::new(DeafToFrozen {
+            inner: place.record.view("worker-0"),
+            deaf: Arc::new(AtomicBool::new(false)),
+        }),
+        pieces: virtax_storage::engine::PIECES,
+    })
+}
+
+/// A freeze of v-0 into v-1 the cluster never hears of, writes flushed into
+/// v-1 and pushed, and the storage server killed: what every flushed write
+/// reads back as.
+fn a_missed_freeze_killed(place: &Place) -> Model {
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let deaf = Arc::new(AtomicBool::new(false));
+    let first = deaf_server(place, place.base(), &deaf);
+    let disk = first.warm(&volume).expect("warm");
+    let mut model = Model::new(SIZE);
+    scribble(&mut model, &disk, 61, 50);
+    disk.flush().expect("a flush");
+    deaf.store(true, Ordering::SeqCst);
+    first
+        .freeze(&volume, LayerName::from("v-1"))
+        .expect("a freeze the cluster does not hear of");
+    scribble(&mut model, &disk, 62, 50);
+    disk.flush().expect("a flush");
+    settle(&first);
+    drop(disk);
+    away(&first, Away::Killed);
+    model
+}
+
+/// The layer a missed freeze made, held aside by an open a kill cut short
+/// (as an open holds a copy it may not read), is put back as the storage
+/// server starts again and keeps its link: the disk goes on in it, and
+/// every flushed write reads back.
+#[test]
+fn a_follower_an_open_held_aside_is_gone_on_in_once_it_is_put_back() {
+    let place = Place::small();
+    let model = a_missed_freeze_killed(&place);
+    let layers = place.dir.path().join("worker-0").join("layers");
+    std::fs::create_dir_all(layers.join("%held")).expect("the holding dir");
+    std::fs::rename(layers.join("v-1"), layers.join("%held").join("v-1")).expect("v-1 held aside");
+    let again = place.worker("worker-0");
+    let disk = again
+        .warm(&VolumeName::from("v"))
+        .expect("the disk is had again");
+    model.check(&disk);
+    drop(disk);
+    let _ = again.stop();
+}
+
+/// A layer's dir the start cannot read (its mode 000) is never taken as one
+/// with no link: the start fails, naming it; once it can be read, the next
+/// start goes on in the layer the missed freeze made, every flushed write
+/// read back.
+#[test]
+fn a_start_that_cannot_read_a_layers_dir_fails_naming_it_and_goes_on_once_it_can() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let place = Place::small();
+    let model = a_missed_freeze_killed(&place);
+    let dir = place.dir.path().join("worker-0").join("layers").join("v-1");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).expect("unreadable");
+    let refused = started(&place).err();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).expect("readable");
+    let said = refused.expect("the start is refused").to_string();
+    assert!(said.contains("v-1"), "the refusal names the dir: {said}");
+    let again = place.worker("worker-0");
+    let disk = again
+        .warm(&VolumeName::from("v"))
+        .expect("the disk is had again");
+    model.check(&disk);
+    drop(disk);
+    let _ = again.stop();
+}
+
+/// A link the table holds that cannot be read at an open (its dir's mode
+/// 000) is kept, and that open fails naming it; the next open, the dir
+/// readable again, goes on in the layer the missed freeze made.
+#[test]
+fn an_open_that_cannot_read_a_link_fails_and_the_next_goes_on_in_its_layer() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let place = Place::small();
+    let model = a_missed_freeze_killed(&place);
+    let dir = place.dir.path().join("worker-0").join("layers").join("v-1");
+    let again = place.worker("worker-0");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).expect("unreadable");
+    let refused = again.warm(&VolumeName::from("v")).err();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).expect("readable");
+    let said = refused.expect("the open is refused").to_string();
+    assert!(said.contains("v-1"), "the refusal names the dir: {said}");
+    let disk = again
+        .warm(&VolumeName::from("v"))
+        .expect("the disk is had again");
+    model.check(&disk);
+    drop(disk);
+    let _ = again.stop();
+}
+
+/// A `follows` whose bytes are not text (a write cut inside a name, or a
+/// power loss's leavings) is a torn link: no link, and the storage server
+/// starts and opens the disk with every flushed write.
+#[test]
+fn a_link_that_is_not_text_is_no_link_and_the_start_goes_on() {
+    let place = Place::small();
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let first = place.worker("worker-0");
+    let disk = first.warm(&VolumeName::from("v")).expect("warm");
+    let mut model = Model::new(SIZE);
+    scribble(&mut model, &disk, 63, 50);
+    disk.flush().expect("a flush");
+    drop(disk);
+    let _ = first.stop();
+    drop(first);
+    let torn = place.dir.path().join("worker-0").join("layers").join("v-7");
+    std::fs::create_dir_all(&torn).expect("a dir");
+    std::fs::write(torn.join("follows"), [0xff, 0xfe, 0x0a, 0x80, 0x0a]).expect("torn bytes");
+    let again = started(&place).expect("the storage server starts");
+    let disk = again
+        .warm(&VolumeName::from("v"))
+        .expect("the disk is had again");
+    model.check(&disk);
+    drop(disk);
+    let _ = again.stop();
+}
+
 /// Two layers on the worker's disk say they follow the record's live layer
 /// (a refused freeze's dir left behind, and a missed freeze's): which a
 /// freeze made is not known, so the disk is refused in words naming both,

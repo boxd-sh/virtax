@@ -164,15 +164,19 @@ pub async fn run(mut channel: Channel<Msg>, signed: Signed, handle: Handle) {
             let mut from_client = reading.make_reader();
             let mut to_client = writing.make_writer();
             let up = async {
-                let _ = tokio::io::copy(&mut from_client, &mut to_sftp).await;
+                let read = tokio::io::copy(&mut from_client, &mut to_sftp).await;
                 let _ = to_sftp.shutdown().await;
+                read.is_ok()
             };
             let down = async {
-                let _ = tokio::io::copy(&mut from_sftp, &mut to_client).await;
-                let _ = to_client.flush().await;
+                let written = tokio::io::copy(&mut from_sftp, &mut to_client).await;
+                written.is_ok() && to_client.flush().await.is_ok()
             };
-            tokio::join!(up, down);
-            end(&writing, Some(0)).await;
+            let (read, written) = tokio::join!(up, down);
+            // A session that ended where its client ended it says 0; one that
+            // was cut says no exit status at all, as a shell or a command cut
+            // says none, which the client takes for a failure (OpenSSH: 255).
+            end(&writing, (read && written).then_some(0)).await;
         }
         Asked::Scp(scp) => {
             let (mut reading, writing) = channel.split();
