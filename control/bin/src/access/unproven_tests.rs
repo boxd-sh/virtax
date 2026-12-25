@@ -4,19 +4,27 @@
 
 use std::time::Duration;
 
-use virtax_control_api::access::PairRequest;
 use virtax_control_api::access::access_server::Access as _;
+use virtax_control_api::access::{BeginRequest, FinishRequest, PairRequest};
 
 use super::{UNPROVEN, UNPROVEN_AT_ONCE};
 
 /// A control node of its own, alone in its cluster, with a sign-in
 /// provider: a pairing is proposed and answered on it.
 async fn control_node(keep: &std::path::Path) -> std::sync::Arc<virtax_cluster::Cluster> {
+    control_node_with(keep, "https://accounts.example").await
+}
+
+/// A control node as [`control_node`], its sign-in provider at `issuer`.
+async fn control_node_with(
+    keep: &std::path::Path,
+    issuer: &str,
+) -> std::sync::Arc<virtax_cluster::Cluster> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let [_, b, c, _] = virtax_program::testing::loopback().octets();
     let address = std::net::Ipv4Addr::new(127, b, c, 1);
     let common: virtax_cluster::Common = toml::from_str(&format!(
-        "controls = [{{ name = \"ctl-0\", at = \"{address}\" }}]\nkek = \"kek\"\nnode_key = \"node\"\nsign_in = {{ issuer = \"https://accounts.example\", client = \"c\", console = \"https://console.example\" }}"
+        "controls = [{{ name = \"ctl-0\", at = \"{address}\" }}]\nkek = \"kek\"\nnode_key = \"node\"\nsign_in = {{ issuer = \"{issuer}\", client = \"c\", console = \"https://console.example\" }}"
     ))
     .expect("the configuration reads");
     std::sync::Arc::new(
@@ -65,5 +73,84 @@ async fn a_pairing_beyond_the_calls_with_no_proof_at_once_waits_its_turn() {
         .await
         .expect("once a turn is free it is answered")
         .expect("and made");
+    cluster.stop().await;
+}
+
+/// A sign-in provider that takes every connection and never answers.
+async fn provider_that_hangs() -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let at = listener.local_addr().expect("its address");
+    let held = tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((connection, _)) = listener.accept().await {
+            open.push(connection);
+        }
+    });
+    (format!("http://{at}"), held)
+}
+
+async fn leading(cluster: &virtax_cluster::Cluster) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !cluster.is_leader() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("it leads");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sign_ins_waiting_on_a_provider_that_hangs_hold_no_turn_from_a_pairing() {
+    let keep = tempfile::tempdir().expect("a directory");
+    let (issuer, _provider) = provider_that_hangs().await;
+    let cluster = control_node_with(keep.path(), &issuer).await;
+    leading(&cluster).await;
+    let api = std::sync::Arc::new(crate::api::Api::new(std::sync::Arc::clone(&cluster)));
+    let mut begins = Vec::new();
+    for _ in 0..UNPROVEN_AT_ONCE {
+        let api = std::sync::Arc::clone(&api);
+        begins.push(tokio::spawn(async move {
+            api.begin(tonic::Request::new(BeginRequest {})).await
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        api.pair(tonic::Request::new(PairRequest {
+            what: Some(String::from("vx on a computer")),
+        })),
+    )
+    .await
+    .expect("a pairing is answered while the sign-ins wait on their provider")
+    .expect("and made");
+    for begin in begins {
+        begin.abort();
+    }
+    cluster.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finish_of_a_sign_in_the_cluster_does_not_have_proposes_nothing() {
+    let keep = tempfile::tempdir().expect("a directory");
+    let cluster = control_node(keep.path()).await;
+    leading(&cluster).await;
+    let api = crate::api::Api::new(std::sync::Arc::clone(&cluster));
+    let (before, _) = cluster.repository().agreed();
+    let refused = api
+        .finish(tonic::Request::new(FinishRequest {
+            attempt: String::from("att_none"),
+            answer: String::from("https://console.example/?state=att_none&code=c"),
+        }))
+        .await
+        .expect_err("no such sign-in");
+    assert_eq!(
+        crate::failure::detail_name(&refused).as_deref(),
+        Some("virtax.control.access.NoSuchAttempt"),
+        "{refused:?}"
+    );
+    let (after, _) = cluster.repository().agreed();
+    assert_eq!(after, before, "nothing was proposed for it");
     cluster.stop().await;
 }

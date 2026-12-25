@@ -207,6 +207,41 @@ impl Api {
     }
 }
 
+impl Api {
+    /// Whether this node has the sign-in `attempt` under way: at once if
+    /// its copy has it, else once it comes within [`UNSEEN_PATIENCE`], as
+    /// one begun on another node a moment ago does, among at most
+    /// [`UNSEEN_AT_ONCE`] such waits. Nothing is proposed for an attempt
+    /// it does not have.
+    async fn attempt_seen(&self, attempt: &str) -> bool {
+        let id = attempt.to_owned();
+        if self
+            .state()
+            .table::<virtax_cluster::state::Attempts>()
+            .get(&id)
+            .is_some()
+        {
+            return true;
+        }
+        let Some(_held) = Unseen::take(&UNSEEN_WAITING) else {
+            return false;
+        };
+        let repository = Arc::clone(self.cluster.repository());
+        tokio::time::timeout(
+            UNSEEN_PATIENCE,
+            repository.until(move |state| {
+                state
+                    .table::<virtax_cluster::state::Attempts>()
+                    .get(&id)
+                    .is_some()
+                    .then_some(())
+            }),
+        )
+        .await
+        .is_ok_and(|seen| seen.is_some())
+    }
+}
+
 #[tonic::async_trait]
 impl Service for Api {
     async fn provider(
@@ -229,7 +264,6 @@ impl Service for Api {
         &self,
         _request: Request<BeginRequest>,
     ) -> Result<Response<BeginAnswer>, Status> {
-        let _turn = unproven_turn().await;
         let provider = self
             .cluster
             .common()
@@ -237,6 +271,7 @@ impl Service for Api {
             .clone()
             .ok_or_else(no_provider)?;
         let (attempt, at, nonce) = self.signing.begin(&provider).await?;
+        let _turn = unproven_turn().await;
         let _: SignInAttempt = self
             .propose(Change::BeginSignIn(BeginSignIn {
                 attempt: Some(SignInAttempt {
@@ -261,16 +296,21 @@ impl Service for Api {
             .clone()
             .ok_or_else(no_provider)?;
         let request = request.into_inner();
-        let taken: SignInAttempt = self
-            .propose(Change::TakeSignIn(TakeSignIn {
+        if !self.attempt_seen(&request.attempt).await {
+            return Err(crate::signing::no_such_attempt());
+        }
+        let taken: SignInAttempt = {
+            let _turn = unproven_turn().await;
+            self.propose(Change::TakeSignIn(TakeSignIn {
                 attempt: request.attempt.clone(),
                 made: Some(now()),
             }))
             .await
-            .map_err(|status| match status.code() {
-                Code::NotFound => crate::signing::no_such_attempt(),
-                _ => status,
-            })?;
+        }
+        .map_err(|status| match status.code() {
+            Code::NotFound => crate::signing::no_such_attempt(),
+            _ => status,
+        })?;
         let person = self
             .signing
             .finish(&provider, &request.attempt, &taken.nonce, &request.answer)
