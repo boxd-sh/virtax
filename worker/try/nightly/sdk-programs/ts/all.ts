@@ -605,6 +605,23 @@ await section("a machine and everything inside it", async () => {
   await step("machine.fs.rename", () => fs.rename(id, "/tmp/nightly/a.txt", "/tmp/nightly/b.txt"), (e) => (e.name === "b.txt" ? undefined : e.name));
   await step("machine.fs.list", () => fs.list(id, "/tmp/nightly"), (e) => (e.map((one) => one.name).join() === "b.txt" ? undefined : e.map((one) => one.name).join()));
   await step("machine.fs.realpath", () => fs.realpath(id, "/tmp/nightly/../nightly/b.txt"), (p) => (p === "/tmp/nightly/b.txt" ? undefined : p));
+  // Bytes given in pieces, one larger than a message may be, arrive whole: the SDK cuts them.
+  const big = Buffer.concat([Buffer.alloc(1 << 20, "a"), Buffer.alloc(4 << 20, "b"), Buffer.alloc(1 << 20, "c")]);
+  await step(
+    "machine.fs.write of 6 MiB given as pieces of 1, 4 and 1 MiB",
+    () =>
+      fs.write(
+        id,
+        "/tmp/nightly/big",
+        (async function* () {
+          yield big.subarray(0, 1 << 20);
+          yield big.subarray(1 << 20, 5 << 20);
+          yield big.subarray(5 << 20);
+        })(),
+      ),
+    (e) => (e.size === big.length ? undefined : `${e.size}`),
+  );
+  await step("machine.fs.read of those 6 MiB, whole", () => fs.read(id, "/tmp/nightly/big"), (b) => (Buffer.from(b).equals(big) ? undefined : `${b.byteLength} bytes`));
   await step("machine.fs.remove", () => fs.remove(id, "/tmp/nightly", { recursive: true }));
   await step("machine.fs.read of a secret's file", () => fs.readText(id, "/run/nightly-secret"), (t) => (t === "two" ? undefined : `${t.length} bytes`));
 

@@ -23,6 +23,7 @@ fn failed_point(state: &mut State) {
             },
             taken: None,
             kept_in_pool: false,
+            blocks: Vec::new(),
             segments: vec![crate::state::Placed {
                 on: "pool".into(),
                 at: 0,

@@ -91,6 +91,11 @@ host_id = "00000000-0000-4000-8000-000000000002"
 [worker.storage.pools.storage-1]
 nguid = "00000000-0000-4000-8000-0000000000aa"
 
+[[cluster.ranges]]
+name = "hosts"
+use = "hosts"
+blocks = ["203.0.113.0/24"]
+
 [[ingress]]
 name = "ingress-0"
 ssh = "ubuntu@10.0.0.20"

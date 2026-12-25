@@ -755,3 +755,757 @@ async fn a_disk_its_machine_lets_go_of_late_is_let_go_once_the_worker_sees_it_go
         "the disk is never unplugged twice"
     );
 }
+
+/// `point` as the cluster lists it: naming the disks its machine has now,
+/// by name, as a point names its machine's disks at the ask. The bench's own
+/// cluster leaves a point's disks unnamed.
+fn names_its_disks(trial: &Trial, point: &str) {
+    trial
+        .local
+        .change(|state| {
+            let point = PointId::from(point);
+            let of = state.points[&point].of.clone();
+            let disks = state.machines[&of]
+                .disks
+                .iter()
+                .map(|disk| Disk {
+                    name: disk.name.clone(),
+                    volume: format!("{point}.{}", disk.name).as_str().into(),
+                })
+                .collect();
+            if let Some(found) = state.points.get_mut(&point) {
+                found.disks = disks;
+            }
+        })
+        .unwrap();
+}
+
+/// `point` of `name` asked.
+async fn captured(trial: &Trial, name: &str, point: &str) {
+    want(
+        &trial.local,
+        Want::Capture {
+            machine: name.into(),
+            point: point.into(),
+        },
+    )
+    .await;
+}
+
+/// `name` given the block data in the record.
+fn data_plugged(trial: &Trial, name: &str) {
+    change_named(&trial.local, name, &|m| {
+        m.disks.push(Disk {
+            name: "data".into(),
+            volume: format!("{name}.data").as_str().into(),
+        });
+        m.begin = Some(begin_mounting(name, &["data"]));
+    });
+}
+
+/// The blocks and nets the vmm held at its first save, by name.
+fn first_saved(did: &[Did]) -> Vec<String> {
+    did.iter()
+        .find_map(|did| match did {
+            Did::Saved(devices) => Some(devices.clone()),
+            _ => None,
+        })
+        .expect("saved")
+}
+
+/// A capture asked before a disk is plugged into the machine is taken before
+/// the disk comes, even when the capture and the plug are seen in the same
+/// pass: its state holds the devices its point names. A capture asked after
+/// the plug is taken once the disk has come.
+#[tokio::test]
+async fn a_capture_asked_before_a_plug_is_taken_before_the_disk_comes_and_one_after_it_after() {
+    let name = "captured-around-plug";
+    let trial = running_named(name, None).await;
+    trial.local.at_the_tenth_rules();
+    until_did(&trial.processes, name, |did| {
+        did.contains(&began(&["eth0"], &[]))
+    })
+    .await;
+    captured(&trial, name, "p-before-plug").await;
+    names_its_disks(&trial, "p-before-plug");
+    data_plugged(&trial, name);
+    let did = until_did(&trial.processes, name, |did| {
+        did.iter().any(|did| matches!(did, Did::Saved(_)))
+            && did.contains(&Did::Plugged("data".into()))
+    })
+    .await;
+    assert_eq!(
+        first_saved(&did),
+        ["root", "eth0"],
+        "the point asked before the plug was saved with other devices than it names: {did:?}"
+    );
+    let at = |wanted: &Did| did.iter().position(|did| did == wanted);
+    assert!(
+        at(&Did::Saved(vec!["root".into(), "eth0".into()])) < at(&Did::Plugged("data".into())),
+        "taken before the disk came: {did:?}"
+    );
+
+    captured(&trial, name, "p-after-plug").await;
+    names_its_disks(&trial, "p-after-plug");
+    let did = until_did(&trial.processes, name, |did| {
+        did.iter()
+            .filter(|did| matches!(did, Did::Saved(_)))
+            .count()
+            == 2
+    })
+    .await;
+    assert_eq!(
+        did.iter()
+            .filter_map(|did| match did {
+                Did::Saved(devices) => Some(devices.clone()),
+                _ => None,
+            })
+            .nth(1),
+        Some(vec!["root".into(), "data".into(), "eth0".into()]),
+        "the point asked after the plug is taken with the disk: {did:?}"
+    );
+    trial.end().await;
+}
+
+/// A capture whose machine has a disk its point does not name, as one that
+/// missed its turn before a plug, is never taken: it waits, the machine runs
+/// on, and it says which disk and why.
+#[tokio::test]
+async fn a_capture_whose_machine_has_a_disk_its_point_does_not_name_waits_and_says_so() {
+    let name = "captured-after-its-turn";
+    let trial = running_named(name, None).await;
+    trial.local.at_the_tenth_rules();
+    until_did(&trial.processes, name, |did| {
+        did.contains(&began(&["eth0"], &[]))
+    })
+    .await;
+    data_plugged(&trial, name);
+    until_did(&trial.processes, name, |did| {
+        did.contains(&Did::Plugged("data".into()))
+    })
+    .await;
+    // A point that names the machine's disks as they were before the plug,
+    // as one whose turn before it came and went.
+    captured(&trial, name, "p-missed").await;
+    trial
+        .local
+        .change(|state| {
+            if let Some(found) = state.points.get_mut(&PointId::from("p-missed")) {
+                found.disks = vec![Disk {
+                    name: "root".into(),
+                    volume: "p-missed.root".into(),
+                }];
+                found.blocks = vec![Disk {
+                    name: "root".into(),
+                    volume: format!("{name}.root").as_str().into(),
+                }];
+            }
+        })
+        .unwrap();
+    let id = MachineId::from(name);
+    let said = tokio::time::timeout(Duration::from_secs(9), async {
+        loop {
+            if let Some(words) = waiting::reason(&id, waiting::Source::Capture) {
+                return words;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the capture says why it waits");
+    assert_eq!(
+        said,
+        "its capture as point p-missed has not gone through yet, and is tried again: its disk data came to it after the point was asked"
+    );
+    let state = trial.local.state();
+    assert!(
+        state.points[&PointId::from("p-missed")].taken.is_none(),
+        "taken while its machine has a disk it does not name"
+    );
+    assert!(
+        !did_of(&trial.processes, name)
+            .iter()
+            .any(|did| matches!(did, Did::Saved(_))),
+        "nothing is saved"
+    );
+    assert_eq!(state.machines[&id].phase, Phase::Running);
+    trial.end().await;
+}
+
+/// Waits until `name` is in `phase` and wanted `wanted`.
+async fn settled_in(trial: &Trial, name: &str, phase: Phase, wanted: Phase) {
+    tokio::time::timeout(Duration::from_secs(9), async {
+        loop {
+            let state = trial.local.state();
+            let machine = &state.machines[&MachineId::from(name)];
+            if (machine.phase, machine.wanted) == (phase, wanted) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{name} is never {phase:?}, wanted {wanted:?}"));
+}
+
+/// `name` wanted in `phase`.
+async fn wanted_in(trial: &Trial, name: &str, phase: Phase) {
+    want(
+        &trial.local,
+        Want::Want {
+            machine: name.into(),
+            phase,
+        },
+    )
+    .await;
+}
+
+/// Waits until `name`'s hibernation says it waits, with what for.
+async fn hibernation_waits(name: &str) -> String {
+    let id = MachineId::from(name);
+    tokio::time::timeout(Duration::from_secs(9), async {
+        loop {
+            if let Some(words) = waiting::reason(&id, waiting::Source::Hibernation) {
+                return words;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{name}'s hibernation never says it waits"))
+}
+
+/// `name` running with the block data, which init holds on to after the
+/// block is taken from the machine in the record: a file open on it.
+async fn data_in_use_unplugged(trial: &Trial, name: &str) {
+    data_plugged(trial, name);
+    let plugged = Did::Plugged("data".into());
+    let mounted = began(&["eth0"], &["data"]);
+    until_did(&trial.processes, name, |did| after(did, &plugged, &mounted)).await;
+    trial
+        .processes
+        .silent
+        .store(true, std::sync::atomic::Ordering::Release);
+    change_named(&trial.local, name, &|m| {
+        m.disks.retain(|disk| disk.name != BlockName::from("data"));
+        m.begin = Some(begin_mounting(name, &[]));
+    });
+}
+
+/// A machine whose disk init has not let go of (a file open on it) is
+/// hibernated right after the disk is taken from it in the record: the
+/// hibernation waits, saying so, and the machine runs on, never saved with a
+/// disk its record no longer has; once init lets go the disk leaves and the
+/// machine is hibernated.
+#[tokio::test]
+async fn a_hibernation_while_a_disk_in_use_leaves_waits_for_it_and_then_goes_on() {
+    let name = "hibernated-disk-in-use";
+    let trial = running_named(name, None).await;
+    data_in_use_unplugged(&trial, name).await;
+    wanted_in(&trial, name, Phase::Hibernated).await;
+    assert_eq!(
+        hibernation_waits(name).await,
+        "its hibernation waits: its disk data is still in use inside the machine"
+    );
+    let state = trial.local.state();
+    assert_eq!(state.machines[&MachineId::from(name)].phase, Phase::Running);
+    assert!(
+        !did_of(&trial.processes, name)
+            .iter()
+            .any(|did| matches!(did, Did::Saved(_))),
+        "nothing is saved while the disk is still the machine's"
+    );
+    trial
+        .processes
+        .silent
+        .store(false, std::sync::atomic::Ordering::Release);
+    settled_in(&trial, name, Phase::Hibernated, Phase::Hibernated).await;
+    assert!(!waiting::holds(
+        &MachineId::from(name),
+        waiting::Source::Hibernation
+    ));
+    trial.end().await;
+}
+
+/// A net given to a paused machine is not in its vmm until it runs: a
+/// hibernation asked before it is resumed waits, saying so, and the machine
+/// stays paused, never saved without the net its record has.
+#[tokio::test]
+async fn a_hibernation_of_a_machine_given_a_net_while_paused_waits_and_saves_nothing() {
+    let name = "hibernated-net-while-paused";
+    let trial = running_named(name, None).await;
+    wanted_in(&trial, name, Phase::Paused).await;
+    want(&trial.local, phase_of(name, Phase::Paused)).await;
+    change_named(&trial.local, name, &|m| {
+        m.shape.nets.push(Net {
+            name: "eth2".into(),
+            address: "10.64.2.3".into(),
+            scope: None,
+            routes: Vec::new(),
+        });
+    });
+    wanted_in(&trial, name, Phase::Hibernated).await;
+    assert_eq!(
+        hibernation_waits(name).await,
+        "its hibernation waits: a change made while it was paused has not taken effect: resume it first"
+    );
+    let state = trial.local.state();
+    assert_eq!(state.machines[&MachineId::from(name)].phase, Phase::Paused);
+    assert!(
+        !did_of(&trial.processes, name)
+            .iter()
+            .any(|did| matches!(did, Did::Saved(_)))
+    );
+    trial.end().await;
+}
+
+/// A disk given to a paused machine, which is then hibernated: the
+/// hibernation says at once that it waits, before anything waits on the
+/// disk, and saves nothing.
+#[tokio::test]
+async fn a_hibernation_of_a_machine_given_a_disk_while_paused_says_at_once_that_it_waits() {
+    let name = "hibernated-disk-while-paused";
+    let trial = running_named(name, None).await;
+    wanted_in(&trial, name, Phase::Paused).await;
+    want(&trial.local, phase_of(name, Phase::Paused)).await;
+    data_plugged(&trial, name);
+    let asked = Instant::now();
+    wanted_in(&trial, name, Phase::Hibernated).await;
+    assert_eq!(
+        hibernation_waits(name).await,
+        "its hibernation waits: a change made while it was paused has not taken effect: resume it first"
+    );
+    assert!(
+        asked.elapsed() < Duration::from_secs(5),
+        "said after {:?}, not at once",
+        asked.elapsed()
+    );
+    assert!(
+        !did_of(&trial.processes, name)
+            .iter()
+            .any(|did| matches!(did, Did::Saved(_)))
+    );
+    trial.end().await;
+}
+
+/// A capture asked right after a disk in use is taken from the machine in
+/// the record is not taken while the disk is still the machine's: the
+/// machine runs on, and the capture says why it waits.
+#[tokio::test]
+async fn a_capture_while_a_disk_in_use_leaves_is_not_taken_and_says_why() {
+    let name = "captured-disk-in-use";
+    let trial = running_named(name, None).await;
+    trial.local.at_the_tenth_rules();
+    data_in_use_unplugged(&trial, name).await;
+    captured(&trial, name, "p-disk-in-use").await;
+    names_its_disks(&trial, "p-disk-in-use");
+    let id = MachineId::from(name);
+    let said = tokio::time::timeout(Duration::from_secs(9), async {
+        loop {
+            if let Some(words) = waiting::reason(&id, waiting::Source::Capture)
+                && words.contains("its disk data is still in use inside the machine")
+            {
+                return words;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the capture says why it waits");
+    assert_eq!(
+        said,
+        "its capture as point p-disk-in-use has not gone through yet, and is tried again: its disk data is still in use inside the machine"
+    );
+    let state = trial.local.state();
+    assert!(
+        state.points[&PointId::from("p-disk-in-use")]
+            .taken
+            .is_none()
+    );
+    assert_eq!(state.machines[&id].phase, Phase::Running);
+    trial.end().await;
+}
+
+/// A move of a machine whose disk in use is leaving it is called off before
+/// it begins, saying so: the machine is never switched with a change under
+/// way, and the move can be asked again once the change is done.
+#[tokio::test]
+async fn a_move_while_a_disk_in_use_leaves_is_called_off_before_it_begins() {
+    let name = "moved-disk-in-use";
+    let trial = running_named(name, None).await;
+    data_in_use_unplugged(&trial, name).await;
+    change_named(&trial.local, name, &|m| m.moving = Some("worker-1".into()));
+    let stayed = tokio::time::timeout(Duration::from_secs(9), async {
+        loop {
+            let stayed: Vec<String> = trial
+                .local
+                .stayed()
+                .into_iter()
+                .filter(|(of, _)| *of == MachineId::from(name))
+                .map(|(_, why)| why)
+                .collect();
+            if !stayed.is_empty() {
+                return stayed;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the move is called off");
+    assert_eq!(stayed, ["its disk data is still in use inside the machine"]);
+    trial.end().await;
+}
+
+/// A point of `name` asked now, as the bench's cluster asks one, naming the
+/// machine's disks and nets as they are now, as the real cluster's does.
+fn asked_now(trial: &Trial, name: &str, point: &str) {
+    trial
+        .local
+        .change(|state| {
+            let machine = &state.machines[&MachineId::from(name)];
+            let found = Point {
+                of: name.into(),
+                kept: Kept::ForCallers,
+                shape: machine.shape.clone(),
+                boot: machine.boot.clone(),
+                taken: None,
+                kept_in_pool: false,
+                segments: Vec::new(),
+                blocks: machine.disks.clone(),
+                disks: machine
+                    .disks
+                    .iter()
+                    .map(|disk| Disk {
+                        name: disk.name.clone(),
+                        volume: format!("{point}.{}", disk.name).as_str().into(),
+                    })
+                    .collect(),
+                ready: false,
+                failed: false,
+            };
+            state.points.insert(PointId::from(point), found);
+        })
+        .unwrap();
+}
+
+/// A capture asked before a plug and one asked after it, seen in one pass:
+/// both are taken, each with the devices it names, whichever of the two
+/// points' ids comes first.
+async fn two_captures_around_a_plug(name: &str, before: &str, after: &str) {
+    let trial = running_named(name, None).await;
+    trial.local.at_the_tenth_rules();
+    until_did(&trial.processes, name, |did| {
+        did.contains(&began(&["eth0"], &[]))
+    })
+    .await;
+    asked_now(&trial, name, before);
+    data_plugged(&trial, name);
+    asked_now(&trial, name, after);
+    tokio::time::timeout(Duration::from_secs(9), async {
+        loop {
+            let state = trial.local.state();
+            if [before, after]
+                .iter()
+                .all(|point| state.points[&PointId::from(*point)].taken.is_some())
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "both points are not taken: {:?}, {:?}; the vmm did {:?}",
+            waiting::reason(&MachineId::from(name), waiting::Source::Capture),
+            [before, after].map(|point| trial.local.state().points[&PointId::from(point)]
+                .taken
+                .is_some()),
+            did_of(&trial.processes, name)
+        )
+    });
+    let saved: Vec<Vec<String>> = did_of(&trial.processes, name)
+        .into_iter()
+        .filter_map(|did| match did {
+            Did::Saved(devices) => Some(devices),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        saved,
+        [
+            vec![String::from("root"), String::from("eth0")],
+            vec![
+                String::from("root"),
+                String::from("data"),
+                String::from("eth0")
+            ],
+        ],
+        "the point asked before the plug first, without the disk; the one after, with it"
+    );
+    trial.end().await;
+}
+
+#[tokio::test]
+async fn two_captures_around_a_plug_are_both_taken_when_the_one_asked_first_has_the_lower_id() {
+    two_captures_around_a_plug("around-plug-a", "p-a-before", "p-z-after").await;
+}
+
+#[tokio::test]
+async fn two_captures_around_a_plug_are_both_taken_when_the_one_asked_first_has_the_higher_id() {
+    two_captures_around_a_plug("around-plug-z", "p-z-before", "p-a-after").await;
+}
+
+/// The volume `name`'s vmm holds under the block `block`, if it holds one.
+fn held_volume(trial: &Trial, name: &str, block: &str) -> Option<String> {
+    trial
+        .processes
+        .running
+        .lock()
+        .unwrap()
+        .values()
+        .find_map(|(_, vmm)| {
+            let held = vmm.0.lock().unwrap();
+            held.holding
+                .as_ref()
+                .filter(|(machine, _)| machine.id == name)
+                .and_then(|(machine, _)| {
+                    machine
+                        .blocks
+                        .iter()
+                        .find(|held| held.name == block)
+                        .map(|held| held.volume.clone())
+                })
+        })
+}
+
+/// `name` running with the block data over its own volume, mounted, whose
+/// init then holds on to it (a file open on it), and the record giving data
+/// another disk under the same name: the disk `{name}.data2`.
+async fn data_swapped_while_in_use(trial: &Trial, name: &str) {
+    want(
+        &trial.local,
+        Want::Volume {
+            volume: format!("{name}.data2").as_str().into(),
+            size: 64 * MIB,
+            over: Vec::new(),
+        },
+    )
+    .await;
+    data_plugged(trial, name);
+    let plugged = Did::Plugged("data".into());
+    let mounted = began(&["eth0"], &["data"]);
+    until_did(&trial.processes, name, |did| after(did, &plugged, &mounted)).await;
+    trial
+        .processes
+        .silent
+        .store(true, std::sync::atomic::Ordering::Release);
+    change_named(&trial.local, name, &|m| {
+        for disk in &mut m.disks {
+            if disk.name == BlockName::from("data") {
+                disk.volume = format!("{name}.data2").as_str().into();
+            }
+        }
+    });
+}
+
+/// A disk given to a machine under the name of one that has not left yet (a
+/// program holds a file on it) is given once that one has left: until then
+/// the machine keeps the old disk and says that it waits for it to leave;
+/// once the program lets go, init is told to let the old disk go, it leaves,
+/// and the new one is given and mounted under the name.
+#[tokio::test]
+async fn a_disk_given_under_the_name_of_one_in_use_comes_once_that_one_has_left() {
+    let name = "swapped-in-use";
+    let trial = running_named(name, None).await;
+    until_did(&trial.processes, name, |did| {
+        did.contains(&began(&["eth0"], &[]))
+    })
+    .await;
+    data_swapped_while_in_use(&trial, name).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        held_volume(&trial, name, "data").as_deref(),
+        Some(format!("{name}.data").as_str()),
+        "the machine keeps the old disk while it is in use"
+    );
+    assert!(!did_of(&trial.processes, name).contains(&Did::Unplugged("data".into())));
+    trial
+        .processes
+        .silent
+        .store(false, std::sync::atomic::Ordering::Release);
+    let unplugged = Did::Unplugged("data".into());
+    let did = until_did(&trial.processes, name, |did| {
+        did.iter()
+            .position(|did| *did == unplugged)
+            .is_some_and(|at| {
+                did[at..].contains(&Did::Plugged("data".into()))
+                    && did[at..].contains(&began(&["eth0"], &["data"]))
+            })
+    })
+    .await;
+    assert_eq!(
+        held_volume(&trial, name, "data").as_deref(),
+        Some(format!("{name}.data2").as_str()),
+        "the new disk is given once the old one has left: {did:?}"
+    );
+    trial.end().await;
+}
+
+/// A capture asked before a disk is given under the name of one still in
+/// use is taken with the old disk, which is what its point names and what
+/// the machine still has.
+#[tokio::test]
+async fn a_capture_asked_before_a_swap_is_taken_with_the_old_disk() {
+    let name = "captured-before-swap";
+    let trial = running_named(name, None).await;
+    trial.local.at_the_tenth_rules();
+    until_did(&trial.processes, name, |did| {
+        did.contains(&began(&["eth0"], &[]))
+    })
+    .await;
+    want(
+        &trial.local,
+        Want::Volume {
+            volume: format!("{name}.data2").as_str().into(),
+            size: 64 * MIB,
+            over: Vec::new(),
+        },
+    )
+    .await;
+    data_plugged(&trial, name);
+    let mounted = began(&["eth0"], &["data"]);
+    until_did(&trial.processes, name, |did| did.contains(&mounted)).await;
+    trial
+        .processes
+        .silent
+        .store(true, std::sync::atomic::Ordering::Release);
+    asked_now(&trial, name, "p-before-swap");
+    change_named(&trial.local, name, &|m| {
+        for disk in &mut m.disks {
+            if disk.name == BlockName::from("data") {
+                disk.volume = format!("{name}.data2").as_str().into();
+            }
+        }
+    });
+    let taken = tokio::time::timeout(Duration::from_secs(9), async {
+        loop {
+            if let Some(taken) = trial.local.state().points[&PointId::from("p-before-swap")]
+                .taken
+                .clone()
+            {
+                return taken;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the point asked before the swap is taken");
+    assert!(
+        taken
+            .disks
+            .iter()
+            .any(|disk| disk.name == BlockName::from("data")),
+        "taken with its data disk: {:?}",
+        taken.disks
+    );
+    trial.end().await;
+}
+
+/// A capture asked once the record has a disk given under the name of one
+/// still in use is not taken while the old disk is the machine's: it waits,
+/// saying so.
+#[tokio::test]
+async fn a_capture_asked_after_a_swap_waits_while_the_old_disk_is_in_use() {
+    let name = "captured-after-swap";
+    let trial = running_named(name, None).await;
+    trial.local.at_the_tenth_rules();
+    until_did(&trial.processes, name, |did| {
+        did.contains(&began(&["eth0"], &[]))
+    })
+    .await;
+    data_swapped_while_in_use(&trial, name).await;
+    asked_now(&trial, name, "p-after-swap");
+    let id = MachineId::from(name);
+    let said = tokio::time::timeout(Duration::from_secs(9), async {
+        loop {
+            if let Some(words) = waiting::reason(&id, waiting::Source::Capture) {
+                return words;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the capture says why it waits");
+    assert_eq!(
+        said,
+        "its capture as point p-after-swap has not gone through yet, and is tried again: its disk data is still in use inside the machine"
+    );
+    assert!(
+        trial.local.state().points[&PointId::from("p-after-swap")]
+            .taken
+            .is_none()
+    );
+    trial.end().await;
+}
+
+/// A capture whose point names a disk that has since been exchanged under
+/// the same name is taken without that disk, so that the cluster fails the
+/// point for it; it never waits for a disk that will not come back.
+#[tokio::test]
+async fn a_capture_whose_point_names_a_disk_exchanged_since_is_taken_without_it() {
+    let name = "captured-after-its-disk-went";
+    let trial = running_named(name, None).await;
+    trial.local.at_the_tenth_rules();
+    until_did(&trial.processes, name, |did| {
+        did.contains(&began(&["eth0"], &[]))
+    })
+    .await;
+    data_swapped_while_in_use(&trial, name).await;
+    trial
+        .processes
+        .silent
+        .store(false, std::sync::atomic::Ordering::Release);
+    until_did(&trial.processes, name, |did| {
+        did.iter()
+            .filter(|did| **did == Did::Plugged("data".into()))
+            .count()
+            == 2
+    })
+    .await;
+    asked_now(&trial, name, "p-old-disk");
+    trial
+        .local
+        .change(|state| {
+            if let Some(found) = state.points.get_mut(&PointId::from("p-old-disk")) {
+                for disk in &mut found.blocks {
+                    if disk.name == BlockName::from("data") {
+                        disk.volume = format!("{name}.data").as_str().into();
+                    }
+                }
+            }
+        })
+        .unwrap();
+    let taken = tokio::time::timeout(Duration::from_secs(9), async {
+        loop {
+            if let Some(taken) = trial.local.state().points[&PointId::from("p-old-disk")]
+                .taken
+                .clone()
+            {
+                return taken;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("taken, never waiting for the old disk");
+    assert!(
+        !taken
+            .disks
+            .iter()
+            .any(|disk| disk.name == BlockName::from("data")),
+        "the disk exchanged since is not in the point: {:?}",
+        taken.disks
+    );
+    trial.end().await;
+}
