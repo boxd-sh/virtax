@@ -1163,6 +1163,7 @@ impl LayerStore {
     }
 
     pub fn sync(&self, ordinal: u32) -> Result<(), StoreError> {
+        crate::durable::copy_waits(&self.dir.join(ordinal.to_string()));
         let synced = match crate::durable::sync_fails(&self.dir.join(ordinal.to_string())) {
             true => Err(io::Error::other("the disk failed to write the copy out")),
             false => self.file(ordinal)?.sync_data(),

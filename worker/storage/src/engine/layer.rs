@@ -5229,28 +5229,11 @@ fn finish(shared: &Arc<Shared>, layer: &Arc<Layer>) -> Result<(), EngineError> {
         tracing::error!(layer = %layer.name, end = layer.log().end, "a frozen layer reaches less than where its freeze recorded it ends, in this worker's copy and in the pool: a power loss took the rest before it was safe. It is never told whole, and no point of it becomes ready");
         return Ok(());
     }
-    // This worker reads a whole layer's log from its own copy without a
-    // checksum: the copy is made safe before the layer is told whole, synced
-    // while the map is written to the pool.
-    let (synced, written) = std::thread::scope(|scope| {
-        let syncing = scope.spawn(|| layer.sync());
-        let written = write_whole_map(shared, layer);
-        (syncing.join(), written)
-    });
-    let (places, end, extents) = written?;
-    synced
-        .map_err(|_| EngineError::Invalid("syncing the layer's copy panicked".to_owned()))?
-        .map_err(|error| EngineError::Invalid(error.to_string()))?;
-    // A copy whose sync ever failed is never recorded safe: the layer is
-    // whole in the pool, and what the copy wrote of its own log is read from
-    // there from now on.
-    match layer.store.sync_failed() {
-        true => {
-            tracing::error!(layer = %layer.name, "a sync of this frozen layer's copy failed: the copy is never recorded safe, and the layer is read from the pool");
-            layer.store.distrust_own_log(end);
-        }
-        false => made_safe(layer, end)?,
-    }
+    // Whole in the pool once its map is written there: a power loss costs
+    // nothing of it. The copy is made safe behind (see `made_safe_behind`),
+    // for this worker's own reads after a restart, which read a copy only as
+    // far as its `safe` says.
+    let (places, end, extents) = write_whole_map(shared, layer)?;
     give_back_unreached(shared, layer);
     let any = AnyLayer::Disk(layer.name.clone());
     let of = layer
@@ -5274,7 +5257,36 @@ fn finish(shared: &Arc<Shared>, layer: &Arc<Layer>) -> Result<(), EngineError> {
     }
     layer.changed.notify_all();
     shared.may_drop();
+    let syncing = Arc::clone(layer);
+    // Not begun once a stop is under way: the copy is then never recorded
+    // safe, and is read from the pool after a restart.
+    let _ = shared.spawn(format!("virtax-safe-{}", layer.name), move || {
+        made_safe_behind(&syncing, end);
+    });
     Ok(())
+}
+
+/// Makes the copy of `layer`, told whole through `end`, safe behind its
+/// Whole: synced, then recorded safe. This worker reads a whole layer's log
+/// from its own copy without a checksum, after a restart only as far as the
+/// record says. A copy whose sync fails is never recorded safe, and what it
+/// wrote of its own log is read from the pool from now on. A stop waits for
+/// it, so a copy synced well is recorded safe at a stop too; one let go
+/// meanwhile is left unrecorded, and a dir set aside meanwhile takes no
+/// record.
+fn made_safe_behind(layer: &Layer, end: u64) {
+    let synced = layer.sync();
+    if synced.is_err() || layer.store.sync_failed() {
+        tracing::error!(layer = %layer.name, error = ?synced.err(), "a sync of this frozen layer's copy failed: the copy is never recorded safe, and the layer is read from the pool");
+        layer.store.distrust_own_log(end);
+        return;
+    }
+    if layer.is_removed() || layer.log().dropped {
+        return;
+    }
+    if let Err(error) = made_safe(layer, end) {
+        tracing::warn!(layer = %layer.name, %error, "a whole layer's copy was not recorded safe: it is read from the pool after a restart");
+    }
 }
 
 #[cfg(test)]

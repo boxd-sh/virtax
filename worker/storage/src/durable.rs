@@ -29,10 +29,15 @@ pub fn sync_waits(_path: &std::path::Path) {}
 #[cfg(not(feature = "testing"))]
 pub fn start_waits(_path: &std::path::Path) {}
 
+/// Waits as a slow disk does before the sync of a copy's segment `path`
+/// answers: only where a test asks it.
+#[cfg(not(feature = "testing"))]
+pub fn copy_waits(_path: &std::path::Path) {}
+
 #[cfg(feature = "testing")]
 pub use model::{
-    PowerLoss, fail_syncs, slow_starts, slow_syncs, start_waits, sync_fails, sync_waits, synced,
-    watch,
+    PowerLoss, copy_waits, fail_syncs, slow_copies, slow_starts, slow_syncs, start_waits,
+    sync_fails, sync_waits, synced, watch,
 };
 
 #[cfg(feature = "testing")]
@@ -49,6 +54,8 @@ mod model {
         failing: Vec<PathBuf>,
         /// Where syncs take this long before they answer, for now.
         slow: Vec<(PathBuf, std::time::Duration)>,
+        /// Where a copy's segment's sync answers only after this long.
+        slow_copies: Vec<(PathBuf, std::time::Duration)>,
         /// Where a write begins only after this long, for now.
         slow_starts: Vec<(PathBuf, std::time::Duration)>,
         /// Files a sync of failed: as the kernel marks the pages of a failed
@@ -101,6 +108,30 @@ mod model {
         watched.slow_starts.retain(|(under, _)| under != root);
         if !slow.is_zero() {
             watched.slow_starts.push((root.to_path_buf(), slow));
+        }
+    }
+
+    /// Syncs of copies' segments under `root` take `slow` from now on, or
+    /// no time with zero.
+    pub fn slow_copies(root: &Path, slow: std::time::Duration) {
+        let mut watched = watched();
+        let watched = watched.get_or_insert_with(Watched::default);
+        watched.slow_copies.retain(|(under, _)| under != root);
+        if !slow.is_zero() {
+            watched.slow_copies.push((root.to_path_buf(), slow));
+        }
+    }
+
+    pub fn copy_waits(path: &Path) {
+        let slow = watched().as_ref().and_then(|watched| {
+            watched
+                .slow_copies
+                .iter()
+                .find(|(root, _)| path.starts_with(root))
+                .map(|(_, slow)| *slow)
+        });
+        if let Some(slow) = slow {
+            std::thread::sleep(slow);
         }
     }
 

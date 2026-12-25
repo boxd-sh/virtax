@@ -3151,8 +3151,9 @@ impl Engine {
             top: Some(old.name.clone()),
         });
         old.sealed();
-        // The copy is made safe on the way to whole (`finish` waits for
-        // this): begun now, alongside the push of what is left of the log.
+        // The copy is synced from now, alongside the push of what is left of
+        // the log: its Whole does not wait for it, and its record of being
+        // safe follows the last sync (see `made_safe_behind`).
         {
             let syncing = Arc::clone(&old);
             let linked = Arc::clone(&fresh);
