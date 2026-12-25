@@ -228,6 +228,8 @@ words! {
         Names => "names",
         /// The route targets a connected network imports, or those it exports.
         Targets => "targets",
+        /// What a pairing says it is for.
+        What => "what",
     }
 }
 
@@ -1900,6 +1902,7 @@ fn limited(value: i32) -> Option<Limited> {
         model::over_limit::What::From => Limited::From,
         model::over_limit::What::Names => Limited::Names,
         model::over_limit::What::Targets => Limited::Targets,
+        model::over_limit::What::What => Limited::What,
     })
 }
 

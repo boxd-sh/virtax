@@ -67,6 +67,40 @@ const UNSEEN_PATIENCE: Duration = Duration::from_secs(2);
 /// cluster does not have.
 const UNSEEN_AT_ONCE: usize = 64;
 
+/// How long, in bytes, what a pairing says it is for may be: vx says "vx on"
+/// and its computer's name, which a host name keeps under 260.
+const WHAT_LONGEST: usize = 512;
+
+/// How many sign-ins begun and pairings asked for may wait at once, each of
+/// them: each waits at most ten minutes, so this lets a hundred a minute
+/// begin; past it, a new one is refused until some are done or have lasted
+/// their time.
+const WAITING_AT_MOST: usize = 1000;
+
+/// Why a new sign-in or pairing is refused as the request comes in: as
+/// many of its kind as may are waiting already, not yet lasted their time
+/// at `now`.
+fn too_many_waiting<T: virtax_cluster::state::Held>(
+    state: &virtax_cluster::state::State,
+    until: impl Fn(&T::Row) -> Option<&prost_types::Timestamp>,
+    now: SystemTime,
+) -> Result<(), Status> {
+    let waiting = state
+        .table::<T>()
+        .in_order()
+        .filter(|row| {
+            until(row)
+                .and_then(|until| SystemTime::try_from(*until).ok())
+                .is_some_and(|until| until > now)
+        })
+        .take(WAITING_AT_MOST)
+        .count();
+    match waiting < WAITING_AT_MOST {
+        true => Ok(()),
+        false => Err(failure::refused(&virtax_cluster::proto::TooManyWaiting {})),
+    }
+}
+
 /// The waits for unseen pairings in flight on this node.
 static UNSEEN_WAITING: AtomicUsize = AtomicUsize::new(0);
 
@@ -217,6 +251,11 @@ impl Service for Api {
             .sign_in
             .clone()
             .ok_or_else(no_provider)?;
+        too_many_waiting::<virtax_cluster::state::Attempts>(
+            &self.state(),
+            |attempt| attempt.until.as_ref(),
+            SystemTime::now(),
+        )?;
         let (attempt, at, nonce) = self.signing.begin(&provider).await?;
         let _: SignInAttempt = self
             .propose(Change::BeginSignIn(BeginSignIn {
@@ -263,6 +302,16 @@ impl Service for Api {
         let provider = self.cluster.common().sign_in.clone();
         let console = provider.ok_or_else(no_provider)?.console;
         let what = request.into_inner().what;
+        too_many_waiting::<Pairings>(
+            &self.state(),
+            |pairing| pairing.until.as_ref(),
+            SystemTime::now(),
+        )?;
+        if what.as_ref().is_some_and(|what| what.len() > WHAT_LONGEST) {
+            return Err(failure::refused(&virtax_machine::proto::OverLimit {
+                what: virtax_machine::proto::over_limit::What::What as i32,
+            }));
+        }
         let since = SystemTime::now();
         let mut tries = 0;
         loop {
@@ -525,3 +574,6 @@ impl Service for Api {
 
 #[cfg(test)]
 mod paired_tests;
+
+#[cfg(test)]
+mod what_bounded_tests;

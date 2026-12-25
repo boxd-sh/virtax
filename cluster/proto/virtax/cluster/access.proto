@@ -51,6 +51,8 @@ message WaitingPairing {
 
 message NotWaiting {}
 
+message TooManyWaiting {}
+
 message NoAddressFree {
   string block = 1;
 }

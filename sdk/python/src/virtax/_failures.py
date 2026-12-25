@@ -203,7 +203,7 @@ __all__ = [
     "ZoneTaken",
 ]
 
-OverLimitWhat = Literal["name", "labels", "key", "value", "tags", "tag", "rules", "from", "names", "targets"]
+OverLimitWhat = Literal["name", "labels", "key", "value", "tags", "tag", "rules", "from", "names", "targets", "what"]
 RuleNotReadWhat = Literal["action", "to", "protocol", "ports"]
 NoTargetsMissing = Literal["unspecified", "import", "export"]
 
