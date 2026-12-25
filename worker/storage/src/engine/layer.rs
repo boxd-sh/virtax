@@ -728,6 +728,9 @@ pub struct Replayed {
 
 impl Layer {
     pub fn new(name: LayerName, store: Arc<LayerStore>, mut map: ExtentMap, log: Log) -> Arc<Self> {
+        // Written back from where the log ends as it is opened: what it
+        // holds already is no write of this run.
+        let opened_at = log.end;
         map.count_in(store.segment_size());
         Arc::new(Self {
             tag: tag(name.as_str()),
@@ -750,7 +753,7 @@ impl Layer {
             removed: std::sync::atomic::AtomicBool::new(false),
             syncing: Mutex::new(()),
             filled: Mutex::new(Vec::new()),
-            written_back: std::sync::atomic::AtomicU64::new(0),
+            written_back: std::sync::atomic::AtomicU64::new(opened_at),
             short_of_frozen: std::sync::atomic::AtomicBool::new(false),
             follows_unsafe: std::sync::atomic::AtomicBool::new(false),
             follows_making: Mutex::new(()),
@@ -2362,9 +2365,12 @@ impl Layer {
     /// that writes a file's new data with the next commit of its journal.
     pub fn write_back(&self) {
         let end = self.log().end;
+        // Never below where this copy's own log begins, nor into a file the
+        // log does not have: a write back makes nothing.
         let from = self
             .written_back
-            .swap(end, std::sync::atomic::Ordering::AcqRel);
+            .swap(end, std::sync::atomic::Ordering::AcqRel)
+            .max(self.store.local_from());
         if end <= from {
             return;
         }
@@ -2373,7 +2379,7 @@ impl Layer {
         while at < end {
             let ordinal = self.store.ordinal(at);
             let stop = end.min((u64::from(ordinal) + 1) * segment);
-            if let Ok(file) = self.store.file(ordinal) {
+            if let Ok(file) = self.store.existing(ordinal) {
                 use std::os::fd::AsRawFd as _;
                 // SAFETY: a valid fd, a range within its file, and a flag that
                 // only begins writeback.

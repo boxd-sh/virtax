@@ -1288,8 +1288,8 @@ fn a_freeze_that_cannot_make_its_new_layer_leaves_no_link() {
     );
 }
 
-/// A disk written and frozen into v-1, the copy of v-0 slow to sync (`slow`
-/// for each of its segments' syncs): the record has v-1 live, and the place,
+/// A disk written, pushed and frozen into v-1, the copy of v-0 slow to sync
+/// (`slow` for each of its segments' syncs): the record has v-1 live, and the place,
 /// its worker, the copy's dir and the model are given back.
 fn frozen_with_a_slow_copy(slow: Duration) -> (Place, std::path::PathBuf, Arc<Engine>, Model) {
     let place = Place::small();
@@ -1302,6 +1302,9 @@ fn frozen_with_a_slow_copy(slow: Duration) -> (Place, std::path::PathBuf, Arc<En
     let mut model = Model::new(SIZE);
     scribble(&mut model, &disk, 81, 12);
     drop(disk);
+    // The push at the end: the hold makes nothing of the copy safe, and its
+    // sync is all behind its Whole.
+    settle(&engine);
     let copy = root.join("layers").join("v-0");
     slow_copies(&copy, slow);
     engine
@@ -1508,4 +1511,46 @@ fn a_frozen_layers_copy_is_synced_only_after_its_whole() {
     }
     assert!(copy_syncs(&copy) > before, "the copy is synced after Whole");
     let _ = engine.stop();
+}
+
+/// A freeze with the push behind: what the pool does not have of the layer
+/// is made safe in the copy before its end is recorded, on the hold. The
+/// copy's syncs slow (1.5 s each) and the power cut 500 ms after the freeze
+/// answered: the copy still reaches the end recorded, the layer becomes
+/// whole once the pool takes writes again, and every write reads back.
+#[test]
+fn what_the_pool_lacks_at_a_freeze_is_safe_before_its_end_is_recorded() {
+    let place = Place::small();
+    let root = watched(&place, "worker-0");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let gated = Arc::new(WritesHeld::new(place.base()));
+    let engine = place.worker_on("worker-0", Arc::clone(&gated) as Arc<dyn PoolIo>);
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    let mut model = Model::new(SIZE);
+    scribble(&mut model, &disk, 63, 12);
+    drop(disk);
+    let copy = root.join("layers").join("v-0");
+    slow_copies(&copy, Duration::from_millis(1500));
+    engine
+        .freeze(&VolumeName::from("v"), LayerName::from("v-1"))
+        .expect("a freeze, its end recorded on this worker's disk");
+    place
+        .record
+        .put("v", SIZE, &["v-0"], Some("v-1"), Some("worker-0"));
+    thread::sleep(Duration::from_millis(500));
+    let loss = PowerLoss::cut(&root);
+    let _ = engine.stop_within(Duration::ZERO);
+    gated.fail();
+    assert!(engine.stop(), "the halted engine's threads have ended");
+    drop(engine);
+    slow_copies(&copy, Duration::ZERO);
+    comes_back(loss);
+    let again = place.worker("worker-0");
+    let disk = again.warm(&VolumeName::from("v")).expect("warm again");
+    until_whole(&place, "v-0");
+    model.check(&disk);
+    drop(disk);
+    let _ = again.stop();
 }

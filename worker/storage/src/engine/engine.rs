@@ -3195,20 +3195,8 @@ impl Engine {
                     // yet, and its log on the disk without it would be found
                     // by nothing.
                     // The copy is made safe behind its Whole (see
-                    // `made_safe_behind`), but for what the pool does not
-                    // have yet: with the push behind, where the layer ends is
-                    // recorded on the hold, and the layer must reach it after
-                    // a power loss to be told whole. That tail alone is synced
-                    // now; what is pushed already is the pool's.
-                    if behind {
-                        if !syncing.make_follows_safe() {
-                            tracing::warn!(layer = %syncing.name, "a frozen layer's unpushed tail was not synced on this worker's disk: the record of the layer it follows was not made safe");
-                        } else if let Err(error) =
-                            syncing.sync_from(syncing.store.ordinal(pushed))
-                        {
-                            tracing::warn!(layer = %syncing.name, %error, "a frozen layer's unpushed tail was not synced on this worker's disk");
-                        }
-                    }
+                    // `made_safe_behind`); what the pool did not have of it
+                    // was made safe on the hold (see `make_end_safe`).
                 });
         }
         Ok(())
@@ -3224,16 +3212,33 @@ impl Engine {
     fn make_end_safe(&self, old: &Arc<Layer>, end: u64, attempt: u64) -> Result<(), String> {
         let (done, recorded) = std::sync::mpsc::channel();
         let recording = Arc::clone(old);
+        // What the pool does not have yet of the layer is made safe in the
+        // copy before its end is recorded: a power loss then leaves a copy
+        // that reaches the end recorded, and the layer still becomes whole.
+        // The layer's own link first, as for anything of it. The live log's
+        // filled segments are synced as they fill and written back as they
+        // are written, so this is at most the segment the log ends in.
+        let from = old.store.ordinal(old.pushed_and_end().0);
         let spawned = self
             .shared
             .spawn(format!("virtax-end-{}", old.name), move || {
-                let _ = done.send(super::layer::frozen_at(&recording, end, attempt));
+                let made = match recording.make_follows_safe() {
+                    false => Err("the record of the layer it follows was not made safe".to_owned()),
+                    true => recording
+                        .sync_from(from)
+                        .map_err(|error| format!("its unpushed tail was not synced: {error}"))
+                        .and_then(|()| {
+                            super::layer::frozen_at(&recording, end, attempt)
+                                .map_err(|error| error.to_string())
+                        }),
+                };
+                let _ = done.send(made);
             });
         let why = match spawned {
             false => "its record could not be begun".to_owned(),
             true => match recorded.recv_timeout(FREEZE_RECORD_WAITS) {
                 Ok(Ok(())) => return Ok(()),
-                Ok(Err(error)) => error.to_string(),
+                Ok(Err(error)) => error,
                 Err(_) => format!(
                     "its record was not on the disk within {} s",
                     FREEZE_RECORD_WAITS.as_secs()

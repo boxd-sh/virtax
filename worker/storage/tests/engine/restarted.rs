@@ -1455,3 +1455,63 @@ fn taken_over_then(opens: &[Option<&str>]) {
         let _ = again.stop();
     }
 }
+
+/// A layer taken over from the pool, its log 32 MiB long, makes no file of
+/// its copy that its reads do not: the background thread that begins the
+/// writeback of what the live log writes begins it only for what this run
+/// wrote.
+#[test]
+fn a_layer_taken_over_makes_no_file_of_its_copy_its_reads_do_not() {
+    let place = Place::small();
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let first = place.worker("worker-0");
+    let disk = first.warm(&VolumeName::from("v")).expect("warm");
+    for at in 0..32u64 {
+        disk.write(at * MIB % SIZE, &pattern(at, MIB as usize))
+            .expect("a write");
+    }
+    drop(disk);
+    settle(&first);
+    let _ = first.stop();
+    drop(first);
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-1"));
+    let other = place.worker("worker-1");
+    let disk = other.warm(&VolumeName::from("v")).expect("taken over");
+    let dir = place.dir.path().join("worker-1").join("layers").join("v-0");
+    let segments = || -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .filter_map(|entry| entry.file_name().into_string().ok())
+                    .filter(|name| name.parse::<u32>().is_ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    };
+    let at_warm = segments();
+    let last = at_warm
+        .iter()
+        .filter_map(|name| name.parse::<u32>().ok())
+        .max()
+        .unwrap_or(0);
+    thread::sleep(Duration::from_millis(300));
+    // The log goes on past where it ended; nothing comes back below it.
+    let made: Vec<String> = segments()
+        .into_iter()
+        .filter(|name| !at_warm.contains(name))
+        .filter(|name| name.parse::<u32>().is_ok_and(|ordinal| ordinal < last))
+        .collect();
+    assert!(
+        made.is_empty(),
+        "no file of the copy below its log's end is made: {made:?}, at the warm {at_warm:?}"
+    );
+    drop(disk);
+    let _ = other.stop();
+}
