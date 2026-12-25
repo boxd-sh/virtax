@@ -2856,6 +2856,7 @@ impl Cluster for Real {
             .repository()
             .said_held()
             .or_else(|| self.gic.held())
+            .or_else(|| crate::vhost_net::held(std::path::Path::new(crate::vhost_net::PATH)))
             .or_else(|| {
                 virtax_cluster::held_for_architecture(
                     &self.cluster.repository().agreed().1,
