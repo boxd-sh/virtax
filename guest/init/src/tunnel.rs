@@ -477,13 +477,65 @@ pub fn carry<R: Send + 'static>(
     sent: fn(R) -> Option<Chunk>,
 ) -> BoxStream<Chunk> {
     match connection {
-        Connection::Tcp(stream) => both_ways(stream, first, requests, sent),
-        Connection::Unix(stream) => both_ways(stream, first, requests, sent),
+        Connection::Tcp(stream) => {
+            let reset = Reset::of_tcp(&stream);
+            both_ways(stream, reset, first, requests, sent)
+        }
+        Connection::Unix(stream) => both_ways(stream, Reset::Unix, first, requests, sent),
     }
 }
 
+/// How a connection whose caller's side was cut is ended, so that the peer
+/// in the machine sees a failure and never a clean end: a TCP connection is
+/// reset (closed with SO_LINGER at 0); a unix socket has no reset, and is
+/// closed.
+enum Reset {
+    Tcp(Option<OwnedFd>),
+    Unix,
+}
+
+impl Reset {
+    fn of_tcp(stream: &TcpStream) -> Self {
+        use std::os::fd::AsFd;
+        Self::Tcp(stream.as_fd().try_clone_to_owned().ok())
+    }
+
+    /// Makes the connection's close a reset: it is sent once every handle of
+    /// it is dropped.
+    fn now(self) {
+        if let Self::Tcp(Some(socket)) = self {
+            let reset = nix::libc::linger {
+                l_onoff: 1,
+                l_linger: 0,
+            };
+            if let Err(errno) =
+                nix::sys::socket::setsockopt(&socket, nix::sys::socket::sockopt::Linger, &reset)
+            {
+                tracing::debug!(%errno, "a tunnel's connection cannot be reset; it is closed");
+            }
+        }
+    }
+}
+
+/// How what the caller sends ended.
+enum Sent {
+    /// The caller ended it: the service is told so (its reading side ends).
+    Ended,
+    /// The service stopped reading: a write to it failed.
+    Stopped,
+    /// The caller's stream failed or was cut: not an end.
+    Cut(Status),
+}
+
+/// Carries a connection both ways, each direction until it is closed itself,
+/// as on a TCP connection: the end of what the service sends ends that
+/// direction alone, and what the caller still sends reaches the service until
+/// the caller ends it or the service stops reading; the answers end, whole,
+/// once both directions have. A caller's side cut short resets the connection
+/// and fails the answers.
 fn both_ways<C, R>(
     connection: C,
+    reset: Reset,
     first: Option<Chunk>,
     mut requests: Streaming<R>,
     sent: fn(R) -> Option<Chunk>,
@@ -493,11 +545,11 @@ where
     R: Send + 'static,
 {
     let (mut reading, mut writing) = tokio::io::split(connection);
-    let writer = tokio::spawn(async move {
+    let mut writer = tokio::spawn(async move {
         if let Some(chunk) = first
             && writing.write_all(&chunk.bytes).await.is_err()
         {
-            return;
+            return Sent::Stopped;
         }
         loop {
             match requests.message().await {
@@ -505,46 +557,74 @@ where
                     if let Some(chunk) = sent(request)
                         && writing.write_all(&chunk.bytes).await.is_err()
                     {
-                        return;
+                        return Sent::Stopped;
                     }
                 }
                 Ok(None) => {
                     let _ = writing.shutdown().await;
-                    std::future::pending::<()>().await;
+                    return Sent::Ended;
                 }
-                Err(_) => return,
+                Err(status) => return Sent::Cut(status),
             }
         }
     });
     let (send, receive) = mpsc::channel(16);
     tokio::spawn(async move {
         let mut buffer = vec![0; CHUNK];
+        let mut theirs_ended = false;
+        let mut ours: Option<Sent> = None;
         loop {
-            let read = tokio::select! {
-                read = reading.read(&mut buffer) => read,
-                () = send.closed() => break,
-            };
-            match read {
-                Ok(0) => break,
-                Ok(read) => {
-                    let chunk = Chunk {
-                        bytes: buffer[..read].to_vec(),
-                    };
-                    if send.send(Ok(chunk)).await.is_err() {
-                        break;
+            tokio::select! {
+                read = reading.read(&mut buffer), if !theirs_ended => match read {
+                    Ok(0) => {
+                        // The service ended what it sends: that direction
+                        // alone. The answers stay open, saying nothing,
+                        // until what the caller sends ends too.
+                        theirs_ended = true;
+                        if ours.is_some() {
+                            return;
+                        }
                     }
-                }
-                Err(error) => {
-                    let _ = send
-                        .send(Err(Status::unavailable(format!(
-                            "the connection broke: {error}"
-                        ))))
-                        .await;
-                    break;
+                    Ok(read) => {
+                        let chunk = Chunk {
+                            bytes: buffer[..read].to_vec(),
+                        };
+                        if send.send(Ok(chunk)).await.is_err() {
+                            writer.abort();
+                            reset.now();
+                            return;
+                        }
+                    }
+                    Err(error) => {
+                        writer.abort();
+                        let _ = send
+                            .send(Err(Status::unavailable(format!(
+                                "the connection broke: {error}"
+                            ))))
+                            .await;
+                        return;
+                    }
+                },
+                done = &mut writer, if ours.is_none() => match done.unwrap_or(Sent::Stopped) {
+                    Sent::Cut(status) => {
+                        reset.now();
+                        let _ = send.send(Err(status)).await;
+                        return;
+                    }
+                    other => {
+                        if theirs_ended {
+                            return;
+                        }
+                        ours = Some(other);
+                    }
+                },
+                () = send.closed() => {
+                    writer.abort();
+                    reset.now();
+                    return;
                 }
             }
         }
-        writer.abort();
     });
     Box::pin(ReceiverStream::new(receive))
 }
