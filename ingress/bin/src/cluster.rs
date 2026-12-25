@@ -101,6 +101,9 @@ struct Made {
     ports: Kept<PublicPort>,
     ingresses: Kept<Worker>,
     own_names: Kept<OwnName>,
+    /// The pair each certificate made elsewhere was last shown with, gone
+    /// on with while its secrets do not hold a pair that can be shown.
+    shown: std::cell::RefCell<HashMap<String, Certificate>>,
 }
 
 impl Made {
@@ -124,8 +127,18 @@ impl Made {
         self.ports.forget::<Ports>(before, now);
         self.ingresses.forget::<Members>(before, now);
         self.own_names.forget::<OwnNames>(before, now);
+        // What a certificate shows hangs on its secrets and on the hosts it
+        // is on: when either moves, every certificate is made again.
         let stores = Table::paired(before.table::<Stores>(), now.table::<Stores>());
-        if stores.changed.is_empty() && stores.gone.is_empty() {
+        let hosts = Table::paired(before.table::<Hosts>(), now.table::<Hosts>());
+        let names = Table::paired(before.table::<OwnNames>(), now.table::<OwnNames>());
+        if stores.changed.is_empty()
+            && stores.gone.is_empty()
+            && hosts.changed.is_empty()
+            && hosts.gone.is_empty()
+            && names.changed.is_empty()
+            && names.gone.is_empty()
+        {
             self.certificates.forget::<Certificates>(before, now);
         } else {
             self.certificates = Kept::default();
@@ -235,6 +248,14 @@ fn made_view(
         Stores, Zones,
     };
     let stores = state.table::<Stores>();
+    let on = hosts_of_certificates(state);
+    let shown = &made.shown;
+    let certificates = made
+        .certificates
+        .made::<Certificates>(state, |kept| certificate(kept, stores, kek, &on, shown));
+    shown
+        .borrow_mut()
+        .retain(|id, _| state.table::<Certificates>().get(id).is_some());
     View {
         ranges: made.ranges.made::<Ranges>(state, range),
         workers: made.workers.made::<Members>(state, worker),
@@ -245,9 +266,7 @@ fn made_view(
             }),
         hosts: made.hosts.made::<Hosts>(state, host),
         zones: made.zones.made::<Zones>(state, zone),
-        certificates: made
-            .certificates
-            .made::<Certificates>(state, |kept| certificate(kept, stores, kek)),
+        certificates,
         gateways: made
             .gateways
             .made::<Gateways>(state, |kept| gateway(kept, kek)),
@@ -532,18 +551,65 @@ fn secret(
     opened(kek, sealed)
 }
 
+/// The names in DNS each certificate is shown for: its hosts' and the
+/// cluster's own names on it, those the view serves (a name that is none
+/// is left out of the view, and of this).
+fn hosts_of_certificates(state: &virtax_cluster::state::State) -> HashMap<String, Vec<String>> {
+    use virtax_cluster::state::{Hosts, OwnNames};
+    let mut on: HashMap<String, Vec<String>> = HashMap::new();
+    for host in state.table::<Hosts>().in_order() {
+        if let Some(certificate) = &host.certificate
+            && HostName::try_from(host.hostname.clone()).is_ok()
+        {
+            on.entry(certificate.clone())
+                .or_default()
+                .push(virtax_cluster::apply::dns_name(&host.hostname));
+        }
+    }
+    for own in state
+        .table::<OwnNames>()
+        .in_order()
+        .filter(|own| own.hostname.parse::<DnsName>().is_ok())
+    {
+        on.entry(own.certificate.clone())
+            .or_default()
+            .push(virtax_cluster::apply::dns_name(&own.hostname));
+    }
+    on
+}
+
 fn certificate(
     kept: &proto::KeptCertificate,
     stores: &virtax_cluster::state::Table<virtax_cluster::state::Stores>,
     kek: Option<&SecretKey>,
+    on: &HashMap<String, Vec<String>>,
+    shown: &std::cell::RefCell<HashMap<String, Certificate>>,
 ) -> Option<Certificate> {
     let described = kept.certificate.as_ref()?;
     let read = (|| {
         let (chain, key) = match &described.source {
-            Some(proto::certificate::Source::Secrets(secrets)) => (
-                secret(stores, kek, secrets.certificate.as_ref())?,
-                secret(stores, kek, secrets.key.as_ref())?,
-            ),
+            Some(proto::certificate::Source::Secrets(secrets)) => {
+                let chain = secret(stores, kek, secrets.certificate.as_ref());
+                let key = secret(stores, kek, secrets.key.as_ref());
+                let hosts = on.get(&described.id).map_or(&[][..], Vec::as_slice);
+                let why = match (&chain, &key) {
+                    (Ok(chain), Ok(key)) => crate::pair::unshowable(chain, key, hosts),
+                    (Err(why), _) | (_, Err(why)) => Some(why.clone()),
+                };
+                // Shown only once its secrets hold a pair that goes together
+                // and covers its hosts; until then, the pair shown before.
+                if let Some(why) = why {
+                    let before = shown.borrow().get(&described.id).cloned();
+                    tracing::warn!(
+                        certificate = %described.id,
+                        %why,
+                        before = before.is_some(),
+                        "a certificate's secrets hold no pair that can be shown: the pair shown before goes on, if there is one"
+                    );
+                    return before.ok_or(why);
+                }
+                (chain?, key?)
+            }
             Some(proto::certificate::Source::Issuer(_)) | None => {
                 if kept.chain.is_empty() || kept.key.is_empty() {
                     return Err("not issued".to_owned());
@@ -551,7 +617,7 @@ fn certificate(
                 (kept.chain.clone(), opened(kek, &kept.key)?)
             }
         };
-        Ok::<_, String>(Certificate {
+        let made = Certificate {
             id: CertificateId::from(described.id.as_str()),
             hostnames: described
                 .hostnames
@@ -560,7 +626,16 @@ fn certificate(
                 .collect::<Result<_, _>>()?,
             chain,
             key,
-        })
+        };
+        if matches!(
+            described.source,
+            Some(proto::certificate::Source::Secrets(_))
+        ) {
+            shown
+                .borrow_mut()
+                .insert(described.id.clone(), made.clone());
+        }
+        Ok::<_, String>(made)
     })();
     skipped("certificate", &described.id, read)
 }
@@ -996,10 +1071,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn reads_a_certificate_made_elsewhere_from_its_secrets() {
+    /// `state` with certificate c1 (on a host for `*.app.example.test` and
+    /// the cluster's own name `api.example.test`) made elsewhere, from secrets holding `chain` and `key`.
+    fn from_secrets(
+        mut state: virtax_cluster::state::State,
+        chain: &str,
+        key: &str,
+    ) -> virtax_cluster::state::State {
         let kek = kek();
-        let mut state = state();
         let mut kept = state
             .table::<virtax_cluster::state::Certificates>()
             .get(&"c1".to_owned())
@@ -1026,16 +1105,101 @@ mod tests {
                 ..Default::default()
             }),
             sealed: [
-                ("cert".to_owned(), kek::seal(&kek, b"SECRET CHAIN").unwrap()),
-                ("key".to_owned(), kek::seal(&kek, b"SECRET KEY").unwrap()),
+                (
+                    "cert".to_owned(),
+                    kek::seal(&kek, chain.as_bytes()).unwrap(),
+                ),
+                ("key".to_owned(), kek::seal(&kek, key.as_bytes()).unwrap()),
             ]
             .into(),
             set: Default::default(),
         });
-        let view = view(&state, Some(&kek));
+        state
+    }
+
+    fn pair(names: &[&str]) -> (String, String) {
+        let made = rcgen::generate_simple_self_signed(
+            names
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        (made.cert.pem(), made.signing_key.serialize_pem())
+    }
+
+    #[test]
+    fn reads_a_certificate_made_elsewhere_from_its_secrets() {
+        let (chain, key) = pair(&["*.app.example.test", "api.example.test"]);
+        let view = view(&from_secrets(state(), &chain, &key), Some(&kek()));
         let certificate = view.certificate(&CertificateId::from("c1")).unwrap();
-        assert_eq!(certificate.chain, "SECRET CHAIN");
-        assert_eq!(certificate.key, "SECRET KEY");
+        assert_eq!(certificate.chain, chain);
+        assert_eq!(certificate.key, key);
+    }
+
+    /// A certificate made elsewhere is shown from its secrets only while
+    /// they hold a certificate and its key that cover every host it is on:
+    /// a pair for other names, or text that is no certificate, is not shown
+    /// (here there is no pair before it to go on showing).
+    #[test]
+    fn a_certificate_made_elsewhere_is_shown_only_while_its_secrets_cover_its_hosts() {
+        let (chain, key) = pair(&["other.test"]);
+        for (what, chain, key) in [
+            ("a pair for other names", chain, key.clone()),
+            ("text that is no certificate", "NOT_A_CERT".to_owned(), key),
+        ] {
+            let view = view(&from_secrets(state(), &chain, &key), Some(&kek()));
+            assert!(
+                view.certificate(&CertificateId::from("c1")).is_none(),
+                "{what} is shown for *.app.example.test"
+            );
+        }
+    }
+
+    /// Its secrets set one after the other, a certificate goes on being
+    /// shown with the pair before while they do not go together, and with
+    /// the new pair once they do; a pair for other names is never shown
+    /// over it.
+    #[test]
+    fn a_renewed_certificate_goes_on_with_the_pair_before_until_the_new_one_is_whole() {
+        let kek = kek();
+        let (old_chain, old_key) = pair(&["*.app.example.test", "api.example.test"]);
+        let (new_chain, new_key) =
+            pair(&["*.app.example.test", "api.example.test", "app.example.test"]);
+        let (other_chain, other_key) = pair(&["other.test"]);
+        let mut made = Made::default();
+        let mut shows = |state: &virtax_cluster::state::State| -> Option<String> {
+            if let Some(before) = made.from.take() {
+                made.forget_written(&before, state);
+            }
+            let view = made_view(state, Some(&kek), &mut made);
+            made.from = Some(Arc::new(state.clone()));
+            view.certificate(&CertificateId::from("c1"))
+                .map(|certificate| certificate.chain.clone())
+        };
+        assert_eq!(
+            shows(&from_secrets(state(), &old_chain, &old_key)),
+            Some(old_chain.clone())
+        );
+        assert_eq!(
+            shows(&from_secrets(state(), &new_chain, &old_key)),
+            Some(old_chain.clone()),
+            "the new certificate with the old key: the pair before"
+        );
+        assert_eq!(
+            shows(&from_secrets(state(), &new_chain, &new_key)),
+            Some(new_chain.clone())
+        );
+        assert_eq!(
+            shows(&from_secrets(state(), &other_chain, &other_key)),
+            Some(new_chain.clone()),
+            "a pair for other names: the pair before"
+        );
+        assert_eq!(
+            shows(&from_secrets(state(), "NOT_A_CERT", &new_key)),
+            Some(new_chain),
+            "text that is no certificate: the pair before"
+        );
     }
 
     #[test]

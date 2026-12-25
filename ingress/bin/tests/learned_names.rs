@@ -95,6 +95,16 @@ fn secret(name: &str) -> model::SecretRef {
     }
 }
 
+/// A certificate and its key for `www.a.example.test`, then for
+/// `www.b.example.test`: a pair the ingress shows only when it is whole and
+/// covers its host.
+static PAIRS: std::sync::LazyLock<[(String, String); 2]> = std::sync::LazyLock::new(|| {
+    ["www.a.example.test", "www.b.example.test"].map(|name| {
+        let made = rcgen::generate_simple_self_signed(vec![String::from(name)]).expect("a pair");
+        (made.cert.pem(), made.signing_key.serialize_pem())
+    })
+});
+
 /// The changes that make a store, two zones, two certificates made from the
 /// store's secrets and two hosts, each made after one whose id sorts after
 /// its own.
@@ -103,10 +113,10 @@ fn names(kek: &virtax_cluster::configuration::SecretKey) -> Vec<change::Change> 
     let mut changes = vec![change::Change::CreateStore(proto::CreateStore {
         id: String::from("sto-1"),
         sealed: HashMap::from([
-            (String::from("chain-b"), sealed("CHAIN B")),
-            (String::from("key-b"), sealed("KEY B")),
-            (String::from("chain-a"), sealed("CHAIN A")),
-            (String::from("key-a"), sealed("KEY A")),
+            (String::from("chain-b"), sealed(&PAIRS[1].0)),
+            (String::from("key-b"), sealed(&PAIRS[1].1)),
+            (String::from("chain-a"), sealed(&PAIRS[0].0)),
+            (String::from("key-a"), sealed(&PAIRS[0].1)),
         ]),
         ..Default::default()
     })];
@@ -212,8 +222,8 @@ async fn an_ingress_node_serves_every_host_zone_and_certificate_in_the_order_of_
         assert!(
             view.certificates
                 .iter()
-                .map(|certificate| (certificate.chain.as_str(), certificate.key.as_str()))
-                .eq([("CHAIN A", "KEY A"), ("CHAIN B", "KEY B")]),
+                .map(|certificate| (certificate.chain.clone(), certificate.key.clone()))
+                .eq(PAIRS.iter().cloned()),
             "each certificate's chain and key opened from the store's secrets"
         );
         stop.cancel();
