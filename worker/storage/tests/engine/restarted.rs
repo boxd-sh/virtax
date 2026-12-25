@@ -652,12 +652,14 @@ fn deaf_server(place: &Place, pool: Arc<dyn PoolIo>, deaf: &Arc<AtomicBool>) -> 
 /// layer was all in the pool before the server went away, or not (its
 /// pushes held).
 fn a_freeze_the_cluster_missed(how: Away, pushed: bool) {
-    a_freeze_the_cluster_missed_then(how, pushed, true);
+    a_freeze_the_cluster_missed_then(how, pushed, true, false);
 }
 
 /// As [`a_freeze_the_cluster_missed`]; `warm`: the disk is had again on
-/// the storage server started again, or let go there without it.
-fn a_freeze_the_cluster_missed_then(how: Away, pushed: bool, warm: bool) {
+/// the storage server started again, or let go there without it;
+/// `in_record`: the link is in the new layer's record and not in a file of
+/// its own, as a later build writes it.
+fn a_freeze_the_cluster_missed_then(how: Away, pushed: bool, warm: bool, in_record: bool) {
     let place = Place::small();
     let volume = VolumeName::from("v");
     place
@@ -696,6 +698,13 @@ fn a_freeze_the_cluster_missed_then(how: Away, pushed: bool, warm: bool) {
         }
     }
     drop(first);
+    if in_record {
+        let layers = place.dir.path().join("worker-0").join("layers");
+        assert!(
+            virtax_storage::engine::link_into_record(&layers, "v-1").expect("the link moved"),
+            "the new layer had its link"
+        );
+    }
     deaf.store(false, Ordering::SeqCst);
     let again = place.worker("worker-0");
     if warm {
@@ -739,7 +748,21 @@ fn a_write_flushed_after_a_freeze_the_cluster_missed_reads_back_with_the_frozen_
 
 #[test]
 fn a_write_flushed_after_a_freeze_the_cluster_missed_reads_back_after_a_let_go_with_no_warm() {
-    a_freeze_the_cluster_missed_then(Away::Stopped, true, false);
+    a_freeze_the_cluster_missed_then(Away::Stopped, true, false, false);
+}
+
+/// The link in the new layer's record, as a later build writes it, is
+/// read as the file is: every flushed write reads back after a kill.
+#[test]
+fn a_write_flushed_after_a_freeze_the_cluster_missed_reads_back_with_its_link_in_the_record() {
+    a_freeze_the_cluster_missed_then(Away::Killed, true, true, true);
+}
+
+/// And so on a let-go with no warm.
+#[test]
+fn a_write_flushed_after_a_freeze_the_cluster_missed_reads_back_after_a_let_go_with_its_link_in_the_record()
+ {
+    a_freeze_the_cluster_missed_then(Away::Stopped, true, false, true);
 }
 
 /// Two layers on the worker's disk say they follow the record's live layer
