@@ -539,3 +539,37 @@ async fn a_path_in_a_failure_is_base64_in_json_as_bytes_are() {
         serde_json::json!({ "failure": "missing", "reason": "nothing is at this path", "path": "L3Nydi//eA==" })
     );
 }
+
+/// Bytes a caller gives to be written arrive whole and in order however it cut them: a piece larger than one message
+/// may be is cut by the SDK.
+#[tokio::test]
+async fn a_write_given_a_piece_larger_than_a_message_arrives_whole() {
+    const MIB: usize = 1 << 20;
+    let (fake, client) = Fake::start().await;
+    fake.answer("Fs.Write", &entry(b"/data"));
+    let whole: Vec<u8> = [vec![b'a'; MIB], vec![b'b'; 5 * MIB], vec![b'c'; MIB]].concat();
+    let given = vec![
+        whole[..MIB].to_vec(),
+        whole[MIB..6 * MIB].to_vec(),
+        whole[6 * MIB..].to_vec(),
+    ];
+    client
+        .machine("mch_1")
+        .fs()
+        .write("/data", tokio_stream::iter(given), None, None)
+        .await
+        .unwrap();
+    let sent: Vec<Vec<u8>> = fake
+        .asked::<api::WriteRequest>("Fs.Write")
+        .into_iter()
+        .filter_map(|request| match request.request {
+            Some(Write::Chunk(chunk)) => Some(chunk.bytes),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        sent.iter()
+            .all(|piece| !piece.is_empty() && piece.len() <= MIB)
+    );
+    assert!(sent.concat() == whole);
+}

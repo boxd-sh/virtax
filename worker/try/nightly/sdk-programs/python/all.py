@@ -1018,6 +1018,14 @@ def a_machine() -> None:
          lambda entries: None if [one.name for one in entries] == [b"b.txt"] else repr([one.name for one in entries]))
     step("fs.realpath", lambda: fs.realpath(mid, "/tmp/nightly/../nightly/b.txt"),
          lambda p: None if p == b"/tmp/nightly/b.txt" else repr(p))
+    # Bytes given in pieces, one larger than a message may be, arrive whole: the SDK cuts them.
+    big = b"a" * virtax.MiB + b"b" * (4 * virtax.MiB) + b"c" * virtax.MiB
+    step("fs.write of 6 MiB given as pieces of 1, 4 and 1 MiB",
+         lambda: fs.write(mid, "/tmp/nightly/big", iter([big[: virtax.MiB], big[virtax.MiB : 5 * virtax.MiB],
+                                                         big[5 * virtax.MiB :]])),
+         lambda e: None if e.size == len(big) else f"{e.size}")
+    step("fs.read of those 6 MiB, whole", lambda: every("fs.read", lambda: fs.read(mid, "/tmp/nightly/big"), 60),
+         lambda items: None if content(items) == big else f"{len(content(items))} bytes")
     step("fs.remove", lambda: fs.remove(mid, "/tmp/nightly", recursive=True))
     step("fs.read of a secret's file", lambda: every("fs.read", lambda: fs.read(mid, "/run/nightly-secret"), 30),
          lambda items: None if content(items) == b"two" else f"{len(content(items))} bytes")

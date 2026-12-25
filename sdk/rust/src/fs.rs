@@ -206,8 +206,10 @@ impl Fs {
                 user: self.user.clone(),
             })),
         };
-        let chunks = bytes.map(|bytes| api::WriteRequest {
-            request: Some(api::write_request::Request::Chunk(api::Chunk { bytes })),
+        let chunks = crate::pieces::pieces(Box::pin(bytes), crate::pieces::cut).map(|bytes| {
+            api::WriteRequest {
+                request: Some(api::write_request::Request::Chunk(api::Chunk { bytes })),
+            }
         });
         let written = self
             .client
