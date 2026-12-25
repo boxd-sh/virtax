@@ -412,6 +412,35 @@ async fn reaches_init_through_the_worker_the_machine_is_on() {
     drop(raw);
     std::fs::remove_file(root.join(worker::CUT_LISTING)).unwrap();
 
+    // An entry larger than any a directory can have is refused before it is
+    // kept: the listing fails there, and is never taken for its end.
+    std::fs::write(root.join(worker::HUGE_ENTRY), b"").unwrap();
+    let channel = handle.channel_open_session().await.unwrap();
+    channel.request_subsystem(true, "sftp").await.unwrap();
+    let raw = russh_sftp::client::RawSftpSession::new(channel.into_stream());
+    raw.init().await.unwrap();
+    let listing = raw.opendir("/listed").await.unwrap().handle;
+    let mut listed = 0;
+    let failed = loop {
+        match raw.readdir(listing.clone()).await {
+            Ok(answer) => {
+                assert!(
+                    answer
+                        .files
+                        .iter()
+                        .all(|file| file.filename.len() < 1 << 10),
+                    "the huge entry is never handed on"
+                );
+                listed += answer.files.len();
+            }
+            Err(error) => break error,
+        }
+    };
+    assert!(not_an_end(&failed), "a huge entry is a failure: {failed}");
+    assert!(listed <= 300, "{listed}");
+    drop(raw);
+    std::fs::remove_file(root.join(worker::HUGE_ENTRY)).unwrap();
+
     // A read answered with more than was asked fails: what comes past the
     // length asked is never kept, nor handed to the client.
     std::fs::write(root.join(worker::BEFORE_OPEN), b"").unwrap();

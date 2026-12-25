@@ -569,13 +569,8 @@ impl Reach {
                     // No more is taken than was asked: what comes past it is
                     // refused before it is kept.
                     let arrived = (bytes.len() as u64).saturating_add(chunk.bytes.len() as u64);
-                    if let Some(asked) = length
-                        && arrived > asked
-                    {
-                        return Err(FileFailed::SizeMismatch {
-                            said: asked,
-                            arrived,
-                        });
+                    if length.is_some_and(|asked| arrived > asked) {
+                        return Err(more_than_asked());
                     }
                     bytes.extend_from_slice(&chunk.bytes);
                 }
@@ -804,6 +799,9 @@ impl Reach {
         tokio::spawn(async move {
             loop {
                 let entry = match answers.message().await {
+                    // No entry is larger than its name, path and target can
+                    // make it: a larger one is refused before it is kept.
+                    Ok(Some(chunk)) if chunk.bytes.len() > MOST_ENTRY => Err(more_than_asked()),
                     Ok(Some(chunk)) => wire_files::Entry::decode(chunk.bytes.as_slice())
                         .map(from_wire)
                         .map_err(|error| FileFailed::Unreachable(error.to_string())),
@@ -980,6 +978,14 @@ impl Opened {
             )),
         }
     }
+}
+
+/// The most one entry of a listing is on the wire: a name (255 bytes), a
+/// path and a symlink's target (4,096 each) and its status, with room over.
+const MOST_ENTRY: usize = 16 << 10;
+
+fn more_than_asked() -> FileFailed {
+    FileFailed::Unreachable("init sent more than was asked".to_owned())
 }
 
 fn file_failure(path: &[u8], user: Option<&str>, status: &Status) -> FileFailed {

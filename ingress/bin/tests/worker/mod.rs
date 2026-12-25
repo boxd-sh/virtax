@@ -43,6 +43,10 @@ pub const OTHER_OFFSET: &str = ".other-offset";
 /// first names, as one does when the machine's worker stops answering.
 pub const CUT_LISTING: &str = ".cut-listing";
 
+/// A file in the fake init's root that makes a listing give, after its
+/// names, one entry larger than any a directory can have.
+pub const HUGE_ENTRY: &str = ".huge-entry";
+
 /// How many names a listing gives before it breaks, under CUT_LISTING.
 pub const LISTED_BEFORE_THE_CUT: usize = 150;
 
@@ -608,6 +612,12 @@ impl wire_files::files_server::Files for FakeFiles {
             .await
             .map_err(file_status)?;
         let mut entries: Vec<_> = entries.into_iter().map(|found| Ok(entry(found))).collect();
+        if self.1.with_file_name(HUGE_ENTRY).exists() {
+            entries.push(Ok(wire_files::Entry {
+                name: vec![b'n'; 64 << 10],
+                ..wire_files::Entry::default()
+            }));
+        }
         if self.1.with_file_name(CUT_LISTING).exists() {
             entries.truncate(LISTED_BEFORE_THE_CUT);
             entries.push(Err(Status::unavailable(
