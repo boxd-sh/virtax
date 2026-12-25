@@ -8374,10 +8374,27 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 );
                 let started = Instant::now();
                 let res = async {
-                    let gently = wanted.gently.filter(|_| phase == Phase::Running);
-                    let stopped = match gently {
-                        Some(grace) => self.stop_gently(id, grace, wanted.begin.is_some()).await,
-                        None => false,
+                    // A stop that is not forced lets the guest shut down. A
+                    // machine its vmm holds paused while the record has it
+                    // running was held still for its own hibernation, a move
+                    // or a capture, a hold the stop cut short: it is not a
+                    // paused machine, and runs again to shut down as a running
+                    // one does. One a caller paused is ended at once.
+                    let stopped = match (wanted.gently, phase) {
+                        (Some(grace), Phase::Running) => {
+                            self.stop_gently(id, grace, wanted.begin.is_some()).await
+                        }
+                        (Some(grace), Phase::Paused) if wanted.phase == Phase::Running => match self.order(id, Steer::Resume).await {
+                            Ok(()) => {
+                                tracing::info!(%id, "the machine held still for a hold the stop cut short runs again to shut down");
+                                self.stop_gently(id, grace, wanted.begin.is_some()).await
+                            }
+                            Err(error) => {
+                                tracing::warn!(%id, "the machine held still for a hold cannot run again to shut down, so it is ended at once: {error:#}");
+                                false
+                            }
+                        },
+                        _ => false,
                     };
                     if !stopped {
                         self.end_now(id).await?;
