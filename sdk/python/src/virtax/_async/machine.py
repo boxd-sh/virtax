@@ -791,7 +791,9 @@ class AsyncMachines:
         when the machine's end does, whatever the caller does with its own side."""
         first = machine_pb2.ConsoleRequest(machine=ref(machine, "machine"))
         call = await self._wire.duplex(CONSOLE, first, lambda chunk: decode(Chunk, chunk))
-        return AsyncChunks(call, lambda chunk: machine_pb2.ConsoleRequest(typed=machine_pb2.Chunk(bytes=chunk.bytes)))
+        return AsyncChunks(
+            call, lambda chunk: machine_pb2.ConsoleRequest(typed=machine_pb2.Chunk(bytes=chunk.bytes)), cut=True
+        )
 
     async def _resized(self, machine: MachineRef, cpus: int | None = None, memory: int | None = None) -> Placed:
         now = await self.get(machine)

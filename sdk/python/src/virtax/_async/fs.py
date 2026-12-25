@@ -8,7 +8,7 @@ from collections.abc import AsyncIterable, AsyncIterator
 from google.protobuf.message import Message
 
 from virtax import _given
-from virtax._common import ref
+from virtax._common import pieces, ref
 from virtax._convert import decode
 from virtax._proto.virtax.control import fs_pb2
 from virtax._types.fs import Entry, Read, Sent
@@ -26,9 +26,6 @@ MKDIR = Method(_FS, "Mkdir", fs_pb2.MkdirRequest, fs_pb2.Entry)
 REMOVE = Method(_FS, "Remove", fs_pb2.RemoveRequest, fs_pb2.RemoveAnswer)
 RENAME = Method(_FS, "Rename", fs_pb2.RenameRequest, fs_pb2.Entry)
 REALPATH = Method(_FS, "Realpath", fs_pb2.RealpathRequest, fs_pb2.RealpathAnswer)
-
-CHUNK = 1 << 20
-"""The most bytes one message of a write carries: what is given as one bytes object is sent in pieces this large."""
 
 Path = str | bytes
 """A path inside the machine: bytes, so that any name works, also one that is not valid UTF-8, or a str, sent as
@@ -169,14 +166,13 @@ async def _written(
 ) -> AsyncIterator[fs_pb2.WriteRequest]:
     yield fs_pb2.WriteRequest(start=start)
     if isinstance(given, (builtins.bytes, bytearray, memoryview)):
-        whole = memoryview(given)
-        for at in range(0, len(whole), CHUNK):
-            yield fs_pb2.WriteRequest(chunk=fs_pb2.Chunk(bytes=whole[at : at + CHUNK].tobytes()))
+        for piece in pieces(given):
+            yield fs_pb2.WriteRequest(chunk=fs_pb2.Chunk(bytes=piece))
         return
     index = 0
-    async for piece in given:
-        if not isinstance(piece, (builtins.bytes, bytearray, memoryview)):
-            raise TypeError(f"bytes[{index}] must be bytes, not {piece!r}")
+    async for one in given:
+        if not isinstance(one, (builtins.bytes, bytearray, memoryview)):
+            raise TypeError(f"bytes[{index}] must be bytes, not {one!r}")
         index += 1
-        if piece:
-            yield fs_pb2.WriteRequest(chunk=fs_pb2.Chunk(bytes=builtins.bytes(piece)))
+        for piece in pieces(one):
+            yield fs_pb2.WriteRequest(chunk=fs_pb2.Chunk(bytes=piece))
