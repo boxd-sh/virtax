@@ -290,12 +290,15 @@ async fn run(Configuration { common, own }: Configuration) -> anyhow::Result<()>
         });
     }
     let cluster = Arc::clone(&api.cluster);
+    // The services whose callers send streams: a stream a caller cancelled
+    // is not ended (rules/grpc `cut`), which tonic alone would read it as.
+    use virtax_program::passed::CutIsFailure;
     let api_server = || {
         virtax_program::server()
             .add_service(gate.layer(api_layer.layer(ClusterServer::new(api.clone()))))
             .add_service(gate.layer(api_layer.layer(NetworkServer::new(api.clone()))))
             .add_service(gate.layer(api_layer.layer(DiskServer::new(api.clone()))))
-            .add_service(gate.layer(api_layer.layer(MachineServer::new(api.clone()))))
+            .add_service(gate.layer(api_layer.layer(CutIsFailure(MachineServer::new(api.clone())))))
             .add_service(gate.layer(api_layer.layer(PointServer::new(api.clone()))))
             .add_service(gate.layer(api_layer.layer(RangeServer::new(api.clone()))))
             .add_service(gate.layer(api_layer.layer(PortServer::new(api.clone()))))
@@ -308,11 +311,13 @@ async fn run(Configuration { common, own }: Configuration) -> anyhow::Result<()>
             .add_service(gate.layer(api_layer.layer(RegistryCredentialServer::new(api.clone()))))
             .add_service(gate.layer(api_layer.layer(AccessServer::new(api.clone()))))
             .add_service(gate.layer(api_layer.layer(HostServiceServer::new(api.clone()))))
-            .add_service(gate.layer(api_layer.layer(GuestServiceServer::new(api.clone()))))
-            .add_service(gate.layer(api_layer.layer(InsideServer::new(api.clone()))))
+            .add_service(
+                gate.layer(api_layer.layer(CutIsFailure(GuestServiceServer::new(api.clone())))),
+            )
+            .add_service(gate.layer(api_layer.layer(CutIsFailure(InsideServer::new(api.clone())))))
             .add_service(gate.layer(api_layer.layer(LicenseServer::new(api.clone()))))
             .add_service(gate.layer(api_layer.layer(UsageReportsServer::new(api.clone()))))
-            .add_service(gate.layer(api_layer.layer(FsServer::new(api.clone()))))
+            .add_service(gate.layer(api_layer.layer(CutIsFailure(FsServer::new(api.clone())))))
     };
     let api_at = SocketAddr::new(own.listen, virtax_control_api::PORT);
     let api_also = own.api_listen.filter(|at| *at != api_at);

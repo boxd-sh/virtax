@@ -28,6 +28,7 @@ mod services;
 mod speaker;
 mod state;
 mod triggers;
+mod vhost_net;
 mod vmm;
 mod waiting;
 mod work;
