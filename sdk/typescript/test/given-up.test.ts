@@ -20,7 +20,7 @@ const endsAtOnce = async () => {};
 const cutAfterOne = async (call: any) => {
   call.write({ at: 1, time: { seconds: 10, nanos: 0 }, machine_called_off: { machine: "mch_m1", doing: "DOING_START", why: "a test" } });
   await new Promise((later) => setTimeout(later, 50));
-  throw new Failed("unavailable", "the control node is stopping; ask another");
+  throw new Failed("unavailable", "the control node that answered is stopping: this was cut short, not ended; ask again");
 };
 
 async function serve(handlers: Handlers): Promise<Client> {

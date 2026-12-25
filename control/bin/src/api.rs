@@ -44,6 +44,7 @@ impl Api {
         Ending {
             stream: Box::pin(stream),
             stop: Some(Box::pin(self.stop.clone().cancelled_owned())),
+            over: false,
         }
     }
 
@@ -209,16 +210,20 @@ mod lagging_tests;
 /// A stream that fails once its node is told to stop; see [`Api::ending`].
 pub struct Ending<S> {
     stream: std::pin::Pin<Box<S>>,
-    /// The node's stop, until it has come; then the stream has failed and
-    /// gives nothing more.
+    /// The node's stop, until it has come; then what the stream has ready is
+    /// still given, and it fails once it has nothing ready.
     stop: Option<std::pin::Pin<Box<tokio_util::sync::WaitForCancellationFutureOwned>>>,
+    /// The stream has ended, whole or failed: nothing more.
+    over: bool,
 }
 
 /// What a stream a stopping node still answers fails with: unavailable, with
 /// no detail of its own, as a connection that broke, so that its caller
-/// moves to another node.
+/// asks again.
 pub fn stopping() -> Status {
-    Status::unavailable("the control node is stopping; ask another")
+    Status::unavailable(
+        "the control node that answered is stopping: this was cut short, not ended; ask again",
+    )
 }
 
 impl<S, T> tokio_stream::Stream for Ending<S>
@@ -231,14 +236,31 @@ where
         mut self: std::pin::Pin<&mut Self>,
         context: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
-        let Some(stop) = self.stop.as_mut() else {
-            return std::task::Poll::Ready(None);
-        };
-        if std::future::Future::poll(stop.as_mut(), context).is_ready() {
-            self.stop = None;
-            return std::task::Poll::Ready(Some(Err(stopping())));
+        use std::task::Poll;
+        if self.over {
+            return Poll::Ready(None);
         }
-        self.stream.as_mut().poll_next(context)
+        let stopped = match self.stop.as_mut() {
+            Some(stop) => std::future::Future::poll(stop.as_mut(), context).is_ready(),
+            None => true,
+        };
+        if stopped {
+            self.stop = None;
+        }
+        match self.stream.as_mut().poll_next(context) {
+            // What is ready is given, at the stop too: a command's Exited,
+            // a listing's last entries.
+            Poll::Ready(Some(said)) => Poll::Ready(Some(said)),
+            Poll::Ready(None) => {
+                self.over = true;
+                Poll::Ready(None)
+            }
+            Poll::Pending if stopped => {
+                self.over = true;
+                Poll::Ready(Some(Err(stopping())))
+            }
+            Poll::Pending => Poll::Pending,
+        }
     }
 }
 
