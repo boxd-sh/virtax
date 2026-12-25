@@ -37,6 +37,58 @@ type Pieces = Pin<Box<dyn Stream<Item = Result<Chunk, Status>> + Send>>;
 
 struct Fake;
 
+/// How the streams of the fake worker's writes and commands' input ended:
+/// where their sender ended them (whole), or not (failed).
+static WRITES_WHOLE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static WRITES_FAILED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static INPUTS_FAILED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Counts a call of the fake's that was dropped before it answered: a call
+/// whose caller reset it is dropped by the server, not told of the reset.
+struct Unfinished(bool);
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        if !self.0 {
+            CALLS_FAILED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+/// Writes a fake worker from before the rule was asked for.
+static OLDER_OPENED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Writes a fake worker from before the rule took as whole.
+static OLDER_WHOLE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Calls whose stream failed, or that were dropped, before they answered.
+static CALLS_FAILED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn tally(count: &std::sync::atomic::AtomicU32) -> u32 {
+    count.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Reads what `said` carries to its end: whether it ended where its sender
+/// ended it, counted in `whole` or `failed`.
+async fn to_its_end(
+    said: &mut Streaming<CallRequest>,
+    whole: Option<&std::sync::atomic::AtomicU32>,
+    failed: &std::sync::atomic::AtomicU32,
+) -> Result<(), Status> {
+    loop {
+        match said.message().await {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                if let Some(whole) = whole {
+                    whole.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                return Ok(());
+            }
+            Err(status) => {
+                failed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return Err(status);
+            }
+        }
+    }
+}
+
 fn not_found(path: &[u8]) -> Status {
     detailed(
         Code::NotFound,
@@ -141,8 +193,12 @@ impl Reach for Fake {
             return Err(Status::permission_denied("no node key"));
         }
         let mut said = request.into_inner();
-        let Some(call_request::Request::Start(start)) =
-            said.message().await?.and_then(|first| first.request)
+        let mut unfinished = Unfinished(false);
+        let first = match said.message().await {
+            Ok(first) => first,
+            Err(status) => return Err(status),
+        };
+        let Some(call_request::Request::Start(start)) = first.and_then(|first| first.request)
         else {
             return Err(Status::invalid_argument("no start"));
         };
@@ -172,6 +228,7 @@ impl Reach for Fake {
                     format!("joined {}", asked.exec).into_bytes(),
                 )),
             };
+            unfinished.0 = true;
             return Ok(Response::new(Box::pin(tokio_stream::iter([Ok(Chunk {
                 bytes: joined.encode_to_vec(),
             })]))));
@@ -184,7 +241,7 @@ impl Reach for Fake {
             };
             let asked = init::ExecRequest::decode(first.bytes.as_slice())
                 .expect("the control node sends an exec request");
-            while let Ok(Some(_)) = said.message().await {}
+            to_its_end(&mut said, None, &INPUTS_FAILED).await?;
             let told = format!("keep={:?} name={:?}", asked.keep, asked.name);
             let written = |written: init::written::Written| Chunk {
                 bytes: init::Written {
@@ -192,22 +249,40 @@ impl Reach for Fake {
                 }
                 .encode_to_vec(),
             };
+            unfinished.0 = true;
             return Ok(Response::new(Box::pin(tokio_stream::iter([
                 Ok(written(init::written::Written::Output(told.into_bytes()))),
                 Ok(written(init::written::Written::Taken(init::Taken {}))),
             ]))));
         }
         if start.method == "/virtax.files.Files/Write" {
-            while said.message().await?.is_some() {}
+            let Some(call_request::Request::Chunk(opening)) =
+                said.message().await?.and_then(|next| next.request)
+            else {
+                return Err(Status::invalid_argument("no write"));
+            };
+            let asked = files::WriteRequest::decode(opening.bytes.as_slice())
+                .expect("the control node sends a write request");
+            if asked.path == b"/older" {
+                OLDER_OPENED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                // As a worker from before the rule reads it: a stream that
+                // fails is taken as its end, and the write as whole.
+                while let Ok(Some(_)) = said.message().await {}
+                OLDER_WHOLE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            } else {
+                to_its_end(&mut said, Some(&WRITES_WHOLE), &WRITES_FAILED).await?;
+            }
             let entry = files::Entry {
                 name: b"written".to_vec(),
                 ..Default::default()
             };
+            unfinished.0 = true;
             return Ok(Response::new(Box::pin(tokio_stream::iter([Ok(Chunk {
                 bytes: entry.encode_to_vec(),
             })]))));
         }
         if start.method != "/virtax.files.Files/Stat" {
+            unfinished.0 = true;
             return Ok(Response::new(Box::pin(said.filter_map(|_| None))));
         }
         let Some(call_request::Request::Chunk(asked)) =
@@ -228,6 +303,7 @@ impl Reach for Fake {
             mode: 0o644,
             ..Default::default()
         };
+        unfinished.0 = true;
         Ok(Response::new(Box::pin(tokio_stream::iter([Ok(Chunk {
             bytes: entry.encode_to_vec(),
         })]))))
@@ -668,6 +744,145 @@ async fn files_and_the_console_reach_a_machine_through_its_worker() {
             .await
             .unwrap_err();
         not_given("request", written_up);
+
+        // A stream that stops any other way than where its
+        // sender ended it fails the operation, and the worker sees it fail,
+        // never end, so nothing is taken as whole.
+        let failures =
+            |count: &'static std::sync::atomic::AtomicU32| tally(count) + tally(&CALLS_FAILED);
+        let until = |count: &'static std::sync::atomic::AtomicU32,
+                     wanted: u32,
+                     what: &'static str| async move {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while failures(count) < wanted {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("the worker saw the stream fail: {what}"));
+        };
+        let reached = |count: &'static std::sync::atomic::AtomicU32,
+                       wanted: u32,
+                       what: &'static str| async move {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while tally(count) < wanted {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{what}"));
+        };
+        let starting = || fs::WriteRequest {
+            request: Some(fs::write_request::Request::Start(fs::WriteStart {
+                machine: placed.id.clone(),
+                path: b"/tmp/f".to_vec(),
+                ..Default::default()
+            })),
+        };
+        let piece = |bytes: Vec<u8>| fs::WriteRequest {
+            request: Some(fs::write_request::Request::Chunk(fs::Chunk { bytes })),
+        };
+        let (whole, failed) = (tally(&WRITES_WHOLE), failures(&WRITES_FAILED));
+        let too_large = fs
+            .write(tokio_stream::iter([
+                starting(),
+                piece(vec![1; 1024]),
+                piece(vec![2; 5 << 20]),
+            ]))
+            .await
+            .expect_err("a write with a piece of 5 MiB is refused, not answered as done");
+        assert_eq!(too_large.code(), Code::OutOfRange, "{too_large:?}");
+        until(&WRITES_FAILED, failed + 1, "a piece too large").await;
+        assert_eq!(
+            tally(&WRITES_WHOLE),
+            whole,
+            "the worker never took it as whole"
+        );
+
+        let (whole, failed) = (tally(&WRITES_WHOLE), failures(&WRITES_FAILED));
+        let gone = tokio::spawn({
+            let mut fs = fs.clone();
+            let said = tokio_stream::iter([starting(), piece(vec![3; 1024])])
+                .chain(tokio_stream::pending());
+            async move { fs.write(said).await }
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        gone.abort();
+        until(&WRITES_FAILED, failed + 1, "a caller gone").await;
+        assert_eq!(
+            tally(&WRITES_WHOLE),
+            whole,
+            "a caller gone mid-way is no whole write"
+        );
+
+        // Old beside new: a worker from before the rule takes the failed
+        // stream as its end, as today; the caller is told it failed all the
+        // same, where today it is told the write was done.
+        let older = tally(&OLDER_WHOLE);
+        let opened = tally(&OLDER_OPENED);
+        let (pieces, given) = tokio::sync::mpsc::channel(4);
+        pieces
+            .send(fs::WriteRequest {
+                request: Some(fs::write_request::Request::Start(fs::WriteStart {
+                    machine: placed.id.clone(),
+                    path: b"/older".to_vec(),
+                    ..Default::default()
+                })),
+            })
+            .await
+            .expect("the write takes its start");
+        pieces
+            .send(piece(vec![1; 1024]))
+            .await
+            .expect("the write takes a piece");
+        let writing = tokio::spawn({
+            let mut fs = fs.clone();
+            async move {
+                fs.write(tokio_stream::wrappers::ReceiverStream::new(given))
+                    .await
+            }
+        });
+        reached(
+            &OLDER_OPENED,
+            opened + 1,
+            "the older worker is asked for the write",
+        )
+        .await;
+        pieces
+            .send(piece(vec![2; 5 << 20]))
+            .await
+            .expect("the write takes the piece too large to pass on");
+        let told = writing
+            .await
+            .expect("the write runs")
+            .expect_err("the caller of a write that failed is told, also beside an older worker");
+        assert_eq!(told.code(), Code::OutOfRange, "{told:?}");
+        reached(
+            &OLDER_WHOLE,
+            older + 1,
+            "the older worker takes the failure as an end, as today",
+        )
+        .await;
+        drop(pieces);
+
+        let failed = failures(&INPUTS_FAILED);
+        let input = inside
+            .exec(tokio_stream::iter([
+                exec_start.clone(),
+                typed(Some(inside::typed::Typed::Bytes(vec![4; 5 << 20]))),
+            ]))
+            .await;
+        let refused_input = match input {
+            Err(status) => status,
+            Ok(answers) => answers
+                .into_inner()
+                .filter_map(Result::err)
+                .next()
+                .await
+                .expect("a command's input of 5 MiB is refused, not taken as its end"),
+        };
+        assert_eq!(refused_input.code(), Code::OutOfRange, "{refused_input:?}");
+        until(&INPUTS_FAILED, failed + 1, "an input too large").await;
 
         drop((fs, machines, cluster, written, api, inside));
         assert!(running.stop().await.success());
