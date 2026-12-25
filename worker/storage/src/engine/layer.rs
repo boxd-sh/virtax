@@ -190,6 +190,8 @@ pub struct Layer {
     /// in the background (see `Layer::sync_filled`), so that what a freeze
     /// finds unsynced is at most the segment the log ends in.
     filled: Mutex<Vec<u32>>,
+    /// How far the log's writeback was begun (see `Layer::write_back`).
+    written_back: std::sync::atomic::AtomicU64,
     /// Set for a frozen layer whose end, as its freeze recorded it, neither
     /// this worker's copy nor the pool reaches (a power loss took it before
     /// it was safe): it is never told whole, so no point is ready without
@@ -748,6 +750,7 @@ impl Layer {
             removed: std::sync::atomic::AtomicBool::new(false),
             syncing: Mutex::new(()),
             filled: Mutex::new(Vec::new()),
+            written_back: std::sync::atomic::AtomicU64::new(0),
             short_of_frozen: std::sync::atomic::AtomicBool::new(false),
             follows_unsafe: std::sync::atomic::AtomicBool::new(false),
             follows_making: Mutex::new(()),
@@ -2351,6 +2354,40 @@ impl Layer {
             log.end += BLOCK_U64;
         }
         Ok(())
+    }
+
+    /// Begins the writeback of what the log holds past where it was begun
+    /// last, without waiting for it: so that little of the copy is left dirty
+    /// for a hold's sync of its small files to write out, on a file system
+    /// that writes a file's new data with the next commit of its journal.
+    pub fn write_back(&self) {
+        let end = self.log().end;
+        let from = self
+            .written_back
+            .swap(end, std::sync::atomic::Ordering::AcqRel);
+        if end <= from {
+            return;
+        }
+        let segment = self.store.segment_size();
+        let mut at = from;
+        while at < end {
+            let ordinal = self.store.ordinal(at);
+            let stop = end.min((u64::from(ordinal) + 1) * segment);
+            if let Ok(file) = self.store.file(ordinal) {
+                use std::os::fd::AsRawFd as _;
+                // SAFETY: a valid fd, a range within its file, and a flag that
+                // only begins writeback.
+                let _ = unsafe {
+                    libc::sync_file_range(
+                        file.as_raw_fd(),
+                        (at % segment) as libc::off64_t,
+                        (stop - at) as libc::off64_t,
+                        libc::SYNC_FILE_RANGE_WRITE,
+                    )
+                };
+            }
+            at = stop;
+        }
     }
 
     /// Syncs the segments of the copy's log filled since the last time: off

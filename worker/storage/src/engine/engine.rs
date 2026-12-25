@@ -4133,8 +4133,9 @@ fn found_places(found: &Found) -> Vec<(PoolName, u64)> {
 
 /// Looks at the worker's room every ROOM_EVERY for as long as the engine
 /// runs.
-/// Syncs, every FILLED_EVERY, the log segments the layers here have filled
-/// since: so that a freeze finds at most the segment a log ends in to sync.
+/// Begins, every FILLED_EVERY, the writeback of what the layers here wrote
+/// since, and syncs the log segments they filled: so that a freeze finds at
+/// most the segment a log ends in to sync, and little of it dirty.
 fn sync_filled(engine: &std::sync::Weak<Engine>) {
     const FILLED_EVERY: Duration = Duration::from_millis(20);
     loop {
@@ -4152,6 +4153,7 @@ fn sync_filled(engine: &std::sync::Weak<Engine>) {
         let shared = Arc::clone(&running.shared);
         drop(running);
         for layer in layers {
+            layer.write_back();
             layer.sync_filled();
         }
         if shared.pause(FILLED_EVERY) {
