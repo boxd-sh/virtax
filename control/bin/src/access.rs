@@ -67,6 +67,24 @@ const UNSEEN_PATIENCE: Duration = Duration::from_secs(2);
 /// cluster does not have.
 const UNSEEN_AT_ONCE: usize = 64;
 
+/// How many calls that need no proof and propose a change (a sign-in's
+/// begin, a pairing) are worked on at once on this node, as `Paired`'s
+/// waits are bounded: the rest wait their turn, and nothing of theirs is
+/// read or proposed until they have it.
+const UNPROVEN_AT_ONCE: usize = 64;
+
+/// The turns of [`UNPROVEN_AT_ONCE`], one held for the whole of each such
+/// call and let go however it ends, a dropped one included.
+static UNPROVEN: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(UNPROVEN_AT_ONCE);
+
+/// A turn of [`UNPROVEN`]; the semaphore is never closed.
+async fn unproven_turn() -> tokio::sync::SemaphorePermit<'static> {
+    UNPROVEN
+        .acquire()
+        .await
+        .expect("the turns of calls with no proof are never closed")
+}
+
 /// The waits for unseen pairings in flight on this node.
 static UNSEEN_WAITING: AtomicUsize = AtomicUsize::new(0);
 
@@ -211,6 +229,7 @@ impl Service for Api {
         &self,
         _request: Request<BeginRequest>,
     ) -> Result<Response<BeginAnswer>, Status> {
+        let _turn = unproven_turn().await;
         let provider = self
             .cluster
             .common()
@@ -260,6 +279,7 @@ impl Service for Api {
     }
 
     async fn pair(&self, request: Request<PairRequest>) -> Result<Response<PairAnswer>, Status> {
+        let _turn = unproven_turn().await;
         let provider = self.cluster.common().sign_in.clone();
         let console = provider.ok_or_else(no_provider)?.console;
         let what = request.into_inner().what;
@@ -525,3 +545,6 @@ impl Service for Api {
 
 #[cfg(test)]
 mod paired_tests;
+
+#[cfg(test)]
+mod unproven_tests;
