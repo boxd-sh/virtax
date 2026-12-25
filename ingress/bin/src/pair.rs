@@ -1,18 +1,18 @@
-//! Whether a certificate made elsewhere can be shown from its two secrets:
-//! they hold a certificate and the key that goes with it, and it covers
-//! every host the certificate is on. The two are set one after the other,
-//! so for a moment they need not go together; until they do, the pair shown
-//! before goes on being shown.
+//! Whether a certificate made elsewhere can be taken from its two secrets:
+//! they hold a certificate and the key that goes with it. The two are set
+//! one after the other, so for a moment they need not go together; until
+//! they do, the pair taken before goes on being shown. Each host is then
+//! shown the pair that covers it.
 
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::sign::CertifiedKey;
 use x509_parser::extensions::GeneralName;
 
-/// Why `chain` and `key` cannot be shown for `hosts`, or nothing when they
-/// can: a host is covered as TLS matches it, by one of the certificate's
-/// names, or one level under a `*.` one.
-pub fn unshowable(chain: &str, key: &str, hosts: &[String]) -> Option<String> {
+/// Why `chain` and `key` cannot be shown, or nothing when they can: a PEM
+/// certificate, and a key that signs and goes with it. Which hosts it is for
+/// is asked of each host as its certificate is chosen.
+pub fn unshowable(chain: &str, key: &str) -> Option<String> {
     let certificates =
         match CertificateDer::pem_slice_iter(chain.as_bytes()).collect::<Result<Vec<_>, _>>() {
             Ok(certificates) if !certificates.is_empty() => certificates,
@@ -27,16 +27,22 @@ pub fn unshowable(chain: &str, key: &str, hosts: &[String]) -> Option<String> {
     else {
         return Some("its key cannot sign".to_owned());
     };
-    if CertifiedKey::new(certificates.clone(), signing)
+    CertifiedKey::new(certificates, signing)
         .keys_match()
-        .is_err()
-    {
-        return Some("its key does not go with its certificate".to_owned());
-    }
-    let Ok((_, parsed)) = x509_parser::parse_x509_certificate(&certificates[0]) else {
-        return Some("its certificate cannot be read".to_owned());
+        .err()
+        .map(|_| "its key does not go with its certificate".to_owned())
+}
+
+/// The names in DNS a pair's certificate is for: its DNS names alone, as
+/// clients match them (a subject's common name is not one).
+pub fn names(chain: &str) -> Vec<String> {
+    let Some(Ok(first)) = CertificateDer::pem_slice_iter(chain.as_bytes()).next() else {
+        return Vec::new();
     };
-    let mut names: Vec<String> = parsed
+    let Ok((_, parsed)) = x509_parser::parse_x509_certificate(&first) else {
+        return Vec::new();
+    };
+    parsed
         .subject_alternative_name()
         .ok()
         .flatten()
@@ -46,32 +52,7 @@ pub fn unshowable(chain: &str, key: &str, hosts: &[String]) -> Option<String> {
             GeneralName::DNSName(name) => Some(name.to_lowercase()),
             _ => None,
         })
-        .collect();
-    if names.is_empty() {
-        names.extend(
-            parsed
-                .subject()
-                .iter_common_name()
-                .filter_map(|name| name.as_str().ok())
-                .map(str::to_lowercase),
-        );
-    }
-    let uncovered: Vec<&str> = hosts
-        .iter()
-        .map(String::as_str)
-        .filter(|host| {
-            !names
-                .iter()
-                .any(|name| virtax_cluster::apply::covers(name, host))
-        })
-        .collect();
-    match uncovered.is_empty() {
-        true => None,
-        false => Some(format!(
-            "its certificate does not cover {}",
-            uncovered.join(", ")
-        )),
-    }
+        .collect()
 }
 
 #[cfg(test)]

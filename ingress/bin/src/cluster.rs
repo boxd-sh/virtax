@@ -127,21 +127,31 @@ impl Made {
         self.ports.forget::<Ports>(before, now);
         self.ingresses.forget::<Members>(before, now);
         self.own_names.forget::<OwnNames>(before, now);
-        // What a certificate shows hangs on its secrets and on the hosts it
-        // is on: when either moves, every certificate is made again.
+        // A certificate is made again when its own row moves, or a store
+        // its secrets are in: which hosts it covers is asked of each host as
+        // its certificate is chosen, so a host's change makes none again.
+        self.certificates.forget::<Certificates>(before, now);
         let stores = Table::paired(before.table::<Stores>(), now.table::<Stores>());
-        let hosts = Table::paired(before.table::<Hosts>(), now.table::<Hosts>());
-        let names = Table::paired(before.table::<OwnNames>(), now.table::<OwnNames>());
-        if stores.changed.is_empty()
-            && stores.gone.is_empty()
-            && hosts.changed.is_empty()
-            && hosts.gone.is_empty()
-            && names.changed.is_empty()
-            && names.gone.is_empty()
-        {
-            self.certificates.forget::<Certificates>(before, now);
-        } else {
-            self.certificates = Kept::default();
+        let moved: std::collections::HashSet<&String> = stores
+            .changed
+            .iter()
+            .map(|(key, _, _)| *key)
+            .chain(stores.gone.iter().map(|(key, _)| *key))
+            .collect();
+        if !moved.is_empty() {
+            for kept in now.table::<Certificates>().in_order() {
+                let Some(described) = kept.certificate.as_ref() else {
+                    continue;
+                };
+                if let Some(proto::certificate::Source::Secrets(secrets)) = &described.source
+                    && [&secrets.certificate, &secrets.key]
+                        .into_iter()
+                        .flatten()
+                        .any(|secret| moved.contains(&secret.store))
+                {
+                    self.certificates.0.remove(&described.id);
+                }
+            }
         }
     }
 
@@ -248,11 +258,10 @@ fn made_view(
         Stores, Zones,
     };
     let stores = state.table::<Stores>();
-    let on = hosts_of_certificates(state);
     let shown = &made.shown;
     let certificates = made
         .certificates
-        .made::<Certificates>(state, |kept| certificate(kept, stores, kek, &on, shown));
+        .made::<Certificates>(state, |kept| certificate(kept, stores, kek, shown));
     shown
         .borrow_mut()
         .retain(|id, _| state.table::<Certificates>().get(id).is_some());
@@ -552,90 +561,86 @@ fn secret(
     opened(kek, sealed)
 }
 
-/// The names in DNS each certificate is shown for: its hosts' and the
-/// cluster's own names on it, those the view serves (a name that is none
-/// is left out of the view, and of this).
-fn hosts_of_certificates(state: &virtax_cluster::state::State) -> HashMap<String, Vec<String>> {
-    use virtax_cluster::state::{Hosts, OwnNames};
-    let mut on: HashMap<String, Vec<String>> = HashMap::new();
-    for host in state.table::<Hosts>().in_order() {
-        if let Some(certificate) = &host.certificate
-            && HostName::try_from(host.hostname.clone()).is_ok()
-        {
-            on.entry(certificate.clone())
-                .or_default()
-                .push(virtax_cluster::apply::dns_name(&host.hostname));
-        }
-    }
-    for own in state
-        .table::<OwnNames>()
-        .in_order()
-        .filter(|own| own.hostname.parse::<DnsName>().is_ok())
-    {
-        on.entry(own.certificate.clone())
-            .or_default()
-            .push(virtax_cluster::apply::dns_name(&own.hostname));
-    }
-    on
-}
+/// How many pairs a certificate made elsewhere keeps from before its own:
+/// one for each renewal a host not yet covered may still be waiting out.
+const PAIRS_BEFORE: usize = 4;
 
 fn certificate(
     kept: &proto::KeptCertificate,
     stores: &virtax_cluster::state::Table<virtax_cluster::state::Stores>,
     kek: Option<&SecretKey>,
-    on: &HashMap<String, Vec<String>>,
     shown: &std::cell::RefCell<HashMap<String, Certificate>>,
 ) -> Option<Certificate> {
     let described = kept.certificate.as_ref()?;
     let read = (|| {
-        let (chain, key) = match &described.source {
-            Some(proto::certificate::Source::Secrets(secrets)) => {
-                let chain = secret(stores, kek, secrets.certificate.as_ref());
-                let key = secret(stores, kek, secrets.key.as_ref());
-                let hosts = on.get(&described.id).map_or(&[][..], Vec::as_slice);
-                let why = match (&chain, &key) {
-                    (Ok(chain), Ok(key)) => crate::pair::unshowable(chain, key, hosts),
-                    (Err(why), _) | (_, Err(why)) => Some(why.clone()),
-                };
-                // Shown only once its secrets hold a pair that goes together
-                // and covers its hosts; until then, the pair shown before.
-                if let Some(why) = why {
-                    let before = shown.borrow().get(&described.id).cloned();
-                    tracing::warn!(
-                        certificate = %described.id,
-                        %why,
-                        before = before.is_some(),
-                        "a certificate's secrets hold no pair that can be shown: the pair shown before goes on, if there is one"
-                    );
-                    return before.ok_or(why);
-                }
-                (chain?, key?)
+        let hostnames = described
+            .hostnames
+            .iter()
+            .map(|name| HostName::try_from(name.clone()).map_err(|error| error.to_string()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let Some(proto::certificate::Source::Secrets(secrets)) = &described.source else {
+            // One the cluster issued is no longer one made elsewhere: no
+            // pair of its secrets is kept for it any more.
+            shown.borrow_mut().remove(&described.id);
+            if kept.chain.is_empty() || kept.key.is_empty() {
+                return Err("not issued".to_owned());
             }
-            Some(proto::certificate::Source::Issuer(_)) | None => {
-                if kept.chain.is_empty() || kept.key.is_empty() {
-                    return Err("not issued".to_owned());
-                }
-                (kept.chain.clone(), opened(kek, &kept.key)?)
-            }
+            return Ok(Certificate {
+                id: CertificateId::from(described.id.as_str()),
+                hostnames,
+                chain: kept.chain.clone(),
+                key: opened(kek, &kept.key)?,
+                names: Vec::new(),
+                before: Vec::new(),
+            });
         };
+        let chain = secret(stores, kek, secrets.certificate.as_ref());
+        let key = secret(stores, kek, secrets.key.as_ref());
+        let why = match (&chain, &key) {
+            (Ok(chain), Ok(key)) => crate::pair::unshowable(chain, key),
+            (Err(why), _) | (_, Err(why)) => Some(why.clone()),
+        };
+        let before = shown.borrow().get(&described.id).cloned();
+        // Taken only once its secrets hold a certificate and the key that
+        // goes with it; until then, the pair taken before.
+        if let Some(why) = why {
+            tracing::warn!(
+                certificate = %described.id,
+                %why,
+                before = before.is_some(),
+                "a certificate's secrets hold no pair that can be taken: the pair taken before goes on, if there is one"
+            );
+            return before.ok_or(why);
+        }
+        let (chain, key) = (chain?, key?);
+        // The pair taken before goes first among those before this one,
+        // unless it is this one again (its row moved, not its secrets).
+        let mut pairs: Vec<Certificate> = Vec::new();
+        if let Some(before) = before {
+            if before.chain != chain || before.key != key {
+                let mut older = before.clone();
+                older.before.clear();
+                pairs.push(older);
+            }
+            pairs.extend(
+                before
+                    .before
+                    .into_iter()
+                    .filter(|pair| pair.chain != chain || pair.key != key),
+            );
+        }
+        pairs.truncate(PAIRS_BEFORE);
         let made = Certificate {
             id: CertificateId::from(described.id.as_str()),
-            hostnames: described
-                .hostnames
-                .iter()
-                .map(|name| HostName::try_from(name.clone()).map_err(|error| error.to_string()))
-                .collect::<Result<_, _>>()?,
+            hostnames,
+            names: crate::pair::names(&chain),
             chain,
             key,
+            before: pairs,
         };
-        if matches!(
-            described.source,
-            Some(proto::certificate::Source::Secrets(_))
-        ) {
-            shown
-                .borrow_mut()
-                .insert(described.id.clone(), made.clone());
-        }
+        shown
+            .borrow_mut()
+            .insert(described.id.clone(), made.clone());
         Ok::<_, String>(made)
     })();
     skipped("certificate", &described.id, read)
@@ -1138,69 +1143,93 @@ mod tests {
         assert_eq!(certificate.key, key);
     }
 
-    /// A certificate made elsewhere is shown from its secrets only while
-    /// they hold a certificate and its key that cover every host it is on:
-    /// a pair for other names, or text that is no certificate, is not shown
-    /// (here there is no pair before it to go on showing).
+    /// A certificate made elsewhere takes from its secrets only a
+    /// certificate and the key that goes with it; a pair for other names is
+    /// taken, but shown to no host it does not cover; text that is no
+    /// certificate is not taken (here no pair before it goes on).
     #[test]
-    fn a_certificate_made_elsewhere_is_shown_only_while_its_secrets_cover_its_hosts() {
+    fn a_certificate_made_elsewhere_takes_only_a_whole_pair_and_shows_it_where_it_covers() {
         let (chain, key) = pair(&["other.test"]);
-        for (what, chain, key) in [
-            ("a pair for other names", chain, key.clone()),
-            ("text that is no certificate", "NOT_A_CERT".to_owned(), key),
-        ] {
-            let view = view(&from_secrets(state(), &chain, &key), Some(&kek()));
-            assert!(
-                view.certificate(&CertificateId::from("c1")).is_none(),
-                "{what} is shown for *.app.example.test"
-            );
-        }
+        let c1 = CertificateId::from("c1");
+        let other = view(&from_secrets(state(), &chain, &key), Some(&kek()));
+        assert!(other.certificate(&c1).is_some(), "a whole pair is taken");
+        assert!(
+            other.certificate_for(&c1, "*.app.example.test").is_none(),
+            "a host it does not cover is shown none"
+        );
+        let text = view(&from_secrets(state(), "NOT_A_CERT", &key), Some(&kek()));
+        assert!(
+            text.certificate(&c1).is_none(),
+            "text that is no certificate"
+        );
     }
 
-    /// Its secrets set one after the other, a certificate goes on being
-    /// shown with the pair before while they do not go together, and with
-    /// the new pair once they do; a pair for other names is never shown
-    /// over it.
+    /// Its secrets set one after the other, a certificate goes on with the
+    /// pair before until the new one goes together; then each host is shown
+    /// the newest pair that covers it: a renewal that drops a name never
+    /// takes TLS away from the hosts it covers, nor from the one it drops.
     #[test]
-    fn a_renewed_certificate_goes_on_with_the_pair_before_until_the_new_one_is_whole() {
+    fn a_renewed_certificate_shows_each_host_the_newest_pair_that_covers_it() {
         let kek = kek();
+        let c1 = CertificateId::from("c1");
         let (old_chain, old_key) = pair(&["*.app.example.test", "api.example.test"]);
-        let (new_chain, new_key) =
-            pair(&["*.app.example.test", "api.example.test", "app.example.test"]);
+        let (new_chain, new_key) = pair(&["*.app.example.test"]);
         let (other_chain, other_key) = pair(&["other.test"]);
         let mut made = Made::default();
-        let mut shows = |state: &virtax_cluster::state::State| -> Option<String> {
+        let mut shows = |state: &virtax_cluster::state::State| -> [Option<String>; 2] {
             if let Some(before) = made.from.take() {
                 made.forget_written(&before, state);
             }
             let view = made_view(state, Some(&kek), &mut made);
             made.from = Some(Arc::new(state.clone()));
-            view.certificate(&CertificateId::from("c1"))
-                .map(|certificate| certificate.chain.clone())
+            ["*.app.example.test", "api.example.test"].map(|host| {
+                view.certificate_for(&c1, host)
+                    .map(|pair| pair.chain.clone())
+            })
         };
+        let old = Some(old_chain.clone());
+        let new = Some(new_chain.clone());
         assert_eq!(
             shows(&from_secrets(state(), &old_chain, &old_key)),
-            Some(old_chain.clone())
+            [old.clone(), old.clone()]
         );
         assert_eq!(
             shows(&from_secrets(state(), &new_chain, &old_key)),
-            Some(old_chain.clone()),
+            [old.clone(), old.clone()],
             "the new certificate with the old key: the pair before"
         );
         assert_eq!(
             shows(&from_secrets(state(), &new_chain, &new_key)),
-            Some(new_chain.clone())
+            [new.clone(), old.clone()],
+            "the new pair where it covers; the one before where it does not"
         );
         assert_eq!(
             shows(&from_secrets(state(), &other_chain, &other_key)),
-            Some(new_chain.clone()),
-            "a pair for other names: the pair before"
+            [new.clone(), old.clone()],
+            "a pair for other names covers neither: each goes on with its own"
         );
         assert_eq!(
-            shows(&from_secrets(state(), "NOT_A_CERT", &new_key)),
-            Some(new_chain),
-            "text that is no certificate: the pair before"
+            shows(&from_secrets(state(), "NOT_A_CERT", &other_key)),
+            [new, old],
+            "text that is no certificate: the pairs before"
         );
+    }
+
+    /// A certificate whose source moves to an issuer keeps no pair of its
+    /// secrets any more.
+    #[test]
+    fn a_certificate_moved_to_an_issuer_keeps_no_pair_of_its_secrets() {
+        let kek = kek();
+        let (chain, key) = pair(&["*.app.example.test", "api.example.test"]);
+        let mut made = Made::default();
+        let elsewhere = from_secrets(state(), &chain, &key);
+        made_view(&elsewhere, Some(&kek), &mut made);
+        assert!(made.shown.borrow().contains_key("c1"));
+        made.from = Some(Arc::new(elsewhere.clone()));
+        let issued = state();
+        made.forget_written(&elsewhere, &issued);
+        made_view(&issued, Some(&kek), &mut made);
+        assert!(!made.shown.borrow().contains_key("c1"));
     }
 
     #[test]
