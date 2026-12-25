@@ -997,9 +997,9 @@ async fn conversation(mut stream: TcpStream, scope: Scope, asker: Ipv4Addr, curr
         let mut framed = Vec::with_capacity(reply.len() + 2);
         framed.extend_from_slice(&length.to_be_bytes());
         framed.extend_from_slice(&reply);
-        if stream.write_all(&framed).await.is_err() {
+        let Ok(Ok(())) = tokio::time::timeout(TCP_IDLE, stream.write_all(&framed)).await else {
             return;
-        }
+        };
     }
 }
 
@@ -2382,6 +2382,292 @@ mod tests {
             .expect("answered once a place is free");
         assert_eq!(addresses(&reply), vec!["127.0.0.5"]);
         drop(held);
+        stop.cancel();
+    }
+
+    /// The resolver's resident memory, in KiB, as the kernel counts it.
+    fn resident_kib() -> u64 {
+        std::fs::read_to_string("/proc/self/status")
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("VmRSS:"))
+            .and_then(|kib| kib.trim().trim_end_matches(" kB").trim().parse().ok())
+            .unwrap()
+    }
+
+    /// `count` machines of net_a at 127.0.1.1 on, the first known as db.
+    fn many(count: u16) -> (Directory, Vec<Ipv4Addr>) {
+        let at: Vec<Ipv4Addr> = (1..=count)
+            .map(|n| {
+                Ipv4Addr::new(
+                    127,
+                    0,
+                    1 + u8::try_from(n / 250).unwrap(),
+                    u8::try_from(n % 250 + 1).unwrap(),
+                )
+            })
+            .collect();
+        let machines: Vec<cluster::Placed> = at
+            .iter()
+            .enumerate()
+            .map(|(n, address)| {
+                let names: &[&str] = if n == 0 { &["db"] } else { &[] };
+                machine(
+                    &format!("mch_{n}"),
+                    model::Phase::Running,
+                    "net_a",
+                    &address.to_string(),
+                    names,
+                )
+            })
+            .collect();
+        let directory = Directory::new(
+            &crate::machines_held::with(cluster::State::default(), machines),
+            "worker-0",
+        );
+        (directory, at)
+    }
+
+    const MEASURE: Duration = Duration::from_secs(3);
+
+    /// Questions a second for a name of the asker's own network, answered by
+    /// the resolver itself: by UDP, by TCP with a connection for each
+    /// question (as most resolvers ask by TCP), and by TCP over one kept
+    /// connection; 16 machines asking at once, one question each in flight.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "a measure, run by hand: cargo test -p virtax-worker --bin virtax-worker dns::tests::what_ -- --ignored --nocapture"]
+    async fn what_the_resolver_answers_a_second() {
+        let (directory, at) = many(16);
+        let (udp, tcp, stop, _keep) = served(directory, Vec::new()).await;
+        let asked = question("db.", RecordType::A);
+        let ends = tokio::time::Instant::now() + MEASURE;
+        let mut asking = Vec::new();
+        for from in at.clone() {
+            let asked = asked.clone();
+            asking.push(tokio::spawn(async move {
+                let socket = UdpSocket::bind(SocketAddr::from((from, 0))).await.unwrap();
+                let mut buffer = vec![0; LARGEST];
+                let mut answered = 0_u64;
+                while tokio::time::Instant::now() < ends {
+                    socket.send_to(&asked, udp).await.unwrap();
+                    if tokio::time::timeout(Duration::from_secs(1), socket.recv(&mut buffer))
+                        .await
+                        .is_ok()
+                    {
+                        answered += 1;
+                    }
+                }
+                answered
+            }));
+        }
+        let mut answered = 0;
+        for one in asking {
+            answered += one.await.unwrap();
+        }
+        println!(
+            "figure: udp_questions_a_second {}",
+            answered / MEASURE.as_secs()
+        );
+        for kept in [false, true] {
+            let ends = tokio::time::Instant::now() + MEASURE;
+            let mut asking = Vec::new();
+            for from in at.clone() {
+                asking.push(tokio::spawn(async move {
+                    let mut answered = 0_u64;
+                    let mut stream = connected(from, tcp).await;
+                    while tokio::time::Instant::now() < ends {
+                        if !kept {
+                            stream = connected(from, tcp).await;
+                        }
+                        if asked_over(&mut stream, "db.").await.is_some() {
+                            answered += 1;
+                        } else if kept {
+                            stream = connected(from, tcp).await;
+                        }
+                    }
+                    answered
+                }));
+            }
+            let mut answered = 0;
+            for one in asking {
+                answered += one.await.unwrap();
+            }
+            let how = if kept {
+                "one_kept_connection"
+            } else {
+                "a_connection_each"
+            };
+            println!(
+                "figure: tcp_questions_a_second_{how} {}",
+                answered / MEASURE.as_secs()
+            );
+        }
+        stop.cancel();
+    }
+
+    /// Opens COUNT connections to 127.0.0.1:PORT from each ADDRESS, says how
+    /// many and how long, and holds them until its standard input ends.
+    const HOLD_CONNECTIONS: &str = r#"
+import socket, sys, time
+port, count, addresses = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3:]
+began, held = time.monotonic(), []
+for address in addresses:
+    for _ in range(count):
+        s = socket.socket()
+        s.bind((address, 0))
+        s.connect(("127.0.0.1", port))
+        held.append(s)
+print(f"{len(held)} opened in {int((time.monotonic() - began) * 1000)} ms", flush=True)
+sys.stdin.read()
+"#;
+
+    /// The resolver's memory with `machines` machines each holding its most
+    /// idle TCP connections, opened and held by another process so that
+    /// what this one gains is the resolver's alone, and measured once it
+    /// holds them all, inside the while a connection may stay idle. At most
+    /// 1,024 connections wait to be accepted (a listener's backlog): more
+    /// than that wait on the retries of their opening, and those first
+    /// opened are closed as idle before the last are in. So it is measured
+    /// for as many as that allows, and said for each.
+    async fn connections_held_by(machines: u16) {
+        let (directory, at) = many(machines);
+        let before = resident_kib();
+        let (_, tcp, stop, _keep, bounds) = served_with_bounds(directory, Vec::new()).await;
+        // The connections are opened and held by another process, so that
+        // what this one gains is the resolver's alone.
+        let began = tokio::time::Instant::now();
+        let mut holder = std::process::Command::new("python3")
+            .arg("-I")
+            .arg("-c")
+            .arg(HOLD_CONNECTIONS)
+            .arg(tcp.port().to_string())
+            .arg(CONVERSATIONS.to_string())
+            .args(at.iter().map(ToString::to_string))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut said = String::new();
+        std::io::BufRead::read_line(
+            &mut std::io::BufReader::new(holder.stdout.take().unwrap()),
+            &mut said,
+        )
+        .unwrap();
+        while bounds.conversations.all() < usize::from(machines) * CONVERSATIONS
+            && began.elapsed() < TCP_IDLE
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let after = resident_kib();
+        println!(
+            "figure: {machines} machines with {CONVERSATIONS} idle connections each: {} held after {} ms ({}), resident {} KiB more ({before} KiB before)",
+            bounds.conversations.all(),
+            began.elapsed().as_millis(),
+            said.trim(),
+            after.saturating_sub(before)
+        );
+        drop(holder.stdin.take());
+        holder.wait().unwrap();
+        stop.cancel();
+    }
+
+    /// The resolver's memory with `machines` machines each with its most
+    /// UDP questions waiting on two name servers that never answer, all
+    /// sent at once and measured once the resolver holds every one.
+    async fn questions_held_by(machines: u16) {
+        let (directory, at) = many(machines);
+        let (first, one) = slow_upstream().await;
+        let (second, other) = slow_upstream().await;
+        let before = resident_kib();
+        let (udp, _, stop, _keep, bounds) =
+            served_with_bounds(directory, vec![first, second]).await;
+        let began = tokio::time::Instant::now();
+        let mut askers = Vec::new();
+        for from in &at {
+            let asker = UdpSocket::bind(SocketAddr::from((*from, 0))).await.unwrap();
+            for n in 0..FORWARDED {
+                let mut asked = question(&format!("slow{n}.example."), RecordType::A);
+                asked[..2].copy_from_slice(&u16::try_from(n).unwrap().to_be_bytes());
+                asker.send_to(&asked, udp).await.unwrap();
+            }
+            askers.push(asker);
+        }
+        while bounds.forwarded.all() < usize::from(machines) * FORWARDED
+            && began.elapsed() < UPSTREAM
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let after = resident_kib();
+        println!(
+            "figure: {machines} machines with {FORWARDED} questions waiting each: {} held after {} ms, resident {} KiB more ({before} KiB before)",
+            bounds.forwarded.all(),
+            began.elapsed().as_millis(),
+            after.saturating_sub(before)
+        );
+        stop.cancel();
+        one.abort();
+        other.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "a measure, run by hand: cargo test -p virtax-worker --bin virtax-worker dns::tests::what_ -- --ignored --nocapture"]
+    async fn what_the_resolver_holds_at_its_bounds() {
+        connections_held_by(60).await;
+        questions_held_by(1000).await;
+    }
+
+    /// A machine that asks over TCP and never reads its answers: once they
+    /// fill what the kernels hold, the resolver's answer cannot be written,
+    /// and the connection is closed within TCP_IDLE, its place given back.
+    #[tokio::test]
+    async fn a_connection_that_asks_and_never_reads_is_closed_within_a_short_while() {
+        let machines = (2..=60)
+            .map(|last| {
+                machine(
+                    &format!("mch_{last}"),
+                    model::Phase::Running,
+                    "net_a",
+                    &format!("127.0.2.{last}"),
+                    &["many"],
+                )
+            })
+            .collect::<Vec<_>>();
+        let directory = Directory::new(
+            &crate::machines_held::with(cluster::State::default(), machines),
+            "worker-0",
+        );
+        let (_, tcp, stop, _keep, bounds) = served_with_bounds(directory, Vec::new()).await;
+        let asker = Asker::Machine(Arc::from("mch_2"));
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        socket
+            .bind(SocketAddr::from((Ipv4Addr::new(127, 0, 2, 2), 0)))
+            .unwrap();
+        let (_unread, mut asking) = socket.connect(tcp).await.unwrap().into_split();
+        let asked = question("many.", RecordType::A);
+        let mut framed = u16::try_from(asked.len()).unwrap().to_be_bytes().to_vec();
+        framed.extend_from_slice(&asked);
+        let writer = tokio::spawn(async move { while asking.write_all(&framed).await.is_ok() {} });
+        for _ in 0..100 {
+            if bounds.conversations.of(&asker) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(bounds.conversations.of(&asker), 1);
+        let began = tokio::time::Instant::now();
+        while bounds.conversations.of(&asker) == 1 && began.elapsed() < TCP_IDLE * 5 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            bounds.conversations.of(&asker),
+            0,
+            "the place is given back once the answer cannot be written for TCP_IDLE"
+        );
+        tokio::time::timeout(Duration::from_secs(5), writer)
+            .await
+            .expect("the asker's writes fail once the connection is closed")
+            .unwrap();
         stop.cancel();
     }
 }

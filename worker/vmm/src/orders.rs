@@ -742,7 +742,11 @@ impl Shared {
                     bytes = saved.0.len(),
                     "the machine's state is read"
                 );
-                start(setup, Beginning::Carry(&state))?
+                let carried =
+                    crate::vm::Differing::of(&held.machine, &state).carried(&held.machine);
+                let vm = start(setup, Beginning::Carry(&state))?;
+                held.machine = carried;
+                vm
             }
         };
         self.install(held, vm, ended);

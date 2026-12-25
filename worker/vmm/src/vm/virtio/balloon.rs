@@ -13,6 +13,11 @@ use super::{Activation, Active, Backend, Ending, Position, Positions, RING_EVENT
 
 const QUEUE_SIZE: u16 = 128;
 const REPORTING: u64 = 1 << 5;
+/// Never offered: with it, a guest that poisons or zeroes the pages it frees
+/// trusts a page it reported to read back as it left it, and a page given
+/// back over a frozen layer reads as that layer has it.
+#[cfg(test)]
+const PAGE_POISON: u64 = 1 << 4;
 const INFLATE: usize = 0;
 const DEFLATE: usize = 1;
 const REPORT: usize = 2;
@@ -296,4 +301,21 @@ fn give_back(memory: &GuestMemoryMmap, giver: &Giver, at: GuestAddress, length: 
         at = GuestAddress(at.0 + length);
     }
     given
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The balloon offers free page reporting and never page poisoning: a
+    /// guest that would trust a reported page's bytes then turns reporting
+    /// off itself, since the host module gives a page back as the layers
+    /// below have it, not as the guest left it.
+    #[test]
+    fn the_balloon_reports_free_pages_and_never_offers_page_poisoning() {
+        let file = Arc::new(tempfile::tempfile().unwrap());
+        let balloon = Balloon::new(Arc::default(), Arc::new(Giver::Punch(file)));
+        assert_ne!(balloon.features() & REPORTING, 0);
+        assert_eq!(balloon.features() & PAGE_POISON, 0);
+    }
 }
