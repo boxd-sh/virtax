@@ -101,3 +101,45 @@ fn what_refers_to_a_secret_is_every_machine_certificate_and_credential_that_name
     );
     assert!(used_by(&state, &secret("nothing")).is_empty());
 }
+
+#[test]
+fn a_point_that_names_a_secret_is_listed_and_holds_it_as_a_machine_does() {
+    use virtax_machine::proto::{Point, SecretInUse, StoreInUse};
+    let mut state = virtax_cluster::state::State::default();
+    let Ok(_) = state.put::<virtax_cluster::state::Stores>(virtax_cluster::proto::KeptStore {
+        store: Some(virtax_machine::proto::SecretStore {
+            id: String::from("sto_1"),
+            secrets: vec![String::from("token")],
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let Ok(_) = state.put::<virtax_cluster::state::Points>(Point {
+        id: String::from("pnt_1"),
+        inside: Some(Inside {
+            environment: Some(Environment {
+                files: vec![SecretFile {
+                    path: String::from("/run/secrets/token"),
+                    secret: Some(secret("token")),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        ready: true,
+        ..Default::default()
+    });
+    assert_eq!(used_by(&state, &secret("token")), [String::from("pnt_1")]);
+    let refused = super::refused_here(virtax_cluster::apply::secret_removal_refused(
+        &state,
+        &secret("token"),
+    ))
+    .expect_err("refused");
+    assert!(crate::failure::detail_of::<SecretInUse>(&refused).is_some());
+    let refused = super::refused_here(virtax_cluster::apply::store_removal_refused(
+        &state, "sto_1",
+    ))
+    .expect_err("refused");
+    assert!(crate::failure::detail_of::<StoreInUse>(&refused).is_some());
+}

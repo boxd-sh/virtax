@@ -24,13 +24,6 @@ void virtax_hold_write(void)
 		msleep(1);
 }
 
-#else
-
-/* Built without the tests' hooks (VIRTAX_MODULE_TEST_HOOKS): no write() is held. */
-void virtax_hold_write(void)
-{
-}
-
 #endif
 
 static long virtax_control_unlocked_ioctl(struct file *file, unsigned int command, unsigned long argument)

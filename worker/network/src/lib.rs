@@ -16,7 +16,7 @@ mod system;
 mod tests;
 
 pub use edge::edge_programs;
-pub use entries::egress_entries;
+pub use entries::{egress_entries, lets_reach};
 pub use error::Error;
 pub use model::{
     Action, Block, CardName, ConnectedRoute, Connections, Edge, Egress, Endpoint, Flow, HostKind,
