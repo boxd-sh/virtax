@@ -9,7 +9,7 @@ publish.workspace = true
 [dependencies]
 getrandom = { workspace = true, optional = true }
 http = { workspace = true, optional = true }
-http-body = { workspace = true, optional = true }
+http-body.workspace = true
 hyper-util.workspace = true
 nix = { workspace = true, optional = true }
 opentelemetry = { workspace = true, optional = true }
@@ -45,7 +45,6 @@ config = ["dep:http", "dep:serde", "dep:url"]
 otel-vmm = [
     "dep:getrandom",
     "dep:http",
-    "dep:http-body",
     "dep:opentelemetry",
     "dep:opentelemetry-appender-tracing",
     "dep:opentelemetry-proto",

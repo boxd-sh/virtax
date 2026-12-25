@@ -26,6 +26,19 @@ const dns: Dialer = {
 
 let dialer = dns;
 
+/**
+ * Events followed, as they come, until they end or are cut: a control node that stops fails the streams it still
+ * answers (unavailable), and that is taken as their end, to be followed again; a failure of any other kind, or one
+ * after the caller gave up, is thrown.
+ */
+export async function* untilCut<T>(events: AsyncIterable<T>, signal?: AbortSignal): AsyncGenerator<T> {
+  try {
+    yield* events;
+  } catch (error) {
+    if (!(error instanceof VirtaxError) || error.failure.class !== "unavailable" || signal?.aborted) throw error;
+  }
+}
+
 export function dialWith(next: Dialer | undefined): void {
   dialer = next ?? dns;
 }

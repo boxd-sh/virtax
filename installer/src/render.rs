@@ -99,6 +99,7 @@ pub fn render_all(spec: &ClusterSpec, state: &ClusterState) -> Result<RenderedCl
     for node in &spec.ingress {
         let ingress_toml = render_node_toml(&common, own_for_ingress(node)?)?;
         validate_virtax_config(&node.name, &ingress_toml)?;
+        validate_ingress_addresses(&node.name, &ingress_toml)?;
         let ingress_env = render_ingress_env(node);
         ingress.push(RenderedIngress {
             ingress_toml,
@@ -489,6 +490,111 @@ fn render_node_toml(
     doc.insert("common".to_owned(), toml::Value::Table(common.clone()));
     doc.insert("own".to_owned(), toml::Value::Table(own));
     toml::to_string_pretty(&toml::Value::Table(doc)).context("failed to serialize node TOML")
+}
+
+/// An ingress node's configuration read back as the ingress reads it: each of
+/// its addresses is a block that lies within a block of one of the cluster's
+/// ranges, which the ingress node gives out, or it refuses to start.
+fn validate_ingress_addresses(node: &str, text: &str) -> Result<()> {
+    let parsed: Configuration = toml::from_str(text).with_context(|| {
+        format!("rendered configuration for node '{node}' is not valid for Virtax")
+    })?;
+    let ranges: Vec<(&str, Vec<Block>)> = parsed
+        .common
+        .ranges
+        .iter()
+        .map(|range| {
+            let blocks = range
+                .blocks
+                .iter()
+                .map(|block| Block::parse(block.as_str()))
+                .collect::<Result<_>>()?;
+            Ok((range.name.as_str(), blocks))
+        })
+        .collect::<Result<_>>()?;
+    for address in &parsed.own.ingress().addresses {
+        let block = Block::parse(address.as_str())?;
+        if ranges
+            .iter()
+            .flat_map(|(_, blocks)| blocks)
+            .any(|range| block.within(range))
+        {
+            continue;
+        }
+        let named = match ranges.is_empty() {
+            true => "the cluster has no [[cluster.ranges]]".to_owned(),
+            false => ranges
+                .iter()
+                .map(|(name, blocks)| {
+                    let blocks: Vec<String> = blocks.iter().map(ToString::to_string).collect();
+                    format!("{name}: {}", blocks.join(", "))
+                })
+                .collect::<Vec<_>>()
+                .join("; "),
+        };
+        anyhow::bail!(
+            "ingress '{node}' answers at {block}, which lies in none of the cluster's ranges ({named}): each address of an ingress node is one the cluster gives out from a range, so it must lie within a block of one of [[cluster.ranges]], and the ingress refuses to start otherwise"
+        );
+    }
+    Ok(())
+}
+
+/// An address block as an ingress node reads one: an address alone, or an
+/// address with its prefix, the address the block's first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Block {
+    network: std::net::IpAddr,
+    prefix: u8,
+}
+
+impl Block {
+    fn parse(text: &str) -> Result<Self> {
+        let wrong = || anyhow::anyhow!("{text:?} is not an address block");
+        let (address, prefix) = match text.split_once('/') {
+            Some((address, prefix)) => (address, Some(prefix)),
+            None => (text, None),
+        };
+        let network: std::net::IpAddr = address.parse().map_err(|_| wrong())?;
+        let most = if network.is_ipv4() { 32 } else { 128 };
+        let prefix = match prefix {
+            Some(prefix) => prefix.parse::<u8>().map_err(|_| wrong())?,
+            None => most,
+        };
+        let block = Self { network, prefix };
+        match prefix <= most && block.masked(network) == network {
+            true => Ok(block),
+            false => Err(wrong()),
+        }
+    }
+
+    fn masked(&self, address: std::net::IpAddr) -> std::net::IpAddr {
+        match address {
+            std::net::IpAddr::V4(address) => {
+                let mask = u32::MAX
+                    .checked_shl(32 - u32::from(self.prefix))
+                    .unwrap_or(0);
+                std::net::IpAddr::V4((u32::from(address) & mask).into())
+            }
+            std::net::IpAddr::V6(address) => {
+                let mask = u128::MAX
+                    .checked_shl(128 - u32::from(self.prefix))
+                    .unwrap_or(0);
+                std::net::IpAddr::V6((u128::from(address) & mask).into())
+            }
+        }
+    }
+
+    fn within(&self, other: &Block) -> bool {
+        self.network.is_ipv4() == other.network.is_ipv4()
+            && other.prefix <= self.prefix
+            && other.masked(self.network) == other.network
+    }
+}
+
+impl std::fmt::Display for Block {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}/{}", self.network, self.prefix)
+    }
 }
 
 fn validate_virtax_config(node: &str, text: &str) -> Result<()> {

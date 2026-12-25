@@ -2540,10 +2540,12 @@ impl Engine {
             return Ok(layer);
         }
         self.refuse_while_held(volume, name)?;
-        // The links to it, which an opening here forgets, are readable before
-        // anything of it is opened: one that cannot be read fails the open,
-        // with nothing changed, to be read again at the next.
-        self.shared.followers.followed_by(name)?;
+        // Opened live here, the layer is written again from now: a layer a
+        // freeze of an older life of it made follows nothing any more.
+        // Forgotten before anything of it is opened, the layer to open live
+        // being decided by now: a link that cannot be read fails the open
+        // with nothing opened, to be read again at the next.
+        self.shared.followers.forget(name)?;
         let identity = self.shared.identity.get();
         if identity.is_some_and(|identity| identity.is_behind(name)) {
             return Err(EngineError::Behind {
@@ -2656,9 +2658,6 @@ impl Engine {
             }
             false => self.give_back_strays(name, &found),
         }
-        // Opened live here, the layer is written again from now: a layer a
-        // freeze of an older life of it made follows nothing any more.
-        self.shared.followers.forget(name)?;
         self.remember(&layer);
         self.start_pushing(&layer);
         Ok(layer)

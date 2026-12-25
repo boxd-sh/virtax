@@ -530,12 +530,13 @@ fn keep_link(dir: &Path, state: &LayerState) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// Whether a failed read of a file in a layer's dir says only that it is
-/// not there: none, or an entry of the root that is not a dir.
+/// Whether a failed read of a file in a layer's dir says only that it
+/// holds no link: it is not there, the root's entry is not a dir, or its
+/// bytes are not text (a link torn inside a name).
 fn absent(error: &io::Error) -> bool {
     matches!(
         error.kind(),
-        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory | io::ErrorKind::InvalidData
     )
 }
 

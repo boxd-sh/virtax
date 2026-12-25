@@ -4830,7 +4830,8 @@ pub fn follows(followers: &Followers, next: &Layer, frozen: &LayerName) {
 }
 
 /// The link the layer whose dir is `dir` has: the layer followed, and the
-/// one that follows it. None when it has none; a failure to read it
+/// one that follows it. None when it has none, or one torn (bytes that are
+/// not text among them: a write cut inside a name); a failure to read it
 /// otherwise is said as such.
 fn link_at(dir: &Path) -> std::io::Result<Option<(LayerName, LayerName)>> {
     Ok(super::store::link_of(dir)?
