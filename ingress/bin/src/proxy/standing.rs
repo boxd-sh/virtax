@@ -38,6 +38,10 @@ impl Current {
     pub fn host(&self) -> &Host {
         &self.view.hosts[self.at]
     }
+
+    pub fn view(&self) -> &View {
+        &self.view
+    }
 }
 
 /// The view a connection last looked its host up in, and what it found: a
