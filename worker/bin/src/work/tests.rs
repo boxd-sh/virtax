@@ -54,6 +54,22 @@ static LASTS: Mutex<Vec<(String, u32, u32)>> = Mutex::new(Vec::new());
 /// and how many runs the chunk carried.
 static CHUNKS: Mutex<Vec<(String, usize)>> = Mutex::new(Vec::new());
 
+/// Every round a fake worker-1 was sent, by every test, empty or not: the
+/// machine and the round.
+static ROUNDS: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
+
+/// How many rounds a fake worker-1 was sent of `machine`.
+fn rounds_of(machine: &str) -> usize {
+    ROUNDS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(of, _)| of == machine)
+        .map(|(_, round)| *round)
+        .collect::<BTreeSet<u32>>()
+        .len()
+}
+
 /// Taps the stand-in vmms refuse to hold.
 static HOLD_REFUSED: std::sync::LazyLock<Mutex<BTreeSet<String>>> =
     std::sync::LazyLock::new(Mutex::default);
@@ -203,6 +219,7 @@ impl crate::proto::workers_server::Workers for TakesPages {
                 machine.clone_from(&chunk.machine);
                 round = chunk.round;
                 AGAINS.lock().unwrap().push((machine.clone(), chunk.again));
+                ROUNDS.lock().unwrap().push((machine.clone(), round));
                 if (machine.contains("stalls-once") && chunk.again == 0)
                     || (machine.contains("stalls-twice") && chunk.again < 2)
                 {
@@ -517,6 +534,8 @@ struct Module {
     at_freeze: Vec<(u64, u64)>,
     /// Runs written just before each ask, the first entry for the first ask.
     asks: std::collections::VecDeque<Vec<(u64, u64)>>,
+    /// Runs written before the guard's ask and before every ask after it.
+    from_guard: Option<FromGuard>,
     /// A run written while a round reads the machine's memory: the first read
     /// writes it, once.
     during_read: Vec<(u64, u64)>,
@@ -536,6 +555,44 @@ struct Module {
     /// copy to the caller fails: the marks it took are lost.
     failing_ask: Option<usize>,
     asked: usize,
+}
+
+/// Runs a machine writes from the guard of its move's rounds on. The guard's
+/// is the first ask after one with no round sent between them: every other
+/// ask before it follows a round, and a round the switch waits for (when its
+/// disks or volumes are not ready yet) is a round like any.
+struct FromGuard {
+    machine: String,
+    runs: Vec<(u64, u64)>,
+    /// How many rounds were sent at the last ask, none before the first.
+    rounds_then: Option<usize>,
+    /// How many rounds were sent at each ask from the guard's on.
+    asked: Vec<usize>,
+}
+
+impl FromGuard {
+    fn new(machine: &str, runs: Vec<(u64, u64)>) -> Self {
+        Self {
+            machine: machine.to_owned(),
+            runs,
+            rounds_then: None,
+            asked: Vec::new(),
+        }
+    }
+
+    /// What is written before this ask.
+    fn ask(&mut self) -> Vec<(u64, u64)> {
+        let rounds = rounds_of(&self.machine);
+        let at_guard = self.rounds_then == Some(rounds);
+        self.rounds_then = Some(rounds);
+        match at_guard || !self.asked.is_empty() {
+            true => {
+                self.asked.push(rounds);
+                self.runs.clone()
+            }
+            false => Vec::new(),
+        }
+    }
 }
 
 /// How a fake host module answers what its regions are.
@@ -836,7 +893,10 @@ impl Memory for FakeMemory {
         let mut module = self.0.lock().unwrap();
         let ask = module.asked;
         module.asked += 1;
-        let written = module.asks.pop_front().unwrap_or_default();
+        let mut written = module.asks.pop_front().unwrap_or_default();
+        if let Some(from_guard) = module.from_guard.as_mut() {
+            written.extend(from_guard.ask());
+        }
         module.pending.extend(written);
         if module.failing_ask == Some(ask) {
             module.pending.clear();
