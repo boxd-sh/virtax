@@ -715,7 +715,9 @@ fn write_file_whole(
             nix::unistd::UnlinkatFlags::NoRemoveDir,
         );
     };
-    gone();
+    // Every staged copy of this file goes first, this init's and any an
+    // earlier one left when a stop came before its rename was kept.
+    crate::told::clear_staged(&directory, name)?;
     let written = (|| {
         let mut handle = std::fs::File::from(nix::fcntl::openat(
             &directory,

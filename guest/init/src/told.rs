@@ -155,6 +155,9 @@ fn remove(
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
+    // A staged copy a stop left beside it (its rename never kept) goes with
+    // it, whether or not the file itself is there.
+    clear_staged(&directory, name)?;
     let found = match nix::sys::stat::fstatat(&directory, name, AtFlags::AT_SYMLINK_NOFOLLOW) {
         Ok(found) => found,
         Err(Errno::ENOENT) => return Ok(()),
@@ -188,6 +191,63 @@ fn read_at(directory: &OwnedFd, name: &[u8]) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     opened.read_to_end(&mut bytes)?;
     Ok(bytes)
+}
+
+/// Whether `entry` is a name init stages `name` under: `.<name>.virtax-<n>`,
+/// for the process number `n` of the init that wrote it.
+fn staged_for(entry: &[u8], name: &[u8]) -> bool {
+    let Some(rest) = entry
+        .strip_prefix(b".")
+        .and_then(|rest| rest.strip_prefix(name))
+    else {
+        return false;
+    };
+    rest.strip_prefix(b".virtax-")
+        .is_some_and(|number| !number.is_empty() && number.iter().all(u8::is_ascii_digit))
+}
+
+/// Removes every staged copy of `name` in `directory`, by init's own pattern
+/// (a copy a stop left when its rename was never kept, holding what was
+/// written): only regular files, nothing else of that name.
+pub fn clear_staged(directory: &OwnedFd, name: &[u8]) -> io::Result<()> {
+    let listed = nix::fcntl::openat(
+        directory,
+        ".",
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )?;
+    let mut entries = nix::dir::Dir::from_fd(listed)?;
+    let staged: Vec<Vec<u8>> = entries
+        .iter()
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_bytes().to_vec())
+        .filter(|entry| staged_for(entry, name))
+        .collect();
+    let mut cleared = false;
+    for entry in &staged {
+        let regular =
+            nix::sys::stat::fstatat(directory, entry.as_slice(), AtFlags::AT_SYMLINK_NOFOLLOW)
+                .is_ok_and(|found| {
+                    SFlag::from_bits_truncate(found.st_mode & SFlag::S_IFMT.bits())
+                        == SFlag::S_IFREG
+                });
+        if !regular {
+            continue;
+        }
+        match nix::unistd::unlinkat(
+            directory,
+            entry.as_slice(),
+            nix::unistd::UnlinkatFlags::NoRemoveDir,
+        ) {
+            Ok(()) => cleared = true,
+            Err(Errno::ENOENT) => {}
+            Err(errno) => return Err(errno.into()),
+        }
+    }
+    if cleared {
+        synced(directory)?;
+    }
+    Ok(())
 }
 
 /// Makes what was renamed or removed in `directory` last: a stop that comes

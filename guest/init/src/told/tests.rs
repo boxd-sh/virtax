@@ -148,3 +148,122 @@ fn a_program_that_holds_a_removed_file_open_reads_what_it_opened() {
     held.read_to_end(&mut read).unwrap();
     assert_eq!(read, b"VAL_1");
 }
+
+fn names(directory: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// A staged copy a stop left beside a file init writes (`.<name>.virtax-<n>`,
+/// holding what was written) goes at the telling; a name only like it, or
+/// one beside another file, is left.
+#[test]
+fn every_staged_copy_beside_a_file_init_writes_goes() {
+    let root = tempfile::tempdir().unwrap();
+    let etc = at(root.path(), "/etc");
+    std::fs::create_dir_all(&etc).unwrap();
+    for left in [
+        ".k1.virtax-1",
+        ".k1.virtax-4711",
+        ".k1.virtax-x",
+        ".k1.virtax-",
+        ".k2.virtax-1",
+    ] {
+        std::fs::write(etc.join(left), b"VAL_0").unwrap();
+    }
+    std::fs::create_dir(etc.join(".k1.virtax-9")).unwrap();
+    tell(root.path(), &[file("/etc/k1", b"VAL_1")], &[]).unwrap();
+    assert_eq!(
+        names(&etc),
+        [
+            ".k1.virtax-",
+            ".k1.virtax-9",
+            ".k1.virtax-x",
+            ".k2.virtax-1",
+            "k1"
+        ]
+    );
+}
+
+/// A file on record that is no longer told goes with its staged copies,
+/// also when only the staged copy is there (a stop that came before the
+/// rename was kept); beside a path init neither writes nor has on record a
+/// staged copy is left: it cannot be told from a person's file.
+#[test]
+fn a_file_let_go_takes_its_staged_copies_with_it_and_another_path_keeps_its_own() {
+    let root = tempfile::tempdir().unwrap();
+    tell(
+        root.path(),
+        &[file("/etc/k1_disk", b"VAL_1"), file("/etc/k2", b"VAL_2")],
+        &[],
+    )
+    .unwrap();
+    let etc = at(root.path(), "/etc");
+    // As a forced stop leaves it: the rename lost, the copy under its staged name.
+    std::fs::rename(etc.join("k1_disk"), etc.join(".k1_disk.virtax-1")).unwrap();
+    std::fs::write(etc.join(".k2.virtax-1"), b"VAL_2").unwrap();
+    std::fs::write(etc.join(".theirs.virtax-1"), b"a person's").unwrap();
+    tell(root.path(), &[], &[]).unwrap();
+    assert_eq!(names(&etc), [".theirs.virtax-1"]);
+}
+
+/// The rename that puts a file in place is kept: a file system shut down at
+/// once after it is written, as a forced stop does, with nothing of its
+/// journal flushed, has the file under its own name when it is mounted
+/// again, and no staged copy.
+#[test]
+#[ignore = "needs root: ./check runs it with sudo"]
+fn as_root_a_file_told_is_there_under_its_name_after_a_stop_at_once() {
+    use std::process::Command;
+    assert_eq!(
+        std::os::unix::fs::MetadataExt::uid(&std::fs::metadata("/proc/self").unwrap()),
+        0,
+        "the test mounts a file system, so it runs as root"
+    );
+    let place = tempfile::tempdir().unwrap();
+    let image = place.path().join("disk.img");
+    let mounted = place.path().join("root");
+    std::fs::create_dir(&mounted).unwrap();
+    std::fs::File::create(&image)
+        .unwrap()
+        .set_len(64 << 20)
+        .unwrap();
+    let run = |command: &mut Command| {
+        let done = command.status().unwrap();
+        assert!(done.success(), "{command:?}: {done}");
+    };
+    run(Command::new("mkfs.ext4").args(["-q", "-F"]).arg(&image));
+    let attached = Command::new("losetup")
+        .args(["--find", "--show"])
+        .arg(&image)
+        .output()
+        .unwrap();
+    assert!(attached.status.success(), "{attached:?}");
+    let device = String::from_utf8(attached.stdout)
+        .unwrap()
+        .trim()
+        .to_owned();
+    let mount = || run(Command::new("mount").arg(&device).arg(&mounted));
+    mount();
+    // The file alone, as the last of a telling is: nothing synced after it
+    // carries its rename along.
+    crate::machine::write_file(&mounted, &file("/etc/k1_disk", b"VAL_1")).unwrap();
+    // A shutdown with no flush of the journal: what was not made to last is lost.
+    run(Command::new("xfs_io")
+        .args(["-x", "-c", "shutdown"])
+        .arg(&mounted));
+    run(Command::new("umount").arg(&mounted));
+    mount();
+    let etc = names(&mounted.join("etc"));
+    run(Command::new("umount").arg(&mounted));
+    run(Command::new("losetup").arg("--detach").arg(&device));
+    assert_eq!(
+        etc,
+        ["k1_disk"],
+        "the file is there under its own name, nothing staged"
+    );
+}
