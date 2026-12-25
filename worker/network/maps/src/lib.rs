@@ -246,6 +246,21 @@ pub struct FlowKey {
     pub _pad: [u8; 3],
 }
 
+impl FlowKey {
+    /// The same flow as its caller, when it is a machine too, keeps it.
+    #[must_use]
+    pub const fn of_the_caller(&self) -> Self {
+        Self {
+            machine: self.caller,
+            caller: self.machine,
+            machine_port: self.caller_port,
+            caller_port: self.machine_port,
+            protocol: self.protocol,
+            _pad: [0; 3],
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Through {
@@ -399,6 +414,8 @@ pub mod names {
     /// is for.
     pub const NAMES_SCOPES: &str = "VIRTAX_NSCOPE";
     pub const FLOWS: &str = "VIRTAX_FLOWS";
+    /// The flows a direct opening took off the ingress node's way.
+    pub const DIRECTLY: &str = "VIRTAX_DIRECTLY";
     pub const PUBLIC: &str = "VIRTAX_PUBLIC";
     pub const ENTERED: &str = "VIRTAX_ENTERED";
     pub const OPENED: &str = "VIRTAX_OPENED";
@@ -438,6 +455,7 @@ pub mod most {
     pub const SERVICES: u32 = 256;
     pub const PORTS: u32 = 65_536;
     pub const FLOWS: u32 = 262_144;
+    pub const DIRECTLY: u32 = 16_384;
     pub const LEFT: u32 = 65_536;
     pub const BY_NODES: u32 = 1_048_576;
     pub const WIDE: u32 = 1_024;

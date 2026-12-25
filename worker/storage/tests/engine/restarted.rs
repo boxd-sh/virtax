@@ -4,6 +4,7 @@
 //! written up to then, and no layer the record names is left unmade.
 
 use super::*;
+use virtax_storage::engine::DropFor;
 
 const SIZE: u64 = 16 * MIB;
 
@@ -847,4 +848,177 @@ fn a_disk_whose_link_was_left_empty_opens_with_every_flushed_write() {
     model.check(&disk);
     drop(disk);
     let _ = elsewhere.stop();
+}
+
+/// A write flushed on worker-0 while the pool does not answer; the record
+/// then has the disk open nowhere (an unplug, or its machine removed), and
+/// worker-0 lets it go for `dropping`, its storage server started again in
+/// between with `restarted`. The pool answers again before the let-go.
+/// Every flushed write reads back on worker-1.
+fn a_disk_open_nowhere_let_go(restarted: bool, dropping: DropFor) {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let gated = Arc::new(WritesHeld::new(place.base()));
+    let mut server = place.worker_on("worker-0", Arc::clone(&gated) as Arc<dyn PoolIo>);
+    let disk = server.warm(&volume).expect("warm");
+    let mut model = Model::new(SIZE);
+    scribble(&mut model, &disk, 91, 20);
+    disk.flush().expect("a flush: the writes are answered");
+    drop(disk);
+    if restarted {
+        let _ = server.stop_within(Duration::ZERO);
+        gated.fail();
+        assert!(server.stop(), "the halted server's threads have ended");
+        drop(server);
+        server = place.worker("worker-0");
+    } else {
+        gated.let_go();
+    }
+    place.record.put("v", SIZE, &[], Some("v-0"), None);
+    let before = place.record.told().len();
+    server
+        .drop_volume_for(&volume, dropping)
+        .expect("the disk is let go");
+    let mut layers = vec!["v-0".to_owned()];
+    for told in &place.record.told()[before..] {
+        if let Told::Frozen { live, .. } = told {
+            layers.push(live.as_str().to_owned());
+        }
+    }
+    let _ = server.stop();
+    drop(server);
+    let (live, frozen) = layers.split_last().expect("a live layer");
+    let frozen: Vec<&str> = frozen.iter().map(String::as_str).collect();
+    place
+        .record
+        .put("v", SIZE, &frozen, Some(live), Some("worker-1"));
+    let elsewhere = place.worker("worker-1");
+    let disk = elsewhere
+        .warm(&volume)
+        .expect("the disk opens on another worker");
+    model.check(&disk);
+    drop(disk);
+    let _ = elsewhere.stop();
+}
+
+#[test]
+fn an_unplugged_disk_let_go_by_the_storage_server_that_wrote_it_reads_back_elsewhere() {
+    a_disk_open_nowhere_let_go(false, DropFor::Stop);
+}
+
+/// The live layer written last by another worker, which took the disk
+/// over, and the disk then open nowhere: this worker lets it go without
+/// opening it, and tells no freeze of a layer that is not its own.
+#[test]
+fn a_disk_open_nowhere_whose_live_layer_another_worker_wrote_last_is_let_go_unopened() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let first = place.worker("worker-0");
+    let disk = first.warm(&volume).expect("warm");
+    let mut model = Model::new(SIZE);
+    scribble(&mut model, &disk, 95, 30);
+    disk.flush().expect("a flush");
+    drop(disk);
+    settle(&first);
+    away(&first, Away::Killed);
+    drop(first);
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-1"));
+    let other = place.worker("worker-1");
+    let disk = other.warm(&volume).expect("taken over on worker-1");
+    scribble(&mut model, &disk, 96, 30);
+    disk.flush().expect("a flush");
+    drop(disk);
+    settle(&other);
+    away(&other, Away::Killed);
+    drop(other);
+    place.record.put("v", SIZE, &[], Some("v-0"), None);
+    let before = place.record.told().len();
+    let again = place.worker("worker-0");
+    again.drop_volume(&volume).expect("the disk is let go");
+    assert!(
+        !place.record.told()[before..]
+            .iter()
+            .any(|told| matches!(told, Told::Frozen { .. })),
+        "no freeze is told of a layer another worker wrote last"
+    );
+    let _ = again.stop();
+}
+
+/// This worker froze its disk's live layer into another the cluster never
+/// heard of, and went away before the layer was whole; another worker took
+/// the layer over and wrote it, and the disk is then open nowhere. Back
+/// here, nothing of the layer the freeze made is told frozen over the one
+/// another worker wrote last.
+#[test]
+fn a_layer_another_worker_took_over_is_never_told_frozen_under_this_workers_follower() {
+    for open in [None, Some("worker-0")] {
+        taken_over_then(&[open]);
+    }
+    taken_over_then(&[None, Some("worker-0")]);
+}
+
+fn taken_over_then(opens: &[Option<&str>]) {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let deaf = Arc::new(AtomicBool::new(false));
+    let gated = Arc::new(WritesHeld::new(place.base()));
+    let first = deaf_server(&place, Arc::clone(&gated) as Arc<dyn PoolIo>, &deaf);
+    let disk = first.warm(&volume).expect("warm");
+    let mut lost = Model::new(SIZE);
+    scribble(&mut lost, &disk, 97, 4);
+    deaf.store(true, Ordering::SeqCst);
+    first
+        .freeze(&volume, LayerName::from("v-1"))
+        .expect("a freeze the cluster does not hear of");
+    // Flushed into v-1, never pushed: lost when worker-1 takes v-0 over, as
+    // a take-over loses what was not pushed.
+    scribble(&mut lost, &disk, 98, 4);
+    drop(disk);
+    let _ = first.stop_within(Duration::ZERO);
+    gated.fail();
+    assert!(first.stop(), "the halted engine's threads have ended");
+    drop(first);
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-1"));
+    let other = place.worker("worker-1");
+    let disk = other.warm(&volume).expect("taken over on worker-1");
+    // What worker-1 has of the disk, and its writes: the newest answered.
+    let mut model = Model::new(SIZE);
+    disk.read(0, &mut model.bytes).expect("what worker-1 has");
+    scribble(&mut model, &disk, 99, 30);
+    disk.flush().expect("a flush");
+    drop(disk);
+    settle(&other);
+    away(&other, Away::Killed);
+    drop(other);
+    for open in opens.iter().copied() {
+        place.record.put("v", SIZE, &[], Some("v-0"), open);
+        let before = place.record.told().len();
+        let again = place.worker("worker-0");
+        // Refused in words, or read as worker-1 wrote it: never older
+        // over newer.
+        if let Ok(disk) = again.warm(&volume) {
+            model.check(&disk);
+        }
+        assert!(
+            !place.record.told()[before..].iter().any(|told| matches!(
+                told,
+                Told::Frozen { live, .. } if live.as_str() == "v-1"
+            )),
+            "open {open:?}: the layer this worker's freeze made is not told frozen over one another worker wrote last"
+        );
+        let _ = again.stop();
+    }
 }

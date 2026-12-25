@@ -197,6 +197,9 @@ pub struct Layer {
     /// away: a refused freeze's record, written late by a slow disk, is taken
     /// away once written, and never after a later freeze wrote its own.
     recording: Mutex<()>,
+    /// The last freeze refused (see `freeze_begun`), 0 for none: its record,
+    /// however late its write begins, is never written.
+    freeze_refused: std::sync::atomic::AtomicU64,
     /// How many freezes of the layer were begun: a refused one's record is
     /// taken away only while no later one was begun.
     freezes: std::sync::atomic::AtomicU64,
@@ -739,6 +742,7 @@ impl Layer {
             short_of_frozen: std::sync::atomic::AtomicBool::new(false),
             follows_unsafe: std::sync::atomic::AtomicBool::new(false),
             recording: Mutex::new(()),
+            freeze_refused: std::sync::atomic::AtomicU64::new(0),
             freezes: std::sync::atomic::AtomicU64::new(0),
             pushes: std::sync::atomic::AtomicUsize::new(0),
             short: std::sync::atomic::AtomicBool::new(false),
@@ -4798,6 +4802,30 @@ pub fn followed_by(root: &Path, frozen: &LayerName) -> Vec<LayerName> {
     followers
 }
 
+/// Takes away every record under `root` that a layer follows `live`,
+/// which is opened live and written again: a layer a freeze made of an
+/// older life of it is never gone on in.
+pub fn forget_followers(root: &Path, live: &LayerName) {
+    let Ok(dirs) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in dirs.filter_map(Result::ok) {
+        let path = entry.path().join(FOLLOWS);
+        let Some(record) = fs::read_to_string(&path).ok() else {
+            continue;
+        };
+        let mut lines = record.lines();
+        if lines.next() != Some(live.as_str()) {
+            continue;
+        }
+        let follower = lines.next().unwrap_or("");
+        tracing::warn!(layer = %live, follower, "a layer this worker froze, and the cluster did not hear of, is written again here: the layer the freeze made is left on this worker's disk, never told and never served; what was written to it was lost when another worker went on with the layer");
+        if let Err(error) = fs::remove_file(&path) {
+            tracing::error!(layer = %live, follower, %error, "the record that a layer follows one opened live again was not taken away");
+        }
+    }
+}
+
 impl Layer {
     /// Makes this layer's record of the layer it follows safe, if a freeze
     /// wrote one not made safe yet.
@@ -4827,12 +4855,27 @@ fn made_safe(layer: &Layer, end: u64) -> Result<(), EngineError> {
     record_safely(layer, SAFE, end)
 }
 
-/// Records, made safe itself, where frozen `layer` ends.
-pub fn frozen_at(layer: &Layer, end: u64) -> Result<(), EngineError> {
+/// Records, made safe itself, where `layer`, frozen by freeze `attempt`,
+/// ends: only while that freeze is the last begun and was not refused, so a
+/// write begun late never leaves the record of a refused freeze, or of an
+/// earlier one over a later one's.
+pub fn frozen_at(layer: &Layer, end: u64, attempt: u64) -> Result<(), EngineError> {
+    crate::durable::start_waits(&layer.store.dir().join(FROZEN));
     let _recording = layer
         .recording
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if layer.freezes.load(std::sync::atomic::Ordering::Acquire) != attempt
+        || layer
+            .freeze_refused
+            .load(std::sync::atomic::Ordering::Acquire)
+            == attempt
+    {
+        return Err(EngineError::Invalid(format!(
+            "where layer {} ends is not recorded: its freeze was refused, or another begun since",
+            layer.name
+        )));
+    }
     record_safely(layer, FROZEN, end)
 }
 
@@ -4856,6 +4899,10 @@ pub fn not_frozen(layer: &Layer, refused: u64) {
     if layer.freezes.load(std::sync::atomic::Ordering::Acquire) != refused {
         return;
     }
+    // A record of it not begun yet is never written.
+    layer
+        .freeze_refused
+        .store(refused, std::sync::atomic::Ordering::Release);
     let dir = layer.store.dir();
     match fs::remove_file(dir.join(FROZEN)) {
         Ok(()) => {

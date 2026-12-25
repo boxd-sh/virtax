@@ -989,6 +989,9 @@ enum Did {
     },
     Plugged(String),
     Unplugged(String),
+    /// The machine's state was saved while its vmm held these blocks and
+    /// nets, by name.
+    Saved(Vec<String>),
     /// The machine let the device go late, its unplug answered NotGivenUp.
     LetGoLate(String),
     Resized {
@@ -1631,6 +1634,17 @@ impl Vmm for FakeVmm {
         {
             let mut held = self.0.lock().unwrap();
             held.saves += 1;
+            let devices = held.holding.as_ref().map(|(machine, _)| {
+                machine
+                    .blocks
+                    .iter()
+                    .map(|block| block.name.clone())
+                    .chain(machine.nets.iter().map(|net| net.name.clone()))
+                    .collect::<Vec<_>>()
+            });
+            if let Some(devices) = devices {
+                held.did.push(Did::Saved(devices));
+            }
             if held
                 .holding
                 .as_ref()

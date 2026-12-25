@@ -857,7 +857,14 @@ impl Engine {
         // write since, told frozen again as the record would have it.
         let followed = match (&record.open, &record.chain.live) {
             (Some(on), Some(live)) if *on == self.shared.pools.node && record.left.is_none() => {
-                self.made_by_freezes_here(live, &chain)?
+                let followed = self.made_by_freezes_here(live, &chain)?;
+                // Only of a layer this worker wrote last: one another worker
+                // took over and wrote since is followed by nothing of this
+                // worker's. The pool is read for it only when a link is here.
+                match followed.is_empty() || self.wrote_live_here(&record.chain, &segments)? {
+                    true => followed,
+                    false => Vec::new(),
+                }
             }
             _ => Vec::new(),
         };
@@ -2622,6 +2629,9 @@ impl Engine {
             }
             false => self.give_back_strays(name, &found),
         }
+        // Opened live here, the layer is written again from now: a layer a
+        // freeze of an older life of it made follows nothing any more.
+        super::layer::forget_followers(&self.shared.layers_root, name);
         self.remember(&layer);
         self.start_pushing(&layer);
         Ok(layer)
@@ -2757,6 +2767,32 @@ impl Engine {
             return Ok((found.map.is_empty() && ours).then_some(at));
         }
         Ok(None)
+    }
+
+    /// Whether this worker's disk has `chain`'s live layer as the one that
+    /// wrote it last: a log of its own, and every segment of the log from
+    /// where its own began written by this worker.
+    fn wrote_live_here(
+        &self,
+        chain: &super::cluster::Chain,
+        segments: &[Segment],
+    ) -> Result<bool, EngineError> {
+        let Some(live) = &chain.live else {
+            return Ok(false);
+        };
+        let Some(Some(from)) = LayerStore::own_log_from(&self.shared.layers_root, live.as_str())
+        else {
+            return Ok(false);
+        };
+        let found = self
+            .shared
+            .find_all(&AnyLayer::Disk(live.clone()), segments)?;
+        let here = self.shared.pools.node.as_str();
+        let first = u32::try_from(from / self.shared.segment).unwrap_or(u32::MAX);
+        Ok(found
+            .log_writers
+            .range(first..)
+            .all(|(_, by)| by.as_str() == here))
     }
 
     /// The layers a freeze here made of `live`, each of the one before, in
@@ -3015,7 +3051,7 @@ impl Engine {
         let behind = pushed < end;
         let attempt = super::layer::freeze_begun(&old);
         if let Err(why) = match behind {
-            true => self.make_end_safe(&old, end),
+            true => self.make_end_safe(&old, end, attempt),
             false => Ok(()),
         } {
             // A record a slow disk writes after the refusal is taken away
@@ -3065,7 +3101,9 @@ impl Engine {
                 .spawn(format!("virtax-sync-{}", old.name), move || {
                     // Off the hold: the record still says the copy is this
                     // build's, which the next open holds to `safe`.
-                    if !behind && let Err(error) = super::layer::frozen_at(&syncing, end) {
+                    if !behind
+                        && let Err(error) = super::layer::frozen_at(&syncing, end, attempt)
+                    {
                         tracing::warn!(layer = %syncing.name, %error, "where a frozen layer ends was not recorded on this worker's disk; the pool holds it");
                     }
                     if let Err(error) = syncing.sync() {
@@ -3083,13 +3121,13 @@ impl Engine {
     /// or else in the pool, the push waited for at most FREEZE_PUSH_WAITS.
     /// Why neither was done, if not. The freeze is the machine's hold, so
     /// both waits are bounded: a hung disk refuses the freeze.
-    fn make_end_safe(&self, old: &Arc<Layer>, end: u64) -> Result<(), String> {
+    fn make_end_safe(&self, old: &Arc<Layer>, end: u64, attempt: u64) -> Result<(), String> {
         let (done, recorded) = std::sync::mpsc::channel();
         let recording = Arc::clone(old);
         let spawned = self
             .shared
             .spawn(format!("virtax-end-{}", old.name), move || {
-                let _ = done.send(super::layer::frozen_at(&recording, end));
+                let _ = done.send(super::layer::frozen_at(&recording, end, attempt));
             });
         let why = match spawned {
             false => "its record could not be begun".to_owned(),
