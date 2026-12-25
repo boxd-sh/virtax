@@ -450,3 +450,6 @@ fn from_the_tenth_rules_a_point_failed_before_the_word_leaves_nothing_noted() {
         "a layer taken out later notes nothing on it"
     );
 }
+
+#[cfg(test)]
+mod unnamed_tests;
