@@ -65,6 +65,17 @@ where
     }
 }
 
+/// What is typed, its bytes in pieces of at most a piece.
+fn typed_pieces(typed: Typed) -> std::collections::VecDeque<Typed> {
+    match typed {
+        Typed::Chunk(bytes) => crate::pieces::cut(bytes)
+            .into_iter()
+            .map(Typed::Chunk)
+            .collect(),
+        other => std::collections::VecDeque::from([other]),
+    }
+}
+
 fn last_typed(typed: &Typed) -> bool {
     matches!(typed, Typed::End)
 }
@@ -314,9 +325,11 @@ impl Client {
                 exec: Some(exec.wire()?),
             })),
         };
-        let typed = through(Box::pin(typed), last_typed).map(|typed| api::ExecRequest {
-            request: Some(api::exec_request::Request::Typed(typed.wire())),
-        });
+        let typed = crate::pieces::pieces(through(Box::pin(typed), last_typed), typed_pieces).map(
+            |typed| api::ExecRequest {
+                request: Some(api::exec_request::Request::Typed(typed.wire())),
+            },
+        );
         let written = self
             .services
             .inside
@@ -344,9 +357,11 @@ impl Client {
                 exec: name,
             })),
         };
-        let typed = through(Box::pin(typed), last_typed).map(|typed| api::JoinRequest {
-            request: Some(api::join_request::Request::Typed(typed.wire())),
-        });
+        let typed = crate::pieces::pieces(through(Box::pin(typed), last_typed), typed_pieces).map(
+            |typed| api::JoinRequest {
+                request: Some(api::join_request::Request::Typed(typed.wire())),
+            },
+        );
         let written = self
             .services
             .inside
@@ -380,8 +395,10 @@ impl Client {
                 }),
             })),
         };
-        let sent = sent.map(|bytes| api::TunnelRequest {
-            request: Some(api::tunnel_request::Request::Chunk(api::Chunk { bytes })),
+        let sent = crate::pieces::pieces(Box::pin(sent), crate::pieces::cut).map(|bytes| {
+            api::TunnelRequest {
+                request: Some(api::tunnel_request::Request::Chunk(api::Chunk { bytes })),
+            }
         });
         let back = self
             .services

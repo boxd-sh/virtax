@@ -2039,6 +2039,29 @@ async fn machine(
         |p| (p != b"/tmp/nightly/b.txt").then(|| String::from_utf8_lossy(p).into_owned()),
     )
     .await;
+    // Bytes given in pieces, one larger than a message may be, arrive whole: the SDK cuts them.
+    let big: Vec<u8> = [vec![b'a'; 1 << 20], vec![b'b'; 4 << 20], vec![b'c'; 1 << 20]].concat();
+    let big_pieces = vec![big[..1 << 20].to_vec(), big[1 << 20..5 << 20].to_vec(), big[5 << 20..].to_vec()];
+    step(
+        "Fs::write of 6 MiB given as pieces of 1, 4 and 1 MiB",
+        60,
+        call!(fs => write("/tmp/nightly/big", tokio_stream::iter(big_pieces.clone()), None, None)),
+        |e| (e.size != Bytes::new(6 << 20)).then(|| format!("{}", e.size)),
+    )
+    .await;
+    if let Some(read) = step("Fs::read of those 6 MiB", 60, call!(fs => read("/tmp/nightly/big", None, None)), |_| None).await {
+        let started = Instant::now();
+        let mut read = read;
+        let mut got = Vec::new();
+        while let Ok(Some(Ok(item))) = tokio::time::timeout(Duration::from_secs(20), read.next()).await {
+            match item {
+                virtax::Read::Chunk(chunk) => got.extend(chunk),
+                virtax::Read::End { .. } => break,
+                _ => {}
+            }
+        }
+        check("Fs::read of those 6 MiB, whole", got == big, &format!("{} bytes", got.len()), started);
+    }
     step(
         "Fs::remove",
         60,

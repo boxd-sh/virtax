@@ -1,3 +1,4 @@
+import { pieces } from "../internal/pieces.js";
 import * as grpc from "@grpc/grpc-js";
 import { createPrivateKey, createPublicKey, X509Certificate, type KeyObject } from "node:crypto";
 import { isIP } from "node:net";
@@ -1668,8 +1669,11 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       const entry = files(machine(call.request["machine"])["id"]).get(path);
       if (!entry) throw new Failed("missing", "nothing is at this path", { path: call.request["path"] });
       call.write({ entry: entryOf(path, entry) });
-      call.write({ bytes: entry["bytes"] });
-      call.write({ end: { sent: entry["bytes"].byteLength } });
+      // In pieces a message carries, as control sends a file.
+      const read: Uint8Array = entry["bytes"];
+      if (read.byteLength === 0) call.write({ bytes: read });
+      for (const part of pieces(read)) call.write({ bytes: part });
+      call.write({ end: { sent: read.byteLength } });
     },
     "Fs.Stat": ({ request }) => {
       const path = decoder.decode(request["path"]);

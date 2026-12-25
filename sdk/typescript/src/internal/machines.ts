@@ -34,6 +34,7 @@ import { bytes, concat, described, describing, enumValue, matching, needsOut, pr
 import { inward, outward } from "./ids.js";
 import type { Wire } from "./wire.js";
 import { Files } from "./fs.js";
+import { pieces } from "./pieces.js";
 import { pointOut, Points$ } from "./points.js";
 
 type W = Record<string, any>;
@@ -874,7 +875,9 @@ function chunks(call: ReturnType<Wire["duplex"]>, field: "typed" | "chunk"): Dup
     output: (async function* () {
       for await (const answer of call.answers) yield new Uint8Array(answer["bytes"] ?? []);
     })(),
-    write: (data) => call.send({ [field]: { bytes: bytes(data) } }),
+    write: async (data) => {
+      for (const part of pieces(bytes(data))) await call.send({ [field]: { bytes: part } });
+    },
     end: () => call.end(),
     close: async () => call.cancel(),
   };
@@ -930,7 +933,9 @@ function processOf(call: ReturnType<Wire["duplex"]>): Process {
     output: output.iterable,
     errors: errors.iterable,
     exit,
-    write: (data) => call.send({ typed: { bytes: bytes(data) } }),
+    write: async (data) => {
+      for (const part of pieces(bytes(data))) await call.send({ typed: { bytes: part } });
+    },
     end: async () => {
       await call.send({ typed: { end: true } });
       await call.end();

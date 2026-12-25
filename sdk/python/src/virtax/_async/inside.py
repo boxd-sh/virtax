@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, Union
 from google.protobuf.message import Message
 
 from virtax import _given
-from virtax._common import labels_of, ref, refs
+from virtax._common import labels_of, pieces, ref, refs
 from virtax._convert import decode, encode
 from virtax._ids import ServiceName, StoreId
 from virtax._proto.virtax.cluster import cluster_pb2
@@ -126,7 +126,12 @@ class AsyncCommand:
         self._said_last = False
 
     async def send(self, typed: Typed) -> None:
-        """Sends TYPED to the command; End also ends what is sent."""
+        """Sends TYPED to the command; End also ends what is sent. A Chunk goes in pieces the API takes."""
+        if isinstance(typed, Chunk):
+            _typed(typed)
+            for piece in pieces(typed.bytes):
+                await self._call.send(self._typed(inside_pb2.Typed(bytes=piece)))
+            return
         await self._call.send(self._typed(_typed(typed)))
         if isinstance(typed, End):
             await self._call.end()
@@ -163,14 +168,19 @@ class AsyncChunks:
     when nothing more will be sent, and read what is answered as it comes, until the API ends it. Leaving a `with`
     block over it, or closing it, ends the call."""
 
-    def __init__(self, call: AsyncDuplex[Any, Chunk], chunk: Callable[[inside_pb2.Chunk], Message]) -> None:
+    def __init__(
+        self, call: AsyncDuplex[Any, Chunk], chunk: Callable[[inside_pb2.Chunk], Message], *, cut: bool
+    ) -> None:
         self._call = call
         self._chunk = chunk
+        self._cut = cut
 
     async def send(self, chunk: Chunk) -> None:
+        """Sends CHUNK: through a tunnel in pieces the API takes; to a guest service as one message of it."""
         if not isinstance(chunk, Chunk) or not isinstance(chunk.bytes, (bytes, bytearray, memoryview)):
             raise TypeError(f"what is sent must be a Chunk of bytes, not {chunk!r}")
-        await self._call.send(self._chunk(inside_pb2.Chunk(bytes=bytes(chunk.bytes))))
+        for piece in pieces(chunk.bytes) if self._cut else [bytes(chunk.bytes)]:
+            await self._call.send(self._chunk(inside_pb2.Chunk(bytes=piece)))
 
     async def end(self) -> None:
         """Ends what is sent: the other end sees the end of what it reads."""
@@ -272,7 +282,7 @@ class AsyncInside:
                 raise TypeError("address is of a port, and a socket was given")
             start.socket = _given.text("socket", socket)
         call = await self._wire.duplex(TUNNEL, inside_pb2.TunnelRequest(start=start), _chunk)
-        return AsyncChunks(call, lambda c: inside_pb2.TunnelRequest(chunk=c))
+        return AsyncChunks(call, lambda c: inside_pb2.TunnelRequest(chunk=c), cut=True)
 
     async def logs(
         self, machine: MachineRef, *, follow: bool | None = None, tail: int | None = None
@@ -295,7 +305,7 @@ class AsyncInside:
             method=_given.text("method", method),
         )
         call = await self._wire.duplex(CALL, inside_pb2.CallRequest(start=start), _chunk)
-        return AsyncChunks(call, lambda c: inside_pb2.CallRequest(chunk=c))
+        return AsyncChunks(call, lambda c: inside_pb2.CallRequest(chunk=c), cut=False)
 
     async def environment(
         self,
