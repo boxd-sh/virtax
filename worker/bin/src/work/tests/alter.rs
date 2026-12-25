@@ -1750,3 +1750,74 @@ async fn a_capture_after_a_net_taken_while_paused_waits_and_says_so() {
     );
     trial.end().await;
 }
+
+/// A capture asked of a running machine whose disk the record has and its
+/// vmm has not plugged yet waits for the disk, saying so; once the plug
+/// goes through, the point is taken with the disk.
+#[tokio::test]
+async fn a_capture_of_a_running_machine_waits_for_a_plug_not_made_yet_and_is_then_taken_with_it() {
+    let name = "captured-before-a-plug-answers";
+    let trial = running_named(name, None).await;
+    trial.local.at_the_tenth_rules();
+    until_did(&trial.processes, name, |did| {
+        did.contains(&began(&["eth0"], &[]))
+    })
+    .await;
+    let refusing = |refuses: bool| {
+        trial
+            .processes
+            .running
+            .lock()
+            .unwrap()
+            .values()
+            .for_each(|(_, vmm)| vmm.0.lock().unwrap().refuses_plugs = refuses);
+    };
+    refusing(true);
+    data_plugged(&trial, name);
+    captured(&trial, name, "p-plug-not-yet").await;
+    let id = MachineId::from(name);
+    let said = tokio::time::timeout(Duration::from_secs(9), async {
+        loop {
+            if let Some(words) = waiting::reason(&id, waiting::Source::Capture) {
+                return words;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the capture says why it waits");
+    assert_eq!(
+        said,
+        "its capture as point p-plug-not-yet has not gone through yet, and is tried again: its disk data has not been given to it yet"
+    );
+    assert!(
+        trial.local.state().points[&PointId::from("p-plug-not-yet")]
+            .taken
+            .is_none()
+    );
+    refusing(false);
+    change_named(&trial.local, name, &|_| {});
+    let taken = tokio::time::timeout(Duration::from_secs(9), async {
+        loop {
+            if let Some(taken) = trial.local.state().points[&PointId::from("p-plug-not-yet")]
+                .taken
+                .clone()
+            {
+                return taken;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("taken once the plug goes through");
+    assert!(
+        taken
+            .disks
+            .iter()
+            .any(|disk| disk.name == BlockName::from("data")),
+        "taken with the disk: {:?}",
+        taken.disks
+    );
+    assert!(did_of(&trial.processes, name).contains(&Did::Plugged("data".into())));
+    trial.end().await;
+}
