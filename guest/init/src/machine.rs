@@ -148,6 +148,7 @@ impl Changed {
         &mut self,
         mounts: Mounts,
         files: &[virtax_init_proto::init::File],
+        earlier: &[virtax_init_proto::init::File],
         nets: &[virtax_init_proto::init::NetSettings],
         host: &str,
         before: Option<&str>,
@@ -251,7 +252,7 @@ impl Changed {
             self.mounted.push(mount);
         }
         self.known.name_servers(Path::new("/"))?;
-        Ok(write_files(files)?)
+        Ok(crate::told::tell(Path::new("/"), files, earlier)?)
     }
 }
 
@@ -655,18 +656,15 @@ fn adopt(fd: i32) -> Option<OwnedFd> {
     (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-fn write_files(files: &[virtax_init_proto::init::File]) -> io::Result<()> {
-    for file in files {
-        write_file(Path::new("/"), file)?;
-    }
-    Ok(())
-}
-
 /// Writes `file` at its path under `root` and nowhere else: its directory is
 /// reached by descriptor ([`crate::way::directory`]), and the file is made
 /// there under a staged name, given its owner and mode, written whole and
-/// only then renamed to its own name, all by that directory's descriptor.
-fn write_file(root: &Path, file: &virtax_init_proto::init::File) -> io::Result<()> {
+/// only then renamed to its own name, all by that directory's descriptor,
+/// and the rename made to last: what init wrote, as it left it.
+pub(crate) fn write_file(
+    root: &Path,
+    file: &virtax_init_proto::init::File,
+) -> io::Result<crate::told::Wrote> {
     write_file_whole(root, file).map_err(|error| {
         io::Error::new(
             error.kind(),
@@ -675,7 +673,10 @@ fn write_file(root: &Path, file: &virtax_init_proto::init::File) -> io::Result<(
     })
 }
 
-fn write_file_whole(root: &Path, file: &virtax_init_proto::init::File) -> io::Result<()> {
+fn write_file_whole(
+    root: &Path,
+    file: &virtax_init_proto::init::File,
+) -> io::Result<crate::told::Wrote> {
     use std::io::Write;
 
     let path = file.path.trim_start_matches('/').as_bytes();
@@ -732,8 +733,12 @@ fn write_file_whole(root: &Path, file: &virtax_init_proto::init::File) -> io::Re
         handle.set_permissions(std::fs::Permissions::from_mode(mode))?;
         handle.write_all(&file.bytes)?;
         handle.sync_all()?;
+        let left = nix::sys::stat::fstat(&handle)?;
         nix::fcntl::renameat(&directory, staged.as_slice(), &directory, name)?;
-        Ok(())
+        // Without this a stop that comes soon after can leave the file only
+        // under its staged name, its rename never kept.
+        crate::told::synced(&directory)?;
+        Ok(crate::told::Wrote::of(&file.path, &left))
     })();
     if written.is_err() {
         gone();
@@ -1057,7 +1062,7 @@ impl Machine {
 
     async fn begin(self: &Arc<Self>, request: BeginRequest) -> Result<BeginAnswer, Status> {
         let _serial = self.serial.lock().await;
-        let (dropped, mounted, marks, stopping, known, before) = {
+        let (dropped, mounted, marks, stopping, known, before, earlier) = {
             let state = self.state();
             (
                 state.dropped,
@@ -1068,6 +1073,11 @@ impl Machine {
                 state.begun.as_ref().map(|begun| {
                     crate::hostname::chosen(begun.name.as_deref(), &begun.machine).to_owned()
                 }),
+                state
+                    .begun
+                    .as_ref()
+                    .map(|begun| begun.files.clone())
+                    .unwrap_or_default(),
             )
         };
         if stopping {
@@ -1107,7 +1117,7 @@ impl Machine {
                 gone,
                 marks,
             };
-            let done = changed.make(mounts, &files, &nets, &host, before.as_deref());
+            let done = changed.make(mounts, &files, &earlier, &nets, &host, before.as_deref());
             (changed, done)
         })
         .await
@@ -1744,7 +1754,7 @@ for turn in itertools.count():
                 root.path(),
                 &file("/home/nobody/.config/token", b"secret", Some(0o600)),
             ) {
-                Ok(()) => written += 1,
+                Ok(_) => written += 1,
                 Err(_) => refused += 1,
             }
         }
