@@ -324,3 +324,201 @@ async fn a_kept_named_command_runs_on_when_every_connection_to_init_breaks_and_i
     assert_eq!(seen.exited, Some(exited::Exited::Code(0)), "{seen:?}");
     assert!(running.stop().await.success());
 }
+
+/// A way to init that can be cut as a move cuts it: every connection
+/// through it closes at once, with what is on its way in it.
+struct Cuttable {
+    at: std::path::PathBuf,
+    cut: tokio_util::sync::CancellationToken,
+}
+
+fn cuttable(to: std::path::PathBuf, at: std::path::PathBuf) -> Cuttable {
+    let listener = tokio::net::UnixListener::bind(&at).expect("the way to init listens");
+    let cut = tokio_util::sync::CancellationToken::new();
+    let cutting = cut.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut caller, _) = tokio::select! {
+                accepted = listener.accept() => accepted.expect("a caller comes"),
+                () = cutting.cancelled() => return,
+            };
+            let mut init = tokio::net::UnixStream::connect(&to)
+                .await
+                .expect("init answers");
+            let cutting = cutting.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut caller, &mut init) => {}
+                    () = cutting.cancelled() => {}
+                }
+            });
+        }
+    });
+    Cuttable { at, cut }
+}
+
+/// The numbers `0..` said, one to a line, in `said`; panics at the first
+/// that is not the next one, naming where the hole is.
+fn whole_count(said: &str, count: usize, what: &str) {
+    let mut next = 0;
+    for line in said.lines() {
+        let number: usize = line
+            .parse()
+            .unwrap_or_else(|_| panic!("{what}: a broken line {line:?} after {next}"));
+        assert_eq!(
+            number,
+            next,
+            "{what}: a hole of {} lines after {next}",
+            number.saturating_sub(next)
+        );
+        next += 1;
+    }
+    assert_eq!(
+        next,
+        count,
+        "{what}: a hole of {} lines after {next}, to the end",
+        count - next
+    );
+}
+
+/// A command writing steadily while its call breaks, as a move
+/// breaks it, and joined again: what the caller read and what the joiner
+/// reads are what the command wrote, nothing gone between them (well within
+/// the megabyte init keeps).
+#[tokio::test]
+async fn what_a_kept_command_wrote_reaches_the_caller_or_its_join_whole_when_its_call_breaks() {
+    const LINES: usize = 50_000;
+    let assets = assets();
+    let (running, channel) = start(&assets).await;
+    let way = cuttable(
+        assets.directory.path().join("channel"),
+        assets.directory.path().join("cuttable"),
+    );
+    let script = format!("i=0; while [ $i -lt {LINES} ]; do echo $i; i=$((i+1)); done; sleep 3");
+    let (_send, mut answers) = exec(
+        &virtax_guest_program::unix_channel(&way.at),
+        kept("steady", &script, false),
+    )
+    .await
+    .expect("the command starts");
+    let mut first = Seen::default();
+    until(&mut answers, &mut first, "\n10000\n").await;
+    way.cut.cancel();
+    to_the_end(&mut answers, &mut first).await;
+    assert!(
+        first.exited.is_none(),
+        "the call broke before the command ended"
+    );
+
+    let (_typing, mut answers) = join(&channel, "steady").await.expect("the command is kept");
+    let mut joined = Seen::default();
+    to_the_end(&mut answers, &mut joined).await;
+    assert_eq!(joined.exited, Some(exited::Exited::Code(0)), "{joined:?}");
+    whole_count(
+        &(first.output + &joined.output),
+        LINES,
+        "the caller's and the joiner's output",
+    );
+    assert!(running.stop().await.success());
+}
+
+/// The other way: what a caller gave a kept command's input,
+/// its call broken as a move breaks it, and the rest given by a join: the
+/// command read all of it, nothing gone between the two.
+#[tokio::test]
+async fn what_a_caller_gave_a_kept_commands_input_reaches_it_whole_when_its_call_breaks() {
+    const LINES: usize = 200_000;
+    const PIECE: usize = 1_000;
+    let assets = assets();
+    let (running, channel) = start(&assets).await;
+    let way = cuttable(
+        assets.directory.path().join("channel"),
+        assets.directory.path().join("cuttable"),
+    );
+    let file = assets.directory.path().join("read");
+    let script = format!("cat > {}; echo read", file.display());
+    let pieces: Vec<Vec<u8>> = (0..LINES)
+        .collect::<Vec<_>>()
+        .chunks(PIECE)
+        .map(|lines| {
+            lines
+                .iter()
+                .map(|line| format!("{line}\n"))
+                .collect::<String>()
+                .into_bytes()
+        })
+        .collect();
+    let given = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (send, receive) = mpsc::channel(4);
+    send.send(kept("reading", &script, false))
+        .await
+        .expect("the exec takes its request");
+    let counting = std::sync::Arc::clone(&given);
+    let requests =
+        tokio_stream::StreamExt::map(ReceiverStream::new(receive), move |request: ExecRequest| {
+            if request.typed.is_some() {
+                counting.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            request
+        });
+    let mut answers = InitClient::new(virtax_guest_program::unix_channel(&way.at))
+        .exec(requests)
+        .await
+        .expect("the command starts")
+        .into_inner();
+    let feeding = tokio::spawn({
+        let pieces = pieces.clone();
+        async move {
+            for piece in pieces {
+                let typed = ExecRequest {
+                    typed: Some(typed_in(&piece)),
+                    ..ExecRequest::default()
+                };
+                if send.send(typed).await.is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    while given.load(std::sync::atomic::Ordering::SeqCst) < pieces.len() / 2 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    way.cut.cancel();
+    to_the_end(&mut answers, &mut Seen::default()).await;
+    drop(answers);
+    feeding.abort();
+    // What the call took from its caller counts as given: the rest is
+    // given by the join, as a gateway goes on with what comes after it.
+    let taken = given.load(std::sync::atomic::Ordering::SeqCst);
+
+    let (typing, mut answers) = join(&channel, "reading")
+        .await
+        .expect("the command is kept");
+    for piece in &pieces[taken..] {
+        typing
+            .send(JoinRequest {
+                exec: String::new(),
+                typed: Some(typed_in(piece)),
+            })
+            .await
+            .expect("the join takes what is typed");
+    }
+    typing
+        .send(JoinRequest {
+            exec: String::new(),
+            typed: Some(Typed {
+                typed: Some(typed::Typed::End(Default::default())),
+            }),
+        })
+        .await
+        .expect("the join takes the input's end");
+    let mut seen = Seen::default();
+    to_the_end(&mut answers, &mut seen).await;
+    assert_eq!(seen.exited, Some(exited::Exited::Code(0)), "{seen:?}");
+    whole_count(
+        &std::fs::read_to_string(&file).expect("the command wrote what it read"),
+        LINES,
+        "what the command read",
+    );
+    assert!(running.stop().await.success());
+}
