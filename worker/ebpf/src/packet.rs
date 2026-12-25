@@ -75,7 +75,9 @@ pub struct Tcp {
 
 pub mod tcp {
     pub const FIN: u8 = 0x01;
+    pub const SYN: u8 = 0x02;
     pub const RST: u8 = 0x04;
+    pub const ACK: u8 = 0x10;
 }
 
 #[derive(Clone, Copy)]
@@ -171,6 +173,12 @@ impl Packet {
     /// Where the transport header starts in the frame.
     pub fn transport_at(&self) -> usize {
         self.transport
+    }
+
+    /// Whether it opens its flow: a connection's first segment, or any
+    /// datagram, each of which is a call of its own.
+    pub fn opens(&self) -> bool {
+        self.ip.protocol != protocol::TCP || self.tcp_flags() & (tcp::SYN | tcp::ACK) == tcp::SYN
     }
 
     pub fn tcp_flags(&self) -> u8 {
