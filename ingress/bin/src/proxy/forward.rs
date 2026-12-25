@@ -100,17 +100,17 @@ impl Forwarding {
     async fn pass(&self, mut request: Request<Incoming>) -> Response<Body> {
         let (at, held) = match &self.to {
             Upstream::Machine { standing, wakes } => {
-                let host = match standing.now() {
-                    Ok(host) => host,
+                let current = match standing.now() {
+                    Ok(current) => current,
                     Err(lost) => {
                         tracing::debug!(reason = %lost, "a request came as its connection ended");
                         return unanswered(Gone::Nowhere);
                     }
                 };
-                match wakes.reach(&self.learned, &host).await {
+                match wakes.reach(&self.learned, current.host()).await {
                     Ok(at) => (
                         at.to_string(),
-                        Some((standing.clone(), Holds::Target(host.to))),
+                        Some((standing.clone(), Holds::Target(current.host().to.clone()))),
                     ),
                     Err(unreachable) => return unanswered(Gone::from(&unreachable)),
                 }

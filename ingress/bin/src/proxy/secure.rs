@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::io;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -15,7 +16,7 @@ use super::forward::{self, Forwarding, Upstream};
 use super::hello::{self, Hello, NoHello};
 use super::machine::{self, Preface, Unanswered};
 use super::preface::Ends;
-use super::standing::{Holds, Standing};
+use super::standing::{Holds, Lost, Standing};
 use super::wake::Wakes;
 use crate::addresses;
 use crate::state::{
@@ -45,6 +46,8 @@ enum Refused {
     },
     #[error(transparent)]
     Unanswered(#[from] Unanswered),
+    #[error(transparent)]
+    Lost(#[from] Lost),
     #[error("the TLS handshake failed")]
     Handshake(#[source] io::Error),
     #[error("the connection broke")]
@@ -189,28 +192,40 @@ async fn hosted(
     let preface = Preface::of(host.proxy_protocol, ends);
     match &host.mode {
         Mode::Pass => {
-            let at = wakes
-                .reach(&learned, &host)
-                .await
-                .map_err(Unanswered::from)?;
-            let mut machine = machine::dial(at, preface).await?;
+            drop(view);
+            let standing = Standing::new(learned.clone(), name, ends.caller.ip(), &host);
+            let holds = Holds::Target(host.to.clone());
+            let mut machine = unless_lost(&standing, &holds, async {
+                let at = wakes
+                    .reach(&learned, &host)
+                    .await
+                    .map_err(Unanswered::from)?;
+                Ok(machine::dial(at, preface).await?)
+            })
+            .await?;
+            standing.still(&holds)?;
             machine.write_all(&seen).await.map_err(Refused::Broken)?;
-            let standing = Standing::new(learned, name, ends.caller.ip(), &host);
-            held(&mut stream, &mut machine, &standing, &host).await?;
+            held(&mut stream, &mut machine, &standing, holds, &host).await?;
         }
         Mode::Tls { certificate } => {
             let config = server_config(view.certificate(certificate), certificate, Inside::Bytes)?;
-            let at = wakes
-                .reach(&learned, &host)
-                .await
-                .map_err(Unanswered::from)?;
-            let mut machine = machine::dial(at, preface).await?;
-            let mut tls = StartHandshake::from_parts(accepted, stream)
-                .into_stream(config)
-                .await
-                .map_err(Refused::Handshake)?;
-            let standing = Standing::new(learned, name, ends.caller.ip(), &host);
-            held(&mut tls, &mut machine, &standing, &host).await?;
+            drop(view);
+            let standing = Standing::new(learned.clone(), name, ends.caller.ip(), &host);
+            let holds = Holds::Target(host.to.clone());
+            let (mut tls, mut machine) = unless_lost(&standing, &holds, async {
+                let at = wakes
+                    .reach(&learned, &host)
+                    .await
+                    .map_err(Unanswered::from)?;
+                let machine = machine::dial(at, preface).await?;
+                let tls = StartHandshake::from_parts(accepted, stream)
+                    .into_stream(config)
+                    .await
+                    .map_err(Refused::Handshake)?;
+                Ok((tls, machine))
+            })
+            .await?;
+            held(&mut tls, &mut machine, &standing, holds, &host).await?;
         }
         Mode::Http { certificate } => {
             let config = server_config(view.certificate(certificate), certificate, Inside::Http)?;
@@ -236,12 +251,28 @@ async fn hosted(
     Ok(())
 }
 
+/// Does what comes before a connection's bytes pass, waking its machine and
+/// dialing it, unless the connection stops holding first: nothing more is
+/// sent towards the machine once it has.
+async fn unless_lost<T>(
+    standing: &Standing,
+    holds: &Holds,
+    work: impl Future<Output = Result<T, Refused>>,
+) -> Result<T, Refused> {
+    tokio::select! {
+        biased;
+        lost = standing.lost(holds.clone()) => Err(Refused::Lost(lost)),
+        done = work => done,
+    }
+}
+
 /// Passes the bytes both ways while the host still sends its connections to
 /// the machine they go to.
 async fn held<A, B>(
     outside: &mut A,
     machine: &mut B,
     standing: &Standing,
+    holds: Holds,
     host: &Host,
 ) -> Result<(), Refused>
 where
@@ -250,7 +281,7 @@ where
 {
     tokio::select! {
         copied = copy(outside, machine) => copied,
-        lost = standing.lost(Holds::Target(host.to.clone())) => {
+        lost = standing.lost(holds) => {
             tracing::info!(host = %host.id, reason = %lost, "ending the connection");
             Ok(())
         }

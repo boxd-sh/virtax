@@ -418,3 +418,312 @@ async fn a_request_in_flight_as_its_host_points_elsewhere_is_answered_by_its_mac
     assert!(get(&mut kept, name, "/").await.1.starts_with("two\n"));
     ingress.stop().await;
 }
+
+/// A machine that counts the connections made to it, and says nothing.
+async fn counted(at: Ipv4Addr) -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+    let listener = TcpListener::bind((at, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let made = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counting = Arc::clone(&made);
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            counting.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::spawn(async move {
+                let (mut read, mut write) = stream.into_split();
+                let _ = tokio::io::copy(&mut read, &mut write).await;
+            });
+        }
+    });
+    (port, made)
+}
+
+fn hibernated(at: Ipv4Addr, phase: &str) -> String {
+    format!(
+        r#"
+        [[machines]]
+        id = "sleeping"
+        address = "{at}"
+        on = "worker-0"
+        phase = "{phase}"
+        "#
+    )
+}
+
+#[tokio::test]
+async fn a_host_removed_while_its_machine_wakes_never_reaches_the_machine() {
+    let at = address(77);
+    let made = certificate(&["*.example.test"]);
+    let (pass_port, passed) = counted(at).await;
+    let (tls_port, tlsed) = counted(at).await;
+    let hosts = [
+        host(
+            "p",
+            "p.example.test",
+            Mode::Pass,
+            "sleeping",
+            pass_port,
+            "wakes = true",
+        ),
+        host(
+            "t",
+            "t.example.test",
+            Mode::Tls,
+            "sleeping",
+            tls_port,
+            "wakes = true\nproxy-protocol = true",
+        ),
+    ]
+    .concat();
+    let ingress = Ingress::start(
+        at,
+        &[
+            hibernated(at, "hibernated"),
+            hosts.clone(),
+            certificate_entry(&made),
+        ]
+        .concat(),
+    )
+    .await;
+    let pass = tokio::spawn(async move { tls(at, "p.example.test", &[]).await });
+    let tls_host = tokio::spawn(async move { tls(at, "t.example.test", &[]).await });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        !pass.is_finished(),
+        "the pass connection is held while its machine wakes"
+    );
+    assert!(
+        !tls_host.is_finished(),
+        "the tls connection is held while its machine wakes"
+    );
+
+    ingress.change(&[hibernated(at, "running"), certificate_entry(&made)].concat());
+    for held in [pass, tls_host] {
+        refused(tokio::time::timeout(ENDING, held).await.unwrap().unwrap()).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        passed.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the pass host's machine was never dialed"
+    );
+    assert_eq!(
+        tlsed.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the tls host's machine was never dialed"
+    );
+    ingress.stop().await;
+}
+
+#[tokio::test]
+async fn an_http2_connections_streams_go_where_its_host_points_and_end_with_it() {
+    let at = address(78);
+    let made = certificate(&["*.example.test"]);
+    let one = echo_http(at, "one").await;
+    let two = echo_http(at, "two").await;
+    let name = "a.example.test";
+    let ingress = Ingress::start(
+        at,
+        &[
+            host("a", name, Mode::Http, "running", one, ""),
+            certificate_entry(&made),
+        ]
+        .concat(),
+    )
+    .await;
+    let stream = tls(at, name, &[b"h2"]).await.unwrap();
+    let (send, connection) = hyper::client::conn::http2::handshake(
+        hyper_util::rt::TokioExecutor::new(),
+        TokioIo::new(stream),
+    )
+    .await
+    .unwrap();
+    let connection = tokio::spawn(connection);
+    let several = async |send: &hyper::client::conn::http2::SendRequest<Empty<Bytes>>| {
+        let asked: Vec<_> = (0..4)
+            .map(|_| {
+                let mut send = send.clone();
+                tokio::spawn(async move {
+                    let request = Request::get("https://a.example.test/")
+                        .body(Empty::new())
+                        .unwrap();
+                    let response = send.send_request(request).await.unwrap();
+                    let body = response.into_body().collect().await.unwrap().to_bytes();
+                    String::from_utf8(body.to_vec()).unwrap()
+                })
+            })
+            .collect();
+        let mut bodies = Vec::new();
+        for one in asked {
+            bodies.push(one.await.unwrap());
+        }
+        bodies
+    };
+    for body in several(&send).await {
+        assert!(body.starts_with("one\n"), "{body}");
+    }
+
+    ingress.change(
+        &[
+            host("a", name, Mode::Http, "running", two, ""),
+            certificate_entry(&made),
+        ]
+        .concat(),
+    );
+    learned("the host pointed elsewhere", || async {
+        fresh_get(at, name)
+            .await
+            .is_some_and(|(_, body)| body.starts_with("two\n"))
+    })
+    .await;
+    for body in several(&send).await {
+        assert!(body.starts_with("two\n"), "{body}");
+    }
+
+    ingress.change(
+        &[
+            host(
+                "a",
+                name,
+                Mode::Http,
+                "running",
+                two,
+                "from = [\"192.0.2.0/24\"]",
+            ),
+            certificate_entry(&made),
+        ]
+        .concat(),
+    );
+    learned("the narrowed from", || fresh_refused(at, name)).await;
+    tokio::time::timeout(ENDING, connection)
+        .await
+        .expect("an http2 connection whose caller is let in no longer went on")
+        .unwrap()
+        .ok();
+    ingress.stop().await;
+}
+
+#[tokio::test]
+async fn a_connection_ends_when_its_hosts_mode_changes_or_another_host_takes_its_name() {
+    let at = address(79);
+    let made = certificate(&["*.example.test"]);
+    let port = echo_http(at, "exact").await;
+    let wildcard = echo_http(at, "wildcard").await;
+    let raw = labelled_raw(at, b"raw").await;
+    let ingress = Ingress::start(
+        at,
+        &[
+            host("a", "a.example.test", Mode::Http, "running", port, ""),
+            host("b", "b.example.test", Mode::Http, "running", port, ""),
+            host("w", "*.example.test", Mode::Http, "running", wildcard, ""),
+            certificate_entry(&made),
+        ]
+        .concat(),
+    )
+    .await;
+    let mut moded = http(tls(at, "a.example.test", &[]).await.unwrap()).await;
+    assert!(
+        get(&mut moded, "a.example.test", "/")
+            .await
+            .1
+            .starts_with("exact\n")
+    );
+    let mut taken = http(tls(at, "b.example.test", &[]).await.unwrap()).await;
+    assert!(
+        get(&mut taken, "b.example.test", "/")
+            .await
+            .1
+            .starts_with("exact\n")
+    );
+
+    ingress.change(
+        &[
+            host("a", "a.example.test", Mode::Tls, "running", raw, ""),
+            host("w", "*.example.test", Mode::Http, "running", wildcard, ""),
+            certificate_entry(&made),
+        ]
+        .concat(),
+    );
+    learned("the mode changed and the name taken", || async {
+        let moded = match tls(at, "a.example.test", &[]).await {
+            Ok(mut fresh) => {
+                let mut label = [0u8; 3];
+                let read = tokio::time::timeout(PAUSE, fresh.read_exact(&mut label)).await;
+                matches!(read, Ok(Ok(_))) && &label == b"raw"
+            }
+            Err(_) => false,
+        };
+        moded
+            && fresh_get(at, "b.example.test")
+                .await
+                .is_some_and(|(_, body)| body.starts_with("wildcard\n"))
+    })
+    .await;
+    http_ends(&mut moded, "an http connection whose host is now tls").await;
+    http_ends(&mut taken, "a connection whose name another host now has").await;
+    ingress.stop().await;
+}
+
+#[tokio::test]
+async fn a_change_to_another_host_leaves_a_connection_as_it_is() {
+    let at = address(80);
+    let made = certificate(&["*.example.test"]);
+    let port = echo_http(at, "machine").await;
+    let other = echo_http(at, "other").await;
+    let raw = labelled_raw(at, b"raw").await;
+    let kept = [
+        host("a", "a.example.test", Mode::Http, "running", port, ""),
+        host("t", "t.example.test", Mode::Tls, "running", raw, ""),
+        certificate_entry(&made),
+    ]
+    .concat();
+    let ingress = Ingress::start(
+        at,
+        &[
+            kept.clone(),
+            host("b", "b.example.test", Mode::Http, "running", port, ""),
+        ]
+        .concat(),
+    )
+    .await;
+    let mut send = http(tls(at, "a.example.test", &[]).await.unwrap()).await;
+    assert_eq!(
+        get(&mut send, "a.example.test", "/").await.0,
+        StatusCode::OK
+    );
+    let mut bytes = tls(at, "t.example.test", &[]).await.unwrap();
+    assert_eq!(&said(&mut bytes).await, b"raw");
+
+    for change in [
+        host("b", "b.example.test", Mode::Http, "running", other, ""),
+        host(
+            "b",
+            "b.example.test",
+            Mode::Http,
+            "running",
+            other,
+            "from = [\"192.0.2.0/24\"]",
+        ),
+        String::new(),
+    ] {
+        ingress.change(&[kept.clone(), change.clone()].concat());
+        learned("the other host's change", || async {
+            match change.is_empty() || change.contains("from") {
+                true => fresh_refused(at, "b.example.test").await,
+                false => fresh_get(at, "b.example.test")
+                    .await
+                    .is_some_and(|(_, body)| body.starts_with("other\n")),
+            }
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let (status, body) = get(&mut send, "a.example.test", "/").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.starts_with("machine\n"), "{body}");
+        bytes.write_all(b"x").await.unwrap();
+        let mut back = [0u8; 1];
+        bytes.read_exact(&mut back).await.unwrap();
+        assert_eq!(&back, b"x");
+    }
+    ingress.stop().await;
+}
