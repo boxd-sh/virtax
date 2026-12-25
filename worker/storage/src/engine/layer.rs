@@ -197,6 +197,9 @@ pub struct Layer {
     /// away: a refused freeze's record, written late by a slow disk, is taken
     /// away once written, and never after a later freeze wrote its own.
     recording: Mutex<()>,
+    /// The last freeze refused (see `freeze_begun`), 0 for none: its record,
+    /// however late its write begins, is never written.
+    freeze_refused: std::sync::atomic::AtomicU64,
     /// How many freezes of the layer were begun: a refused one's record is
     /// taken away only while no later one was begun.
     freezes: std::sync::atomic::AtomicU64,
@@ -739,6 +742,7 @@ impl Layer {
             short_of_frozen: std::sync::atomic::AtomicBool::new(false),
             follows_unsafe: std::sync::atomic::AtomicBool::new(false),
             recording: Mutex::new(()),
+            freeze_refused: std::sync::atomic::AtomicU64::new(0),
             freezes: std::sync::atomic::AtomicU64::new(0),
             pushes: std::sync::atomic::AtomicUsize::new(0),
             short: std::sync::atomic::AtomicBool::new(false),
@@ -2970,23 +2974,50 @@ fn local_slot(dir: &Path, slot: u8) -> std::path::PathBuf {
 fn decoded(
     layer_tag: u64,
     slot: u8,
-    read: impl Fn(u64, &mut [u8]) -> Option<()>,
-) -> Option<Checkpoint> {
+    read: impl Fn(u64, &mut [u8]) -> Result<Option<()>, EngineError>,
+) -> Result<Option<Checkpoint>, EngineError> {
     let mut head = vec![0; BLOCK];
-    read(0, &mut head)?;
-    let header = MapHeader::decode(&head).ok()?;
-    if header.tag != layer_tag || header.log_end < BLOCK_U64 {
-        return None;
+    if read(0, &mut head)?.is_none() {
+        return Ok(None);
     }
-    let mut body = vec![0; usize::try_from(header.stream_bytes() - BLOCK_U64).ok()?];
-    read(BLOCK_U64, &mut body)?;
-    let extents = decode_extents(&header, &body).ok()?;
-    Some(Checkpoint {
+    let Ok(header) = MapHeader::decode(&head) else {
+        return Ok(None);
+    };
+    if header.tag != layer_tag || header.log_end < BLOCK_U64 {
+        return Ok(None);
+    }
+    let Ok(len) = usize::try_from(header.stream_bytes() - BLOCK_U64) else {
+        return Ok(None);
+    };
+    let mut body = vec![0; len];
+    if read(BLOCK_U64, &mut body)?.is_none() {
+        return Ok(None);
+    }
+    let Ok(extents) = decode_extents(&header, &body) else {
+        return Ok(None);
+    };
+    Ok(Some(Checkpoint {
         extents,
         at: header.log_end,
         seq: header.next_seq,
         slot,
-    })
+    }))
+}
+
+/// Reads `into` at `from` of a checkpoint stream held in `places`: none
+/// where the stream has no place there (a slot not whole), and the pool's
+/// failure as a failure, never as a slot with nothing in it.
+fn read_slot(
+    layout: Stream,
+    places: &BTreeMap<u32, PoolPlace>,
+    from: u64,
+    into: &mut [u8],
+) -> Result<Option<()>, EngineError> {
+    match layout.read(places, from, into) {
+        Ok(()) => Ok(Some(())),
+        Err(EngineError::Invalid(_)) => Ok(None),
+        Err(failure) => Err(failure),
+    }
 }
 
 /// A checkpoint slot of a layer that held two places or more for one of its
@@ -3087,8 +3118,9 @@ pub fn settle_checkpoint_slots(
                 })
                 .collect();
             let Some(read) = decoded(layer_tag, slot, |from, into| {
-                layout.read(&chosen, from, into).ok()
-            }) else {
+                read_slot(layout, &chosen, from, into)
+            })?
+            else {
                 continue;
             };
             match &best {
@@ -3152,7 +3184,7 @@ pub fn newest_checkpoint(
     pooled: &BTreeMap<u32, PoolPlace>,
     segment: u64,
     layer_tag: u64,
-) -> Option<Checkpoint> {
+) -> Result<Option<Checkpoint>, EngineError> {
     let mut found = Vec::new();
     if let Some(dir) = dir {
         for slot in 0..2u8 {
@@ -3160,10 +3192,15 @@ pub fn newest_checkpoint(
                 continue;
             };
             found.extend(decoded(layer_tag, slot, |from, into| {
-                let from = usize::try_from(from).ok()?;
-                into.copy_from_slice(stream.get(from..from + into.len())?);
-                Some(())
-            }));
+                let Some(local) = usize::try_from(from)
+                    .ok()
+                    .and_then(|from| stream.get(from..from + into.len()))
+                else {
+                    return Ok(None);
+                };
+                into.copy_from_slice(local);
+                Ok(Some(()))
+            })?);
         }
     }
     let layout = Stream { segment };
@@ -3172,10 +3209,22 @@ pub fn newest_checkpoint(
             continue;
         }
         found.extend(decoded(layer_tag, slot as u8, |from, into| {
-            layout.read(places, from, into).ok()
-        }));
+            read_slot(layout, places, from, into)
+        })?);
     }
-    found.into_iter().max_by_key(|checkpoint| checkpoint.seq)
+    Ok(found.into_iter().max_by_key(|checkpoint| checkpoint.seq))
+}
+
+/// A failure to read layer `name`'s checkpoints from the pool, said as such.
+pub fn checkpoints_unread(name: &LayerName, failure: EngineError) -> EngineError {
+    match failure {
+        EngineError::Pool(super::pool::PoolFailure(why)) => {
+            EngineError::Pool(super::pool::PoolFailure(format!(
+                "the checkpoints of layer {name} could not be read from the pool: {why}"
+            )))
+        }
+        failure => failure,
+    }
 }
 
 /// Takes a snapshot of the map once the log has grown enough since the last
@@ -4851,12 +4900,27 @@ fn made_safe(layer: &Layer, end: u64) -> Result<(), EngineError> {
     record_safely(layer, SAFE, end)
 }
 
-/// Records, made safe itself, where frozen `layer` ends.
-pub fn frozen_at(layer: &Layer, end: u64) -> Result<(), EngineError> {
+/// Records, made safe itself, where `layer`, frozen by freeze `attempt`,
+/// ends: only while that freeze is the last begun and was not refused, so a
+/// write begun late never leaves the record of a refused freeze, or of an
+/// earlier one over a later one's.
+pub fn frozen_at(layer: &Layer, end: u64, attempt: u64) -> Result<(), EngineError> {
+    crate::durable::start_waits(&layer.store.dir().join(FROZEN));
     let _recording = layer
         .recording
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if layer.freezes.load(std::sync::atomic::Ordering::Acquire) != attempt
+        || layer
+            .freeze_refused
+            .load(std::sync::atomic::Ordering::Acquire)
+            == attempt
+    {
+        return Err(EngineError::Invalid(format!(
+            "where layer {} ends is not recorded: its freeze was refused, or another begun since",
+            layer.name
+        )));
+    }
     record_safely(layer, FROZEN, end)
 }
 
@@ -4880,6 +4944,10 @@ pub fn not_frozen(layer: &Layer, refused: u64) {
     if layer.freezes.load(std::sync::atomic::Ordering::Acquire) != refused {
         return;
     }
+    // A record of it not begun yet is never written.
+    layer
+        .freeze_refused
+        .store(refused, std::sync::atomic::Ordering::Release);
     let dir = layer.store.dir();
     match fs::remove_file(dir.join(FROZEN)) {
         Ok(()) => {
@@ -5109,19 +5177,25 @@ mod tests {
         fs::write(local_slot(dir.path(), 0), &older).expect("slot 0");
         fs::write(local_slot(dir.path(), 1), &newer).expect("slot 1");
         let none = BTreeMap::new();
-        let found =
-            newest_checkpoint(Some(dir.path()), &none, 1 << 26, layer_tag).expect("a checkpoint");
+        let found = newest_checkpoint(Some(dir.path()), &none, 1 << 26, layer_tag)
+            .expect("a read")
+            .expect("a checkpoint");
         assert_eq!((found.slot, found.at, found.seq), (1, 9 * 4096, 9));
         assert_eq!(found.extents, extents(20));
         let mut torn = newer.clone();
         torn[BLOCK + 30] ^= 0xff;
         fs::write(local_slot(dir.path(), 1), &torn).expect("a torn slot 1");
         let found = newest_checkpoint(Some(dir.path()), &none, 1 << 26, layer_tag)
+            .expect("a read")
             .expect("the other checkpoint");
         assert_eq!((found.slot, found.at, found.seq), (0, 5 * 4096, 5));
         fs::write(local_slot(dir.path(), 1), &newer[..BLOCK]).expect("a short slot 1");
-        let found = newest_checkpoint(Some(dir.path()), &none, 1 << 26, layer_tag);
+        let found = newest_checkpoint(Some(dir.path()), &none, 1 << 26, layer_tag).expect("a read");
         assert_eq!(found.map(|found| found.slot), Some(0));
-        assert!(newest_checkpoint(Some(dir.path()), &none, 1 << 26, tag("other")).is_none());
+        assert!(
+            newest_checkpoint(Some(dir.path()), &none, 1 << 26, tag("other"))
+                .expect("a read")
+                .is_none()
+        );
     }
 }

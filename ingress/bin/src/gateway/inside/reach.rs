@@ -48,6 +48,7 @@ enum Method {
     Remove,
     Rename,
     Realpath,
+    Open,
 }
 
 impl Method {
@@ -66,6 +67,7 @@ impl Method {
             Self::Remove => "/virtax.files.Files/Remove",
             Self::Rename => "/virtax.files.Files/Rename",
             Self::Realpath => "/virtax.files.Files/Realpath",
+            Self::Open => "/virtax.files.Files/Open",
         }
     }
 }
@@ -581,6 +583,130 @@ impl Reach {
         Err(FileFailed::Unreachable("the read was cut short".to_owned()))
     }
 
+    /// The regular file at `path` opened once by init (`Open`), held for as
+    /// long as the answer is: Unknown from an init of a build before it.
+    pub async fn open(
+        &self,
+        user: Option<&str>,
+        path: FilePath,
+    ) -> Result<super::Opening, FileFailed> {
+        let (ask, said) = mpsc::channel(4);
+        let start = wire_files::OpenRequest {
+            request: Some(wire_files::open_request::Request::Start(
+                wire_files::OpenStart {
+                    path: path.clone(),
+                    user: user.map(str::to_owned),
+                },
+            )),
+        };
+        let _ = ask.send(Bytes::from(start.encode_to_vec())).await;
+        // An init from before Open is read at the path, as before; one that
+        // holds as many files as it may is refused, never read at the path,
+        // which would not be one file.
+        let refused = |status: Status| match status.code() {
+            Code::Unimplemented => Ok(super::Opening::Unknown),
+            Code::ResourceExhausted => Err(FileFailed::TooManyOpen),
+            _ => Err(file_failure(&path, user, &status)),
+        };
+        let mut answers = match self.call(Method::Open, said).await {
+            Ok(answers) => answers,
+            Err(status) => return refused(status),
+        };
+        let first = match answers.message().await {
+            Ok(Some(first)) => first,
+            Ok(None) => return Err(FileFailed::Unreachable("the open was cut short".to_owned())),
+            Err(status) => return refused(status),
+        };
+        let opened = wire_files::Opened::decode(first.bytes.as_slice())
+            .map_err(|error| FileFailed::Unreachable(error.to_string()))?;
+        let Some(wire_files::opened::Opened::Entry(entry)) = opened.opened else {
+            return Err(FileFailed::Unreachable(
+                "init opened the file without saying what it is".to_owned(),
+            ));
+        };
+        Ok(super::Opening::Held(Box::new(super::Held {
+            entry: from_wire(entry),
+            holding: super::Holding::Reach(Box::new(Opened {
+                ask,
+                answers,
+                path,
+                user: user.map(str::to_owned),
+            })),
+        })))
+    }
+
+    /// The regular file at `path` read once from its start to its end: one
+    /// Read, so that every byte is of the file that was there at its start.
+    pub async fn stream(
+        &self,
+        user: Option<&str>,
+        path: FilePath,
+    ) -> Result<super::Streamed, FileFailed> {
+        let (send, said) = mpsc::channel(1);
+        let request = wire_files::ReadRequest {
+            path: path.clone(),
+            offset: None,
+            length: None,
+            user: user.map(str::to_owned),
+        };
+        let _ = send.send(Bytes::from(request.encode_to_vec())).await;
+        drop(send);
+        let user = user.map(str::to_owned);
+        let failed =
+            move |path: &FilePath, status: Status| file_failure(path, user.as_deref(), &status);
+        let mut answers = self
+            .call(Method::Read, said)
+            .await
+            .map_err(|status| failed(&path, status))?;
+        let said = |chunk: Chunk| {
+            wire_files::Read::decode(chunk.bytes.as_slice())
+                .map_err(|error| FileFailed::Unreachable(error.to_string()))
+        };
+        let entry = match answers
+            .message()
+            .await
+            .map_err(|status| failed(&path, status))?
+        {
+            Some(chunk) => match said(chunk)?.read {
+                Some(wire_files::read::Read::Entry(entry)) => from_wire(entry),
+                _ => return Err(FileFailed::Unreachable("init sent no entry".to_owned())),
+            },
+            None => return Err(FileFailed::Unreachable("the read was cut short".to_owned())),
+        };
+        let (bytes, arrive) = mpsc::channel(4);
+        tokio::spawn(async move {
+            let mut arrived = 0u64;
+            loop {
+                let next = match answers.message().await {
+                    Ok(Some(chunk)) => said(chunk),
+                    Ok(None) => Err(FileFailed::Unreachable("the read was cut short".to_owned())),
+                    Err(status) => Err(failed(&path, status)),
+                };
+                let piece = match next.map(|read| read.read) {
+                    Ok(Some(wire_files::read::Read::Chunk(chunk))) => {
+                        arrived = arrived.saturating_add(chunk.bytes.len() as u64);
+                        Ok(Bytes::from(chunk.bytes))
+                    }
+                    Ok(Some(wire_files::read::Read::End(end))) if end.sent == arrived => return,
+                    Ok(Some(wire_files::read::Read::End(end))) => Err(FileFailed::SizeMismatch {
+                        said: end.sent,
+                        arrived,
+                    }),
+                    Ok(Some(wire_files::read::Read::Entry(_)) | None) => continue,
+                    Err(failed) => Err(failed),
+                };
+                let failed = piece.is_err();
+                if bytes.send(piece).await.is_err() || failed {
+                    return;
+                }
+            }
+        });
+        Ok(super::Streamed {
+            entry,
+            bytes: arrive,
+        })
+    }
+
     pub async fn write(
         &self,
         user: Option<&str>,
@@ -764,6 +890,59 @@ fn from_wire(entry: wire_files::Entry) -> Entry {
         uid: entry.uid,
         gid: entry.gid,
         symlink: entry.symlink,
+    }
+}
+
+/// A file init opened for this gateway and holds for as long as this lives:
+/// dropping it ends what is asked, and init lets the file go.
+pub struct Opened {
+    ask: mpsc::Sender<Bytes>,
+    answers: Streaming<Chunk>,
+    path: FilePath,
+    user: Option<String>,
+}
+
+impl Opened {
+    /// At most `length` bytes of the opened file from `offset`.
+    pub async fn piece(&mut self, offset: u64, length: u32) -> Result<Bytes, FileFailed> {
+        let gone =
+            || FileFailed::Unreachable("the file opened in the machine was let go".to_owned());
+        let asked = wire_files::OpenRequest {
+            request: Some(wire_files::open_request::Request::Piece(
+                wire_files::Piece {
+                    offset,
+                    length: u64::from(length),
+                },
+            )),
+        };
+        self.ask
+            .send(Bytes::from(asked.encode_to_vec()))
+            .await
+            .map_err(|_| gone())?;
+        let answer = self
+            .answers
+            .message()
+            .await
+            .map_err(|status| file_failure(&self.path, self.user.as_deref(), &status))?
+            .ok_or_else(gone)?;
+        match wire_files::Opened::decode(answer.bytes.as_slice())
+            .map_err(|error| FileFailed::Unreachable(error.to_string()))?
+            .opened
+        {
+            // Asked and answered are paired by their order: an answer for
+            // another offset than the one asked is a failure, never handed
+            // to this read as if it were its piece.
+            Some(wire_files::opened::Opened::Piece(read)) if read.offset == offset => {
+                Ok(Bytes::from(read.bytes))
+            }
+            Some(wire_files::opened::Opened::Piece(read)) => Err(FileFailed::Unreachable(format!(
+                "init answered the piece at {} of the opened file when the one at {offset} was asked",
+                read.offset
+            ))),
+            _ => Err(FileFailed::Unreachable(
+                "init answered a piece of the opened file with something else".to_owned(),
+            )),
+        }
     }
 }
 
