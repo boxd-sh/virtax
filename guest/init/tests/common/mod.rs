@@ -14,9 +14,9 @@ pub fn root() -> &'static Path {
     Path::new(env!("CARGO_BIN_EXE_virtax-init"))
 }
 
-/// The library built beside init from this tree's sources: a missing one,
-/// or one built from another tree or other sources (a target directory
-/// shared with another worktree, a build before a change), is refused.
+/// The library built beside init from the guest's sources as they are here:
+/// a missing one, or one built from other sources (a target directory shared
+/// with another worktree, a build before a change), is refused.
 pub fn built_library() -> PathBuf {
     let library = root().with_file_name("libvirtax_init.so");
     let bytes = std::fs::read(&library).unwrap_or_else(|error| {
@@ -25,12 +25,12 @@ pub fn built_library() -> PathBuf {
             library.display()
         )
     });
-    let built = format!("virtax-init built: {};", env!("VIRTAX_INIT_BUILT"));
+    let built = include_str!(concat!(env!("OUT_DIR"), "/built"));
     assert!(
         bytes
             .windows(built.len())
             .any(|window| window == built.as_bytes()),
-        "{} is not the library built from this tree's sources (built elsewhere, or before a change): cargo test does not build a cdylib, so run cargo build -p virtax-init first",
+        "{} is not the library built from these sources (built from another tree's, or before a change): cargo test does not build a cdylib, so run cargo build -p virtax-init first",
         library.display()
     );
     library
