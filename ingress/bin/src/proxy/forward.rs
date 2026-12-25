@@ -110,6 +110,7 @@ impl Forwarding {
                 };
                 let asking = match asked(request.headers(), request.uri()) {
                     Asked::Differ => return unanswered(Gone::TwoNames),
+                    Asked::Malformed => return malformed_request(),
                     Asked::NotAName => return unanswered(Gone::AnotherName),
                     Asked::Name(None) => None,
                     Asked::Name(Some(asking)) => match self.ours(&current, &asking.name) {
@@ -226,6 +227,9 @@ enum Asked {
     Name(Option<Asking>),
     NotAName,
     Differ,
+    /// Not a host and an optional numeric port, as Host's grammar has it:
+    /// no user, no port that is not a number.
+    Malformed,
 }
 
 /// A name a request asks for, and the port it gave with it.
@@ -252,6 +256,16 @@ impl Asking {
     }
 }
 
+fn malformed(authority: &Authority) -> bool {
+    let text = authority.as_str();
+    let after_host = text.rfind(']').map_or(text, |at| &text[at + 1..]);
+    text.contains('@')
+        || after_host.rfind(':').is_some_and(|at| {
+            let port = &after_host[at + 1..];
+            !port.is_empty() && port.parse::<u16>().is_err()
+        })
+}
+
 fn asked(headers: &HeaderMap, uri: &Uri) -> Asked {
     if headers.get_all(header::HOST).iter().nth(1).is_some() {
         return Asked::Differ;
@@ -261,8 +275,15 @@ fn asked(headers: &HeaderMap, uri: &Uri) -> Asked {
             .ok()
             .and_then(|host| host.parse::<Authority>().ok())
     });
+    if host
+        .as_ref()
+        .is_some_and(|host| host.as_ref().is_none_or(malformed))
+        || uri.authority().is_some_and(malformed)
+    {
+        return Asked::Malformed;
+    }
     match (host, uri.authority()) {
-        (Some(None), _) => Asked::NotAName,
+        (Some(None), _) => Asked::Malformed,
         (Some(Some(host)), Some(authority)) => match (Asking::of(&host), Asking::of(authority)) {
             (Some(host), Some(authority)) if host.name == authority.name => Asked::Name(Some(host)),
             (Some(_) | None, Some(_) | None) => Asked::Differ,
@@ -418,6 +439,18 @@ impl From<&Unreachable> for Gone {
             Unreachable::Nothing => Self::Silent,
         }
     }
+}
+
+/// A request whose Host or authority is not one: 400, with nothing more
+/// said, as for any request the node cannot read.
+fn malformed_request() -> Response<Body> {
+    let mut response = Response::new(
+        Full::new(Bytes::new())
+            .map_err(|never| match never {})
+            .boxed(),
+    );
+    *response.status_mut() = StatusCode::BAD_REQUEST;
+    response
 }
 
 fn unanswered(gone: Gone) -> Response<Body> {

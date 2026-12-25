@@ -217,7 +217,7 @@ async fn raw_status(at: Ipv4Addr, name: &str, request: &str) -> String {
 }
 
 #[tokio::test]
-async fn the_machine_is_sent_the_name_as_it_was_checked_never_as_it_was_spelled() {
+async fn a_malformed_host_is_400_and_the_machine_is_sent_the_name_as_it_was_checked() {
     let at = address(85);
     let made = certificate(&["*.example.test"]);
     let public = echo_http(at, "public").await;
@@ -238,16 +238,19 @@ async fn the_machine_is_sent_the_name_as_it_was_checked_never_as_it_was_spelled(
     let ingress = Ingress::start(at, &state).await;
 
     let mut send = http(tls(at, "public.example.test", &[]).await.unwrap()).await;
+    for malformed in [
+        "admin.example.test@public.example.test",
+        "admin.example.test:x@public.example.test:443",
+        "public.example.test:abc",
+        "public.example.test:99999",
+    ] {
+        let (status, body) = get(&mut send, malformed, "/").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{malformed}: {body}");
+        assert_eq!(body, "", "{malformed}");
+    }
     for (spelled, sent) in [
-        (
-            "admin.example.test@public.example.test",
-            "public.example.test",
-        ),
-        (
-            "admin.example.test:x@public.example.test:443",
-            "public.example.test:443",
-        ),
         ("public.example.test.", "public.example.test"),
+        ("PUBLIC.example.test:443", "public.example.test:443"),
     ] {
         let (status, body) = get(&mut send, spelled, "/").await;
         assert_eq!(status, StatusCode::OK, "{spelled}: {body}");
@@ -267,16 +270,19 @@ async fn the_machine_is_sent_the_name_as_it_was_checked_never_as_it_was_spelled(
     .await
     .unwrap();
     tokio::spawn(connection);
-    for (uri, sent) in [
-        (
-            "https://admin.example.test@public.example.test/",
-            "public.example.test",
-        ),
-        (
-            "https://public.example.test.:443/",
-            "public.example.test:443",
-        ),
-    ] {
+    let request = Request::get("https://admin.example.test@public.example.test/")
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+    let response = send.send_request(request).await.unwrap();
+    assert_eq!(
+        response.status(),
+        StatusCode::BAD_REQUEST,
+        "a user in :authority"
+    );
+    for (uri, sent) in [(
+        "https://public.example.test.:443/",
+        "public.example.test:443",
+    )] {
         let request = Request::get(uri).body(Empty::<Bytes>::new()).unwrap();
         let response = send.send_request(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK, "{uri}");
