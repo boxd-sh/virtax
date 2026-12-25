@@ -27,6 +27,16 @@ const DEVICE_NAME: usize = 15;
 
 pub type Orders = VmmClient<GrpcClientService<Channel>>;
 
+/// The vmm's orders as a plain gRPC client, for a call that passes a stream
+/// on and must fail, not end, when that stream fails (virtax_program::passed).
+pub fn orders_grpc(socket: &Path) -> tonic::client::Grpc<GrpcClientService<Channel>> {
+    tonic::client::Grpc::new(measured_channel(
+        virtax_program::unix_channel(socket),
+        virtax_vmm::proto::METHODS,
+        orders_trace_mode,
+    ))
+}
+
 pub fn orders(socket: &Path) -> Orders {
     VmmClient::new(measured_channel(
         virtax_program::unix_channel(socket),
