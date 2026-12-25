@@ -202,6 +202,11 @@ pub struct Point {
     pub segments: Vec<Placed>,
     #[serde(default)]
     pub disks: Vec<Disk>,
+    /// Each of the machine's disks at the ask, by its block's name and the
+    /// disk it was then: what a capture's hold must find the machine holding.
+    /// None known from a cluster that does not list them.
+    #[serde(default)]
+    pub blocks: Vec<Disk>,
     #[serde(default)]
     pub ready: bool,
     /// The cluster failed the point: nothing can finish it any more, so it is
@@ -1829,6 +1834,7 @@ impl State {
                 boot: moving.boot.clone(),
                 taken: None,
                 kept_in_pool: false,
+                blocks: Vec::new(),
                 segments: Vec::new(),
                 disks: Vec::new(),
                 ready: false,
@@ -2562,6 +2568,7 @@ mod tests {
                 boot: state.machines[&MachineId::from("m")].boot.clone(),
                 taken: None,
                 kept_in_pool: false,
+                blocks: Vec::new(),
                 segments: Vec::new(),
                 disks: Vec::new(),
                 ready: false,
@@ -2717,6 +2724,7 @@ mod tests {
                 boot: state.machines[&MachineId::from("m")].boot.clone(),
                 taken: None,
                 kept_in_pool: false,
+                blocks: Vec::new(),
                 segments: Vec::new(),
                 disks: Vec::new(),
                 ready: false,

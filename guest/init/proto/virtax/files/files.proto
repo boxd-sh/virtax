@@ -13,6 +13,13 @@ service Files {
   rpc Remove(RemoveRequest) returns (RemoveAnswer);
   rpc Rename(RenameRequest) returns (Entry);
   rpc Realpath(RealpathRequest) returns (RealpathAnswer);
+  // A regular file opened once and read at the offsets asked, in any order,
+  // for as long as the call lasts: first its entry, then the bytes of each
+  // piece asked, in the order asked. It is the file that was at the path at
+  // the opening, whatever is renamed over the path or removed from it
+  // meanwhile; it is let go when the caller ends what it asks or the call
+  // ends any other way.
+  rpc Open(stream OpenRequest) returns (stream Opened);
 }
 
 enum EntryType {
@@ -173,4 +180,37 @@ message NoSpace {
 
 message IoError {
   bytes path = 1;
+}
+
+message OpenStart {
+  bytes path = 1;
+  optional string user = 2;
+}
+
+// A piece of an opened file: at most `length` bytes from `offset`, fewer at
+// the file's end, none past it.
+message Piece {
+  uint64 offset = 1;
+  uint64 length = 2;
+}
+
+message OpenRequest {
+  oneof request {
+    OpenStart start = 1;
+    Piece piece = 2;
+  }
+}
+
+// The bytes of a piece of an opened file, with the offset it was asked at:
+// an answer is the piece asked, never the one before it.
+message PieceRead {
+  uint64 offset = 1;
+  bytes bytes = 2;
+}
+
+message Opened {
+  oneof opened {
+    Entry entry = 1;
+    PieceRead piece = 2;
+  }
 }
