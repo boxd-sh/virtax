@@ -77,6 +77,8 @@ enum Unmade {
     Busy { block: String, at: String },
     #[error("the machine has no interface for the net {0} yet")]
     NoInterface(String),
+    #[error("a newer telling came")]
+    Superseded,
     #[error(transparent)]
     Io(#[from] io::Error),
 }
@@ -151,14 +153,26 @@ impl Changed {
         nets: &[virtax_init_proto::init::NetSettings],
         host: &str,
         before: Option<&str>,
+        newer: &dyn Fn() -> bool,
     ) -> Result<(), Unmade> {
+        if newer() {
+            return Err(Unmade::Superseded);
+        }
         crate::hostname::set(host)?;
-        self.known
-            .set(nets)
-            .map_err(|unset| match crate::nets::Known::no_interface(&unset) {
+        self.known.set_unless(nets, newer).map_err(|unset| {
+            if crate::nets::Known::superseded(&unset) {
+                return Unmade::Superseded;
+            }
+            match crate::nets::Known::no_interface(&unset) {
                 Some(net) => Unmade::NoInterface(net.to_owned()),
                 None => Unmade::Io(io::Error::other(unset)),
-            })?;
+            }
+        })?;
+        // A newer telling came while the nets were set: nothing more of this
+        // one is applied, neither disks nor files nor the hostname's file.
+        if newer() {
+            return Err(Unmade::Superseded);
+        }
         let devices = Devices::open()?;
         if !self.dropped {
             disks::drop_into_image(&devices)?;
@@ -417,6 +431,10 @@ pub struct Machine {
     state: Mutex<State>,
     services: Services,
     serial: tokio::sync::Mutex<()>,
+    /// How many tellings (begins), stops and hand-offs have come: a begin
+    /// whose number is below it is no longer the newest word, and its wait
+    /// for a net's device gives up.
+    tellings: Arc<std::sync::atomic::AtomicU64>,
     log: Arc<Log>,
     children: Arc<Children>,
     ends: watch::Sender<u32>,
@@ -442,6 +460,26 @@ fn goes_off(state: &State, ending: Ending) -> bool {
         (None, WhenItEnds::RestartOnFailure) => !ending.failed(),
         (None, WhenItEnds::Stop) => true,
     }
+}
+
+/// Whether a newer word (a begin, a stop, a hand-off) has come since the one
+/// that holds it.
+#[derive(Debug, Clone)]
+struct Newer {
+    mine: u64,
+    tellings: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl Newer {
+    fn came(&self) -> bool {
+        self.tellings.load(std::sync::atomic::Ordering::SeqCst) > self.mine
+    }
+}
+
+/// What a begin a newer word overtook answers: its caller, when it still
+/// asks, tells init again.
+fn superseded() -> Status {
+    Status::aborted("a newer telling came")
 }
 
 fn policy(state: &State) -> WhenItEnds {
@@ -798,6 +836,7 @@ impl Machine {
                 Arc::clone(&children),
             ),
             serial: tokio::sync::Mutex::new(()),
+            tellings: Arc::default(),
             log: Log::new(handoff.lines),
             children,
             ends: watch::channel(0).0,
@@ -855,6 +894,10 @@ impl Machine {
     }
 
     pub async fn hand_off(&self) -> Handoff {
+        // A begin waiting for a net's device gives up, so that the next
+        // library is handed the machine at once; its caller is answered
+        // ABORTED and tells the next library again.
+        self.newer_word();
         let until = tokio::time::Instant::now() + HANDING;
         let _serial = match tokio::time::timeout_at(until, self.serial.lock()).await {
             Ok(serial) => Some(serial),
@@ -1055,8 +1098,55 @@ impl Machine {
         });
     }
 
+    /// Counts a newer word for the machine (a begin, a stop, a hand-off): a
+    /// begin in flight, waiting for a net's device, gives up at once.
+    fn newer_word(&self) -> u64 {
+        self.tellings
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            .saturating_add(1)
+    }
+
+    /// Begins as `request` says, in a task of its own: a begin runs to its
+    /// end, with the machine's serial held and what it did written back,
+    /// also when its caller has given it up, so that nothing of it is ever
+    /// applied after a newer telling. One that a newer telling overtakes
+    /// while it waits for a net's device gives up and applies nothing more.
     async fn begin(self: &Arc<Self>, request: BeginRequest) -> Result<BeginAnswer, Status> {
-        let _serial = self.serial.lock().await;
+        self.in_turn(move |machine, newer| async move { machine.begin_now(request, newer).await })
+            .await
+    }
+
+    /// Runs `work` in its turn, as the newest word for now: in a task of its
+    /// own, with the machine's serial held until it ends, whether or not its
+    /// caller still waits. A word that came after it (Newer) makes it give
+    /// up; one that came before it ran makes it run not at all.
+    async fn in_turn<T, Work, Done>(self: &Arc<Self>, work: Work) -> Result<T, Status>
+    where
+        T: Send + 'static,
+        Work: FnOnce(Arc<Self>, Newer) -> Done + Send + 'static,
+        Done: std::future::Future<Output = Result<T, Status>> + Send,
+    {
+        let newer = Newer {
+            mine: self.newer_word(),
+            tellings: Arc::clone(&self.tellings),
+        };
+        let machine = Arc::clone(self);
+        tokio::spawn(async move {
+            let _serial = machine.serial.lock().await;
+            if newer.came() {
+                return Err(superseded());
+            }
+            work(Arc::clone(&machine), newer).await
+        })
+        .await
+        .unwrap_or_else(|error| Err(internal(io::Error::other(error))))
+    }
+
+    async fn begin_now(
+        self: &Arc<Self>,
+        request: BeginRequest,
+        newer: Newer,
+    ) -> Result<BeginAnswer, Status> {
         let (dropped, mounted, marks, stopping, known, before) = {
             let state = self.state();
             (
@@ -1107,7 +1197,9 @@ impl Machine {
                 gone,
                 marks,
             };
-            let done = changed.make(mounts, &files, &nets, &host, before.as_deref());
+            let done = changed.make(mounts, &files, &nets, &host, before.as_deref(), &|| {
+                newer.came()
+            });
             (changed, done)
         })
         .await
@@ -1135,6 +1227,7 @@ impl Machine {
                 Unmade::NoInterface(net) => Status::failed_precondition(format!(
                     "the machine has no interface for the net {net} yet"
                 )),
+                Unmade::Superseded => superseded(),
                 Unmade::Io(error) => internal(error),
             })?;
             if made_from_another(state.begun.as_ref(), &request) {
@@ -1426,6 +1519,7 @@ impl Machine {
 
     async fn stop(&self, grace: f64) -> StopAnswer {
         self.stop_asked.send_replace(true);
+        self.newer_word();
         let _serial = self.serial.lock().await;
         let (pid, signal) = {
             let mut state = self.state();
@@ -1913,3 +2007,6 @@ mod handed;
 
 #[cfg(test)]
 mod told;
+
+#[cfg(test)]
+mod turns;
