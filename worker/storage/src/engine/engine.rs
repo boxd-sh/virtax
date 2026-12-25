@@ -2759,11 +2759,6 @@ impl Engine {
         Ok(None)
     }
 
-    /// Whether layer `name`, which the volume's record has live, is whole in
-    /// the pool from a map this worker wrote: this worker froze it, and the
-    /// cluster did not hear so.
-    /// The layers a freeze here made of `live`, each of the one before, in
-    /// order, that the record does not name yet.
     /// The layers a freeze here made of `live`, each of the one before, in
     /// order, that the record does not name yet. Refused when two layers
     /// here say they follow one: which a freeze made is not known.
@@ -2799,6 +2794,9 @@ impl Engine {
         Ok(followed)
     }
 
+    /// Whether layer `name`, which the volume's record has live, is whole in
+    /// the pool from a map this worker wrote: this worker froze it, and the
+    /// cluster did not hear so.
     fn froze_here(&self, name: &LayerName, segments: &[Segment]) -> Result<bool, EngineError> {
         // Only who wrote its map is read: a checkpoint slot with two places
         // is its writer's to settle as it opens the layer, not refused here.
