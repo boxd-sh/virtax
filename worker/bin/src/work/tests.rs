@@ -105,6 +105,16 @@ static ANSWERED_LATE: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 /// When a fake worker-1 was asked each Pushed, by every test, in order.
 static PUSHED_AT: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
 
+/// The blocks and nets a fake vmm held when it saved the state of a machine
+/// named `…as-held…`, by machine: a fake vmm that takes such a state holds
+/// what the state had, as a vmm carries on a state kept with other devices
+/// than its machine has (a device the state lacks left out, one only the
+/// state has stood in for, with no volume or address of its own).
+static SAVED_DEVICES: Mutex<BTreeMap<String, SavedDevices>> = Mutex::new(BTreeMap::new());
+
+/// The blocks and the nets a fake vmm held at a save, by name.
+type SavedDevices = (Vec<String>, Vec<String>);
+
 /// How far short of where it was told a fake worker-1 answers late.
 const SEGMENT_BEHIND: u64 = 64 << 20;
 
@@ -1442,10 +1452,29 @@ impl Vmm for FakeVmm {
                     states.restore(&machine, &state.bytes)?;
                 }
             }
-            held.holding = Some((
-                request.machine.unwrap_or_default(),
-                machine::Phase::Stopped.into(),
-            ));
+            let mut taken = request.machine.unwrap_or_default();
+            let saved = SAVED_DEVICES.lock().unwrap().get(&taken.id).cloned();
+            if let Some((blocks, nets)) = saved.filter(|_| held.taken_with_state) {
+                taken.blocks.retain(|block| blocks.contains(&block.name));
+                for block in &blocks {
+                    if !taken.blocks.iter().any(|held| held.name == *block) {
+                        taken.blocks.push(machine::Block {
+                            name: block.clone(),
+                            volume: String::new(),
+                        });
+                    }
+                }
+                taken.nets.retain(|net| nets.contains(&net.name));
+                for net in &nets {
+                    if !taken.nets.iter().any(|held| held.name == *net) {
+                        taken.nets.push(machine::Net {
+                            name: net.clone(),
+                            address: String::new(),
+                        });
+                    }
+                }
+            }
+            held.holding = Some((taken, machine::Phase::Stopped.into()));
         }
         self.6.gate.pass(overtaken::Step::Take).await;
         self.busy()
@@ -1716,6 +1745,23 @@ impl Vmm for FakeVmm {
             });
             if let Some(devices) = devices {
                 held.did.push(Did::Saved(devices));
+            }
+            if let Some((machine, _)) = held
+                .holding
+                .as_ref()
+                .filter(|(machine, _)| machine.id.contains("as-held"))
+            {
+                SAVED_DEVICES.lock().unwrap().insert(
+                    machine.id.clone(),
+                    (
+                        machine
+                            .blocks
+                            .iter()
+                            .map(|block| block.name.clone())
+                            .collect(),
+                        machine.nets.iter().map(|net| net.name.clone()).collect(),
+                    ),
+                );
             }
             if held
                 .holding

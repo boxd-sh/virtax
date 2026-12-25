@@ -580,3 +580,45 @@ fn a_file_no_longer_told_goes_though_the_rest_are_unchanged() {
     assert!(!at(root.path(), "/etc/k2").exists());
     assert_eq!(status(&at(root.path(), "/etc/k1")), k1, "left as it is");
 }
+
+/// Measurement only: tellings after a first, at a root on the file system
+/// TMPDIR is on: of files left as they are, of one among them changed, and
+/// of every one told anew.
+#[test]
+#[ignore = "a measurement"]
+fn measure_tellings() {
+    let cases: [(&str, usize, usize, usize); 6] = [
+        ("1 of 1 MiB unchanged", 1, 1 << 20, 0),
+        ("1 unchanged", 1, 200, 0),
+        ("100 unchanged", 100, 200, 0),
+        ("100, one changed", 100, 200, 1),
+        ("1 told anew", 1, 200, 1),
+        ("100 told anew", 100, 200, 100),
+    ];
+    for (what, count, size, changing) in cases {
+        let root = tempfile::tempdir().unwrap();
+        let told = |round: u8| -> Vec<File> {
+            (0..count)
+                .map(|n| {
+                    let fill = if n < changing { b'a' + round } else { b'a' };
+                    file(&format!("/etc/app/secret-{n}"), &vec![fill; size])
+                })
+                .collect()
+        };
+        tell(root.path(), &told(0), &[]).unwrap();
+        let mut took = Vec::new();
+        for round in 1..=40u8 {
+            let started = std::time::Instant::now();
+            tell(root.path(), &told(round), &[]).unwrap();
+            took.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        took.sort_by(f64::total_cmp);
+        println!(
+            "MEASURED a telling, {what}: median {:.3} ms (p10 {:.3}, p90 {:.3}; {} runs)",
+            took[took.len() / 2],
+            took[took.len() / 10],
+            took[took.len() * 9 / 10],
+            took.len()
+        );
+    }
+}
