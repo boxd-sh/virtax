@@ -719,11 +719,12 @@ impl Shared {
             .memory
             .clone()
             .map_or(Backing::Plain, Backing::Module);
+        let storage = self.storage.for_machine(&held.machine.id);
         let setup = Setup {
             machine: &held.machine,
             fittings: &held.fittings,
             memory: &memory,
-            storage: &self.storage,
+            storage: &storage,
             assets,
             out: self.out.clone(),
             endings,
@@ -772,11 +773,12 @@ impl Shared {
             .memory
             .clone()
             .map_or(Backing::Plain, Backing::Module);
+        let storage = self.storage.for_machine(&held.machine.id);
         let setup = Setup {
             machine: &held.machine,
             fittings: &held.fittings,
             memory: &memory,
-            storage: &self.storage,
+            storage: &storage,
             assets,
             out: self.out.clone(),
             endings,
@@ -1002,19 +1004,64 @@ fn broken(status: &Status) -> bool {
     )
 }
 
+/// What a stream this vmm answers carries, until the vmm stops: then it is
+/// finished when its machine had stopped (or there was none), and cut, an
+/// unavailable failure, when the vmm lets go of a machine that runs on (a
+/// move, a hibernation, the worker's stop), so that its caller opens it
+/// again where the machine is.
 fn until_stopped<T: Send + 'static>(
     answers: impl Stream<Item = Result<T, Status>> + Send + 'static,
     stopping: &CancellationToken,
+    shared: &Arc<Shared>,
 ) -> Answers<T> {
-    let stopping = stopping.clone();
-    let stopped = tokio_stream::once(()).then(move |()| {
-        let stopping = stopping.clone();
-        async move {
-            stopping.cancelled().await;
-            None
+    Box::pin(UntilStopped {
+        answers: Box::pin(answers),
+        stop: Some(Box::pin(stopping.clone().cancelled_owned())),
+        shared: Arc::clone(shared),
+    })
+}
+
+/// A stream until its vmm stops; see [`until_stopped`].
+struct UntilStopped<T> {
+    answers: Answers<T>,
+    /// The vmm's stop, until it has come; then the stream has ended or
+    /// failed and gives nothing more.
+    stop: Option<Pin<Box<tokio_util::sync::WaitForCancellationFutureOwned>>>,
+    shared: Arc<Shared>,
+}
+
+impl<T> Stream for UntilStopped<T> {
+    type Item = Result<T, Status>;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let Some(stop) = self.stop.as_mut() else {
+            return std::task::Poll::Ready(None);
+        };
+        if std::future::Future::poll(stop.as_mut(), cx).is_ready() {
+            self.stop = None;
+            let finished = machine_stopped(&lock(&self.shared.holding));
+            return std::task::Poll::Ready((!finished).then(|| Err(let_go_running())));
         }
-    });
-    Box::pin(answers.map(Some).merge(stopped).map_while(|answer| answer))
+        self.answers.as_mut().poll_next(cx)
+    }
+}
+
+/// Whether what this vmm holds has no machine running on: none, or one that
+/// stopped or is ending itself.
+fn machine_stopped(holding: &Holding) -> bool {
+    match holding {
+        Holding::Spare => true,
+        Holding::Busy(held) => held.ending || held.phase == Phase::Stopped,
+    }
+}
+
+/// What a stream ends with when its vmm lets go of a machine that runs on:
+/// unavailable, with no detail of its own, as a connection that broke.
+fn let_go_running() -> Status {
+    Status::unavailable("the machine runs on elsewhere; ask again where it is")
 }
 
 #[tonic::async_trait]
@@ -1493,7 +1540,11 @@ impl vmm_server::Vmm for Orders {
                 }),
             })
         });
-        Ok(Response::new(until_stopped(stream, &self.stopping)))
+        Ok(Response::new(until_stopped(
+            stream,
+            &self.stopping,
+            &self.shared,
+        )))
     }
 
     async fn console(
@@ -1533,7 +1584,11 @@ impl vmm_server::Vmm for Orders {
         });
         let stream = BroadcastStream::new(self.console.subscribe())
             .filter_map(|written| written.ok().map(|bytes| Ok(proto::Characters { bytes })));
-        Ok(Response::new(until_stopped(stream, &self.stopping)))
+        Ok(Response::new(until_stopped(
+            stream,
+            &self.stopping,
+            &self.shared,
+        )))
     }
 
     async fn call(
@@ -1749,13 +1804,17 @@ impl vmm_server::Vmm for Orders {
                     }
                     let file = file.map(virtax_machine::HostFile::from);
                     if let Some(vm) = running {
-                        vm.plug_block(&block, file.as_ref(), &shared.storage)
-                            .map_err(|error| {
-                                Status::unavailable(format!(
-                                    "cannot plug the block {}: {error:#}",
-                                    block.name
-                                ))
-                            })?;
+                        vm.plug_block(
+                            &block,
+                            file.as_ref(),
+                            &shared.storage.for_machine(&held.machine.id),
+                        )
+                        .map_err(|error| {
+                            Status::unavailable(format!(
+                                "cannot plug the block {}: {error:#}",
+                                block.name
+                            ))
+                        })?;
                     }
                     if let Some(file) = file {
                         held.fittings.files.insert(block.name.clone(), file);
