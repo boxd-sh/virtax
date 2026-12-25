@@ -568,15 +568,40 @@ pub fn link_of(dir: &Path) -> io::Result<Option<(String, String)>> {
         .and_then(|state| Some((state.follows?, state.layer))))
 }
 
-/// Takes away the link of the layer whose dir is `dir`: its `follows` file,
-/// and the link in its record if the record carries one, the record written
-/// again without it and made safe.
-pub fn forget_link(dir: &Path) -> std::io::Result<()> {
-    match fs::remove_file(dir.join(FOLLOWS)) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
+/// Takes away the link of the layer whose dir is `dir`, for good: its
+/// `follows` file, its removal made safe, and the link in its record if the
+/// record carries one, the record written again without it and made safe.
+/// Removes the `follows` file of the layer whose dir is `dir`, for good: the
+/// dir is synced after, so that a power loss never puts the file back. Every
+/// removal of a link goes through here: a file put back, whole or torn,
+/// beside the layer's record would be taken as a link again.
+pub fn remove_link(dir: &Path) -> std::io::Result<()> {
+    let link = dir.join(FOLLOWS);
+    match fs::remove_file(&link) {
+        Ok(()) => {
+            crate::durable::removed(&link);
+            sync_dir(dir)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
     }
+}
+
+/// Syncs layer dir `dir`: what was removed from it is removed for good.
+pub fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    if crate::durable::sync_fails(dir) {
+        return Err(io::Error::other("the sync of the layer's dir failed"));
+    }
+    fs::File::open(dir)?.sync_all()?;
+    crate::durable::dir_synced(dir);
+    Ok(())
+}
+
+pub fn forget_link(dir: &Path) -> std::io::Result<()> {
+    // For good before the layer it named is written again: a power loss that
+    // put the link back would have the next start go on in the layer the
+    // freeze made, over what was written since.
+    remove_link(dir)?;
     let path = dir.join("layer");
     let Some(state) = fs::read(&path)
         .ok()
@@ -747,6 +772,11 @@ impl LayerStore {
         // and xfs have already committed the dir's making, so this one most
         // often finds nothing left to write.
         if made && record == Record::Synced {
+            if crate::durable::record_fails(store.dir()) {
+                return Err(io(format!("syncing {}", root.display()))(io::Error::other(
+                    "the sync of the layers' root failed",
+                )));
+            }
             fs::File::open(root)
                 .and_then(|parent| parent.sync_all())
                 .map_err(io(format!("syncing {}", root.display())))?;
@@ -1691,6 +1721,44 @@ impl LayerStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A link removed by `remove_link` stays removed across a power loss:
+    /// its dir is synced after the file goes. Removed without that sync,
+    /// the power loss puts it back.
+    #[cfg(feature = "testing")]
+    #[test]
+    fn a_link_removed_stays_removed_across_a_power_loss() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        crate::durable::watch(root.path());
+        for synced in [true, false] {
+            let dir = root.path().join(format!("v-{synced}"));
+            fs::create_dir_all(&dir).expect("a layer's dir");
+            let link = dir.join(FOLLOWS);
+            fs::write(&link, "v-0\nv-1\n").expect("a link");
+            fs::File::open(&link)
+                .and_then(|file| file.sync_all())
+                .expect("made safe");
+            crate::durable::synced(&link);
+            match synced {
+                true => remove_link(&dir).expect("removed"),
+                false => {
+                    fs::remove_file(&link).expect("removed");
+                    crate::durable::removed(&link);
+                }
+            }
+        }
+        crate::durable::PowerLoss::cut(root.path())
+            .come_back()
+            .expect("the disk comes back");
+        assert!(
+            !root.path().join("v-true").join(FOLLOWS).exists(),
+            "a link remove_link removed stays removed"
+        );
+        assert!(
+            root.path().join("v-false").join(FOLLOWS).exists(),
+            "a removal its dir's sync never made safe is put back (the model's control)"
+        );
+    }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum Event {
