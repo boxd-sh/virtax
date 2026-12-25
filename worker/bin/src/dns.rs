@@ -997,9 +997,9 @@ async fn conversation(mut stream: TcpStream, scope: Scope, asker: Ipv4Addr, curr
         let mut framed = Vec::with_capacity(reply.len() + 2);
         framed.extend_from_slice(&length.to_be_bytes());
         framed.extend_from_slice(&reply);
-        if stream.write_all(&framed).await.is_err() {
+        let Ok(Ok(())) = tokio::time::timeout(TCP_IDLE, stream.write_all(&framed)).await else {
             return;
-        }
+        };
     }
 }
 
@@ -2614,5 +2614,60 @@ sys.stdin.read()
     async fn what_the_resolver_holds_at_its_bounds() {
         connections_held_by(60).await;
         questions_held_by(1000).await;
+    }
+
+    /// A machine that asks over TCP and never reads its answers: once they
+    /// fill what the kernels hold, the resolver's answer cannot be written,
+    /// and the connection is closed within TCP_IDLE, its place given back.
+    #[tokio::test]
+    async fn a_connection_that_asks_and_never_reads_is_closed_within_a_short_while() {
+        let machines = (2..=60)
+            .map(|last| {
+                machine(
+                    &format!("mch_{last}"),
+                    model::Phase::Running,
+                    "net_a",
+                    &format!("127.0.2.{last}"),
+                    &["many"],
+                )
+            })
+            .collect::<Vec<_>>();
+        let directory = Directory::new(
+            &crate::machines_held::with(cluster::State::default(), machines),
+            "worker-0",
+        );
+        let (_, tcp, stop, _keep, bounds) = served_with_bounds(directory, Vec::new()).await;
+        let asker = Asker::Machine(Arc::from("mch_2"));
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        socket
+            .bind(SocketAddr::from((Ipv4Addr::new(127, 0, 2, 2), 0)))
+            .unwrap();
+        let (_unread, mut asking) = socket.connect(tcp).await.unwrap().into_split();
+        let asked = question("many.", RecordType::A);
+        let mut framed = u16::try_from(asked.len()).unwrap().to_be_bytes().to_vec();
+        framed.extend_from_slice(&asked);
+        let writer = tokio::spawn(async move { while asking.write_all(&framed).await.is_ok() {} });
+        for _ in 0..100 {
+            if bounds.conversations.of(&asker) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(bounds.conversations.of(&asker), 1);
+        let began = tokio::time::Instant::now();
+        while bounds.conversations.of(&asker) == 1 && began.elapsed() < TCP_IDLE * 5 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            bounds.conversations.of(&asker),
+            0,
+            "the place is given back once the answer cannot be written for TCP_IDLE"
+        );
+        tokio::time::timeout(Duration::from_secs(5), writer)
+            .await
+            .expect("the asker's writes fail once the connection is closed")
+            .unwrap();
+        stop.cancel();
     }
 }
