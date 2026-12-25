@@ -5933,15 +5933,16 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// worker they came from, which no new store refuses).
     fn keep_held(&self, keeping: durable::Keeping) {
         self.mark_served();
-        let (bytes, generation, left) = {
+        // Told under the same lock as the bytes are taken: two keeps at once
+        // never leave the older release points told after the newer.
+        let (bytes, generation) = {
             let held = lock(&self.held);
+            self.parts.link.heard.keep_left(held.left());
             (
                 serde_json::to_vec_pretty(&*held),
                 self.held_file.generation(),
-                held.left(),
             )
         };
-        self.parts.link.heard.keep_left(left);
         match bytes {
             Ok(bytes) => self.held_file.keep(
                 &*self.steps,
