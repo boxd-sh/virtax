@@ -833,6 +833,11 @@ pub fn order(argument: *abi.PutAway) c_int {
             while (beyond < stateWords(count) * per_word) : (beyond += 1) {
                 map[beyond / per_word] |= @as(u64, @backingInt(State.used)) << shiftOf(beyond);
             }
+            // No machine is held to a keep while close waits for the reads on
+            // their way, under the module's lock: no fault then waits on that
+            // lock to make room (makeRoom takes it only over keep). The keep
+            // asked is stored below.
+            @atomicStore(u64, &keep, no_limit, .release);
             close();
             // The count before the map: see stateOf.
             @atomicStore(u64, &slots, count, .seq_cst);
@@ -841,6 +846,11 @@ pub fn order(argument: *abi.PutAway) c_int {
             @atomicStore(?[*]u64, &states, map, .seq_cst);
             @memcpy(&path, &argument.into);
         } else {
+            // No machine is held to a keep while close waits for the reads on
+            // their way, under the module's lock: no fault then waits on that
+            // lock to make room (makeRoom takes it only over keep). The keep
+            // asked is stored below.
+            @atomicStore(u64, &keep, no_limit, .release);
             close();
         }
     }
