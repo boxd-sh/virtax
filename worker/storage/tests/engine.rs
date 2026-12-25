@@ -5172,6 +5172,9 @@ mod restarted;
 #[path = "engine/power_loss.rs"]
 mod power_loss;
 
+#[path = "engine/warm_bench.rs"]
+mod warm_bench;
+
 struct CrashingAtFrozen {
     inner: Arc<View>,
     armed: Arc<AtomicBool>,

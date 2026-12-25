@@ -7,6 +7,7 @@ use tonic::codec::{Codec, DecodeBuf, Decoder, EncodeBuf, Encoder};
 use tonic::codegen::http::uri::PathAndQuery;
 use tonic::transport::{Channel, Endpoint, Uri};
 use tonic::{Response, Status};
+use virtax_program::passed::{FailingCodec, Passed, failing, pass_on};
 
 use crate::proto::{CallRequest, Characters};
 use crate::vm::virtio::vsock::Connector;
@@ -139,13 +140,21 @@ pub async fn call_with_parent(
         }
         GuestCallKind::Streaming => None,
     };
+    // What the caller says goes on to init until it ends where the caller
+    // ended it; a stream that fails fails the call to init, not ends it.
+    let (send, receive) = tokio::sync::mpsc::channel(16);
+    if let Some(characters) = first.said {
+        let _ = send
+            .send(Passed::Message(Bytes::from(characters.bytes)))
+            .await;
+    }
+    let mut failed = pass_on(
+        said,
+        |request: CallRequest| request.said.map(|characters| Bytes::from(characters.bytes)),
+        send,
+    );
     let run = async move {
-        let messages = tokio_stream::iter(first.said)
-            .chain(
-                said.map_while(Result::ok)
-                    .filter_map(|request| request.said),
-            )
-            .map(|characters| Bytes::from(characters.bytes));
+        let messages = tokio_stream::wrappers::ReceiverStream::new(receive);
         let mut client = tonic::client::Grpc::new(channel)
             .max_decoding_message_size(MOST_MESSAGE)
             .max_encoding_message_size(MOST_MESSAGE);
@@ -153,7 +162,7 @@ pub async fn call_with_parent(
             Status::unavailable(format!("the machine cannot be reached: {error}"))
         })?;
         let (metadata, answers, _) = client
-            .streaming(tonic::Request::new(messages), path, Raw)
+            .streaming(tonic::Request::new(messages), path, FailingCodec(Raw))
             .await?
             .into_parts();
         Ok::<_, Status>((metadata, answers))
@@ -164,6 +173,10 @@ pub async fn call_with_parent(
     };
     let (metadata, answers) = match called {
         Ok(called) => called,
+        Err(_) if let Some(said) = failed.now() => {
+            let answers: Answers = Box::pin(tokio_stream::iter([Err(said)]));
+            return Ok(Response::new(answers));
+        }
         Err(status) => {
             if let Some(span) = &span {
                 finish_grpc_span(span, status.code() as i32, Some(status.message()), true);
@@ -177,8 +190,11 @@ pub async fn call_with_parent(
         })
     });
     let answers: Answers = match span {
-        Some(span) => Box::pin(TracedStream::new(answers, span, Side::Server)),
-        None => Box::pin(answers),
+        Some(span) => Box::pin(failing(
+            TracedStream::new(answers, span, Side::Server),
+            failed,
+        )),
+        None => Box::pin(failing(answers, failed)),
     };
     Ok(Response::from_parts(
         metadata,
@@ -302,5 +318,129 @@ mod tests {
             .await
             .expect_err("a message past the bound fails the call");
         assert_ne!(past.code(), tonic::Code::Ok, "{past:?}");
+    }
+
+    /// A fake init whose Write notes how its stream ended: whole, where its
+    /// sender ended it, or failed. It is a plain tonic server, as an init
+    /// from before the rule is (no CutIsFailure of its own).
+    #[derive(Clone, Default)]
+    struct Writes(std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>);
+
+    #[tonic::async_trait]
+    impl virtax_init_proto::files::files_server::Files for Writes {
+        async fn write(
+            &self,
+            request: tonic::Request<tonic::Streaming<virtax_init_proto::files::WriteRequest>>,
+        ) -> Result<tonic::Response<virtax_init_proto::files::Entry>, Status> {
+            let mut said = request.into_inner();
+            loop {
+                match said.message().await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        self.0.lock().unwrap().push("whole");
+                        return Ok(tonic::Response::new(Default::default()));
+                    }
+                    Err(status) => {
+                        self.0.lock().unwrap().push("failed");
+                        return Err(status);
+                    }
+                }
+            }
+        }
+    }
+
+    async fn writing(writes: Writes) -> Channel {
+        let (ours, theirs) = tokio::io::duplex(1 << 20);
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(virtax_init_proto::files::files_server::FilesServer::new(
+                    writes,
+                ))
+                .serve_with_incoming(tokio_stream::once(Ok::<_, std::io::Error>(theirs))),
+        );
+        let ours = std::sync::Arc::new(std::sync::Mutex::new(Some(ours)));
+        Endpoint::from_static("http://machine")
+            .connect_with_connector(tower::service_fn(move |_: Uri| {
+                let taken = ours.lock().ok().and_then(|mut held| held.take());
+                async move {
+                    taken
+                        .map(TokioIo::new)
+                        .ok_or_else(|| std::io::Error::other("one connection only"))
+                }
+            }))
+            .await
+            .expect("an in-memory connection")
+    }
+
+    fn write_piece(first: bool) -> Result<CallRequest, Status> {
+        use prost::Message;
+        let request = virtax_init_proto::files::WriteRequest {
+            path: b"/tmp/f".to_vec(),
+            bytes: (!first).then(|| virtax_init_proto::files::Chunk {
+                bytes: vec![7; 1024],
+            }),
+            ..Default::default()
+        };
+        Ok(CallRequest {
+            method: if first {
+                "/virtax.files.Files/Write".into()
+            } else {
+                String::new()
+            },
+            said: Some(Characters {
+                bytes: request.encode_to_vec(),
+            }),
+        })
+    }
+
+    /// What the vmm passes on to init ends only where its sender
+    /// ended it. A stream that fails (here as a message too large fails it)
+    /// fails the call to init, which sees it fail and takes nothing as whole,
+    /// and the caller is answered with what the stream failed with. Init here
+    /// is a plain tonic server, as an older init is: it refuses the cut write
+    /// all the same.
+    #[tokio::test]
+    async fn a_stream_that_fails_on_its_way_to_init_fails_the_call_and_never_ends_it() {
+        let writes = Writes::default();
+        let channel = writing(writes.clone()).await;
+        let said = tokio_stream::iter([
+            write_piece(true),
+            write_piece(false),
+            Err(Status::out_of_range("decoded message length too large")),
+        ]);
+        let mut answers = call(channel, said)
+            .await
+            .expect("the call is made")
+            .into_inner();
+        let first = answers.next().await.expect("an answer");
+        assert_eq!(
+            first.map(|_| ()).map_err(|status| status.code()),
+            Err(tonic::Code::OutOfRange),
+            "the caller hears what the stream failed with"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while writes.0.lock().unwrap().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("init hears of the call's end");
+        assert_eq!(
+            *writes.0.lock().unwrap(),
+            ["failed"],
+            "init never took it as whole"
+        );
+
+        let writes = Writes::default();
+        let channel = writing(writes.clone()).await;
+        let said = tokio_stream::iter([write_piece(true), write_piece(false)]);
+        let mut answers = call(channel, said)
+            .await
+            .expect("the call is made")
+            .into_inner();
+        while let Some(answer) = answers.next().await {
+            answer.expect("a stream that ends is a whole write");
+        }
+        assert_eq!(*writes.0.lock().unwrap(), ["whole"]);
     }
 }
