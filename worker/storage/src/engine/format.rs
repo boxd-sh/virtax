@@ -640,10 +640,26 @@ pub struct LayerState {
     pub segment: u64,
     pub chunk: u64,
     pub local_from: u64,
+    /// The layer this one follows, made by a freeze here: read from a record
+    /// that carries it, never written into one by this build (a build one
+    /// release older reads only the record without it).
+    pub follows: Option<String>,
 }
 
 impl LayerState {
+    /// The record without its link, which every build reads.
     pub fn encode(&self) -> Vec<u8> {
+        self.encoded(false)
+    }
+
+    /// The record with its link, if it has one: the form a later build
+    /// writes, read by this one.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn encode_with_link(&self) -> Vec<u8> {
+        self.encoded(true)
+    }
+
+    fn encoded(&self, link: bool) -> Vec<u8> {
         let mut body = Vec::new();
         body.extend_from_slice(b"VXLL");
         body.extend_from_slice(&VERSION.to_le_bytes());
@@ -652,23 +668,41 @@ impl LayerState {
         body.extend_from_slice(&self.chunk.to_le_bytes());
         body.extend_from_slice(&self.local_from.to_le_bytes());
         body.extend_from_slice(self.layer.as_bytes());
+        if link && let Some(follows) = &self.follows {
+            body.extend_from_slice(&(follows.len() as u16).to_le_bytes());
+            body.extend_from_slice(follows.as_bytes());
+        }
         sealed_record(body)
     }
 
+    /// A record without a link, or with one after the layer's name.
     pub fn decode(record: &[u8]) -> Result<Self, FormatError> {
         opened_record(record, b"VXLL")?;
         let get = Get { bytes: record };
         let len = usize::from(get.u16(6)?);
-        if record.len() != 32 + len + 4 {
-            return Err(FormatError::Invalid(
-                "a layer's local state has the wrong length",
-            ));
-        }
+        let follows = match record.len().checked_sub(32 + len + 4) {
+            Some(0) => None,
+            Some(rest) if rest >= 2 => {
+                let link = usize::from(get.u16(32 + len)?);
+                if rest != 2 + link || link == 0 {
+                    return Err(FormatError::Invalid(
+                        "a layer's local state has the wrong length",
+                    ));
+                }
+                Some(get.text(32 + len + 2, link)?)
+            }
+            _ => {
+                return Err(FormatError::Invalid(
+                    "a layer's local state has the wrong length",
+                ));
+            }
+        };
         Ok(Self {
             segment: get.u64(8)?,
             chunk: get.u64(16)?,
             local_from: get.u64(24)?,
             layer: get.text(32, len)?,
+            follows,
         })
     }
 }
@@ -1047,12 +1081,32 @@ mod tests {
             segment: 1 << 26,
             chunk: 1 << 24,
             local_from: 5,
+            follows: None,
         };
         assert_eq!(LayerState::decode(&state.encode()), Ok(state.clone()));
         let encoded = state.encode();
         flips_are_caught(&encoded, encoded.len(), |bad| {
             LayerState::decode(bad).is_ok()
         });
+        // A record with its link, as a later build writes it, is read with
+        // it; this build writes it without.
+        let linked = LayerState {
+            follows: Some("v-0".to_owned()),
+            ..state.clone()
+        };
+        assert_eq!(
+            LayerState::decode(&linked.encode_with_link()),
+            Ok(linked.clone())
+        );
+        assert_eq!(linked.encode(), state.encode());
+        let encoded = linked.encode_with_link();
+        flips_are_caught(&encoded, encoded.len(), |bad| {
+            LayerState::decode(bad).is_ok()
+        });
+        // No prefix of a linked record past the unlinked length is read.
+        for cut in state.encode().len()..encoded.len() {
+            assert!(LayerState::decode(&encoded[..cut]).is_err(), "{cut}");
+        }
         let pinned = PinnedOpen {
             layer: "v-0".to_owned(),
             segment: 1 << 26,

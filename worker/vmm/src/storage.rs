@@ -6,7 +6,7 @@ use tokio::runtime::Handle;
 use tonic::Code;
 use tonic::transport::Channel;
 use tracing::Instrument;
-use virtax_machine::{BlockName, VolumeName};
+use virtax_machine::{BlockName, MachineId, VolumeName};
 use virtax_program::telemetry::grpc::{GrpcClientService, always_traced, traced_channel};
 use virtax_storage::storage_client::StorageClient;
 use virtax_storage::{AttachRequest, DetachRequest};
@@ -28,6 +28,8 @@ pub struct Storage {
     runtime: Handle,
     detach_bound: Duration,
     attach_bound: Duration,
+    /// The machine this vmm runs, said at every attach.
+    machine: Option<MachineId>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -38,6 +40,10 @@ pub enum Refused {
     CannotServe { volume: VolumeName, reason: String },
     #[error("the storage server does not know this vmm as a caller: {0}")]
     UnknownCaller(String),
+    /// The volume is served on this worker to a live vmm of another machine:
+    /// the storage server's own words, which name it.
+    #[error("{0}")]
+    Attached(String),
     #[error("the storage server cannot attach the volume {volume}: {status}")]
     Unreachable {
         volume: VolumeName,
@@ -108,6 +114,16 @@ impl Storage {
             runtime,
             detach_bound: DETACH_BOUND,
             attach_bound: ATTACH_BOUND,
+            machine: None,
+        }
+    }
+
+    /// The same storage server, for the vmm of `machine`: each attach says it.
+    #[must_use]
+    pub fn for_machine(&self, machine: &MachineId) -> Self {
+        Self {
+            machine: Some(machine.clone()),
+            ..self.clone()
         }
     }
 
@@ -130,6 +146,11 @@ impl Storage {
         let request = AttachRequest {
             volume: volume.to_string(),
             r#as: block.to_string(),
+            machine: self
+                .machine
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_default(),
         };
         let bound = self.attach_bound;
         let answered = wait(&self.runtime, async move {
@@ -159,6 +180,7 @@ impl Storage {
                     reason: status.message().to_owned(),
                 },
                 Code::PermissionDenied => Refused::UnknownCaller(status.message().to_owned()),
+                Code::FailedPrecondition => Refused::Attached(status.message().to_owned()),
                 _ => Refused::Unreachable {
                     volume: volume.clone(),
                     status,
@@ -389,6 +411,82 @@ mod tests {
             .expect("the attach ended: the vmm waited for good on an attach never answered");
         assert!(unreachable, "an attach never answered is unreachable");
         assert!(took < Duration::from_secs(3), "the attach took {took:?}");
+    }
+
+    /// A storage server whose volume a vmm of another machine has: it keeps
+    /// the machine each attach said, and refuses as the storage server does.
+    #[derive(Default, Clone)]
+    struct HeldElsewhere {
+        said: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[tonic::async_trait]
+    impl virtax_storage::storage_server::Storage for HeldElsewhere {
+        async fn attach(
+            &self,
+            request: tonic::Request<AttachRequest>,
+        ) -> Result<tonic::Response<virtax_storage::AttachAnswer>, tonic::Status> {
+            let request = request.into_inner();
+            self.said
+                .lock()
+                .expect("not poisoned")
+                .push(request.machine);
+            Err(tonic::Status::failed_precondition(format!(
+                "its disk {} is served here to machine machine-1, which still runs",
+                request.volume
+            )))
+        }
+
+        async fn detach(
+            &self,
+            _request: tonic::Request<DetachRequest>,
+        ) -> Result<tonic::Response<virtax_storage::DetachAnswer>, tonic::Status> {
+            std::future::pending().await
+        }
+    }
+
+    /// A vmm says its machine at every attach, and a refusal for a disk
+    /// another machine here has keeps the storage server's words: those of a
+    /// start and of a plug alike, as both attach through here.
+    #[test]
+    fn an_attach_says_its_machine_and_a_disk_another_machine_has_is_refused_in_its_words() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let directory = tempfile::tempdir().expect("a directory");
+        let blocks = directory.path().join("blocks.sock");
+        let stop = tokio_util::sync::CancellationToken::new();
+        let server = HeldElsewhere::default();
+        runtime.block_on(async {
+            let router = tonic::transport::Server::builder().add_service(
+                virtax_storage::storage_server::StorageServer::new(server.clone()),
+            );
+            let (at, stopping) = (blocks.clone(), stop.clone());
+            tokio::spawn(async move { virtax_program::serve_unix(router, &at, stopping).await });
+            while !blocks.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        let storage = Storage::new(&blocks, runtime.handle().clone());
+        let refused = storage
+            .for_machine(&MachineId::from("machine-2"))
+            .attach(&VolumeName::from("disk-d"), &BlockName::from("data"));
+        match refused {
+            Err(refused @ Refused::Attached(_)) => assert_eq!(
+                refused.to_string(),
+                "its disk disk-d is served here to machine machine-1, which still runs"
+            ),
+            Err(other) => panic!("refused otherwise: {other}"),
+            Ok(_) => panic!("attached"),
+        }
+        let _ = storage.attach(&VolumeName::from("disk-d"), &BlockName::from("data"));
+        assert_eq!(
+            *server.said.lock().expect("not poisoned"),
+            vec!["machine-2".to_owned(), String::new()],
+            "the machine is said, and none by a storage made for no machine"
+        );
+        stop.cancel();
     }
 
     #[test]

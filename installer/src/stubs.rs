@@ -85,3 +85,22 @@ pub fn hold_the_lock_of(dir: &Path) -> std::fs::File {
     held.lock().expect("a run that stopped holds the lock");
     held
 }
+
+/// Says that a test is skipped on this machine: on standard error, and in the
+/// file VIRTAX_CHECK_SKIPPED names, so that ./check says how many it skipped.
+/// The line goes to the file in one write, whole: root tests run side by side,
+/// and a line written in pieces would be cut into by another test's.
+pub fn say_skipped(line: &str) {
+    eprintln!("{line}");
+    if let Ok(file) = std::env::var("VIRTAX_CHECK_SKIPPED") {
+        said_skipped(Path::new(&file), line);
+    }
+}
+
+/// Writes `line` to `file` in one write. Opened, never made: root may not make
+/// a file of another user's in /tmp (protected_regular), and ./check makes it.
+pub fn said_skipped(file: &Path, line: &str) {
+    if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(file) {
+        drop(file.write_all(format!("{line}\n").as_bytes()));
+    }
+}
