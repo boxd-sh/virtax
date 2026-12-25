@@ -1160,6 +1160,9 @@ struct StartsOf {
     /// The vmms' machines end as they start, before they run, with this
     /// reason, none as a vmm of an older build gives.
     ending: Mutex<Option<Option<String>>>,
+    /// The vmms refuse every start as a vmm that cannot build the machine on
+    /// its host does (CannotStart), with this reason.
+    cannot_build: Mutex<Option<String>>,
     asked: std::sync::atomic::AtomicUsize,
     /// The vmms are of a build that cannot be built ahead for a machine.
     old: std::sync::atomic::AtomicBool,
@@ -1484,6 +1487,15 @@ impl Vmm for FakeVmm {
         if self.6.refusing.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(Status::failed_precondition(
                 "the state cannot be read: it is not a state a vmm saved",
+            ));
+        }
+        let cannot_build = self.6.cannot_build.lock().unwrap().clone();
+        if let Some(why) = cannot_build {
+            return Err(virtax_program::failure(
+                tonic::Code::Unavailable,
+                format!("the machine cannot start: {why}"),
+                "virtax.machine.CannotStart",
+                &machine::CannotStart { why },
             ));
         }
         let ending = self.6.ending.lock().unwrap().clone();
