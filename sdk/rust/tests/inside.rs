@@ -630,3 +630,47 @@ async fn a_write_racing_the_end_never_loses_what_came() {
         assert_eq!(got.last(), Some(&Written::Exited(Ended::Code(0))));
     }
 }
+
+/// A command's input larger than one message may be arrives whole and in order, cut by the SDK.
+#[tokio::test]
+async fn a_commands_input_larger_than_a_message_arrives_whole() {
+    const MIB: usize = 1 << 20;
+    let (fake, client) = Fake::start().await;
+    fake.stream(
+        "Inside.Exec",
+        &[api::Written {
+            written: Some(api::written::Written::Exited(api::Exited {
+                exited: Some(api::exited::Exited::Code(0)),
+            })),
+        }],
+    );
+    let whole: Vec<u8> = [vec![b'a'; MIB], vec![b'b'; 5 * MIB], vec![b'c'; MIB]].concat();
+    let written: Vec<Written> = client
+        .machine("mch_1")
+        .exec(
+            Exec::new(["wc", "-c"]),
+            tokio_stream::iter([Typed::Chunk(whole.clone()), Typed::End]),
+        )
+        .await
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+        .await;
+    assert_eq!(written, [Written::Exited(Ended::Code(0))]);
+    let typed: Vec<Vec<u8>> = fake
+        .asked::<api::ExecRequest>("Inside.Exec")
+        .into_iter()
+        .filter_map(|message| match message.request {
+            Some(api::exec_request::Request::Typed(api::Typed {
+                typed: Some(api::typed::Typed::Bytes(bytes)),
+            })) => Some(bytes),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        typed
+            .iter()
+            .all(|piece| !piece.is_empty() && piece.len() <= MIB)
+    );
+    assert!(typed.concat() == whole);
+}

@@ -1,3 +1,4 @@
+import { pieces } from "./pieces.js";
 import type { MachineId } from "../common.js";
 import type { As, FsEntry, FsEntryType, FsPath, FsWriteData, MachineFs } from "../fs.js";
 import type { OciMachine } from "../machine.js";
@@ -48,18 +49,13 @@ function as(options: As): W {
   return options.user !== undefined ? { user: options.user } : {};
 }
 
-export const writeChunk = 1 << 20;
-
-function* cut(whole: Uint8Array): Iterable<Uint8Array> {
-  for (let at = 0; at < whole.byteLength; at += writeChunk) yield whole.subarray(at, at + writeChunk);
-}
 
 async function* chunksOf(data: FsWriteData): AsyncIterable<Uint8Array> {
   if (typeof data === "string" || data instanceof Uint8Array) {
-    yield* cut(bytes(data));
+    yield* pieces(bytes(data));
     return;
   }
-  for await (const chunk of data as AsyncIterable<Uint8Array>) yield* cut(chunk);
+  for await (const chunk of data as AsyncIterable<Uint8Array>) yield* pieces(chunk);
 }
 
 export class Files implements MachineFs {
