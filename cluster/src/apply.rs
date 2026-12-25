@@ -1807,6 +1807,25 @@ pub fn not_whole(state: &State, disk: &str) -> Option<model::DiskNotWhole> {
     })
 }
 
+/// Why `disk` is not given to a machine, nor removed: no machine has it,
+/// yet a worker still holds it, open nowhere, for the machine it was taken
+/// from (unplugged, or its machine removed) until that worker says it let
+/// it go: that machine's guest may still have it. Asked again once the
+/// worker has let it go, the same call goes through. A disk a machine still
+/// has is left to the refusal of a disk in use. Control asks it before it
+/// proposes a plug, a machine or a removal of a disk.
+pub fn held_for_another(state: &State, disk: &str) -> Option<model::DiskNotLetGo> {
+    if using(state, disk).is_some() {
+        return None;
+    }
+    let volume = volume(state, disk)?;
+    let holder = volume.held.as_ref().filter(|_| volume.open.is_none())?;
+    Some(model::DiskNotLetGo {
+        disk: String::from(disk),
+        worker: holder.clone(),
+    })
+}
+
 /// Whether `disk` is still being let go, or is nobody's to mark yet: the
 /// machine that has it is on its way between two workers (until it runs on
 /// one of them the worker it came from may still take it back); it is being
