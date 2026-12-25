@@ -2257,3 +2257,69 @@ fn reads_of_pages_put_away_go_at_the_files_rate() {
     );
     stop_putting_away(&control);
 }
+
+/// Gives `file` journalled data (`chattr +j`, FS_JOURNAL_DATA_FL), as a
+/// put-away file on an ext4 mounted with data=journal has: its pages are the
+/// journal's until it checkpoints them, and the host's cache cannot let go
+/// of them meanwhile, though they are written back.
+fn journalled(file: &File) {
+    const FS_IOC_GETFLAGS: libc::c_ulong = 0x8008_6601;
+    const FS_IOC_SETFLAGS: libc::c_ulong = 0x4008_6602;
+    const FS_JOURNAL_DATA_FL: libc::c_int = 0x0000_4000;
+    let opened = std::fs::File::open(&file.0).expect("the test machine can do this");
+    let mut flags: libc::c_int = 0;
+    // SAFETY: the descriptor is open and `flags` outlives the call.
+    let got = unsafe { libc::ioctl(opened.as_raw_fd(), FS_IOC_GETFLAGS, &mut flags) };
+    assert_eq!(
+        got,
+        0,
+        "the put-away file's flags: {}",
+        std::io::Error::last_os_error()
+    );
+    flags |= FS_JOURNAL_DATA_FL;
+    // SAFETY: as above.
+    let set = unsafe { libc::ioctl(opened.as_raw_fd(), FS_IOC_SETFLAGS, &flags) };
+    assert_eq!(
+        set,
+        0,
+        "the put-away file's data journalled: {}",
+        std::io::Error::last_os_error()
+    );
+}
+
+/// Pages written back into a file whose file system keeps them in the host's
+/// cache a while after (journalled data) are put away: a batch fails only
+/// when its write-back fails, and what the cache cannot let go of yet is
+/// left to be tidied later, within the cache's bound.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn pages_written_back_stay_put_away_while_the_hosts_cache_still_holds_them() {
+    const PAGES: u64 = 4 * MIB / PAGE;
+    let run = std::process::id();
+    let control = crate::common::open().unwrap();
+    let file = File::made("journalled", 64 * MIB);
+    journalled(&file);
+    let (region, mapping) = mapped(&control, PAGES, &[], &format!("away-journalled-{run}"));
+    for index in 0..PAGES {
+        fill(&mapping, 7, index);
+    }
+    let region = freeze(&control, &region);
+    let frozen = frozen_layer(&region);
+    let away = put_away(&control, &file, 1);
+    let reached = waited(&control, Asked::PutAway(PAGES * PAGE));
+    // Every page back before anything is judged: nothing put away is left.
+    ordered(&control, Some(&file.host()), Some(Bytes(u64::MAX)))
+        .expect("the test machine can do this");
+    let wrong = (0..PAGES)
+        .filter(|&index| !reads_as(mapping.page(index), 7, index))
+        .count();
+    removed(&control, vec![(region, mapping)]);
+    forgotten(&control, [&frozen]);
+    drop(away);
+    let reached = reached.unwrap_or_else(|missed| panic!("{missed}"));
+    println!(
+        "virtax-try: {} MiB put away into a file with journalled data, its cache let go of later: every page read back as written",
+        reached.put_away.0 / MIB
+    );
+    assert_eq!(wrong, 0, "every page reads back as written");
+}
