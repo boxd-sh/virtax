@@ -58,6 +58,8 @@ mod render;
 mod single_node_stays_tests;
 #[cfg(test)]
 mod single_node_tests;
+#[cfg(test)]
+mod skipped_tests;
 mod spec;
 mod ssh;
 mod state;
