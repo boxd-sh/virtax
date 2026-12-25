@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+"""The nightly's proof of a single node on a host made for it: installer/try/hosts-proof's single stage, the pool a
+file on the host's own disk.
+
+The runner's file (aws.py, --aws FILE) gives one x86-64 bare-metal `host` and no bucket. hosts-proof brings the whole
+cluster up on it from the release under test (control, worker and ingress node on the one host, the pool a 64 GiB
+file on its disk) and proves it: a machine from an image (exec, DNS, a public port); resize seen inside; hibernate
+and wake under a counter; a point and a machine from it; a disk and a net plugged into a running machine; a plug
+right after create; a wake with both plugged; a stop and a start; and whatever else its single stage proves. Then it
+takes the host down and looks at it again: what is left but the installer's packages fails. Each of its "ok:" and
+"FAILED:" lines is a check here, and its verdict one more.
+
+Figures (judged night to night): up_seconds, cold_boot_ms (create to running), stop_start_ms, wake_ms (a running
+machine hibernated and woken), plug_after_create_ms, plug_disk_mounted_seconds. A figure hosts-proof does not print
+is left out, and fails nothing.
+
+    single --out DIR --budget SECONDS --run RUN --aws FILE
+    single --cleanup --run RUN --aws FILE     takes the host down when a run stopped before hosts-proof did
+"""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import aws  # noqa: E402
+import nightly  # noqa: E402
+
+FIGURES = {
+    "up_seconds": ("up_seconds", "s", "lower"),
+    "cold_boot_ms": ("cold_boot_ms", "ms", "lower"),
+    "stop_start_ms": ("stop_start_ms", "ms", "lower"),
+    "wake_ms_a_running_machine": ("wake_ms", "ms", "lower"),
+    "plug_after_create_ms": ("plug_after_create_ms", "ms", "lower"),
+    "plug_disk_mounted_seconds": ("plug_disk_mounted_seconds", "s", "lower"),
+}
+NAMES = ("SINGLE",)
+
+
+def prepared(stage):
+    """hosts-proof's FILE for the runner's host, checked for what this stage needs."""
+    file = aws.given(stage)
+    host = aws.role(file, "host")
+    if not host or host["arch"] != "amd64":
+        raise nightly.Failed("the runner's file wants one x86-64 host, role host")
+    if len(file["hosts"]) != 1:
+        raise nightly.Failed(f"the runner's file gives {len(file['hosts'])} hosts: a single node is one host alone")
+    path = aws.proof_file(stage, file, {"SINGLE": host}, {})
+    stage.notes.append(f"release {aws.release(file)}; one host, {host.get('type')}, the pool a file on its disk.")
+    return path
+
+
+def body(stage):
+    path = prepared(stage)
+    figures, verdict, _ = aws.run(stage, ["single", str(path)], max(60, stage.left()))
+    aws.keep(stage, figures, FIGURES)
+    aws.finish(stage, path, NAMES, verdict)
+
+
+def cleanup(stage):
+    aws.cleanup_out(stage)
+    try:
+        path = prepared(stage)
+    except nightly.Failed as error:
+        print(f"nothing to take down: {error}")
+        return []
+    return aws.down(stage, path, NAMES)
+
+
+nightly.main("single", 900, body, cleanup, staging=False)

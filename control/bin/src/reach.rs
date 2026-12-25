@@ -11,6 +11,7 @@ use virtax_cluster::proof::{Carry, NodeProof};
 use virtax_cluster::proto::learner;
 use virtax_control_api::inside::Unreachable;
 use virtax_machine::proto::{Kind, NoInit, Phase, WrongPhase};
+use virtax_program::passed::{FailingCodec, Passed};
 
 use crate::api::Api;
 use crate::failure;
@@ -299,7 +300,13 @@ impl Api {
         &self,
         machine: &str,
         init: bool,
-    ) -> Result<(ReachClient<InterceptedService<Channel, Carry>>, String), Status> {
+    ) -> Result<
+        (
+            tonic::client::Grpc<InterceptedService<Channel, Carry>>,
+            String,
+        ),
+        Status,
+    > {
         let state = self.state();
         let placed = state
             .table::<virtax_cluster::state::Machines>()
@@ -340,7 +347,10 @@ impl Api {
             .to(&at, virtax_cluster::ports::WORKERS)
             .map_err(|_| unreachable(machine))?;
         let proof = NodeProof::new(self.cluster.common().node_key.as_ref());
-        Ok((ReachClient::with_interceptor(channel, proof.carry()), at))
+        Ok((
+            tonic::client::Grpc::new(InterceptedService::new(channel, proof.carry())),
+            at,
+        ))
     }
 
     pub async fn call(&self, machine: &str, method: &str, said: Pieces) -> Result<Pieces, Status> {
@@ -352,26 +362,28 @@ impl Api {
             })),
         };
         let (send, receive) = mpsc::channel(16);
-        if send.send(start).await.is_err() {
+        if send.send(Passed::Message(start)).await.is_err() {
             return Err(unreachable(machine));
         }
-        let mut said = said;
-        tokio::spawn(async move {
-            while let Some(Ok(piece)) = said.next().await {
-                let chunk = CallRequest {
-                    request: Some(call_request::Request::Chunk(Chunk { bytes: piece })),
-                };
-                if send.send(chunk).await.is_err() {
-                    break;
-                }
-            }
-        });
         use tracing::Instrument;
         use tracing_opentelemetry::OpenTelemetrySpanExt;
         use virtax_program::telemetry::grpc::{
             GuestCallKind, Side, TracedStream, classify_guest_method, finish_grpc_span,
         };
         let mut req = tonic::Request::new(ReceiverStream::new(receive));
+        // What the caller says goes on until it ends where the caller ended
+        // it; a stream that fails (a message too large, a caller gone)
+        // cancels the call to the worker, and the caller is answered with
+        // what it failed with.
+        let mut failed = virtax_program::passed::pass_on(
+            said,
+            |piece| {
+                Some(CallRequest {
+                    request: Some(call_request::Request::Chunk(Chunk { bytes: piece })),
+                })
+            },
+            send,
+        );
         let span = (classify_guest_method(method) == GuestCallKind::Traced).then(|| {
             tracing::info_span!(
                 "grpc.client",
@@ -387,13 +399,33 @@ impl Api {
         if let Some(span) = &span {
             virtax_program::telemetry::propagate::inject_grpc(&span.context(), req.metadata_mut());
         }
+        req.extensions_mut()
+            .insert(tonic::GrpcMethod::new("virtax.worker.Reach", "Call"));
+        let calling = async {
+            reach.ready().await.map_err(|_| unreachable(machine))?;
+            reach
+                .streaming(
+                    req,
+                    tonic::codegen::http::uri::PathAndQuery::from_static(
+                        "/virtax.worker.Reach/Call",
+                    ),
+                    FailingCodec(tonic_prost::ProstCodec::<CallRequest, Chunk>::default()),
+                )
+                .await
+        };
         let called = match &span {
-            Some(span) => reach.call(req).instrument(span.clone()).await,
-            None => reach.call(req).await,
+            Some(span) => calling.instrument(span.clone()).await,
+            None => calling.await,
         };
         let answered = match called {
             Ok(answered) => answered.into_inner(),
             Err(status) => {
+                // The caller's stream failed and the call was cancelled for
+                // it: the caller hears what it failed with, in the answers
+                // as a refusal comes.
+                if let Some(said) = failed.now() {
+                    return Ok(Box::pin(tokio_stream::iter([Err(said)])));
+                }
                 if let Some(span) = &span {
                     finish_grpc_span(span, status.code() as i32, Some(status.message()), false);
                 }
@@ -410,8 +442,14 @@ impl Api {
                 .map_err(|status| translated(status, &machine))
         };
         Ok(match span {
-            Some(span) => Box::pin(TracedStream::new(answered, span, Side::Client).map(translate)),
-            None => Box::pin(answered.map(translate)),
+            Some(span) => Box::pin(virtax_program::passed::failing(
+                TracedStream::new(answered, span, Side::Client).map(translate),
+                failed,
+            )),
+            None => Box::pin(virtax_program::passed::failing(
+                answered.map(translate),
+                failed,
+            )),
         })
     }
 
@@ -439,36 +477,54 @@ impl Api {
                 machine: machine.to_owned(),
             })),
         };
-        if send.send(start).await.is_err() {
+        if send.send(Passed::Message(start)).await.is_err() {
             return Err(unreachable(machine));
         }
-        let mut typed = typed;
-        tokio::spawn(async move {
-            while let Some(Ok(piece)) = typed.next().await {
-                let chunk = ConsoleRequest {
+        let mut req = tonic::Request::new(ReceiverStream::new(receive));
+        let mut failed = virtax_program::passed::pass_on(
+            typed,
+            |piece| {
+                Some(ConsoleRequest {
                     request: Some(console_request::Request::Chunk(Chunk { bytes: piece })),
-                };
-                if send.send(chunk).await.is_err() {
-                    break;
+                })
+            },
+            send,
+        );
+        req.extensions_mut()
+            .insert(tonic::GrpcMethod::new("virtax.worker.Reach", "Console"));
+        let consoled = async {
+            reach.ready().await.map_err(|_| unreachable(machine))?;
+            reach
+                .streaming(
+                    req,
+                    tonic::codegen::http::uri::PathAndQuery::from_static(
+                        "/virtax.worker.Reach/Console",
+                    ),
+                    FailingCodec(tonic_prost::ProstCodec::<ConsoleRequest, Chunk>::default()),
+                )
+                .await
+        };
+        let written = match consoled.await {
+            Ok(written) => written.into_inner(),
+            Err(status) => {
+                if let Some(said) = failed.now() {
+                    return Ok(Box::pin(tokio_stream::iter([Err(said)])));
                 }
-            }
-        });
-        let written = reach
-            .console(ReceiverStream::new(receive))
-            .await
-            .map_err(|status| {
                 if lost(&status) {
                     self.workers.forget(&at);
                 }
-                translated(status, machine)
-            })?
-            .into_inner();
+                return Err(translated(status, machine));
+            }
+        };
         let machine = machine.to_owned();
-        Ok(Box::pin(written.map(move |piece| {
-            piece
-                .map(|chunk| chunk.bytes)
-                .map_err(|status| translated(status, &machine))
-        })))
+        Ok(Box::pin(virtax_program::passed::failing(
+            written.map(move |piece| {
+                piece
+                    .map(|chunk| chunk.bytes)
+                    .map_err(|status| translated(status, &machine))
+            }),
+            failed,
+        )))
     }
 }
 

@@ -1,0 +1,393 @@
+use std::io::Read as _;
+use std::path::Path;
+
+use virtax_init_proto::init::File;
+
+use super::{RECORD, tell};
+
+fn file(path: &str, bytes: &[u8]) -> File {
+    File {
+        path: path.into(),
+        bytes: bytes.to_vec(),
+        mode: Some(0o400),
+        user: None,
+    }
+}
+
+fn at(root: &Path, path: &str) -> std::path::PathBuf {
+    root.join(path.trim_start_matches('/'))
+}
+
+/// What a machine is told of its files is the whole of them: a file init
+/// wrote and is no longer told of is gone at that telling, on tmpfs or on
+/// disk alike; one told again holds its new value; one init never wrote is
+/// left. The record does it, so it holds from one boot to the next.
+#[test]
+fn a_file_no_longer_told_is_removed_and_one_told_anew_holds_its_new_value() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(at(root.path(), "/etc")).unwrap();
+    std::fs::write(at(root.path(), "/etc/theirs"), b"not init's").unwrap();
+    tell(
+        root.path(),
+        &[
+            file("/run/secrets/k1", b"VAL_1"),
+            file("/etc/k1_disk", b"VAL_1"),
+            file("/etc/kept", b"old"),
+        ],
+        &[],
+    )
+    .unwrap();
+    // A telling with nothing of this boot's in memory: only the record knows.
+    tell(root.path(), &[file("/etc/kept", b"new")], &[]).unwrap();
+    for gone in ["/run/secrets/k1", "/etc/k1_disk"] {
+        assert!(
+            !at(root.path(), gone).exists(),
+            "{gone} is no longer told, and still there"
+        );
+    }
+    assert_eq!(std::fs::read(at(root.path(), "/etc/kept")).unwrap(), b"new");
+    assert_eq!(
+        std::fs::read(at(root.path(), "/etc/theirs")).unwrap(),
+        b"not init's"
+    );
+    let left: Vec<_> = std::fs::read_dir(at(root.path(), "/etc"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    assert_eq!(left, ["kept", "theirs"], "no staged name is left either");
+}
+
+/// A file init wrote that a program in the machine replaced, or wrote
+/// into, is that program's now: it is left when init is no longer told of
+/// it.
+#[test]
+fn a_file_a_program_replaced_or_wrote_into_is_left() {
+    let root = tempfile::tempdir().unwrap();
+    tell(
+        root.path(),
+        &[
+            file("/etc/replaced", b"init's"),
+            file("/etc/grown", b"init's"),
+        ],
+        &[],
+    )
+    .unwrap();
+    std::fs::write(at(root.path(), "/etc/replaced.new"), b"a program's").unwrap();
+    std::fs::rename(
+        at(root.path(), "/etc/replaced.new"),
+        at(root.path(), "/etc/replaced"),
+    )
+    .unwrap();
+    let grown = at(root.path(), "/etc/grown");
+    let mut permissions = std::fs::metadata(&grown).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o600);
+    std::fs::set_permissions(&grown, permissions).unwrap();
+    std::fs::write(&grown, b"init's, and more").unwrap();
+    tell(root.path(), &[], &[]).unwrap();
+    assert_eq!(
+        std::fs::read(at(root.path(), "/etc/replaced")).unwrap(),
+        b"a program's"
+    );
+    assert_eq!(std::fs::read(&grown).unwrap(), b"init's, and more");
+}
+
+/// With no record (an init from before records were kept handed over), a
+/// file told earlier in this boot is removed only while it holds exactly
+/// what init was told of it.
+#[test]
+fn with_no_record_a_file_told_earlier_is_removed_while_it_holds_what_init_wrote() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(at(root.path(), "/etc")).unwrap();
+    std::fs::write(at(root.path(), "/etc/same"), b"VAL_1").unwrap();
+    std::fs::write(at(root.path(), "/etc/changed"), b"a program's").unwrap();
+    tell(
+        root.path(),
+        &[],
+        &[file("/etc/same", b"VAL_1"), file("/etc/changed", b"VAL_1")],
+    )
+    .unwrap();
+    assert!(!at(root.path(), "/etc/same").exists());
+    assert_eq!(
+        std::fs::read(at(root.path(), "/etc/changed")).unwrap(),
+        b"a program's"
+    );
+}
+
+/// A file to remove whose directory is gone is gone already: nothing is
+/// made on the way to it.
+#[test]
+fn removing_a_file_makes_nothing_on_the_way() {
+    let root = tempfile::tempdir().unwrap();
+    tell(root.path(), &[file("/opt/app/secret", b"x")], &[]).unwrap();
+    std::fs::remove_dir_all(at(root.path(), "/opt")).unwrap();
+    tell(root.path(), &[], &[]).unwrap();
+    assert!(!at(root.path(), "/opt").exists());
+}
+
+/// The record does not grow with the tellings: a path told again and again
+/// is in it twice at most, as the file written now and the one it replaced
+/// (still there until the rename, which a telling cut before it needs; the
+/// next telling drops it by its status alone).
+#[test]
+fn a_path_told_again_and_again_is_in_the_record_twice_at_most() {
+    use prost::Message as _;
+    let root = tempfile::tempdir().unwrap();
+    for round in 0..5u8 {
+        tell(root.path(), &[file("/etc/k1", &[b'a' + round; 8])], &[]).unwrap();
+    }
+    let record =
+        super::Record::decode(std::fs::read(at(root.path(), RECORD)).unwrap().as_slice()).unwrap();
+    let inode = std::os::unix::fs::MetadataExt::ino(
+        &std::fs::metadata(at(root.path(), "/etc/k1")).unwrap(),
+    );
+    assert_eq!(record.wrote.len(), 2, "{:?}", record.wrote);
+    assert_eq!(
+        record.wrote[0].inode, inode,
+        "the file written now comes first"
+    );
+    assert_ne!(record.wrote[1].inode, inode, "then the one it replaced");
+}
+
+/// A path told twice holds the last told of it.
+#[test]
+fn a_path_told_twice_holds_the_last() {
+    let root = tempfile::tempdir().unwrap();
+    tell(
+        root.path(),
+        &[file("/etc/k1", b"first"), file("/etc/./k1", b"last")],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(std::fs::read(at(root.path(), "/etc/k1")).unwrap(), b"last");
+    assert_eq!(names(&at(root.path(), "/etc")), ["k1"]);
+}
+
+/// Init's record is its own: it is never written as a machine's file,
+/// however a path spells its way to it, and the record stays as it was.
+#[test]
+fn the_record_is_not_a_machines_file_by_any_spelling() {
+    let root = tempfile::tempdir().unwrap();
+    tell(root.path(), &[file("/etc/k1", b"VAL_1")], &[]).unwrap();
+    let record = std::fs::read(at(root.path(), RECORD)).unwrap();
+    for spelled in [
+        "/var/lib//virtax/written",
+        "/var/lib/./virtax/written",
+        "/var/lib/x/../virtax/written",
+        "/var/../var/lib/virtax/./written",
+    ] {
+        let refused = tell(root.path(), &[file(spelled, b"x")], &[]).expect_err("refused");
+        assert!(refused.to_string().contains(RECORD), "{spelled}: {refused}");
+        assert_eq!(
+            std::fs::read(at(root.path(), RECORD)).unwrap(),
+            record,
+            "{spelled}: the record is as it was"
+        );
+    }
+}
+
+/// A file rewritten in place with the same size and left with init's own
+/// write time (as one rewritten within a tick of the clock is) is another's
+/// all the same: its bytes are not init's, and it is left.
+#[test]
+fn a_file_rewritten_in_place_with_init_s_size_and_time_is_left() {
+    let root = tempfile::tempdir().unwrap();
+    tell(root.path(), &[file("/etc/k1", b"VAL_1")], &[]).unwrap();
+    let path = at(root.path(), "/etc/k1");
+    let written = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o600);
+    std::fs::set_permissions(&path, permissions).unwrap();
+    std::fs::write(&path, b"MINE1").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(written)
+        .unwrap();
+    tell(root.path(), &[], &[]).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"MINE1");
+}
+
+/// A record whose directory, or which itself, another may change is not
+/// read: the telling begins it again, and removes nothing by it.
+#[test]
+fn a_record_that_is_not_init_s_alone_is_not_read() {
+    use std::os::unix::fs::PermissionsExt;
+    for loosen in ["/var/lib/virtax", RECORD] {
+        let root = tempfile::tempdir().unwrap();
+        tell(root.path(), &[file("/etc/k1", b"VAL_1")], &[]).unwrap();
+        let loose = at(root.path(), loosen);
+        let mut permissions = std::fs::metadata(&loose).unwrap().permissions();
+        permissions.set_mode(permissions.mode() | 0o022);
+        std::fs::set_permissions(&loose, permissions).unwrap();
+        tell(root.path(), &[], &[]).unwrap();
+        assert!(
+            at(root.path(), "/etc/k1").exists(),
+            "{loosen} writable by others: its record is not read"
+        );
+    }
+}
+
+/// A telling cut short before it recorded a file it wrote (a move, init's
+/// replacement): the next telling that no longer tells it removes it while
+/// it holds what init was told, as with no record.
+#[test]
+fn a_file_a_cut_telling_never_recorded_is_removed_by_the_next() {
+    let root = tempfile::tempdir().unwrap();
+    tell(root.path(), &[file("/etc/kept", b"K")], &[]).unwrap();
+    std::fs::write(at(root.path(), "/etc/unrecorded"), b"VAL_1").unwrap();
+    std::fs::write(at(root.path(), "/etc/changed"), b"a program's").unwrap();
+    let earlier = [
+        file("/etc/kept", b"K"),
+        file("/etc/unrecorded", b"VAL_1"),
+        file("/etc/changed", b"VAL_1"),
+    ];
+    tell(root.path(), &[file("/etc/kept", b"K")], &earlier).unwrap();
+    assert!(!at(root.path(), "/etc/unrecorded").exists());
+    assert_eq!(
+        std::fs::read(at(root.path(), "/etc/changed")).unwrap(),
+        b"a program's"
+    );
+    assert_eq!(std::fs::read(at(root.path(), "/etc/kept")).unwrap(), b"K");
+}
+
+/// A program that holds a removed file open reads what it opened until it
+/// closes it: nothing takes an open file away.
+#[test]
+fn a_program_that_holds_a_removed_file_open_reads_what_it_opened() {
+    let root = tempfile::tempdir().unwrap();
+    tell(root.path(), &[file("/run/secrets/k1", b"VAL_1")], &[]).unwrap();
+    let mut held = std::fs::File::open(at(root.path(), "/run/secrets/k1")).unwrap();
+    tell(root.path(), &[], &[]).unwrap();
+    assert!(!at(root.path(), "/run/secrets/k1").exists());
+    let mut read = Vec::new();
+    held.read_to_end(&mut read).unwrap();
+    assert_eq!(read, b"VAL_1");
+}
+
+fn names(directory: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// A staged copy a stop left beside a file init writes (`.<name>.virtax-<n>`,
+/// holding what was written) goes at the telling; a name only like it, or
+/// one beside another file, is left.
+#[test]
+fn every_staged_copy_beside_a_file_init_writes_goes() {
+    let root = tempfile::tempdir().unwrap();
+    let etc = at(root.path(), "/etc");
+    std::fs::create_dir_all(&etc).unwrap();
+    for left in [
+        ".k1.virtax-1",
+        ".k1.virtax-4711",
+        ".k1.virtax-x",
+        ".k1.virtax-",
+        ".k2.virtax-1",
+    ] {
+        std::fs::write(etc.join(left), b"VAL_0").unwrap();
+    }
+    std::fs::create_dir(etc.join(".k1.virtax-9")).unwrap();
+    tell(root.path(), &[file("/etc/k1", b"VAL_1")], &[]).unwrap();
+    assert_eq!(
+        names(&etc),
+        [
+            ".k1.virtax-",
+            ".k1.virtax-9",
+            ".k1.virtax-x",
+            ".k2.virtax-1",
+            "k1"
+        ]
+    );
+}
+
+/// A file on record that is no longer told goes with its staged copies,
+/// also when only the staged copy is there (a stop that came before the
+/// rename was kept); beside a path init neither writes nor has on record a
+/// staged copy is left: it cannot be told from a person's file.
+#[test]
+fn a_file_let_go_takes_its_staged_copies_with_it_and_another_path_keeps_its_own() {
+    let root = tempfile::tempdir().unwrap();
+    tell(
+        root.path(),
+        &[file("/etc/k1_disk", b"VAL_1"), file("/etc/k2", b"VAL_2")],
+        &[],
+    )
+    .unwrap();
+    let etc = at(root.path(), "/etc");
+    // As a forced stop leaves it: the rename lost, the copy under its staged name.
+    std::fs::rename(etc.join("k1_disk"), etc.join(".k1_disk.virtax-1")).unwrap();
+    std::fs::write(etc.join(".k2.virtax-1"), b"VAL_2").unwrap();
+    std::fs::write(etc.join(".theirs.virtax-1"), b"a person's").unwrap();
+    tell(root.path(), &[], &[]).unwrap();
+    assert_eq!(names(&etc), [".theirs.virtax-1"]);
+}
+
+/// What a telling put in place is kept: a file system shut down at once
+/// after it is answered, as a forced stop does, with nothing of its
+/// journal flushed, has the file under its own name when it is mounted
+/// again, and no staged copy.
+#[test]
+#[ignore = "needs root: ./check runs it with sudo"]
+fn as_root_a_file_told_is_there_under_its_name_after_a_stop_at_once() {
+    use std::process::Command;
+    assert_eq!(
+        std::os::unix::fs::MetadataExt::uid(&std::fs::metadata("/proc/self").unwrap()),
+        0,
+        "the test mounts a file system, so it runs as root"
+    );
+    let place = tempfile::tempdir().unwrap();
+    let image = place.path().join("disk.img");
+    let mounted = place.path().join("root");
+    std::fs::create_dir(&mounted).unwrap();
+    std::fs::File::create(&image)
+        .unwrap()
+        .set_len(64 << 20)
+        .unwrap();
+    let run = |command: &mut Command| {
+        let done = command.status().unwrap();
+        assert!(done.success(), "{command:?}: {done}");
+    };
+    run(Command::new("mkfs.ext4").args(["-q", "-F"]).arg(&image));
+    let attached = Command::new("losetup")
+        .args(["--find", "--show"])
+        .arg(&image)
+        .output()
+        .unwrap();
+    assert!(attached.status.success(), "{attached:?}");
+    let device = String::from_utf8(attached.stdout)
+        .unwrap()
+        .trim()
+        .to_owned();
+    let mount = || run(Command::new("mount").arg(&device).arg(&mounted));
+    mount();
+    tell(&mounted, &[file("/etc/k1_disk", b"VAL_1")], &[]).unwrap();
+    // A shutdown with no flush of the journal: what was not made to last is lost.
+    run(Command::new("xfs_io")
+        .args(["-x", "-c", "shutdown"])
+        .arg(&mounted));
+    run(Command::new("umount").arg(&mounted));
+    mount();
+    let etc = names(&mounted.join("etc"));
+    let record = names(&mounted.join("var/lib/virtax"));
+    let held = std::fs::read(mounted.join("etc/k1_disk")).unwrap_or_default();
+    run(Command::new("umount").arg(&mounted));
+    run(Command::new("losetup").arg("--detach").arg(&device));
+    assert_eq!(
+        etc,
+        ["k1_disk"],
+        "the file is there under its own name, nothing staged"
+    );
+    assert_eq!(
+        record,
+        ["written"],
+        "init's record is kept under its own name too"
+    );
+    assert_eq!(held, b"VAL_1", "and it is whole");
+}

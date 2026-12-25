@@ -43,6 +43,16 @@ fn untrusted(way: &[u8], at: &[u8]) -> io::Error {
 /// trusted and the walk stops. Nothing is ever looked up again by a name
 /// once it is open, so a link put on the way after a step changes nothing.
 pub(crate) fn directory(root: &OwnedFd, path: &[u8]) -> io::Result<OwnedFd> {
+    walk(root, path, true)
+}
+
+/// As [`directory`], making nothing: a directory missing on the way is
+/// NotFound.
+pub(crate) fn existing(root: &OwnedFd, path: &[u8]) -> io::Result<OwnedFd> {
+    walk(root, path, false)
+}
+
+fn walk(root: &OwnedFd, path: &[u8], make: bool) -> io::Result<OwnedFd> {
     let mut walked: Vec<(OwnedFd, Vec<u8>)> = vec![(root.try_clone()?, b"/".to_vec())];
     let mut left: VecDeque<Vec<u8>> = parts(path).collect();
     let mut links = 0;
@@ -77,7 +87,7 @@ pub(crate) fn directory(root: &OwnedFd, path: &[u8]) -> io::Result<OwnedFd> {
             )
         };
         let opened = match step() {
-            Err(Errno::ENOENT) => {
+            Err(Errno::ENOENT) if make => {
                 match mkdirat(here, part.as_slice(), Mode::from_bits_truncate(MADE)) {
                     Ok(()) | Err(Errno::EEXIST) => step(),
                     Err(errno) => Err(errno),

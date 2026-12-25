@@ -416,8 +416,9 @@ pub fn more<T>(request: Option<T>) -> Result<T, Status> {
 
 /// What a stream carries after its opening, each message read by `read` into
 /// what is sent on, or nothing to send: the first message `read` refuses
-/// ends what is sent on, and its refusal comes out of the refusals, which a
-/// call answers with in place of what follows.
+/// fails what is sent on (it never ends it, so nothing is taken as whole),
+/// and its refusal comes out of the refusals, which a call answers with in
+/// place of what follows.
 pub fn after_opening<T, F>(
     incoming: tonic::Streaming<T>,
     mut read: F,
@@ -427,27 +428,19 @@ where
     F: FnMut(T) -> Result<Option<Vec<u8>>, Status> + Send + 'static,
 {
     use tokio_stream::StreamExt;
-    enum Read {
-        Piece(Option<Result<Vec<u8>, Status>>),
-        Refused,
-    }
     let (refuse, refusals) = tokio::sync::mpsc::channel(1);
-    let pieces = incoming
-        .map(move |piece| match piece {
-            Ok(message) => match read(message) {
-                Ok(piece) => Read::Piece(piece.map(Ok)),
-                Err(refused) => {
-                    let _ = refuse.try_send(refused);
-                    Read::Refused
-                }
-            },
-            Err(status) => Read::Piece(Some(Err(status))),
-        })
-        .take_while(|read| !matches!(read, Read::Refused))
-        .filter_map(|read| match read {
-            Read::Piece(piece) => piece,
-            Read::Refused => None,
-        });
+    // What comes after a refusal is not read: the stream passed on fails at
+    // it, and its passing on stops there.
+    let pieces = incoming.filter_map(move |piece| match piece {
+        Ok(message) => match read(message) {
+            Ok(piece) => piece.map(Ok),
+            Err(refusal) => {
+                let _ = refuse.try_send(refusal.clone());
+                Some(Err(refusal))
+            }
+        },
+        Err(status) => Some(Err(status)),
+    });
     (
         Box::pin(pieces),
         tokio_stream::wrappers::ReceiverStream::new(refusals),

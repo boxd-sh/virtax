@@ -105,7 +105,9 @@ async fn run(
         })
     };
     let served = virtax_program::serve_unix(
-        Server::builder().add_service(layer.layer(VmmServer::new(orders.clone()))),
+        Server::builder().add_service(layer.layer(virtax_program::passed::CutIsFailure(
+            VmmServer::new(orders.clone()),
+        ))),
         &flags.orders,
         stop.clone(),
     )

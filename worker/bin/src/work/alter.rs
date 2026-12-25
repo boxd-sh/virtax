@@ -376,9 +376,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .collect();
         Some(
             crate::inside::told(begin, self.parts.nets.settings(&nets)).map(|mut told| {
+                // A mount is told only of the disk the record has under its
+                // block's name: one held under that name that has not left
+                // yet is not the record's, and init is told to let it go.
                 told.mounts.retain(|mount| {
                     let block = BlockName::from(mount.block.as_str());
-                    has.blocks.iter().any(|disk| disk.name == block)
+                    has.blocks
+                        .iter()
+                        .any(|disk| disk.name == block && wanted.disks.contains(disk))
                 });
                 told
             }),
@@ -636,14 +641,30 @@ impl<'a> Named<'a> {
         }
     }
 
-    /// What `point` names, or nothing where its disks are not known.
+    /// What `point` names: the machine's disks at the ask, each the disk it
+    /// was; by block name alone from a cluster that lists only the point's
+    /// own disks; nothing where neither is known.
     pub(super) fn point(point: &'a Point) -> Option<Self> {
-        (!point.disks.is_empty()).then_some(Self {
-            boot: &point.shape.boot,
-            disks: &point.disks,
-            nets: &point.shape.nets,
-            by_volume: false,
-        })
+        match (point.blocks.is_empty(), point.disks.is_empty()) {
+            (false, _) => Some(Self {
+                boot: &point.shape.boot,
+                disks: &point.blocks,
+                nets: &point.shape.nets,
+                by_volume: true,
+            }),
+            (true, false) => Some(Self {
+                boot: &point.shape.boot,
+                disks: &point.disks,
+                nets: &point.shape.nets,
+                by_volume: false,
+            }),
+            (true, true) => None,
+        }
+    }
+
+    /// Whether `held` is a disk this names, as the disk it is.
+    pub(super) fn names_as_it_is(&self, held: &Disk) -> bool {
+        self.names_disk(held)
     }
 
     fn names_disk(&self, held: &Disk) -> bool {
@@ -758,18 +779,33 @@ pub(super) fn capture_waits(
     if !said(has) {
         return None;
     }
-    let odd = held_not_named(has, named)?;
     let recorded = Named::record(record);
-    let came = match &odd {
-        Odd::Disk(name) => recorded.disks.iter().any(|disk| disk.name == **name),
-        Odd::Net(name) => recorded.nets.iter().any(|net| net.name == **name),
+    // A disk held under a block name the point names as another disk, which
+    // the record has: it was given under that name after the ask, in the
+    // place of the point's. It is left out of the hold, so the point lacks
+    // that disk and fails, never waits for one that will not come back.
+    let swapped_since = |held: &Disk| {
+        named.disks.iter().any(|disk| disk.name == held.name) && recorded.names_disk(held)
     };
-    match came {
-        true => Some(format!(
+    // A device the vmm holds that the point does not name came after the
+    // ask when the record has it as it is, and is still leaving when not.
+    let held_disk = has
+        .blocks
+        .iter()
+        .find(|disk| disk.name != *named.boot && !named.names_disk(disk) && !swapped_since(disk));
+    let odd = match held_disk {
+        Some(disk) => (Odd::Disk(&disk.name), recorded.names_disk(disk)),
+        None => {
+            let net = has.nets.iter().find(|net| !named.names_net(net))?;
+            (Odd::Net(&net.name), recorded.names_net(net))
+        }
+    };
+    match odd {
+        (odd, true) => Some(format!(
             "its {} came to it after the point was asked",
             odd.said()
         )),
-        false => change_under_way(has, phase, record),
+        (_, false) => change_under_way(has, phase, record),
     }
 }
 
