@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -41,10 +41,22 @@ enum Transport {
 pub struct Directory {
     networks: HashMap<(Scope, Ipv4Addr), String>,
     names: HashMap<String, HashMap<LowerName, Vec<Ipv4Addr>>>,
-    shut: HashSet<(Scope, Ipv4Addr)>,
+    /// What each net may send out, as its tap holds it.
+    egress: HashMap<(Scope, Ipv4Addr), virtax_network::Egress>,
+    /// The name servers each net may itself reach, by the transport it asks
+    /// by: those it is asked of for its outside names.
+    asks: HashMap<(Scope, Ipv4Addr), Asks>,
     /// The routed networks with a net of a machine on this worker: those
     /// whose names are answered here, each at its own device.
     here: BTreeSet<Vni>,
+}
+
+/// The name servers a net may itself reach on the DNS port, over UDP and
+/// over TCP.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct Asks {
+    udp: Arc<[SocketAddr]>,
+    tcp: Arc<[SocketAddr]>,
 }
 
 fn answers(machine: &cluster::Placed) -> bool {
@@ -65,14 +77,20 @@ fn nets(machine: &cluster::Placed) -> impl Iterator<Item = &model::NetDevice> {
         })
 }
 
-/// Whether `net` lets nothing out: its egress is none.
-fn lets_nothing_out(net: &model::NetDevice) -> bool {
-    matches!(
-        net.egress
-            .as_ref()
-            .and_then(|egress| egress.egress.as_ref()),
-        Some(model::egress::Egress::Everything(false))
-    )
+/// Whether a net with `egress` may itself reach the name server `server` by
+/// `transport`, as its tap judges what the machine sends. Its rules can name
+/// no IPv6 address, so only a net that lets everything out reaches one.
+fn reaches(egress: &virtax_network::Egress, server: SocketAddr, transport: Transport) -> bool {
+    let transport = match transport {
+        Transport::Udp => virtax_network::Transport::Udp,
+        Transport::Tcp => virtax_network::Transport::Tcp,
+    };
+    match server.ip() {
+        IpAddr::V4(address) => {
+            virtax_network::lets_reach(egress, address, transport, server.port())
+        }
+        IpAddr::V6(_) => *egress == virtax_network::Egress::Everything,
+    }
 }
 
 fn whole(mut name: Name) -> Option<LowerName> {
@@ -91,7 +109,8 @@ fn name(text: &str) -> Option<LowerName> {
 impl Directory {
     /// The names of every net, by the scope and the address each asks from,
     /// and the routed networks with a net on the worker `node`. A net whose
-    /// scope cannot be read is no part of it.
+    /// scope cannot be read is no part of it. No net asks a name server of
+    /// it until it is given the cluster's ([`Directory::with_name_servers`]).
     pub fn new(state: &virtax_cluster::state::State, node: &str) -> Self {
         let mut directory = Self::default();
         for machine in state.taken_order::<virtax_cluster::state::Machines>() {
@@ -114,9 +133,9 @@ impl Directory {
                 directory
                     .networks
                     .insert((scope, address), net.network.clone());
-                if lets_nothing_out(net) {
-                    directory.shut.insert((scope, address));
-                }
+                directory
+                    .egress
+                    .insert((scope, address), crate::net::egress(net.egress.as_ref()));
                 if !answering {
                     continue;
                 }
@@ -130,6 +149,48 @@ impl Directory {
             }
         }
         directory
+    }
+
+    /// The directory, each net asking of `servers` only those it may itself
+    /// reach on the DNS port: the host's resolver does nothing for a machine
+    /// that the machine's own rules forbid it.
+    #[must_use]
+    pub fn with_name_servers(mut self, servers: &[SocketAddr]) -> Self {
+        let of = |egress: &virtax_network::Egress, transport| -> Arc<[SocketAddr]> {
+            servers
+                .iter()
+                .copied()
+                .filter(|server| reaches(egress, *server, transport))
+                .collect()
+        };
+        self.asks = self
+            .egress
+            .iter()
+            .map(|(at, egress)| {
+                let asks = Asks {
+                    udp: of(egress, Transport::Udp),
+                    tcp: of(egress, Transport::Tcp),
+                };
+                (*at, asks)
+            })
+            .collect();
+        self
+    }
+
+    /// The name servers the net of `scope` at `from` may be asked of by
+    /// `transport`: none where its rules let it reach none.
+    fn asks(
+        &self,
+        scope: Scope,
+        from: Ipv4Addr,
+        transport: Transport,
+    ) -> Option<&Arc<[SocketAddr]>> {
+        let asks = self.asks.get(&(scope, from))?;
+        let servers = match transport {
+            Transport::Udp => &asks.udp,
+            Transport::Tcp => &asks.tcp,
+        };
+        (!servers.is_empty()).then_some(servers)
     }
 
     /// The addresses `asked` has on the network of `from`, for the tests
@@ -167,7 +228,8 @@ impl Directory {
 #[derive(Debug, PartialEq, Eq)]
 enum Reply {
     Answer(Vec<u8>),
-    Forward,
+    /// Asked of these name servers, in turn.
+    Forward(Arc<[SocketAddr]>),
     Silence,
 }
 
@@ -188,12 +250,9 @@ fn respond(
     let Some(network) = directory.network(scope, from) else {
         return error(&request.metadata, ResponseCode::Refused);
     };
-    let elsewhere = || {
-        if directory.shut.contains(&(scope, from)) {
-            no_such_name(&request)
-        } else {
-            Reply::Forward
-        }
+    let elsewhere = || match directory.asks(scope, from, transport) {
+        Some(servers) => Reply::Forward(Arc::clone(servers)),
+        None => no_such_name(&request),
     };
     let (OpCode::Query, [query]) = (request.metadata.op_code, request.queries.as_slice()) else {
         return elsewhere();
@@ -235,8 +294,9 @@ fn respond(
     encoded(&response, limit)
 }
 
-/// The answer to a net that lets nothing out for a name that is not of its
-/// own network: there is no such name, so that nothing it asks leaves.
+/// The answer to a net that may itself reach no name server (it lets
+/// nothing out, or its rules reach none) for a name that is not of its own
+/// network: there is no such name, so that nothing it asks leaves.
 fn no_such_name(request: &Message) -> Reply {
     let mut response = Message::response(request.metadata.id, request.metadata.op_code);
     response.metadata = Metadata::response_from_request(&request.metadata);
@@ -292,7 +352,7 @@ fn unanswered(question: &[u8]) -> Option<Vec<u8>> {
     let header = Header::from_bytes(question).ok()?;
     match error(&header.metadata, ResponseCode::ServFail) {
         Reply::Answer(reply) => Some(reply),
-        Reply::Forward | Reply::Silence => None,
+        Reply::Forward(_) | Reply::Silence => None,
     }
 }
 
@@ -368,19 +428,11 @@ pub async fn serve<C: Cluster>(
     let Some((udp, tcp)) = bind(at, device.as_deref(), &stop).await else {
         return;
     };
-    let current = follow(cluster, stop.clone());
     tracing::info!(%at, device = device.as_deref().unwrap_or("any"), ?upstream, "answering names for the machines");
-    let upstream: Arc<[SocketAddr]> = upstream.into();
+    let current = follow(cluster, upstream, stop.clone());
     tokio::join!(
-        answer(
-            Scope::Cluster,
-            udp,
-            tcp,
-            current.clone(),
-            upstream.clone(),
-            stop.clone()
-        ),
-        scopes(at, current, upstream, stop),
+        answer(Scope::Cluster, udp, tcp, current.clone(), stop.clone()),
+        scopes(at, current, stop),
     );
 }
 
@@ -388,12 +440,7 @@ pub async fn serve<C: Cluster>(
 /// to its device once that is there, and none for any other: looked at
 /// whenever the cluster changes and every second, since the network makes a
 /// device as it applies its routes.
-async fn scopes(
-    at: SocketAddr,
-    mut current: Current,
-    upstream: Arc<[SocketAddr]>,
-    stop: CancellationToken,
-) {
+async fn scopes(at: SocketAddr, mut current: Current, stop: CancellationToken) {
     // By routed network, the device the sockets are bound to and what ends
     // them: a device made anew has another index, and sockets bound to the
     // one before hear nothing, so they are bound again.
@@ -430,7 +477,6 @@ async fn scopes(
                         udp,
                         tcp,
                         current.clone(),
-                        upstream.clone(),
                         serves.clone(),
                     ));
                     tracing::info!(%vni, %device, "answering names of a routed network with a net here");
@@ -454,18 +500,11 @@ async fn answer(
     udp: UdpSocket,
     tcp: TcpListener,
     current: Current,
-    upstream: Arc<[SocketAddr]>,
     stop: CancellationToken,
 ) {
     tokio::join!(
-        datagrams(
-            scope,
-            Arc::new(udp),
-            current.clone(),
-            upstream.clone(),
-            stop.clone()
-        ),
-        streams(scope, tcp, current, upstream, stop),
+        datagrams(scope, Arc::new(udp), current.clone(), stop.clone()),
+        streams(scope, tcp, current, stop),
     );
 }
 
@@ -558,10 +597,17 @@ async fn bind(
     }
 }
 
-fn follow<C: Cluster>(cluster: Arc<C>, stop: CancellationToken) -> Current {
+/// The directory as the cluster changes, each net judged against the name
+/// servers `upstream`.
+fn follow<C: Cluster>(
+    cluster: Arc<C>,
+    upstream: Vec<SocketAddr>,
+    stop: CancellationToken,
+) -> Current {
     let mut changes = cluster.changes();
     changes.borrow_and_update();
-    let (send, current) = watch::channel(Arc::new(cluster.directory()));
+    let made = move || Arc::new(cluster.directory().with_name_servers(&upstream));
+    let (send, current) = watch::channel(made());
     tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -573,7 +619,7 @@ fn follow<C: Cluster>(cluster: Arc<C>, stop: CancellationToken) -> Current {
                 }
             }
             changes.borrow_and_update();
-            send.send_replace(Arc::new(cluster.directory()));
+            send.send_replace(made());
         }
     });
     current
@@ -583,7 +629,6 @@ async fn datagrams(
     scope: Scope,
     socket: Arc<UdpSocket>,
     current: Current,
-    upstream: Arc<[SocketAddr]>,
     stop: CancellationToken,
 ) {
     let room = Arc::new(Semaphore::new(FORWARDED));
@@ -614,13 +659,12 @@ async fn datagrams(
         match reply {
             Reply::Answer(reply) => send(&socket, &reply, from).await,
             Reply::Silence => {}
-            Reply::Forward => {
+            Reply::Forward(upstream) => {
                 let Ok(place) = room.clone().try_acquire_owned() else {
                     tracing::debug!(%from, "too many questions for names waiting; dropping one");
                     continue;
                 };
-                let (socket, upstream, question) =
-                    (socket.clone(), upstream.clone(), question.to_vec());
+                let (socket, question) = (socket.clone(), question.to_vec());
                 tokio::spawn(async move {
                     if let Some(reply) = forward(&question, &upstream, Transport::Udp).await {
                         send(&socket, &reply, from).await;
@@ -638,13 +682,7 @@ async fn send(socket: &UdpSocket, reply: &[u8], to: SocketAddr) {
     }
 }
 
-async fn streams(
-    scope: Scope,
-    listener: TcpListener,
-    current: Current,
-    upstream: Arc<[SocketAddr]>,
-    stop: CancellationToken,
-) {
+async fn streams(scope: Scope, listener: TcpListener, current: Current, stop: CancellationToken) {
     let room = Arc::new(Semaphore::new(CONVERSATIONS));
     loop {
         let accepted = tokio::select! {
@@ -665,24 +703,18 @@ async fn streams(
             tracing::debug!(%from, "too many connections for names; closing a new one");
             continue;
         };
-        let (current, upstream, stop) = (current.clone(), upstream.clone(), stop.clone());
+        let (current, stop) = (current.clone(), stop.clone());
         tokio::spawn(async move {
             tokio::select! {
                 () = stop.cancelled() => {}
-                () = conversation(stream, scope, *asker.ip(), current, upstream) => {}
+                () = conversation(stream, scope, *asker.ip(), current) => {}
             }
             drop(place);
         });
     }
 }
 
-async fn conversation(
-    mut stream: TcpStream,
-    scope: Scope,
-    asker: Ipv4Addr,
-    current: Current,
-    upstream: Arc<[SocketAddr]>,
-) {
+async fn conversation(mut stream: TcpStream, scope: Scope, asker: Ipv4Addr, current: Current) {
     loop {
         let Ok(Ok(length)) = tokio::time::timeout(TCP_IDLE, stream.read_u16()).await else {
             return;
@@ -696,7 +728,7 @@ async fn conversation(
         let reply = match reply {
             Reply::Answer(reply) => reply,
             Reply::Silence => continue,
-            Reply::Forward => match forward(&question, &upstream, Transport::Tcp).await {
+            Reply::Forward(upstream) => match forward(&question, &upstream, Transport::Tcp).await {
                 Some(reply) => reply,
                 None => continue,
             },
@@ -721,6 +753,19 @@ mod tests {
 
     const ASKER: Ipv4Addr = Ipv4Addr::new(10, 64, 0, 6);
 
+    /// The cluster's name servers in these tests.
+    fn name_servers() -> Vec<SocketAddr> {
+        vec![
+            SocketAddr::from((Ipv4Addr::new(1, 1, 1, 1), PORT)),
+            SocketAddr::from((Ipv4Addr::new(8, 8, 8, 8), PORT)),
+        ]
+    }
+
+    /// Asked of `servers`, in turn.
+    fn forwarded(servers: &[SocketAddr]) -> Reply {
+        Reply::Forward(servers.into())
+    }
+
     fn machine(
         id: &str,
         phase: model::Phase,
@@ -738,7 +783,9 @@ mod tests {
                         name: "eth0".into(),
                         network: network.into(),
                         address: Some(address.into()),
-                        egress: None,
+                        egress: Some(model::Egress {
+                            egress: Some(model::egress::Egress::Everything(true)),
+                        }),
                         names: names.iter().map(|name| (*name).to_owned()).collect(),
                     })),
                 }],
@@ -771,6 +818,7 @@ mod tests {
             ),
             "worker-0",
         )
+        .with_name_servers(&name_servers())
     }
 
     #[test]
@@ -803,7 +851,8 @@ mod tests {
                 ],
             ),
             "worker-0",
-        );
+        )
+        .with_name_servers(&name_servers());
         assert_eq!(directory.network(Scope::Cluster, shared), Some("net_a"));
         assert_eq!(
             directory.addresses_of(shared, "db"),
@@ -815,8 +864,11 @@ mod tests {
             None,
             "never the connected network's"
         );
-        assert!(
-            !directory.shut.contains(&(Scope::Cluster, shared)),
+        assert_eq!(
+            directory
+                .asks(Scope::Cluster, shared, Transport::Udp)
+                .map(|servers| servers.to_vec()),
+            Some(name_servers()),
             "nor shut for a connected net that lets nothing out"
         );
         let scope = Scope::Evpn(Vni::new(10042).expect("a number"));
@@ -827,7 +879,7 @@ mod tests {
             "the connected net reads its own network's names"
         );
         assert_eq!(directory.addresses_in(scope, shared, "db"), None);
-        assert!(directory.shut.contains(&(scope, shared)));
+        assert_eq!(directory.asks(scope, shared, Transport::Udp), None);
         assert_eq!(
             directory.network(Scope::Cluster, Ipv4Addr::new(10, 9, 0, 8)),
             None
@@ -962,7 +1014,7 @@ mod tests {
                     &question(asked, RecordType::A),
                     Transport::Udp
                 ),
-                Reply::Forward,
+                forwarded(&name_servers()),
                 "{asked}"
             );
         }
@@ -1170,18 +1222,13 @@ mod tests {
                 ],
             ),
             "worker-0",
-        );
+        )
+        .with_name_servers(&[upstream]);
         let (_keep, current) = watch::channel(Arc::new(directory));
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let at = socket.local_addr().unwrap();
         let stop = CancellationToken::new();
-        let answering = tokio::spawn(datagrams(
-            Scope::Cluster,
-            socket,
-            current,
-            Arc::from([upstream]),
-            stop.clone(),
-        ));
+        let answering = tokio::spawn(datagrams(Scope::Cluster, socket, current, stop.clone()));
         let machine = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut buffer = vec![0; LARGEST];
         machine
@@ -1255,6 +1302,7 @@ mod tests {
             ),
             "worker-0",
         )
+        .with_name_servers(&name_servers())
     }
 
     #[test]
@@ -1296,10 +1344,218 @@ mod tests {
         }
     }
 
+    type Said<'a> = (
+        model::rule::Action,
+        &'a str,
+        Option<model::rule::Protocol>,
+        &'a [u32],
+    );
+
+    fn rules(rules: &[Said<'_>]) -> model::egress::Egress {
+        model::egress::Egress::Rules(model::Rules {
+            rules: rules
+                .iter()
+                .map(|(action, to, protocol, ports)| model::Rule {
+                    action: (*action).into(),
+                    to: (*to).into(),
+                    protocol: protocol.map(Into::into),
+                    ports: ports
+                        .iter()
+                        .map(|port| model::PortOrRange {
+                            port_or_range: Some(model::port_or_range::PortOrRange::Port(*port)),
+                        })
+                        .collect(),
+                })
+                .collect(),
+        })
+    }
+
+    /// Rules that let the machine reach no name server on the DNS port, alone
+    /// or at the end of an allowlist, are as nothing out for the names: no
+    /// outside name is asked for it, over UDP or TCP, and its own network's
+    /// names are still answered.
+    #[test]
+    fn rules_that_reach_no_name_server_hear_of_no_outside_name_and_still_of_their_own() {
+        use model::rule::Action::{Allow, Deny};
+        use model::rule::Protocol::Tcp;
+        for egress in [
+            rules(&[(Deny, "0.0.0.0/0", None, &[])]),
+            rules(&[
+                (Allow, "203.0.113.0/24", Some(Tcp), &[443]),
+                (Deny, "0.0.0.0/0", None, &[]),
+            ]),
+        ] {
+            let directory = asking_with(Some(egress.clone()));
+            for transport in [Transport::Udp, Transport::Tcp] {
+                let outside = answered(respond(
+                    &directory,
+                    Scope::Cluster,
+                    ASKER,
+                    &question("example.com.", RecordType::A),
+                    transport,
+                ));
+                assert_eq!(
+                    outside.metadata.response_code,
+                    ResponseCode::NXDomain,
+                    "{egress:?} over {transport:?}"
+                );
+                let ours = answered(respond(
+                    &directory,
+                    Scope::Cluster,
+                    ASKER,
+                    &question("db.", RecordType::A),
+                    transport,
+                ));
+                assert_eq!(addresses(&ours), vec!["10.64.0.2"]);
+            }
+        }
+    }
+
+    /// An allowlist naming a name server: its outside names are asked of the
+    /// servers it may reach, over the transport it may reach them by, and of
+    /// no other; by a transport it reaches none by, it hears of none.
+    #[test]
+    fn an_allowlist_naming_a_name_server_is_asked_of_that_one_and_by_its_transport_alone() {
+        use model::rule::Action::{Allow, Deny};
+        use model::rule::Protocol::Udp;
+        let directory = asking_with(Some(rules(&[
+            (Allow, "1.1.1.1/32", Some(Udp), &[53]),
+            (Deny, "0.0.0.0/0", None, &[]),
+        ])));
+        let asked = || question("example.com.", RecordType::A);
+        assert_eq!(
+            respond(&directory, Scope::Cluster, ASKER, &asked(), Transport::Udp),
+            forwarded(&[SocketAddr::from((Ipv4Addr::new(1, 1, 1, 1), PORT))])
+        );
+        let over_tcp = answered(respond(
+            &directory,
+            Scope::Cluster,
+            ASKER,
+            &asked(),
+            Transport::Tcp,
+        ));
+        assert_eq!(over_tcp.metadata.response_code, ResponseCode::NXDomain);
+    }
+
+    /// A net whose egress says nothing (as an older build stored one) lets
+    /// nothing out at its tap, and so hears of no outside name either.
+    #[test]
+    fn a_net_whose_egress_says_nothing_hears_of_no_outside_name() {
+        let mut asker = machine("mch_e", model::Phase::Running, "net_a", "10.64.0.6", &[]);
+        if let Some(model::device::Kind::Net(net)) = asker
+            .shape
+            .as_mut()
+            .and_then(|shape| shape.devices.first_mut())
+            .and_then(|device| device.kind.as_mut())
+        {
+            net.egress = None;
+        }
+        let directory = Directory::new(
+            &crate::machines_held::with(cluster::State::default(), vec![asker]),
+            "worker-0",
+        )
+        .with_name_servers(&name_servers());
+        let reply = answered(respond(
+            &directory,
+            Scope::Cluster,
+            ASKER,
+            &question("example.com.", RecordType::A),
+            Transport::Udp,
+        ));
+        assert_eq!(reply.metadata.response_code, ResponseCode::NXDomain);
+    }
+
+    /// Rules can name no IPv6 address: a name server at one is asked only for
+    /// a net that lets everything out.
+    #[test]
+    fn a_name_server_at_an_ipv6_address_is_asked_only_for_a_net_that_lets_everything_out() {
+        use model::rule::Action::Deny;
+        let v4 = SocketAddr::from((Ipv4Addr::new(1, 1, 1, 1), PORT));
+        let v6 = SocketAddr::from((
+            std::net::Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0, 0x1111),
+            PORT,
+        ));
+        for (egress, asked) in [
+            (model::egress::Egress::Everything(true), vec![v4, v6]),
+            (rules(&[(Deny, "10.0.0.0/8", None, &[])]), vec![v4]),
+        ] {
+            let asker = egress_of(
+                machine("mch_e", model::Phase::Running, "net_a", "10.64.0.6", &[]),
+                egress,
+            );
+            let directory = Directory::new(
+                &crate::machines_held::with(cluster::State::default(), vec![asker]),
+                "worker-0",
+            )
+            .with_name_servers(&[v4, v6]);
+            assert_eq!(
+                respond(
+                    &directory,
+                    Scope::Cluster,
+                    ASKER,
+                    &question("example.com.", RecordType::AAAA),
+                    Transport::Udp,
+                ),
+                forwarded(&asked)
+            );
+        }
+    }
+
+    /// A net of a connected network is judged by its own rules at its own
+    /// device: rules that reach no name server hear of no outside name, and
+    /// still of their own network's names.
+    #[test]
+    fn a_connected_net_whose_rules_reach_no_name_server_hears_of_its_own_names_alone() {
+        use model::rule::Action::Deny;
+        let mut connected = machine("mch_con", model::Phase::Running, "net_c", "10.9.0.7", &[]);
+        let mut neighbour = machine(
+            "mch_nb",
+            model::Phase::Running,
+            "net_c",
+            "10.9.0.8",
+            &["peer"],
+        );
+        for placed in [&mut connected, &mut neighbour] {
+            if let Some(model::device::Kind::Net(net)) = placed
+                .shape
+                .as_mut()
+                .and_then(|shape| shape.devices.first_mut())
+                .and_then(|device| device.kind.as_mut())
+            {
+                net.scope = Some(10042);
+            }
+        }
+        let connected = egress_of(connected, rules(&[(Deny, "0.0.0.0/0", None, &[])]));
+        let directory = Directory::new(
+            &crate::machines_held::with(cluster::State::default(), vec![connected, neighbour]),
+            "worker-0",
+        )
+        .with_name_servers(&name_servers());
+        let scope = Scope::Evpn(Vni::new(10042).expect("a number"));
+        let shared = Ipv4Addr::new(10, 9, 0, 7);
+        for transport in [Transport::Udp, Transport::Tcp] {
+            let outside = answered(respond(
+                &directory,
+                scope,
+                shared,
+                &question("example.com.", RecordType::A),
+                transport,
+            ));
+            assert_eq!(outside.metadata.response_code, ResponseCode::NXDomain);
+            let own = answered(respond(
+                &directory,
+                scope,
+                shared,
+                &question("peer.", RecordType::A),
+                transport,
+            ));
+            assert_eq!(addresses(&own), vec!["10.9.0.8"]);
+        }
+    }
+
     #[test]
     fn a_net_that_lets_everything_or_some_rules_out_is_answered_as_before() {
         for egress in [
-            None,
             Some(model::egress::Egress::Everything(true)),
             Some(some_rules()),
         ] {
@@ -1313,7 +1569,7 @@ mod tests {
                         &question("example.com.", RecordType::A),
                         transport
                     ),
-                    Reply::Forward,
+                    forwarded(&name_servers()),
                     "{egress:?} over {transport:?}"
                 );
                 assert_eq!(
@@ -1335,30 +1591,27 @@ mod tests {
         let (upstream, serving) = fake_upstream().await;
         let served = |egress: Option<model::egress::Egress>| {
             let asker = machine("mch_e", model::Phase::Running, "net_a", "127.0.0.1", &[]);
-            Arc::new(Directory::new(
-                &crate::machines_held::with(
-                    cluster::State {
-                        ..Default::default()
-                    },
-                    vec![match egress {
-                        Some(egress) => egress_of(asker, egress),
-                        None => asker,
-                    }],
-                ),
-                "worker-0",
-            ))
+            Arc::new(
+                Directory::new(
+                    &crate::machines_held::with(
+                        cluster::State {
+                            ..Default::default()
+                        },
+                        vec![match egress {
+                            Some(egress) => egress_of(asker, egress),
+                            None => asker,
+                        }],
+                    ),
+                    "worker-0",
+                )
+                .with_name_servers(&[upstream]),
+            )
         };
         let (change, current) = watch::channel(served(None));
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let at = socket.local_addr().unwrap();
         let stop = CancellationToken::new();
-        let answering = tokio::spawn(datagrams(
-            Scope::Cluster,
-            socket,
-            current,
-            Arc::from([upstream]),
-            stop.clone(),
-        ));
+        let answering = tokio::spawn(datagrams(Scope::Cluster, socket, current, stop.clone()));
         let machine = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut buffer = vec![0; LARGEST];
         let elsewhere = question("example.com.", RecordType::A);
