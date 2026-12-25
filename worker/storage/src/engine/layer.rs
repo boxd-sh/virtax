@@ -4363,7 +4363,9 @@ fn log_place(
     // pool as short as the refusal before, and the guest's writes that wait
     // go on only once their own room is granted. Asked only after a refusal,
     // so a grant at a pool with room asks nothing more.
-    let still_short = layer.is_short()
+    // Asked only after a refusal of the push's own (not while the pool is
+    // only within the band over its reserve, which its looks clear).
+    let still_short = layer.short.load(std::sync::atomic::Ordering::Acquire)
         && shared
             .cluster
             .room()

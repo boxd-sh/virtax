@@ -3122,6 +3122,7 @@ fn a_write_that_waits_again_after_a_grant_has_its_room_guarded_again() {
         moving.goes_on("both writes coming to wait", &stats(&source, "v-0"));
         thread::sleep(Duration::from_millis(5));
     }
+    let begun = stats(&source, "v-0").guest_begun_while_short;
     let granted_before = source
         .traced(&LayerName::from("v-0"))
         .iter()
@@ -3169,6 +3170,14 @@ fn a_write_that_waits_again_after_a_grant_has_its_room_guarded_again() {
         thread::sleep(Duration::from_millis(5));
     };
     let now = stats(&source, "v-0");
+    eprintln!(
+        "short-pool ending: {}",
+        match then {
+            Then::OneWaitsAgain { .. } => "one write waits again",
+            Then::PushTookIt => "the push took the segment",
+            Then::BothLanded => "both landed",
+        }
+    );
     match then {
         // At least its need: the largest need of the writes that waited
         // stays until the last wait ends.
@@ -3181,6 +3190,12 @@ fn a_write_that_waits_again_after_a_grant_has_its_room_guarded_again() {
             "the pool is short still, and the writes' room guarded: {now:?}"
         ),
         Then::BothLanded => {
+            // Both may land only in room they were granted: neither begins
+            // a segment with no place while the pool is short.
+            assert_eq!(
+                now.guest_begun_while_short, begun,
+                "both writes landed, neither beginning a segment with no place: {now:?}"
+            );
             assert!(
                 now.end <= start + FIRST + SECOND + 2 * SEGMENT,
                 "the log's end within its start, the writes and two segments: {now:?}"
