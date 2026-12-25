@@ -92,6 +92,12 @@ message CannotServe {
 
 message UnknownCaller {}
 
+// The volume is served on this worker to a live vmm of another machine.
+message VolumeAttached {
+  string volume = 1;
+  string machine = 2;
+}
+
 message AskVolume {
   string volume = 1;
 }
@@ -638,6 +644,10 @@ message TalkAnswer {
 message AttachRequest {
   string volume = 1;
   string as = 2;
+  // The machine of the vmm that asks: a volume another live vmm of another
+  // machine has attached is refused (VolumeAttached), never taken from it.
+  // Empty from a vmm of the build before, which is served as before.
+  string machine = 3;
 }
 
 message AttachAnswer {

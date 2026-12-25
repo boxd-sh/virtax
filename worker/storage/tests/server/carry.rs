@@ -325,6 +325,7 @@ fn attach(runtime: &tokio::runtime::Handle, storage: &StorageClient<Channel>) ->
         .block_on(storage.clone().attach(AttachRequest {
             volume: "disk-carry".to_owned(),
             r#as: "data".to_owned(),
+            machine: String::new(),
         }))
         .expect("the disk is served")
         .into_inner()
