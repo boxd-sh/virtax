@@ -3081,7 +3081,19 @@ impl Engine {
         // Which layer the new one follows, on its own disk, so that a restart
         // goes on in it whatever the cluster heard of this freeze: written in
         // its dir before its record, whose syncs make the file's place safe.
-        let fresh = self.fresh_following(&live, &old.name)?;
+        let fresh = match self.fresh_following(&live, &old.name) {
+            Ok(fresh) => fresh,
+            Err(error) => {
+                // Its link goes first: a dir that is left never says it
+                // follows the layer.
+                let dir = LayerStore::dir_of(&self.shared.layers_root, live.as_str());
+                let _ = fs::remove_file(dir.join(super::layer::FOLLOWS));
+                if let Err(left) = remove_dir(&dir, &live) {
+                    tracing::warn!(layer = %live, %left, "the new live layer of a freeze that could not make it was not removed from this worker's disk");
+                }
+                return Err(error);
+            }
+        };
         fresh.began_here();
         super::layer::follows(&self.shared.followers, &fresh, &old.name);
         let started = Instant::now();
@@ -3147,6 +3159,7 @@ impl Engine {
             self.shared
                 .spawn(format!("virtax-sync-{}", old.name), move || {
                     // The new layer's link first: its push waits for it.
+                    crate::durable::start_waits(&linked.store.dir().join(super::layer::FOLLOWS));
                     linked.make_follows_safe();
                     // Off the hold: the record still says the copy is this
                     // build's, which the next open holds to `safe`.
