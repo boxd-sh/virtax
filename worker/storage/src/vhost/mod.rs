@@ -40,7 +40,7 @@ use workers::Workers;
 pub use channel::Channel;
 pub use mapped::{Landing, Mapped};
 use room::Gate;
-pub use room::{BUDGET, FileSystem, Free, Room, Watcher};
+pub use room::{BUDGET, FileSystem, Free, Room, ShortHere, Watcher};
 
 type Result<T> = std::result::Result<T, Error>;
 
