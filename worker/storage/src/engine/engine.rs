@@ -1701,6 +1701,20 @@ impl Engine {
             .store(held, std::sync::atomic::Ordering::Release);
     }
 
+    /// Holds, for a test, the asks of the guest's writes that wait for room
+    /// at a short pool; or lets them go on, each layer woken to ask at once.
+    #[cfg(feature = "testing")]
+    pub fn hold_room_asks(&self, held: bool) {
+        self.shared
+            .room_asks_held
+            .store(held, std::sync::atomic::Ordering::Release);
+        if !held {
+            for layer in self.open_layers() {
+                layer.room_back();
+            }
+        }
+    }
+
     /// Holds every live layer's cleaning, or lets it go on, for a test that
     /// builds a log over its bound while the pool has room.
     #[cfg(feature = "testing")]

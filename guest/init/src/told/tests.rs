@@ -391,3 +391,409 @@ fn as_root_a_file_told_is_there_under_its_name_after_a_stop_at_once() {
     );
     assert_eq!(held, b"VAL_1", "and it is whole");
 }
+
+fn status(path: &Path) -> (u64, std::time::SystemTime) {
+    let seen = std::fs::metadata(path).unwrap();
+    (
+        std::os::unix::fs::MetadataExt::ino(&seen),
+        seen.modified().unwrap(),
+    )
+}
+
+/// A telling that changes nothing writes nothing: every file told is there
+/// as told, none goes, so no file, no record and no directory is touched.
+#[test]
+fn a_telling_that_changes_nothing_writes_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let told = [file("/etc/k1", b"VAL_1"), file("/run/secrets/k2", b"VAL_2")];
+    tell(root.path(), &told, &[]).unwrap();
+    let paths = [
+        "/etc/k1",
+        "/run/secrets/k2",
+        RECORD,
+        "/etc",
+        "/var/lib/virtax",
+    ];
+    let before: Vec<_> = paths
+        .iter()
+        .map(|path| status(&at(root.path(), path)))
+        .collect();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    tell(root.path(), &told, &told).unwrap();
+    let after: Vec<_> = paths
+        .iter()
+        .map(|path| status(&at(root.path(), path)))
+        .collect();
+    assert_eq!(before, after, "nothing was written");
+}
+
+/// Of files told again, only the one that changed is written.
+#[test]
+fn of_files_told_again_only_the_one_that_changed_is_written() {
+    let root = tempfile::tempdir().unwrap();
+    tell(
+        root.path(),
+        &[file("/etc/k1", b"VAL_1"), file("/etc/k2", b"VAL_2")],
+        &[],
+    )
+    .unwrap();
+    let k1 = status(&at(root.path(), "/etc/k1"));
+    let k2 = status(&at(root.path(), "/etc/k2"));
+    tell(
+        root.path(),
+        &[file("/etc/k1", b"VAL_1"), file("/etc/k2", b"NEW_2")],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        status(&at(root.path(), "/etc/k1")),
+        k1,
+        "unchanged, left as it is"
+    );
+    assert_ne!(
+        status(&at(root.path(), "/etc/k2")).0,
+        k2.0,
+        "changed, written"
+    );
+    assert_eq!(std::fs::read(at(root.path(), "/etc/k2")).unwrap(), b"NEW_2");
+}
+
+/// A mode told anew is applied though the bytes are the same.
+#[test]
+fn a_mode_told_anew_alone_is_applied() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    tell(root.path(), &[file("/etc/k1", b"VAL_1")], &[]).unwrap();
+    let mut wider = file("/etc/k1", b"VAL_1");
+    wider.mode = Some(0o440);
+    tell(root.path(), &[wider], &[]).unwrap();
+    let mode = std::fs::metadata(at(root.path(), "/etc/k1"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o7777, 0o440);
+}
+
+/// A file changed behind init's back, its size kept and its time set back
+/// (so that its status is still the one init left), holds other bytes: it
+/// is written again as told. One removed behind init's back is written
+/// again too.
+#[test]
+fn a_file_changed_or_removed_behind_inits_back_is_written_again() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let told = [file("/etc/k1", b"VAL_1"), file("/etc/k2", b"VAL_2")];
+    tell(root.path(), &told, &[]).unwrap();
+    let k1 = at(root.path(), "/etc/k1");
+    let written = std::fs::metadata(&k1).unwrap().modified().unwrap();
+    std::fs::set_permissions(&k1, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(&k1, b"MINE1").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&k1)
+        .unwrap()
+        .set_modified(written)
+        .unwrap();
+    // Its mode back as init left it: a change of mode moves no write time.
+    std::fs::set_permissions(&k1, std::fs::Permissions::from_mode(0o400)).unwrap();
+    assert_eq!(std::fs::metadata(&k1).unwrap().modified().unwrap(), written);
+    std::fs::remove_file(at(root.path(), "/etc/k2")).unwrap();
+    tell(root.path(), &told, &told).unwrap();
+    assert_eq!(std::fs::read(&k1).unwrap(), b"VAL_1");
+    assert_eq!(std::fs::read(at(root.path(), "/etc/k2")).unwrap(), b"VAL_2");
+}
+
+/// An owner told anew is applied though the bytes and mode are the same.
+#[test]
+#[ignore = "needs root: ./check runs it with sudo"]
+fn as_root_an_owner_told_anew_alone_is_applied() {
+    assert_eq!(
+        std::os::unix::fs::MetadataExt::uid(&std::fs::metadata("/proc/self").unwrap()),
+        0,
+        "the test gives a file another owner, so it runs as root"
+    );
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(at(root.path(), "/etc")).unwrap();
+    std::fs::write(
+        at(root.path(), "/etc/passwd"),
+        b"root:x:0:0::/root:/bin/sh\nnobody:x:65534:65534::/:/bin/false\n",
+    )
+    .unwrap();
+    std::fs::write(
+        at(root.path(), "/etc/group"),
+        b"root:x:0:\nnogroup:x:65534:\n",
+    )
+    .unwrap();
+    tell(root.path(), &[file("/etc/k1", b"VAL_1")], &[]).unwrap();
+    let mut theirs = file("/etc/k1", b"VAL_1");
+    theirs.user = Some("nobody".to_owned());
+    tell(root.path(), &[theirs], &[]).unwrap();
+    let seen = std::fs::metadata(at(root.path(), "/etc/k1")).unwrap();
+    assert_eq!(
+        (
+            std::os::unix::fs::MetadataExt::uid(&seen),
+            std::os::unix::fs::MetadataExt::gid(&seen)
+        ),
+        (65534, 65534)
+    );
+}
+
+/// A telling cut short leaves staged copies beside what it was told and
+/// beside the record; the next one, though it tells what is there already,
+/// clears them, and writes nothing else.
+#[test]
+fn a_telling_that_changes_nothing_still_clears_what_a_cut_one_staged() {
+    let root = tempfile::tempdir().unwrap();
+    let told = [file("/etc/k1", b"VAL_1")];
+    tell(root.path(), &told, &[]).unwrap();
+    let copies = [
+        at(root.path(), "/etc/.k1.virtax-4242"),
+        at(root.path(), "/var/lib/virtax/.written.virtax-4242"),
+    ];
+    for copy in &copies {
+        std::fs::write(copy, b"VAL_2").unwrap();
+    }
+    let k1 = status(&at(root.path(), "/etc/k1"));
+    let record = status(&at(root.path(), RECORD));
+    tell(root.path(), &told, &told).unwrap();
+    for copy in &copies {
+        assert!(!copy.exists(), "{} is cleared", copy.display());
+    }
+    assert_eq!(status(&at(root.path(), "/etc/k1")), k1, "left as it is");
+    assert_eq!(status(&at(root.path(), RECORD)), record, "not written");
+}
+
+/// A file no longer told goes though every file still told is unchanged,
+/// as when a telling was cut before its removals: the record still names
+/// it, and so the next telling removes it.
+#[test]
+fn a_file_no_longer_told_goes_though_the_rest_are_unchanged() {
+    let root = tempfile::tempdir().unwrap();
+    tell(
+        root.path(),
+        &[file("/etc/k1", b"VAL_1"), file("/etc/k2", b"VAL_2")],
+        &[],
+    )
+    .unwrap();
+    let k1 = status(&at(root.path(), "/etc/k1"));
+    tell(root.path(), &[file("/etc/k1", b"VAL_1")], &[]).unwrap();
+    assert!(!at(root.path(), "/etc/k2").exists());
+    assert_eq!(status(&at(root.path(), "/etc/k1")), k1, "left as it is");
+}
+
+/// Measurement only: tellings after a first, at a root on the file system
+/// TMPDIR is on: of files left as they are, of one among them changed, and
+/// of every one told anew.
+#[test]
+#[ignore = "a measurement"]
+fn measure_tellings() {
+    let cases: [(&str, usize, usize, usize); 6] = [
+        ("1 of 1 MiB unchanged", 1, 1 << 20, 0),
+        ("1 unchanged", 1, 200, 0),
+        ("100 unchanged", 100, 200, 0),
+        ("100, one changed", 100, 200, 1),
+        ("1 told anew", 1, 200, 1),
+        ("100 told anew", 100, 200, 100),
+    ];
+    for (what, count, size, changing) in cases {
+        let root = tempfile::tempdir().unwrap();
+        let told = |round: u8| -> Vec<File> {
+            (0..count)
+                .map(|n| {
+                    let fill = if n < changing { b'a' + round } else { b'a' };
+                    file(&format!("/etc/app/secret-{n}"), &vec![fill; size])
+                })
+                .collect()
+        };
+        tell(root.path(), &told(0), &[]).unwrap();
+        let mut took = Vec::new();
+        for round in 1..=40u8 {
+            let started = std::time::Instant::now();
+            tell(root.path(), &told(round), &[]).unwrap();
+            took.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        took.sort_by(f64::total_cmp);
+        println!(
+            "MEASURED a telling, {what}: median {:.3} ms (p10 {:.3}, p90 {:.3}; {} runs)",
+            took[took.len() / 2],
+            took[took.len() / 10],
+            took[took.len() * 9 / 10],
+            took.len()
+        );
+    }
+}
+
+fn identity(path: &Path) -> (u64, u64) {
+    let seen = std::fs::metadata(path).unwrap();
+    (
+        std::os::unix::fs::MetadataExt::dev(&seen),
+        std::os::unix::fs::MetadataExt::ino(&seen),
+    )
+}
+
+/// A telling that renamed its files into place and failed before it synced
+/// their directories may have left them in memory only: the next telling
+/// writes every file again, as one that compares nothing, and once one has
+/// settled a telling leaves what is there as told.
+#[test]
+fn a_telling_after_one_that_failed_once_placed_writes_every_file_again() {
+    use std::os::unix::fs::PermissionsExt;
+    if nix::unistd::geteuid().is_root() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    tell(
+        root.path(),
+        &[file("/etc/k1", b"VAL_1"), file("/srv/k2", b"VAL_2")],
+        &[],
+    )
+    .unwrap();
+    let told = [file("/etc/k1", b"NEW_1")];
+    let srv = at(root.path(), "/srv");
+    std::fs::set_permissions(&srv, std::fs::Permissions::from_mode(0o555)).unwrap();
+    assert!(
+        tell(root.path(), &told, &[]).is_err(),
+        "k1 placed, then k2 cannot go"
+    );
+    std::fs::set_permissions(&srv, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let k1 = status(&at(root.path(), "/etc/k1"));
+    tell(root.path(), &told, &[]).unwrap();
+    let again = status(&at(root.path(), "/etc/k1"));
+    assert_ne!(again.0, k1.0, "k1 written again, though it is as told");
+    assert_eq!(std::fs::read(at(root.path(), "/etc/k1")).unwrap(), b"NEW_1");
+    assert!(!at(root.path(), "/srv/k2").exists());
+    tell(root.path(), &told, &[]).unwrap();
+    assert_eq!(status(&at(root.path(), "/etc/k1")), again, "settled: left");
+}
+
+/// An init's first telling knows nothing of one before it in this boot, nor
+/// what is in memory: it writes every file as told.
+#[test]
+fn an_inits_first_telling_writes_every_file_as_told() {
+    let root = tempfile::tempdir().unwrap();
+    let told = [file("/etc/k1", b"VAL_1")];
+    tell(root.path(), &told, &[]).unwrap();
+    let k1 = status(&at(root.path(), "/etc/k1"));
+    super::settled_roots().remove(&identity(root.path()));
+    tell(root.path(), &told, &told).unwrap();
+    let again = status(&at(root.path(), "/etc/k1"));
+    assert_ne!(again.0, k1.0, "written");
+    tell(root.path(), &told, &told).unwrap();
+    assert_eq!(status(&at(root.path(), "/etc/k1")), again, "settled: left");
+}
+
+/// A file whose bytes are no longer in memory costs as much to read as to
+/// write: it is written, not read. Once its bytes are in memory again, it
+/// is left. (On a file system that is memory itself it is always left.)
+#[test]
+fn a_file_whose_bytes_are_not_in_memory_is_written_not_read() {
+    let beside = std::env::current_exe().unwrap();
+    let root = tempfile::tempdir_in(beside.parent().unwrap()).unwrap();
+    let told = [file("/etc/k1", &[7; 1 << 16])];
+    tell(root.path(), &told, &[]).unwrap();
+    let k1 = at(root.path(), "/etc/k1");
+    let opened = std::fs::File::open(&k1).unwrap();
+    nix::fcntl::posix_fadvise(
+        &opened,
+        0,
+        0,
+        nix::fcntl::PosixFadviseAdvice::POSIX_FADV_DONTNEED,
+    )
+    .unwrap();
+    drop(opened);
+    let before = status(&k1);
+    tell(root.path(), &told, &told).unwrap();
+    let on_memory =
+        nix::sys::statfs::statfs(&k1).unwrap().filesystem_type() == nix::sys::statfs::TMPFS_MAGIC;
+    match on_memory {
+        true => assert_eq!(status(&k1), before, "read, and left"),
+        false => assert_ne!(status(&k1).0, before.0, "written"),
+    }
+    let written = status(&k1);
+    tell(root.path(), &told, &told).unwrap();
+    assert_eq!(status(&k1), written, "in memory again: left");
+}
+
+/// A mode told with a file's type in it is the mode of its last twelve
+/// bits, as it is applied: told again, the file is left.
+#[test]
+fn a_mode_told_with_its_type_is_left_when_told_again() {
+    let root = tempfile::tempdir().unwrap();
+    let mut told = file("/etc/k1", b"VAL_1");
+    told.mode = Some(0o100_400);
+    tell(root.path(), std::slice::from_ref(&told), &[]).unwrap();
+    let k1 = status(&at(root.path(), "/etc/k1"));
+    tell(root.path(), std::slice::from_ref(&told), &[]).unwrap();
+    assert_eq!(status(&at(root.path(), "/etc/k1")), k1);
+}
+
+/// With no owner told, a file in a directory that gives its own group has
+/// that group, as one init makes there: told again, it is left.
+#[test]
+fn a_file_with_no_owner_told_in_a_directory_giving_its_group_is_left() {
+    use std::os::unix::fs::PermissionsExt;
+    let ours = nix::unistd::getegid();
+    let Some(other) = nix::unistd::getgroups()
+        .unwrap()
+        .into_iter()
+        .find(|group| *group != ours)
+    else {
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let etc = at(root.path(), "/etc");
+    std::fs::create_dir_all(&etc).unwrap();
+    nix::unistd::chown(&etc, None, Some(other)).unwrap();
+    std::fs::set_permissions(&etc, std::fs::Permissions::from_mode(0o2755)).unwrap();
+    let told = [file("/etc/k1", b"VAL_1")];
+    tell(root.path(), &told, &[]).unwrap();
+    let k1 = status(&at(root.path(), "/etc/k1"));
+    tell(root.path(), &told, &[]).unwrap();
+    assert_eq!(status(&at(root.path(), "/etc/k1")), k1);
+}
+
+/// Measurement only, as root: tellings of files left as they are, at a
+/// root on the file system TMPDIR is on, warm and cold. Cold is an init's
+/// start after a stop: nothing in memory, no telling before it.
+#[test]
+#[ignore = "a measurement, as root"]
+fn measure_tellings_cold_and_warm() {
+    let cases: [(&str, usize, usize); 3] = [
+        ("100 of 1 MiB", 100, 1 << 20),
+        ("1,000 of 4 KiB", 1000, 4 << 10),
+        ("100 of 200 B", 100, 200),
+    ];
+    let median = |mut took: Vec<f64>| {
+        took.sort_by(f64::total_cmp);
+        (took[took.len() / 2], took[0], took[took.len() - 1])
+    };
+    for (what, count, size) in cases {
+        let root = tempfile::tempdir().unwrap();
+        let told: Vec<File> = (0..count)
+            .map(|n| file(&format!("/etc/app/secret-{n}"), &vec![b'a'; size]))
+            .collect();
+        tell(root.path(), &told, &[]).unwrap();
+        let (mut cold, mut warm, mut let_go) = (Vec::new(), Vec::new(), Vec::new());
+        for _ in 0..9 {
+            nix::unistd::sync();
+            std::fs::write("/proc/sys/vm/drop_caches", b"3").unwrap();
+            super::settled_roots().clear();
+            let started = std::time::Instant::now();
+            tell(root.path(), &told, &told).unwrap();
+            cold.push(started.elapsed().as_secs_f64() * 1000.0);
+            let started = std::time::Instant::now();
+            tell(root.path(), &told, &told).unwrap();
+            warm.push(started.elapsed().as_secs_f64() * 1000.0);
+            nix::unistd::sync();
+            std::fs::write("/proc/sys/vm/drop_caches", b"3").unwrap();
+            let started = std::time::Instant::now();
+            tell(root.path(), &told, &told).unwrap();
+            let_go.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        let (cold, warm, let_go) = (median(cold), median(warm), median(let_go));
+        println!(
+            "MEASURED {what}: cold {:.1} ms ({:.1}..{:.1}), warm {:.2} ms ({:.2}..{:.2}), let go {:.1} ms ({:.1}..{:.1})",
+            cold.0, cold.1, cold.2, warm.0, warm.1, warm.2, let_go.0, let_go.1, let_go.2
+        );
+    }
+}

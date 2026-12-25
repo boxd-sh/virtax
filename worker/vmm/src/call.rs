@@ -63,6 +63,63 @@ impl Decoder for Raw {
 /// dead and the next call opens a new one.
 const PING: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// The ask of how the machine's command ends ([`ENDED`]).
+pub const ENDED: &str = "/virtax.init.Init/Ended";
+
+/// Whether a call is made on a connection of its own: the ask of how the
+/// machine's command ends waits up to half a minute and is answered then,
+/// whatever became of the machine meanwhile. After a carry-on (a point's
+/// copy, a wake, a move) the connection a call had is reset at init's first
+/// byte on it, and every call on it with it; so that ask's answer is
+/// written on no connection another call holds, and the calls on the other
+/// see only what they themselves write.
+pub fn on_its_own(method: &str) -> bool {
+    method == ENDED
+}
+
+/// The connections to init a run's calls are made on: one for the ask of
+/// how the machine's command ends ([`on_its_own`]), one every other call
+/// shares; each opened when first needed, and again after it broke.
+#[derive(Default)]
+pub struct Connections {
+    calls: Option<(u64, Channel)>,
+    ended: Option<(u64, Channel)>,
+}
+
+impl Connections {
+    fn kept(&mut self, own: bool) -> &mut Option<(u64, Channel)> {
+        match own {
+            true => &mut self.ended,
+            false => &mut self.calls,
+        }
+    }
+
+    /// The connection a call of run `run` is made on, opened by `open` when
+    /// there is none for this run.
+    pub fn of(&mut self, own: bool, run: u64, open: impl FnOnce() -> Channel) -> Channel {
+        let kept = self.kept(own);
+        match kept {
+            Some((of, channel)) if *of == run => channel.clone(),
+            _ => {
+                let channel = open();
+                *kept = Some((run, channel.clone()));
+                channel
+            }
+        }
+    }
+
+    /// A call of run `run` found its connection broken: the next is made on
+    /// a new one. Whether it was this run's to let go.
+    pub fn broke(&mut self, own: bool, run: u64) -> bool {
+        let kept = self.kept(own);
+        let ours = kept.as_ref().is_some_and(|(of, _)| *of == run);
+        if ours {
+            *kept = None;
+        }
+        ours
+    }
+}
+
 pub fn channel(connector: Connector) -> Channel {
     Endpoint::from_static("http://machine")
         .max_frame_size(FRAME)
@@ -206,6 +263,54 @@ pub async fn call_with_parent(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The ask of how the machine's command ends is made on a connection of
+    /// its own, every other call on one they share; each is kept for its
+    /// run, and the ended ask's, once it broke, is opened again for the next
+    /// ask while the other calls keep theirs.
+    #[tokio::test]
+    async fn the_ended_ask_has_a_connection_of_its_own_opened_again_once_it_broke() {
+        assert!(on_its_own(ENDED));
+        for other in [
+            "/virtax.init.Init/Exec",
+            "/virtax.init.Init/Begin",
+            "/virtax.init.Init/Tunnel",
+            "/virtax.files.Files/Write",
+        ] {
+            assert!(!on_its_own(other), "{other}");
+        }
+        let opened = std::cell::Cell::new(0);
+        let open = || {
+            opened.set(opened.get() + 1);
+            Endpoint::from_static("http://machine").connect_lazy()
+        };
+        let mut connections = Connections::default();
+        connections.of(on_its_own("/virtax.init.Init/Exec"), 1, open);
+        connections.of(on_its_own(ENDED), 1, open);
+        assert_eq!(
+            opened.get(),
+            2,
+            "two connections: the ended ask's and the others'"
+        );
+        connections.of(on_its_own("/virtax.files.Files/Write"), 1, open);
+        connections.of(on_its_own(ENDED), 1, open);
+        assert_eq!(opened.get(), 2, "each kept for its run");
+        assert!(
+            !connections.broke(true, 0),
+            "another run's breaking lets nothing go"
+        );
+        assert!(
+            connections.broke(true, 1),
+            "the ended ask's connection broke"
+        );
+        connections.of(on_its_own(ENDED), 1, open);
+        assert_eq!(opened.get(), 3, "opened again for the next ask");
+        connections.of(on_its_own("/virtax.init.Init/Exec"), 1, open);
+        assert_eq!(opened.get(), 3, "the other calls keep theirs");
+        connections.of(false, 2, open);
+        connections.of(true, 2, open);
+        assert_eq!(opened.get(), 5, "a new run opens both again");
+    }
 
     #[test]
     fn a_method_is_a_grpc_path() {

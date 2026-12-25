@@ -105,32 +105,55 @@ pub fn named(path: &str) -> String {
 #[derive(Default)]
 struct Touched(BTreeMap<(u64, u64), Dir>);
 
-/// A directory a telling touched, and the names it touched there.
+/// A directory a telling touched, the names it touched there, and whether
+/// it changed one of them.
 struct Dir {
     opened: OwnedFd,
     names: BTreeSet<Vec<u8>>,
+    changed: bool,
 }
 
 impl Touched {
+    /// A name placed or removed in `directory`.
     fn add(&mut self, directory: OwnedFd, name: &[u8]) -> io::Result<()> {
+        self.name(directory, name, true)
+    }
+
+    /// A name told whose file was left as it is, its staged copies to go
+    /// all the same.
+    fn left(&mut self, directory: OwnedFd, name: &[u8]) -> io::Result<()> {
+        self.name(directory, name, false)
+    }
+
+    fn name(&mut self, directory: OwnedFd, name: &[u8], changed: bool) -> io::Result<()> {
         let seen = nix::sys::stat::fstat(&directory)?;
-        self.0
+        let dir = self
+            .0
             .entry((seen.st_dev, seen.st_ino))
             .or_insert_with(|| Dir {
                 opened: directory,
                 names: BTreeSet::new(),
-            })
-            .names
-            .insert(name.to_vec());
+                changed: false,
+            });
+        dir.names.insert(name.to_vec());
+        dir.changed |= changed;
         Ok(())
     }
 
     /// Clears the staged copies of every name touched, each directory listed
-    /// once, then makes what the telling did there last.
+    /// once, then makes what the telling did there last: a directory where
+    /// nothing was placed, removed or cleared is not synced.
     fn settle(self) -> io::Result<()> {
-        for Dir { opened, names } in self.0.into_values() {
-            clear_staged(&opened, &names)?;
-            synced(&opened)?;
+        for Dir {
+            opened,
+            names,
+            changed,
+        } in self.0.into_values()
+        {
+            let cleared = clear_staged(&opened, &names)?;
+            if changed || cleared {
+                synced(&opened)?;
+            }
         }
         Ok(())
     }
@@ -149,6 +172,9 @@ impl Touched {
 /// them known to the next, and a file is only ever seen whole.
 pub fn tell(root: &Path, told: &[File], earlier: &[File]) -> io::Result<()> {
     let top = top(root)?;
+    let root_at = nix::sys::stat::fstat(&top)?;
+    let root_at = (root_at.st_dev, root_at.st_ino);
+    let settled = settled_roots().contains(&root_at);
     let (record_parent, record_name) = split(RECORD);
     let record_directory = crate::way::directory(&top, record_parent)?;
     let record_at = nix::sys::stat::fstat(&record_directory)?;
@@ -174,8 +200,30 @@ pub fn tell(root: &Path, told: &[File], earlier: &[File]) -> io::Result<()> {
     // A path told twice holds the last told of it, as one written after the
     // other would.
     let last: BTreeMap<String, &File> = told.iter().map(|file| (named(&file.path), file)).collect();
+    let recorded = recorded.unwrap_or_default();
     let mut staged = Vec::with_capacity(last.len());
+    let mut touched = Touched::default();
+    let mut by_path: BTreeMap<&str, Vec<&Wrote>> = BTreeMap::new();
+    for wrote in &recorded {
+        by_path.entry(wrote.path.as_str()).or_default().push(wrote);
+    }
+    let mut directories = BTreeMap::new();
+    let mut comparing = settled;
     for file in last.into_values() {
+        // A file already there as told is left as it is, once a telling of
+        // this init has settled: before, every file is written.
+        if comparing {
+            match as_told(root, &top, file, &by_path, &mut directories)? {
+                Told::There(directory, name) => {
+                    touched.left(directory, &name)?;
+                    continue;
+                }
+                Told::Not => {}
+                // Pages let go are seldom let go one by one: the rest are
+                // written without asking.
+                Told::NotInMemory => comparing = false,
+            }
+        }
         staged.push(crate::machine::stage_file(
             root,
             file,
@@ -183,7 +231,27 @@ pub fn tell(root: &Path, told: &[File], earlier: &[File]) -> io::Result<()> {
             crate::machine::Durable::Later,
         )?);
     }
-    let recorded = recorded.unwrap_or_default();
+    let recorded_paths: BTreeSet<&str> = recorded.iter().map(|wrote| wrote.path.as_str()).collect();
+    let unrecorded = |file: &&File| {
+        let path = named(&file.path);
+        !told_paths.contains(&path) && !recorded_paths.contains(path.as_str())
+    };
+    // With nothing to write and nothing to go, the telling is done: the
+    // record is not written. Only what a telling cut short staged beside a
+    // name told (the record's too) is cleared, and a directory synced only
+    // where it was.
+    if settled
+        && staged.is_empty()
+        && recorded
+            .iter()
+            .all(|wrote| told_paths.contains(&wrote.path))
+        && !earlier.iter().any(|file| unrecorded(&file))
+    {
+        touched.left(record_directory, record_name)?;
+        touched.settle()?;
+        settled_roots().insert(root_at);
+        return Ok(());
+    }
     // What is written now, the file the record held at a path told now
     // while its status says it is still there (until the rename it is, and
     // a telling cut before it must still know it), and every one to go that
@@ -214,14 +282,15 @@ pub fn tell(root: &Path, told: &[File], earlier: &[File]) -> io::Result<()> {
     // Each file's own data made to last, all at once, so that the file
     // system takes their syncs together.
     synced_together(staged.iter().chain([&record]))?;
-    let mut touched = Touched::default();
+    // From the first rename until this telling settles, what it placed may
+    // be in memory only: a telling until then writes every file again.
+    settled_roots().remove(&root_at);
     let (directory, name) = record.place()?;
     touched.add(directory, &name)?;
     for staged in staged {
         let (directory, name) = staged.place()?;
         touched.add(directory, &name)?;
     }
-    let recorded_paths: BTreeSet<&str> = recorded.iter().map(|wrote| wrote.path.as_str()).collect();
     for gone in recorded
         .iter()
         .filter(|wrote| !told_paths.contains(&wrote.path))
@@ -233,10 +302,7 @@ pub fn tell(root: &Path, told: &[File], earlier: &[File]) -> io::Result<()> {
             &mut touched,
         )?;
     }
-    for gone in earlier.iter().filter(|file| {
-        let path = named(&file.path);
-        !told_paths.contains(&path) && !recorded_paths.contains(path.as_str())
-    }) {
+    for gone in earlier.iter().filter(unrecorded) {
         remove(
             &top,
             &named(&gone.path),
@@ -244,7 +310,185 @@ pub fn tell(root: &Path, told: &[File], earlier: &[File]) -> io::Result<()> {
             &mut touched,
         )?;
     }
-    touched.settle()
+    touched.settle()?;
+    settled_roots().insert(root_at);
+    Ok(())
+}
+
+/// The roots (by device and inode) whose last telling in this init
+/// settled. Of any other, a telling may have renamed files and the record
+/// into place and failed before it synced their directories, and nothing
+/// told is known to be in memory: an init's first telling, or the next
+/// after one that failed, writes every file as told, as one that compares
+/// nothing.
+fn settled_roots() -> std::sync::MutexGuard<'static, BTreeSet<(u64, u64)>> {
+    static SETTLED: std::sync::Mutex<BTreeSet<(u64, u64)>> = std::sync::Mutex::new(BTreeSet::new());
+    SETTLED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// What a told file is found to be at its path.
+enum Told {
+    /// There as told, in this directory under this name: it is left.
+    There(OwnedFd, Vec<u8>),
+    /// Not as told: it is written.
+    Not,
+    /// Its bytes are not all in memory, so not read: it is written.
+    NotInMemory,
+}
+
+/// Whether `file` is at its path already as told: the file init wrote there,
+/// as its record has it (inode, write time, size), with the mode and owner
+/// told now, and with the bytes told now, all of the file opened. Those
+/// bytes are read and compared: a file written into in place, its size kept
+/// and its time set back, holds another's bytes whatever its status says,
+/// and is written again. They are read only from memory: a file whose bytes
+/// would come from the disk (an init's start, or pages let go) costs as much
+/// to read as to write, and is written.
+fn as_told(
+    root: &Path,
+    top: &OwnedFd,
+    file: &File,
+    recorded: &BTreeMap<&str, Vec<&Wrote>>,
+    directories: &mut BTreeMap<String, Option<(OwnedFd, FileStat)>>,
+) -> io::Result<Told> {
+    let path = named(&file.path);
+    let (parent, name) = split(&path);
+    // Each directory is found once in a telling, however many files it has.
+    let parent_name = String::from_utf8_lossy(parent).into_owned();
+    let found_directory = match directories.get(&parent_name) {
+        Some(found) => found,
+        None => {
+            let found = match crate::way::existing(top, parent) {
+                Ok(directory) => {
+                    let at = nix::sys::stat::fstat(&directory)?;
+                    Some((directory, at))
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error),
+            };
+            directories.entry(parent_name).or_insert(found)
+        }
+    };
+    let Some((directory, within)) = found_directory else {
+        return Ok(Told::Not);
+    };
+    let size_told = |found: &FileStat| {
+        regular(found) && u64::try_from(found.st_size).ok() == Some(file.bytes.len() as u64)
+    };
+    // Nothing but a regular file of the size told is opened: never a pipe.
+    match nix::sys::stat::fstatat(directory, name, AtFlags::AT_SYMLINK_NOFOLLOW) {
+        Ok(found) if size_told(&found) => {}
+        Ok(_) | Err(Errno::ENOENT) => return Ok(Told::Not),
+        Err(errno) => return Err(errno.into()),
+    }
+    let Ok(opened) = nix::fcntl::openat(
+        directory,
+        name,
+        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return Ok(Told::Not);
+    };
+    let found = nix::sys::stat::fstat(&opened)?;
+    if !size_told(&found) {
+        return Ok(Told::Not);
+    }
+    let inits = recorded.get(path.as_str()).is_some_and(|wrote| {
+        wrote.iter().any(|wrote| {
+            **wrote
+                == Wrote {
+                    digest: wrote.digest.clone(),
+                    ..Wrote::of(&path, &found, &[])
+                }
+        })
+    });
+    if !inits || found.st_mode & 0o7777 != file.mode.unwrap_or(0o644) & 0o7777 {
+        return Ok(Told::Not);
+    }
+    let owner = match &file.user {
+        Some(user) => match crate::users::find(root, Some(user)) {
+            Ok(user) => (user.identity.uid, user.identity.gid),
+            Err(_) => return Ok(Told::Not),
+        },
+        // Without an owner told, a file is init's own user's, as one it
+        // makes, in its directory's group where that directory gives its
+        // own.
+        None => {
+            let group = match within.st_mode & libc::S_ISGID != 0 {
+                true => within.st_gid,
+                false => nix::unistd::getegid().as_raw(),
+            };
+            (nix::unistd::geteuid().as_raw(), group)
+        }
+    };
+    if (found.st_uid, found.st_gid) != owner {
+        return Ok(Told::Not);
+    }
+    if !in_memory(&opened, file.bytes.len()) {
+        return Ok(Told::NotInMemory);
+    }
+    match holds(&opened, &file.bytes) {
+        true => Ok(Told::There(directory.try_clone()?, name.to_vec())),
+        false => Ok(Told::Not),
+    }
+}
+
+/// Whether the first `size` bytes of `opened` are all in memory, by the
+/// pages of a mapping of them, let go before anything is read.
+fn in_memory(opened: &OwnedFd, size: usize) -> bool {
+    use std::os::fd::AsRawFd as _;
+    if size == 0 {
+        return true;
+    }
+    let Some(page) = nix::unistd::sysconf(nix::unistd::SysconfVar::PAGE_SIZE)
+        .ok()
+        .flatten()
+        .and_then(|page| usize::try_from(page).ok())
+    else {
+        return false;
+    };
+    let mut pages = vec![0u8; size.div_ceil(page)];
+    // SAFETY: a new read-only shared mapping of an open file, `size` bytes
+    // long; nothing reads through it, and it is unmapped below.
+    let mapped = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            size,
+            libc::PROT_READ,
+            libc::MAP_SHARED,
+            opened.as_raw_fd(),
+            0,
+        )
+    };
+    if mapped == libc::MAP_FAILED {
+        return false;
+    }
+    // SAFETY: `mapped` is the mapping just made, `size` bytes long, and
+    // `pages` has room for one byte for each of its pages.
+    let asked = unsafe { libc::mincore(mapped, size, pages.as_mut_ptr()) };
+    // SAFETY: the mapping made above, unmapped once, and not used after.
+    unsafe { libc::munmap(mapped, size) };
+    asked == 0 && pages.iter().all(|page| page & 1 == 1)
+}
+
+/// Whether `opened` holds `told` and no more, read a piece at a time.
+fn holds(opened: &OwnedFd, told: &[u8]) -> bool {
+    let mut piece = vec![0u8; told.len().clamp(1, 1 << 16)];
+    let mut at = 0usize;
+    loop {
+        let Ok(offset) = libc::off_t::try_from(at) else {
+            return false;
+        };
+        match nix::sys::uio::pread(opened, &mut piece, offset) {
+            Ok(0) => return at == told.len(),
+            Ok(read) if told.get(at..at + read) == Some(&piece[..read]) => at += read,
+            Ok(_) => return false,
+            Err(Errno::EINTR) => {}
+            Err(_) => return false,
+        }
+    }
 }
 
 /// Syncs the data of every staged file, a few at once.
@@ -400,8 +644,8 @@ fn staged_for(entry: &[u8], name: &[u8]) -> bool {
 /// Removes every staged copy of each of `names` in `directory`, by init's
 /// own pattern (a copy a stop left when its rename was never kept, holding
 /// what was written): only regular files, nothing else of that name. The
-/// directory is listed once.
-fn clear_staged(directory: &OwnedFd, names: &BTreeSet<Vec<u8>>) -> io::Result<()> {
+/// directory is listed once. Whether it removed one.
+fn clear_staged(directory: &OwnedFd, names: &BTreeSet<Vec<u8>>) -> io::Result<bool> {
     let listed = nix::fcntl::openat(
         directory,
         ".",
@@ -415,6 +659,7 @@ fn clear_staged(directory: &OwnedFd, names: &BTreeSet<Vec<u8>>) -> io::Result<()
         .map(|entry| entry.file_name().to_bytes().to_vec())
         .filter(|entry| names.iter().any(|name| staged_for(entry, name)))
         .collect();
+    let mut cleared = false;
     for entry in &staged {
         let is_file =
             nix::sys::stat::fstatat(directory, entry.as_slice(), AtFlags::AT_SYMLINK_NOFOLLOW)
@@ -427,11 +672,12 @@ fn clear_staged(directory: &OwnedFd, names: &BTreeSet<Vec<u8>>) -> io::Result<()
             entry.as_slice(),
             nix::unistd::UnlinkatFlags::NoRemoveDir,
         ) {
-            Ok(()) | Err(Errno::ENOENT) => {}
+            Ok(()) => cleared = true,
+            Err(Errno::ENOENT) => {}
             Err(errno) => return Err(errno.into()),
         }
     }
-    Ok(())
+    Ok(cleared)
 }
 
 /// Whether only init (root, in a machine) can change what `stat` is of: it

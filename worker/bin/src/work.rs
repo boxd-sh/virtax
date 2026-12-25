@@ -2101,6 +2101,17 @@ impl Drop for Marked<'_> {
     }
 }
 
+/// Waits for the keep of what the worker holds that a hold began on a
+/// blocking task: a panic there is this task's, and a keep cancelled as the
+/// runtime shuts down kept nothing, so what would follow it does not.
+async fn held_written(writing: tokio::task::JoinHandle<()>) -> anyhow::Result<()> {
+    match writing.await {
+        Ok(()) => Ok(()),
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        Err(_) => bail!("what the worker holds was not kept: its keep was cancelled"),
+    }
+}
+
 /// Runs `work` on a blocking thread and waits for it: what calls the host
 /// module to give up a region or a layer frees its pages before it returns,
 /// as long as they are many, and must not hold a thread of the runtime that
@@ -5922,15 +5933,16 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// worker they came from, which no new store refuses).
     fn keep_held(&self, keeping: durable::Keeping) {
         self.mark_served();
-        let (bytes, generation, left) = {
+        // Told under the same lock as the bytes are taken: two keeps at once
+        // never leave the older release points told after the newer.
+        let (bytes, generation) = {
             let held = lock(&self.held);
+            self.parts.link.heard.keep_left(held.left());
             (
                 serde_json::to_vec_pretty(&*held),
                 self.held_file.generation(),
-                held.left(),
             )
         };
-        self.parts.link.heard.keep_left(left);
         match bytes {
             Ok(bytes) => self.held_file.keep(
                 &*self.steps,
@@ -10125,10 +10137,23 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .points
             .get(point)
             .filter(|_| *kept == Kept::ForCallers && held_for == HeldFor::Point);
+        // A paused machine's own hibernation is saved as its vmm holds it: a
+        // net given or taken while it was paused, or a disk given, is made
+        // when it wakes, which is when a resume would have made it, the vmm
+        // carrying on a state kept with other devices than its machine has.
+        // A disk taken from it, paused or not, is waited for: only a guest
+        // that runs lets go of it and writes out what it held for it.
+        let paused_hibernation = *kept == Kept::ForTheMachineAlone
+            && held_for == HeldFor::Point
+            && self
+                .running
+                .as_ref()
+                .is_some_and(|running| running.phase == Phase::Paused);
         if let Some(why) = self.running.as_ref().and_then(|running| match point_named {
             Some(named) => alter::Named::point(named).and_then(|named| {
                 alter::capture_waits(&running.has, running.phase, &named, &found)
             }),
+            None if paused_hibernation => alter::disk_leaving(&running.has, running.phase, &found),
             None => alter::change_under_way(&running.has, running.phase, &found),
         }) {
             return Err(anyhow::Error::new(ChangeUnderWay(why)));
@@ -10155,6 +10180,15 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     .cloned()
                     .collect()
             }
+            // A paused machine's hibernation: the disks its record has that
+            // its vmm holds as they are. One given while it was paused was
+            // never served here, and is given at the wake.
+            (None, Some(running)) if paused_hibernation => found
+                .disks
+                .iter()
+                .filter(|disk| running.has.blocks.contains(disk))
+                .cloned()
+                .collect(),
             _ => found.disks.clone(),
         };
         let held = lock(&self.held)
@@ -10337,6 +10371,26 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 return Err(error);
             }
         };
+        // What the worker holds is known whole once the memory is frozen: a
+        // point's synced keep of it is begun now, beside the disks' freezes,
+        // ahead of the syncs the storage server makes once they are frozen,
+        // and the Taken waits for it below as before.
+        if let Some(entry) = lock(&self.held).0.get_mut(id) {
+            for (region, made) in entry.regions.iter_mut().zip(&frozen) {
+                region.under.clone_from(&made.under);
+                region.own = made.own.clone();
+                region.unsure = false;
+            }
+        }
+        let held_kept = match held_for {
+            HeldFor::Move(..) => None,
+            HeldFor::Point => {
+                let shared = Arc::clone(&self.shared);
+                Some(tokio::task::spawn_blocking(move || {
+                    shared.keep_held(durable::Keeping::Synced);
+                }))
+            }
+        };
         let now = self.parts.cluster.state();
         let tenth = self.parts.cluster.rules() >= 10;
         // Nothing but a point's own hold freezes the layer it names as a
@@ -10480,10 +10534,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             false => BTreeMap::new(),
         };
         if waited.is_err() || resume(kept) {
-            let running = self
-                .running
-                .as_mut()
-                .ok_or_else(|| anyhow!("it has no vmm on this worker"))?;
+            let Some(running) = self.running.as_mut() else {
+                if let Some(writing) = held_kept {
+                    held_written(writing).await?;
+                }
+                bail!("it has no vmm on this worker");
+            };
             if was == Phase::Running {
                 let resumed = running
                     .orders
@@ -10492,21 +10548,19 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     .map_err(refused("resume"));
                 if let Err(resume) = resumed {
                     self.stays_paused(id, &held_for, &resume);
+                    if let Some(writing) = held_kept
+                        && let Err(unkept) = held_written(writing).await
+                    {
+                        return Err(resume.context(format!("{unkept:#}")));
+                    }
                     return Err(resume);
                 }
             }
         }
-        if let Some(entry) = lock(&self.held).0.get_mut(id) {
-            for (region, made) in entry.regions.iter_mut().zip(&frozen) {
-                region.under.clone_from(&made.under);
-                region.own = made.own.clone();
-                region.unsure = false;
-            }
+        match held_kept {
+            Some(writing) => held_written(writing).await?,
+            None => self.keep_held(durable::Keeping::InHeldStill),
         }
-        self.keep_held(match held_for {
-            HeldFor::Move(..) => durable::Keeping::InHeldStill,
-            HeldFor::Point => durable::Keeping::Synced,
-        });
         waited?;
         let taken = Taken {
             on: self.shared.node(),

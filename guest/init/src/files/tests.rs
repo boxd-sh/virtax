@@ -1638,3 +1638,91 @@ async fn init_holds_so_many_files_open_at_most_and_lets_an_idle_one_go() {
         "a piece asked of a file let go fails: {after:?}"
     );
 }
+
+/// Measurement only: fs write and read through init at 1 MiB and 1 GiB, and
+/// a write of 10,000 small pieces, on the file system TMPDIR is on.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement"]
+async fn measure_fs_through_init() {
+    const PIECE: usize = 1 << 20;
+    let machine = Machine::start().await;
+    let median = |mut took: Vec<f64>| {
+        took.sort_by(f64::total_cmp);
+        (took[took.len() / 2], took[0], took[took.len() - 1])
+    };
+    let write = |path: &'static str, size: usize, piece: usize| {
+        let mut client = machine.client.clone();
+        async move {
+            let mut asked = vec![proto::WriteRequest {
+                path: path.as_bytes().to_vec(),
+                size: Some(size as u64),
+                ..Default::default()
+            }];
+            let mut left = size;
+            while left > 0 {
+                let now = left.min(piece);
+                asked.push(proto::WriteRequest {
+                    bytes: Some(Chunk {
+                        bytes: vec![7; now],
+                    }),
+                    ..Default::default()
+                });
+                left -= now;
+            }
+            let started = std::time::Instant::now();
+            client.write(tokio_stream::iter(asked)).await.unwrap();
+            started.elapsed().as_secs_f64() * 1000.0
+        }
+    };
+    let read = |path: &'static str, size: usize| {
+        let mut client = machine.client.clone();
+        async move {
+            let started = std::time::Instant::now();
+            let mut answers = client
+                .read(ReadRequest {
+                    path: path.as_bytes().to_vec(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            let mut got = 0usize;
+            while let Some(said) = answers.message().await.unwrap() {
+                if let Some(read::Read::Chunk(chunk)) = said.read {
+                    got += chunk.bytes.len();
+                }
+            }
+            assert_eq!(got, size);
+            started.elapsed().as_secs_f64() * 1000.0
+        }
+    };
+    for (what, size, rounds) in [("1 MiB", 1usize << 20, 21), ("1 GiB", 1usize << 30, 3)] {
+        let (mut wrote, mut read_back) = (Vec::new(), Vec::new());
+        for _ in 0..rounds {
+            wrote.push(write("/home/me/big", size, PIECE).await);
+            read_back.push(read("/home/me/big", size).await);
+        }
+        println!(
+            "MEASURED fs write {what}: median {:.1} ms (range {:.1}..{:.1})",
+            median(wrote.clone()).0,
+            median(wrote.clone()).1,
+            median(wrote).2
+        );
+        println!(
+            "MEASURED fs read {what}: median {:.1} ms (range {:.1}..{:.1})",
+            median(read_back.clone()).0,
+            median(read_back.clone()).1,
+            median(read_back).2
+        );
+    }
+    let mut small = Vec::new();
+    for _ in 0..7 {
+        small.push(write("/home/me/small", 10_000 * 100, 100).await);
+    }
+    println!(
+        "MEASURED a write of 10,000 pieces of 100 bytes: median {:.1} ms (range {:.1}..{:.1})",
+        median(small.clone()).0,
+        median(small.clone()).1,
+        median(small).2
+    );
+}
