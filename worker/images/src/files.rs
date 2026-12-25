@@ -1,7 +1,7 @@
 use std::fs::{self, Permissions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use tar::{Archive, EntryType};
 
@@ -118,12 +118,29 @@ pub fn unpack_tar(tar: impl Read, into: &Path) -> io::Result<u64> {
         }
         entries += 1;
         if kind == EntryType::Directory {
-            let made = into.join(&path);
-            let mode = fs::symlink_metadata(&made)?.permissions().mode();
-            fs::set_permissions(&made, Permissions::from_mode(mode | OWNER_MAY_WRITE))?;
+            let made = into.join(inside(&path));
+            let made_as = fs::symlink_metadata(&made)?;
+            if made_as.is_dir() {
+                let mode = made_as.permissions().mode();
+                fs::set_permissions(&made, Permissions::from_mode(mode | OWNER_MAY_WRITE))?;
+            }
         }
     }
     Ok(entries)
+}
+
+/// Where under the directory an entry's `path` is put: its names alone, as
+/// the archive puts them, without its root or its prefix.
+fn inside(path: &Path) -> PathBuf {
+    path.components()
+        .filter_map(|component| match component {
+            Component::Normal(name) => Some(name),
+            Component::Prefix(_)
+            | Component::RootDir
+            | Component::CurDir
+            | Component::ParentDir => None,
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -231,5 +248,56 @@ mod tests {
         ]);
         let _ = unpack_tar(through.as_slice(), into.path());
         assert!(!outside.path().join("escaped").exists());
+    }
+
+    fn raw_directory(path: &str) -> (Header, Vec<u8>) {
+        let mut header = Header::new_old();
+        header.as_mut_bytes()[..path.len()].copy_from_slice(path.as_bytes());
+        header.set_entry_type(EntryType::Directory);
+        header.set_mode(0o755);
+        header.set_size(0);
+        header.set_cksum();
+        (header, Vec::new())
+    }
+
+    /// A directory outside `into`, of a mode its owner cannot write.
+    fn kept_outside() -> (tempfile::TempDir, std::path::PathBuf) {
+        let outside = tempfile::tempdir().unwrap();
+        let kept = outside.path().join("kept");
+        fs::create_dir(&kept).unwrap();
+        fs::set_permissions(&kept, Permissions::from_mode(0o500)).unwrap();
+        (outside, kept)
+    }
+
+    fn mode_of(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().mode() & 0o7777
+    }
+
+    #[test]
+    fn a_directory_named_from_the_root_is_made_inside_and_nothing_outside_changes() {
+        let (_outside, kept) = kept_outside();
+        let into = tempfile::tempdir().unwrap();
+        let tar = archive(vec![raw_directory(kept.to_str().unwrap())]);
+        assert_eq!(unpack_tar(tar.as_slice(), into.path()).unwrap(), 1);
+        assert_eq!(mode_of(&kept), 0o500);
+        let inside = into.path().join(kept.strip_prefix("/").unwrap());
+        assert!(inside.is_dir());
+        assert_eq!(mode_of(&inside) & 0o700, 0o700);
+        let missing = archive(vec![raw_directory("/no/such/place/here")]);
+        let into = tempfile::tempdir().unwrap();
+        assert_eq!(unpack_tar(missing.as_slice(), into.path()).unwrap(), 1);
+        assert!(into.path().join("no/such/place/here").is_dir());
+    }
+
+    #[test]
+    fn a_directory_over_a_link_out_changes_nothing_outside() {
+        let (_outside, kept) = kept_outside();
+        let into = tempfile::tempdir().unwrap();
+        let tar = archive(vec![
+            link(EntryType::Symlink, "away", kept.to_str().unwrap()),
+            entry(EntryType::Directory, "away", 0o755, b""),
+        ]);
+        assert!(unpack_tar(tar.as_slice(), into.path()).is_err());
+        assert_eq!(mode_of(&kept), 0o500);
     }
 }
