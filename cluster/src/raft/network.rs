@@ -473,7 +473,7 @@ fn restored(raft: &[u8]) -> Result<SnapshotResponse<Types>, StreamingError<Types
 /// The pieces a state is sent row by row in, made as the stream takes them:
 /// the header, the rows in pieces of at most [`crate::state::PIECE_BYTES`],
 /// and the trailer, with what the rows sum to.
-fn pieces(
+pub(crate) fn pieces(
     state: Arc<crate::state::State>,
     header: RestoreHeader,
 ) -> tokio_stream::wrappers::ReceiverStream<RestorePiece> {
