@@ -35,7 +35,8 @@ struct Held {
     boots: u64,
     vm: Option<Vm>,
     assets: Option<Shown>,
-    channel: Option<(u64, tonic::transport::Channel)>,
+    /// The connections to init the run's calls are made on.
+    connections: crate::call::Connections,
     prepared: Option<(Prepared, mpsc::UnboundedReceiver<Ending>)>,
     /// The machine ended itself and its disks are being let go: it is not
     /// yet stopped, and nothing more may be done with it until it is.
@@ -1185,7 +1186,7 @@ impl vmm_server::Vmm for Orders {
                 boots: 0,
                 vm: None,
                 assets,
-                channel: None,
+                connections: crate::call::Connections::default(),
                 prepared: None,
                 ending: false,
                 why_ended: None,
@@ -1595,8 +1596,17 @@ impl vmm_server::Vmm for Orders {
         &self,
         request: Request<Streaming<proto::CallRequest>>,
     ) -> Result<Response<Answers<proto::Characters>>, Status> {
+        let parent = request
+            .extensions()
+            .get::<virtax_program::telemetry::grpc::ExtractedContext>()
+            .map(|cx| cx.0.clone());
+        let mut said = request.into_inner();
+        let first = said.message().await?.ok_or_else(|| {
+            Status::invalid_argument("a call names its method in its first message")
+        })?;
+        let own = crate::call::on_its_own(&first.method);
         let (run, channel) = self
-            .blocking(|shared| {
+            .blocking(move |shared| {
                 let mut holding = lock(&shared.holding);
                 let Holding::Busy(held) = &mut *holding else {
                     return Err(unoccupied());
@@ -1607,22 +1617,16 @@ impl vmm_server::Vmm for Orders {
                 let (Phase::Running, Some(vm)) = (held.phase, &held.vm) else {
                     return Err(wrong_phase(held.phase));
                 };
-                let channel = match &held.channel {
-                    Some((run, channel)) if *run == held.run => channel.clone(),
-                    _ => {
-                        let channel = crate::call::channel(vm.connector());
-                        held.channel = Some((held.run, channel.clone()));
-                        channel
-                    }
-                };
-                Ok((held.run, channel))
+                let run = held.run;
+                let connector = vm.connector();
+                let channel = held
+                    .connections
+                    .of(own, run, || crate::call::channel(connector));
+                Ok((run, channel))
             })
             .await?;
-        let parent = request
-            .extensions()
-            .get::<virtax_program::telemetry::grpc::ExtractedContext>()
-            .map(|cx| cx.0.clone());
-        let called = crate::call::call_with_parent(channel, request.into_inner(), parent).await;
+        let said = tokio_stream::once(Ok(first)).chain(said);
+        let called = crate::call::call_with_parent(channel, said, parent).await;
         if let Err(status) = &called
             && broken(status)
         {
@@ -1631,10 +1635,9 @@ impl vmm_server::Vmm for Orders {
                 .blocking(move |shared| {
                     let mut holding = lock(&shared.holding);
                     if let Holding::Busy(held) = &mut *holding
-                        && held.channel.as_ref().is_some_and(|(of, _)| *of == run)
+                        && held.connections.broke(own, run)
                     {
-                        tracing::info!(%status, "the connection to init failed; the next call opens a new one");
-                        held.channel = None;
+                        tracing::info!(%status, ended = own, "the connection to init failed; the next call opens a new one");
                     }
                     Ok(())
                 })
