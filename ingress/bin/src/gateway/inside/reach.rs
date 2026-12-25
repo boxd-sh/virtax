@@ -565,7 +565,20 @@ impl Reach {
                 .map_err(|error| FileFailed::Unreachable(error.to_string()))?;
             match said.read {
                 Some(wire_files::read::Read::Entry(said)) => entry = Some(said),
-                Some(wire_files::read::Read::Chunk(chunk)) => bytes.extend_from_slice(&chunk.bytes),
+                Some(wire_files::read::Read::Chunk(chunk)) => {
+                    // No more is taken than was asked: what comes past it is
+                    // refused before it is kept.
+                    let arrived = (bytes.len() as u64).saturating_add(chunk.bytes.len() as u64);
+                    if let Some(asked) = length
+                        && arrived > asked
+                    {
+                        return Err(FileFailed::SizeMismatch {
+                            said: asked,
+                            arrived,
+                        });
+                    }
+                    bytes.extend_from_slice(&chunk.bytes);
+                }
                 Some(wire_files::read::Read::End(end)) => {
                     let arrived = bytes.len() as u64;
                     if end.sent != arrived {
