@@ -1713,35 +1713,32 @@ fn with_the_file_full_the_module_answers_held_at_once_while_a_fault_waits_for_ro
     let file = File::made("full-held", 512 * MIB);
     let away = put_away(&control, &file, 64 * MIB);
     let (region, mapping) = mapped(&control, REGION, &[], &format!("full-held-{run}"));
-    let written = std::sync::atomic::AtomicU64::new(0);
     let stop = AtomicBool::new(false);
     let host = file.host();
     let (worst, asked, now) = std::thread::scope(|scope| {
-        let (written, stop, address) = (&written, &stop, mapping.address());
+        let (stop, address) = (&stop, mapping.address());
         let filler = scope.spawn(move || {
             for index in 0..REGION {
                 if stop.load(Ordering::Acquire) {
                     break;
                 }
                 address.write(index, 0x61);
-                written.store(index + 1, Ordering::Release);
             }
         });
-        let mut seen = 0;
-        let mut since = Instant::now();
+        // Until the file is full: the filler, writing on past keep, then
+        // waits for room that never comes. A pause in its writes is no proof
+        // of that (a slow write-back pauses it as well), the module's own
+        // count of room is.
         let deadline = Instant::now() + Duration::from_secs(120);
-        while since.elapsed() < Duration::from_millis(500) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(50));
-            let now = written.load(Ordering::Acquire);
+        let mut now = held(&control);
+        while now.room != Bytes(0) && Instant::now() < deadline {
             assert!(
                 !filler.is_finished(),
                 "the region was written whole: nothing waited for room"
             );
-            if now != seen {
-                (seen, since) = (now, Instant::now());
-            }
+            std::thread::sleep(Duration::from_millis(10));
+            now = held(&control);
         }
-        let now = held(&control);
         let mut worst = Duration::ZERO;
         let mut asked = 0u64;
         let until = Instant::now() + Duration::from_secs(2);

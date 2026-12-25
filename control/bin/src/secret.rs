@@ -1,9 +1,11 @@
 use std::collections::HashMap;
 
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tonic::{Request, Response, Status};
 use virtax_cluster::proto::{
-    CreateStore, RemoveSecret, RemoveStore, Removed, SetAllSecrets, SetSecret, UpdateStore,
-    change::Change,
+    CreateStore, NotACertificate, RemoveSecret, RemoveStore, Removed, SetAllSecrets, SetSecret,
+    UpdateStore, certificate::Source, change::Change,
 };
 use virtax_control_api::secret::secret_server::Secret as Service;
 use virtax_control_api::secret::{
@@ -16,6 +18,52 @@ use virtax_machine::proto::{NoSuchSecret, NoSuchStore, SecretRef, SecretStore};
 use crate::api::{Api, Kind, new_id, now};
 use crate::failure;
 use crate::things::matches;
+
+/// A value set for a secret that a certificate made elsewhere names is
+/// refused before it is proposed when it holds no PEM certificate, for the
+/// certificate's secret, or no PEM private key, for its key's: the pair can
+/// never be shown with it. That the two go together is not asked here: they
+/// are set one after the other.
+fn certificates_take(
+    state: &virtax_cluster::state::State,
+    store: &str,
+    name: &str,
+    value: &[u8],
+) -> Result<(), Status> {
+    let named = |secret: Option<&SecretRef>| {
+        secret.is_some_and(|secret| secret.store == store && secret.name == name)
+    };
+    for kept in state
+        .table::<virtax_cluster::state::Certificates>()
+        .in_order()
+    {
+        let Some(Source::Secrets(secrets)) = kept
+            .certificate
+            .as_ref()
+            .and_then(|certificate| certificate.source.as_ref())
+        else {
+            continue;
+        };
+        let certificate = named(secrets.certificate.as_ref()) && !holds_certificate(value);
+        let key = named(secrets.key.as_ref()) && PrivateKeyDer::from_pem_slice(value).is_err();
+        if certificate || key {
+            return Err(failure::refused(&NotACertificate {
+                certificate: secrets.certificate.clone(),
+                key: secrets.key.clone(),
+            }));
+        }
+    }
+    Ok(())
+}
+
+fn holds_certificate(value: &[u8]) -> bool {
+    CertificateDer::pem_slice_iter(value)
+        .collect::<Result<Vec<_>, _>>()
+        .is_ok_and(|certificates| !certificates.is_empty())
+}
+
+#[cfg(test)]
+mod certificates_tests;
 
 fn no_such_store(store: &str) -> Status {
     failure::failure(
@@ -192,6 +240,9 @@ impl Service for Api {
     async fn set(&self, request: Request<SetRequest>) -> Result<Response<SecretStore>, Status> {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
+        if let Some(secret) = &request.secret {
+            certificates_take(&self.state(), &secret.store, &secret.name, &request.value)?;
+        }
         self.propose(Change::SetSecret(SetSecret {
             secret: request.secret,
             sealed: self.seal(&request.value)?,
@@ -207,11 +258,15 @@ impl Service for Api {
     ) -> Result<Response<SecretStore>, Status> {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
+        let state = self.state();
         refused_here(virtax_cluster::apply::secrets_dropped_refused(
-            &self.state(),
+            &state,
             &request.store,
             request.secrets.keys().map(String::as_str),
         ))?;
+        for (name, value) in &request.secrets {
+            certificates_take(&state, &request.store, name, value)?;
+        }
         self.propose(Change::SetAllSecrets(SetAllSecrets {
             store: request.store,
             sealed: self.seal_all(request.secrets)?,
