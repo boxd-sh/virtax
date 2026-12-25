@@ -407,8 +407,7 @@ async fn reaches_init_through_the_worker_the_machine_is_on() {
     let again = raw
         .readdir(listing.clone())
         .await
-        .err()
-        .expect("still failed");
+        .expect_err("still failed");
     assert!(not_an_end(&again), "and still one after: {again}");
     drop(raw);
     std::fs::remove_file(root.join(worker::CUT_LISTING)).unwrap();
