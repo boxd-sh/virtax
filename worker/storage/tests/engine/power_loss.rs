@@ -3,7 +3,7 @@
 //! `virtax_storage::durable`). The pool loses nothing.
 
 use super::*;
-use virtax_storage::durable::{PowerLoss, fail_syncs, slow_syncs, watch};
+use virtax_storage::durable::{PowerLoss, fail_syncs, slow_starts, slow_syncs, watch};
 
 const SIZE: u64 = 32 * MIB;
 
@@ -1072,4 +1072,75 @@ fn a_freeze_refused_while_its_record_was_slow_leaves_no_record_of_a_freeze() {
     drop(disk);
     gated.fail();
     let _ = engine.stop();
+}
+
+/// A refused freeze of `v`, whose record's write is slowed by `slow`: the
+/// freeze is refused, the layer takes a write on, and once `after` has
+/// passed no record of a freeze is left. Then this worker's program starts
+/// again and reads every write as written.
+fn refused_with_its_record_late(what: &str, slow: impl FnOnce(&std::path::Path), after: Duration) {
+    let place = Place::small();
+    let root = watched(&place, "worker-0");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let gated = Arc::new(WritesHeld::new(place.base()));
+    let engine = place.worker_on("worker-0", Arc::clone(&gated) as Arc<dyn PoolIo>);
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    let mut model = Model::new(SIZE);
+    scribble(&mut model, &disk, 96, 12);
+    slow(&root);
+    let refused = engine.freeze(&VolumeName::from("v"), LayerName::from("v-1"));
+    assert!(
+        refused.is_err(),
+        "{what}: the freeze is refused: {refused:?}"
+    );
+    let since = Instant::now();
+    // The record's write already waits as it was told to.
+    slow_syncs(&root, Duration::ZERO);
+    slow_starts(&root, Duration::ZERO);
+    model.write(&disk, 0, &pattern(97, 4096));
+    disk.flush().expect("a flush");
+    let copy = root.join("layers").join("v-0");
+    while since.elapsed() < after {
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        !copy.join("frozen").exists(),
+        "{what}: no record of the refused freeze is left"
+    );
+    model.check(&disk);
+    drop(disk);
+    gated.let_go();
+    let _ = engine.stop();
+    drop(engine);
+    let again = place.worker("worker-0");
+    let disk = again.warm(&VolumeName::from("v")).expect("warm again");
+    model.check(&disk);
+    drop(disk);
+    let _ = again.stop();
+}
+
+/// The record of where a frozen layer ends is still being written when its
+/// freeze is refused (a sync of 12 s, past both of the freeze's bounds): it
+/// is taken away once its write ends, and the layer reads as written.
+#[test]
+fn a_freeze_refused_while_its_record_is_still_being_written_leaves_no_record() {
+    refused_with_its_record_late(
+        "a record still being written at the refusal",
+        |root| slow_syncs(root, Duration::from_secs(12)),
+        Duration::from_secs(5),
+    );
+}
+
+/// The thread that records where a frozen layer ends begins only after its
+/// freeze was refused, and after the refusal's taking away had nothing to
+/// take: it writes no record, and the layer reads as written.
+#[test]
+fn a_freeze_refused_before_its_record_began_leaves_no_record() {
+    refused_with_its_record_late(
+        "a record begun after the refusal",
+        |root| slow_starts(root, Duration::from_secs(11)),
+        Duration::from_secs(4),
+    );
 }
