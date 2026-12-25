@@ -277,6 +277,21 @@ impl Changed {
 
 /// How long an ask of how the command ended waits for an end to come.
 const ENDED_WAIT: Duration = Duration::from_secs(30);
+
+/// How long an ask of how the command ended waits: [`ENDED_WAIT`]; a debug
+/// build (init's own benches) may be given a shorter one by
+/// `VIRTAX_INIT_ENDED_WAIT_MS`, so that a test of what its answer does
+/// takes no half minute. A release build reads nothing of it.
+fn ended_wait() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(wait) = std::env::var("VIRTAX_INIT_ENDED_WAIT_MS")
+        .ok()
+        .and_then(|wait| wait.parse().ok())
+    {
+        return Duration::from_millis(wait);
+    }
+    ENDED_WAIT
+}
 /// How long a machine going off because its command ended waits for its
 /// worker to have heard how the command ended.
 const HOLD: Duration = Duration::from_secs(5);
@@ -373,7 +388,7 @@ impl Told {
         // not this machine's (it asked another machine, or before a boot)
         // is told the last end at once.
         let waited = tokio::time::timeout(
-            ENDED_WAIT,
+            ended_wait(),
             last.wait_for(|last| last.is_some_and(|(number, _, _)| number != after)),
         )
         .await
