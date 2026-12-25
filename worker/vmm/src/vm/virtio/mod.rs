@@ -908,6 +908,7 @@ impl Transport {
             },
             plugged: None,
             next_port: 0,
+            pairs_used: 0,
         };
         self.backend.save_more(&mut device);
         Ok(device)

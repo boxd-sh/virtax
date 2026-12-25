@@ -1,20 +1,23 @@
 use std::net::Ipv4Addr;
 use std::os::fd::AsRawFd;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use vhost::net::VhostNet;
 use vhost::vhost_kern::net::Net as Vhost;
 use vhost::{VhostBackend, VhostUserMemoryRegionInfo, VringConfigData};
 use virtio_queue::{Queue, QueueT};
-use vm_memory::{Bytes, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
+use vm_memory::{
+    Address, Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion,
+};
 
 use super::ring::{self, Stop};
 use super::tap::{self, Queues};
 use super::{
-    Activation, Active, Backend, Ending, Position, Positions, RING_EVENT_IDX, RING_INDIRECT_DESC,
-    VERSION_1,
+    Activated, Activation, Active, Backend, Ending, Position, Positions, RING_EVENT_IDX,
+    RING_INDIRECT_DESC, VERSION_1,
 };
+use crate::proto::saved;
 
 const QUEUE_SIZE: u16 = 256;
 const CSUM: u64 = 1 << 0;
@@ -31,6 +34,15 @@ const MRG_RXBUF: u64 = 1 << 15;
 const CTRL_VQ: u64 = 1 << 17;
 const MQ: u64 = 1 << 22;
 const VRINGS: u64 = VERSION_1 | RING_EVENT_IDX | RING_INDIRECT_DESC | MRG_RXBUF;
+/// A control command's answers, and the one command carried out: the queue
+/// pairs the driver uses (the virtio specification, 5.1.6.5).
+const OK: u8 = 0;
+const ERR: u8 = 1;
+const CTRL_MQ: u8 = 4;
+const MQ_VQ_PAIRS_SET: u8 = 0;
+/// The most of a command a device reads: its class, its command and the
+/// pairs of VQ_PAIRS_SET.
+const COMMAND: usize = 4;
 
 pub type Mac = [u8; 6];
 
@@ -74,6 +86,54 @@ struct Control {
     thread: JoinHandle<Queue>,
 }
 
+/// The tap's queues a net gives packets: the first so many, as many as the
+/// pairs its driver uses. A tap hashes the flows it is sent over the queues
+/// attached to it, and a queue the driver no longer reads would hold its
+/// flows' packets until the tap drops them.
+struct Used {
+    taps: Arc<Queues>,
+    attached: Vec<bool>,
+}
+
+impl Used {
+    fn new(taps: Arc<Queues>) -> Self {
+        let attached = vec![true; taps.0.len()];
+        Self { taps, attached }
+    }
+
+    fn pairs(&self) -> usize {
+        self.attached
+            .iter()
+            .take_while(|attached| **attached)
+            .count()
+    }
+
+    /// Gives packets to the first `pairs` queues only; if the tap refuses,
+    /// to those it gave them before.
+    fn only(&mut self, pairs: usize) -> std::io::Result<()> {
+        let before = self.pairs();
+        self.set(pairs).inspect_err(|_| {
+            let _ = self.set(before);
+        })
+    }
+
+    fn set(&mut self, pairs: usize) -> std::io::Result<()> {
+        for (index, attached) in self.attached.iter_mut().enumerate() {
+            let wanted = index < pairs;
+            if *attached != wanted {
+                self.taps.attach(index, wanted)?;
+                *attached = wanted;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn lock(used: &Mutex<Used>) -> std::sync::MutexGuard<'_, Used> {
+    used.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 struct Pair {
     first: usize,
     vhost: Device,
@@ -85,7 +145,10 @@ pub struct Net {
     mac: Mac,
     largest: u16,
     tap: String,
-    taps: Queues,
+    taps: Arc<Queues>,
+    used: Arc<Mutex<Used>>,
+    /// The pairs a state says the driver uses, for the start from it.
+    from_state: Option<usize>,
     pairs: Vec<Pair>,
     idle: Vec<Device>,
     control: Option<Control>,
@@ -111,11 +174,14 @@ impl Net {
                 Ok(device)
             })
             .collect::<Result<Vec<_>, Unmade>>()?;
+        let taps = Arc::new(Queues::open(tap, pairs).map_err(Unmade::Tap)?);
         Ok(Self {
             mac,
             largest,
             tap: tap.to_owned(),
-            taps: Queues::open(tap, pairs).map_err(Unmade::Tap)?,
+            used: Arc::new(Mutex::new(Used::new(Arc::clone(&taps)))),
+            taps,
+            from_state: None,
             pairs: Vec::new(),
             idle,
             control: None,
@@ -258,6 +324,18 @@ impl Backend for Net {
         self.taps.offload(offload)?;
         let memory = Arc::new(activation.memory);
         let pairs = usize::from(self.pairs());
+        let multi = features & MQ != 0;
+        // A driver that takes no multiqueue carries packets on its first pair
+        // alone. One that takes it is given every pair until it says how many
+        // it uses: Linux says all of them as it starts, and then nothing on
+        // the tap changes (attaching or detaching a queue takes about 125 µs).
+        let used = match activation.activated {
+            _ if !multi => 1,
+            Activated::ByDriver => pairs,
+            Activated::AfterPause => lock(&self.used).pairs(),
+            Activated::FromState => self.from_state.take().unwrap_or(pairs),
+        };
+        lock(&self.used).only(used.clamp(1, pairs))?;
         let mut queues = activation.queues;
         // The control queue is served first, and whatever becomes of the
         // pairs: a guest waits on its answer, spinning, and is never left
@@ -266,9 +344,13 @@ impl Backend for Net {
             let stop = Stop::new()?;
             let watching = stop.clone();
             let serving = Arc::clone(&memory);
+            let commands = Commands {
+                used: Arc::clone(&self.used),
+                multi,
+            };
             let thread = std::thread::Builder::new()
                 .name("virtax-net-control".into())
-                .spawn(move || serve_control(&serving, control, &watching))?;
+                .spawn(move || serve_control(&serving, control, &watching, &commands))?;
             self.control = Some(Control {
                 index: pairs * 2,
                 stop,
@@ -286,6 +368,17 @@ impl Backend for Net {
                 vhost,
             });
         }
+        Ok(())
+    }
+
+    fn save_more(&self, device: &mut saved::Device) {
+        device.pairs_used = u32::try_from(lock(&self.used).pairs()).unwrap_or(0);
+    }
+
+    fn restore_more(&mut self, device: &saved::Device) -> anyhow::Result<()> {
+        self.from_state = usize::try_from(device.pairs_used)
+            .ok()
+            .filter(|pairs| *pairs != 0);
         Ok(())
     }
 
@@ -344,7 +437,75 @@ impl Drop for Net {
     }
 }
 
-fn serve_control(memory: &GuestMemoryMmap, mut active: Active, stop: &Stop) -> Queue {
+/// What a net's control queue carries out for its driver.
+struct Commands {
+    used: Arc<Mutex<Used>>,
+    /// The driver took multiqueue (VIRTIO_NET_F_MQ).
+    multi: bool,
+}
+
+impl Commands {
+    /// The answer to the command `said` (its class, its command and what
+    /// follows): VQ_PAIRS_SET is carried out before it is answered OK, so
+    /// that the tap gives no packet to a pair the driver no longer reads;
+    /// every other command is of a feature the net does not offer, and is
+    /// answered ERR.
+    fn answer(&self, said: &[u8]) -> u8 {
+        let [CTRL_MQ, MQ_VQ_PAIRS_SET, low, high, ..] = *said else {
+            return ERR;
+        };
+        if !self.multi {
+            return ERR;
+        }
+        let pairs = usize::from(u16::from_le_bytes([low, high]));
+        let mut used = lock(&self.used);
+        if pairs == 0 || pairs > used.attached.len() {
+            return ERR;
+        }
+        match used.only(pairs) {
+            Ok(()) => OK,
+            Err(error) => {
+                tracing::warn!(%error, pairs, "the tap cannot give packets to the queue pairs the guest asks");
+                ERR
+            }
+        }
+    }
+}
+
+/// The start of a request's parts the device reads, up to [`COMMAND`] bytes,
+/// and where its answer goes: the last byte of its last part the device
+/// writes, wherever the driver laid the rest.
+fn command(
+    memory: &GuestMemoryMmap,
+    descriptors: &[virtio_queue::desc::split::Descriptor],
+) -> Option<(Vec<u8>, GuestAddress)> {
+    let ack = descriptors
+        .last()
+        .filter(|last| last.is_write_only() && last.len() > 0)?;
+    let at = ack
+        .addr()
+        .unchecked_add(u64::from(ack.len().saturating_sub(1)));
+    let mut said = Vec::with_capacity(COMMAND);
+    for part in descriptors.iter().take_while(|part| !part.is_write_only()) {
+        let wanted = (COMMAND - said.len()).min(usize::try_from(part.len()).unwrap_or(COMMAND));
+        let mut bytes = vec![0; wanted];
+        if memory.read_slice(&mut bytes, part.addr()).is_err() {
+            break;
+        }
+        said.extend_from_slice(&bytes);
+        if said.len() == COMMAND {
+            break;
+        }
+    }
+    Some((said, at))
+}
+
+fn serve_control(
+    memory: &GuestMemoryMmap,
+    mut active: Active,
+    stop: &Stop,
+    commands: &Commands,
+) -> Queue {
     let _ = active.kick.write(1);
     loop {
         let mut polled = [
@@ -382,15 +543,11 @@ fn serve_control(memory: &GuestMemoryMmap, mut active: Active, stop: &Stop) -> Q
                 );
                 break;
             };
-            let Some(ack) = descriptors
-                .iter()
-                .rev()
-                .find(|descriptor| descriptor.is_write_only())
-            else {
-                continue;
+            let written = match command(memory, &descriptors) {
+                Some((said, at)) => u32::from(memory.write_obj(commands.answer(&said), at).is_ok()),
+                None => 0,
             };
-            let _ = memory.write_obj(0u8, ack.addr());
-            if queue.add_used(memory, head, 1).is_err() {
+            if queue.add_used(memory, head, written).is_err() {
                 return active.queue;
             }
             answered = true;
@@ -416,6 +573,348 @@ mod tests {
         assert_eq!(
             unmade.to_string(),
             "cannot open /dev/vhost-net: No such file or directory (os error 2)"
+        );
+    }
+
+    use vm_memory::GuestAddress;
+
+    const TABLE: u64 = 0x1000;
+    const AVAILABLE: u64 = 0x2000;
+    const USED: u64 = 0x3000;
+    const PARTS: u64 = 0x8000;
+    const SIZE: u16 = 16;
+    const WRITE: u16 = 2;
+    const NEXT: u16 = 1;
+
+    fn ip(arguments: &[&str]) {
+        let status = std::process::Command::new("ip")
+            .args(arguments)
+            .status()
+            .expect("ip runs");
+        assert!(status.success(), "ip {arguments:?}");
+    }
+
+    /// The tap's queues it gives packets to: those attached to it.
+    fn attached(tap: &str) -> usize {
+        std::fs::read_dir(format!("/sys/class/net/{tap}/queues"))
+            .expect("the tap's queues")
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("rx-"))
+            .count()
+    }
+
+    /// A multiqueue tap made as the worker makes one, gone when dropped.
+    struct Tap(String);
+
+    impl Tap {
+        fn new(tag: &str) -> Self {
+            let name = format!("vx{tag}{}", std::process::id() % 100_000);
+            ip(&[
+                "tuntap",
+                "add",
+                "dev",
+                &name,
+                "mode",
+                "tap",
+                "multi_queue",
+                "vnet_hdr",
+            ]);
+            ip(&["link", "set", "dev", &name, "up"]);
+            Self(name)
+        }
+    }
+
+    impl Drop for Tap {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("ip")
+                .args(["link", "del", "dev", &self.0])
+                .status();
+        }
+    }
+
+    /// A control queue in `memory`, as a driver lays one.
+    fn control_queue(memory: &GuestMemoryMmap) -> Queue {
+        memory.write_obj(0u16, GuestAddress(AVAILABLE + 2)).unwrap();
+        memory.write_obj(0u16, GuestAddress(USED + 2)).unwrap();
+        let mut queue = Queue::new(SIZE).unwrap();
+        queue.set_desc_table_address(Some(TABLE as u32), Some(0));
+        queue.set_avail_ring_address(Some(AVAILABLE as u32), Some(0));
+        queue.set_used_ring_address(Some(USED as u32), Some(0));
+        queue.set_ready(true);
+        queue
+    }
+
+    /// The activation of `pairs` pairs' net with its control queue alone.
+    fn with_control(
+        memory: &GuestMemoryMmap,
+        pairs: usize,
+        activated: Activated,
+        kick: &vmm_sys_util::eventfd::EventFd,
+        msix: &Arc<crate::vm::interrupts::Msix>,
+    ) -> Activation {
+        Activation {
+            activated,
+            memory: memory.clone(),
+            features: VERSION_1 | CTRL_VQ | MQ,
+            queues: (0..=pairs * 2)
+                .map(|index| {
+                    (index == pairs * 2).then(|| Active {
+                        queue: control_queue(memory),
+                        kick: kick.try_clone().unwrap(),
+                        interrupt: super::super::Interrupt {
+                            msix: msix.clone(),
+                            vector: 0,
+                        },
+                    })
+                })
+                .collect(),
+        }
+    }
+
+    /// Sends the driver's `n`th command, `said`, as Linux lays one (its
+    /// header, its data and its answer in parts of their own), and gives
+    /// back the answer.
+    fn send(
+        memory: &GuestMemoryMmap,
+        kick: &vmm_sys_util::eventfd::EventFd,
+        n: u16,
+        said: &[u8],
+    ) -> u8 {
+        let first = u64::from(n) * 3;
+        let at = PARTS + u64::from(n) * 0x100;
+        let parts = [
+            (at, &said[..2], NEXT),
+            (at + 0x10, &said[2..], NEXT),
+            (at + 0x20, &[0xEE][..], WRITE),
+        ];
+        for (offset, (place, bytes, flags)) in parts.iter().enumerate() {
+            let index = first + offset as u64;
+            let descriptor = GuestAddress(TABLE + index * 16);
+            memory.write_obj(*place, descriptor).unwrap();
+            memory
+                .write_obj(bytes.len() as u32, GuestAddress(descriptor.0 + 8))
+                .unwrap();
+            memory
+                .write_obj(*flags, GuestAddress(descriptor.0 + 12))
+                .unwrap();
+            memory
+                .write_obj((index + 1) as u16, GuestAddress(descriptor.0 + 14))
+                .unwrap();
+            memory.write_slice(bytes, GuestAddress(*place)).unwrap();
+        }
+        memory
+            .write_obj(
+                first as u16,
+                GuestAddress(AVAILABLE + 4 + u64::from(n % SIZE) * 2),
+            )
+            .unwrap();
+        memory
+            .write_obj(n + 1, GuestAddress(AVAILABLE + 2))
+            .unwrap();
+        kick.write(1).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while memory.read_obj::<u16>(GuestAddress(USED + 2)).unwrap() != n + 1 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "command {n} is answered"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        memory.read_obj(GuestAddress(at + 0x20)).unwrap()
+    }
+
+    /// The tap gives packets to the queue pairs the driver says it uses
+    /// (VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET), and to every pair until it says:
+    /// a pair the driver no longer reads is given none. A count the net does
+    /// not have, and every command of a feature it does not offer, is
+    /// answered ERR (1) and changes nothing.
+    #[test]
+    #[ignore = "makes a tap, opens vhost-net and KVM: needs root"]
+    fn the_tap_gives_packets_only_to_the_queue_pairs_the_driver_says_it_uses() {
+        let tap = Tap::new("q");
+        let vm = crate::vm::arch::machine_for_tests();
+        let routes = Arc::new(
+            crate::vm::interrupts::Routes::new(Arc::new(vm), Default::default()).expect("routes"),
+        );
+        let msix = Arc::new(crate::vm::interrupts::Msix::new(routes, 4, 0).expect("MSI-X"));
+        let memory = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
+        let kick = vmm_sys_util::eventfd::EventFd::new(0).unwrap();
+        let mut net =
+            Net::new(mac(Ipv4Addr::new(10, 0, 0, 2)), 1500, &tap.0, 4, &memory).expect("the net");
+        assert_eq!(
+            attached(&tap.0),
+            4,
+            "a tap's queues are attached as they are opened"
+        );
+        net.activate(with_control(&memory, 4, Activated::ByDriver, &kick, &msix))
+            .expect("activated");
+        assert_eq!(
+            attached(&tap.0),
+            4,
+            "until its driver says, a net carries packets on every pair"
+        );
+        for (n, (said, answer, pairs)) in [
+            (&[4u8, 0, 4, 0][..], 0u8, 4usize),
+            (&[4, 0, 2, 0], 0, 2),
+            (&[4, 0, 5, 0], 1, 2),
+            (&[4, 0, 0, 0], 1, 2),
+            (&[0, 0, 1, 0], 1, 2),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let n = u16::try_from(n).unwrap();
+            assert_eq!(
+                send(&memory, &kick, n, said),
+                answer,
+                "the answer to {said:?}"
+            );
+            assert_eq!(
+                attached(&tap.0),
+                pairs,
+                "the tap's queues given packets after {said:?}"
+            );
+        }
+        let began = std::time::Instant::now();
+        for _ in 0..100 {
+            lock(&net.used).only(1).expect("one pair");
+            lock(&net.used).only(4).expect("four pairs");
+        }
+        println!(
+            "virtax-try: a tap's queue attached or detached in {:?}",
+            began.elapsed() / 600
+        );
+        lock(&net.used).only(2).expect("two pairs");
+        net.quiesce().expect("quiet");
+        net.activate(with_control(&memory, 4, Activated::ByDriver, &kick, &msix))
+            .expect("activated again");
+        assert_eq!(
+            attached(&tap.0),
+            4,
+            "a driver started again is given every pair again"
+        );
+        net.quiesce().expect("quiet");
+    }
+
+    /// The pairs a driver uses go with the machine's state: a net started
+    /// from it carries packets on as many, where its driver says nothing again.
+    #[test]
+    #[ignore = "makes a tap, opens vhost-net and KVM: needs root"]
+    fn a_net_started_from_a_state_gives_packets_to_as_many_pairs_as_its_driver_used() {
+        let tap = Tap::new("s");
+        let vm = crate::vm::arch::machine_for_tests();
+        let routes = Arc::new(
+            crate::vm::interrupts::Routes::new(Arc::new(vm), Default::default()).expect("routes"),
+        );
+        let msix = Arc::new(crate::vm::interrupts::Msix::new(routes, 4, 0).expect("MSI-X"));
+        let memory = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
+        let kick = vmm_sys_util::eventfd::EventFd::new(0).unwrap();
+        let mut state = saved::Device::default();
+        {
+            let mut net = Net::new(mac(Ipv4Addr::new(10, 0, 0, 2)), 1500, &tap.0, 4, &memory)
+                .expect("the net");
+            net.activate(with_control(&memory, 4, Activated::ByDriver, &kick, &msix))
+                .expect("activated");
+            assert_eq!(send(&memory, &kick, 0, &[4, 0, 3, 0]), OK);
+            net.quiesce().expect("quiet");
+            net.save_more(&mut state);
+        }
+        assert_eq!(
+            state.pairs_used, 3,
+            "the state says the pairs the driver used"
+        );
+        let mut net =
+            Net::new(mac(Ipv4Addr::new(10, 0, 0, 2)), 1500, &tap.0, 4, &memory).expect("the net");
+        net.restore_more(&state).expect("restored");
+        net.activate(with_control(&memory, 4, Activated::FromState, &kick, &msix))
+            .expect("activated");
+        assert_eq!(
+            attached(&tap.0),
+            3,
+            "a net started from the state gives packets to the pairs its driver used"
+        );
+        net.quiesce().expect("quiet");
+        net.activate(with_control(
+            &memory,
+            4,
+            Activated::AfterPause,
+            &kick,
+            &msix,
+        ))
+        .expect("activated again");
+        assert_eq!(attached(&tap.0), 3, "and goes on so after a pause");
+        net.quiesce().expect("quiet");
+        net.restore_more(&saved::Device::default())
+            .expect("restored");
+        net.activate(with_control(&memory, 4, Activated::FromState, &kick, &msix))
+            .expect("activated");
+        assert_eq!(
+            attached(&tap.0),
+            4,
+            "a state of a build before gives packets to every pair, as that build did"
+        );
+        net.quiesce().expect("quiet");
+    }
+
+    /// The command a net reads and where it answers, wherever the driver
+    /// laid them; a command of a feature the net does not offer is ERR.
+    #[test]
+    fn a_command_is_read_from_the_parts_the_device_reads_and_answered_in_its_last_byte() {
+        let memory = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
+        let part = |at: u64, len: u32, write: bool| {
+            let flags = if write { WRITE } else { 0 };
+            virtio_queue::desc::split::Descriptor::new(at, len, flags, 0)
+        };
+        memory
+            .write_slice(&[4, 0, 2, 0, 9, 9], GuestAddress(0x8000))
+            .unwrap();
+        let (said, at) =
+            command(&memory, &[part(0x8000, 6, false), part(0x9000, 8, true)]).expect("a command");
+        assert_eq!(
+            (said.as_slice(), at),
+            (&[4u8, 0, 2, 0][..], GuestAddress(0x9007))
+        );
+        memory.write_slice(&[4, 0], GuestAddress(0xa000)).unwrap();
+        memory.write_slice(&[3, 0], GuestAddress(0xb000)).unwrap();
+        let (said, at) = command(
+            &memory,
+            &[
+                part(0xa000, 2, false),
+                part(0xb000, 2, false),
+                part(0xc000, 1, true),
+            ],
+        )
+        .expect("a command");
+        assert_eq!(
+            (said.as_slice(), at),
+            (&[4u8, 0, 3, 0][..], GuestAddress(0xc000))
+        );
+        assert!(
+            command(&memory, &[part(0xa000, 2, false)]).is_none(),
+            "no part to answer in"
+        );
+        let commands = Commands {
+            used: Arc::new(Mutex::new(Used::new(Arc::new(Queues(Vec::new()))))),
+            multi: true,
+        };
+        for said in [
+            &[0u8, 0, 1][..],
+            &[1, 1, 0, 0, 0, 0, 0, 0],
+            &[2, 0],
+            &[4, 1, 0, 0],
+            &[4],
+            &[],
+        ] {
+            assert_eq!(commands.answer(said), ERR, "{said:?}");
+        }
+        let single = Commands {
+            used: Arc::clone(&commands.used),
+            multi: false,
+        };
+        assert_eq!(
+            single.answer(&[4, 0, 1, 0]),
+            ERR,
+            "no multiqueue taken, no pairs set"
         );
     }
 
