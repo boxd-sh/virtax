@@ -9,6 +9,9 @@ use crate::names::MachineId;
 pub enum Source {
     /// The worker cannot make the machine as the state wants it.
     Worker,
+    /// A hibernation waits for a change of the machine's devices to be made:
+    /// nothing is saved that the machine's record could not build.
+    Hibernation,
     /// The machine's vmm ended as the machine started, before it ran: it is
     /// started again later.
     Ended,

@@ -32,8 +32,9 @@ import type {
 import { VirtaxError } from "../errors.js";
 import { bytes, concat, described, describing, enumValue, matching, needsOut, present, ref, time, word } from "./convert.js";
 import { inward, outward } from "./ids.js";
-import type { Wire } from "./wire.js";
+import { untilCut, type Wire } from "./wire.js";
 import { Files } from "./fs.js";
+import { pieces } from "./pieces.js";
 import { pointOut, Points$ } from "./points.js";
 
 type W = Record<string, any>;
@@ -447,7 +448,7 @@ export class Machines$ implements Machines {
           yield now;
         }
       }
-      for await (const event of events) {
+      for await (const event of untilCut(events, options.signal)) {
         if (event["at"] !== undefined) last = event["at"];
         if (event["what"] === "machine_removed" || (event["what"] === "changed" && event["changed"]?.["gone"])) return;
         const now = await this.get(id);
@@ -455,8 +456,9 @@ export class Machines$ implements Machines {
         given = now;
         yield now;
       }
-      // The events ended under the watch: given up by the caller, it ends; else it follows them again from where
-      // they stopped, a moment later, so that a stream that keeps ending does not spin.
+      // The events ended or were cut (their control node stopped) under the watch: given up by the caller, it ends;
+      // else it follows them again from where they stopped, a moment later, so that a stream that keeps ending does
+      // not spin.
       if (!(await pause(followAgainAfter, options.signal))) return;
     }
   }
@@ -874,7 +876,11 @@ function chunks(call: ReturnType<Wire["duplex"]>, field: "typed" | "chunk"): Dup
     output: (async function* () {
       for await (const answer of call.answers) yield new Uint8Array(answer["bytes"] ?? []);
     })(),
-    write: (data) => call.send({ [field]: { bytes: bytes(data) } }),
+    // Every piece is put on the call at once, in order, so that what is said after a write not awaited comes after
+    // all of it.
+    write: async (data) => {
+      await Promise.all([...pieces(bytes(data))].map((part) => call.send({ [field]: { bytes: part } })));
+    },
     end: () => call.end(),
     close: async () => call.cancel(),
   };
@@ -930,7 +936,9 @@ function processOf(call: ReturnType<Wire["duplex"]>): Process {
     output: output.iterable,
     errors: errors.iterable,
     exit,
-    write: (data) => call.send({ typed: { bytes: bytes(data) } }),
+    write: async (data) => {
+      await Promise.all([...pieces(bytes(data))].map((part) => call.send({ typed: { bytes: part } })));
+    },
     end: async () => {
       await call.send({ typed: { end: true } });
       await call.end();

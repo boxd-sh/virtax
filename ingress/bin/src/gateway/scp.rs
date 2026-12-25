@@ -545,13 +545,24 @@ where
         self.proceed().await.map(|_| ())
     }
 
+    /// Sends the file at `path`, read once from its start to its end: every
+    /// byte is of the file that was there when it was opened, whatever is
+    /// renamed over the path or removed from it meanwhile.
     async fn send_file(
         &mut self,
         path: &FilePath,
-        entry: &Entry,
+        named: &Entry,
         times: Times,
     ) -> Result<(), Broken> {
-        if !self.send_times(entry, times).await? {
+        let mut streamed = match self.init.stream(path.clone()).await {
+            Ok(streamed) => streamed,
+            Err(failed) => return self.complain(path, &failed.to_string()).await,
+        };
+        let entry = Entry {
+            name: named.name.clone(),
+            ..streamed.entry.clone()
+        };
+        if !self.send_times(&entry, times).await? {
             return Ok(());
         }
         let size = entry.size;
@@ -565,31 +576,33 @@ where
         let mut sent = 0u64;
         let mut trouble = None;
         while sent < size {
-            let want = (size - sent).min(PIECE);
             let piece = match &trouble {
-                Some(_) => Bytes::new(),
-                None => match self.init.read(path.clone(), Some(sent), Some(want)).await {
-                    Ok(contents) => contents.bytes,
-                    Err(failed) => {
+                Some(_) => None,
+                None => match streamed.bytes.recv().await {
+                    Some(Ok(piece)) => Some(piece),
+                    Some(Err(failed)) => {
                         trouble = Some(failed.to_string());
-                        Bytes::new()
+                        None
+                    }
+                    None => {
+                        trouble = Some("the file shrank while it was read".to_owned());
+                        None
                     }
                 },
             };
-            let piece = match piece.is_empty() {
-                false => piece.slice(
-                    ..usize::try_from(want)
+            let left = size - sent;
+            let piece = match piece {
+                Some(piece) => piece.slice(
+                    ..usize::try_from(left)
                         .unwrap_or(piece.len())
                         .min(piece.len()),
                 ),
-                true => {
-                    trouble.get_or_insert_with(|| "the file shrank while it was read".to_owned());
-                    Bytes::from(vec![0u8; usize::try_from(want).unwrap_or(0)])
-                }
+                None => Bytes::from(vec![0u8; usize::try_from(left.min(PIECE)).unwrap_or(0)]),
             };
             self.to.write_all(&piece).await?;
             sent += piece.len() as u64;
         }
+        drop(streamed);
         match trouble {
             None => self.ready().await?,
             Some(why) => self.complain(path, &why).await?,
@@ -682,6 +695,48 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    /// A file sent from the machine is one file from its opening to its end:
+    /// a new file renamed over its path while it is sent changes nothing of
+    /// what is sent.
+    #[tokio::test]
+    async fn a_file_sent_is_the_one_opened_whatever_is_renamed_over_its_path() {
+        const SIZE: usize = 3 << 20;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("state"), vec![b'A'; SIZE]).unwrap();
+        let init = init(root.path());
+        let (client, server) = tokio::io::duplex(1 << 16);
+        let (server_reads, server_writes) = tokio::io::split(server);
+        let scp = parse("scp -f /state").unwrap();
+        let serving =
+            tokio::spawn(async move { serve(&init, scp, server_reads, server_writes).await });
+
+        let (mut reads, mut writes) = tokio::io::split(client);
+        writes.write_all(&[0]).await.unwrap();
+        let mut reads = BufReader::new(&mut reads);
+        let mut line = Vec::new();
+        reads.read_until(b'\n', &mut line).await.unwrap();
+        assert!(line.ends_with(format!(" {SIZE} state\n").as_bytes()));
+        writes.write_all(&[0]).await.unwrap();
+        // Half of the first piece read: the rest of it, and the pieces after,
+        // are sent only once the file has been replaced.
+        let mut sent = vec![0u8; 1 << 19];
+        reads.read_exact(&mut sent).await.unwrap();
+        std::fs::write(root.path().join("state.new"), vec![b'B'; SIZE]).unwrap();
+        std::fs::rename(root.path().join("state.new"), root.path().join("state")).unwrap();
+        let mut rest = vec![0u8; SIZE - sent.len() + 1];
+        reads.read_exact(&mut rest).await.unwrap();
+        sent.extend_from_slice(&rest);
+        assert_eq!(sent.pop(), Some(0), "the file is said to be whole");
+        let other = sent.iter().position(|byte| *byte != b'A');
+        assert_eq!(
+            other, None,
+            "bytes from the file renamed over the path were sent"
+        );
+        writes.write_all(&[0]).await.unwrap();
+        drop(writes);
+        assert_eq!(serving.await.unwrap(), 0);
     }
 
     #[tokio::test]

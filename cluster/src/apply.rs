@@ -2423,26 +2423,37 @@ fn never_ready(disk: &model::Disk) -> Result<(), Refusal> {
     }
 }
 
+/// Makes ready each disk still being made whose frozen layers are whole in
+/// the pool: from the tenth rules every one of them, since a copy of a disk
+/// in use holds what was written below its top frozen layer too; below
+/// them only the top one. A point's disk waiting for the worker's word
+/// holds nothing yet and waits.
 fn settle_copies(state: &mut State) {
     let making = state.table::<crate::state::Makings>();
     let waiting: Vec<&model::Disk> = state
         .table::<Disks>()
         .settling()
         .filter(|disk| making.get(&disk.id).is_none())
+        .filter(|disk| !waits_for_word(state, &disk.id))
         .collect();
     if waiting.is_empty() {
         return;
     }
+    let tenth = crate::rules::tenth(state);
     let ready: Vec<String> = waiting
         .into_iter()
         .filter(|disk| {
             volume(state, &disk.id).is_some_and(|volume| {
-                volume
+                let mut frozen = volume
                     .chain
                     .iter()
                     .rev()
-                    .find(|layer| layer.is() == Is::Frozen)
-                    .is_none_or(|layer| whole_layer(state, &disk_layer(&layer.layer)))
+                    .filter(|layer| layer.is() == Is::Frozen)
+                    .map(|layer| whole_layer(state, &disk_layer(&layer.layer)));
+                match tenth {
+                    true => frozen.all(|whole| whole),
+                    false => frozen.next().is_none_or(|whole| whole),
+                }
             })
         })
         .map(|disk| disk.id.clone())
@@ -2540,6 +2551,9 @@ fn remove_disk(state: &mut State, change: proto::RemoveDisk) -> Applied {
             point: point.id.clone(),
         }
         .into());
+    }
+    for point in captures_waiting_on(state, &change.disk) {
+        fail_point(state, &point, String::from(TAKEN_FROM_THE_MACHINE));
     }
     images::removed_disk(state, &change.disk);
     let release = match state
@@ -3108,6 +3122,70 @@ fn started(state: &State, start: Option<model::Start>) -> Result<Started, Refusa
 
 #[cfg(test)]
 mod point_inside_tests;
+
+/// Why a machine to be made from `point`, over the boot disk `boot` and the
+/// blocks `blocks` (each by its name and its disk), is refused for its disks:
+/// each block the point names is given only a disk of the same size as the
+/// point's disk of that name, that holds what it holds and to which nothing
+/// has been written since: a copy of it, or the very disk the point was
+/// taken of. Any other disk is refused as not lining up with the point,
+/// naming the block. A block the point does not name, a point there is
+/// none of and one not ready are left to the change, which refuses them.
+/// Control asks it before it proposes the machine.
+pub fn point_disks_refused<'a>(
+    state: &State,
+    point: &str,
+    boot: &'a str,
+    blocks: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Option<Refusal> {
+    let point = state.table::<Points>().get(&String::from(point))?;
+    let given: HashMap<&str, &str> = std::iter::once((BOOT_BLOCK, boot)).chain(blocks).collect();
+    point.disks.iter().find_map(|own| {
+        let disk = given.get(own.name.as_str())?;
+        (!holds_what_it_holds(state, &own.disk, disk)).then(|| {
+            model::Mismatch {
+                device: own.name.clone(),
+            }
+            .into()
+        })
+    })
+}
+
+/// Whether `disk` is of the same size as the point's disk `own`, holds what
+/// it holds and has nothing written to it since: its frozen layers, but for
+/// those that hold nothing, are `own`'s, no worker has it or may still write
+/// to it, and its live layer holds nothing.
+fn holds_what_it_holds(state: &State, own: &str, disk: &str) -> bool {
+    let disks = state.table::<Disks>();
+    let (Some(of_point), Some(given)) = (
+        disks.get(&String::from(own)),
+        disks.get(&String::from(disk)),
+    ) else {
+        return false;
+    };
+    if of_point.size != given.size {
+        return false;
+    }
+    let holding = |volume: &proto::Volume| -> Vec<String> {
+        volume
+            .chain
+            .iter()
+            .filter(|layer| layer.is() == Is::Frozen)
+            .filter(|layer| pool::has_segments(state, &disk_layer(&layer.layer)))
+            .map(|layer| layer.layer.clone())
+            .collect()
+    };
+    let (Some(of_point), Some(given)) = (volume(state, own), volume(state, disk)) else {
+        return false;
+    };
+    let unwritten = !written_by_a_worker(given)
+        && given
+            .chain
+            .last()
+            .filter(|top| top.is() == Is::Live)
+            .is_none_or(|top| !pool::has_segments(state, &disk_layer(&top.layer)));
+    unwritten && holding(given) == holding(of_point)
+}
 
 fn lines_up(point: &model::Point, ours: &[model::device::Kind]) -> Result<(), Refusal> {
     let theirs: Vec<&model::device::Kind> = devices(point.shape.as_ref())
@@ -4706,8 +4784,13 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
             let tops = if crate::rules::tenth(state) && !hidden {
                 held_capture_chains(state, &taken.point, &of)?
             } else {
-                Vec::new()
+                HeldChains::default()
             };
+            if tops.missing {
+                fail_point(state, &taken.point, String::from(TAKEN_FROM_THE_MACHINE));
+                return noted();
+            }
+            let tops = tops.named;
             let mut of = of;
             for disk in &mut of.disks {
                 disk.top.clear();
@@ -4899,6 +4982,60 @@ fn asked_while_held(state: &mut State, of: &str, disk: &str) {
     });
 }
 
+/// From the tenth rules, whether the disk `disk` of `point` waits for the
+/// worker's word to name its chain: its capture is still noted on the
+/// volume of the machine's disk. Until then it holds nothing of what it is
+/// to hold, so it is neither ready nor copied, and nor is its point.
+fn unnamed(state: &State, point: &model::Point, disk: &model::PointDisk) -> bool {
+    crate::rules::tenth(state)
+        && blocks(point.shape.as_ref())
+            .find(|block| block.name == disk.name)
+            .and_then(|block| volume(state, &block.disk))
+            .is_some_and(|volume| {
+                volume
+                    .captures
+                    .iter()
+                    .any(|capture| capture.disk == disk.disk)
+            })
+}
+
+/// Whether the disk `disk` is a point's that waits for the worker's word
+/// ([`unnamed`]).
+fn waits_for_word(state: &State, disk: &str) -> bool {
+    crate::rules::tenth(state)
+        && state
+            .table::<Points>()
+            .on::<ByDisk>(&String::from(disk))
+            .any(|point| {
+                point
+                    .disks
+                    .iter()
+                    .any(|known| known.disk == disk && unnamed(state, point, known))
+            })
+}
+
+/// The points, neither ready nor failed, whose capture of the machine's
+/// disk `disk` still waits for the worker's word: once the disk is removed
+/// nothing is left to name their disks from, so they fail.
+fn captures_waiting_on(state: &State, disk: &str) -> Vec<String> {
+    let Some(volume) = volume(state, disk) else {
+        return Vec::new();
+    };
+    let mut points: Vec<String> = volume
+        .captures
+        .iter()
+        .flat_map(|capture| {
+            state
+                .table::<Points>()
+                .on::<ByDisk>(&capture.disk)
+                .filter(|point| !point.ready && point.failed.is_none())
+                .map(|point| point.id.clone())
+        })
+        .collect();
+    points.dedup();
+    points
+}
+
 /// `layer` read through what left `capture`'s disk as holding nothing: a
 /// layer that left is read as the layer that was under it, and so on, down
 /// to one still in the chain, or none.
@@ -4908,6 +5045,21 @@ fn read_through<'a>(capture: &'a proto::HeldCapture, layer: &'a str) -> &'a str 
         layer = left.under.as_str();
     }
     layer
+}
+
+/// Why a point fails whose disk can no longer be named: a disk of its
+/// machine was unplugged, or removed after that, before the worker took it.
+const TAKEN_FROM_THE_MACHINE: &str =
+    "a disk of its machine was taken from the machine before the point was taken";
+
+/// What the worker's word names of a held point's disks: the chain each one
+/// it names takes, and whether a disk whose capture is noted is one the word
+/// names nothing for, its machine's disk unplugged before the worker took
+/// the point.
+#[derive(Default)]
+struct HeldChains {
+    named: Vec<HeldChain>,
+    missing: bool,
 }
 
 /// The chain a point's disk takes from the worker's word, with the disk of
@@ -4923,7 +5075,9 @@ struct HeldChain {
 /// names no chain at the ask, and its point's disk names the frozen layers of
 /// the machine's disk up to the one the word gives as its top. Only a disk
 /// whose capture its machine's disk still notes is named; one named already,
-/// or asked below the tenth rules, is left as it is.
+/// or asked below the tenth rules, is left as it is. One whose capture is
+/// noted but that the word names no disk for can never be named: the
+/// machine's disk was unplugged before the worker took the point.
 ///
 /// A top left out says the disk holds nothing, and is taken only of a disk
 /// with no frozen layer. A top that left the chain as holding nothing since
@@ -4935,11 +5089,12 @@ fn held_capture_chains(
     state: &State,
     point: &str,
     of: &proto::Taken,
-) -> Result<Vec<HeldChain>, Refusal> {
+) -> Result<HeldChains, Refusal> {
     let Some(point) = state.table::<Points>().get(&String::from(point)) else {
-        return Ok(Vec::new());
+        return Ok(HeldChains::default());
     };
     let mut named = Vec::new();
+    let mut missing = false;
     for disk in &point.disks {
         let Some(machine_disk) = blocks(point.shape.as_ref())
             .find(|block| block.name == disk.name)
@@ -4955,6 +5110,7 @@ fn held_capture_chains(
             continue;
         };
         let Some(taken) = of.disks.iter().find(|taken| taken.name == disk.name) else {
+            missing = true;
             continue;
         };
         let frozen: Vec<&proto::ChainLayer> = machine_disk
@@ -4996,7 +5152,7 @@ fn held_capture_chains(
             }),
         });
     }
-    Ok(named)
+    Ok(HeldChains { named, missing })
 }
 
 /// Why a worker's word that it took `point` changes nothing: the cluster has
@@ -5103,7 +5259,18 @@ fn kept_sealed(state: &mut State, point: String) -> Applied {
     let judged = state
         .update::<Taken, _>(&point, |taken| taken.kept = true)
         .is_some();
-    if !judged {
+    let waits = state
+        .table::<Points>()
+        .get(&point)
+        .is_some_and(|known| known.disks.iter().any(|disk| unnamed(state, known, disk)));
+    if !judged && waits {
+        let Ok(_) = state.put::<Taken>(proto::PointTaken {
+            point: point.clone(),
+            taken: None,
+            kept: true,
+            machine: String::new(),
+        });
+    } else if !judged {
         state.update::<Points, _>(&point, |known| {
             if !(known.failed.is_some()) {
                 known.ready = true;
@@ -5174,24 +5341,31 @@ fn fail_points(state: &mut State) {
         }
     }
     for (id, why) in failed {
-        if crate::rules::tenth(state)
-            && let Some(point) = state.table::<Points>().get(&id).cloned()
-        {
-            forget_captures(state, &point);
-        }
-        fail_frozen(state, &id, &why);
-        state.update::<Points, _>(&id, |point| point.failed = Some(why));
-        state.delete::<Carried>(&id);
-        state.delete::<Taken>(&id);
-        state.delete::<PointsOn>(&id);
-        pool::free(
-            state,
-            &proto::StoredLayerName {
-                name: Some(proto::stored_layer_name::Name::State(id)),
-            },
-            pool::Release::unsaid(state),
-        );
+        fail_point(state, &id, why);
     }
+}
+
+/// Fails the point `id`, not ready, for `why`, and gives back what was
+/// already kept of it.
+fn fail_point(state: &mut State, id: &str, why: String) {
+    let id = String::from(id);
+    if crate::rules::tenth(state)
+        && let Some(point) = state.table::<Points>().get(&id).cloned()
+    {
+        forget_captures(state, &point);
+    }
+    fail_frozen(state, &id, &why);
+    state.update::<Points, _>(&id, |point| point.failed = Some(why));
+    state.delete::<Carried>(&id);
+    state.delete::<Taken>(&id);
+    state.delete::<PointsOn>(&id);
+    pool::free(
+        state,
+        &proto::StoredLayerName {
+            name: Some(proto::stored_layer_name::Name::State(id)),
+        },
+        pool::Release::unsaid(state),
+    );
 }
 
 #[cfg(test)]
@@ -5273,13 +5447,14 @@ fn stop_unstartable(state: &mut State) {
 fn settle_points(state: &mut State) {
     let disks_whole = |state: &State, point: &model::Point| {
         point.disks.iter().all(|disk| {
-            volume(state, &disk.disk).is_none_or(|volume| {
-                volume
-                    .chain
-                    .iter()
-                    .filter(|layer| layer.is() == Is::Frozen)
-                    .all(|layer| whole_layer(state, &disk_layer(&layer.layer)))
-            })
+            !unnamed(state, point, disk)
+                && volume(state, &disk.disk).is_none_or(|volume| {
+                    volume
+                        .chain
+                        .iter()
+                        .filter(|layer| layer.is() == Is::Frozen)
+                        .all(|layer| whole_layer(state, &disk_layer(&layer.layer)))
+                })
         })
     };
     let memory = |taken: &proto::PointTaken| {
@@ -5561,7 +5736,9 @@ mod collect_tests;
 #[cfg(test)]
 mod granted_set_tests;
 mod holds_nothing;
+
 pub(crate) mod images;
+pub mod made_empty;
 mod order;
 #[cfg(test)]
 mod order_tests;
