@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
@@ -193,6 +193,8 @@ pub struct Layer {
     /// [`follows`]) is still to be made safe: done before its push writes
     /// anything to the pool.
     follows_unsafe: std::sync::atomic::AtomicBool,
+    /// Held while the link is made safe, by the sync thread or the push.
+    follows_making: Mutex<()>,
     /// Held while the record of where the layer ends is written or taken
     /// away: a refused freeze's record, written late by a slow disk, is taken
     /// away once written, and never after a later freeze wrote its own.
@@ -741,6 +743,7 @@ impl Layer {
             syncing: Mutex::new(()),
             short_of_frozen: std::sync::atomic::AtomicBool::new(false),
             follows_unsafe: std::sync::atomic::AtomicBool::new(false),
+            follows_making: Mutex::new(()),
             recording: Mutex::new(()),
             freeze_refused: std::sync::atomic::AtomicU64::new(0),
             freezes: std::sync::atomic::AtomicU64::new(0),
@@ -3420,7 +3423,9 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
     let _ended = PushEnded(layer);
     // What the layer follows is safe before anything of it is: a power loss
     // never leaves its pushed writes with nothing that finds them.
-    layer.make_follows_safe();
+    if !layer.link_made_safe(shared) {
+        return;
+    }
     let segment = shared.segment;
     let mut told_at = Instant::now();
     let mut wait = Duration::from_millis(50);
@@ -4803,71 +4808,206 @@ pub const SAFE: &str = "safe";
 /// ends, written and made safe before the freeze is told.
 pub const FROZEN: &str = "frozen";
 
-/// The file in a live layer's dir, made by a freeze, that names the layer
-/// it follows: what a restart goes on in when the cluster never heard of
-/// the freeze.
-pub const FOLLOWS: &str = "follows";
+pub use super::store::FOLLOWS;
 
-/// Records in new live layer `next`'s dir that it follows `frozen`: written
-/// in place on the freeze's hold, not synced there (see
+/// How long a new live layer's push waits for its link to be made safe by
+/// the freeze's sync thread before it makes it safe itself.
+const LINK_WAITS: Duration = Duration::from_secs(5);
+
+/// Records that new live layer `next`, made by a freeze of `frozen` with its
+/// link already in its dir (see [`LayerStore::open_following`]), follows it:
+/// its link is made safe off the hold, before anything of it is pushed (see
 /// [`Layer::make_follows_safe`]). A link torn or left empty (the program
 /// ended between the file's making and its write, before the layer took any
 /// write) reads as no link: the layer it would name holds nothing.
-pub fn follows(next: &Layer, frozen: &LayerName) -> std::io::Result<()> {
-    fs::write(
-        next.store.dir().join(FOLLOWS),
-        format!("{frozen}\n{}\n", next.name),
-    )?;
+pub fn follows(followers: &Followers, next: &Layer, frozen: &LayerName) {
+    // After the file, which the layer's opening wrote: the table never
+    // names a link the disk lacks for long, and no walk of this layer runs
+    // meanwhile (its volume is warm here).
+    followers.add(frozen, &next.name, next.store.dir().to_path_buf());
     next.follows_unsafe
         .store(true, std::sync::atomic::Ordering::Release);
-    Ok(())
 }
 
-/// The layers whose dirs under `root` record that they follow `frozen`:
-/// the live layer a freeze here made of it, one at the most.
-pub fn followed_by(root: &Path, frozen: &LayerName) -> Vec<LayerName> {
-    let Ok(dirs) = fs::read_dir(root) else {
-        return Vec::new();
-    };
-    let mut followers: Vec<LayerName> = dirs
-        .filter_map(Result::ok)
-        .filter_map(|entry| fs::read_to_string(entry.path().join(FOLLOWS)).ok())
-        .filter_map(|record| {
-            let mut lines = record.lines();
-            match (lines.next(), lines.next()) {
-                (Some(follows), Some(name)) if follows == frozen.as_str() => {
-                    Some(LayerName::from(name))
-                }
-                _ => None,
+/// The link the layer whose dir is `dir` has: the layer followed, and the
+/// one that follows it. None when it has none, or one torn (bytes that are
+/// not text among them: a write cut inside a name); a failure to read it
+/// otherwise is said as such.
+fn link_at(dir: &Path) -> std::io::Result<Option<(LayerName, LayerName)>> {
+    Ok(super::store::link_of(dir)?
+        .map(|(frozen, follower)| (LayerName::from(frozen), LayerName::from(follower))))
+}
+
+fn unread(path: &Path, source: std::io::Error) -> EngineError {
+    EngineError::Io {
+        what: format!(
+            "reading {}, which says whether a layer here follows another",
+            path.display()
+        ),
+        source,
+    }
+}
+
+/// Which layers here follow which, by the links in their dirs (a `follows`
+/// file, or a record that carries the link): read from every dir once, as
+/// the storage server starts (after the copies an open held aside are put
+/// back), and kept in step by the freezes that make links, the copies put
+/// back and the openings that forget them, so that opening a disk reads no
+/// dir but those a link names. What it holds is every link on the disk and
+/// perhaps more: a dir let go takes its link with it, and a link asked for
+/// is read again from its dir, so one gone (or torn) is no link and leaves
+/// the table as it is found. What cannot be read is never taken as no link:
+/// the start, or the open, fails saying so.
+#[derive(Default)]
+pub struct Followers {
+    by_frozen: Mutex<BTreeMap<LayerName, BTreeMap<LayerName, PathBuf>>>,
+}
+
+impl Followers {
+    /// Adds every link in the layers' dirs under `root`.
+    /// The dirs are looked in from up to READERS threads at once: on a cold
+    /// cache each look is a read of the disk, and the disk answers many at
+    /// once faster than one after another. The table is the same in any
+    /// order, and a failure in any one fails the read.
+    pub fn read(&self, root: &Path) -> Result<(), EngineError> {
+        const READERS: usize = 16;
+        let started = Instant::now();
+        let dirs = fs::read_dir(root)
+            .map_err(|source| unread(root, source))?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<Result<Vec<PathBuf>, _>>()
+            .map_err(|source| unread(root, source))?;
+        let each = dirs.len().div_ceil(READERS).max(1);
+        std::thread::scope(|scope| {
+            // Every reader is joined, whatever an earlier one answered: the
+            // first failure is the read's.
+            let mut failed = None;
+            let mut readers = Vec::new();
+            for (at, dirs) in dirs.chunks(each).enumerate() {
+                let reader = std::thread::Builder::new()
+                    .name(format!("virtax-links-{at}"))
+                    .spawn_scoped(scope, move || {
+                        dirs.iter().try_for_each(|dir| self.add_dir(dir))
+                    });
+                let reader = match reader {
+                    Ok(reader) => reader,
+                    // No thread for these: they are read here.
+                    Err(_) => {
+                        if let Err(error) = dirs.iter().try_for_each(|dir| self.add_dir(dir)) {
+                            failed.get_or_insert(error);
+                        }
+                        continue;
+                    }
+                };
+                readers.push((reader, dirs));
             }
-        })
-        .collect();
-    followers.sort();
-    followers.dedup();
-    followers
-}
+            for (reader, dirs) in readers {
+                let read = reader.join().unwrap_or_else(|_| {
+                    Err(EngineError::Invalid(format!(
+                        "a reader of the links of the layers here panicked, reading the dirs from {} to {}",
+                        dirs.first().map_or_else(String::new, |dir| dir.display().to_string()),
+                        dirs.last().map_or_else(String::new, |dir| dir.display().to_string()),
+                    )))
+                });
+                if let Err(error) = read {
+                    failed.get_or_insert(error);
+                }
+            }
+            failed.map_or(Ok(()), Err)
+        })?;
+        tracing::info!(dirs = dirs.len(), took = ?started.elapsed(), "the links of the layers here to those they follow are read");
+        Ok(())
+    }
 
-/// Takes away every record under `root` that a layer follows `live`,
-/// which is opened live and written again: a layer a freeze made of an
-/// older life of it is never gone on in.
-pub fn forget_followers(root: &Path, live: &LayerName) {
-    let Ok(dirs) = fs::read_dir(root) else {
-        return;
-    };
-    for entry in dirs.filter_map(Result::ok) {
-        let path = entry.path().join(FOLLOWS);
-        let Some(record) = fs::read_to_string(&path).ok() else {
-            continue;
+    /// Adds the link of the layer whose dir is `dir`, if it has one: a dir
+    /// put back into the layers' root.
+    pub fn add_dir(&self, dir: &Path) -> Result<(), EngineError> {
+        if let Some((frozen, follower)) = link_at(dir).map_err(|source| unread(dir, source))? {
+            self.add(&frozen, &follower, dir.to_path_buf());
+        }
+        Ok(())
+    }
+
+    fn links(
+        &self,
+    ) -> std::sync::MutexGuard<'_, BTreeMap<LayerName, BTreeMap<LayerName, PathBuf>>> {
+        self.by_frozen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn add(&self, frozen: &LayerName, follower: &LayerName, dir: PathBuf) {
+        self.links()
+            .entry(frozen.clone())
+            .or_default()
+            .insert(follower.clone(), dir);
+    }
+
+    /// Takes away the link of `follower` to `frozen`, whose dir no longer
+    /// says it.
+    pub fn remove(&self, frozen: &LayerName, follower: &LayerName) {
+        let mut links = self.links();
+        if let Some(followers) = links.get_mut(frozen) {
+            followers.remove(follower);
+            if followers.is_empty() {
+                links.remove(frozen);
+            }
+        }
+    }
+
+    /// The links to `frozen` whose dirs still say so. A row goes only when
+    /// its dir says no such link; one that cannot be read stays, and the ask
+    /// fails, to be read again at the next.
+    fn of(&self, frozen: &LayerName) -> Result<Vec<(LayerName, PathBuf)>, EngineError> {
+        let mut links = self.links();
+        let Some(followers) = links.get_mut(frozen) else {
+            return Ok(Vec::new());
         };
-        let mut lines = record.lines();
-        if lines.next() != Some(live.as_str()) {
-            continue;
+        let mut failed = None;
+        followers.retain(|follower, dir| match link_at(dir) {
+            Ok(link) => link.is_some_and(|(to, by)| to == *frozen && by == *follower),
+            Err(source) => {
+                failed.get_or_insert_with(|| unread(dir, source));
+                true
+            }
+        });
+        if let Some(failed) = failed {
+            return Err(failed);
         }
-        let follower = lines.next().unwrap_or("");
-        tracing::warn!(layer = %live, follower, "a layer this worker froze, and the cluster did not hear of, is written again here: the layer the freeze made is left on this worker's disk, never told and never served; what was written to it was lost when another worker went on with the layer");
-        if let Err(error) = fs::remove_file(&path) {
-            tracing::error!(layer = %live, follower, %error, "the record that a layer follows one opened live again was not taken away");
+        let found = followers
+            .iter()
+            .map(|(follower, dir)| (follower.clone(), dir.clone()))
+            .collect();
+        if followers.is_empty() {
+            links.remove(frozen);
         }
+        Ok(found)
+    }
+
+    /// The layers here that record that they follow `frozen`: the live
+    /// layer a freeze here made of it, one at the most.
+    pub fn followed_by(&self, frozen: &LayerName) -> Result<Vec<LayerName>, EngineError> {
+        Ok(self
+            .of(frozen)?
+            .into_iter()
+            .map(|(follower, _)| follower)
+            .collect())
+    }
+
+    /// Takes away every link here to `live`, which is opened live and
+    /// written again: a layer a freeze made of an older life of it is never
+    /// gone on in.
+    pub fn forget(&self, live: &LayerName) -> Result<(), EngineError> {
+        for (follower, dir) in self.of(live)? {
+            tracing::warn!(layer = %live, %follower, "a layer this worker froze, and the cluster did not hear of, is written again here: the layer the freeze made is left on this worker's disk, never told and never served; what was written to it was lost when another worker went on with the layer");
+            match super::store::forget_link(&dir) {
+                Ok(()) => self.remove(live, &follower),
+                Err(error) => {
+                    tracing::error!(layer = %live, %follower, %error, "the record that a layer follows one opened live again was not taken away");
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -4875,23 +5015,50 @@ impl Layer {
     /// Makes this layer's record of the layer it follows safe, if a freeze
     /// wrote one not made safe yet.
     pub fn make_follows_safe(&self) {
+        let _making = self
+            .follows_making
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !self
             .follows_unsafe
-            .swap(false, std::sync::atomic::Ordering::AcqRel)
+            .load(std::sync::atomic::Ordering::Acquire)
         {
             return;
         }
-        let dir = self.store.dir();
-        let path = dir.join(FOLLOWS);
-        let made = fs::File::open(&path)
-            .and_then(|file| file.sync_all())
-            .and_then(|()| fs::File::open(dir)?.sync_all());
-        match made {
+        // Its place in the dir was made safe with the layer's record, on the
+        // hold: only what it holds is left.
+        let path = self.store.dir().join(FOLLOWS);
+        match fs::File::open(&path).and_then(|file| file.sync_all()) {
             Ok(()) => crate::durable::synced(&path),
             Err(error) => {
                 tracing::warn!(layer = %self.name, %error, "the record of the layer this one follows was not made safe");
             }
         }
+        self.follows_unsafe
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.changed.notify_all();
+    }
+
+    /// Waits for this layer's link to be made safe by the freeze's sync
+    /// thread, beside the frozen layer's copy; made safe here if that has not
+    /// come within LINK_WAITS, or never was wanted. False if the layer's push
+    /// is to end first.
+    fn link_made_safe(&self, shared: &Shared) -> bool {
+        let began = Instant::now();
+        while self
+            .follows_unsafe
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            if shared.is_stopped() || self.is_removed() {
+                return false;
+            }
+            if began.elapsed() >= LINK_WAITS {
+                self.make_follows_safe();
+                break;
+            }
+            self.wait_changed(Duration::from_millis(20));
+        }
+        true
     }
 }
 

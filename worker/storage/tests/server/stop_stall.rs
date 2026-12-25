@@ -196,6 +196,7 @@ async fn stop_under(writing: bool) -> (Duration, Duration, Duration, Duration) {
         .attach(AttachRequest {
             volume: "disk-stall".to_owned(),
             r#as: "data".to_owned(),
+            machine: String::new(),
         })
         .await
         .expect("the disk is served");

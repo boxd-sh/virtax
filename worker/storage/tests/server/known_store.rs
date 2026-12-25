@@ -57,6 +57,7 @@ async fn attach(
                 .attach(AttachRequest {
                     volume,
                     r#as: "data".to_owned(),
+                    machine: String::new(),
                 })
                 .await
         }
