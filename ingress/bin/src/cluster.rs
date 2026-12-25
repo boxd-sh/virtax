@@ -13,9 +13,9 @@ use virtax_machine::{MachineId, Phase};
 use crate::addresses::AddressBlock;
 use crate::state::{
     Certificate, CertificateId, Challenge, DnsName, DnsRecord, Gateway, GatewayId, Held, Host,
-    HostId, HostName, HostTarget, Learned, Machine, Mode, Net, NotAName, OwnName, PortTarget,
-    Program, Protocol, PublicPort, Range, RangeConfig, RangeName, RangeUse, RecordKind, Span,
-    SshKey, SshKeyId, View, Worker, Zone, ZoneId,
+    HostId, HostName, HostTarget, Learned, Machine, Mode, Names, Net, NotAName, OwnName,
+    PortTarget, Program, Protocol, PublicPort, Range, RangeConfig, RangeName, RangeUse, RecordKind,
+    Span, SshKey, SshKeyId, View, Worker, Zone, ZoneId,
 };
 
 /// What the view made of each row of one kind, by the row's key.
@@ -281,6 +281,7 @@ fn made_view(
         own_names: made.own_names.made::<OwnNames>(state, own_name),
         at: 0,
         keyed: virtax_cluster::rules::fifth(state),
+        names: Names::default(),
     }
 }
 
