@@ -4798,6 +4798,30 @@ pub fn followed_by(root: &Path, frozen: &LayerName) -> Vec<LayerName> {
     followers
 }
 
+/// Takes away every record under `root` that a layer follows `live`,
+/// which is opened live and written again: a layer a freeze made of an
+/// older life of it is never gone on in.
+pub fn forget_followers(root: &Path, live: &LayerName) {
+    let Ok(dirs) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in dirs.filter_map(Result::ok) {
+        let path = entry.path().join(FOLLOWS);
+        let Some(record) = fs::read_to_string(&path).ok() else {
+            continue;
+        };
+        let mut lines = record.lines();
+        if lines.next() != Some(live.as_str()) {
+            continue;
+        }
+        let follower = lines.next().unwrap_or("");
+        tracing::warn!(layer = %live, follower, "a layer this worker froze, and the cluster did not hear of, is written again here: the layer the freeze made is left on this worker's disk, never told and never served; what was written to it was lost when another worker went on with the layer");
+        if let Err(error) = fs::remove_file(&path) {
+            tracing::error!(layer = %live, follower, %error, "the record that a layer follows one opened live again was not taken away");
+        }
+    }
+}
+
 impl Layer {
     /// Makes this layer's record of the layer it follows safe, if a freeze
     /// wrote one not made safe yet.

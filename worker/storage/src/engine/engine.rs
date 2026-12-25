@@ -856,9 +856,12 @@ impl Engine {
         // the disk goes on in the layer the freeze made, which holds every
         // write since, told frozen again as the record would have it.
         let followed = match (&record.open, &record.chain.live) {
+            // Only a layer this worker wrote last: one another worker took
+            // over and wrote since is followed by nothing of this worker's.
             (open, Some(live))
                 if open.as_ref().is_none_or(|on| *on == self.shared.pools.node)
-                    && record.left.is_none() =>
+                    && record.left.is_none()
+                    && self.wrote_live_here(&record.chain, &segments)? =>
             {
                 self.made_by_freezes_here(live, &chain)?
             }
@@ -2625,6 +2628,9 @@ impl Engine {
             }
             false => self.give_back_strays(name, &found),
         }
+        // Opened live here, the layer is written again from now: a layer a
+        // freeze of an older life of it made follows nothing any more.
+        super::layer::forget_followers(&self.shared.layers_root, name);
         self.remember(&layer);
         self.start_pushing(&layer);
         Ok(layer)
