@@ -11,7 +11,7 @@ use tempfile::TempDir;
 
 /// The lines of a kernel's configuration that build in everything a worker
 /// uses of it, an endpoint's too.
-pub(crate) const A_WORKER_S_KERNEL: &str = "CONFIG_DUMMY=y\nCONFIG_GENEVE=y\nCONFIG_TUN=y\nCONFIG_VHOST_NET=y\nCONFIG_NF_TABLES=y\nCONFIG_NFT_NAT=y\nCONFIG_NFT_MASQ=y\nCONFIG_VXLAN=y\nCONFIG_NFT_FIB_INET=y\nCONFIG_NF_TABLES_IPV4=y\nCONFIG_NF_TABLES_INET=y\nCONFIG_VETH=y\nCONFIG_BPF_SYSCALL=y\nCONFIG_NET_XGRESS=y\n";
+pub(crate) const A_WORKER_S_KERNEL: &str = "CONFIG_DUMMY=y\nCONFIG_GENEVE=y\nCONFIG_TUN=y\nCONFIG_VHOST_NET=y\nCONFIG_NF_TABLES=y\nCONFIG_NFT_NAT=y\nCONFIG_NFT_MASQ=y\nCONFIG_NFT_SOCKET=y\nCONFIG_NF_SOCKET_IPV4=y\nCONFIG_VXLAN=y\nCONFIG_NFT_FIB_INET=y\nCONFIG_NF_TABLES_IPV4=y\nCONFIG_NF_TABLES_INET=y\nCONFIG_VETH=y\nCONFIG_BPF_SYSCALL=y\nCONFIG_NET_XGRESS=y\n";
 
 const RUNNING: &str = "6.18.0-boxd5";
 
@@ -274,4 +274,26 @@ fn the_kernel_s_build_directory_s_configuration_is_read_before_the_one_in_boot()
     );
     let (passed, said, _) = judged_with(Some(&lacking), Some(A_WORKER_S_KERNEL), &[], WORKER);
     assert!(!passed && said.contains("(CONFIG_DUMMY)"), "{said}");
+}
+
+#[test]
+fn the_socket_match_is_asked_of_every_worker_and_a_module_of_it_is_had() {
+    for (symbol, driver) in [
+        ("NFT_SOCKET", "nft_socket"),
+        ("NF_SOCKET_IPV4", "nf_socket_ipv4"),
+    ] {
+        let config = without(&[symbol]);
+        let (passed, said, _) = judged(Some(&config), &[], WORKER);
+        assert!(!passed, "{symbol}");
+        assert!(
+            said.contains(&format!(
+                "the kernel's {driver} driver, for the host's silence for its machines' connections it has no record of, which this kernel is built without (CONFIG_{symbol})"
+            )),
+            "{said}"
+        );
+        assert!(
+            judged(Some(&config), &[driver], WORKER).0,
+            "a module of {driver} is had"
+        );
+    }
 }

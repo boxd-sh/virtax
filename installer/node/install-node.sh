@@ -41,6 +41,9 @@ mark_restart() {
     virtax-speaker.service)
         restart_speaker=1
         ;;
+    virtax-unanswered.service)
+        # Loaded as the host boots; the worker keeps the same table from its own start.
+        ;;
     *)
         echo "unknown service for --restart: $1" >&2
         exit 2
@@ -839,6 +842,11 @@ install_server_bundle() {
         install_binary "$unpack/bin/virtax-vmm" virtax-vmm
         install_unit "$unpack/systemd/virtax-storage.service" virtax-storage.service
         install_unit "$unpack/systemd/virtax-worker.service" virtax-worker.service
+        # A release before the unit has none: its worker writes no table for the boot either.
+        if [ -f "$unpack/systemd/virtax-unanswered.service" ]; then
+            install_unit "$unpack/systemd/virtax-unanswered.service" virtax-unanswered.service
+            note_installed "$lines" "$unpack/systemd/virtax-unanswered.service" /etc/systemd/system/virtax-unanswered.service
+        fi
         swap_armed=0
         note_installed "$lines" "$unpack/bin/virtax-worker" /usr/local/bin/virtax-worker
         note_installed "$lines" "$unpack/bin/virtax-vmm" /usr/local/bin/virtax-vmm
@@ -1221,6 +1229,8 @@ vhost_net:VHOST_NET:the kernel's side of a machine's network card
 nf_tables:NF_TABLES:the machines' way out
 nft_chain_nat:NFT_NAT:the machines' way out
 nft_masq:NFT_MASQ:the machines' way out
+nft_socket:NFT_SOCKET:the host's silence for its machines' connections it has no record of
+nf_socket_ipv4:NF_SOCKET_IPV4:the host's silence for its machines' connections it has no record of
 -:NF_TABLES_IPV4:the machines' way out, a table of nftables' ip family
 $([ -z "$fabric" ] || printf '%s\n' "vxlan:VXLAN:the tunnel to the fabric" "nft_fib_inet:NFT_FIB_INET:the fabric's boundary" "-:NF_TABLES_INET:the fabric's boundary, a table of nftables' inet family")
 $([ -z "$single" ] || printf '%s\n' "veth:VETH:the single node's way between the host and its ingress node")
@@ -2376,6 +2386,9 @@ control)
     ;;
 worker)
     systemctl enable virtax-storage.service virtax-worker.service >/dev/null
+    if [ -f /etc/systemd/system/virtax-unanswered.service ]; then
+        systemctl enable virtax-unanswered.service >/dev/null
+    fi
     if [ "$restart_storage" -eq 1 ]; then
         if systemctl is-active --quiet virtax-worker.service; then
             systemctl stop virtax-worker.service

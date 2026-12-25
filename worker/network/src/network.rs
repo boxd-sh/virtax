@@ -2052,8 +2052,8 @@ impl Network {
                 _ => unpin(&entry.path())?,
             }
         }
-        if self.settings.outside.is_some() {
-            outside::remove()?;
+        if let Some(outside) = &self.settings.outside {
+            outside::remove(outside)?;
         }
         self.netlink.remove(self.tunnel)?;
         if let Some(fabric) = self.fabric {
