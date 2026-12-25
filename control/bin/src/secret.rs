@@ -1,9 +1,11 @@
 use std::collections::HashMap;
 
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tonic::{Request, Response, Status};
 use virtax_cluster::proto::{
-    CreateStore, RemoveSecret, RemoveStore, Removed, SetAllSecrets, SetSecret, UpdateStore,
-    change::Change,
+    CreateStore, NotACertificate, RemoveSecret, RemoveStore, Removed, SetAllSecrets, SetSecret,
+    UpdateStore, certificate::Source, change::Change,
 };
 use virtax_control_api::secret::secret_server::Secret as Service;
 use virtax_control_api::secret::{
@@ -16,6 +18,54 @@ use virtax_machine::proto::{NoSuchSecret, NoSuchStore, SecretRef, SecretStore};
 use crate::api::{Api, Kind, new_id, now};
 use crate::failure;
 use crate::things::matches;
+
+/// A value set for a secret that a certificate made elsewhere names is
+/// refused before it is proposed when it holds no PEM certificate, for the
+/// certificate's secret, or no PEM private key, for its key's: the pair can
+/// never be shown with it. That the two go together is not asked here: they
+/// are set one after the other. Of certificates that name the same secret,
+/// the refusal names the pair of the one taken first.
+fn certificates_take(
+    state: &virtax_cluster::state::State,
+    store: &str,
+    name: &str,
+    value: &[u8],
+) -> Result<(), Status> {
+    let named = |secret: Option<&SecretRef>| {
+        secret.is_some_and(|secret| secret.store == store && secret.name == name)
+    };
+    // The first taken that refuses it names its pair in the refusal. Every
+    // certificate is asked, one not numbered too (below the fifth rules).
+    let certificates = state.table::<virtax_cluster::state::Certificates>();
+    for kept in state.in_taken_order::<virtax_cluster::state::Certificates>(certificates.in_order())
+    {
+        let Some(Source::Secrets(secrets)) = kept
+            .certificate
+            .as_ref()
+            .and_then(|certificate| certificate.source.as_ref())
+        else {
+            continue;
+        };
+        let certificate = named(secrets.certificate.as_ref()) && !holds_certificate(value);
+        let key = named(secrets.key.as_ref()) && PrivateKeyDer::from_pem_slice(value).is_err();
+        if certificate || key {
+            return Err(failure::refused(&NotACertificate {
+                certificate: secrets.certificate.clone(),
+                key: secrets.key.clone(),
+            }));
+        }
+    }
+    Ok(())
+}
+
+fn holds_certificate(value: &[u8]) -> bool {
+    CertificateDer::pem_slice_iter(value)
+        .collect::<Result<Vec<_>, _>>()
+        .is_ok_and(|certificates| !certificates.is_empty())
+}
+
+#[cfg(test)]
+mod certificates_tests;
 
 fn no_such_store(store: &str) -> Status {
     failure::failure(
@@ -39,7 +89,8 @@ fn no_such_secret(secret: SecretRef) -> Status {
     )
 }
 
-/// The ids of what refers to `secret` in `state`: machines, certificates and
+/// The ids of what refers to `secret` in `state`: machines, points (by the
+/// environment their machine had when each was taken), certificates and
 /// registry credentials. An issuer keeps its keys in the configuration and
 /// never refers to a secret.
 fn used_by(state: &virtax_cluster::state::State, secret: &SecretRef) -> Vec<String> {
@@ -55,8 +106,10 @@ fn used_by(state: &virtax_cluster::state::State, secret: &SecretRef) -> Vec<Stri
         .table::<virtax_cluster::state::Credentials>()
         .on::<virtax_cluster::state::CredentialBySecret>(&named)
         .filter_map(|kept| kept.credential.as_ref());
+    let points = virtax_cluster::apply::points_naming(state, secret);
     let mut ids: Vec<String> = machines
         .map(|machine| machine.id.clone())
+        .chain(points.map(|point| point.id.clone()))
         .chain(certificates.map(|certificate| certificate.id.clone()))
         .chain(credentials.map(|credential| credential.id.clone()))
         .collect();
@@ -189,6 +242,9 @@ impl Service for Api {
     async fn set(&self, request: Request<SetRequest>) -> Result<Response<SecretStore>, Status> {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
+        if let Some(secret) = &request.secret {
+            certificates_take(&self.state(), &secret.store, &secret.name, &request.value)?;
+        }
         self.propose(Change::SetSecret(SetSecret {
             secret: request.secret,
             sealed: self.seal(&request.value)?,
@@ -204,6 +260,15 @@ impl Service for Api {
     ) -> Result<Response<SecretStore>, Status> {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
+        let state = self.state();
+        refused_here(virtax_cluster::apply::secrets_dropped_refused(
+            &state,
+            &request.store,
+            request.secrets.keys().map(String::as_str),
+        ))?;
+        for (name, value) in &request.secrets {
+            certificates_take(&state, &request.store, name, value)?;
+        }
         self.propose(Change::SetAllSecrets(SetAllSecrets {
             store: request.store,
             sealed: self.seal_all(request.secrets)?,
@@ -218,6 +283,12 @@ impl Service for Api {
         request: Request<RemoveRequest>,
     ) -> Result<Response<SecretStore>, Status> {
         crate::given::Given::given(request.get_ref())?;
+        if let Some(secret) = &request.get_ref().secret {
+            refused_here(virtax_cluster::apply::secret_removal_refused(
+                &self.state(),
+                secret,
+            ))?;
+        }
         self.propose(Change::RemoveSecret(RemoveSecret {
             secret: request.into_inner().secret,
         }))
@@ -230,6 +301,10 @@ impl Service for Api {
         request: Request<RemoveStoreRequest>,
     ) -> Result<Response<RemoveStoreAnswer>, Status> {
         crate::given::Given::given(request.get_ref())?;
+        refused_here(virtax_cluster::apply::store_removal_refused(
+            &self.state(),
+            &request.get_ref().store,
+        ))?;
         let removed: Removed = self
             .propose(Change::RemoveStore(RemoveStore {
                 store: request.into_inner().store,
@@ -238,6 +313,17 @@ impl Service for Api {
         Ok(Response::new(RemoveStoreAnswer {
             removed: removed.removed,
         }))
+    }
+}
+
+/// A refusal this node makes of its own before it proposes anything: what a
+/// point refers to is counted as what a machine does. Below the rules that
+/// count it at the change too, apply takes the change as every build before
+/// did, so the refusal is this node's.
+fn refused_here(refusal: Option<virtax_cluster::apply::Refusal>) -> Result<(), Status> {
+    match refusal {
+        Some(refusal) => Err(crate::failure::of_refusal(refusal)),
+        None => Ok(()),
     }
 }
 

@@ -296,6 +296,14 @@ impl Backend {
         Self::Fake(Arc::new(Fake::new(root).without_open()))
     }
 
+    /// A fake that grows every file to `size` just before it reads it, and
+    /// the fake itself, to ask what it gave.
+    #[cfg(test)]
+    pub fn fake_growing_to(root: PathBuf, size: u64) -> (Self, Arc<Fake>) {
+        let fake = Arc::new(Fake::new(root).growing_to(size));
+        (Self::Fake(Arc::clone(&fake)), fake)
+    }
+
     pub fn init(&self, machine: &MachineId) -> Init {
         match self {
             Self::Fake(fake) => Init::Fake(Arc::clone(fake), machine.clone()),

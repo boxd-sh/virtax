@@ -7,11 +7,14 @@ const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
 const TUNGETIFF: libc::c_ulong = 0x8004_54d2;
 const TUNSETOFFLOAD: libc::c_ulong = 0x4004_54d0;
 const TUNSETVNETHDRSZ: libc::c_ulong = 0x4004_54d8;
+const TUNSETQUEUE: libc::c_ulong = 0x4004_54d9;
 const IFF_TAP: i16 = 0x0002;
 const IFF_NO_PI: i16 = 0x1000;
 const IFF_VNET_HDR: i16 = 0x4000;
 const IFF_MULTI_QUEUE: i16 = 0x0100;
 const IFF_PERSIST: i16 = 0x0800;
+const IFF_ATTACH_QUEUE: i16 = 0x0200;
+const IFF_DETACH_QUEUE: i16 = 0x0400;
 pub const HEADER: i32 = 12;
 
 pub const OFFLOAD_CSUM: u32 = 0x01;
@@ -196,6 +199,32 @@ impl Queues {
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// Attaches queue `index` to its tap, so that the tap gives it packets,
+    /// or detaches it, so that the tap gives it none; the descriptor stays
+    /// open, and whatever serves it with it.
+    pub fn attach(&self, index: usize, attached: bool) -> io::Result<()> {
+        let queue = self.0.get(index).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("the tap has no queue {index}"),
+            )
+        })?;
+        let mut request = Request {
+            name: [0; 16],
+            flags: if attached {
+                IFF_ATTACH_QUEUE
+            } else {
+                IFF_DETACH_QUEUE
+            },
+            padding: [0; 22],
+        };
+        // SAFETY: the request is a valid ifreq for TUNSETQUEUE, which reads its flags, and outlives the call.
+        if unsafe { libc::ioctl(queue.as_raw_fd(), TUNSETQUEUE, &raw mut request) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     pub fn offload(&self, flags: u32) -> io::Result<()> {

@@ -39,17 +39,6 @@ void virtax_hold_written_protected(void)
 	virtax_hold(&hold_written_protected);
 }
 
-#else
-
-/* Built without the tests' hooks (VIRTAX_MODULE_TEST_HOOKS): no written() call is held. */
-void virtax_hold_written_taken(void)
-{
-}
-
-void virtax_hold_written_protected(void)
-{
-}
-
 #endif
 
 static long virtax_control_unlocked_ioctl(struct file *file, unsigned int command, unsigned long argument)

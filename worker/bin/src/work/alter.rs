@@ -529,8 +529,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     fn remember_volumes(&mut self, id: &MachineId, wanted: &Machine) {
         let has = self.has();
         let mut volumes: Vec<VolumeName> = Vec::new();
+        // A block that stands in for one a woken state had and its record
+        // no longer has has no volume of its own: nothing is kept for it.
         for disk in wanted.disks.iter().chain(&has.blocks) {
-            if !volumes.contains(&disk.volume) {
+            if !disk.volume.0.is_empty() && !volumes.contains(&disk.volume) {
                 volumes.push(disk.volume.clone());
             }
         }
@@ -761,6 +763,22 @@ pub(super) fn change_under_way(has: &Has, phase: Phase, record: &Machine) -> Opt
     Some(why)
 }
 
+/// A disk the vmm still holds that the record no longer has, in the words a
+/// hibernation waits with: the guest lets go of it, and writes out what it
+/// held for it, only when it runs. Even a paused machine's hibernation waits
+/// for it; none when there is no such disk.
+pub(super) fn disk_leaving(has: &Has, phase: Phase, record: &Machine) -> Option<String> {
+    if !said(has) {
+        return None;
+    }
+    let named = Named::record(record);
+    has.blocks
+        .iter()
+        .any(|disk| disk.name != *named.boot && !named.names_disk(disk))
+        .then(|| change_under_way(has, phase, record))
+        .flatten()
+}
+
 /// Why a capture of a machine whose vmm holds `has` is not taken now, when
 /// its point names `named` and the machine's record has `record`: its vmm
 /// holds a device the point does not name, which came after the point was
@@ -791,11 +809,30 @@ pub(super) fn capture_waits(
         .blocks
         .iter()
         .find(|disk| disk.name != *named.boot && !named.names_disk(disk) && !swapped_since(disk));
-    let odd = match held_disk {
-        Some(disk) => (Odd::Disk(&disk.name), recorded.names_disk(disk)),
-        None => {
-            let net = has.nets.iter().find(|net| !named.names_net(net))?;
-            (Odd::Net(&net.name), recorded.names_net(net))
+    let held_net = has.nets.iter().find(|net| !named.names_net(net));
+    let odd = match (held_disk, held_net) {
+        (Some(disk), _) => (Odd::Disk(&disk.name), recorded.names_disk(disk)),
+        (None, Some(net)) => (Odd::Net(&net.name), recorded.names_net(net)),
+        // A device the point names that the vmm does not hold yet, which the
+        // record still has as it is: given while the machine was paused, or
+        // not given yet. The capture waits for it. One the record no longer
+        // has is left out, so that the point fails for it.
+        (None, None) => {
+            let coming = named
+                .disks
+                .iter()
+                .find(|disk| {
+                    disk.name != *named.boot
+                        && !has.blocks.iter().any(|held| held.name == disk.name)
+                        && recorded.names_disk(disk)
+                })
+                .is_some()
+                || named.nets.iter().any(|net| {
+                    !has.nets.iter().any(|held| held.is(net)) && recorded.names_net(net)
+                });
+            return coming
+                .then(|| change_under_way(has, phase, record))
+                .flatten();
         }
     };
     match odd {

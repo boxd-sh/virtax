@@ -1020,6 +1020,7 @@ fn attach(runtime: &tokio::runtime::Handle, side: &Serves, volume: &str) -> u64 
             .attach(virtax_storage::AttachRequest {
                 volume: volume.to_owned(),
                 r#as: "boot".to_owned(),
+                machine: String::new(),
             }),
         );
         match attached {
@@ -3107,6 +3108,67 @@ async fn a_machine_whose_disk_cannot_be_had_back_is_ended_by_a_stop_by_force_and
     assert!(
         said.failed.is_empty(),
         "no request on the disk opened again fails"
+    );
+    bench.down().await;
+}
+
+/// Who the record names as `disk`'s holder, and where it has it open.
+fn holder_of(bench: &Bench, disk: &str) -> (Option<String>, Option<String>) {
+    bench
+        .agreed()
+        .table::<virtax_cluster::state::Volumes>()
+        .get(&disk.to_owned())
+        .map(|volume| (volume.held.clone(), volume.open.clone()))
+        .unwrap_or_default()
+}
+
+/// A machine running here whose disk the record has open here and held by
+/// no worker, as a build before left it when the machine's vmm answered late
+/// after a restart: the worker started again names itself its holder once,
+/// by reporting the phase the machine is in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disk_left_held_by_none_is_held_again_by_the_worker_that_finds_its_machine() {
+    let mut bench = Bench::up(1, None).await;
+    let (machine, disk) = ("mch-rh", "dsk-mch-rh");
+    bench.machine(machine, "worker-0").await;
+    assert_eq!(
+        holder_of(&bench, disk),
+        (Some("worker-0".to_owned()), Some("worker-0".to_owned())),
+        "held and open where it runs"
+    );
+    let worker = bench.sides[0]
+        .shared
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("worker-0 runs");
+    worker.parts.cluster.register(Change::Dropped {
+        volumes: vec![VolumeName::from(disk)],
+        by: crate::names::NodeName::from("worker-0"),
+    });
+    tokio::time::timeout(PATIENCE, async {
+        while holder_of(&bench, disk).0.is_some() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the record names no holder, as a build before left it");
+    drop(worker);
+    bench.restart_worker(0).await;
+    let held = tokio::time::timeout(PATIENCE, async {
+        while holder_of(&bench, disk).0.as_deref() != Some("worker-0") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        held.is_ok(),
+        "the worker that finds the machine is named its disk's holder again: {:?}",
+        holder_of(&bench, disk)
+    );
+    assert_eq!(
+        bench.placed(machine).map(|placed| placed.phase()),
+        Some(model::Phase::Running)
     );
     bench.down().await;
 }

@@ -50,6 +50,8 @@ mod carry;
 mod deleted;
 #[path = "server/known_store.rs"]
 mod known_store;
+#[path = "server/machines.rs"]
+mod machines;
 #[path = "server/pin.rs"]
 mod pin;
 #[path = "server/stop_stall.rs"]
@@ -538,6 +540,7 @@ async fn a_warm_order_asks_for_the_volume_and_a_vmm_then_attaches_without_asking
         .attach(AttachRequest {
             volume: "disk-a".to_owned(),
             r#as: "data".to_owned(),
+            machine: String::new(),
         })
         .await
         .unwrap()
@@ -572,6 +575,7 @@ async fn attaching_a_volume_the_worker_does_not_know_is_no_such_volume() {
                 .attach(AttachRequest {
                     volume: "nowhere".to_owned(),
                     r#as: "data".to_owned(),
+                    machine: String::new(),
                 })
                 .await
         }
@@ -612,6 +616,7 @@ async fn a_question_waits_while_the_link_is_down_and_is_asked_again_when_it_open
                 .attach(AttachRequest {
                     volume: "disk-b".to_owned(),
                     r#as: "data".to_owned(),
+                    machine: String::new(),
                 })
                 .await
         }
@@ -876,6 +881,7 @@ async fn a_dropped_volume_is_no_longer_served_and_is_told_dropped() {
         .attach(AttachRequest {
             volume: "disk-d".to_owned(),
             r#as: "data".to_owned(),
+            machine: String::new(),
         })
         .await
         .unwrap();
@@ -1068,6 +1074,7 @@ fn helper_attach_then_exec() {
             .attach(AttachRequest {
                 volume,
                 r#as: "data".to_owned(),
+                machine: String::new(),
             })
             .await
             .unwrap();
@@ -1089,6 +1096,7 @@ async fn the_volume_is_served_only_to_the_process_that_attached_it() {
         .attach(AttachRequest {
             volume: "disk-d".to_owned(),
             r#as: "data".to_owned(),
+            machine: String::new(),
         })
         .await
         .unwrap();
@@ -1602,6 +1610,7 @@ async fn attaching_a_volume_that_cannot_be_warmed_here_is_cannot_serve() {
                 .attach(AttachRequest {
                     volume: "elsewhere".to_owned(),
                     r#as: "data".to_owned(),
+                    machine: String::new(),
                 })
                 .await
         }
@@ -1638,6 +1647,7 @@ async fn a_volume_of_any_name_is_served_on_a_socket_named_after_a_hash_of_the_na
         .attach(AttachRequest {
             volume: name.clone(),
             r#as: "data".to_owned(),
+            machine: String::new(),
         })
         .await
         .unwrap();

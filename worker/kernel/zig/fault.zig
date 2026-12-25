@@ -25,6 +25,11 @@ fn served(region: *Region, index: u64, fault: *kernel.VmFault, write: bool, curr
     return kernel.page.insert(fault, own.page, true);
 }
 
+/// How many pages of memory serving the fault takes, as `served` takes them:
+/// one brought back from where it is put away, one read from a layer's
+/// file, and for a write the one made in the own layer, unless the own layer
+/// has the page already. A page held as zeros is made anew for a write; a
+/// read of a page no layer has maps the zero page, which takes none.
 fn needed(region: *Region, index: u64, write: bool) u64 {
     const chain = @atomicLoad(*Chain, &region.chain, .acquire);
     var level = chain.depth;
@@ -32,11 +37,16 @@ fn needed(region: *Region, index: u64, write: bool) u64 {
     while (level > 0) {
         level -= 1;
         const layer = chain.layers[level];
-        if (kernel.store.get(layer.store, index) != null) return if (write and !first) 1 else 0;
+        if (kernel.store.get(layer.store, index)) |page| {
+            if (!write) return 0;
+            if (first) return if (page == kernel.page.zero()) 1 else 0;
+            return 1;
+        }
         if (kernel.store.slot(layer.store, index) != 0) return if (write and !first) 2 else 1;
+        if (layer.origin == .file and index < layer.pages and !kernel.store.isAbsent(layer.store, index)) return if (write) 2 else 1;
         first = false;
     }
-    return 1;
+    return if (write) 1 else 0;
 }
 
 fn resident(chain: *const Chain, index: u64) ?*kernel.Page {

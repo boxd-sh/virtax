@@ -140,11 +140,13 @@ impl Served {
             match owner {
                 Owner::Exact(name) => {
                     above.push(name.base_name());
-                    let node = node(&name, &apex, records);
+                    let node = node(&name, name == apex, records);
                     nodes.insert(name, node);
                 }
                 Owner::Wildcard { under } => {
-                    let node = node(&under, &apex, records);
+                    // A wildcard is never the zone's own name, even one
+                    // straight under it: its alias is answered.
+                    let node = node(&under, false, records);
                     above.push(under.clone());
                     wildcards.insert(under, node);
                 }
@@ -207,12 +209,14 @@ fn record_key(record: &Record) -> (u16, String) {
     (u16::from(record.record_type()), record.data.to_string())
 }
 
-fn node(name: &LowerName, apex: &LowerName, mut records: Vec<Record>) -> Node {
+/// What a name answers with; `top` when it is the zone's own name, where
+/// an alias is not answered.
+fn node(name: &LowerName, top: bool, mut records: Vec<Record>) -> Node {
     let alias = records
         .iter()
         .position(|record| record.record_type() == RecordType::CNAME);
     match alias {
-        Some(_) if name == apex => {
+        Some(_) if top => {
             tracing::warn!(%name, "not answering with an alias at the top of a zone");
             records.retain(|record| record.record_type() != RecordType::CNAME);
             Node::Data(records)
