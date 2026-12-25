@@ -374,18 +374,8 @@ impl Answering {
                 } else if entry.size > MOST_BUFFERED {
                     return Err(too_large());
                 } else {
-                    charge.to(entry.size)?;
-                    let contents = self
-                        .init
-                        .read(path.clone(), None, Some(MOST_BUFFERED + 1))
-                        .await
-                        .map_err(|failed| refused(&failed))?;
-                    let size = length_of(contents.bytes.len());
-                    if size > MOST_BUFFERED {
-                        return Err(too_large());
-                    }
-                    charge.to(size)?;
-                    (contents.bytes.to_vec(), None, Change::Unchanged)
+                    let contents = self.read_charged(&path, entry.size, &mut charge).await?;
+                    (contents, None, Change::Unchanged)
                 }
             }
             None if flags.contains(OpenFlags::CREATE) => {
@@ -408,6 +398,42 @@ impl Answering {
             change,
             charge,
         })))
+    }
+
+    /// The whole of the file at `path`, found `size` long: read no further
+    /// than is charged first (one byte more, which tells that it grew since,
+    /// and is charged too), and read again with more charged while it grows,
+    /// up to what a gateway takes in one write.
+    async fn read_charged(
+        &self,
+        path: &FilePath,
+        size: u64,
+        charge: &mut Charge,
+    ) -> Answer<Vec<u8>> {
+        let mut most = size;
+        loop {
+            let asked = match most < MOST_BUFFERED {
+                true => most + 1,
+                false => MOST_BUFFERED,
+            };
+            charge.to(asked)?;
+            let contents = self
+                .init
+                .read(path.clone(), None, Some(asked))
+                .await
+                .map_err(|failed| refused(&failed))?;
+            let read = length_of(contents.bytes.len());
+            if read <= most {
+                // At the bound no byte more is read: the file's size after
+                // tells whether it is past it.
+                if read == MOST_BUFFERED && self.entry(path.clone()).await?.size > MOST_BUFFERED {
+                    return Err(too_large());
+                }
+                charge.to(read)?;
+                return Ok(Vec::from(contents.bytes));
+            }
+            most = most.saturating_mul(2).clamp(most + 1, MOST_BUFFERED);
+        }
     }
 
     /// The file at `path` opened to be read: held by init when it can, so
@@ -1168,6 +1194,43 @@ mod tests {
         }
         assert_eq!(names.len(), NAMES);
         raw.close(handle).await.unwrap();
+    }
+
+    /// A file opened for writing whole that grows between its stat and its
+    /// read is read no further than is charged: it is read again with more
+    /// charged while that fits, and refused once it does not, never read
+    /// past the bound first.
+    #[tokio::test]
+    async fn a_file_that_grows_before_it_is_read_is_read_no_further_than_is_charged() {
+        const BOUND: u64 = 64 << 10;
+        let root = tempfile::tempdir().unwrap();
+        for (grown_to, fits) in [(BOUND / 2, true), (4 * BOUND, false)] {
+            std::fs::write(root.path().join("f"), b"0123456789").unwrap();
+            let (backend, fake) = Backend::fake_growing_to(root.path().to_path_buf(), grown_to);
+            let init = backend.init(&MachineId::from("m")).files(None);
+            let (client, server) = tokio::io::duplex(1 << 20);
+            let session = Budget::new(BOUND);
+            serve_within(init, server, session.clone(), Budget::new(MOST_BUFFERED));
+            let sftp = SftpSession::new(client).await.unwrap();
+            let opened = sftp.open_with_flags("/f", OpenFlags::WRITE).await;
+            assert!(
+                fake.largest_read() <= BOUND,
+                "read {} past the bound {BOUND}",
+                fake.largest_read()
+            );
+            match fits {
+                true => {
+                    let file = opened.expect("taken whole");
+                    assert_eq!(file.metadata().await.unwrap().size, Some(grown_to));
+                    assert_eq!(session.used.load(Ordering::Acquire), grown_to);
+                }
+                false => {
+                    larger(opened.err().expect("refused"));
+                    settle().await;
+                    assert_eq!(session.used.load(Ordering::Acquire), 0);
+                }
+            }
+        }
     }
 
     #[tokio::test]

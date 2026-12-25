@@ -45,6 +45,11 @@ pub struct Fake {
     kept: Mutex<HashMap<String, Kept>>,
     /// Whether its init knows `Open`, as one from before it does not.
     opens: bool,
+    /// The size a file read is grown to just before it is read, as a
+    /// program in the machine might write it between a stat and a read.
+    grows: Option<u64>,
+    /// The most bytes one read has given.
+    largest_read: AtomicU64,
 }
 
 /// A command started with keep and a name: what it wrote while nobody had
@@ -123,7 +128,22 @@ impl Fake {
             made: AtomicU64::new(0),
             kept: Mutex::new(HashMap::new()),
             opens: true,
+            grows: None,
+            largest_read: AtomicU64::new(0),
         }
+    }
+
+    /// The fake with every file grown to `size` just before it is read.
+    #[cfg(test)]
+    pub fn growing_to(mut self, size: u64) -> Self {
+        self.grows = Some(size);
+        self
+    }
+
+    /// The most bytes one read has given.
+    #[cfg(test)]
+    pub fn largest_read(&self) -> u64 {
+        self.largest_read.load(Ordering::Acquire)
     }
 
     /// The fake as an init of a build before `Open`.
@@ -600,6 +620,15 @@ impl Fake {
             _ => return Err(FileFailed::NotRegular(path)),
         }
         let failed = |error| failure(&path, error);
+        if let Some(size) = self.grows {
+            let grown = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&place)
+                .map_err(failed)?;
+            if grown.metadata().map_err(failed)?.len() < size {
+                grown.set_len(size).map_err(failed)?;
+            }
+        }
         let mut file = tokio::fs::File::open(&place).await.map_err(failed)?;
         let start = offset.unwrap_or(0);
         file.seek(std::io::SeekFrom::Start(start))
@@ -611,6 +640,10 @@ impl Fake {
             .read_to_end(&mut bytes)
             .await
             .map_err(failed)?;
+        self.largest_read.fetch_max(
+            u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+            Ordering::AcqRel,
+        );
         Ok(Contents {
             entry,
             bytes: bytes.into(),
