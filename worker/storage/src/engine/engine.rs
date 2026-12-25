@@ -856,10 +856,7 @@ impl Engine {
         // the disk goes on in the layer the freeze made, which holds every
         // write since, told frozen again as the record would have it.
         let followed = match (&record.open, &record.chain.live) {
-            (open, Some(live))
-                if open.as_ref().is_none_or(|on| *on == self.shared.pools.node)
-                    && record.left.is_none() =>
-            {
+            (Some(on), Some(live)) if *on == self.shared.pools.node && record.left.is_none() => {
                 let followed = self.made_by_freezes_here(live, &chain)?;
                 // Only of a layer this worker wrote last: one another worker
                 // took over and wrote since is followed by nothing of this
@@ -3253,10 +3250,7 @@ impl Engine {
             // A layer a freeze here made of it, which the cluster did not hear
             // of, holds writes: the disk is opened and let go as it is below.
             if let Some(live) = &record.chain.live
-                && (record
-                    .open
-                    .as_ref()
-                    .is_some_and(|on| *on != self.shared.pools.node)
+                && (record.open.as_ref() != Some(&self.shared.pools.node)
                     || self.made_by_freezes_here(live, &record.chain)?.is_empty())
                 && self.froze_here(live, &segments)?
             {
@@ -3322,18 +3316,7 @@ impl Engine {
                 .iter()
                 .chain(&record.chain.live)
                 .any(|layer| LayerStore::exists(&self.shared.layers_root, layer.as_str()));
-            // Open nowhere, as an unplug or a removal leaves it, while this
-            // worker's disk has the live layer it was writing: what that holds
-            // goes to the pool before the volume is let go.
-            let writer_here = !open_here
-                && left_here
-                && record.open.is_none()
-                && record.left.is_none()
-                && self.wrote_live_here(&record.chain, &segments)?;
-            if writer_here {
-                tracing::warn!(%volume, "a volume open nowhere whose live layer this worker was writing is opened again to be let go: what this worker holds of it goes to the pool first");
-            }
-            if !(open_here || writer_here) || !left_here {
+            if !open_here || !left_here {
                 if left_here {
                     tracing::info!(%volume, open = ?record.open, "a volume that is not open here is let go without opening it again");
                 }
