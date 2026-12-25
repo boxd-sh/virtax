@@ -4776,15 +4776,18 @@ pub fn follows(followers: &Followers, next: &Layer, frozen: &LayerName) -> std::
 }
 
 /// The link a `follows` file at `path` records: the layer followed, and the
-/// one that follows it. None when it is not there, or torn or empty; a
-/// failure to read it otherwise is said as such.
+/// one that follows it. None when it is not there, or torn or empty (bytes
+/// that are not text among them: a write cut inside a name); a failure to
+/// read it otherwise is said as such.
 fn link_at(path: &Path) -> std::io::Result<Option<(LayerName, LayerName)>> {
     let record = match fs::read_to_string(path) {
         Ok(record) => record,
         Err(error)
             if matches!(
                 error.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                std::io::ErrorKind::NotFound
+                    | std::io::ErrorKind::NotADirectory
+                    | std::io::ErrorKind::InvalidData
             ) =>
         {
             return Ok(None);

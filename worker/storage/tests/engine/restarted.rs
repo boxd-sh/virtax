@@ -852,6 +852,35 @@ fn an_open_that_cannot_read_a_link_fails_and_the_next_goes_on_in_its_layer() {
     let _ = again.stop();
 }
 
+/// A `follows` whose bytes are not text (a write cut inside a name, or a
+/// power loss's leavings) is a torn link: no link, and the storage server
+/// starts and opens the disk with every flushed write.
+#[test]
+fn a_link_that_is_not_text_is_no_link_and_the_start_goes_on() {
+    let place = Place::small();
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let first = place.worker("worker-0");
+    let disk = first.warm(&VolumeName::from("v")).expect("warm");
+    let mut model = Model::new(SIZE);
+    scribble(&mut model, &disk, 63, 50);
+    disk.flush().expect("a flush");
+    drop(disk);
+    let _ = first.stop();
+    drop(first);
+    let torn = place.dir.path().join("worker-0").join("layers").join("v-7");
+    std::fs::create_dir_all(&torn).expect("a dir");
+    std::fs::write(torn.join("follows"), [0xff, 0xfe, 0x0a, 0x80, 0x0a]).expect("torn bytes");
+    let again = started(&place).expect("the storage server starts");
+    let disk = again
+        .warm(&VolumeName::from("v"))
+        .expect("the disk is had again");
+    model.check(&disk);
+    drop(disk);
+    let _ = again.stop();
+}
+
 /// Two layers on the worker's disk say they follow the record's live layer
 /// (a refused freeze's dir left behind, and a missed freeze's): which a
 /// freeze made is not known, so the disk is refused in words naming both,
