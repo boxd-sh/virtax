@@ -486,6 +486,7 @@ impl Service for Api {
         }
         stops_by_a_signal(&state, request.start.as_ref())?;
         own_disks(&state, request.start.as_ref(), &kinds)?;
+        point_secrets(&state, request.start.as_ref())?;
         if let Some(start::From::Efi(efi)) =
             request.start.as_ref().and_then(|start| start.from.as_ref())
             && efi.architecture.is_some_and(|architecture| {
@@ -943,3 +944,24 @@ fn own_disks(
 
 #[cfg(test)]
 mod own_disks_tests;
+
+/// A machine to be made from a point whose environment names a secret or a
+/// store that is gone, refused as the request comes in, as one that names
+/// it itself is ([`virtax_cluster::apply::point_secrets_refused`]): below
+/// the rules that judge it at the change too, apply makes such a machine as
+/// every build before did, so the refusal is this node's own.
+fn point_secrets(
+    state: &virtax_cluster::state::State,
+    start: Option<&virtax_machine::proto::Start>,
+) -> Result<(), Status> {
+    let Some(start::From::Point(from)) = start.and_then(|start| start.from.as_ref()) else {
+        return Ok(());
+    };
+    match virtax_cluster::apply::point_secrets_refused(state, &from.point) {
+        Some(refusal) => Err(crate::failure::of_refusal(refusal)),
+        None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod point_secrets_tests;
