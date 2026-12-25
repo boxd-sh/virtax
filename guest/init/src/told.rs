@@ -8,14 +8,18 @@
 //! beside the files: it goes wherever they go (a move, init's own
 //! replacement, a stop and a start of a machine whose root is kept), so a
 //! file written by an earlier boot that this boot is not told of is removed
-//! at its first telling. A file is known by its inode, the time it was
-//! last written and its size as init left it: a program that replaced it or
-//! wrote into it has made it its own, and it is left.
+//! at its first telling. A file is known by its inode, the time it was last
+//! written, its size and a digest of its bytes as init left it: a program
+//! that replaced it or wrote into it has made it its own, and it is left.
+//!
+//! A telling syncs each file system it wrote on once, before its renames,
+//! and each directory it touched once, at its end, before init answers:
+//! what it answered is what a stop that comes at once leaves.
 //!
 //! A program that holds a removed or replaced file open reads what it opened
 //! until it closes it: nothing takes an open file away.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read as _};
 use std::os::fd::OwnedFd;
 use std::path::Path;
@@ -24,6 +28,7 @@ use nix::errno::Errno;
 use nix::fcntl::{AtFlags, OFlag};
 use nix::sys::stat::{FileStat, Mode, SFlag};
 use prost::Message;
+use sha2::{Digest, Sha256};
 use virtax_init_proto::init::File;
 
 /// Init's own record of the files it wrote, on the machine's root.
@@ -42,6 +47,8 @@ pub struct Wrote {
     pub written_nanos: i64,
     #[prost(uint64, tag = "5")]
     pub size: u64,
+    #[prost(bytes = "vec", tag = "6")]
+    pub digest: Vec<u8>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -50,78 +57,222 @@ struct Record {
     wrote: Vec<Wrote>,
 }
 
+fn digest(bytes: &[u8]) -> Vec<u8> {
+    Sha256::digest(bytes).to_vec()
+}
+
+fn regular(stat: &FileStat) -> bool {
+    SFlag::from_bits_truncate(stat.st_mode & SFlag::S_IFMT.bits()) == SFlag::S_IFREG
+}
+
 impl Wrote {
-    pub fn of(path: &str, stat: &FileStat) -> Self {
+    pub fn of(path: &str, stat: &FileStat, bytes: &[u8]) -> Self {
         Self {
             path: named(path),
             inode: stat.st_ino,
             written: stat.st_mtime,
             written_nanos: stat.st_mtime_nsec,
             size: u64::try_from(stat.st_size).unwrap_or(0),
+            digest: digest(bytes),
         }
     }
 
-    fn is(&self, stat: &FileStat) -> bool {
-        SFlag::from_bits_truncate(stat.st_mode & SFlag::S_IFMT.bits()) == SFlag::S_IFREG
-            && *self == Self::of(&self.path, stat)
+    /// Whether the file found, holding `bytes`, is this one as init left it.
+    fn is(&self, stat: &FileStat, bytes: Option<&[u8]>) -> bool {
+        regular(stat) && bytes.is_some_and(|bytes| *self == Self::of(&self.path, stat, bytes))
     }
 }
 
-/// A file's path as it is compared: from the root, with no empty parts.
-fn named(path: &str) -> String {
-    let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+/// A file's path as it is compared: from the root, `.` and `..` resolved as
+/// the way to it resolves them, with no empty parts.
+pub fn named(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
     format!("/{}", parts.join("/"))
 }
 
+/// The directories a telling touched, each by its device and inode: listed
+/// once and synced once, at the telling's end.
+#[derive(Default)]
+struct Touched(BTreeMap<(u64, u64), Dir>);
+
+/// A directory a telling touched, and the names it touched there.
+struct Dir {
+    opened: OwnedFd,
+    names: BTreeSet<Vec<u8>>,
+}
+
+impl Touched {
+    fn add(&mut self, directory: OwnedFd, name: &[u8]) -> io::Result<()> {
+        let seen = nix::sys::stat::fstat(&directory)?;
+        self.0
+            .entry((seen.st_dev, seen.st_ino))
+            .or_insert_with(|| Dir {
+                opened: directory,
+                names: BTreeSet::new(),
+            })
+            .names
+            .insert(name.to_vec());
+        Ok(())
+    }
+
+    /// Clears the staged copies of every name touched, each directory listed
+    /// once, then makes what the telling did there last.
+    fn settle(self) -> io::Result<()> {
+        for Dir { opened, names } in self.0.into_values() {
+            clear_staged(&opened, &names)?;
+            synced(&opened)?;
+        }
+        Ok(())
+    }
+}
+
 /// Tells the machine under `root` its files: `told`, the whole of them.
-/// `earlier` is what init was told before in this boot, for a record that is
-/// not there yet (an init from before records were kept); a file it names is
-/// removed only while it holds exactly what init was told of it.
+/// `earlier` is what init was told at the last telling of this boot: a file
+/// it names that the record does not (none is kept yet), and that is not
+/// told now, is removed only while it holds exactly what init was told of it.
+///
+/// Every file is first written whole under its staged name, the record with
+/// them, and each file system synced once; only then is each renamed into
+/// place, the record first. The record holds what is written now and every
+/// file of the record before that is still as init left it (one to go, or
+/// one about to be written over), so a telling cut anywhere leaves all of
+/// them known to the next, and a file is only ever seen whole.
 pub fn tell(root: &Path, told: &[File], earlier: &[File]) -> io::Result<()> {
-    let recorded = match read(root) {
+    let top = top(root)?;
+    let (record_parent, record_name) = split(RECORD);
+    let record_directory = crate::way::directory(&top, record_parent)?;
+    let record_at = nix::sys::stat::fstat(&record_directory)?;
+    let recorded = match read(&record_directory, record_name) {
         Ok(recorded) => recorded,
         Err(error) => {
             tracing::warn!(%error, "init's record of the files it wrote cannot be read; it is begun again");
-            Some(Vec::new())
+            None
+        }
+    };
+    // The record is init's own, however a told path spells its way to it.
+    let refuse = |directory: &OwnedFd, name: &[u8]| {
+        let at = nix::sys::stat::fstat(directory)?;
+        match (at.st_dev, at.st_ino) == (record_at.st_dev, record_at.st_ino) && name == record_name
+        {
+            true => Err(io::Error::other(format!(
+                "{RECORD} is init's own and is not written as a machine's file"
+            ))),
+            false => Ok(()),
         }
     };
     let told_paths: BTreeSet<String> = told.iter().map(|file| named(&file.path)).collect();
-    if told_paths.contains(RECORD) {
-        return Err(io::Error::other(format!(
-            "{RECORD} is init's own and is not written as a machine's file"
-        )));
+    // A path told twice holds the last told of it, as one written after the
+    // other would.
+    let last: BTreeMap<String, &File> = told.iter().map(|file| (named(&file.path), file)).collect();
+    let mut staged = Vec::with_capacity(last.len());
+    for file in last.into_values() {
+        staged.push(crate::machine::stage_file(
+            root,
+            file,
+            refuse,
+            crate::machine::Durable::Later,
+        )?);
     }
-    let mut wrote = Vec::with_capacity(told.len());
-    for file in told {
-        wrote.push(crate::machine::write_file(root, file)?);
-    }
-    match recorded {
-        Some(recorded) => {
-            let leaving: Vec<Wrote> = recorded
-                .into_iter()
-                .filter(|wrote| !told_paths.contains(&wrote.path))
-                .collect();
-            // Recorded first with what is still to go, so that a telling cut
-            // short leaves them known to the next.
-            let mut known = wrote.clone();
-            known.extend(leaving.iter().cloned());
-            write(root, &known)?;
-            for gone in &leaving {
-                remove(root, &gone.path, |found, _| gone.is(found))?;
-            }
-        }
-        None => {
-            for gone in earlier
-                .iter()
-                .filter(|file| !told_paths.contains(&named(&file.path)))
-            {
-                remove(root, &named(&gone.path), |_, read| {
-                    read == Some(gone.bytes.as_slice())
-                })?;
-            }
+    let recorded = recorded.unwrap_or_default();
+    let mut kept: Vec<Wrote> = staged.iter().map(|staged| staged.wrote.clone()).collect();
+    for old in &recorded {
+        if still(&top, old)? {
+            kept.push(old.clone());
         }
     }
-    write(root, &wrote)
+    let record = crate::machine::stage_file(
+        root,
+        &File {
+            path: RECORD.to_owned(),
+            bytes: Record { wrote: kept }.encode_to_vec(),
+            mode: Some(0o600),
+            user: None,
+        },
+        |_, _| Ok(()),
+        crate::machine::Durable::Later,
+    )?;
+    let mut systems = BTreeSet::new();
+    for directory in staged
+        .iter()
+        .map(|staged| &staged.directory)
+        .chain([&record.directory])
+    {
+        if systems.insert(nix::sys::stat::fstat(directory)?.st_dev) {
+            whole_on(directory)?;
+        }
+    }
+    let mut touched = Touched::default();
+    let (directory, name) = record.place()?;
+    touched.add(directory, &name)?;
+    for staged in staged {
+        let (directory, name) = staged.place()?;
+        touched.add(directory, &name)?;
+    }
+    let recorded_paths: BTreeSet<&str> = recorded.iter().map(|wrote| wrote.path.as_str()).collect();
+    for gone in recorded
+        .iter()
+        .filter(|wrote| !told_paths.contains(&wrote.path))
+    {
+        remove(
+            &top,
+            &gone.path,
+            |found, bytes| gone.is(found, bytes),
+            &mut touched,
+        )?;
+    }
+    for gone in earlier.iter().filter(|file| {
+        let path = named(&file.path);
+        !told_paths.contains(&path) && !recorded_paths.contains(path.as_str())
+    }) {
+        remove(
+            &top,
+            &named(&gone.path),
+            |found, bytes| regular(found) && bytes == Some(gone.bytes.as_slice()),
+            &mut touched,
+        )?;
+    }
+    touched.settle()
+}
+
+/// Whether the file a record names is still as init left it.
+fn still(top: &OwnedFd, wrote: &Wrote) -> io::Result<bool> {
+    let (parent, name) = split(&wrote.path);
+    let directory = match crate::way::existing(top, parent) {
+        Ok(directory) => directory,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let found = match nix::sys::stat::fstatat(&directory, name, AtFlags::AT_SYMLINK_NOFOLLOW) {
+        Ok(found) => found,
+        Err(Errno::ENOENT) => return Ok(false),
+        Err(errno) => return Err(errno.into()),
+    };
+    let bytes = match regular(&found) {
+        true => read_at(&directory, name).ok(),
+        false => None,
+    };
+    Ok(wrote.is(&found, bytes.as_deref()))
+}
+
+/// Makes all that is written on `directory`'s file system whole there: one
+/// sync, for all a telling staged on it.
+fn whole_on(directory: &OwnedFd) -> io::Result<()> {
+    let opened = nix::fcntl::openat(
+        directory,
+        ".",
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )?;
+    Ok(nix::unistd::syncfs(&opened)?)
 }
 
 fn top(root: &Path) -> io::Result<OwnedFd> {
@@ -141,44 +292,44 @@ fn split(path: &str) -> (&[u8], &[u8]) {
     }
 }
 
-/// Removes the file at `path` while `ours` says it is the one init wrote
-/// (from its status, and from its bytes when they were asked for); nothing
-/// when it is gone already, or is another's now.
+/// Removes the file at `path` while `ours` says it is the one init wrote,
+/// from its status and its bytes; nothing when it is gone already, or is
+/// another's now. Its directory is touched either way, so that the staged
+/// copies a stop left beside it go with it.
 fn remove(
-    root: &Path,
+    top: &OwnedFd,
     path: &str,
     ours: impl Fn(&FileStat, Option<&[u8]>) -> bool,
+    touched: &mut Touched,
 ) -> io::Result<()> {
     let (parent, name) = split(path);
-    let directory = match crate::way::existing(&top(root)?, parent) {
+    let directory = match crate::way::existing(top, parent) {
         Ok(directory) => directory,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
-    // A staged copy a stop left beside it (its rename never kept) goes with
-    // it, whether or not the file itself is there.
-    clear_staged(&directory, name)?;
     let found = match nix::sys::stat::fstatat(&directory, name, AtFlags::AT_SYMLINK_NOFOLLOW) {
-        Ok(found) => found,
-        Err(Errno::ENOENT) => return Ok(()),
+        Ok(found) => Some(found),
+        Err(Errno::ENOENT) => None,
         Err(errno) => return Err(errno.into()),
     };
-    let regular = SFlag::from_bits_truncate(found.st_mode & SFlag::S_IFMT.bits()) == SFlag::S_IFREG;
-    let bytes = match regular {
-        true => read_at(&directory, name).ok(),
-        false => None,
-    };
-    if !regular || !ours(&found, bytes.as_deref()) {
-        tracing::info!(
-            path,
-            "a file init wrote and is no longer told of is another's now: it is left"
-        );
-        return Ok(());
+    if let Some(found) = found {
+        let bytes = match regular(&found) {
+            true => read_at(&directory, name).ok(),
+            false => None,
+        };
+        match ours(&found, bytes.as_deref()) {
+            true => {
+                nix::unistd::unlinkat(&directory, name, nix::unistd::UnlinkatFlags::NoRemoveDir)?;
+                tracing::info!(path, "a file the machine is no longer told of is removed");
+            }
+            false => tracing::info!(
+                path,
+                "a file init wrote and is no longer told of is another's now: it is left"
+            ),
+        }
     }
-    nix::unistd::unlinkat(&directory, name, nix::unistd::UnlinkatFlags::NoRemoveDir)?;
-    synced(&directory)?;
-    tracing::info!(path, "a file the machine is no longer told of is removed");
-    Ok(())
+    touched.add(directory, name)
 }
 
 fn read_at(directory: &OwnedFd, name: &[u8]) -> io::Result<Vec<u8>> {
@@ -191,6 +342,18 @@ fn read_at(directory: &OwnedFd, name: &[u8]) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     opened.read_to_end(&mut bytes)?;
     Ok(bytes)
+}
+
+/// Makes what was renamed or removed in `directory` last: a stop that comes
+/// at once after leaves it as it is now.
+pub fn synced(directory: &OwnedFd) -> io::Result<()> {
+    let opened = nix::fcntl::openat(
+        directory,
+        ".",
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )?;
+    Ok(nix::unistd::fsync(&opened)?)
 }
 
 /// Whether `entry` is a name init stages `name` under: `.<name>.virtax-<n>`,
@@ -206,10 +369,11 @@ fn staged_for(entry: &[u8], name: &[u8]) -> bool {
         .is_some_and(|number| !number.is_empty() && number.iter().all(u8::is_ascii_digit))
 }
 
-/// Removes every staged copy of `name` in `directory`, by init's own pattern
-/// (a copy a stop left when its rename was never kept, holding what was
-/// written): only regular files, nothing else of that name.
-pub fn clear_staged(directory: &OwnedFd, name: &[u8]) -> io::Result<()> {
+/// Removes every staged copy of each of `names` in `directory`, by init's
+/// own pattern (a copy a stop left when its rename was never kept, holding
+/// what was written): only regular files, nothing else of that name. The
+/// directory is listed once.
+fn clear_staged(directory: &OwnedFd, names: &BTreeSet<Vec<u8>>) -> io::Result<()> {
     let listed = nix::fcntl::openat(
         directory,
         ".",
@@ -221,17 +385,13 @@ pub fn clear_staged(directory: &OwnedFd, name: &[u8]) -> io::Result<()> {
         .iter()
         .filter_map(Result::ok)
         .map(|entry| entry.file_name().to_bytes().to_vec())
-        .filter(|entry| staged_for(entry, name))
+        .filter(|entry| names.iter().any(|name| staged_for(entry, name)))
         .collect();
-    let mut cleared = false;
     for entry in &staged {
-        let regular =
+        let is_file =
             nix::sys::stat::fstatat(directory, entry.as_slice(), AtFlags::AT_SYMLINK_NOFOLLOW)
-                .is_ok_and(|found| {
-                    SFlag::from_bits_truncate(found.st_mode & SFlag::S_IFMT.bits())
-                        == SFlag::S_IFREG
-                });
-        if !regular {
+                .is_ok_and(|found| regular(&found));
+        if !is_file {
             continue;
         }
         match nix::unistd::unlinkat(
@@ -239,60 +399,49 @@ pub fn clear_staged(directory: &OwnedFd, name: &[u8]) -> io::Result<()> {
             entry.as_slice(),
             nix::unistd::UnlinkatFlags::NoRemoveDir,
         ) {
-            Ok(()) => cleared = true,
-            Err(Errno::ENOENT) => {}
+            Ok(()) | Err(Errno::ENOENT) => {}
             Err(errno) => return Err(errno.into()),
         }
-    }
-    if cleared {
-        synced(directory)?;
     }
     Ok(())
 }
 
-/// Makes what was renamed or removed in `directory` last: a stop that comes
-/// at once after leaves it as it is now.
-pub fn synced(directory: &OwnedFd) -> io::Result<()> {
-    let opened = nix::fcntl::openat(
+/// Whether only init (root, in a machine) can change what `stat` is of: it
+/// is init's own user's, and neither its group nor anyone else may write it.
+fn inits_alone(stat: &FileStat) -> bool {
+    stat.st_uid == nix::unistd::geteuid().as_raw() && stat.st_mode & 0o022 == 0
+}
+
+/// Init's record, or none when it has never written one here, or when its
+/// directory or the record itself is not init's alone: then it is begun
+/// again, for nobody else's record is read.
+fn read(directory: &OwnedFd, name: &[u8]) -> io::Result<Option<Vec<Wrote>>> {
+    let opened = match nix::fcntl::openat(
         directory,
-        ".",
-        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+        name,
+        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
         Mode::empty(),
-    )?;
-    Ok(nix::unistd::fsync(&opened)?)
-}
-
-/// Init's record, or none when it has never written one here.
-fn read(root: &Path) -> io::Result<Option<Vec<Wrote>>> {
-    let (parent, name) = split(RECORD);
-    let directory = match crate::way::existing(&top(root)?, parent) {
-        Ok(directory) => directory,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
+    ) {
+        Ok(opened) => opened,
+        Err(Errno::ENOENT) => return Ok(None),
+        Err(errno) => return Err(errno.into()),
     };
-    match read_at(&directory, name) {
-        Ok(bytes) => Record::decode(bytes.as_slice())
-            .map(|record| Some(record.wrote))
-            .map_err(io::Error::other),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
+    let seen = nix::sys::stat::fstat(&opened)?;
+    if !inits_alone(&nix::sys::stat::fstat(directory)?)
+        || !regular(&seen)
+        || !inits_alone(&seen)
+        || seen.st_mode & 0o077 != 0
+    {
+        tracing::warn!(
+            "init's record of the files it wrote is not init's alone; it is begun again"
+        );
+        return Ok(None);
     }
-}
-
-fn write(root: &Path, wrote: &[Wrote]) -> io::Result<()> {
-    let record = Record {
-        wrote: wrote.to_vec(),
-    };
-    crate::machine::write_file(
-        root,
-        &File {
-            path: RECORD.to_owned(),
-            bytes: record.encode_to_vec(),
-            mode: Some(0o600),
-            user: None,
-        },
-    )
-    .map(|_| ())
+    let mut bytes = Vec::new();
+    std::fs::File::from(opened).read_to_end(&mut bytes)?;
+    Record::decode(bytes.as_slice())
+        .map(|record| Some(record.wrote))
+        .map_err(io::Error::other)
 }
 
 #[cfg(test)]

@@ -126,13 +126,107 @@ fn removing_a_file_makes_nothing_on_the_way() {
     assert!(!at(root.path(), "/opt").exists());
 }
 
-/// Init's record is its own: it is never written as a machine's file.
+/// A path told twice holds the last told of it.
 #[test]
-fn the_record_is_not_a_machines_file() {
+fn a_path_told_twice_holds_the_last() {
     let root = tempfile::tempdir().unwrap();
-    let refused =
-        tell(root.path(), &[file("/var/lib//virtax/written", b"x")], &[]).expect_err("refused");
-    assert!(refused.to_string().contains(RECORD), "{refused}");
+    tell(
+        root.path(),
+        &[file("/etc/k1", b"first"), file("/etc/./k1", b"last")],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(std::fs::read(at(root.path(), "/etc/k1")).unwrap(), b"last");
+    assert_eq!(names(&at(root.path(), "/etc")), ["k1"]);
+}
+
+/// Init's record is its own: it is never written as a machine's file,
+/// however a path spells its way to it, and the record stays as it was.
+#[test]
+fn the_record_is_not_a_machines_file_by_any_spelling() {
+    let root = tempfile::tempdir().unwrap();
+    tell(root.path(), &[file("/etc/k1", b"VAL_1")], &[]).unwrap();
+    let record = std::fs::read(at(root.path(), RECORD)).unwrap();
+    for spelled in [
+        "/var/lib//virtax/written",
+        "/var/lib/./virtax/written",
+        "/var/lib/x/../virtax/written",
+        "/var/../var/lib/virtax/./written",
+    ] {
+        let refused = tell(root.path(), &[file(spelled, b"x")], &[]).expect_err("refused");
+        assert!(refused.to_string().contains(RECORD), "{spelled}: {refused}");
+        assert_eq!(
+            std::fs::read(at(root.path(), RECORD)).unwrap(),
+            record,
+            "{spelled}: the record is as it was"
+        );
+    }
+}
+
+/// A file rewritten in place with the same size and left with init's own
+/// write time (as one rewritten within a tick of the clock is) is another's
+/// all the same: its bytes are not init's, and it is left.
+#[test]
+fn a_file_rewritten_in_place_with_init_s_size_and_time_is_left() {
+    let root = tempfile::tempdir().unwrap();
+    tell(root.path(), &[file("/etc/k1", b"VAL_1")], &[]).unwrap();
+    let path = at(root.path(), "/etc/k1");
+    let written = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o600);
+    std::fs::set_permissions(&path, permissions).unwrap();
+    std::fs::write(&path, b"MINE1").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(written)
+        .unwrap();
+    tell(root.path(), &[], &[]).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"MINE1");
+}
+
+/// A record whose directory, or which itself, another may change is not
+/// read: the telling begins it again, and removes nothing by it.
+#[test]
+fn a_record_that_is_not_init_s_alone_is_not_read() {
+    use std::os::unix::fs::PermissionsExt;
+    for loosen in ["/var/lib/virtax", RECORD] {
+        let root = tempfile::tempdir().unwrap();
+        tell(root.path(), &[file("/etc/k1", b"VAL_1")], &[]).unwrap();
+        let loose = at(root.path(), loosen);
+        let mut permissions = std::fs::metadata(&loose).unwrap().permissions();
+        permissions.set_mode(permissions.mode() | 0o022);
+        std::fs::set_permissions(&loose, permissions).unwrap();
+        tell(root.path(), &[], &[]).unwrap();
+        assert!(
+            at(root.path(), "/etc/k1").exists(),
+            "{loosen} writable by others: its record is not read"
+        );
+    }
+}
+
+/// A telling cut short before it recorded a file it wrote (a move, init's
+/// replacement): the next telling that no longer tells it removes it while
+/// it holds what init was told, as with no record.
+#[test]
+fn a_file_a_cut_telling_never_recorded_is_removed_by_the_next() {
+    let root = tempfile::tempdir().unwrap();
+    tell(root.path(), &[file("/etc/kept", b"K")], &[]).unwrap();
+    std::fs::write(at(root.path(), "/etc/unrecorded"), b"VAL_1").unwrap();
+    std::fs::write(at(root.path(), "/etc/changed"), b"a program's").unwrap();
+    let earlier = [
+        file("/etc/kept", b"K"),
+        file("/etc/unrecorded", b"VAL_1"),
+        file("/etc/changed", b"VAL_1"),
+    ];
+    tell(root.path(), &[file("/etc/kept", b"K")], &earlier).unwrap();
+    assert!(!at(root.path(), "/etc/unrecorded").exists());
+    assert_eq!(
+        std::fs::read(at(root.path(), "/etc/changed")).unwrap(),
+        b"a program's"
+    );
+    assert_eq!(std::fs::read(at(root.path(), "/etc/kept")).unwrap(), b"K");
 }
 
 /// A program that holds a removed file open reads what it opened until it
@@ -211,8 +305,8 @@ fn a_file_let_go_takes_its_staged_copies_with_it_and_another_path_keeps_its_own(
     assert_eq!(names(&etc), [".theirs.virtax-1"]);
 }
 
-/// The rename that puts a file in place is kept: a file system shut down at
-/// once after it is written, as a forced stop does, with nothing of its
+/// What a telling put in place is kept: a file system shut down at once
+/// after it is answered, as a forced stop does, with nothing of its
 /// journal flushed, has the file under its own name when it is mounted
 /// again, and no staged copy.
 #[test]
@@ -249,9 +343,7 @@ fn as_root_a_file_told_is_there_under_its_name_after_a_stop_at_once() {
         .to_owned();
     let mount = || run(Command::new("mount").arg(&device).arg(&mounted));
     mount();
-    // The file alone, as the last of a telling is: nothing synced after it
-    // carries its rename along.
-    crate::machine::write_file(&mounted, &file("/etc/k1_disk", b"VAL_1")).unwrap();
+    tell(&mounted, &[file("/etc/k1_disk", b"VAL_1")], &[]).unwrap();
     // A shutdown with no flush of the journal: what was not made to last is lost.
     run(Command::new("xfs_io")
         .args(["-x", "-c", "shutdown"])
@@ -259,11 +351,17 @@ fn as_root_a_file_told_is_there_under_its_name_after_a_stop_at_once() {
     run(Command::new("umount").arg(&mounted));
     mount();
     let etc = names(&mounted.join("etc"));
+    let record = names(&mounted.join("var/lib/virtax"));
     run(Command::new("umount").arg(&mounted));
     run(Command::new("losetup").arg("--detach").arg(&device));
     assert_eq!(
         etc,
         ["k1_disk"],
         "the file is there under its own name, nothing staged"
+    );
+    assert_eq!(
+        record,
+        ["written"],
+        "init's record is kept under its own name too"
     );
 }

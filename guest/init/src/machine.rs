@@ -661,22 +661,90 @@ fn adopt(fd: i32) -> Option<OwnedFd> {
 /// there under a staged name, given its owner and mode, written whole and
 /// only then renamed to its own name, all by that directory's descriptor,
 /// and the rename made to last: what init wrote, as it left it.
+#[cfg(test)]
 pub(crate) fn write_file(
     root: &Path,
     file: &virtax_init_proto::init::File,
 ) -> io::Result<crate::told::Wrote> {
-    write_file_whole(root, file).map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            format!("the file {} is not written: {error}", file.path),
-        )
-    })
+    let staged = stage_file(root, file, |_, _| Ok(()), Durable::Now)?;
+    let wrote = staged.wrote.clone();
+    let (directory, _) = staged.place().map_err(|error| not_written(file, &error))?;
+    crate::told::synced(&directory).map_err(|error| not_written(file, &error))?;
+    Ok(wrote)
 }
 
-fn write_file_whole(
+/// Whether a staged file's bytes are synced as it is written, or later,
+/// with all of a telling's, by a sync of its file system.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Durable {
+    Now,
+    Later,
+}
+
+/// A file init has written whole under its staged name, beside where it
+/// goes: put in place by [`Staged::place`], or taken away when dropped
+/// unplaced.
+pub(crate) struct Staged {
+    pub wrote: crate::told::Wrote,
+    pub directory: OwnedFd,
+    pub name: Vec<u8>,
+    staged: Vec<u8>,
+    placed: bool,
+}
+
+impl Staged {
+    /// Renames the file into place: what is at its name from now on. The
+    /// rename is made to last only once its directory is synced.
+    pub fn place(mut self) -> io::Result<(OwnedFd, Vec<u8>)> {
+        nix::fcntl::renameat(
+            &self.directory,
+            self.staged.as_slice(),
+            &self.directory,
+            self.name.as_slice(),
+        )?;
+        self.placed = true;
+        let directory = self.directory.try_clone()?;
+        Ok((directory, std::mem::take(&mut self.name)))
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if !self.placed {
+            let _ = nix::unistd::unlinkat(
+                &self.directory,
+                self.staged.as_slice(),
+                nix::unistd::UnlinkatFlags::NoRemoveDir,
+            );
+        }
+    }
+}
+
+fn not_written(file: &virtax_init_proto::init::File, error: &io::Error) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        format!("the file {} is not written: {error}", file.path),
+    )
+}
+
+/// Writes `file` whole under a staged name beside its path, its owner and
+/// mode given, nothing at its own name yet. `refuse` sees the directory and
+/// the name before anything is written there, and may refuse them.
+pub(crate) fn stage_file(
     root: &Path,
     file: &virtax_init_proto::init::File,
-) -> io::Result<crate::told::Wrote> {
+    refuse: impl Fn(&OwnedFd, &[u8]) -> io::Result<()>,
+    durable: Durable,
+) -> io::Result<Staged> {
+    stage_file_whole(root, file, refuse, durable).map_err(|error| not_written(file, &error))
+}
+
+fn stage_file_whole(
+    root: &Path,
+    file: &virtax_init_proto::init::File,
+    refuse: impl Fn(&OwnedFd, &[u8]) -> io::Result<()>,
+    durable: Durable,
+) -> io::Result<Staged> {
     use std::io::Write;
 
     let path = file.path.trim_start_matches('/').as_bytes();
@@ -704,48 +772,43 @@ fn write_file_whole(
         nix::sys::stat::Mode::empty(),
     )?;
     let directory = crate::way::directory(&top, parent)?;
+    refuse(&directory, name)?;
     let mode = file.mode.unwrap_or(0o644);
     let mut staged = b".".to_vec();
     staged.extend_from_slice(name);
     staged.extend_from_slice(format!(".virtax-{}", std::process::id()).as_bytes());
-    let gone = || {
-        let _ = nix::unistd::unlinkat(
-            &directory,
-            staged.as_slice(),
-            nix::unistd::UnlinkatFlags::NoRemoveDir,
-        );
+    let _ = nix::unistd::unlinkat(
+        &directory,
+        staged.as_slice(),
+        nix::unistd::UnlinkatFlags::NoRemoveDir,
+    );
+    let mut made = Staged {
+        wrote: crate::told::Wrote::default(),
+        directory,
+        name: name.to_vec(),
+        staged,
+        placed: false,
     };
-    // Every staged copy of this file goes first, this init's and any an
-    // earlier one left when a stop came before its rename was kept.
-    crate::told::clear_staged(&directory, name)?;
-    let written = (|| {
-        let mut handle = std::fs::File::from(nix::fcntl::openat(
-            &directory,
-            staged.as_slice(),
-            nix::fcntl::OFlag::O_WRONLY
-                | nix::fcntl::OFlag::O_CREAT
-                | nix::fcntl::OFlag::O_EXCL
-                | nix::fcntl::OFlag::O_NOFOLLOW
-                | nix::fcntl::OFlag::O_CLOEXEC,
-            nix::sys::stat::Mode::from_bits_truncate(0o600),
-        )?);
-        if let Some(owner) = &owner {
-            std::os::unix::fs::fchown(&handle, Some(owner.identity.uid), Some(owner.identity.gid))?;
-        }
-        handle.set_permissions(std::fs::Permissions::from_mode(mode))?;
-        handle.write_all(&file.bytes)?;
-        handle.sync_all()?;
-        let left = nix::sys::stat::fstat(&handle)?;
-        nix::fcntl::renameat(&directory, staged.as_slice(), &directory, name)?;
-        // Without this a stop that comes soon after can leave the file only
-        // under its staged name, its rename never kept.
-        crate::told::synced(&directory)?;
-        Ok(crate::told::Wrote::of(&file.path, &left))
-    })();
-    if written.is_err() {
-        gone();
+    let mut handle = std::fs::File::from(nix::fcntl::openat(
+        &made.directory,
+        made.staged.as_slice(),
+        nix::fcntl::OFlag::O_WRONLY
+            | nix::fcntl::OFlag::O_CREAT
+            | nix::fcntl::OFlag::O_EXCL
+            | nix::fcntl::OFlag::O_NOFOLLOW
+            | nix::fcntl::OFlag::O_CLOEXEC,
+        nix::sys::stat::Mode::from_bits_truncate(0o600),
+    )?);
+    if let Some(owner) = &owner {
+        std::os::unix::fs::fchown(&handle, Some(owner.identity.uid), Some(owner.identity.gid))?;
     }
-    written
+    handle.set_permissions(std::fs::Permissions::from_mode(mode))?;
+    handle.write_all(&file.bytes)?;
+    if durable == Durable::Now {
+        handle.sync_all()?;
+    }
+    made.wrote = crate::told::Wrote::of(&file.path, &nix::sys::stat::fstat(&handle)?, &file.bytes);
+    Ok(made)
 }
 
 impl Machine {
