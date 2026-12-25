@@ -537,3 +537,46 @@ fn as_root_an_owner_told_anew_alone_is_applied() {
         (65534, 65534)
     );
 }
+
+/// A telling cut short leaves staged copies beside what it was told and
+/// beside the record; the next one, though it tells what is there already,
+/// clears them, and writes nothing else.
+#[test]
+fn a_telling_that_changes_nothing_still_clears_what_a_cut_one_staged() {
+    let root = tempfile::tempdir().unwrap();
+    let told = [file("/etc/k1", b"VAL_1")];
+    tell(root.path(), &told, &[]).unwrap();
+    let copies = [
+        at(root.path(), "/etc/.k1.virtax-4242"),
+        at(root.path(), "/var/lib/virtax/.written.virtax-4242"),
+    ];
+    for copy in &copies {
+        std::fs::write(copy, b"VAL_2").unwrap();
+    }
+    let k1 = status(&at(root.path(), "/etc/k1"));
+    let record = status(&at(root.path(), RECORD));
+    tell(root.path(), &told, &told).unwrap();
+    for copy in &copies {
+        assert!(!copy.exists(), "{} is cleared", copy.display());
+    }
+    assert_eq!(status(&at(root.path(), "/etc/k1")), k1, "left as it is");
+    assert_eq!(status(&at(root.path(), RECORD)), record, "not written");
+}
+
+/// A file no longer told goes though every file still told is unchanged,
+/// as when a telling was cut before its removals: the record still names
+/// it, and so the next telling removes it.
+#[test]
+fn a_file_no_longer_told_goes_though_the_rest_are_unchanged() {
+    let root = tempfile::tempdir().unwrap();
+    tell(
+        root.path(),
+        &[file("/etc/k1", b"VAL_1"), file("/etc/k2", b"VAL_2")],
+        &[],
+    )
+    .unwrap();
+    let k1 = status(&at(root.path(), "/etc/k1"));
+    tell(root.path(), &[file("/etc/k1", b"VAL_1")], &[]).unwrap();
+    assert!(!at(root.path(), "/etc/k2").exists());
+    assert_eq!(status(&at(root.path(), "/etc/k1")), k1, "left as it is");
+}
