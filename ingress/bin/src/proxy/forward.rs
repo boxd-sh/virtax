@@ -8,7 +8,6 @@ use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use http::header::{self, HeaderMap, HeaderName, HeaderValue};
-use http::request::Parts;
 use http::uri::Authority;
 use http::{Request, Response, StatusCode, Uri, Version};
 use http_body_util::combinators::BoxBody;
@@ -22,8 +21,9 @@ use tokio::net::TcpStream;
 
 use super::control::{self, Controls};
 use super::machine::{self, Preface, Unanswered, Unreachable};
+use super::standing::{Current, Holds, Standing};
 use super::wake::Wakes;
-use crate::state::{DnsName, Host, Learned, Served};
+use crate::state::{DnsName, Learned, Served};
 
 type Body = BoxBody<Bytes, hyper::Error>;
 
@@ -50,7 +50,7 @@ const HOP_BY_HOP: [HeaderName; 6] = [
 ];
 
 pub enum Upstream {
-    Machine { host: Box<Host>, wakes: Wakes },
+    Machine { standing: Standing, wakes: Wakes },
     Console(Controls),
 }
 
@@ -99,12 +99,34 @@ impl Forwarding {
     }
 
     async fn pass(&self, mut request: Request<Incoming>) -> Response<Body> {
-        let at = match &self.to {
-            Upstream::Machine { host, wakes } => match wakes.reach(&self.learned, host).await {
-                Ok(at) => at.to_string(),
-                Err(unreachable) => return unanswered(Gone::from(&unreachable)),
-            },
-            Upstream::Console(_) => CONSOLES.to_owned(),
+        let (at, held, sent) = match &self.to {
+            Upstream::Machine { standing, wakes } => {
+                let current = match standing.now() {
+                    Ok(current) => current,
+                    Err(lost) => {
+                        tracing::debug!(reason = %lost, "a request came as its connection ended");
+                        return unanswered(Gone::Nowhere);
+                    }
+                };
+                let asking = match asked(request.headers(), request.uri()) {
+                    Asked::Differ => return unanswered(Gone::TwoNames),
+                    Asked::NotAName => return unanswered(Gone::AnotherName),
+                    Asked::Name(None) => None,
+                    Asked::Name(Some(asking)) => match self.ours(&current, &asking.name) {
+                        true => Some(asking),
+                        false => return unanswered(Gone::AnotherName),
+                    },
+                };
+                match wakes.reach(&self.learned, current.host()).await {
+                    Ok(at) => (
+                        at.to_string(),
+                        Some((standing.clone(), Holds::Target(current.host().to.clone()))),
+                        Sent::Machine(asking),
+                    ),
+                    Err(unreachable) => return unanswered(Gone::from(&unreachable)),
+                }
+            }
+            Upstream::Console(_) => (CONSOLES.to_owned(), None, Sent::Console),
         };
         let upgrading = upgrading(&request);
         let downstream = match upgrading {
@@ -112,44 +134,34 @@ impl Forwarding {
             Upgrading::No => None,
         };
         let (mut parts, body) = request.into_parts();
-        let asking = match (&self.to, asked(&parts)) {
-            (Upstream::Machine { .. }, Asked::Differ) => return unanswered(Gone::TwoNames),
-            (Upstream::Machine { host, .. }, Asked::Name(Some(asking))) => {
-                match self.ours(host, &asking.name) {
-                    true => Some(asking),
-                    false => return unanswered(Gone::AnotherName),
-                }
+        let (host, forwarded_host) = match &sent {
+            Sent::Machine(Some(asking)) => (
+                HeaderValue::from_str(&asking.sent()).ok(),
+                HeaderValue::from_str(asking.name.as_str()).ok(),
+            ),
+            Sent::Machine(None) => {
+                let own = HeaderValue::from_str(self.name.as_str()).ok();
+                (own.clone(), own)
             }
-            (Upstream::Machine { .. }, Asked::NotAName) => return unanswered(Gone::AnotherName),
-            (Upstream::Machine { .. }, Asked::Name(None)) => None,
-            (Upstream::Console(_), Asked::Name(_) | Asked::NotAName | Asked::Differ) => None,
-        };
-        let host = match (&self.to, &asking) {
-            (Upstream::Machine { .. }, Some(asking)) => HeaderValue::from_str(&asking.sent()).ok(),
-            (Upstream::Machine { .. }, None) => HeaderValue::from_str(self.name.as_str()).ok(),
-            (Upstream::Console(_), _) => parts
-                .headers
-                .get(header::HOST)
-                .cloned()
-                .or_else(|| {
-                    parts
-                        .uri
-                        .authority()
-                        .and_then(|authority| HeaderValue::from_str(authority.as_str()).ok())
-                })
-                .or_else(|| HeaderValue::from_str(self.name.as_str()).ok()),
+            Sent::Console => {
+                let host = parts
+                    .headers
+                    .get(header::HOST)
+                    .cloned()
+                    .or_else(|| {
+                        parts
+                            .uri
+                            .authority()
+                            .and_then(|authority| HeaderValue::from_str(authority.as_str()).ok())
+                    })
+                    .or_else(|| HeaderValue::from_str(self.name.as_str()).ok());
+                (host.clone(), host)
+            }
         };
         strip(&mut parts.headers, upgrading);
         if let Some(host) = host {
             parts.headers.insert(header::HOST, host);
         }
-        let forwarded_host = match (&self.to, &asking) {
-            (Upstream::Machine { .. }, Some(asking)) => {
-                HeaderValue::from_str(asking.name.as_str()).ok()
-            }
-            (Upstream::Machine { .. }, None) => HeaderValue::from_str(self.name.as_str()).ok(),
-            (Upstream::Console(_), _) => parts.headers.get(header::HOST).cloned(),
-        };
         if let Some(forwarded_host) = forwarded_host {
             parts.headers.insert(X_FORWARDED_HOST, forwarded_host);
         }
@@ -179,7 +191,7 @@ impl Forwarding {
         match (downstream, response.status()) {
             (Some(downstream), StatusCode::SWITCHING_PROTOCOLS) => {
                 let upstream = hyper::upgrade::on(&mut response);
-                tokio::spawn(join(downstream, upstream));
+                tokio::spawn(join(downstream, upstream, held));
             }
             _ => strip(response.headers_mut(), Upgrading::No),
         }
@@ -189,14 +201,23 @@ impl Forwarding {
 
 impl Forwarding {
     /// Whether a request that names `asked` is for the connection's host:
-    /// its own name, or one its wildcard covers that no other host has.
-    fn ours(&self, host: &Host, asked: &DnsName) -> bool {
+    /// its own name, or one its wildcard covers that no other host has, in
+    /// the view the connection's host was last looked up in.
+    fn ours(&self, current: &Current, asked: &DnsName) -> bool {
         asked == &self.name
             || matches!(
-                self.learned.borrow().served_for(asked),
-                Some(Served::Host(serving)) if serving.id == host.id
+                current.view().served_for(asked),
+                Some(Served::Host(serving)) if serving.id == current.host().id
             )
     }
+}
+
+/// What a request's Host is made of: for a machine, the name it asked for
+/// as it was checked, or the connection's own; for the console, what the
+/// caller sent, as before.
+enum Sent {
+    Machine(Option<Asking>),
+    Console,
 }
 
 /// The name a request asks for: its Host, or its authority when it has no
@@ -231,16 +252,16 @@ impl Asking {
     }
 }
 
-fn asked(parts: &Parts) -> Asked {
-    if parts.headers.get_all(header::HOST).iter().nth(1).is_some() {
+fn asked(headers: &HeaderMap, uri: &Uri) -> Asked {
+    if headers.get_all(header::HOST).iter().nth(1).is_some() {
         return Asked::Differ;
     }
-    let host = parts.headers.get(header::HOST).map(|host| {
+    let host = headers.get(header::HOST).map(|host| {
         host.to_str()
             .ok()
             .and_then(|host| host.parse::<Authority>().ok())
     });
-    match (host, parts.uri.authority()) {
+    match (host, uri.authority()) {
         (Some(None), _) => Asked::NotAName,
         (Some(Some(host)), Some(authority)) => match (Asking::of(&host), Asking::of(authority)) {
             (Some(host), Some(authority)) if host.name == authority.name => Asked::Name(Some(host)),
@@ -260,6 +281,10 @@ pub async fn serve<S>(outside: S, forwarding: Forwarding)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let standing = match &forwarding.to {
+        Upstream::Machine { standing, .. } => Some(standing.clone()),
+        Upstream::Console(_) => None,
+    };
     let forwarding = Arc::new(forwarding);
     let service = hyper::service::service_fn(move |request| {
         let forwarding = Arc::clone(&forwarding);
@@ -279,11 +304,14 @@ where
         .http2()
         .initial_stream_window_size(STREAM_WINDOW)
         .initial_connection_window_size(CONNECTION_WINDOW);
-    if let Err(error) = server
-        .serve_connection_with_upgrades(TokioIo::new(outside), service)
-        .await
-    {
-        tracing::debug!(error = %error, "an https connection ended");
+    let serving = server.serve_connection_with_upgrades(TokioIo::new(outside), service);
+    tokio::select! {
+        served = serving => if let Err(error) = served {
+            tracing::debug!(error = %error, "an https connection ended");
+        },
+        lost = lost(standing.as_ref(), Holds::Host) => {
+            tracing::info!(reason = %lost, "ending the connection");
+        }
     }
 }
 
@@ -329,7 +357,18 @@ fn upstream(at: &str, uri: &Uri) -> Uri {
         .unwrap_or_else(|_| Uri::from_static("/"))
 }
 
-async fn join(downstream: hyper::upgrade::OnUpgrade, upstream: hyper::upgrade::OnUpgrade) {
+async fn lost(standing: Option<&Standing>, holds: Holds) -> super::standing::Lost {
+    match standing {
+        Some(standing) => standing.lost(holds).await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn join(
+    downstream: hyper::upgrade::OnUpgrade,
+    upstream: hyper::upgrade::OnUpgrade,
+    held: Option<(Standing, Holds)>,
+) {
     let (outside, machine) = match tokio::try_join!(downstream, upstream) {
         Ok(both) => both,
         Err(error) => {
@@ -339,15 +378,23 @@ async fn join(downstream: hyper::upgrade::OnUpgrade, upstream: hyper::upgrade::O
     };
     let mut outside = TokioIo::new(outside);
     let mut machine = TokioIo::new(machine);
-    if let Err(error) = tokio::io::copy_bidirectional_with_sizes(
+    let copied = tokio::io::copy_bidirectional_with_sizes(
         &mut outside,
         &mut machine,
         super::BUFFER,
         super::BUFFER,
-    )
-    .await
-    {
-        tracing::debug!(%error, "an upgraded connection broke");
+    );
+    let (standing, holds) = match held {
+        Some((standing, holds)) => (Some(standing), holds),
+        None => (None, Holds::Host),
+    };
+    tokio::select! {
+        copied = copied => if let Err(error) = copied {
+            tracing::debug!(%error, "an upgraded connection broke");
+        },
+        lost = lost(standing.as_ref(), holds) => {
+            tracing::info!(reason = %lost, "ending an upgraded connection");
+        }
     }
 }
 
