@@ -174,8 +174,13 @@ pub fn tell(root: &Path, told: &[File], earlier: &[File]) -> io::Result<()> {
     // A path told twice holds the last told of it, as one written after the
     // other would.
     let last: BTreeMap<String, &File> = told.iter().map(|file| (named(&file.path), file)).collect();
+    let recorded = recorded.unwrap_or_default();
     let mut staged = Vec::with_capacity(last.len());
     for file in last.into_values() {
+        // A file already there as told is left as it is: no write, no sync.
+        if as_told(root, &top, file, &recorded)? {
+            continue;
+        }
         staged.push(crate::machine::stage_file(
             root,
             file,
@@ -183,7 +188,21 @@ pub fn tell(root: &Path, told: &[File], earlier: &[File]) -> io::Result<()> {
             crate::machine::Durable::Later,
         )?);
     }
-    let recorded = recorded.unwrap_or_default();
+    let recorded_paths: BTreeSet<&str> = recorded.iter().map(|wrote| wrote.path.as_str()).collect();
+    let unrecorded = |file: &&File| {
+        let path = named(&file.path);
+        !told_paths.contains(&path) && !recorded_paths.contains(path.as_str())
+    };
+    // With nothing to write and nothing to go, the telling is done: the
+    // record is not written and no directory is synced.
+    if staged.is_empty()
+        && recorded
+            .iter()
+            .all(|wrote| told_paths.contains(&wrote.path))
+        && !earlier.iter().any(|file| unrecorded(&file))
+    {
+        return Ok(());
+    }
     // What is written now, the file the record held at a path told now
     // while its status says it is still there (until the rename it is, and
     // a telling cut before it must still know it), and every one to go that
@@ -221,7 +240,6 @@ pub fn tell(root: &Path, told: &[File], earlier: &[File]) -> io::Result<()> {
         let (directory, name) = staged.place()?;
         touched.add(directory, &name)?;
     }
-    let recorded_paths: BTreeSet<&str> = recorded.iter().map(|wrote| wrote.path.as_str()).collect();
     for gone in recorded
         .iter()
         .filter(|wrote| !told_paths.contains(&wrote.path))
@@ -233,10 +251,7 @@ pub fn tell(root: &Path, told: &[File], earlier: &[File]) -> io::Result<()> {
             &mut touched,
         )?;
     }
-    for gone in earlier.iter().filter(|file| {
-        let path = named(&file.path);
-        !told_paths.contains(&path) && !recorded_paths.contains(path.as_str())
-    }) {
+    for gone in earlier.iter().filter(unrecorded) {
         remove(
             &top,
             &named(&gone.path),
@@ -245,6 +260,55 @@ pub fn tell(root: &Path, told: &[File], earlier: &[File]) -> io::Result<()> {
         )?;
     }
     touched.settle()
+}
+
+/// Whether `file` is at its path already as told: the file init wrote there,
+/// as its record has it (inode, write time, size), with the mode and owner
+/// told now, and with the bytes told now. Those bytes are read and compared:
+/// a file written into in place, its size kept and its time set back, holds
+/// another's bytes whatever its status says, and is written again.
+fn as_told(root: &Path, top: &OwnedFd, file: &File, recorded: &[Wrote]) -> io::Result<bool> {
+    let path = named(&file.path);
+    let (parent, name) = split(&path);
+    let directory = match crate::way::existing(top, parent) {
+        Ok(directory) => directory,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let found = match nix::sys::stat::fstatat(&directory, name, AtFlags::AT_SYMLINK_NOFOLLOW) {
+        Ok(found) => found,
+        Err(Errno::ENOENT) => return Ok(false),
+        Err(errno) => return Err(errno.into()),
+    };
+    if !regular(&found) || u64::try_from(found.st_size).ok() != Some(file.bytes.len() as u64) {
+        return Ok(false);
+    }
+    let inits = recorded.iter().any(|wrote| {
+        wrote.path == path
+            && *wrote
+                == Wrote {
+                    digest: wrote.digest.clone(),
+                    ..Wrote::of(&path, &found, &[])
+                }
+    });
+    if !inits || found.st_mode & 0o7777 != file.mode.unwrap_or(0o644) {
+        return Ok(false);
+    }
+    // Without an owner told, a file is init's own user's, as one it makes.
+    let owner = match &file.user {
+        Some(user) => match crate::users::find(root, Some(user)) {
+            Ok(user) => (user.identity.uid, user.identity.gid),
+            Err(_) => return Ok(false),
+        },
+        None => (
+            nix::unistd::geteuid().as_raw(),
+            nix::unistd::getegid().as_raw(),
+        ),
+    };
+    if (found.st_uid, found.st_gid) != owner {
+        return Ok(false);
+    }
+    Ok(read_at(&directory, name).is_ok_and(|bytes| bytes == file.bytes))
 }
 
 /// Syncs the data of every staged file, a few at once.

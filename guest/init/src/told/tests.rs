@@ -391,3 +391,149 @@ fn as_root_a_file_told_is_there_under_its_name_after_a_stop_at_once() {
     );
     assert_eq!(held, b"VAL_1", "and it is whole");
 }
+
+fn status(path: &Path) -> (u64, std::time::SystemTime) {
+    let seen = std::fs::metadata(path).unwrap();
+    (
+        std::os::unix::fs::MetadataExt::ino(&seen),
+        seen.modified().unwrap(),
+    )
+}
+
+/// A telling that changes nothing writes nothing: every file told is there
+/// as told, none goes, so no file, no record and no directory is touched.
+#[test]
+fn a_telling_that_changes_nothing_writes_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let told = [file("/etc/k1", b"VAL_1"), file("/run/secrets/k2", b"VAL_2")];
+    tell(root.path(), &told, &[]).unwrap();
+    let paths = [
+        "/etc/k1",
+        "/run/secrets/k2",
+        RECORD,
+        "/etc",
+        "/var/lib/virtax",
+    ];
+    let before: Vec<_> = paths
+        .iter()
+        .map(|path| status(&at(root.path(), path)))
+        .collect();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    tell(root.path(), &told, &told).unwrap();
+    let after: Vec<_> = paths
+        .iter()
+        .map(|path| status(&at(root.path(), path)))
+        .collect();
+    assert_eq!(before, after, "nothing was written");
+}
+
+/// Of files told again, only the one that changed is written.
+#[test]
+fn of_files_told_again_only_the_one_that_changed_is_written() {
+    let root = tempfile::tempdir().unwrap();
+    tell(
+        root.path(),
+        &[file("/etc/k1", b"VAL_1"), file("/etc/k2", b"VAL_2")],
+        &[],
+    )
+    .unwrap();
+    let k1 = status(&at(root.path(), "/etc/k1"));
+    let k2 = status(&at(root.path(), "/etc/k2"));
+    tell(
+        root.path(),
+        &[file("/etc/k1", b"VAL_1"), file("/etc/k2", b"NEW_2")],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        status(&at(root.path(), "/etc/k1")),
+        k1,
+        "unchanged, left as it is"
+    );
+    assert_ne!(
+        status(&at(root.path(), "/etc/k2")).0,
+        k2.0,
+        "changed, written"
+    );
+    assert_eq!(std::fs::read(at(root.path(), "/etc/k2")).unwrap(), b"NEW_2");
+}
+
+/// A mode told anew is applied though the bytes are the same.
+#[test]
+fn a_mode_told_anew_alone_is_applied() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    tell(root.path(), &[file("/etc/k1", b"VAL_1")], &[]).unwrap();
+    let mut wider = file("/etc/k1", b"VAL_1");
+    wider.mode = Some(0o440);
+    tell(root.path(), &[wider], &[]).unwrap();
+    let mode = std::fs::metadata(at(root.path(), "/etc/k1"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o7777, 0o440);
+}
+
+/// A file changed behind init's back, its size kept and its time set back
+/// (so that its status is still the one init left), holds other bytes: it
+/// is written again as told. One removed behind init's back is written
+/// again too.
+#[test]
+fn a_file_changed_or_removed_behind_inits_back_is_written_again() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let told = [file("/etc/k1", b"VAL_1"), file("/etc/k2", b"VAL_2")];
+    tell(root.path(), &told, &[]).unwrap();
+    let k1 = at(root.path(), "/etc/k1");
+    let written = std::fs::metadata(&k1).unwrap().modified().unwrap();
+    std::fs::set_permissions(&k1, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(&k1, b"MINE1").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&k1)
+        .unwrap()
+        .set_modified(written)
+        .unwrap();
+    // Its mode back as init left it: a change of mode moves no write time.
+    std::fs::set_permissions(&k1, std::fs::Permissions::from_mode(0o400)).unwrap();
+    assert_eq!(std::fs::metadata(&k1).unwrap().modified().unwrap(), written);
+    std::fs::remove_file(at(root.path(), "/etc/k2")).unwrap();
+    tell(root.path(), &told, &told).unwrap();
+    assert_eq!(std::fs::read(&k1).unwrap(), b"VAL_1");
+    assert_eq!(std::fs::read(at(root.path(), "/etc/k2")).unwrap(), b"VAL_2");
+}
+
+/// An owner told anew is applied though the bytes and mode are the same.
+#[test]
+#[ignore = "needs root: ./check runs it with sudo"]
+fn as_root_an_owner_told_anew_alone_is_applied() {
+    assert_eq!(
+        std::os::unix::fs::MetadataExt::uid(&std::fs::metadata("/proc/self").unwrap()),
+        0,
+        "the test gives a file another owner, so it runs as root"
+    );
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(at(root.path(), "/etc")).unwrap();
+    std::fs::write(
+        at(root.path(), "/etc/passwd"),
+        b"root:x:0:0::/root:/bin/sh\nnobody:x:65534:65534::/:/bin/false\n",
+    )
+    .unwrap();
+    std::fs::write(
+        at(root.path(), "/etc/group"),
+        b"root:x:0:\nnogroup:x:65534:\n",
+    )
+    .unwrap();
+    tell(root.path(), &[file("/etc/k1", b"VAL_1")], &[]).unwrap();
+    let mut theirs = file("/etc/k1", b"VAL_1");
+    theirs.user = Some("nobody".to_owned());
+    tell(root.path(), &[theirs], &[]).unwrap();
+    let seen = std::fs::metadata(at(root.path(), "/etc/k1")).unwrap();
+    assert_eq!(
+        (
+            std::os::unix::fs::MetadataExt::uid(&seen),
+            std::os::unix::fs::MetadataExt::gid(&seen)
+        ),
+        (65534, 65534)
+    );
+}
