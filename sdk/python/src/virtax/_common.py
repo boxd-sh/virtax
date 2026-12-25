@@ -3,7 +3,7 @@ as the thing itself."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from typing import Protocol
 
 from . import _given
@@ -13,6 +13,19 @@ GiB = 1 << 30
 """A gibibyte in bytes: 4 * virtax.GiB is four of them."""
 MiB = 1 << 20
 """A mebibyte in bytes."""
+
+PIECE = MiB
+"""The most bytes a caller gave that go in one message: what the control API takes in one is larger, and a larger
+piece is cut to this, however the caller cut its bytes."""
+
+
+def pieces(given: bytes | bytearray | memoryview) -> Iterator[bytes]:
+    """GIVEN in order, in pieces of at most PIECE bytes; nothing for nothing."""
+    whole = memoryview(given)
+    # By bytes, whatever the view's items are; a view not laid out in one run is copied into one first.
+    whole = (whole if whole.c_contiguous else memoryview(bytes(whole))).cast("B")
+    for at in range(0, len(whole), PIECE):
+        yield whole[at : at + PIECE].tobytes()
 
 
 class _HasId(Protocol):

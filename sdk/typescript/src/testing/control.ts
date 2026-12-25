@@ -1,3 +1,4 @@
+import { pieces } from "../internal/pieces.js";
 import * as grpc from "@grpc/grpc-js";
 import { createPrivateKey, createPublicKey, X509Certificate, type KeyObject } from "node:crypto";
 import { isIP } from "node:net";
@@ -1022,6 +1023,13 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       return { member };
     },
     "Cluster.Join": ({ request }) => {
+      // As control refuses at its door a node without a name or an address (given.rs), so that no member named ""
+      // joins.
+      const kind = request["node"]?.["worker"] ? "worker" : "ingress";
+      const node: W | undefined = request["node"]?.[kind];
+      for (const field of ["name", "at"]) {
+        if (!node?.[field]) throw new Failed("invalid", `the request leaves out node.${kind}.${field}`, { field: `node.${kind}.${field}` }, "virtax.NotGiven");
+      }
       const member = { node: request["node"], membership: "MEMBERSHIP_SERVING", health: "HEALTH_ALIVE", ...(request["node"]["worker"] ? { placement: "PLACEMENT_INCLUDED" } : {}) };
       state.members.push(member);
       happen({ node_joined: { node: (request["node"]["worker"] ?? request["node"]["ingress"])["name"] } });
@@ -1668,8 +1676,11 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       const entry = files(machine(call.request["machine"])["id"]).get(path);
       if (!entry) throw new Failed("missing", "nothing is at this path", { path: call.request["path"] });
       call.write({ entry: entryOf(path, entry) });
-      call.write({ bytes: entry["bytes"] });
-      call.write({ end: { sent: entry["bytes"].byteLength } });
+      // In pieces a message carries, as control sends a file.
+      const read: Uint8Array = entry["bytes"];
+      if (read.byteLength === 0) call.write({ bytes: read });
+      for (const part of pieces(read)) call.write({ bytes: part });
+      call.write({ end: { sent: read.byteLength } });
     },
     "Fs.Stat": ({ request }) => {
       const path = decoder.decode(request["path"]);

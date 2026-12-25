@@ -120,3 +120,41 @@ async fn a_console_refused_or_cut_comes_typed() {
         "{cut:?}"
     );
 }
+
+/// What is typed into a console arrives whole and in order however it was cut: a piece larger than a message may be
+/// is cut by the SDK.
+#[tokio::test]
+async fn what_is_typed_into_a_console_larger_than_a_message_arrives_whole() {
+    const MIB: usize = 1 << 20;
+    let (fake, client) = Fake::start().await;
+    fake.stream(
+        "Machine.Console",
+        &[api::Chunk {
+            bytes: b"ok".to_vec(),
+        }],
+    );
+    let whole: Vec<u8> = [vec![b'a'; MIB], vec![b'b'; 5 * MIB], vec![b'c'; MIB]].concat();
+    let written: Vec<Vec<u8>> = client
+        .machine("mch_1")
+        .console(tokio_stream::iter([whole.clone()]))
+        .await
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+        .await;
+    assert_eq!(written, [b"ok".to_vec()]);
+    let typed: Vec<Vec<u8>> = fake
+        .asked::<api::ConsoleRequest>("Machine.Console")
+        .into_iter()
+        .filter_map(|message| match message.request {
+            Some(Console::Typed(chunk)) => Some(chunk.bytes),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        typed
+            .iter()
+            .all(|piece| !piece.is_empty() && piece.len() <= MIB)
+    );
+    assert!(typed.concat() == whole);
+}
