@@ -822,11 +822,6 @@ impl Built {
                 "this host's KVM gives no aborts without a syndrome: cache maintenance on the assets ends the machine"
             );
         }
-        let irqchip = arch::create(&vm, fittings.interrupt_controller, room.cpus)?;
-        let early = match arch::PROCESSORS_FIRST {
-            true => Some(processors(&vm, &irqchip, room.cpus)?),
-            false => None,
-        };
         let memory::Made {
             guest,
             growth,
@@ -840,9 +835,10 @@ impl Built {
             assets.as_ref().map_or(0, |mapping| mapping.bytes()),
         )?;
         steps.mark("vm");
+        // The slots are given before the interrupt controller: a slot given
+        // just after it waits two or three ticks for a grace period its
+        // creation leaves under way.
         memory::register(&vm, &guest)?;
-        steps.mark("memory");
-        let routes = Arc::new(Routes::new(vm.clone(), irqchip.messages())?);
         let mut readonly = Vec::new();
         let assets = match assets {
             Some(mapping) => {
@@ -855,6 +851,14 @@ impl Built {
             }
             None => None,
         };
+        steps.mark("memory");
+        let irqchip = arch::create(&vm, fittings.interrupt_controller, room.cpus)?;
+        let early = match arch::PROCESSORS_FIRST {
+            true => Some(processors(&vm, &irqchip, room.cpus)?),
+            false => None,
+        };
+        steps.mark("chip");
+        let routes = Arc::new(Routes::new(vm.clone(), irqchip.messages())?);
 
         let interrupt = EventFd::new(EFD_NONBLOCK)?;
         vm.register_irqfd(&interrupt, arch::SERIAL_INTERRUPT)?;
