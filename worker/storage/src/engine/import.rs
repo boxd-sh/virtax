@@ -104,7 +104,8 @@ impl Engine {
         let end = fresh.seal();
         // Recorded as a freeze records it: a copy of this build, so that a
         // copy never recorded safe is read from the pool whole.
-        if let Err(error) = super::layer::frozen_at(&fresh, end) {
+        let attempt = super::layer::freeze_begun(&fresh);
+        if let Err(error) = super::layer::frozen_at(&fresh, end, attempt) {
             tracing::warn!(%layer, %error, "where an imported layer ends was not recorded on this worker's disk");
         }
         fresh.sealed();

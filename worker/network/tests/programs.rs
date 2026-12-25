@@ -11,8 +11,8 @@ use aya::{Ebpf, EbpfLoader, Pod};
 use tempfile::TempDir;
 use virtax_network_maps::{
     Address, Block, Config, Egress, Fabric, FlowKey, Hardware, Host, Left, MOST_NAME_SERVERS,
-    MOST_RULES, Net, Range, Rule, Scoped, Tap, Trace, flags, hardware, host, names, node, place,
-    protocol, reason, scope, verdict, wrapped,
+    MOST_RULES, MOST_SPANS, Net, PortSpan, Range, Rule, Scoped, SingleNodeConfig, Tap, Trace,
+    flags, hardware, host, names, node, place, protocol, reason, scope, verdict, wrapped,
 };
 
 // The TC actions of linux/pkt_cls.h.
@@ -172,6 +172,8 @@ struct Run {
 struct Kernel {
     ebpf: Ebpf,
     _pins: Pins,
+    /// Whether a device is at the neighbour's tap's index yet.
+    neighbours_tap: bool,
 }
 
 impl Kernel {
@@ -220,7 +222,11 @@ impl Kernel {
                 .expect("the program is a classifier");
             classifier.load().expect("the verifier accepts the program");
         }
-        let mut kernel = Self { ebpf, _pins: pins };
+        let mut kernel = Self {
+            ebpf,
+            _pins: pins,
+            neighbours_tap: false,
+        };
         kernel.fill();
         kernel
     }
@@ -363,6 +369,89 @@ impl Kernel {
         self.run(Program::AtTheMachine, packet, &context)
     }
 
+    /// What the neighbour machine, on its own tap here, sends: the kernel's
+    /// test runner takes a packet only from a device there is, so one is made
+    /// at the tap's index the first time.
+    fn sent_by_the_neighbour(&mut self, packet: &[u8]) -> Run {
+        if !self.neighbours_tap {
+            neighbours_tap();
+            self.neighbours_tap = true;
+        }
+        let context = SkBuff {
+            ifindex: ELSEWHERE_TAP,
+            ..SkBuff::default()
+        };
+        self.run(Program::AtTheMachine, packet, &context)
+    }
+
+    /// The host told it is a single node, as `single-node up` tells it: its
+    /// public address, the veth to the ingress node and its peer's hardware.
+    fn single_node(&mut self) {
+        let config = SingleNodeConfig {
+            address: CARD_ADDRESS,
+            veth: 77,
+            card: 7,
+            peer: [0x02, 0, 0, 0, 0, 0x77],
+            _pad: [0; 2],
+            spans: 0,
+            added_spans: 0,
+            given: [PortSpan::default(); MOST_SPANS],
+            added: [PortSpan::default(); MOST_SPANS],
+        };
+        self.array(names::SINGLE_NODE_CONFIG)
+            .set(0, &config, 0)
+            .expect("the single node's config");
+    }
+
+    /// The host told it is a node of several again: no single node's config.
+    fn of_several(&mut self) {
+        let mut config = self
+            .array::<SingleNodeConfig>(names::SINGLE_NODE_CONFIG)
+            .get(&0, 0)
+            .expect("the single node's config");
+        config.veth = 0;
+        self.array(names::SINGLE_NODE_CONFIG)
+            .set(0, &config, 0)
+            .expect("the single node's config");
+    }
+
+    /// The mean time, in nanoseconds, of `runs` runs of `program` on `packet`.
+    fn timed(&mut self, program: Program, packet: &[u8], context: &SkBuff, runs: u32) -> u32 {
+        let classifier: &SchedClassifier = self
+            .ebpf
+            .program(program.name())
+            .expect("the program is in the object")
+            .try_into()
+            .expect("the program is a classifier");
+        let fd = classifier
+            .fd()
+            .expect("the program is loaded")
+            .as_fd()
+            .as_raw_fd();
+        let mut out = vec![0u8; 4096];
+        let mut attr = TestRun {
+            program: u32::try_from(fd).expect("a descriptor"),
+            size_in: u32::try_from(packet.len()).expect("a packet size"),
+            size_out: u32::try_from(out.len()).expect("a buffer size"),
+            data_in: packet.as_ptr() as u64,
+            data_out: out.as_mut_ptr() as u64,
+            repeat: runs,
+            context_size_in: u32::try_from(size_of::<SkBuff>()).expect("a context size"),
+            context_in: (&raw const *context) as u64,
+            ..TestRun::default()
+        };
+        // SAFETY: attr is a BPF_PROG_TEST_RUN request whose pointers address live buffers of the sizes it gives.
+        let ran =
+            unsafe { libc::syscall(libc::SYS_bpf, TEST_RUN, &raw mut attr, size_of::<TestRun>()) };
+        assert_eq!(
+            ran,
+            0,
+            "BPF_PROG_TEST_RUN: {}",
+            std::io::Error::last_os_error()
+        );
+        attr.duration
+    }
+
     fn sent_by_another_host(&mut self, packet: &[u8], wrapper: Address, wrapping: u32) -> Run {
         let mut context = SkBuff::default();
         context.cb[0] = u32::from_be_bytes(wrapper);
@@ -438,6 +527,17 @@ impl Kernel {
             trace,
         })
     }
+}
+
+/// A device at the neighbour's tap's index in this thread's namespace.
+fn neighbours_tap() {
+    let status = Command::new("ip")
+        .args(["link", "add", "neighbour0", "index"])
+        .arg(ELSEWHERE_TAP.to_string())
+        .args(["type", "bridge"])
+        .status()
+        .expect("ip runs");
+    assert!(status.success(), "a device at the neighbour's tap's index");
 }
 
 fn here(network: u64, tap: u32) -> Net {
@@ -1155,6 +1255,212 @@ fn only_the_flow_that_came_through_a_public_port_goes_back_that_way() {
         OTHER_WORKER,
         wrapped::NORMAL,
     );
+}
+
+/// On a single node a machine's call to a neighbour's public port is handed
+/// across to the ingress node and comes back from the caller's own address.
+/// A direct call between the same addresses and ports later is answered
+/// directly: the way back is the way the flow's latest opening came. A late
+/// segment of the public flow changes nothing; that flow opening through the
+/// ingress node again goes back through it again.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_direct_call_is_answered_directly_whatever_came_the_same_way_through_a_public_port() {
+    let mut kernel = Kernel::new();
+    kernel.single_node();
+    let through_the_public_port = call(NEIGHBOUR, 51000, protocol::TCP);
+    let run = kernel.sent_by_another_host(&through_the_public_port, INGRESS, wrapped::PUBLIC);
+    redirected(&run, LOOPBACK);
+    wrapped_to(
+        &kernel.sent_by_the_machine(&answer(NEIGHBOUR, 51000, protocol::TCP)),
+        INGRESS,
+        wrapped::PUBLIC,
+    );
+
+    let direct = from_machine(
+        NEIGHBOUR,
+        SENDER,
+        protocol::TCP,
+        &tcp_flagged(51000, PUBLISHED_PORT, SYN),
+    );
+    redirected(&kernel.sent_by_the_neighbour(&direct), LOOPBACK);
+    redirected(
+        &kernel.sent_by_the_machine(&answer(NEIGHBOUR, 51000, protocol::TCP)),
+        ELSEWHERE_TAP,
+    );
+
+    let late = frame(
+        [0x02, 0, 0, 0, 0, 0x99],
+        [0x02, 0, 0, 0, 0, 0x98],
+        ETHERNET_IPV4,
+        &ipv4(
+            NEIGHBOUR,
+            SENDER,
+            protocol::TCP,
+            &tcp_flagged(51000, PUBLISHED_PORT, FIN | ACK),
+        ),
+    );
+    redirected(
+        &kernel.sent_by_another_host(&late, INGRESS, wrapped::PUBLIC),
+        LOOPBACK,
+    );
+    redirected(
+        &kernel.sent_by_the_machine(&answer(NEIGHBOUR, 51000, protocol::TCP)),
+        ELSEWHERE_TAP,
+    );
+
+    let run = kernel.sent_by_another_host(&through_the_public_port, INGRESS, wrapped::PUBLIC);
+    redirected(&run, LOOPBACK);
+    wrapped_to(
+        &kernel.sent_by_the_machine(&answer(NEIGHBOUR, 51000, protocol::TCP)),
+        INGRESS,
+        wrapped::PUBLIC,
+    );
+}
+
+/// The same of UDP, where every datagram opens its flow: an answer goes
+/// back the way the latest datagram came.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_datagram_is_answered_the_way_the_latest_of_its_flow_came() {
+    let mut kernel = Kernel::new();
+    kernel.single_node();
+    let through_the_public_port = call(NEIGHBOUR, 51000, protocol::UDP);
+    let direct = from_machine(
+        NEIGHBOUR,
+        SENDER,
+        protocol::UDP,
+        &udp(51000, PUBLISHED_PORT, &[0; 8]),
+    );
+    for _ in 0..2 {
+        let run = kernel.sent_by_another_host(&through_the_public_port, INGRESS, wrapped::PUBLIC);
+        redirected(&run, LOOPBACK);
+        wrapped_to(
+            &kernel.sent_by_the_machine(&answer(NEIGHBOUR, 51000, protocol::UDP)),
+            INGRESS,
+            wrapped::PUBLIC,
+        );
+        redirected(&kernel.sent_by_the_neighbour(&direct), LOOPBACK);
+        redirected(
+            &kernel.sent_by_the_machine(&answer(NEIGHBOUR, 51000, protocol::UDP)),
+            ELSEWHERE_TAP,
+        );
+    }
+}
+
+/// A node of a cluster of several hands no call across: no caller through
+/// a public port has a machine's address, and a direct call notes nothing.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn on_a_node_of_several_a_direct_call_notes_nothing_of_a_flow() {
+    let mut kernel = Kernel::new();
+    let run = kernel.sent_by_another_host(
+        &call(NEIGHBOUR, 51000, protocol::TCP),
+        INGRESS,
+        wrapped::PUBLIC,
+    );
+    redirected(&run, LOOPBACK);
+    let direct = from_machine(
+        NEIGHBOUR,
+        SENDER,
+        protocol::TCP,
+        &tcp_flagged(51000, PUBLISHED_PORT, SYN),
+    );
+    redirected(&kernel.sent_by_the_neighbour(&direct), LOOPBACK);
+    wrapped_to(
+        &kernel.sent_by_the_machine(&answer(NEIGHBOUR, 51000, protocol::TCP)),
+        INGRESS,
+        wrapped::PUBLIC,
+    );
+}
+
+/// What a packet between two machines here costs the program that takes it
+/// from its machine, in nanoseconds, each the mean of many runs: a segment
+/// of a connection, its opening, a datagram, on a node of several and on a
+/// single node. Printed, for the figures before and after a change.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn what_a_packet_between_two_machines_here_costs() {
+    const RUNS: u32 = 1_000_000;
+    let mut kernel = Kernel::new();
+    let packets = [
+        (
+            "segment",
+            from_machine(
+                NEIGHBOUR,
+                SENDER,
+                protocol::TCP,
+                &tcp_flagged(51000, PUBLISHED_PORT, ACK),
+            ),
+        ),
+        (
+            "opening",
+            from_machine(
+                NEIGHBOUR,
+                SENDER,
+                protocol::TCP,
+                &tcp_flagged(51000, PUBLISHED_PORT, SYN),
+            ),
+        ),
+        (
+            "datagram",
+            from_machine(
+                NEIGHBOUR,
+                SENDER,
+                protocol::UDP,
+                &udp(51000, PUBLISHED_PORT, &[0; 8]),
+            ),
+        ),
+    ];
+    neighbours_tap();
+    kernel.neighbours_tap = true;
+    for node in ["of several", "single", "of several again"] {
+        match node {
+            "single" => kernel.single_node(),
+            "of several again" => kernel.of_several(),
+            _ => {}
+        }
+        for (what, packet) in &packets {
+            let context = SkBuff {
+                ifindex: ELSEWHERE_TAP,
+                ..SkBuff::default()
+            };
+            let mean = kernel.timed(Program::AtTheMachine, packet, &context, RUNS);
+            eprintln!("COSTS node {node}, {what}: {mean} ns");
+        }
+    }
+    // A public port's flow, the way it costs either way.
+    redirected(
+        &kernel.sent_by_another_host(
+            &call(OUTSIDE, 51000, protocol::TCP),
+            INGRESS,
+            wrapped::PUBLIC,
+        ),
+        LOOPBACK,
+    );
+    let mut through = SkBuff::default();
+    through.cb[0] = u32::from_be_bytes(INGRESS);
+    through.cb[1] = wrapped::PUBLIC;
+    let segment = frame(
+        [0x02, 0, 0, 0, 0, 0x99],
+        [0x02, 0, 0, 0, 0, 0x98],
+        ETHERNET_IPV4,
+        &ipv4(
+            OUTSIDE,
+            SENDER,
+            protocol::TCP,
+            &tcp_flagged(51000, PUBLISHED_PORT, ACK),
+        ),
+    );
+    let mean = kernel.timed(Program::FromOtherHosts, &segment, &through, RUNS);
+    eprintln!("COSTS public, segment in: {mean} ns");
+    let machine = SkBuff {
+        ifindex: LOOPBACK,
+        ..SkBuff::default()
+    };
+    let answered = answer(OUTSIDE, 51000, protocol::TCP);
+    let mean = kernel.timed(Program::AtTheMachine, &answered, &machine, RUNS);
+    eprintln!("COSTS public, answer out: {mean} ns");
 }
 
 #[test]
