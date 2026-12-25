@@ -44,7 +44,7 @@ nguid = "00000000-0000-4000-8000-0000000000aa"
         ));
     }
     text.push_str(
-        "[[ingress]]\nname = \"ingress-0\"\nssh = \"i0\"\nat = \"192.0.2.30\"\naddresses = [\"203.0.113.0/28\"]\n",
+        "[[cluster.ranges]]\nname = \"hosts\"\nuse = \"hosts\"\nblocks = [\"203.0.113.0/24\"]\n\n[[ingress]]\nname = \"ingress-0\"\nssh = \"i0\"\nat = \"192.0.2.30\"\naddresses = [\"203.0.113.0/28\"]\n",
     );
     text
 }
