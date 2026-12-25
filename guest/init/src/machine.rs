@@ -63,6 +63,12 @@ struct State {
     unanswered: Option<Ending>,
 }
 
+/// The files a begin is told, and those the begin before it was told.
+struct Telling<'a> {
+    files: &'a [virtax_init_proto::init::File],
+    earlier: &'a [virtax_init_proto::init::File],
+}
+
 struct Changed {
     known: crate::nets::Known,
     dropped: bool,
@@ -149,8 +155,7 @@ impl Changed {
     fn make(
         &mut self,
         mounts: Mounts,
-        files: &[virtax_init_proto::init::File],
-        earlier: &[virtax_init_proto::init::File],
+        told: Telling<'_>,
         nets: &[virtax_init_proto::init::NetSettings],
         host: &str,
         before: Option<&str>,
@@ -266,7 +271,7 @@ impl Changed {
             self.mounted.push(mount);
         }
         self.known.name_servers(Path::new("/"))?;
-        Ok(crate::told::tell(Path::new("/"), files, earlier)?)
+        Ok(crate::told::tell(Path::new("/"), told.files, told.earlier)?)
     }
 }
 
@@ -1288,8 +1293,10 @@ impl Machine {
             };
             let done = changed.make(
                 mounts,
-                &files,
-                &earlier,
+                Telling {
+                    files: &files,
+                    earlier: &earlier,
+                },
                 &nets,
                 &host,
                 before.as_deref(),

@@ -271,9 +271,17 @@ fn inside_make_given_up() {
             newer.store(true, Ordering::SeqCst);
         });
         let (mounts, files, nets) = given_up();
-        let done = changed().make(mounts, &files, &[], &nets, "virtax-older", None, &|| {
-            newer.load(Ordering::SeqCst)
-        });
+        let done = changed().make(
+            mounts,
+            Telling {
+                files: &files,
+                earlier: &[],
+            },
+            &nets,
+            "virtax-older",
+            None,
+            &|| newer.load(Ordering::SeqCst),
+        );
         assert!(matches!(done, Err(Unmade::Superseded)), "{done:?}");
     });
     assert!(
@@ -283,7 +291,17 @@ fn inside_make_given_up() {
 
     crate::hostname::set(&before).expect("the host name back");
     let (mounts, files, nets) = given_up();
-    let done = changed().make(mounts, &files, &[], &nets, "virtax-never", None, &|| true);
+    let done = changed().make(
+        mounts,
+        Telling {
+            files: &files,
+            earlier: &[],
+        },
+        &nets,
+        "virtax-never",
+        None,
+        &|| true,
+    );
     assert!(matches!(done, Err(Unmade::Superseded)), "{done:?}");
     assert_eq!(hostname(), before, "not even the host name was set");
 }
