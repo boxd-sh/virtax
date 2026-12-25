@@ -112,46 +112,46 @@ impl Forwarding {
             Upgrading::No => None,
         };
         let (mut parts, body) = request.into_parts();
-        let named = match (&self.to, asked(&parts)) {
+        let asking = match (&self.to, asked(&parts)) {
             (Upstream::Machine { .. }, Asked::Differ) => return unanswered(Gone::TwoNames),
-            (Upstream::Machine { host, .. }, Asked::Name(Some(asked))) => {
-                match self.ours(host, &asked) {
-                    true => asked,
+            (Upstream::Machine { host, .. }, Asked::Name(Some(asking))) => {
+                match self.ours(host, &asking.name) {
+                    true => Some(asking),
                     false => return unanswered(Gone::AnotherName),
                 }
             }
             (Upstream::Machine { .. }, Asked::NotAName) => return unanswered(Gone::AnotherName),
-            (Upstream::Machine { .. }, Asked::Name(None)) => self.name.clone(),
-            (Upstream::Console(_), Asked::Name(_) | Asked::NotAName | Asked::Differ) => {
-                self.name.clone()
-            }
+            (Upstream::Machine { .. }, Asked::Name(None)) => None,
+            (Upstream::Console(_), Asked::Name(_) | Asked::NotAName | Asked::Differ) => None,
         };
-        let host = parts
-            .headers
-            .get(header::HOST)
-            .cloned()
-            .or_else(|| {
-                parts
-                    .uri
-                    .authority()
-                    .and_then(|authority| HeaderValue::from_str(authority.as_str()).ok())
-            })
-            .or_else(|| HeaderValue::from_str(self.name.as_str()).ok());
+        let host = match (&self.to, &asking) {
+            (Upstream::Machine { .. }, Some(asking)) => HeaderValue::from_str(&asking.sent()).ok(),
+            (Upstream::Machine { .. }, None) => HeaderValue::from_str(self.name.as_str()).ok(),
+            (Upstream::Console(_), _) => parts
+                .headers
+                .get(header::HOST)
+                .cloned()
+                .or_else(|| {
+                    parts
+                        .uri
+                        .authority()
+                        .and_then(|authority| HeaderValue::from_str(authority.as_str()).ok())
+                })
+                .or_else(|| HeaderValue::from_str(self.name.as_str()).ok()),
+        };
         strip(&mut parts.headers, upgrading);
         if let Some(host) = host {
             parts.headers.insert(header::HOST, host);
         }
-        match self.to {
-            Upstream::Machine { .. } => {
-                if let Ok(named) = HeaderValue::from_str(named.as_str()) {
-                    parts.headers.insert(X_FORWARDED_HOST, named);
-                }
+        let forwarded_host = match (&self.to, &asking) {
+            (Upstream::Machine { .. }, Some(asking)) => {
+                HeaderValue::from_str(asking.name.as_str()).ok()
             }
-            Upstream::Console(_) => {
-                if let Some(host) = parts.headers.get(header::HOST).cloned() {
-                    parts.headers.insert(X_FORWARDED_HOST, host);
-                }
-            }
+            (Upstream::Machine { .. }, None) => HeaderValue::from_str(self.name.as_str()).ok(),
+            (Upstream::Console(_), _) => parts.headers.get(header::HOST).cloned(),
+        };
+        if let Some(forwarded_host) = forwarded_host {
+            parts.headers.insert(X_FORWARDED_HOST, forwarded_host);
         }
         let caller = self.caller.to_string();
         let forwarded_for = match parts.headers.get(X_FORWARDED_FOR).map(HeaderValue::to_str) {
@@ -200,31 +200,57 @@ impl Forwarding {
 }
 
 /// The name a request asks for: its Host, or its authority when it has no
-/// Host; the two of HTTP/2 are one name.
+/// Host; the two of HTTP/2 are one name, and a request has one Host at most.
 enum Asked {
-    Name(Option<DnsName>),
+    Name(Option<Asking>),
     NotAName,
     Differ,
 }
 
+/// A name a request asks for, and the port it gave with it.
+struct Asking {
+    name: DnsName,
+    port: Option<u16>,
+}
+
+impl Asking {
+    fn of(authority: &Authority) -> Option<Self> {
+        Some(Self {
+            name: authority.host().parse().ok()?,
+            port: authority.port_u16(),
+        })
+    }
+
+    /// The Host the machine is sent: the name as it was checked, never as
+    /// the caller spelled it.
+    fn sent(&self) -> String {
+        match self.port {
+            Some(port) => format!("{}:{port}", self.name),
+            None => self.name.to_string(),
+        }
+    }
+}
+
 fn asked(parts: &Parts) -> Asked {
+    if parts.headers.get_all(header::HOST).iter().nth(1).is_some() {
+        return Asked::Differ;
+    }
     let host = parts.headers.get(header::HOST).map(|host| {
         host.to_str()
             .ok()
             .and_then(|host| host.parse::<Authority>().ok())
     });
-    let named = |authority: &Authority| authority.host().parse::<DnsName>().ok();
     match (host, parts.uri.authority()) {
         (Some(None), _) => Asked::NotAName,
-        (Some(Some(host)), Some(authority)) => match (named(&host), named(authority)) {
-            (Some(host), Some(authority)) if host == authority => Asked::Name(Some(host)),
+        (Some(Some(host)), Some(authority)) => match (Asking::of(&host), Asking::of(authority)) {
+            (Some(host), Some(authority)) if host.name == authority.name => Asked::Name(Some(host)),
             (Some(_) | None, Some(_) | None) => Asked::Differ,
         },
         (Some(Some(host)), None) => {
-            named(&host).map_or(Asked::NotAName, |host| Asked::Name(Some(host)))
+            Asking::of(&host).map_or(Asked::NotAName, |host| Asked::Name(Some(host)))
         }
         (None, Some(authority)) => {
-            named(authority).map_or(Asked::NotAName, |name| Asked::Name(Some(name)))
+            Asking::of(authority).map_or(Asked::NotAName, |asking| Asked::Name(Some(asking)))
         }
         (None, None) => Asked::Name(None),
     }

@@ -200,3 +200,105 @@ async fn an_http2_request_names_its_host_by_its_authority() {
     }
     ingress.stop().await;
 }
+
+async fn raw_status(at: Ipv4Addr, name: &str, request: &str) -> String {
+    let mut stream = tls(at, name, &[b"http/1.1"]).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = vec![0u8; 512];
+    let read = tokio::time::timeout(PATIENCE, stream.read(&mut answer))
+        .await
+        .unwrap()
+        .unwrap();
+    String::from_utf8_lossy(&answer[..read])
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+#[tokio::test]
+async fn the_machine_is_sent_the_name_as_it_was_checked_never_as_it_was_spelled() {
+    let at = address(85);
+    let made = certificate(&["*.example.test"]);
+    let public = echo_http(at, "public").await;
+    let admin = echo_http(at, "admin").await;
+    let state = [
+        host(
+            "p",
+            "public.example.test",
+            Mode::Http,
+            "running",
+            public,
+            "",
+        ),
+        host("a", "admin.example.test", Mode::Http, "running", admin, ""),
+        certificate_entry(&made),
+    ]
+    .concat();
+    let ingress = Ingress::start(at, &state).await;
+
+    let mut send = http(tls(at, "public.example.test", &[]).await.unwrap()).await;
+    for (spelled, sent) in [
+        (
+            "admin.example.test@public.example.test",
+            "public.example.test",
+        ),
+        (
+            "admin.example.test:x@public.example.test:443",
+            "public.example.test:443",
+        ),
+        ("public.example.test.", "public.example.test"),
+    ] {
+        let (status, body) = get(&mut send, spelled, "/").await;
+        assert_eq!(status, StatusCode::OK, "{spelled}: {body}");
+        assert!(body.starts_with("public\n"), "{spelled}: {body}");
+        assert!(
+            body.contains(&format!("\nhost: {sent}\n")),
+            "{spelled}: {body}"
+        );
+        assert!(!body.contains("admin"), "{spelled}: {body}");
+    }
+
+    let stream = tls(at, "public.example.test", &[b"h2"]).await.unwrap();
+    let (mut send, connection) = hyper::client::conn::http2::handshake(
+        hyper_util::rt::TokioExecutor::new(),
+        TokioIo::new(stream),
+    )
+    .await
+    .unwrap();
+    tokio::spawn(connection);
+    for (uri, sent) in [
+        (
+            "https://admin.example.test@public.example.test/",
+            "public.example.test",
+        ),
+        (
+            "https://public.example.test.:443/",
+            "public.example.test:443",
+        ),
+    ] {
+        let request = Request::get(uri).body(Empty::<Bytes>::new()).unwrap();
+        let response = send.send_request(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(body.contains(&format!("\nhost: {sent}\n")), "{uri}: {body}");
+        assert!(!body.contains("admin"), "{uri}: {body}");
+    }
+
+    let two = "GET / HTTP/1.1\r\nHost: public.example.test\r\nHost: admin.example.test\r\n\r\n";
+    assert!(
+        raw_status(at, "public.example.test", two)
+            .await
+            .contains(" 400 "),
+        "two Host headers"
+    );
+    let same = "GET / HTTP/1.1\r\nHost: public.example.test\r\nHost: public.example.test\r\n\r\n";
+    assert!(
+        raw_status(at, "public.example.test", same)
+            .await
+            .contains(" 400 "),
+        "two Host headers, even of one name"
+    );
+    ingress.stop().await;
+}

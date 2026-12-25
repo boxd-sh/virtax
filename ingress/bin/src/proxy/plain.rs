@@ -49,7 +49,7 @@ fn answer<B>(view: &View, caller: IpAddr, request: &Request<B>) -> Answer {
         return Answer::Refused;
     };
     let from = match view.served_for(&name) {
-        Some(Served::Own(own)) => own.from.as_deref(),
+        Some(Served::Own(_)) => return redirect(&name, request),
         Some(Served::Host(host)) => match host.mode {
             Mode::Http { .. } => host.from.as_deref(),
             Mode::Tls { .. } | Mode::Pass => return Answer::Refused,
