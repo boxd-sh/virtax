@@ -2880,6 +2880,12 @@ async fn fetched_into(
     Ok(bytes)
 }
 
+/// A start the vmm refused because it cannot build the machine on this
+/// host, with why, in the vmm's words: counted as an end at the start.
+#[derive(Debug, thiserror::Error)]
+#[error("the vmm cannot build the machine: {0}")]
+struct CannotBuild(String);
+
 /// A device of the machine that a hold would save otherwise than what is
 /// saved must name, in words: a hibernation and a capture wait with them, a
 /// move is called off with them. What is kept of a machine is always
@@ -4302,6 +4308,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             let now = back.running.as_ref().map(|running| running.phase);
             let quiet = plain
                 && !back.failed
+                && back.ended.is_none()
                 && was == now
                 && back.captured.is_empty()
                 && shared.parts.cluster.generation() == seen;
@@ -8293,7 +8300,24 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 .instrument(span)
                 .await;
                 crate::metered::operation(op, started, crate::metered::Outcome::of(&res));
-                res?;
+                // Only a start of a machine the record has not seen run is an
+                // end at its start: one the record says runs (carried on here,
+                // or whose vmm went) fails as any work does, and is backed off.
+                match res {
+                    Err(error)
+                        if error.downcast_ref::<CannotBuild>().is_some()
+                            && !matches!(wanted.phase, Phase::Running | Phase::Paused) =>
+                    {
+                        tracing::warn!(%id, "{error:#}");
+                        waiting::over(id, waiting::Source::Worker);
+                        self.ended = Some(
+                            error
+                                .downcast_ref::<CannotBuild>()
+                                .map(|cannot| cannot.0.clone()),
+                        );
+                    }
+                    res => res?,
+                }
             }
             (None, Phase::Stopped) => {
                 let holds = lock(&self.held)
@@ -8350,10 +8374,27 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 );
                 let started = Instant::now();
                 let res = async {
-                    let gently = wanted.gently.filter(|_| phase == Phase::Running);
-                    let stopped = match gently {
-                        Some(grace) => self.stop_gently(id, grace, wanted.begin.is_some()).await,
-                        None => false,
+                    // A stop that is not forced lets the guest shut down. A
+                    // machine its vmm holds paused while the record has it
+                    // running was held still for its own hibernation, a move
+                    // or a capture, a hold the stop cut short: it is not a
+                    // paused machine, and runs again to shut down as a running
+                    // one does. One a caller paused is ended at once.
+                    let stopped = match (wanted.gently, phase) {
+                        (Some(grace), Phase::Running) => {
+                            self.stop_gently(id, grace, wanted.begin.is_some()).await
+                        }
+                        (Some(grace), Phase::Paused) if wanted.phase == Phase::Running => match self.order(id, Steer::Resume).await {
+                            Ok(()) => {
+                                tracing::info!(%id, "the machine held still for a hold the stop cut short runs again to shut down");
+                                self.stop_gently(id, grace, wanted.begin.is_some()).await
+                            }
+                            Err(error) => {
+                                tracing::warn!(%id, "the machine held still for a hold cannot run again to shut down, so it is ended at once: {error:#}");
+                                false
+                            }
+                        },
+                        _ => false,
                     };
                     if !stopped {
                         self.end_now(id).await?;
@@ -9992,7 +10033,15 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 crate::metered::begun(vmm_start_at, outcome);
             }
             let busy = start_res
-                .map_err(refused("start the machine"))?
+                .map_err(|status| {
+                    match virtax_program::failure_detail::<machine::CannotStart>(
+                        &status,
+                        "virtax.machine.CannotStart",
+                    ) {
+                        Some(cannot) => anyhow::Error::new(CannotBuild(cannot.why)),
+                        None => refused("start the machine")(status),
+                    }
+                })?
                 .into_inner();
             Ok::<_, anyhow::Error>((
                 phase(busy.phase)?,
@@ -10089,16 +10138,23 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         // it and one gone since is missing from its word; the machine's, as
         // its record has them, for any other hold.
         let disks: Vec<Disk> = match (
-            point_named.filter(|named| !named.disks.is_empty()),
+            point_named.filter(|named| !named.disks.is_empty() || !named.blocks.is_empty()),
             self.running.as_ref(),
         ) {
-            (Some(named), Some(running)) => running
-                .has
-                .blocks
-                .iter()
-                .filter(|held| named.disks.iter().any(|disk| disk.name == held.name))
-                .cloned()
-                .collect(),
+            (Some(point), Some(running)) => {
+                let named = alter::Named::point(point);
+                running
+                    .has
+                    .blocks
+                    .iter()
+                    .filter(|held| {
+                        named
+                            .as_ref()
+                            .is_some_and(|named| named.names_as_it_is(held))
+                    })
+                    .cloned()
+                    .collect()
+            }
             _ => found.disks.clone(),
         };
         let held = lock(&self.held)
@@ -11694,6 +11750,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         left += more;
                         if passes {
                             tracing::info!(%id, %to, round, left_bytes = left, written_bytes = more, "what the machine wrote while its switch was made ready passes the rounds' rule: one more round");
+                            switching = None;
                             before = Some(left);
                             round += 1;
                             continue;

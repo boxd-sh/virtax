@@ -32,7 +32,7 @@ import type {
 import { VirtaxError } from "../errors.js";
 import { bytes, concat, described, describing, enumValue, matching, needsOut, present, ref, time, word } from "./convert.js";
 import { inward, outward } from "./ids.js";
-import type { Wire } from "./wire.js";
+import { untilCut, type Wire } from "./wire.js";
 import { Files } from "./fs.js";
 import { pieces } from "./pieces.js";
 import { pointOut, Points$ } from "./points.js";
@@ -448,7 +448,7 @@ export class Machines$ implements Machines {
           yield now;
         }
       }
-      for await (const event of events) {
+      for await (const event of untilCut(events, options.signal)) {
         if (event["at"] !== undefined) last = event["at"];
         if (event["what"] === "machine_removed" || (event["what"] === "changed" && event["changed"]?.["gone"])) return;
         const now = await this.get(id);
@@ -456,8 +456,9 @@ export class Machines$ implements Machines {
         given = now;
         yield now;
       }
-      // The events ended under the watch: given up by the caller, it ends; else it follows them again from where
-      // they stopped, a moment later, so that a stream that keeps ending does not spin.
+      // The events ended or were cut (their control node stopped) under the watch: given up by the caller, it ends;
+      // else it follows them again from where they stopped, a moment later, so that a stream that keeps ending does
+      // not spin.
       if (!(await pause(followAgainAfter, options.signal))) return;
     }
   }
