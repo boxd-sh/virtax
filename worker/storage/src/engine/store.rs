@@ -1533,16 +1533,20 @@ impl LayerStore {
             place.pool.read_into_then(
                 start + from,
                 BUFFERS.take((to - from) as usize),
-                Box::new(move |read| store.arrived(&fetch_then, from, read)),
+                Box::new(move |read| store.arrived(&fetch_then, from, to, read)),
             );
         }
         Ok(Some((fetch, true)))
     }
 
+    /// Takes what the pool answered for the chunk's bytes `from..to`: each
+    /// grain of it here, or each failed, so that every reader waiting on any
+    /// of them is answered.
     fn arrived(
         self: &Arc<Self>,
         fetch: &Arc<Fetch>,
         from: u64,
+        to: u64,
         read: Result<Vec<u8>, PoolFailure>,
     ) {
         let Ok(mut state) = fetch.state.lock() else {
@@ -1587,7 +1591,10 @@ impl LayerStore {
                 {
                     fetched = Some(crate::metered::Moved::Failed);
                 }
-                state.pieces[first] = PieceState::Failed(failure);
+                let last = to.div_ceil(GRAIN) as usize;
+                for grain in &mut state.pieces[first..last] {
+                    *grain = PieceState::Failed(failure.clone());
+                }
                 self.fetch_ended(fetch.chunk);
                 false
             }
