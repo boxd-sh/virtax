@@ -116,6 +116,13 @@ static BY_NODES_MADE: Array<u64> = Array::pinned(1, 0);
 #[map(name = "VIRTAX_FLOWS")]
 static FLOWS: LruHashMap<FlowKey, Through> = LruHashMap::pinned(most::FLOWS, 0);
 
+/// The flows whose latest opening came directly from another machine after
+/// one came through an ingress node: what comes of them through the ingress
+/// node and opens nothing (a late segment of the public flow) does not take
+/// their answers back that way.
+#[map(name = "VIRTAX_DIRECTLY")]
+static DIRECTLY: LruHashMap<FlowKey, u8> = LruHashMap::pinned(most::DIRECTLY, 0);
+
 /// The public port each call came to, for the flows whose answers leave
 /// from this worker rather than back through the ingress node.
 #[map(name = "VIRTAX_ANSWERS")]
@@ -360,14 +367,28 @@ pub fn is_this_host(address: Address) -> bool {
         || host(address).is_some_and(|host| host.kind == host::THIS)
 }
 
-pub fn entered(key: &FlowKey, through: Address) {
+/// A packet of the flow `key` came through the ingress node `through`: its
+/// answers go back that way, unless its latest opening came directly and
+/// this is no opening (a connection's first segment, any datagram), which
+/// `opens` says, asked only then.
+pub fn entered(key: &FlowKey, through: Address, opens: impl FnOnce() -> bool) {
     let known = match FLOWS.get_ptr(key) {
         // SAFETY: the pointer is the map's value for this key, valid for the program's run.
         Some(at) => unsafe { (*at).ingress == through },
-        None => false,
+        // SAFETY: the value is read and not kept past the program's run.
+        None => unsafe { DIRECTLY.get(key) }.is_some() && !opens(),
     };
     if !known {
         let _ = FLOWS.insert(key, &Through { ingress: through }, u64::from(BPF_ANY));
+    }
+}
+
+/// The flow `key` opened again directly between two machines: where its
+/// latest opening came through an ingress node, its answers no longer go
+/// back that way.
+pub fn opened_directly(key: &FlowKey) {
+    if FLOWS.remove(key).is_ok() {
+        let _ = DIRECTLY.insert(key, &1, u64::from(BPF_ANY));
     }
 }
 

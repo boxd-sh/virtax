@@ -2448,6 +2448,55 @@ fn a_drop_on_a_worker_the_volume_is_no_longer_open_on_touches_none_of_its_layers
     );
 }
 
+/// As above, with nothing worker-1 wrote after its take-over in the pool at
+/// worker-0's drop (its pool fails every write): worker-0, whose own log is
+/// all the pool shows of the layer, still only says it let the volume go.
+#[test]
+fn a_drop_on_a_worker_the_volume_is_no_longer_open_on_tells_nothing_of_a_take_over_not_yet_pushed()
+{
+    let place = Place::small();
+    let mut model = Model::new(8 * MIB);
+    open_on(&place, "worker-0");
+    pushed_on(&place, "worker-0", &mut model, 0, 34);
+    open_on(&place, "worker-1");
+    let gated = Arc::new(WritesHeld::new(place.base()));
+    let other = place.worker_on("worker-1", Arc::clone(&gated) as Arc<dyn PoolIo>);
+    let disk = other
+        .warm(&VolumeName::from("v"))
+        .expect("warm on worker-1");
+    gated.fail();
+    model.write(&disk, 2 * MIB, &pattern(35, MIB as usize));
+    disk.flush().expect("a flush");
+    let told_before = place.record.told().len();
+    place.record.put("v", 8 * MIB, &[], Some("v-0"), None);
+    let first = place.worker("worker-0");
+    first
+        .drop_volume(&VolumeName::from("v"))
+        .expect("a drop where the volume is not open");
+    let told: Vec<Told> = {
+        let state = place.record.state.lock().expect("record");
+        state.told[told_before..]
+            .iter()
+            .filter(|(node, _)| node.as_str() == "worker-0")
+            .map(|(_, told)| told.clone())
+            .collect()
+    };
+    assert_eq!(
+        told,
+        vec![Told::Dropped(VolumeName::from("v"))],
+        "the worker the volume is not open on only says it let the volume go"
+    );
+    assert!(
+        first.log_stats(&LayerName::from("v-0")).is_none(),
+        "it opened nothing"
+    );
+    let _ = first.stop();
+    drop(disk);
+    let _ = other.stop_within(Duration::ZERO);
+    gated.let_go();
+    assert!(other.stop(), "worker-1's threads have ended");
+}
+
 #[test]
 fn a_warm_right_behind_a_drop_on_one_storage_server_opens_the_volume_whole_again() {
     let place = Place::small();
