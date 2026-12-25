@@ -121,3 +121,17 @@ def test_a_tunnel_cuts_and_a_call_sends_its_one_message_whole() -> None:
             assert list(call) == []
     assert tunneled.whole() == WHOLE
     assert [len(piece) for piece in called.pieces] == [2 * MiB]
+
+
+def test_a_view_of_items_larger_than_a_byte_is_cut_by_bytes() -> None:
+    import array
+
+    from virtax._common import pieces
+
+    items = array.array("i", range(MiB))
+    sent = list(pieces(memoryview(items)))
+    assert all(0 < len(piece) <= PIECE for piece in sent)
+    assert b"".join(sent) == items.tobytes()
+    strided = memoryview(WHOLE)[::2]
+    assert b"".join(pieces(strided)) == bytes(strided)
+    assert all(len(piece) <= PIECE for piece in pieces(strided))

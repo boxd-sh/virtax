@@ -107,3 +107,37 @@ test("a write given an open file read 8 MiB at a time arrives whole", async () =
   await c.machine.fs.write("mch_m1", "/data", createReadStream(path, { highWaterMark: 8 * MiB }));
   expect(sentWhole(pieces).equals(whole)).toBe(true);
 });
+
+test("a write not awaited is all sent before what is said after it, and two such writes do not mix", async () => {
+  let before = 0;
+  let ended = false;
+  const order: number[] = [];
+  const c = await serving({
+    "Inside.Exec": (call: grpc.ServerDuplexStream<any, any>) =>
+      new Promise<void>((resolve) => {
+        call.sendMetadata(new grpc.Metadata());
+        call.on("data", (request: any) => {
+          const bytes = request.typed?.bytes;
+          if (bytes && !ended) {
+            before += bytes.byteLength;
+            order.push(bytes[0]);
+          }
+          if (request.typed?.end) {
+            ended = true;
+            call.write({ exited: { code: 0 } });
+            call.end();
+            resolve();
+          }
+        });
+      }),
+  });
+  const process = await c.machine.spawn("mch_m1", ["wc", "-c"]);
+  const first = new Uint8Array(3 * MiB + 10).fill(1);
+  const second = new Uint8Array(2 * MiB).fill(2);
+  void process.write(first);
+  void process.write(second);
+  await process.end();
+  expect(await process.exit).toEqual({ code: 0 });
+  expect(before).toBe(first.byteLength + second.byteLength);
+  expect(order).toEqual([1, 1, 1, 1, 2, 2]);
+});

@@ -128,7 +128,8 @@ class AsyncCommand:
     async def send(self, typed: Typed) -> None:
         """Sends TYPED to the command; End also ends what is sent. A Chunk goes in pieces the API takes."""
         if isinstance(typed, Chunk):
-            _typed(typed)
+            if not isinstance(typed.bytes, (bytes, bytearray, memoryview)):
+                raise TypeError(f"bytes must be bytes, not {typed.bytes!r}")
             for piece in pieces(typed.bytes):
                 await self._call.send(self._typed(inside_pb2.Typed(bytes=piece)))
             return
@@ -169,7 +170,7 @@ class AsyncChunks:
     block over it, or closing it, ends the call."""
 
     def __init__(
-        self, call: AsyncDuplex[Any, Chunk], chunk: Callable[[inside_pb2.Chunk], Message], *, cut: bool
+        self, call: AsyncDuplex[Any, Chunk], chunk: Callable[[inside_pb2.Chunk], Message], *, cut: bool = True
     ) -> None:
         self._call = call
         self._chunk = chunk

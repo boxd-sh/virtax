@@ -875,8 +875,10 @@ function chunks(call: ReturnType<Wire["duplex"]>, field: "typed" | "chunk"): Dup
     output: (async function* () {
       for await (const answer of call.answers) yield new Uint8Array(answer["bytes"] ?? []);
     })(),
+    // Every piece is put on the call at once, in order, so that what is said after a write not awaited comes after
+    // all of it.
     write: async (data) => {
-      for (const part of pieces(bytes(data))) await call.send({ [field]: { bytes: part } });
+      await Promise.all([...pieces(bytes(data))].map((part) => call.send({ [field]: { bytes: part } })));
     },
     end: () => call.end(),
     close: async () => call.cancel(),
@@ -934,7 +936,7 @@ function processOf(call: ReturnType<Wire["duplex"]>): Process {
     errors: errors.iterable,
     exit,
     write: async (data) => {
-      for (const part of pieces(bytes(data))) await call.send({ typed: { bytes: part } });
+      await Promise.all([...pieces(bytes(data))].map((part) => call.send({ typed: { bytes: part } })));
     },
     end: async () => {
       await call.send({ typed: { end: true } });

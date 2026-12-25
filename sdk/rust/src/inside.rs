@@ -66,13 +66,27 @@ where
 }
 
 /// What is typed, its bytes in pieces of at most a piece.
-fn typed_pieces(typed: Typed) -> std::collections::VecDeque<Typed> {
+fn typed_pieces(typed: Typed) -> TypedPieces {
     match typed {
-        Typed::Chunk(bytes) => crate::pieces::cut(bytes)
-            .into_iter()
-            .map(Typed::Chunk)
-            .collect(),
-        other => std::collections::VecDeque::from([other]),
+        Typed::Chunk(bytes) => TypedPieces::Bytes(crate::pieces::cut(bytes)),
+        other => TypedPieces::One(Some(other)),
+    }
+}
+
+/// The pieces of one thing typed: its bytes cut, or the thing itself.
+enum TypedPieces {
+    Bytes(crate::pieces::Cut),
+    One(Option<Typed>),
+}
+
+impl Iterator for TypedPieces {
+    type Item = Typed;
+
+    fn next(&mut self) -> Option<Typed> {
+        match self {
+            Self::Bytes(cut) => cut.next().map(Typed::Chunk),
+            Self::One(one) => one.take(),
+        }
     }
 }
 

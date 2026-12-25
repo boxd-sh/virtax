@@ -1023,6 +1023,13 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       return { member };
     },
     "Cluster.Join": ({ request }) => {
+      // As control refuses at its door a node without a name or an address (given.rs), so that no member named ""
+      // joins.
+      const kind = request["node"]?.["worker"] ? "worker" : "ingress";
+      const node: W | undefined = request["node"]?.[kind];
+      for (const field of ["name", "at"]) {
+        if (!node?.[field]) throw new Failed("invalid", `the request leaves out node.${kind}.${field}`, { field: `node.${kind}.${field}` }, "virtax.NotGiven");
+      }
       const member = { node: request["node"], membership: "MEMBERSHIP_SERVING", health: "HEALTH_ALIVE", ...(request["node"]["worker"] ? { placement: "PLACEMENT_INCLUDED" } : {}) };
       state.members.push(member);
       happen({ node_joined: { node: (request["node"]["worker"] ?? request["node"]["ingress"])["name"] } });

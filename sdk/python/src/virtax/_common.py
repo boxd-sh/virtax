@@ -22,6 +22,8 @@ piece is cut to this, however the caller cut its bytes."""
 def pieces(given: bytes | bytearray | memoryview) -> Iterator[bytes]:
     """GIVEN in order, in pieces of at most PIECE bytes; nothing for nothing."""
     whole = memoryview(given)
+    # By bytes, whatever the view's items are; a view not laid out in one run is copied into one first.
+    whole = (whole if whole.c_contiguous else memoryview(bytes(whole))).cast("B")
     for at in range(0, len(whole), PIECE):
         yield whole[at : at + PIECE].tobytes()
 
