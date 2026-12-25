@@ -26,6 +26,9 @@ struct Pending {
     down: u32,
     events: u32,
     ejected: u32,
+    /// The slots an unplug waits on: the device the machine lets go of there
+    /// is the unplug's to tell, never `late`'s.
+    awaited: u32,
 }
 
 pub struct Hotplug {
@@ -108,22 +111,41 @@ impl Hotplug {
     }
 
     pub fn eject(&self, slot: usize, patience: Duration) -> std::io::Result<Ejected> {
-        lock(&self.pending).down |= bit(slot);
-        self.raise(Event::Slots)?;
+        {
+            let mut pending = lock(&self.pending);
+            pending.down |= bit(slot);
+            pending.awaited |= bit(slot);
+        }
+        if let Err(error) = self.raise(Event::Slots) {
+            lock(&self.pending).awaited &= !bit(slot);
+            return Err(error);
+        }
         let deadline = Instant::now() + patience;
         let mut pending = lock(&self.pending);
         while pending.ejected & bit(slot) == 0 {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
+                drop(pending);
+                // The root's lock before the slots', as the machine's eject
+                // takes them: the machine let go of the device as the wait
+                // ended, or it did not and never will in this wait.
+                let mut root = lock(&self.root);
+                let mut pending = lock(&self.pending);
+                pending.awaited &= !bit(slot);
+                if pending.ejected & bit(slot) != 0 {
+                    pending.ejected &= !bit(slot);
+                    return Ok(Ejected::ByTheMachine);
+                }
                 pending.down &= !bit(slot);
                 drop(pending);
                 if !self.takes_away {
                     return Ok(Ejected::Kept);
                 }
+                let taken = root.take_away(slot);
                 // Ended once the root's lock is let go: a device's threads
                 // end within the vmm's own bound, and nothing of the machine
                 // waits on them meanwhile.
-                let taken = lock(&self.root).take_away(slot);
+                drop(root);
                 drop(taken);
                 return Ok(Ejected::TakenAway);
             }
@@ -134,6 +156,7 @@ impl Hotplug {
                 .0;
         }
         pending.ejected &= !bit(slot);
+        pending.awaited &= !bit(slot);
         Ok(Ejected::ByTheMachine)
     }
 
@@ -149,11 +172,16 @@ impl Hotplug {
         let mut taken = Vec::new();
         {
             let mut root = lock(&self.root);
+            // Under the root's lock, as an unplug that stops waiting looks:
+            // a device an unplug waits on is that unplug's to tell.
+            let awaited = lock(&self.pending).awaited;
             for slot in &removed {
                 if let Some(function) = root.ejected(*slot) {
                     tracing::info!(slot, "the machine ejected a device");
-                    let label = function.label();
-                    late.push((label.kind, label.name.clone()));
+                    if awaited & bit(*slot) == 0 {
+                        let label = function.label();
+                        late.push((label.kind, label.name.clone()));
+                    }
                     taken.push(function);
                 }
             }
@@ -407,6 +435,99 @@ mod tests {
             *told.lock().unwrap(),
             vec![String::from("data")],
             "only the device in its slot is told of"
+        );
+    }
+
+    /// A machine's root and hotplug, and what it tells as let go late.
+    struct Bench {
+        root: Arc<Mutex<Root>>,
+        hotplug: Arc<Hotplug>,
+        told: Arc<Mutex<Vec<String>>>,
+    }
+
+    fn with_late() -> Bench {
+        let vm = crate::vm::arch::machine_for_tests();
+        let root = Arc::new(Mutex::new(Root::new()));
+        let hotplug = Arc::new(Hotplug::new(
+            root.clone(),
+            Arc::new(vm),
+            crate::vm::arch::EVENT_INTERRUPT,
+        ));
+        let told: Arc<Mutex<Vec<String>>> = Arc::default();
+        hotplug.on_let_go_late(Arc::new({
+            let told = told.clone();
+            move |_, name| told.lock().unwrap().push(name)
+        }));
+        Bench {
+            root,
+            hotplug,
+            told,
+        }
+    }
+
+    /// An unplug waits for the machine to let its device go, and it does:
+    /// the device is that unplug's to tell, and nothing is told of it as let
+    /// go late, which, coming after the unplug, would forget a device of the
+    /// same name plugged in the meantime.
+    #[test]
+    #[ignore = "needs /dev/kvm"]
+    fn a_device_an_unplug_waits_on_is_told_by_that_unplug_alone() {
+        let Bench {
+            root,
+            hotplug,
+            told,
+        } = with_late();
+        let slot = lock(&root).free().expect("a free slot");
+        assert!(lock(&root).place(slot, disk("data")));
+        let waiting = std::thread::spawn({
+            let hotplug = hotplug.clone();
+            move || hotplug.eject(slot, Duration::from_secs(5))
+        });
+        let asked = Instant::now();
+        while lock(&hotplug.pending).down & bit(slot) == 0 {
+            assert!(asked.elapsed() < Duration::from_secs(5), "the unplug asks");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Registers(hotplug.clone()).write(EJECTED, &bit(slot).to_le_bytes());
+        assert_eq!(
+            waiting.join().unwrap().expect("ejected"),
+            Ejected::ByTheMachine
+        );
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            *told.lock().unwrap(),
+            Vec::<String>::new(),
+            "nothing is told as let go late"
+        );
+        assert_eq!(lock(&root).slot_of(saved::Kind::Block, "data"), None);
+    }
+
+    /// The machine lets go of a device just as its unplug stops waiting and
+    /// takes it away: the slot is empty already, and it is free again, never
+    /// owed an eject the machine has made and will not make again.
+    #[test]
+    #[ignore = "needs /dev/kvm"]
+    fn a_device_let_go_as_its_unplug_stops_waiting_leaves_its_slot_free() {
+        let Bench { root, hotplug, .. } = with_late();
+        let slot = lock(&root).free().expect("a free slot");
+        assert!(lock(&root).place(slot, disk("data")));
+        let mut held = lock(&root);
+        let waiting = std::thread::spawn({
+            let hotplug = hotplug.clone();
+            move || hotplug.eject(slot, Duration::from_millis(50))
+        });
+        // The unplug's wait ends while the root is held: it waits for it.
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!waiting.is_finished(), "the unplug waits for the root");
+        // The machine's eject reaches the root first and the device leaves.
+        assert!(held.ejected(slot).is_some(), "the device leaves its slot");
+        drop(held);
+        let answer = waiting.join().unwrap().expect("an answer");
+        assert_ne!(answer, Ejected::Kept);
+        assert_eq!(
+            lock(&root).owed(),
+            Vec::<u32>::new(),
+            "no eject is owed for a slot the machine let go of"
         );
     }
 
