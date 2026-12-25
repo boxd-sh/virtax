@@ -1,14 +1,17 @@
-import type { Client, Device, Machine, Network, OciMachine } from "virtax";
+import type { Client, Device, Machine, NetState, Network, OciMachine } from "virtax";
 
 export async function fork(client: Client, source: OciMachine, network: Network): Promise<OciMachine> {
   const { device } = client.machine;
 
   const point = await client.machine.capture(source, { name: `fork of ${source.name}` });
+  // A net's egress is not taken over from the point: everything, unless it is given again.
+  const main = source.devices.find((existing): existing is NetState => existing.kind === "net" && existing.name === "main");
+  const egress = main?.egress;
 
   return client.machine.create({
     name: `fork of ${source.name}`,
     from: await client.image.point(point),
-    devices: [device.net({ name: "main", network })],
+    devices: [device.net({ name: "main", network, ...(egress !== undefined ? { egress } : {}) })],
   });
 }
 
@@ -24,7 +27,8 @@ export async function forkAll(client: Client, source: OciMachine, network: Netwo
     if (existing.kind === "block") {
       devices.push(device.block({ ...existing, disk: await client.disk.copy(point.disks[existing.name]!) }));
     } else {
-      devices.push(device.net({ name: existing.name, network }));
+      // A net's egress is not taken over from the point: everything, unless it is given again.
+      devices.push(device.net({ name: existing.name, network, ...(existing.egress !== undefined ? { egress: existing.egress } : {}) }));
     }
   }
 

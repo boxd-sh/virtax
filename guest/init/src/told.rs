@@ -178,6 +178,10 @@ impl Touched {
     }
 }
 
+/// The most directories a telling holds open for the files it writes; a
+/// file's past them is taken again by its way.
+const DIRECTORIES_HELD: usize = 256;
+
 /// Tells the machine under `root` its files: `told`, the whole of them.
 /// `earlier` is what init was told at the last telling of this boot: a file
 /// it names that the record does not (none is kept yet), and that is not
@@ -248,7 +252,7 @@ pub fn tell(root: &Path, told: &[File], earlier: &[File]) -> io::Result<()> {
         let mut written =
             crate::machine::stage_file(root, file, refuse, crate::machine::Durable::Later)?;
         written.let_go();
-        written.share(&mut directories);
+        written.share(&mut directories, DIRECTORIES_HELD);
         staged.push(written);
     }
     let recorded_paths: BTreeSet<&str> = recorded.iter().map(|wrote| wrote.path.as_str()).collect();
@@ -307,6 +311,8 @@ pub fn tell(root: &Path, told: &[File], earlier: &[File]) -> io::Result<()> {
     // From the first rename until this telling settles, what it placed may
     // be in memory only: a telling until then writes every file again.
     settled_roots().remove(&root_at);
+    // The record's directory taken again by its way, as each file's is.
+    let record_directory = crate::way::existing(&top, record_parent)?;
     record.place_in(&record_directory)?;
     touched.add(&record_directory, record_parent, record_name)?;
     // Each directory taken again by its way once for the files after one

@@ -798,18 +798,18 @@ fn measure_tellings_cold_and_warm() {
     }
 }
 
-/// A telling of any size holds few files open: one of 5,000 files works
-/// with init's own limit as PID 1 (1,024 open files), in a process of its
-/// own so that no other test runs under that limit.
-#[test]
-fn a_telling_of_5000_files_works_within_inits_own_limit_of_open_files() {
+/// Runs the ignored test `test` of this binary in a process of its own,
+/// under init's own limit as PID 1 (1,024 open files), so that no other test
+/// runs under that limit; whether it passed is read from what it says, since
+/// another test may reap any child of this process first.
+fn under_inits_limit(test: &str) {
     use std::io::Read as _;
     use std::os::unix::process::CommandExt as _;
     let mut child = std::process::Command::new(std::env::current_exe().unwrap());
     child
         .args([
             "--exact",
-            "told::tests::with_inits_limit_a_telling_of_5000_files",
+            test,
             "--ignored",
             "--nocapture",
             "--test-threads=1",
@@ -856,6 +856,44 @@ fn a_telling_of_5000_files_works_within_inits_own_limit_of_open_files() {
         said.contains("test result: ok. 1 passed"),
         "{said}{said_wrong}"
     );
+}
+
+/// A telling of any size holds few files open: one of 5,000 files works
+/// within init's own limit.
+#[test]
+fn a_telling_of_5000_files_works_within_inits_own_limit_of_open_files() {
+    under_inits_limit("told::tests::with_inits_limit_a_telling_of_5000_files");
+}
+
+/// A telling into any number of directories holds few of them open: one
+/// into 2,000 directories works within init's own limit.
+#[test]
+fn a_telling_into_2000_directories_works_within_inits_own_limit_of_open_files() {
+    under_inits_limit("told::tests::with_inits_limit_a_telling_into_2000_directories");
+}
+
+/// Run by the test above, in a process of its own under init's limit.
+#[test]
+#[ignore = "run by a_telling_into_2000_directories_works_within_inits_own_limit_of_open_files"]
+fn with_inits_limit_a_telling_into_2000_directories() {
+    let root = tempfile::tempdir().unwrap();
+    let told: Vec<File> = (0..2000)
+        .map(|n| file(&format!("/etc/app/{n}/k"), b"VAL"))
+        .collect();
+    tell(root.path(), &told, &[]).unwrap();
+    let mut renewed = told.clone();
+    renewed[1234].bytes = b"NEW".to_vec();
+    renewed.pop();
+    tell(root.path(), &renewed, &told).unwrap();
+    assert_eq!(
+        std::fs::read(at(root.path(), "/etc/app/1234/k")).unwrap(),
+        b"NEW"
+    );
+    assert_eq!(
+        std::fs::read(at(root.path(), "/etc/app/0/k")).unwrap(),
+        b"VAL"
+    );
+    assert!(!at(root.path(), "/etc/app/1999/k").exists());
 }
 
 /// Run by the test above, in a process of its own under init's limit.
