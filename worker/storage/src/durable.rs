@@ -60,9 +60,9 @@ pub fn copy_waits(_path: &std::path::Path) {}
 
 #[cfg(feature = "testing")]
 pub use model::{
-    PowerLoss, copy_waits, dir_removed, dir_synced, fail_records, fail_syncs, record_fails,
-    removed, slow_copies, slow_starts, slow_syncs, start_waits, sync_fails, sync_waits, synced,
-    watch,
+    PowerLoss, copy_syncs, copy_waits, dir_removed, dir_synced, fail_records, fail_syncs,
+    record_fails, removed, slow_copies, slow_starts, slow_syncs, start_waits, sync_fails,
+    sync_waits, synced, watch,
 };
 
 #[cfg(feature = "testing")]
@@ -81,6 +81,8 @@ mod model {
         slow: Vec<(PathBuf, std::time::Duration)>,
         /// Where a copy's segment's sync answers only after this long.
         slow_copies: Vec<(PathBuf, std::time::Duration)>,
+        /// The syncs of copies' segments begun, by the segment's path.
+        copy_syncs: Vec<PathBuf>,
         /// Where a write begins only after this long, for now.
         slow_starts: Vec<(PathBuf, std::time::Duration)>,
         /// Files a sync of failed: as the kernel marks the pages of a failed
@@ -153,7 +155,23 @@ mod model {
         }
     }
 
+    /// How many syncs of copies' segments under `root` have begun.
+    pub fn copy_syncs(root: &Path) -> usize {
+        watched().as_ref().map_or(0, |watched| {
+            watched
+                .copy_syncs
+                .iter()
+                .filter(|path| path.starts_with(root))
+                .count()
+        })
+    }
+
     pub fn copy_waits(path: &Path) {
+        if let Some(watched) = watched().as_mut()
+            && watched.roots.iter().any(|root| path.starts_with(root))
+        {
+            watched.copy_syncs.push(path.to_path_buf());
+        }
         let slow = watched().as_ref().and_then(|watched| {
             watched
                 .slow_copies

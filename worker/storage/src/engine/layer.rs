@@ -2338,6 +2338,27 @@ impl Layer {
         Ok(())
     }
 
+    /// Syncs what of the copy's log lies from segment `from` on: the part
+    /// the pool does not have yet, at a freeze with the push behind.
+    pub fn sync_from(&self, from: u32) -> Result<(), StoreError> {
+        let _syncing = self
+            .syncing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let tail: Vec<u32> = self
+            .log()
+            .dirty
+            .iter()
+            .copied()
+            .filter(|ordinal| *ordinal >= from)
+            .collect();
+        for ordinal in &tail {
+            self.store.sync(*ordinal)?;
+            self.log().dirty.remove(ordinal);
+        }
+        Ok(())
+    }
+
     pub fn sync(&self) -> Result<(), StoreError> {
         let _syncing = self
             .syncing

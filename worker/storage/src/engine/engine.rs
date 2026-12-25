@@ -3176,10 +3176,20 @@ impl Engine {
                     // soon after a freeze made it may not have its link safe
                     // yet, and its log on the disk without it would be found
                     // by nothing.
-                    if !syncing.make_follows_safe() {
-                        tracing::warn!(layer = %syncing.name, "a frozen layer's copy was not synced on this worker's disk: the record of the layer it follows was not made safe; it is synced again before the layer is told whole");
-                    } else if let Err(error) = syncing.sync() {
-                        tracing::warn!(layer = %syncing.name, %error, "a frozen layer's copy was not synced on this worker's disk; it is synced again before the layer is told whole");
+                    // The copy is made safe behind its Whole (see
+                    // `made_safe_behind`), but for what the pool does not
+                    // have yet: with the push behind, where the layer ends is
+                    // recorded on the hold, and the layer must reach it after
+                    // a power loss to be told whole. That tail alone is synced
+                    // now; what is pushed already is the pool's.
+                    if behind {
+                        if !syncing.make_follows_safe() {
+                            tracing::warn!(layer = %syncing.name, "a frozen layer's unpushed tail was not synced on this worker's disk: the record of the layer it follows was not made safe");
+                        } else if let Err(error) =
+                            syncing.sync_from(syncing.store.ordinal(pushed))
+                        {
+                            tracing::warn!(layer = %syncing.name, %error, "a frozen layer's unpushed tail was not synced on this worker's disk");
+                        }
                     }
                 });
         }
