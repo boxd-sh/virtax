@@ -14,8 +14,9 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::codegen::BoxStream;
 use tonic::{Request, Response, Status, Streaming};
 use virtax_init_proto::files::{
-    Entry, ListRequest, MkdirRequest, Read, ReadRequest, RealpathAnswer, RealpathRequest,
-    RemoveAnswer, RemoveRequest, RenameRequest, StatRequest, WriteRequest,
+    Entry, ListRequest, MkdirRequest, OpenRequest, Opened, PieceRead, Read, ReadRequest,
+    RealpathAnswer, RealpathRequest, RemoveAnswer, RemoveRequest, RenameRequest, StatRequest,
+    WriteRequest, open_request, opened,
 };
 
 use failure::Failure;
@@ -33,12 +34,16 @@ type Placing = dyn Fn() -> Result<Place, Status> + Send + Sync;
 
 pub struct Files {
     place: Box<Placing>,
+    /// How many files Open holds now: init is PID 1, and its commands,
+    /// connections and files share its descriptors.
+    held: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Files {
     pub fn new(place: impl Fn() -> Result<Place, Status> + Send + Sync + 'static) -> Self {
         Self {
             place: Box::new(place),
+            held: std::sync::Arc::default(),
         }
     }
 
@@ -48,6 +53,44 @@ impl Files {
 
     fn place(&self) -> Result<Place, Status> {
         (self.place)()
+    }
+}
+
+/// The most bytes one piece of an opened file answers: a larger piece asked
+/// is answered with this many.
+const MOST_PIECE: u64 = 1 << 20;
+
+/// The most files Open holds at once in the machine; one more is refused
+/// (RESOURCE_EXHAUSTED) until one is let go.
+#[cfg(not(test))]
+const MOST_HELD: usize = 256;
+#[cfg(test)]
+const MOST_HELD: usize = 8;
+
+/// How long an opened file whose caller asks nothing is held: then it is let
+/// go, and a piece asked after fails.
+#[cfg(not(test))]
+const IDLE: std::time::Duration = std::time::Duration::from_secs(600);
+#[cfg(test)]
+const IDLE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// One file Open holds, counted until it is let go.
+struct Holding(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl Holding {
+    fn take(held: &std::sync::Arc<std::sync::atomic::AtomicUsize>) -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        held.try_update(Ordering::AcqRel, Ordering::Acquire, |now| {
+            (now < MOST_HELD).then_some(now + 1)
+        })
+        .ok()
+        .map(|_| Self(std::sync::Arc::clone(held)))
+    }
+}
+
+impl Drop for Holding {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
 }
 
@@ -98,6 +141,87 @@ async fn streamed<T: Send + 'static>(
 
 #[tonic::async_trait]
 impl virtax_init_proto::files::files_server::Files for Files {
+    async fn open(
+        &self,
+        request: Request<Streaming<OpenRequest>>,
+    ) -> Result<Response<BoxStream<Opened>>, Status> {
+        let mut asked = request.into_inner();
+        let Some(OpenRequest {
+            request: Some(open_request::Request::Start(start)),
+        }) = asked.message().await?
+        else {
+            return Err(Status::invalid_argument(
+                "an open begins with the path of the file it opens",
+            ));
+        };
+        let given = Given::parse(start.path)?;
+        let holding = Holding::take(&self.held).ok_or_else(|| {
+            Status::resource_exhausted("too many files are held open in the machine")
+        })?;
+        let (file, entry) = answer(as_user(self.place()?, start.user, move |place| {
+            ops::opened(place, &given).map_err(Status::from)
+        }))
+        .await?;
+        let file = std::sync::Arc::new(file);
+        let (answers, answered) = mpsc::channel(4);
+        let _ = answers
+            .send(Ok(Opened {
+                opened: Some(opened::Opened::Entry(entry)),
+            }))
+            .await;
+        // The file is held for as long as this goes on: it is let go when the
+        // caller ends what it asks, its stream fails or is cut, or no one
+        // reads the answers any more.
+        tokio::spawn(async move {
+            let _holding = holding;
+            loop {
+                let next = tokio::select! {
+                    next = asked.message() => next,
+                    () = answers.closed() => return,
+                    () = tokio::time::sleep(IDLE) => {
+                        tracing::debug!("an opened file whose caller asked nothing for so long is let go");
+                        return;
+                    }
+                };
+                let piece = match next {
+                    Ok(Some(OpenRequest {
+                        request: Some(open_request::Request::Piece(piece)),
+                    })) => piece,
+                    Ok(Some(_)) => {
+                        let _ = answers
+                            .send(Err(Status::invalid_argument(
+                                "after its opening, an open asks for pieces only",
+                            )))
+                            .await;
+                        return;
+                    }
+                    Ok(None) | Err(_) => return,
+                };
+                let held = std::sync::Arc::clone(&file);
+                let offset = piece.offset;
+                let length = usize::try_from(piece.length.min(MOST_PIECE)).unwrap_or(0);
+                let read =
+                    tokio::task::spawn_blocking(move || ops::piece_of(&held, offset, length)).await;
+                let answer = match read {
+                    Ok(Ok(bytes)) => Ok(Opened {
+                        opened: Some(opened::Opened::Piece(PieceRead { offset, bytes })),
+                    }),
+                    Ok(Err(error)) => Err(Status::internal(format!(
+                        "the opened file cannot be read: {error}"
+                    ))),
+                    Err(error) => Err(Status::internal(format!(
+                        "the opened file cannot be read: {error}"
+                    ))),
+                };
+                let failed = answer.is_err();
+                if answers.send(answer).await.is_err() || failed {
+                    return;
+                }
+            }
+        });
+        Ok(Response::new(Box::pin(ReceiverStream::new(answered))))
+    }
+
     async fn read(
         &self,
         request: Request<ReadRequest>,
