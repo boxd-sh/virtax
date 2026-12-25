@@ -1,6 +1,7 @@
 use std::fs::File;
 use std::io::Write;
 use std::os::fd::{BorrowedFd, OwnedFd};
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -11,7 +12,7 @@ use nix::sys::stat::{FchmodatFlags, FileStat, Mode, fchmod, fchmodat, fstat, fst
 use nix::unistd::{Gid, Uid, UnlinkatFlags, fchown, unlinkat};
 use tokio::sync::mpsc;
 use tonic::Status;
-use virtax_init_proto::files::{Chunk, End, Entry, Read, read};
+use virtax_init_proto::files::{Chunk, End, Entry, EntryType, Read, read};
 
 use super::failure::{At, Failure, Kind};
 use super::user::Place;
@@ -47,26 +48,111 @@ pub(crate) fn realpath(place: &Place, given: &Given) -> Result<Vec<u8>, Failure>
         .at(given.bytes())
 }
 
+/// How many times the opening of a file that was renamed over between its
+/// look and its opening is tried before it is refused.
+const OPENINGS: usize = 5;
+
+/// Why one opening of a file did not come to a file opened.
+pub(crate) enum Opening {
+    /// Another file came to the path between the look and the opening: try again.
+    Overtaken,
+    Refused(Failure),
+}
+
+impl From<Failure> for Opening {
+    fn from(failure: Failure) -> Self {
+        Self::Refused(failure)
+    }
+}
+
+/// `open` tried until it is not overtaken, at most OPENINGS times: a file
+/// renamed over the path again and again is refused as missing, as the
+/// file looked at is.
+pub(crate) fn tried<T>(
+    path: &[u8],
+    mut open: impl FnMut() -> Result<T, Opening>,
+) -> Result<T, Failure> {
+    for _ in 1..OPENINGS {
+        match open() {
+            Ok(opened) => return Ok(opened),
+            Err(Opening::Refused(failure)) => return Err(failure),
+            Err(Opening::Overtaken) => {}
+        }
+    }
+    match open() {
+        Ok(opened) => Ok(opened),
+        Err(Opening::Refused(failure)) => Err(failure),
+        Err(Opening::Overtaken) => Err(Failure::At(Kind::NotFound, path.to_vec())),
+    }
+}
+
 /// The regular file at `given`, opened once to be read, with its entry: the
 /// file that is at the path now, whatever is renamed over the path or
-/// removed from it after.
+/// removed from it after. The entry is of that file: its size, mode, times
+/// and owner are read from it, and only its name and how the path reaches it
+/// from the path.
 pub(crate) fn opened(place: &Place, given: &Given) -> Result<(File, Entry), Failure> {
     let absolute = given.absolute(place.home());
     let path = given.bytes();
-    let found = open(place.root(), &absolute, OFlag::O_PATH).at(path)?;
-    let seen = regular(&fstat(&found).at(path)?, path)?;
-    let opened = open(
-        place.root(),
-        &absolute,
-        OFlag::O_RDONLY | OFlag::O_NONBLOCK | OFlag::O_NOCTTY,
-    )
-    .at(path)?;
-    let now = regular(&fstat(&opened).at(path)?, path)?;
-    if (now.st_dev, now.st_ino) != (seen.st_dev, seen.st_ino) {
-        return Err(Failure::At(Kind::NotFound, path.to_vec()));
+    let (opened, stat) = tried(path, || {
+        let found = open(place.root(), &absolute, OFlag::O_PATH).at(path)?;
+        let seen = regular(&fstat(&found).at(path)?, path)?;
+        let opened = open(
+            place.root(),
+            &absolute,
+            OFlag::O_RDONLY | OFlag::O_NONBLOCK | OFlag::O_NOCTTY,
+        )
+        .at(path)?;
+        let now = regular(&fstat(&opened).at(path)?, path)?;
+        if (now.st_dev, now.st_ino) != (seen.st_dev, seen.st_ino) {
+            return Err(Opening::Overtaken);
+        }
+        Ok((opened, now))
+    })?;
+    let link = linked(place.root(), &absolute);
+    Ok((
+        File::from(opened),
+        described(&stat, path.to_vec(), given.name(), link),
+    ))
+}
+
+/// What the path itself is, when it is a symlink: what it points at. A path
+/// renamed over since, or that cannot be looked at, says nothing.
+fn linked(root: BorrowedFd<'_>, absolute: &[u8]) -> Option<Vec<u8>> {
+    let own = open(root, absolute, OFlag::O_PATH | OFlag::O_NOFOLLOW).ok()?;
+    let stat = fstat(&own).ok()?;
+    (Type::of(&stat) == Type::Symlink)
+        .then(|| nix::fcntl::readlinkat(&own, "").ok())
+        .flatten()
+        .map(std::ffi::OsString::into_vec)
+}
+
+/// The entry of an opened regular file, from what the file itself says.
+pub(crate) fn described(
+    stat: &FileStat,
+    path: Vec<u8>,
+    name: Vec<u8>,
+    link: Option<Vec<u8>>,
+) -> Entry {
+    let kind = match link {
+        Some(_) => EntryType::Symlink,
+        None => EntryType::File,
+    };
+    Entry {
+        name,
+        path,
+        r#type: kind.into(),
+        target: Some(EntryType::File.into()),
+        size: u64::try_from(stat.st_size).unwrap_or(0),
+        mode: permissions(stat),
+        modified: Some(prost_types::Timestamp {
+            seconds: stat.st_mtime,
+            nanos: i32::try_from(stat.st_mtime_nsec).unwrap_or(0),
+        }),
+        uid: stat.st_uid,
+        gid: stat.st_gid,
+        symlink: link,
     }
-    let described = entry(place.root(), &absolute, path.to_vec(), given.name()).at(path)?;
-    Ok((File::from(opened), described))
 }
 
 /// At most `length` bytes of `file` from `offset`: fewer only at its end.

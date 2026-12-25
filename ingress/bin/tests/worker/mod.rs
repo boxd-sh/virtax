@@ -31,6 +31,10 @@ const PIECE: usize = 32 * 1024;
 /// `Open`, which answers it UNIMPLEMENTED.
 pub const BEFORE_OPEN: &str = ".before-open";
 
+/// A file in the fake init's root that makes it hold as many files open as it
+/// may: Open answers RESOURCE_EXHAUSTED.
+pub const ALL_HELD: &str = ".all-held";
+
 pub async fn start(address: IpAddr, root: PathBuf) -> SocketAddr {
     let before_open = root.join(BEFORE_OPEN);
     let init = Backend::fake(root).init(&MachineId::from("m1"));
@@ -404,7 +408,7 @@ fn file_status(failed: FileFailed) -> Status {
         | FileFailed::BadPath
         | FileFailed::SizeMismatch { .. }
         | FileFailed::NoSuchUser(_) => Status::invalid_argument(reason),
-        FileFailed::NoSpace(_) => Status::resource_exhausted(reason),
+        FileFailed::NoSpace(_) | FileFailed::TooManyOpen => Status::resource_exhausted(reason),
         FileFailed::IoError(_) | FileFailed::Unreachable(_) => Status::unavailable(reason),
     }
 }
@@ -448,6 +452,11 @@ impl wire_files::files_server::Files for FakeFiles {
     ) -> Result<Response<Answers<wire_files::Opened>>, Status> {
         if self.1.exists() {
             return Err(Status::unimplemented("unknown method Open"));
+        }
+        if self.1.with_file_name(ALL_HELD).exists() {
+            return Err(Status::resource_exhausted(
+                "too many files are held open in the machine",
+            ));
         }
         let mut asked = request.into_inner();
         let Some(wire_files::OpenRequest {

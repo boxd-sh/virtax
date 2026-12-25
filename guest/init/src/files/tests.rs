@@ -1469,3 +1469,172 @@ async fn only_a_regular_file_is_opened() {
         );
     }
 }
+
+/// A start of an open of `path`.
+fn opening(path: &[u8]) -> proto::OpenRequest {
+    proto::OpenRequest {
+        request: Some(proto::open_request::Request::Start(proto::OpenStart {
+            path: path.to_vec(),
+            user: None,
+        })),
+    }
+}
+
+/// The entry an opened or read file is said to have is of that file, never of
+/// one renamed over its path as it was opened: its size is what is read of it,
+/// for Read and for Open, while the path is renamed over again and again.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_entry_of_a_file_opened_is_of_the_file_opened_while_its_path_is_renamed_over() {
+    let machine = Machine::start().await;
+    let at = machine.at("/home/me/state");
+    let new = machine.at("/home/me/state.new");
+    fs::write(&at, vec![b'0'; 1000]).unwrap();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let renaming = std::thread::spawn({
+        let (at, new, stop) = (at.clone(), new.clone(), std::sync::Arc::clone(&stop));
+        move || {
+            let mut round = 0usize;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                round += 1;
+                fs::write(
+                    &new,
+                    vec![b'0' + (round % 10) as u8; 1000 * (1 + round % 3)],
+                )
+                .unwrap();
+                fs::rename(&new, &at).unwrap();
+                std::thread::sleep(Duration::from_micros(300));
+            }
+        }
+    });
+    let (mut reads, mut opens) = (0, 0);
+    for _ in 0..300 {
+        let mut said = machine
+            .client
+            .clone()
+            .read(ReadRequest {
+                path: b"state".to_vec(),
+                offset: None,
+                length: None,
+                user: None,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let (mut size, mut arrived) = (None, 0);
+        while let Some(read) = said.message().await.unwrap() {
+            match read.read {
+                Some(read::Read::Entry(entry)) => size = Some(entry.size),
+                Some(read::Read::Chunk(chunk)) => arrived += chunk.bytes.len() as u64,
+                _ => {}
+            }
+        }
+        assert_eq!(size, Some(arrived), "a Read's entry is of the file read");
+        reads += 1;
+
+        let (ask, asked) = mpsc::channel(2);
+        ask.send(opening(b"state")).await.unwrap();
+        ask.send(piece(0, 1 << 20)).await.unwrap();
+        let mut answers = machine
+            .client
+            .clone()
+            .open(ReceiverStream::new(asked))
+            .await
+            .unwrap()
+            .into_inner();
+        let Some(proto::opened::Opened::Entry(entry)) = answers
+            .message()
+            .await
+            .unwrap()
+            .and_then(|opened| opened.opened)
+        else {
+            panic!("an open answers its entry first");
+        };
+        let bytes = chunk(&mut answers).await;
+        assert_eq!(
+            entry.size,
+            bytes.len() as u64,
+            "an Open's entry is of the file opened"
+        );
+        opens += 1;
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    renaming.join().unwrap();
+    assert_eq!((reads, opens), (300, 300));
+}
+
+/// An opening overtaken by a rename between its look and its opening is
+/// tried again, so that a file that was at the path all along is not said to
+/// be missing; one overtaken every time is.
+#[test]
+fn an_opening_overtaken_by_a_rename_is_tried_again() {
+    use super::ops::{Opening, tried};
+    let mut tries = 0;
+    let opened = tried(b"f", || {
+        tries += 1;
+        match tries {
+            1 | 2 => Err(Opening::Overtaken),
+            _ => Ok(tries),
+        }
+    });
+    assert!(matches!(opened, Ok(3)));
+    let mut tries = 0;
+    let missing = tried::<()>(b"f", || {
+        tries += 1;
+        Err(Opening::Overtaken)
+    });
+    assert!(missing.is_err());
+    assert_eq!(tries, 5, "tried a few times, then refused");
+}
+
+/// Init holds at most so many files for Open at once; one more is refused
+/// RESOURCE_EXHAUSTED until one is let go. A file whose caller asks nothing
+/// for so long is let go, and a piece asked after fails.
+#[tokio::test]
+async fn init_holds_so_many_files_open_at_most_and_lets_an_idle_one_go() {
+    let machine = Machine::start().await;
+    let at = machine.at("/home/me/f");
+    fs::write(&at, b"contents").unwrap();
+    let mut holding = Vec::new();
+    for _ in 0..super::MOST_HELD {
+        let (ask, asked) = mpsc::channel(2);
+        ask.send(opening(b"f")).await.unwrap();
+        let answers = machine
+            .client
+            .clone()
+            .open(ReceiverStream::new(asked))
+            .await
+            .unwrap()
+            .into_inner();
+        holding.push((ask, answers));
+    }
+    let refused = machine
+        .client
+        .clone()
+        .open(tokio_stream::iter([opening(b"f")]).chain(tokio_stream::pending()))
+        .await
+        .map(|_| ())
+        .expect_err("one more is refused");
+    assert_eq!(refused.code(), Code::ResourceExhausted, "{refused:?}");
+    drop(holding.pop());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (ask, asked) = mpsc::channel(2);
+    ask.send(opening(b"f")).await.unwrap();
+    let mut answers = machine
+        .client
+        .clone()
+        .open(ReceiverStream::new(asked))
+        .await
+        .expect("one let go, another held")
+        .into_inner();
+    answers.message().await.unwrap().expect("its entry");
+    drop(holding);
+
+    tokio::time::sleep(super::IDLE + Duration::from_millis(300)).await;
+    assert!(!held(&at), "let go after asking nothing for so long");
+    let _ = ask.send(piece(0, 4)).await;
+    let after = answers.message().await;
+    assert!(
+        !matches!(after, Ok(Some(_))),
+        "a piece asked of a file let go fails: {after:?}"
+    );
+}

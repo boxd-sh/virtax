@@ -34,12 +34,16 @@ type Placing = dyn Fn() -> Result<Place, Status> + Send + Sync;
 
 pub struct Files {
     place: Box<Placing>,
+    /// How many files Open holds now: init is PID 1, and its commands,
+    /// connections and files share its descriptors.
+    held: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Files {
     pub fn new(place: impl Fn() -> Result<Place, Status> + Send + Sync + 'static) -> Self {
         Self {
             place: Box::new(place),
+            held: std::sync::Arc::default(),
         }
     }
 
@@ -55,6 +59,40 @@ impl Files {
 /// The most bytes one piece of an opened file answers: a larger piece asked
 /// is answered with this many.
 const MOST_PIECE: u64 = 1 << 20;
+
+/// The most files Open holds at once in the machine; one more is refused
+/// (RESOURCE_EXHAUSTED) until one is let go.
+#[cfg(not(test))]
+const MOST_HELD: usize = 256;
+#[cfg(test)]
+const MOST_HELD: usize = 8;
+
+/// How long an opened file whose caller asks nothing is held: then it is let
+/// go, and a piece asked after fails.
+#[cfg(not(test))]
+const IDLE: std::time::Duration = std::time::Duration::from_secs(600);
+#[cfg(test)]
+const IDLE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// One file Open holds, counted until it is let go.
+struct Holding(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl Holding {
+    fn take(held: &std::sync::Arc<std::sync::atomic::AtomicUsize>) -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        held.try_update(Ordering::AcqRel, Ordering::Acquire, |now| {
+            (now < MOST_HELD).then_some(now + 1)
+        })
+        .ok()
+        .map(|_| Self(std::sync::Arc::clone(held)))
+    }
+}
+
+impl Drop for Holding {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
 
 pub fn not_begun() -> Status {
     Status::unavailable("the machine has not begun: its files cannot be reached yet")
@@ -117,6 +155,9 @@ impl virtax_init_proto::files::files_server::Files for Files {
             ));
         };
         let given = Given::parse(start.path)?;
+        let holding = Holding::take(&self.held).ok_or_else(|| {
+            Status::resource_exhausted("too many files are held open in the machine")
+        })?;
         let (file, entry) = answer(as_user(self.place()?, start.user, move |place| {
             ops::opened(place, &given).map_err(Status::from)
         }))
@@ -132,10 +173,15 @@ impl virtax_init_proto::files::files_server::Files for Files {
         // caller ends what it asks, its stream fails or is cut, or no one
         // reads the answers any more.
         tokio::spawn(async move {
+            let _holding = holding;
             loop {
                 let next = tokio::select! {
                     next = asked.message() => next,
                     () = answers.closed() => return,
+                    () = tokio::time::sleep(IDLE) => {
+                        tracing::debug!("an opened file whose caller asked nothing for so long is let go");
+                        return;
+                    }
                 };
                 let piece = match next {
                     Ok(Some(OpenRequest {

@@ -217,6 +217,9 @@ pub enum FileFailed {
     IoError(FilePath),
     #[error("the machine has no such user")]
     NoSuchUser(String),
+    /// The machine holds as many files open for reading as it may.
+    #[error("Too many open files")]
+    TooManyOpen,
     #[error("{0}")]
     Unreachable(String),
 }

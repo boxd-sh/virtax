@@ -600,17 +600,22 @@ impl Reach {
             )),
         };
         let _ = ask.send(Bytes::from(start.encode_to_vec())).await;
-        let unknown = |status: &Status| status.code() == Code::Unimplemented;
+        // An init from before Open is read at the path, as before; one that
+        // holds as many files as it may is refused, never read at the path,
+        // which would not be one file.
+        let refused = |status: Status| match status.code() {
+            Code::Unimplemented => Ok(super::Opening::Unknown),
+            Code::ResourceExhausted => Err(FileFailed::TooManyOpen),
+            _ => Err(file_failure(&path, user, &status)),
+        };
         let mut answers = match self.call(Method::Open, said).await {
             Ok(answers) => answers,
-            Err(status) if unknown(&status) => return Ok(super::Opening::Unknown),
-            Err(status) => return Err(file_failure(&path, user, &status)),
+            Err(status) => return refused(status),
         };
         let first = match answers.message().await {
             Ok(Some(first)) => first,
             Ok(None) => return Err(FileFailed::Unreachable("the open was cut short".to_owned())),
-            Err(status) if unknown(&status) => return Ok(super::Opening::Unknown),
-            Err(status) => return Err(file_failure(&path, user, &status)),
+            Err(status) => return refused(status),
         };
         let opened = wire_files::Opened::decode(first.bytes.as_slice())
             .map_err(|error| FileFailed::Unreachable(error.to_string()))?;

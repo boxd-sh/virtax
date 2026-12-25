@@ -317,6 +317,35 @@ async fn reaches_init_through_the_worker_the_machine_is_on() {
     drop(file);
     drop(sftp);
 
+    // An init that holds as many files as it may refuses one more, and the
+    // client is told so: the file is never read at its path instead, and the
+    // session opens files again once init can hold them.
+    std::fs::write(root.join(worker::ALL_HELD), b"").unwrap();
+    let channel = handle.channel_open_session().await.unwrap();
+    channel.request_subsystem(true, "sftp").await.unwrap();
+    let sftp = russh_sftp::client::SftpSession::new(channel.into_stream())
+        .await
+        .unwrap();
+    let all_held = sftp.open("/inside.txt").await.err().expect("refused");
+    assert!(
+        all_held.to_string().contains("Too many open files"),
+        "{all_held}"
+    );
+    std::fs::remove_file(root.join(worker::ALL_HELD)).unwrap();
+    std::fs::write(root.join("state"), vec![b'A'; 3 << 20]).unwrap();
+    let mut file = sftp.open("/state").await.unwrap();
+    file.read_exact(&mut piece).await.unwrap();
+    std::fs::write(root.join("state.new"), vec![b'B'; 1 << 20]).unwrap();
+    std::fs::rename(root.join("state.new"), root.join("state")).unwrap();
+    file.seek(std::io::SeekFrom::Start(2 << 20)).await.unwrap();
+    file.read_exact(&mut piece).await.unwrap();
+    assert!(
+        piece.iter().all(|byte| *byte == b'A'),
+        "held, not read at its path"
+    );
+    drop(file);
+    drop(sftp);
+
     // Under an init from before `Open`, a session reads its files at their
     // path, as before: they are read all the same.
     std::fs::write(root.join(worker::BEFORE_OPEN), b"").unwrap();
