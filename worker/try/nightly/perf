@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""The nightly stage `perf`: many samples of what the operations stage times five times, so that a step can be told
+from noise. It times them as the operations stage does (its own Operations: the call and the wait in one go on the
+control host, the answer asked again every 2 ms), on machines it makes and removes itself, labelled as the nightly's
+own; it never touches a machine it did not make (none labelled virtax.beside, nor anyone's).
+
+  wakes      a 2 GiB machine of alpine, idle, hibernated (--wait) and woken N times; after each wake its memory is
+             checked (a marker in /dev/shm). perf_hibernate_seconds, perf_wake_answer_ms (call until its guest
+             answers an exec) and perf_wake_worker_ms (the worker's own part, from its log).
+  captures   N points of the running machine, each removed once ready, from the ask until the point is ready:
+             perf_point_wait_ms_idle (the machine idle); perf_point_wait_ms_writer (a second 2 GiB machine running
+             the stress stage's loop: a counter written into its memory, /dev/shm, every second); and
+             perf_point_wait_ms_disk_writer (a third, writing to a 4 GiB disk of its own, at /data, 4 MiB a second
+             in 4 KiB writes with an fsync each second, over a 256 MiB file, which must have grown by the end).
+  moves      when two x86-64 workers are alive, serving and included: MOVES live moves of the idle machine, each to
+             the other worker: perf_move_seconds (call until done) and perf_move_held_ms (how long the source worker
+             says it held the guest still, from its log); else skipped, and the notes say why.
+
+Each figure X is given as X_p50, X_p90 and X_worst (nearest rank), and X_count, how many samples it has. A part
+stops early when its share of the budget is spent, and says how many it took. N is NIGHTLY_PERF_SAMPLES (50
+unless set), MOVES NIGHTLY_PERF_MOVES (10).
+
+    perf --out DIR --budget SECONDS --run RUN
+    perf --cleanup --run RUN
+"""
+
+import importlib.util
+import os
+import sys
+import time
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import nightly  # noqa: E402
+
+
+def stage_module(name):
+    """The stage NAME of this directory, loaded as a module: its main runs only when it is called itself."""
+    loader = SourceFileLoader(f"nightly_{name}", str(HERE / name))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+operations = stage_module("operations")
+stress = stage_module("stress")
+
+SAMPLES = int(os.environ.get("NIGHTLY_PERF_SAMPLES", "50"))
+MOVES = int(os.environ.get("NIGHTLY_PERF_MOVES", "10"))
+# Each part's share of the time left for the work, in this order.
+SHARES = (("wakes", 0.30), ("captures", 0.55), ("moves", 0.15))
+# The disk writer: each second, 1024 writes of 4 KiB from a piece of random bytes, then one fsync (dd's conv=fsync),
+# into a 256 MiB file on the machine's own data disk, round and round; how far it got is in /dev/shm/written.
+DISK_WRITER = (
+    "head -c 4194304 /dev/urandom > /dev/shm/piece; "
+    "until mount | grep -q ' /data '; do sleep 0.2; done; "
+    "i=0; while :; do "
+    "dd if=/dev/shm/piece of=/data/written bs=4096 count=1024 seek=$(( (i % 64) * 1024 )) conv=notrunc,fsync "
+    "2>/dev/null; i=$((i + 1)); echo $i > /dev/shm/written; sleep 1; done"
+)
+DATA_DISK = "4G"
+
+
+def spread(stage, name, values, unit):
+    """NAME_p50, NAME_p90, NAME_worst and NAME_count of VALUES (seconds; given in ms when UNIT is ms)."""
+    scale = 1000.0 if unit == "ms" else 1.0
+    shown = [value * scale for value in values]
+    stage.figure(f"{name}_count", len(shown), "samples", "higher")
+    if not shown:
+        return
+    for suffix, value in (("p50", nightly.percentile(shown, 0.5)), ("p90", nightly.percentile(shown, 0.9)),
+                          ("worst", max(shown))):
+        stage.figure(f"{name}_{suffix}", value, unit, "lower")
+    stage.say(f"{name}: p50 {nightly.percentile(shown, 0.5):.3f}, p90 {nightly.percentile(shown, 0.9):.3f}, "
+              f"worst {max(shown):.3f} {unit} of {len(shown)}")
+
+
+class Perf:
+    def __init__(self, stage):
+        self.stage = stage
+        self.ops = operations.Operations(stage)
+        self.machine = None
+
+    def alpine(self, *extra, command=("sleep", "infinity")):
+        disk, _ = self.ops.disk_from_image(operations.IMAGE)
+        machine, _ = self.ops.machine(disk, *extra, memory="2G", command=command)
+        return machine
+
+    def written(self, machine):
+        """How many seconds of 4 MiB the disk writer in MACHINE has written, or None."""
+        ok, said = self.ops.inside(machine, "cat /dev/shm/written 2>/dev/null || echo 0")
+        return int(said) if ok and said.isdigit() else None
+
+    def wakes(self, until):
+        self.machine = self.alpine()
+        machine = self.machine
+        marker = self.ops.marked(machine)
+        logs = {worker: nightly.worker_log(worker) for worker in nightly.WORKERS}
+        slept, woke, worked, kept = [], [], [], 0
+        while len(woke) < SAMPLES and time.monotonic() < until:
+            _, began, ended = self.ops.must("machine", "hibernate", machine, "--wait")
+            slept.append(ended - began)
+            sizes = {worker: nightly.log_size(worker, path) for worker, path in logs.items() if path}
+            woke.append(self.ops.through(["machine", "wake", machine], self.ops.answering(machine), poll=0.002)[1])
+            kept += self.ops.holds(machine, marker)
+            took = self.ops.worker_wake(machine, logs, sizes)
+            if took is not None:
+                worked.append(took)
+        spread(self.stage, "perf_hibernate_seconds", slept, "s")
+        spread(self.stage, "perf_wake_answer_ms", woke, "ms")
+        spread(self.stage, "perf_wake_worker_ms", worked, "ms")
+        self.stage.check("a woken machine holds its memory", kept == len(woke), f"{kept} of {len(woke)} wakes")
+        self.stage.check("the worker says its own part of each wake", len(worked) == len(woke),
+                         f"{len(worked)} of {len(woke)} wakes" + ("" if all(logs.values()) else
+                                                                  "; a worker's log is not found"))
+        self.short("wakes", len(woke), SAMPLES)
+
+    def points(self, machine, until, most):
+        waits = []
+        while len(waits) < most and time.monotonic() < until:
+            answer, seconds = self.ops.through(["machine", "capture", machine, "--name", self.ops.name("point"),
+                                                "--label", self.ops.label], "$V point wait $id", "point", timeout=600)
+            waits.append(seconds)
+            self.stage.remove("point", answer["id"])
+        return waits
+
+    def captures(self, until):
+        """The points' waits of three machines, each given a third of the time left: idle, writing to its memory,
+        and writing to its disk."""
+        third = (until - time.monotonic()) / 3
+        idle = self.points(self.machine, time.monotonic() + third, SAMPLES)
+        spread(self.stage, "perf_point_wait_ms_idle", idle, "ms")
+        self.short("captures of the idle machine", len(idle), SAMPLES)
+        writer = self.alpine(command=("sh", "-c", stress.LOOP))
+        busy = self.points(writer, time.monotonic() + third, SAMPLES)
+        spread(self.stage, "perf_point_wait_ms_writer", busy, "ms")
+        self.short("captures of the machine writing to its memory", len(busy), SAMPLES)
+        self.stage.remove("machine", writer)
+        data, _ = self.ops.disk_empty(DATA_DISK)
+        disk_writer = self.alpine("--block", f"data={data}:/data", command=("sh", "-c", DISK_WRITER))
+        before = self.written(disk_writer)
+        synced = self.points(disk_writer, until, SAMPLES)
+        after = self.written(disk_writer)
+        spread(self.stage, "perf_point_wait_ms_disk_writer", synced, "ms")
+        self.short("captures of the machine writing to its disk", len(synced), SAMPLES)
+        self.stage.check("the disk writer wrote while its machine was captured",
+                         before is not None and after is not None and after > before,
+                         f"{before} seconds of 4 MiB written before the captures, {after} after")
+        self.stage.remove("machine", disk_writer)
+
+    def two_workers(self):
+        """The names of two x86-64 workers alive, serving and included, or why there are not two."""
+        ok, nodes, _ = self.stage.vx("node", "list", timeout=60)
+        if not ok or not isinstance(nodes, dict):
+            return None, f"the nodes cannot be listed: {nodes}"
+        workers = [member.get("name") for member in nodes.get("members") or []
+                   if member.get("kind") == "worker"
+                   and (member.get("health"), member.get("membership"), member.get("placement")) ==
+                   ("alive", "serving", "included")]
+        if len(workers) < 2:
+            return None, f"{len(workers)} worker alive, serving and included ({', '.join(workers) or 'none'})"
+        return workers[:2], None
+
+    def moves(self, until):
+        why = nightly.left_out("move")
+        workers, why = (None, why) if why else self.two_workers()
+        if not workers:
+            self.stage.notes.append(f"moves skipped: {why}.")
+            self.stage.say(f"moves skipped: {why}")
+            return
+        machine = self.machine
+        marker = self.ops.marked(machine)
+        logs = {worker: nightly.worker_log(worker) for worker in nightly.WORKERS}
+        took, held, moved, kept = [], [], 0, 0
+        while len(took) < MOVES and time.monotonic() < until:
+            before = self.ops.must("machine", "get", machine)[0].get("on")
+            path = logs.get(before)
+            since = nightly.log_size(before, path) if path else None
+            _, began, ended = self.ops.must("machine", "move", machine, "--wait", timeout=600)
+            took.append(ended - began)
+            held_ms, _ = nightly.move_held(before, path, since, machine)
+            if held_ms is not None:
+                held.append(held_ms / 1000)
+            moved += self.ops.must("machine", "get", machine)[0].get("on") != before
+            kept += self.ops.holds(machine, marker)
+        spread(self.stage, "perf_move_seconds", took, "s")
+        spread(self.stage, "perf_move_held_ms", held, "ms")
+        self.stage.check("a moved machine is on the other worker with its memory",
+                         moved == len(took) and kept == len(took), f"moved {moved}, memory kept {kept}, of {len(took)}")
+        self.stage.check("the source worker says how long each move held the guest", len(held) == len(took),
+                         f"{len(held)} of {len(took)} moves")
+        self.short("moves", len(took), MOVES)
+
+    def short(self, what, had, wanted):
+        if had < wanted:
+            self.stage.notes.append(f"{what}: {had} of {wanted} samples within the part's share of the budget.")
+
+
+def body(stage):
+    perf = Perf(stage)
+    stage.notes.append(f"Build {stage.sha or 'unknown'}; vx {stage.vx_path}; {SAMPLES} samples a part, timed on "
+                       f"{nightly.CONTROL} as the operations stage times them.")
+    work = stage.left()
+    began = time.monotonic()
+    spent = 0.0
+    for name, share in SHARES:
+        spent += share
+        until = began + work * spent
+        if name != "wakes" and perf.machine is None:
+            stage.notes.append(f"{name} skipped: the wakes' machine was not made.")
+            continue
+        stage.say(f"part {name}: begins with {stage.left():.0f} s left, until {until - time.monotonic():.0f} s on")
+        try:
+            getattr(perf, name)(until)
+        except operations.Gave as error:
+            stage.check(f"{name} gave what it should", False, str(error))
+
+
+if __name__ == "__main__":
+    nightly.main("perf", 120, body)
