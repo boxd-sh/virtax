@@ -184,6 +184,10 @@ pub struct Layer {
     /// nothing left to sync waits for one under way to end, so that what
     /// either took up is on the disk once it answers.
     syncing: Mutex<()>,
+    /// Segments of the log filled to their end and not synced yet: synced
+    /// in the background (see `Layer::sync_filled`), so that what a freeze
+    /// finds unsynced is at most the segment the log ends in.
+    filled: Mutex<Vec<u32>>,
     /// Set for a frozen layer whose end, as its freeze recorded it, neither
     /// this worker's copy nor the pool reaches (a power loss took it before
     /// it was safe): it is never told whole, so no point is ready without
@@ -741,6 +745,7 @@ impl Layer {
             starved: std::sync::atomic::AtomicBool::new(false),
             removed: std::sync::atomic::AtomicBool::new(false),
             syncing: Mutex::new(()),
+            filled: Mutex::new(Vec::new()),
             short_of_frozen: std::sync::atomic::AtomicBool::new(false),
             follows_unsafe: std::sync::atomic::AtomicBool::new(false),
             follows_making: Mutex::new(()),
@@ -2308,6 +2313,10 @@ impl Layer {
         if log.end % segment + bytes > segment {
             let ordinal = self.store.ordinal(log.end);
             log.ends.insert(ordinal, log.end);
+            self.filled
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(ordinal);
             log.end = (u64::from(ordinal) + 1) * segment + BLOCK_U64;
         }
         let at = log.end;
@@ -2333,9 +2342,45 @@ impl Layer {
         log.seq += 1;
         if log.end.is_multiple_of(segment) {
             log.ends.insert(self.store.ordinal(at), log.end);
+            self.filled
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(self.store.ordinal(at));
             log.end += BLOCK_U64;
         }
         Ok(())
+    }
+
+    /// Syncs the segments of the copy's log filled since the last time: off
+    /// every guest path and every hold (see `filled`). One whose sync fails
+    /// stays dirty, for the next sync of the layer.
+    pub fn sync_filled(&self) {
+        let filled = std::mem::take(
+            &mut *self
+                .filled
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        if filled.is_empty() {
+            return;
+        }
+        let _syncing = self
+            .syncing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for ordinal in filled {
+            if !self.log().dirty.contains(&ordinal) {
+                continue;
+            }
+            match self.store.sync(ordinal) {
+                Ok(()) => {
+                    self.log().dirty.remove(&ordinal);
+                }
+                Err(error) => {
+                    tracing::warn!(layer = %self.name, ordinal, %error, "a filled segment of the log was not synced on this worker's disk; it is synced again with the layer");
+                }
+            }
+        }
     }
 
     /// Syncs what of the copy's log lies from segment `from` on: the part

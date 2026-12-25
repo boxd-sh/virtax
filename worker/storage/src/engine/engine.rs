@@ -331,6 +331,10 @@ impl Engine {
         engine
             .shared
             .spawn("virtax-room".to_owned(), move || watch_room(&weak));
+        let weak = Arc::downgrade(&engine);
+        engine
+            .shared
+            .spawn("virtax-filled".to_owned(), move || sync_filled(&weak));
         Ok(engine)
     }
 
@@ -4115,6 +4119,33 @@ fn found_places(found: &Found) -> Vec<(PoolName, u64)> {
 
 /// Looks at the worker's room every ROOM_EVERY for as long as the engine
 /// runs.
+/// Syncs, every FILLED_EVERY, the log segments the layers here have filled
+/// since: so that a freeze finds at most the segment a log ends in to sync.
+fn sync_filled(engine: &std::sync::Weak<Engine>) {
+    const FILLED_EVERY: Duration = Duration::from_millis(20);
+    loop {
+        let Some(running) = engine.upgrade() else {
+            return;
+        };
+        if running.shared.is_stopped() {
+            return;
+        }
+        let layers: Vec<Arc<Layer>> = running
+            .pushing
+            .lock()
+            .map(|pushing| pushing.clone())
+            .unwrap_or_default();
+        let shared = Arc::clone(&running.shared);
+        drop(running);
+        for layer in layers {
+            layer.sync_filled();
+        }
+        if shared.pause(FILLED_EVERY) {
+            return;
+        }
+    }
+}
+
 fn watch_room(engine: &std::sync::Weak<Engine>) {
     loop {
         let Some(running) = engine.upgrade() else {
