@@ -16,6 +16,9 @@ file: ?*kernel.File,
 pages: u64,
 whole: bool,
 filling: bool,
+/// How many merges are bringing back this layer's pages and will make them
+/// one layer: eviction leaves its pages for them meanwhile.
+merging: u32,
 listed: bool,
 touched: [*]u64,
 under: u32,
@@ -56,6 +59,7 @@ pub fn create(name: abi.Name, is: abi.Is, origin: Origin, pages: u64) ?*Layer {
         .pages = pages,
         .whole = origin != .received,
         .filling = false,
+        .merging = 0,
         .listed = true,
         .touched = touched,
         .under = 0,
@@ -174,6 +178,7 @@ pub fn lookup(layer: *Layer, index: u64) Error!?*kernel.Page {
 }
 
 fn fromStore(layer: *Layer, index: u64) Error!?*kernel.Page {
+    if (index >= layer.pages) return null;
     return layer.storePage(index);
 }
 

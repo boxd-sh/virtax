@@ -477,6 +477,17 @@ fn inRun(layer: *Layer, index: u64, entry: u64, at: u64) bool {
 /// back and there is room. Null when the entry is no longer that writing,
 /// for the caller to look again (Layer.storePage).
 pub fn bring(layer: *Layer, index: u64, entry: u64) Layer.Error!?*kernel.Page {
+    return bringUpTo(layer, index, entry, @min(run_pages, 1 + headroom()), 0, std.math.maxInt(u64));
+}
+
+/// As `bring`, whatever room keep leaves, with only the neighbours from
+/// `index` up to `index + span - 1`: for a merge, which holds every page it
+/// brings back whatever keep is, and wants no page it would not take.
+pub fn bringRun(layer: *Layer, index: u64, entry: u64, span: u64) Layer.Error!?*kernel.Page {
+    return bringUpTo(layer, index, entry, run_pages, index, index + span - 1);
+}
+
+fn bringUpTo(layer: *Layer, index: u64, entry: u64, most: u64, low: u64, high: u64) Layer.Error!?*kernel.Page {
     // The slots' states are looked at, and slots freed, all with no lock
     // held: the whole bring is a read `close` waits for.
     beginReading();
@@ -484,11 +495,10 @@ pub fn bring(layer: *Layer, index: u64, entry: u64) Layer.Error!?*kernel.Page {
     const slot = slotOf(entry) - 1;
     if (stateOf(slot) != .used) return bringOne(layer, index, entry);
     const group = index & ~@as(u64, run_pages - 1);
-    const most = @min(run_pages, 1 + headroom());
     var first = index;
     var last = index;
-    while (last + 1 < group + run_pages and last - first + 1 < most and inRun(layer, index, entry, last + 1)) last += 1;
-    while (first > group and last - first + 1 < most and inRun(layer, index, entry, first - 1)) first -= 1;
+    while (last + 1 < group + run_pages and last + 1 <= high and last - first + 1 < most and inRun(layer, index, entry, last + 1)) last += 1;
+    while (first > group and first > low and last - first + 1 < most and inRun(layer, index, entry, first - 1)) first -= 1;
     if (first == last) return bringOne(layer, index, entry);
     const count: u32 = @intCast(last - first + 1);
     var pages: [run_pages]*kernel.Page = undefined;
@@ -682,7 +692,7 @@ fn evictOne(patient: bool, want: u64) Evicted {
             break :blk advance() orelse return .none;
         };
         var index = hand;
-        if (@atomicLoad(bool, &layer.filling, .acquire) or !kernel.store.nextPage(layer.store, &index)) {
+        if (@atomicLoad(bool, &layer.filling, .acquire) or @atomicLoad(u32, &layer.merging, .acquire) != 0 or !kernel.store.nextPage(layer.store, &index)) {
             if (advance() == null) {
                 wrapped += 1;
                 if (wrapped > 2) return .none;
