@@ -4886,7 +4886,9 @@ impl Followers {
         Ok(())
     }
 
-    fn links(&self) -> std::sync::MutexGuard<'_, BTreeMap<LayerName, BTreeMap<LayerName, PathBuf>>> {
+    fn links(
+        &self,
+    ) -> std::sync::MutexGuard<'_, BTreeMap<LayerName, BTreeMap<LayerName, PathBuf>>> {
         self.by_frozen
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
