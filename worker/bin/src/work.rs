@@ -2101,6 +2101,17 @@ impl Drop for Marked<'_> {
     }
 }
 
+/// Waits for the keep of what the worker holds that a hold began on a
+/// blocking task: a panic there is this task's, and a keep cancelled as the
+/// runtime shuts down kept nothing, so what would follow it does not.
+async fn held_written(writing: tokio::task::JoinHandle<()>) -> anyhow::Result<()> {
+    match writing.await {
+        Ok(()) => Ok(()),
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        Err(_) => bail!("what the worker holds was not kept: its keep was cancelled"),
+    }
+}
+
 /// Runs `work` on a blocking thread and waits for it: what calls the host
 /// module to give up a region or a layer frees its pages before it returns,
 /// as long as they are many, and must not hold a thread of the runtime that
@@ -10500,10 +10511,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             false => BTreeMap::new(),
         };
         if waited.is_err() || resume(kept) {
-            let running = self
-                .running
-                .as_mut()
-                .ok_or_else(|| anyhow!("it has no vmm on this worker"))?;
+            let Some(running) = self.running.as_mut() else {
+                if let Some(writing) = held_kept {
+                    held_written(writing).await?;
+                }
+                bail!("it has no vmm on this worker");
+            };
             if was == Phase::Running {
                 let resumed = running
                     .orders
@@ -10512,18 +10525,17 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     .map_err(refused("resume"));
                 if let Err(resume) = resumed {
                     self.stays_paused(id, &held_for, &resume);
+                    if let Some(writing) = held_kept
+                        && let Err(unkept) = held_written(writing).await
+                    {
+                        return Err(resume.context(format!("{unkept:#}")));
+                    }
                     return Err(resume);
                 }
             }
         }
         match held_kept {
-            Some(kept) => {
-                if let Err(error) = kept.await
-                    && error.is_panic()
-                {
-                    std::panic::resume_unwind(error.into_panic());
-                }
-            }
+            Some(writing) => held_written(writing).await?,
             None => self.keep_held(durable::Keeping::InHeldStill),
         }
         waited?;
