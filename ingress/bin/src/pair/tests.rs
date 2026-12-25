@@ -52,22 +52,27 @@ fn a_pairs_names_are_its_dns_names_alone() {
 }
 
 /// A pair covers a host by one of its names, or one level under a `*.`
-/// one; one the cluster issued (no names) covers every host it is on.
+/// one; one made elsewhere with no name covers none; one the cluster issued
+/// covers every host it is on.
 #[test]
 fn a_pair_covers_a_host_as_tls_matches_it() {
-    let certificate = |names: &[&str]| Certificate {
+    let certificate = |names: Option<&[&str]>| Certificate {
         id: CertificateId::from("c1"),
         hostnames: Vec::new(),
         chain: String::new(),
         key: String::new(),
-        names: names.iter().map(|name| (*name).to_owned()).collect(),
+        names: names.map(|names| names.iter().map(|name| (*name).to_owned()).collect()),
         before: Vec::new(),
     };
-    let made = certificate(&["a.test", "*.app.test"]);
+    let made = certificate(Some(&["a.test", "*.app.test"]));
     assert!(made.covers("a.test"));
     assert!(made.covers("x.app.test"));
     assert!(made.covers("*.app.test"));
     assert!(!made.covers("b.test"));
     assert!(!made.covers("x.y.app.test"));
-    assert!(certificate(&[]).covers("anything.test"));
+    assert!(
+        !certificate(Some(&[])).covers("anything.test"),
+        "made elsewhere with no name"
+    );
+    assert!(certificate(None).covers("anything.test"), "issued");
 }

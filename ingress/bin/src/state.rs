@@ -400,11 +400,12 @@ pub struct Certificate {
     pub hostnames: Vec<HostName>,
     pub chain: String,
     pub key: String,
-    /// The names in DNS the pair is for (its certificate's DNS names), for a
-    /// certificate made elsewhere; none for one the cluster issued, which is
+    /// The names in DNS the pair is for, its certificate's DNS names, for
+    /// one made elsewhere: none when its certificate has none, and then it
+    /// covers no host. Nothing at all for one the cluster issued, which is
     /// for every host it is on.
     #[serde(default)]
-    pub names: Vec<String>,
+    pub names: Option<Vec<String>>,
     /// The pairs it was shown with before this one, newest first: a host
     /// this pair does not cover goes on with the newest of them that does.
     #[serde(default)]
@@ -414,13 +415,14 @@ pub struct Certificate {
 impl Certificate {
     /// Whether this pair is for `host`: one the cluster issued always is;
     /// one made elsewhere by one of its names, or one level under a `*.`
-    /// one, as TLS matches it.
+    /// one, as TLS matches it, and never with no name.
     pub fn covers(&self, host: &str) -> bool {
-        self.names.is_empty()
-            || self
-                .names
+        match &self.names {
+            None => true,
+            Some(names) => names
                 .iter()
-                .any(|name| virtax_cluster::apply::covers(name, host))
+                .any(|name| virtax_cluster::apply::covers(name, host)),
+        }
     }
 }
 
