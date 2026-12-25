@@ -3191,7 +3191,11 @@ impl Engine {
                 }
                 Err(Asking::Unanswered(why)) => return Err(EngineError::Unanswered(why)),
             };
+            // A layer a freeze here made of it, which the cluster did not hear
+            // of, holds writes: the disk is opened and let go as it is below.
             if let Some(live) = &record.chain.live
+                && (record.open.as_ref() != Some(&self.shared.pools.node)
+                    || self.made_by_freezes_here(live, &record.chain).is_empty())
                 && self.froze_here(live, &segments)?
             {
                 let fresh = fresh_live(volume);

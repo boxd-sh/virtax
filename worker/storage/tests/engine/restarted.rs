@@ -651,6 +651,12 @@ fn deaf_server(place: &Place, pool: Arc<dyn PoolIo>, deaf: &Arc<AtomicBool>) -> 
 /// layer was all in the pool before the server went away, or not (its
 /// pushes held).
 fn a_freeze_the_cluster_missed(how: Away, pushed: bool) {
+    a_freeze_the_cluster_missed_then(how, pushed, true);
+}
+
+/// As [`a_freeze_the_cluster_missed`]; `warm`: the disk is had again on
+/// the storage server started again, or let go there without it.
+fn a_freeze_the_cluster_missed_then(how: Away, pushed: bool, warm: bool) {
     let place = Place::small();
     let volume = VolumeName::from("v");
     place
@@ -691,14 +697,16 @@ fn a_freeze_the_cluster_missed(how: Away, pushed: bool) {
     drop(first);
     deaf.store(false, Ordering::SeqCst);
     let again = place.worker("worker-0");
-    let disk = again
-        .warm(&volume)
-        .expect("the disk is had again after its storage server started again");
-    model.check(&disk);
-    scribble(&mut model, &disk, 74, 50);
-    disk.flush().expect("a flush");
-    model.check(&disk);
-    drop(disk);
+    if warm {
+        let disk = again
+            .warm(&volume)
+            .expect("the disk is had again after its storage server started again");
+        model.check(&disk);
+        scribble(&mut model, &disk, 74, 50);
+        disk.flush().expect("a flush");
+        model.check(&disk);
+        drop(disk);
+    }
     again.drop_volume(&volume).expect("the disk is let go");
     let _ = again.stop();
     // The record as the told-again freeze has it: v-0 frozen, v-1 live.
@@ -726,4 +734,9 @@ fn a_write_flushed_after_a_freeze_the_cluster_missed_reads_back_after_a_kill() {
 fn a_write_flushed_after_a_freeze_the_cluster_missed_reads_back_with_the_frozen_layer_not_yet_pushed()
  {
     a_freeze_the_cluster_missed(Away::Killed, false);
+}
+
+#[test]
+fn a_write_flushed_after_a_freeze_the_cluster_missed_reads_back_after_a_let_go_with_no_warm() {
+    a_freeze_the_cluster_missed_then(Away::Stopped, true, false);
 }
