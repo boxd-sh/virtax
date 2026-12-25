@@ -89,7 +89,9 @@ pub struct Layer {
     /// How many push threads of the layer have not returned.
     pushes: std::sync::atomic::AtomicUsize,
     /// Whether the last segment the push asked for was refused: the
-    /// worker's share of the pool is short. Cleared by the next one granted.
+    /// worker's share of the pool is short. Cleared by the next one granted
+    /// that leaves room above the reserve, or by the room granted to a
+    /// guest's write that waits.
     short: std::sync::atomic::AtomicBool,
     /// Whether the worker's room is within the band over what it keeps for
     /// what is new (see Engine::look_at_room): the guest's writes wait for
@@ -4356,9 +4358,24 @@ fn log_place(
     layer
         .starved
         .store(false, std::sync::atomic::Ordering::Release);
-    layer
-        .short
-        .store(false, std::sync::atomic::Ordering::Release);
+    // A grant says the pool is no longer short only where it leaves room
+    // above the reserve: one that takes the last segment over it leaves the
+    // pool as short as the refusal before, and the guest's writes that wait
+    // go on only once their own room is granted. Asked only after a refusal,
+    // so a grant at a pool with room asks nothing more.
+    let still_short = layer.is_short()
+        && shared
+            .cluster
+            .room()
+            .is_some_and(|(free, kept)| free <= kept);
+    layer.trace(|| {
+        format!("the push is granted segment {ordinal}: the pool is short still: {still_short}")
+    });
+    if !still_short {
+        layer
+            .short
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
     let place = taken(shared, &layer.name, segment, SegmentKind::Log, ordinal)?;
     layer.store.set_place(ordinal, place.clone());
     layer.changed.notify_all();
@@ -4643,6 +4660,12 @@ fn hand_back_kept(shared: &Shared, layer: &Layer) {
 fn room_for_waiting(shared: &Shared, layer: &Arc<Layer>) {
     let wanted = layer.room_wanted.load(std::sync::atomic::Ordering::Acquire);
     if wanted == 0 {
+        return;
+    }
+    if shared
+        .room_asks_held
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
         return;
     }
     hand_back_kept(shared, layer);
