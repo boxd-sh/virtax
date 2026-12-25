@@ -18,6 +18,7 @@ mod machine;
 #[allow(dead_code)]
 mod mount;
 mod nets;
+mod passed;
 #[cfg(not(target_arch = "aarch64"))]
 mod processors;
 #[cfg(target_arch = "aarch64")]
