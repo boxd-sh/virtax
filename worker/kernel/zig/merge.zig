@@ -55,11 +55,7 @@ fn gather(into: *Layer, from: *Layer) Layer.Error!void {
     var index: u64 = 0;
     while (kernel.store.next(from.store, &index)) : (index += 1) {
         if (kernel.store.get(into.store, index) != null) continue;
-        const page = kernel.store.get(from.store, index) orelse brought: {
-            const slot = kernel.store.slot(from.store, index);
-            if (slot == 0) continue;
-            break :brought (try Away.bring(from, index, slot - 1)) orelse continue;
-        };
+        const page = (try from.storePage(index)) orelse continue;
         kernel.page.get(page);
         _ = (try into.keep(index, page)) orelse return error.OutOfMemory;
     }

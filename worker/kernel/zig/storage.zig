@@ -50,6 +50,7 @@ export fn virtax_storage_page(layer: *Layer, index: u64, bounce: *kernel.Page) c
 /// read goes on through the file system and the block layer on this stack.
 const Listed = struct {
     indices: [Away.run_pages]u64,
+    /// Each page's entry, as the store says it (kernel.store.entry).
     slots: [Away.run_pages]u64,
     into: [Away.run_pages]*kernel.Page,
     done: [Away.run_pages]bool,
@@ -75,10 +76,10 @@ export fn virtax_storage_pages(layer: *Layer, first: u64, count: u64, bounces: [
     for (0..many) |offset| {
         const index = first + offset;
         if (index >= layer.pages or kernel.store.get(layer.store, index) != null) continue;
-        const slot = kernel.store.slot(layer.store, index);
-        if (slot == 0) continue;
+        const entry = kernel.store.entry(layer.store, index);
+        if (Away.slotOf(entry) == 0) continue;
         indices[listed] = index;
-        slots[listed] = slot;
+        slots[listed] = entry;
         into[listed] = bounces[offset];
         done[listed] = false;
         at[listed] = offset;

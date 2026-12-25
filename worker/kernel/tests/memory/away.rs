@@ -1778,6 +1778,94 @@ fn with_the_file_full_the_module_answers_held_at_once_while_a_fault_waits_for_ro
     stop_putting_away(&control);
 }
 
+/// A read of the put-away file on its way with the module's lock not held
+/// (out through the storage device) when the page it reads is brought back
+/// and putting away is turned off: the file is let go of only once that read
+/// is done, and the read gives the page's bytes.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn the_put_away_file_is_let_go_of_only_once_no_read_of_it_is_on_its_way() {
+    test_hooks();
+    const PAGES: u64 = 2 * MIB / PAGE;
+    let run = std::process::id();
+    let control = crate::common::open().unwrap();
+    let storage = Storage::open().unwrap();
+    let file = File::made("let-go", 16 * MIB);
+    let (region, mapping) = mapped(&control, PAGES, &[], &format!("away-let-go-{run}"));
+    for index in 0..PAGES {
+        fill(&mapping, 3, index);
+    }
+    let region = freeze(&control, &region);
+    let frozen = frozen_layer(&region);
+    let away = put_away(&control, &file, 1);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while held(&control).put_away.0 < PAGES * PAGE && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        held(&control).put_away.0,
+        PAGES * PAGE,
+        "every page is put away"
+    );
+    let holding = hook("hold_reads");
+    std::fs::write(&holding, "1\n").expect("the module takes the test's held read");
+    let read_done = std::sync::Mutex::new(None::<Instant>);
+    let let_go_at = std::sync::Mutex::new(None::<Instant>);
+    std::thread::scope(|scope| {
+        let reading = scope.spawn(|| {
+            let read = read_out(&storage, &frozen);
+            *read_done.lock().unwrap() = Some(Instant::now());
+            read
+        });
+        let until = Instant::now() + Duration::from_secs(10);
+        while std::fs::read_to_string(&holding).unwrap().trim() != "2" {
+            assert!(Instant::now() < until, "a read is held");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Nothing more put away from here, and every page brought back by
+        // faults: nothing is put away any more.
+        ordered(&control, Some(&file.host()), Some(Bytes(u64::MAX)))
+            .expect("the test machine can do this");
+        for index in 0..PAGES {
+            assert_eq!(
+                mapping.page(index),
+                pattern(3, index).as_slice(),
+                "page {index}"
+            );
+        }
+        let turning_off = scope.spawn(|| {
+            stop_putting_away(&control);
+            *let_go_at.lock().unwrap() = Some(Instant::now());
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        let let_go_early = let_go_at.lock().unwrap().is_some();
+        // Let go of the held read before anything is judged: a test that
+        // failed with it held would wait for it for good.
+        std::fs::write(&holding, "0\n").expect("the module takes the test's held read");
+        assert!(
+            !let_go_early,
+            "the file is not let go of while a read of it is on its way"
+        );
+        turning_off.join().expect("putting away is turned off");
+        let read = reading.join().expect("the read ends");
+        assert_eq!(read.len() as u64, PAGES, "every page is read out");
+        for (index, bytes) in read {
+            assert_eq!(bytes, pattern(3, index), "page {index} read out");
+        }
+    });
+    let (done, let_go) = (
+        read_done.lock().unwrap().unwrap(),
+        let_go_at.lock().unwrap().unwrap(),
+    );
+    println!(
+        "virtax-try: putting away turned off {:?} after the read it waited for ended",
+        let_go.saturating_duration_since(done)
+    );
+    drop(away);
+    removed(&control, vec![(region, mapping)]);
+    forgotten(&control, [&frozen]);
+}
+
 /// The parameter `name` of the module's test hooks, which only a module
 /// built with VIRTAX_MODULE_TEST_HOOKS=1 has (the rig builds it so).
 pub(crate) fn hook(name: &str) -> PathBuf {

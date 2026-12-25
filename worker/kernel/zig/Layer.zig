@@ -174,10 +174,20 @@ pub fn lookup(layer: *Layer, index: u64) Error!?*kernel.Page {
 }
 
 fn fromStore(layer: *Layer, index: u64) Error!?*kernel.Page {
-    if (kernel.store.get(layer.store, index)) |page| return page;
-    const slot = kernel.store.slot(layer.store, index);
-    if (slot == 0) return null;
-    return Away.bring(layer, index, slot - 1);
+    return layer.storePage(index);
+}
+
+/// The page the layer's store has at `index`, brought back if it is put
+/// away; null when it has none. A page brought back or put away again while
+/// it was being read is looked for again: an entry that changed is no proof
+/// that the layer has no page there.
+pub fn storePage(layer: *Layer, index: u64) Error!?*kernel.Page {
+    while (true) {
+        if (kernel.store.get(layer.store, index)) |page| return page;
+        const entry = kernel.store.entry(layer.store, index);
+        if (Away.slotOf(entry) == 0) return null;
+        if (try Away.bring(layer, index, entry)) |page| return page;
+    }
 }
 
 fn fromFile(layer: *Layer, index: u64) Error!?*kernel.Page {

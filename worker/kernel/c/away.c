@@ -167,7 +167,29 @@ void virtax_hold_writeback(void)
 		msleep(1);
 }
 
+/*
+ * For the module's tests: set to 1, the next unlocked read of the put-away
+ * file waits before it reads until it is set to 0 again; it reads 2 while
+ * the read waits.
+ */
+static uint hold_reads;
+module_param(hold_reads, uint, 0600);
+MODULE_PARM_DESC(hold_reads, "for tests: 1 holds the next unlocked read of the put-away file, reading 2 while held, until set to 0");
+
+void virtax_away_hold_read(void)
+{
+	if (cmpxchg(&hold_reads, 1, 2) != 1)
+		return;
+	while (READ_ONCE(hold_reads))
+		msleep(1);
+}
+
 #else
+
+/* Built without the tests' hooks (VIRTAX_MODULE_TEST_HOOKS): no read is held. */
+void virtax_away_hold_read(void)
+{
+}
 
 /* Built without the tests' hooks (VIRTAX_MODULE_TEST_HOOKS): no write-back is failed or held. */
 bool virtax_fail_writeback(void)
@@ -253,6 +275,12 @@ bool virtax_away_dying(void)
 void virtax_away_pause(void)
 {
 	cpu_relax();
+}
+
+/* A short sleep, for a caller that may sleep and waits for reads on their way. */
+void virtax_away_rest(void)
+{
+	usleep_range(50, 100);
 }
 
 u64 virtax_away_now(void)
