@@ -1250,3 +1250,79 @@ async fn two_captures_around_a_plug_are_both_taken_when_the_one_asked_first_has_
 async fn two_captures_around_a_plug_are_both_taken_when_the_one_asked_first_has_the_higher_id() {
     two_captures_around_a_plug("around-plug-z", "p-z-before", "p-a-after").await;
 }
+
+/// Stops `name` with a grace of 7 s, and waits until it is stopped.
+async fn stopped_gently(trial: &Trial, name: &str) {
+    change_named(&trial.local, name, &|m| {
+        m.gently = Some(Duration::from_secs(7))
+    });
+    want(
+        &trial.local,
+        Want::Want {
+            machine: name.into(),
+            phase: Phase::Stopped,
+        },
+    )
+    .await;
+    want(&trial.local, phase_of(name, Phase::Stopped)).await;
+}
+
+/// A stop that is not forced, met by a hibernation under way, lets the
+/// machine shut down where it runs: its init is asked to, with the stop's
+/// grace.
+#[tokio::test]
+async fn a_machine_stopped_without_force_while_it_hibernates_is_let_shut_down() {
+    let name = "stopped-while-hibernating";
+    let trial = running_named(name, None).await;
+    trial.here.lock().unwrap().saving_slowly = true;
+    want(
+        &trial.local,
+        Want::Want {
+            machine: name.into(),
+            phase: Phase::Hibernated,
+        },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let state = trial.local.state();
+    assert_eq!(
+        state.machines[&MachineId::from(name)].wanted,
+        Phase::Hibernated,
+        "the hibernation is under way"
+    );
+    let before = trial.processes.stops.lock().unwrap().len();
+    stopped_gently(&trial, name).await;
+    assert_eq!(
+        &trial.processes.stops.lock().unwrap()[before..],
+        [7.0],
+        "init is asked to shut the machine down, with the stop's grace"
+    );
+    trial.end().await;
+}
+
+/// A stop that is not forced, met by a capture's hold, lets the machine shut
+/// down as a running one: the hold ends or is called off, and its init is
+/// asked to, with the stop's grace.
+#[tokio::test]
+async fn a_machine_stopped_without_force_during_a_capture_s_hold_is_let_shut_down() {
+    let name = "stopped-while-captured";
+    let trial = running_named(name, None).await;
+    trial.here.lock().unwrap().freezing_slowly = true;
+    want(
+        &trial.local,
+        Want::Capture {
+            machine: name.into(),
+            point: "p-held".into(),
+        },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let before = trial.processes.stops.lock().unwrap().len();
+    stopped_gently(&trial, name).await;
+    assert_eq!(
+        &trial.processes.stops.lock().unwrap()[before..],
+        [7.0],
+        "init is asked to shut the machine down, with the stop's grace"
+    );
+    trial.end().await;
+}
