@@ -67,6 +67,24 @@ const UNSEEN_PATIENCE: Duration = Duration::from_secs(2);
 /// cluster does not have.
 const UNSEEN_AT_ONCE: usize = 64;
 
+/// How many calls that need no proof and propose a change (a sign-in's
+/// begin, a pairing) are worked on at once on this node, as `Paired`'s
+/// waits are bounded: the rest wait their turn, and nothing of theirs is
+/// read or proposed until they have it.
+const UNPROVEN_AT_ONCE: usize = 64;
+
+/// The turns of [`UNPROVEN_AT_ONCE`], one held for the whole of each such
+/// call and let go however it ends, a dropped one included.
+static UNPROVEN: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(UNPROVEN_AT_ONCE);
+
+/// A turn of [`UNPROVEN`]; the semaphore is never closed.
+async fn unproven_turn() -> tokio::sync::SemaphorePermit<'static> {
+    UNPROVEN
+        .acquire()
+        .await
+        .expect("the turns of calls with no proof are never closed")
+}
+
 /// The waits for unseen pairings in flight on this node.
 static UNSEEN_WAITING: AtomicUsize = AtomicUsize::new(0);
 
@@ -189,6 +207,41 @@ impl Api {
     }
 }
 
+impl Api {
+    /// Whether this node has the sign-in `attempt` under way: at once if
+    /// its copy has it, else once it comes within [`UNSEEN_PATIENCE`], as
+    /// one begun on another node a moment ago does, among at most
+    /// [`UNSEEN_AT_ONCE`] such waits. Nothing is proposed for an attempt
+    /// it does not have.
+    async fn attempt_seen(&self, attempt: &str) -> bool {
+        let id = attempt.to_owned();
+        if self
+            .state()
+            .table::<virtax_cluster::state::Attempts>()
+            .get(&id)
+            .is_some()
+        {
+            return true;
+        }
+        let Some(_held) = Unseen::take(&UNSEEN_WAITING) else {
+            return false;
+        };
+        let repository = Arc::clone(self.cluster.repository());
+        tokio::time::timeout(
+            UNSEEN_PATIENCE,
+            repository.until(move |state| {
+                state
+                    .table::<virtax_cluster::state::Attempts>()
+                    .get(&id)
+                    .is_some()
+                    .then_some(())
+            }),
+        )
+        .await
+        .is_ok_and(|seen| seen.is_some())
+    }
+}
+
 #[tonic::async_trait]
 impl Service for Api {
     async fn provider(
@@ -218,6 +271,7 @@ impl Service for Api {
             .clone()
             .ok_or_else(no_provider)?;
         let (attempt, at, nonce) = self.signing.begin(&provider).await?;
+        let _turn = unproven_turn().await;
         let _: SignInAttempt = self
             .propose(Change::BeginSignIn(BeginSignIn {
                 attempt: Some(SignInAttempt {
@@ -242,16 +296,21 @@ impl Service for Api {
             .clone()
             .ok_or_else(no_provider)?;
         let request = request.into_inner();
-        let taken: SignInAttempt = self
-            .propose(Change::TakeSignIn(TakeSignIn {
+        if !self.attempt_seen(&request.attempt).await {
+            return Err(crate::signing::no_such_attempt());
+        }
+        let taken: SignInAttempt = {
+            let _turn = unproven_turn().await;
+            self.propose(Change::TakeSignIn(TakeSignIn {
                 attempt: request.attempt.clone(),
                 made: Some(now()),
             }))
             .await
-            .map_err(|status| match status.code() {
-                Code::NotFound => crate::signing::no_such_attempt(),
-                _ => status,
-            })?;
+        }
+        .map_err(|status| match status.code() {
+            Code::NotFound => crate::signing::no_such_attempt(),
+            _ => status,
+        })?;
         let person = self
             .signing
             .finish(&provider, &request.attempt, &taken.nonce, &request.answer)
@@ -260,6 +319,7 @@ impl Service for Api {
     }
 
     async fn pair(&self, request: Request<PairRequest>) -> Result<Response<PairAnswer>, Status> {
+        let _turn = unproven_turn().await;
         let provider = self.cluster.common().sign_in.clone();
         let console = provider.ok_or_else(no_provider)?.console;
         let what = request.into_inner().what;
@@ -525,3 +585,6 @@ impl Service for Api {
 
 #[cfg(test)]
 mod paired_tests;
+
+#[cfg(test)]
+mod unproven_tests;

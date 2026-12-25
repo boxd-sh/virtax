@@ -1026,6 +1026,164 @@ fn a_merge_over_pages_put_away_keeps_every_byte() {
     stop_putting_away(&control);
 }
 
+/// A merge of two layers whose higher one has every page of the region, all
+/// put away: the lower layer's pages are hidden, and the merge never takes
+/// them, so it never brings them back either. It holds in memory no more than
+/// the merged layer and what keep lets machines hold, and every page of the
+/// lower layer is still put away after it.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_merge_brings_back_only_the_pages_it_takes() {
+    const REGION: u64 = 64 * MIB / PAGE;
+    const KEEP: u64 = 8 * MIB;
+    let run = std::process::id();
+    let control = crate::common::open().unwrap();
+    let file = File::made("merge-takes", 256 * MIB);
+    let (region, mapping) = mapped(&control, REGION, &[], &format!("away-merge-takes-{run}"));
+    for index in 0..REGION {
+        fill(&mapping, 1, index);
+    }
+    let region = freeze(&control, &region);
+    let lower = frozen_layer(&region);
+    for index in 0..REGION {
+        fill(&mapping, 2, index);
+    }
+    let region = freeze(&control, &region);
+    let higher = frozen_layer(&region);
+    let away = put_away(&control, &file, KEEP);
+    let before = settled(&control, Asked::PutAway(2 * REGION * PAGE));
+    let merged =
+        virtax_host_module::MemoryLayerName::try_from(format!("away-merged-takes-{run}").as_str())
+            .unwrap();
+    let merging = AtomicBool::new(true);
+    let most = std::thread::scope(|scope| {
+        let merge = scope.spawn(|| {
+            control
+                .merge(&region.name, &[lower.clone(), higher.clone()], &merged)
+                .expect("the test machine can do this")
+                .expect("the layers lie one on the other");
+            merging.store(false, Ordering::Release);
+        });
+        let mut most = 0;
+        while merging.load(Ordering::Acquire) {
+            most = most.max(held(&control).in_memory.0);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        merge.join().expect("the merge ran");
+        most
+    });
+    let after = held(&control);
+    println!(
+        "virtax-try: 2 layers of {} MiB, the higher hiding the lower, {} MiB put away, merged: {} MiB in memory at most (keep {} MiB), {} MiB still put away after",
+        REGION * PAGE / MIB,
+        before.put_away.0 / MIB,
+        most / MIB,
+        KEEP / MIB,
+        after.put_away.0 / MIB
+    );
+    assert!(
+        after.put_away.0 >= REGION * PAGE,
+        "the lower layer's pages, which the merge does not take, stay put away: {after:?}"
+    );
+    // What the module says it holds counts a page once for each layer that
+    // holds it: while the merged layer and the higher one share their
+    // pages, they are counted twice.
+    assert!(
+        most <= 2 * REGION * PAGE + 2 * KEEP,
+        "a merge holds no more than the merged layer and what keep lets machines hold: {} MiB",
+        most / MIB
+    );
+    forgotten(&control, [&lower, &higher]);
+    let wrong = (0..REGION)
+        .filter(|&index| mapping.page(index) != pattern(2, index).as_slice())
+        .count();
+    assert_eq!(wrong, 0, "the merged layer has the higher layer's pages");
+    removed(&control, vec![(region, mapping)]);
+    forgotten(&control, [&merged]);
+    drop(away);
+}
+
+/// A merge over layers with most of their pages put away: the module's other
+/// calls are answered while the merge brings the pages back, since it reads
+/// them with the module's lock not held; every byte comes back.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_merge_over_pages_put_away_leaves_the_modules_other_calls_answered() {
+    const REGION: u64 = 128 * MIB / PAGE;
+    const KEEP: u64 = 8 * MIB;
+    let run = std::process::id();
+    let control = crate::common::open().unwrap();
+    let file = File::made("merge-waits", 512 * MIB);
+    let (region, mapping) = mapped(&control, REGION, &[], &format!("away-merge-waits-{run}"));
+    for index in 0..REGION {
+        fill(&mapping, 1, index);
+    }
+    let region = freeze(&control, &region);
+    let first = frozen_layer(&region);
+    for index in (0..REGION).step_by(2) {
+        fill(&mapping, 2, index);
+    }
+    let region = freeze(&control, &region);
+    let second = frozen_layer(&region);
+    let _away = put_away(&control, &file, KEEP);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while held(&control).put_away.0 < 160 * MIB && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let away_before = held(&control).put_away;
+    assert!(
+        away_before.0 >= 160 * MIB,
+        "pages are put away: {away_before:?}"
+    );
+    let merged =
+        virtax_host_module::MemoryLayerName::try_from(format!("away-merged-waits-{run}").as_str())
+            .unwrap();
+    let merging = AtomicBool::new(true);
+    let (took, longest, most) = std::thread::scope(|scope| {
+        let merge = scope.spawn(|| {
+            let began = Instant::now();
+            control
+                .merge(&region.name, &[first.clone(), second.clone()], &merged)
+                .expect("the test machine can do this")
+                .expect("the layers lie one on the other");
+            merging.store(false, Ordering::Release);
+            began.elapsed()
+        });
+        let mut longest = Duration::ZERO;
+        let mut most = 0;
+        while merging.load(Ordering::Acquire) {
+            let asked = Instant::now();
+            let now = held(&control);
+            longest = longest.max(asked.elapsed());
+            most = most.max(now.in_memory.0);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        (merge.join().expect("the merge ran"), longest, most)
+    });
+    forgotten(&control, [&first, &second]);
+    let wrong = (0..REGION)
+        .filter(|&index| {
+            let tag = if index % 2 == 0 { 2 } else { 1 };
+            mapping.page(index) != pattern(tag, index).as_slice()
+        })
+        .count();
+    assert_eq!(wrong, 0, "every byte of the merged layers comes back");
+    println!(
+        "virtax-try: 2 layers of {} MiB merged with {} MiB of them put away in {took:?}: the module's other calls waited at most {longest:?} meanwhile, {} MiB in memory at most (keep {} MiB)",
+        REGION * PAGE / MIB,
+        away_before.0 / MIB,
+        most / MIB,
+        KEEP / MIB
+    );
+    assert!(
+        longest * 4 < took,
+        "the module's other calls wait for no merge's reads: {longest:?} of a merge of {took:?}"
+    );
+    removed(&control, vec![(region, mapping)]);
+    forgotten(&control, [&merged]);
+    stop_putting_away(&control);
+}
+
 /// Pages laid as zeros share the module's one zero page: eviction, which puts
 /// runs of a layer's pages away in batches, skips them, so every page reads
 /// as laid afterwards and the zero page still reads as zeros everywhere.
@@ -1713,35 +1871,32 @@ fn with_the_file_full_the_module_answers_held_at_once_while_a_fault_waits_for_ro
     let file = File::made("full-held", 512 * MIB);
     let away = put_away(&control, &file, 64 * MIB);
     let (region, mapping) = mapped(&control, REGION, &[], &format!("full-held-{run}"));
-    let written = std::sync::atomic::AtomicU64::new(0);
     let stop = AtomicBool::new(false);
     let host = file.host();
     let (worst, asked, now) = std::thread::scope(|scope| {
-        let (written, stop, address) = (&written, &stop, mapping.address());
+        let (stop, address) = (&stop, mapping.address());
         let filler = scope.spawn(move || {
             for index in 0..REGION {
                 if stop.load(Ordering::Acquire) {
                     break;
                 }
                 address.write(index, 0x61);
-                written.store(index + 1, Ordering::Release);
             }
         });
-        let mut seen = 0;
-        let mut since = Instant::now();
+        // Until the file is full: the filler, writing on past keep, then
+        // waits for room that never comes. A pause in its writes is no proof
+        // of that (a slow write-back pauses it as well), the module's own
+        // count of room is.
         let deadline = Instant::now() + Duration::from_secs(120);
-        while since.elapsed() < Duration::from_millis(500) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(50));
-            let now = written.load(Ordering::Acquire);
+        let mut now = held(&control);
+        while now.room != Bytes(0) && Instant::now() < deadline {
             assert!(
                 !filler.is_finished(),
                 "the region was written whole: nothing waited for room"
             );
-            if now != seen {
-                (seen, since) = (now, Instant::now());
-            }
+            std::thread::sleep(Duration::from_millis(10));
+            now = held(&control);
         }
-        let now = held(&control);
         let mut worst = Duration::ZERO;
         let mut asked = 0u64;
         let until = Instant::now() + Duration::from_secs(2);
@@ -1778,6 +1933,494 @@ fn with_the_file_full_the_module_answers_held_at_once_while_a_fault_waits_for_ro
     stop_putting_away(&control);
 }
 
+/// A read of the put-away file on its way with the module's lock not held
+/// (out through the storage device) when the page it reads is brought back
+/// and putting away is turned off: the file is let go of only once that read
+/// is done, and the read gives the page's bytes.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn the_put_away_file_is_let_go_of_only_once_no_read_of_it_is_on_its_way() {
+    test_hooks();
+    const PAGES: u64 = 2 * MIB / PAGE;
+    let run = std::process::id();
+    let control = crate::common::open().unwrap();
+    let storage = Storage::open().unwrap();
+    let file = File::made("let-go", 16 * MIB);
+    let (region, mapping) = mapped(&control, PAGES, &[], &format!("away-let-go-{run}"));
+    for index in 0..PAGES {
+        fill(&mapping, 3, index);
+    }
+    let region = freeze(&control, &region);
+    let frozen = frozen_layer(&region);
+    let away = put_away(&control, &file, 1);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while held(&control).put_away.0 < PAGES * PAGE && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        held(&control).put_away.0,
+        PAGES * PAGE,
+        "every page is put away"
+    );
+    let holding = hook("hold_reads");
+    std::fs::write(&holding, "1\n").expect("the module takes the test's held read");
+    let read_done = std::sync::Mutex::new(None::<Instant>);
+    let let_go_at = std::sync::Mutex::new(None::<Instant>);
+    std::thread::scope(|scope| {
+        let reading = scope.spawn(|| {
+            let read = read_out(&storage, &frozen);
+            *read_done.lock().unwrap() = Some(Instant::now());
+            read
+        });
+        let until = Instant::now() + Duration::from_secs(10);
+        while std::fs::read_to_string(&holding).unwrap().trim() != "2" {
+            assert!(Instant::now() < until, "a read is held");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Nothing more put away from here, and every page brought back by
+        // faults: nothing is put away any more.
+        ordered(&control, Some(&file.host()), Some(Bytes(u64::MAX)))
+            .expect("the test machine can do this");
+        for index in 0..PAGES {
+            assert_eq!(
+                mapping.page(index),
+                pattern(3, index).as_slice(),
+                "page {index}"
+            );
+        }
+        let turning_off = scope.spawn(|| {
+            stop_putting_away(&control);
+            *let_go_at.lock().unwrap() = Some(Instant::now());
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        let let_go_early = let_go_at.lock().unwrap().is_some();
+        // Let go of the held read before anything is judged: a test that
+        // failed with it held would wait for it for good.
+        std::fs::write(&holding, "0\n").expect("the module takes the test's held read");
+        assert!(
+            !let_go_early,
+            "the file is not let go of while a read of it is on its way"
+        );
+        turning_off.join().expect("putting away is turned off");
+        let read = reading.join().expect("the read ends");
+        assert_eq!(read.len() as u64, PAGES, "every page is read out");
+        for (index, bytes) in read {
+            assert_eq!(bytes, pattern(3, index), "page {index} read out");
+        }
+    });
+    let (done, let_go) = (
+        read_done.lock().unwrap().unwrap(),
+        let_go_at.lock().unwrap().unwrap(),
+    );
+    println!(
+        "virtax-try: putting away turned off {:?} after the read it waited for ended",
+        let_go.saturating_duration_since(done)
+    );
+    drop(away);
+    removed(&control, vec![(region, mapping)]);
+    forgotten(&control, [&frozen]);
+}
+
+/// The read `hold_reads` holds, let go of when dropped, so that a test
+/// that fails while it holds one never leaves a task waiting for good; and
+/// any slot it steered left unsteered.
+struct HeldRead(PathBuf);
+
+impl HeldRead {
+    /// Holds the next unlocked read of the put-away file before it reads.
+    fn next() -> Self {
+        let held = Self(hook("hold_reads"));
+        std::fs::write(&held.0, "1\n").expect("the module takes the test's held read");
+        held
+    }
+
+    fn now(&self) -> u32 {
+        std::fs::read_to_string(&self.0)
+            .expect("the module says whether it holds a read")
+            .trim()
+            .parse()
+            .expect("the module says a number")
+    }
+
+    /// Waits until the read is held at `stage` (2 before it read, 4 once
+    /// read and before it is judged).
+    fn reached(&self, stage: u32) {
+        let until = Instant::now() + Duration::from_secs(20);
+        while self.now() != stage {
+            assert!(
+                Instant::now() < until,
+                "the read is held at {stage}: the module says {}",
+                self.now()
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Lets the read read, and holds it again once it has read.
+    fn read_and_hold(&self) {
+        std::fs::write(&self.0, "3\n").expect("the module takes the test's held read");
+        self.reached(4);
+    }
+
+    fn let_go(&self) {
+        std::fs::write(&self.0, "0\n").expect("the module takes the test's held read");
+    }
+}
+
+impl Drop for HeldRead {
+    fn drop(&mut self) {
+        self.let_go();
+        let _ = std::fs::write(hook("steer_slot"), "0\n");
+    }
+}
+
+/// The next page put away takes `slot`.
+fn steer(slot: u32) {
+    std::fs::write(hook("steer_slot"), format!("{}\n", slot + 1))
+        .expect("the module takes the test's steered slot");
+}
+
+/// Waits until exactly `pages` pages are put away and written back, with
+/// nothing more on its way out. The away thread is kicked as it goes (an
+/// order of the same file and keep): with one page in memory, which it
+/// spares once as touched, it then waits for a kick that nothing else gives.
+fn put_away_now(control: &Control, file: &File, pages: u64) {
+    let until = Instant::now() + SETTLE_WITHIN;
+    loop {
+        let now = held(control);
+        if now.put_away.0 == pages * PAGE {
+            return;
+        }
+        ordered(control, Some(&file.host()), Some(Bytes(ROOMY_KEEP)))
+            .expect("the test machine can do this");
+        assert!(
+            Instant::now() < until,
+            "{pages} pages put away within {SETTLE_WITHIN:?}: {now:?}"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// A keep that leaves a fault room for its page while the away thread still
+/// puts every page away at once: it puts away down to keep less a margin of
+/// at least 2048 pages.
+const ROOMY_KEEP: u64 = 16 * PAGE;
+
+/// The storage device reads page P of a shared frozen layer from its slot S
+/// (as a save or a move does, with no lock) while, before the read, a
+/// machine over the layer brings P back, S is freed and another machine's
+/// page X is put away in it, and, after the read and before it is judged,
+/// X is brought back and P put away in S again. The read has X's bytes, and
+/// the entry names S again: what the read gives must still be P.
+///
+/// A fault cannot be made to do the same: it holds its region's bucket lock
+/// through its read, and putting P away again needs that lock (Away.evict
+/// holds the bucket of every region over the layer).
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_page_read_out_is_never_another_page_put_away_in_its_slot_meanwhile() {
+    test_hooks();
+    let run = std::process::id();
+    let control = crate::common::open().unwrap();
+    let storage = Storage::open().unwrap();
+    let file = File::made("taken-again", MIB);
+    let (written, writing) = mapped(&control, 1, &[], &format!("away-taken-again-{run}"));
+    fill(&writing, 3, 0);
+    let written = freeze(&control, &written);
+    let frozen = frozen_layer(&written);
+    // Two machines over the frozen layer: one reads while the other brings
+    // the page back; and a third machine whose page takes the slot.
+    let (reading, read_mapping) = mapped(
+        &control,
+        1,
+        std::slice::from_ref(&frozen),
+        &format!("away-taken-again-reading-{run}"),
+    );
+    let (bringing, bring_mapping) = mapped(
+        &control,
+        1,
+        std::slice::from_ref(&frozen),
+        &format!("away-taken-again-bringing-{run}"),
+    );
+    let (other, other_mapping) = mapped(&control, 1, &[], &format!("away-taken-again-other-{run}"));
+    steer(0);
+    let away = put_away(&control, &file, ROOMY_KEEP);
+    put_away_now(&control, &file, 1);
+    let held_read = HeldRead::next();
+    let given = std::thread::scope(|scope| {
+        let reading = scope.spawn(|| {
+            let read = read_out(&storage, &frozen);
+            assert_eq!(read.len(), 1, "the layer's one page is read out");
+            read.into_iter().next().unwrap().1
+        });
+        held_read.reached(2);
+        // S freed: P brought back by the other machine over the layer, and put
+        // away again elsewhere, in slot 8.
+        steer(8);
+        assert_eq!(
+            bring_mapping.page(0),
+            pattern(3, 0).as_slice(),
+            "P brought back"
+        );
+        put_away_now(&control, &file, 1);
+        // Another machine's page X put away in S.
+        steer(0);
+        fill(&other_mapping, 9, 0);
+        put_away_now(&control, &file, 2);
+        held_read.read_and_hold();
+        // X brought back and put away again elsewhere, in slot 9; then P
+        // brought back once more and put away in S.
+        steer(9);
+        assert_eq!(
+            other_mapping.page(0),
+            pattern(9, 0).as_slice(),
+            "X brought back"
+        );
+        put_away_now(&control, &file, 2);
+        steer(0);
+        assert_eq!(
+            bring_mapping.page(0),
+            pattern(3, 0).as_slice(),
+            "P brought back again"
+        );
+        put_away_now(&control, &file, 2);
+        held_read.let_go();
+        reading.join().expect("the read ends")
+    });
+    drop(held_read);
+    let is_other = given == pattern(9, 0);
+    println!(
+        "virtax-try: a storage read of a page whose slot held another machine's page during the read gave {}",
+        if is_other {
+            "the other machine's page"
+        } else if given == pattern(3, 0) {
+            "the page"
+        } else {
+            "neither"
+        }
+    );
+    assert_eq!(
+        given,
+        pattern(3, 0),
+        "a storage read gives the page, never what another page left in its slot"
+    );
+    assert_eq!(
+        bring_mapping.page(0),
+        pattern(3, 0).as_slice(),
+        "the shared layer still has the page"
+    );
+    assert_eq!(
+        read_mapping.page(0),
+        pattern(3, 0).as_slice(),
+        "the reading machine sees the page"
+    );
+    // The machines and the layer gone first: their pages put away go with
+    // them, and putting away can then be turned off.
+    removed(
+        &control,
+        vec![
+            (reading, read_mapping),
+            (bringing, bring_mapping),
+            (other, other_mapping),
+            (written, writing),
+        ],
+    );
+    forgotten(&control, [&frozen]);
+    drop(away);
+}
+
+/// A read of pages put away held once it has their entries and before it
+/// counts itself as a read on its way (hold_listed), let go of when dropped;
+/// and the heap back to its own ways.
+struct HeldListed(PathBuf);
+
+impl HeldListed {
+    /// Holds the next such read.
+    fn next() -> Self {
+        let held = Self(hook("hold_listed"));
+        std::fs::write(&held.0, "1\n").expect("the module takes the test's held read");
+        held
+    }
+
+    /// Waits until the read is held.
+    fn reached(&self) {
+        let until = Instant::now() + Duration::from_secs(20);
+        while std::fs::read_to_string(&self.0)
+            .expect("the module says whether it holds a read")
+            .trim()
+            != "2"
+        {
+            assert!(Instant::now() < until, "a read is held with its entries");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn let_go(&self) {
+        std::fs::write(&self.0, "0\n").expect("the module takes the test's held read");
+    }
+}
+
+impl Drop for HeldListed {
+    fn drop(&mut self) {
+        let _ = std::fs::write(&self.0, "0\n");
+        let _ = std::fs::write(hook("vmalloc_heap"), "0\n");
+    }
+}
+
+/// A storage read that has the entries of two pages put away far into a
+/// large file, in slots 16400 and 16401, is held before it counts itself;
+/// meanwhile the pages are brought back and the put-away file is changed for
+/// one of 16 slots, whose map of slots' states is one word, from vmalloc
+/// (vmalloc_heap), with a guard page after it. Let go, the read asks the
+/// state of the old slots: the new map's word for slot 16400 lies 4096
+/// bytes on, on the guard page. The read must find the slots no longer
+/// there and read the pages as they now are, in memory.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_read_that_looked_at_its_entries_before_the_file_was_changed_for_a_smaller_one_reads_nothing_past_its_map()
+ {
+    test_hooks();
+    const FAR: u32 = 16400;
+    let run = std::process::id();
+    let control = crate::common::open().unwrap();
+    let storage = Storage::open().unwrap();
+    let large = File::made("smaller-large", 128 * MIB);
+    let small = File::made("smaller-small", 16 * PAGE);
+    let (written, writing) = mapped(&control, 2, &[], &format!("away-smaller-{run}"));
+    fill(&writing, 4, 0);
+    fill(&writing, 4, 1);
+    let written = freeze(&control, &written);
+    let frozen = frozen_layer(&written);
+    let (machine, machine_mapping) = mapped(
+        &control,
+        2,
+        std::slice::from_ref(&frozen),
+        &format!("away-smaller-machine-{run}"),
+    );
+    steer(FAR);
+    let away = put_away(&control, &large, ROOMY_KEEP);
+    put_away_now(&control, &large, 2);
+    let held = HeldListed::next();
+    let read = std::thread::scope(|scope| {
+        let reading = scope.spawn(|| read_out(&storage, &frozen));
+        held.reached();
+        // Both pages brought back: nothing is put away, and the file may be
+        // changed.
+        ordered(&control, Some(&large.host()), Some(Bytes(u64::MAX)))
+            .expect("the test machine can do this");
+        for index in 0..2 {
+            assert_eq!(
+                machine_mapping.page(index),
+                pattern(4, index).as_slice(),
+                "page {index} brought back"
+            );
+        }
+        std::fs::write(hook("vmalloc_heap"), "1\n").expect("the module takes the test's heap");
+        ordered(&control, Some(&small.host()), Some(Bytes(u64::MAX)))
+            .expect("a file is changed for another once nothing is put away");
+        std::fs::write(hook("vmalloc_heap"), "0\n").expect("the module takes the test's heap");
+        held.let_go();
+        reading.join().expect("the read ends")
+    });
+    drop(held);
+    assert_eq!(read.len(), 2, "both pages are read out");
+    for (index, bytes) in read {
+        assert_eq!(bytes, pattern(4, index), "page {index} read out as it is");
+    }
+    println!(
+        "virtax-try: a read that had its entries from a file of 32768 slots read its pages once the file was one of 16: nothing past the new map"
+    );
+    drop(away);
+    removed(
+        &control,
+        vec![(machine, machine_mapping), (written, writing)],
+    );
+    forgotten(&control, [&frozen]);
+}
+
+/// A machine woken over a layer about half of whose 256 MiB is put away,
+/// with room for all of it: four threads touch every page once, each first
+/// touch timed. Says how long the wake took and what a first touch took
+/// (median, 90th and 99th percentile, most): about half are of pages
+/// brought back from the file, the rest of pages in memory.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_machine_woken_with_half_its_memory_put_away_wakes_at_the_files_rate() {
+    const PAGES: u64 = 256 * MIB / PAGE;
+    const THREADS: u64 = 4;
+    let run = std::process::id();
+    let control = crate::common::open().unwrap();
+    let file = File::made("woken", 512 * MIB);
+    let (written, writing) = mapped(&control, PAGES, &[], &format!("away-woken-{run}"));
+    for index in 0..PAGES {
+        fill(&writing, 5, index);
+    }
+    let written = freeze(&control, &written);
+    let frozen = frozen_layer(&written);
+    let away = put_away(&control, &file, 128 * MIB);
+    let before = settled(&control, Asked::InMemoryAtMost(128 * MIB));
+    // Room for every page from here: the wake brings back, nothing goes out.
+    ordered(&control, Some(&file.host()), Some(Bytes(512 * MIB)))
+        .expect("the test machine can do this");
+    let (woken, woken_mapping) = mapped(
+        &control,
+        PAGES,
+        std::slice::from_ref(&frozen),
+        &format!("away-woken-machine-{run}"),
+    );
+    let at = woken_mapping.address();
+    let began = Instant::now();
+    let timings: Vec<Vec<(u64, Duration)>> = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..THREADS)
+            .map(|thread| {
+                let at = &at;
+                scope.spawn(move || {
+                    let mut took = Vec::new();
+                    let mut index = thread;
+                    while index < PAGES {
+                        let started = Instant::now();
+                        let byte = at.read(index);
+                        took.push((index, started.elapsed()));
+                        std::hint::black_box(byte);
+                        index += THREADS;
+                    }
+                    took
+                })
+            })
+            .collect();
+        threads
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .collect()
+    });
+    let woke = began.elapsed();
+    let mut all: Vec<Duration> = timings
+        .into_iter()
+        .flatten()
+        .map(|(_, took)| took)
+        .collect();
+    all.sort();
+    let at_percent =
+        |sorted: &[Duration], percent: usize| sorted[(sorted.len() - 1) * percent / 100];
+    let wrong = (0..PAGES)
+        .filter(|&index| !reads_as(woken_mapping.page(index), 5, index))
+        .count();
+    assert_eq!(wrong, 0, "the woken machine reads every page as written");
+    let put_away_mib = before.put_away.0 / MIB;
+    println!(
+        "virtax-try: a machine woken over 256 MiB with {put_away_mib} MiB put away, {THREADS} threads touching every page once: woke in {} ms ({:.0} MiB/s); a first touch took {:?} at the median, {:?} at the 90th percentile, {:?} at the 99th, {:?} at most",
+        woke.as_millis(),
+        256.0 / woke.as_secs_f64(),
+        at_percent(&all, 50),
+        at_percent(&all, 90),
+        at_percent(&all, 99),
+        all.last().unwrap()
+    );
+    drop(away);
+    removed(&control, vec![(woken, woken_mapping), (written, writing)]);
+    forgotten(&control, [&frozen]);
+}
+
 /// The parameter `name` of the module's test hooks, which only a module
 /// built with VIRTAX_MODULE_TEST_HOOKS=1 has (the rig builds it so).
 pub(crate) fn hook(name: &str) -> PathBuf {
@@ -1799,6 +2442,10 @@ pub(crate) fn test_hooks() {
     );
     hook("fail_writebacks");
     hook("hold_writebacks");
+    hook("hold_reads");
+    hook("steer_slot");
+    hook("hold_listed");
+    hook("vmalloc_heap");
     hook("probe_stack");
     hook("refuse_runs_buffer");
 }
@@ -2322,4 +2969,136 @@ fn pages_written_back_stay_put_away_while_the_hosts_cache_still_holds_them() {
         reached.put_away.0 / MIB
     );
     assert_eq!(wrong, 0, "every page reads back as written");
+}
+
+/// With the file full, a fault waits for room only for the memory it takes:
+/// a read of a page no layer has maps the zero page and takes none, so it
+/// never waits; a write onto a page laid as zeros makes a page for it, so it
+/// waits as any write does, and the machines hold no more than keep.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn with_the_file_full_a_fault_waits_for_room_only_for_the_memory_it_takes() {
+    const FILLER: u64 = 256 * MIB / PAGE;
+    const SMALL: u64 = 16;
+    const KEEP: u64 = 32 * MIB;
+    let run = std::process::id();
+    let control = crate::common::open().unwrap();
+    let file = File::made("full-needed", 32 * MIB);
+    // The small region's first half laid as zeros before its memory is taken.
+    let small = control
+        .create(Bytes(SMALL * PAGE), &[], &crate::common::own())
+        .unwrap()
+        .unwrap();
+    let name = crate::common::memory(&format!("full-needed-small-{run}"));
+    control.map(&small.name, &name, Bytes(0)).unwrap().unwrap();
+    control
+        .write_zeros(
+            &small.name,
+            Pages {
+                from: Bytes(0),
+                size: Bytes(SMALL / 2 * PAGE),
+            },
+        )
+        .unwrap()
+        .unwrap();
+    let small_mapping = Mapping::of(Memory::take(&name).unwrap().unwrap());
+    let away = put_away(&control, &file, KEEP);
+    let (filler_region, filler_mapping) =
+        mapped(&control, FILLER, &[], &format!("full-needed-{run}"));
+    let host = file.host();
+    let written = std::sync::atomic::AtomicU64::new(0);
+    let stop = AtomicBool::new(false);
+    let (read_at_once, write_waited, most_held) = std::thread::scope(|scope| {
+        let (written, stop, address) = (&written, &stop, filler_mapping.address());
+        let filler = scope.spawn(move || {
+            for index in 0..FILLER {
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                address.write(index, 0x61);
+                written.store(index + 1, Ordering::Release);
+            }
+        });
+        // Until the filler waits for room: the file is full.
+        let mut seen = 0;
+        let mut since = Instant::now();
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while since.elapsed() < Duration::from_millis(500) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+            let now = written.load(Ordering::Acquire);
+            assert!(
+                !filler.is_finished(),
+                "the region was written whole: nothing waited for room"
+            );
+            if now != seen {
+                (seen, since) = (now, Instant::now());
+            }
+        }
+        assert_eq!(held(&control).room, Bytes(0), "the file is full");
+        let (reading, writing) = (small_mapping.address(), small_mapping.address());
+        let reader = scope.spawn(move || reading.read(SMALL - 1));
+        let started = Instant::now();
+        while !reader.is_finished() && started.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let read_at_once = reader.is_finished();
+        let writer = scope.spawn(move || writing.write(0, 0x62));
+        let mut most_held = 0;
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(1) {
+            most_held = most_held.max(held(&control).in_memory.0);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let write_waited = !writer.is_finished();
+        stop.store(true, Ordering::Release);
+        control.put_away(Some(&host), None).unwrap();
+        filler.join().unwrap();
+        assert_eq!(
+            reader.join().unwrap(),
+            0,
+            "a page no layer has reads as zeros"
+        );
+        writer.join().unwrap();
+        (read_at_once, write_waited, most_held)
+    });
+    println!(
+        "virtax-try: with the file full, a read of a page no layer has {}; a write onto a page laid as zeros {}; the machines held at most {} KiB against a keep of {} KiB",
+        if read_at_once {
+            "returned at once"
+        } else {
+            "waited for room"
+        },
+        if write_waited {
+            "waited for room"
+        } else {
+            "went through at once"
+        },
+        most_held >> 10,
+        KEEP >> 10
+    );
+    assert!(
+        read_at_once,
+        "a read that takes no memory never waits for room"
+    );
+    assert!(
+        write_waited,
+        "a write onto a page laid as zeros waits for room, as any write that takes memory"
+    );
+    assert!(
+        most_held <= KEEP,
+        "the machines hold no more than keep: {} KiB against {} KiB",
+        most_held >> 10,
+        KEEP >> 10
+    );
+    assert_eq!(
+        small_mapping.page(0)[100],
+        0x62,
+        "the write went in once there was room"
+    );
+    removed(
+        &control,
+        vec![(filler_region, filler_mapping), (small, small_mapping)],
+    );
+    drop(away);
+    stop_putting_away(&control);
 }

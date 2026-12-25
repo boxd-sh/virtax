@@ -161,3 +161,61 @@ fn a_merge_names_what_is_wrong_with_it() {
     removed(&control, vec![(region, mapping)]);
     forgotten(&control, &layers);
 }
+
+/// A region smaller than the shared layer below it, its layer merged: the
+/// merged layer holds the region's pages and no more, so a larger region
+/// over it reads past them as nothing, as a storage read of it says.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_merged_layer_holds_only_the_pages_of_the_region_it_was_merged_in() {
+    const LARGE: u64 = 64;
+    const SMALL: u64 = 32;
+    let run = std::process::id();
+    let control = crate::common::open().unwrap();
+    let (large, writing) = mapped(&control, LARGE, &[], &format!("merge-bound-{run}"));
+    for index in 0..LARGE {
+        writing.write(index, 7);
+    }
+    let large = freeze(&control, &large);
+    let below = shared(&large);
+    let (small, small_mapping) = mapped(&control, SMALL, &below, &format!("merge-small-{run}"));
+    let small = freeze(&control, &small);
+    let merging = shared(&small);
+    let merged = MemoryLayerName::try_from(format!("merged-bound-{run}").as_str()).unwrap();
+    let small = control
+        .merge(&small.name, &merging, &merged)
+        .expect("the test machine can do this")
+        .expect("the layers lie one on the other");
+    let (over, over_mapping) = mapped(
+        &control,
+        LARGE,
+        std::slice::from_ref(&merged),
+        &format!("merge-over-{run}"),
+    );
+    let past = (SMALL..LARGE)
+        .filter(|&index| over_mapping.page(index)[100] != 0)
+        .count();
+    assert_eq!(
+        past, 0,
+        "past the pages of the region it was merged in, the merged layer has nothing"
+    );
+    let within = (0..SMALL)
+        .filter(|&index| over_mapping.page(index)[100] != 7)
+        .count();
+    assert_eq!(within, 0, "within them, every page it had");
+    removed(
+        &control,
+        vec![
+            (over, over_mapping),
+            (small, small_mapping),
+            (large, writing),
+        ],
+    );
+    assert_eq!(
+        merging[0], below[0],
+        "the small region lies over the large one's layer"
+    );
+    let mut layers = merging;
+    layers.push(merged);
+    forgotten(&control, layers.iter());
+}
