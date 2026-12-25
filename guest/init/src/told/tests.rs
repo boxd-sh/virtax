@@ -126,6 +126,30 @@ fn removing_a_file_makes_nothing_on_the_way() {
     assert!(!at(root.path(), "/opt").exists());
 }
 
+/// The record does not grow with the tellings: a path told again and again
+/// is in it twice at most, as the file written now and the one it replaced
+/// (still there until the rename, which a telling cut before it needs; the
+/// next telling drops it by its status alone).
+#[test]
+fn a_path_told_again_and_again_is_in_the_record_twice_at_most() {
+    use prost::Message as _;
+    let root = tempfile::tempdir().unwrap();
+    for round in 0..5u8 {
+        tell(root.path(), &[file("/etc/k1", &[b'a' + round; 8])], &[]).unwrap();
+    }
+    let record =
+        super::Record::decode(std::fs::read(at(root.path(), RECORD)).unwrap().as_slice()).unwrap();
+    let inode = std::os::unix::fs::MetadataExt::ino(
+        &std::fs::metadata(at(root.path(), "/etc/k1")).unwrap(),
+    );
+    assert_eq!(record.wrote.len(), 2, "{:?}", record.wrote);
+    assert_eq!(
+        record.wrote[0].inode, inode,
+        "the file written now comes first"
+    );
+    assert_ne!(record.wrote[1].inode, inode, "then the one it replaced");
+}
+
 /// A path told twice holds the last told of it.
 #[test]
 fn a_path_told_twice_holds_the_last() {

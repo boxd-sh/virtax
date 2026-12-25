@@ -184,13 +184,19 @@ pub fn tell(root: &Path, told: &[File], earlier: &[File]) -> io::Result<()> {
         )?);
     }
     let recorded = recorded.unwrap_or_default();
-    // What is written now, every file the record held at a path told now
-    // (until its rename, init's file is still there: the next telling sees
-    // by its status alone that it is gone), and every one to go that is
-    // still as init left it.
+    // What is written now, the file the record held at a path told now
+    // while its status says it is still there (until the rename it is, and
+    // a telling cut before it must still know it), and every one to go that
+    // is still as init left it. A path told again keeps two entries at
+    // most: the one written now and the one it replaces, which the next
+    // telling drops by its status alone.
     let mut kept: Vec<Wrote> = staged.iter().map(|staged| staged.wrote.clone()).collect();
     for old in &recorded {
-        if told_paths.contains(&old.path) || still(&top, old)? {
+        let to_keep = match told_paths.contains(&old.path) {
+            true => still(&top, old, Bytes::Unread)?,
+            false => still(&top, old, Bytes::Read)?,
+        };
+        if to_keep {
             kept.push(old.clone());
         }
     }
@@ -260,8 +266,8 @@ fn synced_together<'a>(staged: impl Iterator<Item = &'a crate::machine::Staged>)
 }
 
 /// Whether the file a record names is still as init left it: by its status
-/// first, its bytes read only when that is so.
-fn still(top: &OwnedFd, wrote: &Wrote) -> io::Result<bool> {
+/// first, then, when `bytes` asks it and the status is so, by its bytes.
+fn still(top: &OwnedFd, wrote: &Wrote, bytes: Bytes) -> io::Result<bool> {
     let (parent, name) = split(&wrote.path);
     let directory = match crate::way::existing(top, parent) {
         Ok(directory) => directory,
@@ -280,8 +286,21 @@ fn still(top: &OwnedFd, wrote: &Wrote) -> io::Result<bool> {
     if !regular(&found) || seen != *wrote {
         return Ok(false);
     }
-    let bytes = read_at(&directory, name).ok();
-    Ok(wrote.is(&found, bytes.as_deref()))
+    match bytes {
+        Bytes::Unread => Ok(true),
+        Bytes::Read => {
+            let bytes = read_at(&directory, name).ok();
+            Ok(wrote.is(&found, bytes.as_deref()))
+        }
+    }
+}
+
+/// Whether a record's file is known by its status alone, or by its bytes
+/// too.
+#[derive(Clone, Copy)]
+enum Bytes {
+    Unread,
+    Read,
 }
 
 fn top(root: &Path) -> io::Result<OwnedFd> {
