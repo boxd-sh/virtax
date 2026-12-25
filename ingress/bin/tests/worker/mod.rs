@@ -203,7 +203,15 @@ fn pipe<M: Send + 'static>(
         let mut buffer = vec![0; PIECE];
         loop {
             match reading.read(&mut buffer).await {
-                Ok(0) | Err(_) => return,
+                Ok(0) => return,
+                // As init answers a connection inside that broke: a failure,
+                // never the end of what it carried.
+                Err(error) => {
+                    let _ = answer
+                        .send(Err(Status::unavailable(error.to_string())))
+                        .await;
+                    return;
+                }
                 Ok(read) => {
                     let chunk = wire::Chunk {
                         bytes: buffer[..read].to_vec(),
