@@ -3161,7 +3161,9 @@ impl Engine {
                 .spawn(format!("virtax-sync-{}", old.name), move || {
                     // The new layer's link first: its push waits for it.
                     crate::durable::start_waits(&linked.store.dir().join(super::layer::FOLLOWS));
-                    linked.make_follows_safe();
+                    // A link whose sync fails is tried again by its push,
+                    // which waits for it.
+                    let _ = linked.make_follows_safe();
                     // Off the hold: the record still says the copy is this
                     // build's, which the next open holds to `safe`.
                     if !behind
@@ -3173,8 +3175,9 @@ impl Engine {
                     // soon after a freeze made it may not have its link safe
                     // yet, and its log on the disk without it would be found
                     // by nothing.
-                    syncing.make_follows_safe();
-                    if let Err(error) = syncing.sync() {
+                    if !syncing.make_follows_safe() {
+                        tracing::warn!(layer = %syncing.name, "a frozen layer's copy was not synced on this worker's disk: the record of the layer it follows was not made safe; it is synced again before the layer is told whole");
+                    } else if let Err(error) = syncing.sync() {
                         tracing::warn!(layer = %syncing.name, %error, "a frozen layer's copy was not synced on this worker's disk; it is synced again before the layer is told whole");
                     }
                 });
@@ -3769,7 +3772,10 @@ impl Engine {
             // What a layer follows is safe before anything of it is: its log
             // written out here would else be on the disk with a link a power
             // loss tears, and nothing to find it.
-            layer.make_follows_safe();
+            if !layer.make_follows_safe() {
+                tracing::warn!(layer = %layer.name, "a layer was not written out to this worker's disk: the record of the layer it follows was not made safe");
+                continue;
+            }
             if let Err(error) = layer.sync() {
                 tracing::warn!(layer = %layer.name, %error, "a layer was not written out to this worker's disk");
             }

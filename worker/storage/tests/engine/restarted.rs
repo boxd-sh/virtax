@@ -1266,6 +1266,74 @@ fn a_stop_soon_after_a_missed_freeze_writes_out_the_new_layers_link_with_its_log
     let _ = again.stop();
 }
 
+/// A freeze the cluster never hears of, writes into the new layer, and its
+/// link's own sync failing: nothing of the new layer is made safe ahead of
+/// it. Its push waits past LINK_WAITS, and a stop's write-out leaves its log
+/// as it is: a power loss then finds no log of it on the disk beside a torn
+/// link, and the disk opens as it was before the freeze. Once the link's
+/// sync answers, the push goes on.
+#[test]
+fn a_layer_whose_links_sync_fails_has_nothing_made_safe_ahead_of_it() {
+    use virtax_storage::durable::{PowerLoss, fail_syncs, watch};
+    let place = Place::small();
+    let root = place.dir.path().join("worker-0");
+    std::fs::create_dir_all(&root).expect("the worker's disk");
+    watch(&root);
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let deaf = Arc::new(AtomicBool::new(false));
+    let first = deaf_server(&place, place.base(), &deaf);
+    let disk = first.warm(&volume).expect("warm");
+    let mut model = Model::new(SIZE);
+    scribble(&mut model, &disk, 59, 8);
+    settle(&first);
+    let before_freeze = snapshot(&model);
+    let link = root.join("layers").join("v-1").join("follows");
+    fail_syncs(&link, true);
+    deaf.store(true, Ordering::SeqCst);
+    first
+        .freeze(&volume, LayerName::from("v-1"))
+        .expect("a freeze the cluster does not hear of");
+    let pushed = stats(&first, "v-1").pushed;
+    scribble(&mut model, &disk, 60, 8);
+    thread::sleep(Duration::from_secs(7));
+    assert_eq!(
+        stats(&first, "v-1").pushed,
+        pushed,
+        "the push waits for the link, past LINK_WAITS"
+    );
+    first.write_out();
+    let loss = PowerLoss::cut(&root);
+    fail_syncs(&link, false);
+    let since = Instant::now();
+    while stats(&first, "v-1").pushed == pushed {
+        assert!(
+            since.elapsed() < Duration::from_secs(10),
+            "the push goes on once the link's sync answers"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    drop(disk);
+    away(&first, Away::Killed);
+    drop(first);
+    loss.come_back().expect("the worker's disk comes back");
+    let log = std::fs::read(root.join("layers").join("v-1").join("0")).unwrap_or_default();
+    assert!(
+        log.iter().all(|byte| *byte == 0),
+        "the stop's write-out left the log of a layer whose link is not safe as it was"
+    );
+    deaf.store(false, Ordering::SeqCst);
+    let again = place.worker("worker-0");
+    let disk = again
+        .warm(&volume)
+        .expect("the disk is had again after the power loss");
+    before_freeze.check(&disk);
+    drop(disk);
+    let _ = again.stop();
+}
+
 /// Two freezes the cluster never hears of, the second soon after the first
 /// (v-0 into v-1, then v-1 into v-2), writes into v-1 between them, and v-1's
 /// own link not made safe yet by the first freeze's sync thread: the second

@@ -5056,8 +5056,11 @@ impl Followers {
 
 impl Layer {
     /// Makes this layer's record of the layer it follows safe, if a freeze
-    /// wrote one not made safe yet.
-    pub fn make_follows_safe(&self) {
+    /// wrote one not made safe yet: whether it is safe now. One whose sync
+    /// fails stays to be made safe, and nothing of the layer is made safe
+    /// ahead of it: its push waits and tries again, and a write-out leaves
+    /// the layer's log as it is.
+    pub fn make_follows_safe(&self) -> bool {
         let _making = self
             .follows_making
             .lock()
@@ -5066,20 +5069,26 @@ impl Layer {
             .follows_unsafe
             .load(std::sync::atomic::Ordering::Acquire)
         {
-            return;
+            return true;
         }
         // Its place in the dir was made safe with the layer's record, on the
         // hold: only what it holds is left.
         let path = self.store.dir().join(FOLLOWS);
-        match fs::File::open(&path).and_then(|file| file.sync_all()) {
-            Ok(()) => crate::durable::synced(&path),
-            Err(error) => {
-                tracing::warn!(layer = %self.name, %error, "the record of the layer this one follows was not made safe");
-            }
+        let synced = match crate::durable::sync_fails(&path) {
+            true => Err(std::io::Error::other(
+                "the disk failed to write the link out",
+            )),
+            false => fs::File::open(&path).and_then(|file| file.sync_all()),
+        };
+        if let Err(error) = synced {
+            tracing::warn!(layer = %self.name, %error, "the record of the layer this one follows was not made safe: nothing of the layer is made safe before it is");
+            return false;
         }
+        crate::durable::synced(&path);
         self.follows_unsafe
             .store(false, std::sync::atomic::Ordering::Release);
         self.changed.notify_all();
+        true
     }
 
     /// Waits for this layer's link to be made safe by the freeze's sync
@@ -5095,9 +5104,14 @@ impl Layer {
             if shared.is_stopped() || self.is_removed() {
                 return false;
             }
+            // Made safe here past LINK_WAITS, tried again each second while
+            // it fails.
             if began.elapsed() >= LINK_WAITS {
-                self.make_follows_safe();
-                break;
+                if self.make_follows_safe() {
+                    break;
+                }
+                self.wait_changed(Duration::from_secs(1));
+                continue;
             }
             self.wait_changed(Duration::from_millis(20));
         }
