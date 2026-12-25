@@ -1585,3 +1585,61 @@ async fn a_machine_stopped_without_force_during_a_capture_s_hold_is_let_shut_dow
     );
     trial.end().await;
 }
+
+/// A capture asked once a disk was given to a paused machine waits until
+/// the disk is the machine's, saying so: it is never taken without a disk
+/// its point names that is still coming. Resumed, the machine is given the
+/// disk and the point is taken with it.
+#[tokio::test]
+async fn a_capture_after_a_plug_while_paused_waits_for_the_disk_and_is_then_taken_with_it() {
+    let name = "captured-after-a-plug-while-paused";
+    let trial = running_named(name, None).await;
+    trial.local.at_the_tenth_rules();
+    wanted_in(&trial, name, Phase::Paused).await;
+    want(&trial.local, phase_of(name, Phase::Paused)).await;
+    data_plugged(&trial, name);
+    captured(&trial, name, "p-paused-plug").await;
+    let id = MachineId::from(name);
+    let said = tokio::time::timeout(Duration::from_secs(9), async {
+        loop {
+            if let Some(words) = waiting::reason(&id, waiting::Source::Capture) {
+                return words;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the capture says why it waits");
+    assert_eq!(
+        said,
+        "its capture as point p-paused-plug has not gone through yet, and is tried again: a change made while it was paused has not taken effect: resume it first"
+    );
+    assert!(
+        trial.local.state().points[&PointId::from("p-paused-plug")]
+            .taken
+            .is_none()
+    );
+    wanted_in(&trial, name, Phase::Running).await;
+    let taken = tokio::time::timeout(Duration::from_secs(9), async {
+        loop {
+            if let Some(taken) = trial.local.state().points[&PointId::from("p-paused-plug")]
+                .taken
+                .clone()
+            {
+                return taken;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("taken once the machine runs with its disk");
+    assert!(
+        taken
+            .disks
+            .iter()
+            .any(|disk| disk.name == BlockName::from("data")),
+        "taken with the disk its point names: {:?}",
+        taken.disks
+    );
+    trial.end().await;
+}
