@@ -89,3 +89,64 @@ fn hibernate_bench() {
         }
     }
 }
+
+/// A bench, not a check: a warm of one disk whose live layer a dir here says
+/// it follows (the open forgets that link), against a warm with no link.
+/// ext4 wanted (TMPDIR), as the forget's cost is a sync. Ten runs each.
+#[test]
+#[ignore = "a bench: --ignored warm_bench"]
+fn forget_bench() {
+    let place = Place::small();
+    place
+        .record
+        .put("v", 8 * MIB, &[], Some("v-0"), Some("worker-0"));
+    let layers = place.dir.path().join("worker-0").join("layers");
+    let first = place.worker("worker-0");
+    let disk = first.warm(&VolumeName::from("v")).expect("warm");
+    disk.write(0, &pattern(1, 4096)).expect("a write");
+    disk.flush().expect("a flush");
+    drop(disk);
+    let _ = first.stop();
+    drop(first);
+    let mut table: Vec<(bool, f64)> = Vec::new();
+    for run in 0..20 {
+        let linked = run % 2 == 0;
+        let stale = layers.join(format!("s{run}"));
+        if linked {
+            std::fs::create_dir_all(&stale).expect("a dir");
+            std::fs::write(stale.join("follows"), format!("v-0\ns{run}\n")).expect("its link");
+            let file = std::fs::File::open(stale.join("follows")).expect("the link");
+            file.sync_all().expect("made safe");
+            std::fs::File::open(&stale)
+                .and_then(|dir| dir.sync_all())
+                .expect("its dir");
+        }
+        let engine = place.worker("worker-0");
+        let began = Instant::now();
+        let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+        let took = began.elapsed().as_secs_f64() * 1e3;
+        if linked {
+            assert!(!stale.join("follows").exists(), "the link is forgotten");
+        }
+        table.push((linked, took));
+        drop(disk);
+        let _ = engine.stop();
+    }
+    for linked in [true, false] {
+        let mut runs: Vec<f64> = table
+            .iter()
+            .filter(|(with, _)| *with == linked)
+            .map(|(_, took)| *took)
+            .collect();
+        runs.sort_by(f64::total_cmp);
+        eprintln!(
+            "BENCH an open {}: median {:.2} ms, worst {:.2} ms",
+            match linked {
+                true => "that forgets a link",
+                false => "with no link",
+            },
+            runs[runs.len() / 2],
+            runs[runs.len() - 1]
+        );
+    }
+}

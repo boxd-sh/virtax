@@ -40,10 +40,23 @@ pub fn removed(_path: &std::path::Path) {}
 #[cfg(not(feature = "testing"))]
 pub fn dir_synced(_dir: &std::path::Path) {}
 
+/// Says that directory `dir` was removed with all it held, its parent not
+/// synced since: a power loss puts it back with each file as it was last
+/// made safe.
+#[cfg(not(feature = "testing"))]
+pub fn dir_removed(_dir: &std::path::Path) {}
+
+/// Whether the write of a layer's record at `path` is to fail: only where a
+/// test asks it.
+#[cfg(not(feature = "testing"))]
+pub fn record_fails(_path: &std::path::Path) -> bool {
+    false
+}
+
 #[cfg(feature = "testing")]
 pub use model::{
-    PowerLoss, dir_synced, fail_syncs, removed, slow_starts, slow_syncs, start_waits, sync_fails,
-    sync_waits, synced, watch,
+    PowerLoss, dir_removed, dir_synced, fail_records, fail_syncs, record_fails, removed,
+    slow_starts, slow_syncs, start_waits, sync_fails, sync_waits, synced, watch,
 };
 
 #[cfg(feature = "testing")]
@@ -66,9 +79,12 @@ mod model {
         /// writeback clean, a later sync answers well and makes nothing of
         /// them safe, so none of the file is counted safe again.
         failed: std::collections::HashSet<PathBuf>,
-        /// Files removed whose directory was not synced since, with what
-        /// each was last made safe as: a power loss puts them back.
-        unlinked: HashMap<PathBuf, Vec<u8>>,
+        /// Files removed whose removal is not safe yet, with what each was
+        /// last made safe as, and the directory whose sync makes it safe: a
+        /// power loss puts them back.
+        unlinked: HashMap<PathBuf, (Vec<u8>, PathBuf)>,
+        /// Where the writes of layers' records fail, for now.
+        failing_records: Vec<PathBuf>,
     }
 
     static WATCHED: Mutex<Option<Watched>> = Mutex::new(None);
@@ -156,13 +172,63 @@ mod model {
         true
     }
 
+    /// The writes of layers' records under `root` fail from now on, or no
+    /// more.
+    pub fn fail_records(root: &Path, failing: bool) {
+        let mut watched = watched();
+        let watched = watched.get_or_insert_with(Watched::default);
+        watched.failing_records.retain(|at| at != root);
+        if failing {
+            watched.failing_records.push(root.to_path_buf());
+        }
+    }
+
+    pub fn record_fails(path: &Path) -> bool {
+        watched().as_ref().is_some_and(|watched| {
+            watched
+                .failing_records
+                .iter()
+                .any(|root| path.starts_with(root))
+        })
+    }
+
     pub fn removed(path: &Path) {
         let mut watched = watched();
         let Some(watched) = watched.as_mut() else {
             return;
         };
-        if let Some(bytes) = watched.safe.remove(path) {
-            watched.unlinked.insert(path.to_path_buf(), bytes);
+        if let (Some(bytes), Some(dir)) = (watched.safe.remove(path), path.parent()) {
+            watched
+                .unlinked
+                .insert(path.to_path_buf(), (bytes, dir.to_path_buf()));
+        }
+    }
+
+    pub fn dir_removed(dir: &Path) {
+        let mut watched = watched();
+        let Some(watched) = watched.as_mut() else {
+            return;
+        };
+        let Some(parent) = dir.parent() else {
+            return;
+        };
+        let gone: Vec<PathBuf> = watched
+            .safe
+            .keys()
+            .filter(|path| path.starts_with(dir))
+            .cloned()
+            .collect();
+        for path in gone {
+            if let Some(bytes) = watched.safe.remove(&path) {
+                watched.unlinked.insert(path, (bytes, parent.to_path_buf()));
+            }
+        }
+        // A file removed in it before, its removal not safe, now goes or
+        // stays with the directory.
+        for (path, (_, by)) in watched.unlinked.iter_mut() {
+            if path.starts_with(dir) {
+                *by = parent.to_path_buf();
+            }
         }
     }
 
@@ -171,9 +237,7 @@ mod model {
         let Some(watched) = watched.as_mut() else {
             return;
         };
-        watched
-            .unlinked
-            .retain(|path, _| path.parent() != Some(dir));
+        watched.unlinked.retain(|_, (_, by)| by != dir);
     }
 
     pub fn synced(path: &Path) {
@@ -195,7 +259,7 @@ mod model {
     pub struct PowerLoss {
         root: PathBuf,
         safe: HashMap<PathBuf, Vec<u8>>,
-        unlinked: HashMap<PathBuf, Vec<u8>>,
+        unlinked: HashMap<PathBuf, (Vec<u8>, PathBuf)>,
     }
 
     impl PowerLoss {
@@ -229,14 +293,20 @@ mod model {
         /// Puts every file under the root back to what it was last made safe
         /// as, what was never made safe zeros, as the host finds its disk
         /// when it comes back. Answers how many files lost what they held.
-        pub fn come_back(self) -> std::io::Result<usize> {
+        pub fn come_back(mut self) -> std::io::Result<usize> {
             let mut lost = 0;
-            // A removal whose directory was never synced did not happen.
-            for (path, bytes) in &self.unlinked {
-                if !path.exists() && path.parent().is_some_and(Path::exists) {
-                    std::fs::write(path, bytes)?;
+            // A removal not made safe did not happen: the file is back as it
+            // was last made safe (and kept so by the walk below), its
+            // directory with it if that went too.
+            for (path, (bytes, _)) in std::mem::take(&mut self.unlinked) {
+                if !path.exists() {
+                    if let Some(dir) = path.parent() {
+                        std::fs::create_dir_all(dir)?;
+                    }
+                    std::fs::write(&path, &bytes)?;
                     lost += 1;
                 }
+                self.safe.insert(path, bytes);
             }
             let mut dirs = vec![self.root.clone()];
             while let Some(dir) = dirs.pop() {

@@ -3087,10 +3087,13 @@ impl Engine {
                 // Its link goes first: a dir that is left never says it
                 // follows the layer.
                 let dir = LayerStore::dir_of(&self.shared.layers_root, live.as_str());
-                let _ = fs::remove_file(dir.join(super::layer::FOLLOWS));
+                if let Err(left) = super::store::remove_link(&dir) {
+                    tracing::error!(layer = %live, %left, "the link of the new live layer of a freeze that could not make it was not removed");
+                }
                 if let Err(left) = remove_dir(&dir, &live) {
                     tracing::warn!(layer = %live, %left, "the new live layer of a freeze that could not make it was not removed from this worker's disk");
                 }
+                crate::durable::dir_removed(&dir);
                 return Err(error);
             }
         };
@@ -3120,11 +3123,8 @@ impl Engine {
             old.unseal();
             // Its record of what it follows goes first: a dir that is left
             // never says it follows the layer.
-            match fs::remove_file(fresh.store.dir().join(super::layer::FOLLOWS)) {
+            match super::store::remove_link(fresh.store.dir()) {
                 Ok(()) => self.shared.followers.remove(&old.name, &fresh.name),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    self.shared.followers.remove(&old.name, &fresh.name);
-                }
                 Err(error) => {
                     tracing::error!(layer = %fresh.name, %error, "the record of what the new live layer of a refused freeze follows was not removed");
                 }
@@ -3132,6 +3132,7 @@ impl Engine {
             if let Err(error) = remove_layer_dir(&fresh) {
                 tracing::warn!(layer = %fresh.name, %error, "the new live layer of a refused freeze was not removed from this worker's disk");
             }
+            crate::durable::dir_removed(fresh.store.dir());
             tracing::error!(%volume, layer = %old.name, end, pushed, why, "a freeze is refused: where the live layer ends was made safe neither on this worker's disk nor in the pool; the layer takes writes on");
             return Err(EngineError::Invalid(format!(
                 "the freeze of volume {volume} is refused: where its live layer {} ends was made safe neither on this worker's disk nor in the pool ({why}); it takes writes on",

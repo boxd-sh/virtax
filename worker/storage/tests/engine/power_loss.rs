@@ -3,7 +3,9 @@
 //! `virtax_storage::durable`). The pool loses nothing.
 
 use super::*;
-use virtax_storage::durable::{PowerLoss, fail_syncs, slow_starts, slow_syncs, watch};
+use virtax_storage::durable::{
+    PowerLoss, fail_records, fail_syncs, slow_starts, slow_syncs, watch,
+};
 
 const SIZE: u64 = 32 * MIB;
 
@@ -1188,5 +1190,100 @@ fn a_new_layers_push_makes_its_link_safe_itself_when_the_sync_thread_is_late() {
         std::fs::read_to_string(&link).expect("the link"),
         "v-0\nv-1\n",
         "the link was made safe before the push went on"
+    );
+}
+
+/// Whether any layer's dir under `root` holds a `follows` naming `frozen`.
+fn a_link_to(root: &std::path::Path, frozen: &str) -> bool {
+    std::fs::read_dir(root.join("layers"))
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter_map(|entry| std::fs::read_to_string(entry.path().join("follows")).ok())
+        .any(|link| link.lines().next() == Some(frozen))
+}
+
+/// A refused freeze removes its new layer's link for good: after a power
+/// loss no dir says it follows the layer, and the disk reads as written.
+#[test]
+fn a_refused_freeze_leaves_no_link_across_a_power_loss() {
+    let place = Place::small();
+    let root = watched(&place, "worker-0");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let gated = Arc::new(WritesHeld::new(place.base()));
+    let engine = place.worker_on("worker-0", Arc::clone(&gated) as Arc<dyn PoolIo>);
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    let mut model = Model::new(SIZE);
+    scribble(&mut model, &disk, 94, 12);
+    // Only the frozen layer's own record fails: the new layer's removal is
+    // made safe as it would be.
+    let frozen = root.join("layers").join("v-0");
+    fail_syncs(&frozen, true);
+    let refused = engine.freeze(&VolumeName::from("v"), LayerName::from("v-1"));
+    fail_syncs(&frozen, false);
+    assert!(refused.is_err(), "the freeze is refused: {refused:?}");
+    assert!(!a_link_to(&root, "v-0"), "no dir says it follows v-0");
+    disk.flush().expect("a flush");
+    drop(disk);
+    // The syncs that failed made nothing of the copy safe again: what the
+    // disk holds is read from the pool after the power loss.
+    gated.let_go();
+    settle(&engine);
+    power_lost(&root, engine);
+    assert!(!a_link_to(&root, "v-0"), "nor after the power loss");
+    let before = place.record.told().len();
+    let again = place.worker("worker-0");
+    let disk = again.warm(&VolumeName::from("v")).expect("warm again");
+    model.check(&disk);
+    drop(disk);
+    let _ = again.stop();
+    assert!(
+        !place.record.told()[before..].iter().any(|told| matches!(
+            told,
+            Told::Frozen { live, .. } if live.as_str() == "v-1"
+        )),
+        "no freeze into v-1 is told: none was made"
+    );
+}
+
+/// A freeze whose new layer's record cannot be written fails, and removes
+/// the link it had written for good: no dir says it follows the layer, and
+/// after a power loss the disk reads as written.
+#[test]
+fn a_freeze_that_cannot_make_its_new_layer_leaves_no_link() {
+    let place = Place::small();
+    let root = watched(&place, "worker-0");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    let mut model = Model::new(SIZE);
+    scribble(&mut model, &disk, 95, 12);
+    let new = root.join("layers").join("v-1");
+    fail_records(&new, true);
+    let failed = engine.freeze(&VolumeName::from("v"), LayerName::from("v-1"));
+    fail_records(&new, false);
+    assert!(failed.is_err(), "the freeze fails: {failed:?}");
+    assert!(!a_link_to(&root, "v-0"), "no dir says it follows v-0");
+    scribble(&mut model, &disk, 96, 12);
+    disk.flush().expect("a flush");
+    drop(disk);
+    power_lost(&root, engine);
+    assert!(!a_link_to(&root, "v-0"), "nor after the power loss");
+    let before = place.record.told().len();
+    let again = place.worker("worker-0");
+    let disk = again.warm(&VolumeName::from("v")).expect("warm again");
+    model.check(&disk);
+    drop(disk);
+    let _ = again.stop();
+    assert!(
+        !place.record.told()[before..].iter().any(|told| matches!(
+            told,
+            Told::Frozen { live, .. } if live.as_str() == "v-1"
+        )),
+        "no freeze into v-1 is told: none was made"
     );
 }

@@ -4861,6 +4861,10 @@ fn unread(path: &Path, source: std::io::Error) -> EngineError {
 #[derive(Default)]
 pub struct Followers {
     by_frozen: Mutex<BTreeMap<LayerName, BTreeMap<LayerName, PathBuf>>>,
+    /// The dirs of links to a layer whose removal was not made safe (its
+    /// dir's sync failed): made safe at the next forgetting of the layer,
+    /// before its open goes on.
+    unsafe_removals: Mutex<BTreeMap<LayerName, Vec<PathBuf>>>,
 }
 
 impl Followers {
@@ -4998,14 +5002,53 @@ impl Followers {
     /// written again: a layer a freeze made of an older life of it is never
     /// gone on in.
     pub fn forget(&self, live: &LayerName) -> Result<(), EngineError> {
+        let pending = self
+            .unsafe_removals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(live)
+            .unwrap_or_default();
+        for (at, dir) in pending.iter().enumerate() {
+            if let Err(source) = super::store::sync_dir(dir) {
+                self.unsafe_removals
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .entry(live.clone())
+                    .or_default()
+                    .extend(pending[at..].iter().cloned());
+                return Err(EngineError::Io {
+                    what: format!(
+                        "making safe the removal of a record that a layer follows layer {live}, which is opened live again ({})",
+                        dir.display()
+                    ),
+                    source,
+                });
+            }
+        }
         for (follower, dir) in self.of(live)? {
             tracing::warn!(layer = %live, %follower, "a layer this worker froze, and the cluster did not hear of, is written again here: the layer the freeze made is left on this worker's disk, never told and never served; what was written to it was lost when another worker went on with the layer");
-            match super::store::forget_link(&dir) {
-                Ok(()) => self.remove(live, &follower),
-                Err(error) => {
-                    tracing::error!(layer = %live, %follower, %error, "the record that a layer follows one opened live again was not taken away");
-                }
+            // Not taken away for good, the layer is not opened: written again
+            // with the link left, a power loss could have the next start go
+            // on in the layer the freeze made. The row stays, for the next
+            // open to try again.
+            if let Err(source) = super::store::forget_link(&dir) {
+                // The file may be gone already, its removal not safe: the
+                // next forgetting makes it safe whatever the row says then.
+                self.unsafe_removals
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .entry(live.clone())
+                    .or_default()
+                    .push(dir.clone());
+                tracing::error!(layer = %live, %follower, %source, "the record that a layer follows one opened live again was not taken away: the layer is not opened");
+                return Err(EngineError::Io {
+                    what: format!(
+                        "taking away the record that layer {follower} follows layer {live}, which is opened live again"
+                    ),
+                    source,
+                });
             }
+            self.remove(live, &follower);
         }
         Ok(())
     }

@@ -1121,7 +1121,19 @@ fn a_disk_open_nowhere_whose_live_layer_another_worker_wrote_last_is_let_go_unop
 /// what v-1 holds.
 #[test]
 fn a_link_forgotten_stays_forgotten_across_a_power_loss() {
-    use virtax_storage::durable::{PowerLoss, watch};
+    a_link_forgotten_then(false);
+}
+
+/// As [`a_link_forgotten_stays_forgotten_across_a_power_loss`], the sync
+/// that makes the forgetting safe failing at the first open: that open is
+/// refused, nothing opened, and the next goes on as the first would have.
+#[test]
+fn an_open_whose_forgetting_is_not_made_safe_is_refused_and_the_next_goes_on() {
+    a_link_forgotten_then(true);
+}
+
+fn a_link_forgotten_then(sync_fails_first: bool) {
+    use virtax_storage::durable::{PowerLoss, fail_syncs, watch};
     let place = Place::small();
     let root = place.dir.path().join("worker-0");
     std::fs::create_dir_all(&root).expect("the worker's disk");
@@ -1169,6 +1181,17 @@ fn a_link_forgotten_stays_forgotten_across_a_power_loss() {
         .record
         .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
     let again = place.worker("worker-0");
+    if sync_fails_first {
+        let dir = root.join("layers").join("v-1");
+        fail_syncs(&dir, true);
+        let refused = again.warm(&volume).err();
+        fail_syncs(&dir, false);
+        let said = refused.expect("the open is refused").to_string();
+        assert!(
+            said.contains("v-1"),
+            "the refusal names the follower: {said}"
+        );
+    }
     let disk = again.warm(&volume).expect("v-0 opened live here again");
     assert!(!link.exists(), "v-1's link is forgotten");
     scribble(&mut model, &disk, 44, 20);
