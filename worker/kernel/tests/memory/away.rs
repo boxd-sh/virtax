@@ -1026,6 +1026,83 @@ fn a_merge_over_pages_put_away_keeps_every_byte() {
     stop_putting_away(&control);
 }
 
+/// A merge of two layers whose higher one has every page of the region, all
+/// put away: the lower layer's pages are hidden, and the merge never takes
+/// them, so it never brings them back either. It holds in memory no more than
+/// the merged layer and what keep lets machines hold, and every page of the
+/// lower layer is still put away after it.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_merge_brings_back_only_the_pages_it_takes() {
+    const REGION: u64 = 64 * MIB / PAGE;
+    const KEEP: u64 = 8 * MIB;
+    let run = std::process::id();
+    let control = crate::common::open().unwrap();
+    let file = File::made("merge-takes", 256 * MIB);
+    let (region, mapping) = mapped(&control, REGION, &[], &format!("away-merge-takes-{run}"));
+    for index in 0..REGION {
+        fill(&mapping, 1, index);
+    }
+    let region = freeze(&control, &region);
+    let lower = frozen_layer(&region);
+    for index in 0..REGION {
+        fill(&mapping, 2, index);
+    }
+    let region = freeze(&control, &region);
+    let higher = frozen_layer(&region);
+    let away = put_away(&control, &file, KEEP);
+    let before = settled(&control, Asked::PutAway(2 * REGION * PAGE));
+    let merged =
+        virtax_host_module::MemoryLayerName::try_from(format!("away-merged-takes-{run}").as_str())
+            .unwrap();
+    let merging = AtomicBool::new(true);
+    let most = std::thread::scope(|scope| {
+        let merge = scope.spawn(|| {
+            control
+                .merge(&region.name, &[lower.clone(), higher.clone()], &merged)
+                .expect("the test machine can do this")
+                .expect("the layers lie one on the other");
+            merging.store(false, Ordering::Release);
+        });
+        let mut most = 0;
+        while merging.load(Ordering::Acquire) {
+            most = most.max(held(&control).in_memory.0);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        merge.join().expect("the merge ran");
+        most
+    });
+    let after = held(&control);
+    println!(
+        "virtax-try: 2 layers of {} MiB, the higher hiding the lower, {} MiB put away, merged: {} MiB in memory at most (keep {} MiB), {} MiB still put away after",
+        REGION * PAGE / MIB,
+        before.put_away.0 / MIB,
+        most / MIB,
+        KEEP / MIB,
+        after.put_away.0 / MIB
+    );
+    assert!(
+        after.put_away.0 >= REGION * PAGE,
+        "the lower layer's pages, which the merge does not take, stay put away: {after:?}"
+    );
+    // What the module says it holds counts a page once for each layer that
+    // holds it: while the merged layer and the higher one share their
+    // pages, they are counted twice.
+    assert!(
+        most <= 2 * REGION * PAGE + 2 * KEEP,
+        "a merge holds no more than the merged layer and what keep lets machines hold: {} MiB",
+        most / MIB
+    );
+    forgotten(&control, [&lower, &higher]);
+    let wrong = (0..REGION)
+        .filter(|&index| mapping.page(index) != pattern(2, index).as_slice())
+        .count();
+    assert_eq!(wrong, 0, "the merged layer has the higher layer's pages");
+    removed(&control, vec![(region, mapping)]);
+    forgotten(&control, [&merged]);
+    drop(away);
+}
+
 /// A merge over layers with most of their pages put away: the module's other
 /// calls are answered while the merge brings the pages back, since it reads
 /// them with the module's lock not held; every byte comes back.
