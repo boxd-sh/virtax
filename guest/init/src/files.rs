@@ -94,6 +94,69 @@ impl Drop for Holding {
     }
 }
 
+/// What a stream holds in the machine, held only while its caller takes
+/// from it: counted by `holding` until it ends, and let go once nothing has
+/// been taken for IDLE. One let go so ends in a failure, never as if it had
+/// come to its end.
+fn taken_while_asked<T: Send + 'static>(
+    mut stream: BoxStream<T>,
+    holding: Holding,
+) -> BoxStream<T> {
+    let (answers, answered) = mpsc::channel(1);
+    let (fail, failed) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let _holding = holding;
+        while let Some(item) = stream.next().await {
+            match tokio::time::timeout(IDLE, answers.send(item)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => return,
+                Err(_) => {
+                    tracing::debug!("a listing whose caller took nothing for so long is let go");
+                    let _ = fail.send(Status::aborted(
+                        "the listing was let go: nothing was taken from it for so long",
+                    ));
+                    return;
+                }
+            }
+        }
+    });
+    Box::pin(EndedOrFailed {
+        answered: ReceiverStream::new(answered),
+        failed: Some(failed),
+    })
+}
+
+/// The answers of a stream, then the failure it was let go with, if any.
+struct EndedOrFailed<T> {
+    answered: ReceiverStream<Result<T, Status>>,
+    failed: Option<tokio::sync::oneshot::Receiver<Status>>,
+}
+
+impl<T> tokio_stream::Stream for EndedOrFailed<T> {
+    type Item = Result<T, Status>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        use std::task::Poll;
+        match std::pin::Pin::new(&mut self.answered).poll_next(cx) {
+            Poll::Ready(None) => {}
+            other => return other,
+        }
+        let Some(failed) = self.failed.as_mut() else {
+            return Poll::Ready(None);
+        };
+        match std::future::Future::poll(std::pin::Pin::new(failed), cx) {
+            Poll::Ready(said) => {
+                self.failed = None;
+                Poll::Ready(said.ok().map(Err))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
 pub fn not_begun() -> Status {
     Status::unavailable("the machine has not begun: its files cannot be reached yet")
 }
@@ -301,10 +364,19 @@ impl virtax_init_proto::files::files_server::Files for Files {
     ) -> Result<Response<BoxStream<Entry>>, Status> {
         let ListRequest { path, user } = request.into_inner();
         let given = Given::parse(path)?;
-        streamed(self.place()?, user, move |place, items| {
+        // A directory being listed is held open in the machine as an opened
+        // file is: counted with them, and let go when no one takes from it.
+        let holding = Holding::take(&self.held).ok_or_else(|| {
+            Status::resource_exhausted("too many files are held open in the machine")
+        })?;
+        let listed = streamed(self.place()?, user, move |place, items| {
             ops::list(place, &given, items)
         })
-        .await
+        .await?;
+        Ok(Response::new(taken_while_asked(
+            listed.into_inner(),
+            holding,
+        )))
     }
 
     async fn mkdir(&self, request: Request<MkdirRequest>) -> Result<Response<Entry>, Status> {

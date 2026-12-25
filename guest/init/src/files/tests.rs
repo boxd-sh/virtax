@@ -1639,6 +1639,83 @@ async fn init_holds_so_many_files_open_at_most_and_lets_an_idle_one_go() {
     );
 }
 
+/// A directory being listed is held as an opened file is: counted with
+/// them, so that one more listing, or one more Open, is refused
+/// RESOURCE_EXHAUSTED past the most; and a listing no one takes from for so
+/// long is let go, its directory closed, and fails: never ends as if whole.
+#[tokio::test]
+async fn a_listing_is_held_as_an_opened_file_is_and_let_go_when_no_one_takes_from_it() {
+    const NAMES: usize = 5000;
+    let machine = Machine::start().await;
+    let at = machine.at("/home/me/many");
+    fs::create_dir(&at).unwrap();
+    // Names long enough that each entry's frame is one h2 takes as no
+    // overhead (256 bytes or more): the listings below are held unread, and
+    // small frames held so would have h2 end the whole connection.
+    for n in 0..NAMES {
+        fs::write(at.join(format!("{n:0>200}")), b"").unwrap();
+    }
+    fs::write(machine.at("/home/me/f"), b"contents").unwrap();
+    let listing = || ListRequest {
+        path: b"many".to_vec(),
+        user: machine.user.clone(),
+    };
+    let mut listings = Vec::new();
+    for _ in 0..super::MOST_HELD {
+        let mut answers = machine
+            .client
+            .clone()
+            .list(listing())
+            .await
+            .unwrap()
+            .into_inner();
+        answers.next().await.unwrap().unwrap();
+        listings.push(answers);
+    }
+    let refused = machine
+        .client
+        .clone()
+        .list(listing())
+        .await
+        .map(|_| ())
+        .expect_err("one listing more is refused");
+    assert_eq!(refused.code(), Code::ResourceExhausted, "{refused:?}");
+    let refused = machine
+        .client
+        .clone()
+        .open(tokio_stream::iter([opening(b"f")]).chain(tokio_stream::pending()))
+        .await
+        .map(|_| ())
+        .expect_err("and so is an Open");
+    assert_eq!(refused.code(), Code::ResourceExhausted, "{refused:?}");
+    drop(listings.pop());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    machine
+        .client
+        .clone()
+        .list(listing())
+        .await
+        .expect("one let go, another listed");
+
+    tokio::time::sleep(super::IDLE + Duration::from_millis(300)).await;
+    assert!(
+        !held(&at),
+        "its directory closed after no one took from it for so long"
+    );
+    let mut answers = listings.pop().unwrap();
+    let mut taken = 1;
+    let ended = loop {
+        match answers.next().await {
+            Some(Ok(_)) => taken += 1,
+            Some(Err(status)) => break Some(status),
+            None => break None,
+        }
+    };
+    let failed = ended.expect("a listing let go fails, never ends as if whole");
+    assert_eq!(failed.code(), Code::Aborted, "{failed:?}");
+    assert!(taken < NAMES, "{taken}");
+}
+
 /// Measurement only: fs write and read through init at 1 MiB and 1 GiB, and
 /// a write of 10,000 small pieces, on the file system TMPDIR is on.
 #[tokio::test(flavor = "multi_thread")]
