@@ -549,6 +549,101 @@ impl Steps {
     }
 }
 
+/// How a state's blocks and nets differ from its machine's, as a state kept
+/// by a build before while a change of the machine's devices was under way:
+/// those the state lacks are left out, for the worker to give after, and
+/// each one only the state has is stood in for by a device that does nothing.
+#[derive(Debug, Default)]
+pub struct Differing {
+    lacking: Vec<(saved::Kind, String)>,
+    standing_in: Vec<saved::Device>,
+}
+
+impl Differing {
+    pub fn of(machine: &Machine, state: &saved::State) -> Self {
+        let has = |kind: saved::Kind, name: &str| {
+            state
+                .devices
+                .iter()
+                .any(|device| device.kind() == kind && device.name == name)
+        };
+        let named: Vec<(saved::Kind, &str)> = machine
+            .blocks
+            .rest
+            .iter()
+            .map(|block| (saved::Kind::Block, block.name.as_str()))
+            .chain(
+                machine
+                    .nets
+                    .iter()
+                    .map(|net| (saved::Kind::Net, net.name.as_str())),
+            )
+            .collect();
+        // A state of a build that kept no slots is restored in order: it is
+        // taken as it is, as before.
+        if state.devices.iter().all(|device| device.slot == 0) {
+            return Self::default();
+        }
+        Self {
+            lacking: named
+                .iter()
+                .filter(|(kind, name)| !has(*kind, name))
+                .map(|(kind, name)| (*kind, (*name).to_owned()))
+                .collect(),
+            standing_in: state
+                .devices
+                .iter()
+                .filter(|device| {
+                    matches!(device.kind(), saved::Kind::Block | saved::Kind::Net)
+                        && device.name != machine.blocks.first.name.as_str()
+                        && !named
+                            .iter()
+                            .any(|(kind, name)| *kind == device.kind() && *name == device.name)
+                })
+                .cloned()
+                .collect(),
+        }
+    }
+
+    /// The machine built for the state: without what the state lacks.
+    pub fn kept(&self, machine: &Machine) -> Machine {
+        let lacks = |kind: saved::Kind, name: &str| {
+            self.lacking
+                .iter()
+                .any(|(lacking, named)| *lacking == kind && named == name)
+        };
+        let mut kept = machine.clone();
+        kept.blocks
+            .rest
+            .retain(|block| !lacks(saved::Kind::Block, block.name.as_str()));
+        kept.nets
+            .retain(|net| !lacks(saved::Kind::Net, net.name.as_str()));
+        kept
+    }
+
+    /// The machine as it is carried on: what it was built with, and each
+    /// device stood in for, with no volume or address of its own.
+    pub fn carried(&self, machine: &Machine) -> Machine {
+        let mut carried = self.kept(machine);
+        for device in &self.standing_in {
+            match device.kind() {
+                saved::Kind::Block => carried.blocks.rest.push(Block {
+                    name: device.name.as_str().into(),
+                    volume: "".into(),
+                }),
+                _ => carried.nets.push(Net {
+                    name: device.name.as_str().into(),
+                    address: "".into(),
+                }),
+            }
+        }
+        carried
+    }
+}
+
+#[cfg(test)]
+mod differing_tests;
+
 /// What a vmm builds a machine as, from the machine or from a state: a state
 /// is restored only into a machine built the same.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1229,7 +1324,23 @@ impl Vm {
             Beginning::Carry(state) => {
                 let shape = Shape::of_state(state)?;
                 fits(state, shape.room.cpus, setup.memory)?;
+                let differing = Differing::of(setup.machine, state);
+                let kept = differing.kept(setup.machine);
+                let setup = Setup {
+                    machine: &kept,
+                    ..setup
+                };
                 let mut built = Built::make(setup, shape, false)?;
+                for device in &differing.standing_in {
+                    tracing::warn!(kind = ?device.kind(), name = %device.name, "the state has a device the machine no longer has, as a state kept while its unplug was under way: a device that does nothing stands in for it until it is taken away");
+                    built.maker.add(
+                        Label {
+                            kind: device.kind(),
+                            name: device.name.clone(),
+                        },
+                        Box::new(virtio::stand_in::StandIn::of(device)?),
+                    )?;
+                }
                 comeback::carried(&built.guest)?;
                 built.set(state)?;
                 built.finish(wanted, How::Carried)
