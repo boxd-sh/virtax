@@ -595,6 +595,102 @@ async fn ends_the_connection_when_the_machine_stops() {
     gateways.stop().await;
 }
 
+/// Who may reach a gateway is asked of every session for as long as it
+/// lasts: a session whose client's address the gateway no longer allows is
+/// ended at once, and told why; one whose address it still allows runs on.
+#[tokio::test]
+async fn ends_a_session_whose_address_the_gateway_no_longer_allows() {
+    let gateways = Gateways::start().await;
+    let (handle, heard) = gateways
+        .sign_in(gateways.open, "anyone", &gateways.known)
+        .await
+        .unwrap();
+    let state = std::fs::read_to_string(&gateways.state).unwrap();
+    let own = format!("{}/32", gateways.address);
+    std::fs::write(
+        &gateways.state,
+        state.replacen(
+            "to = \"m1\"",
+            &format!("to = \"m1\"\nfrom = [\"{own}\"]"),
+            1,
+        ),
+    )
+    .unwrap();
+    let (output, _) = run(&handle, "echo still here").await;
+    assert_eq!(output, b"still here\n", "an address still allowed runs on");
+    std::fs::write(
+        &gateways.state,
+        state.replacen("to = \"m1\"", "to = \"m1\"\nfrom = [\"192.0.2.0/24\"]", 1),
+    )
+    .unwrap();
+    let told = tokio::time::timeout(Duration::from_secs(10), heard.disconnected)
+        .await
+        .expect("the session is ended at once")
+        .unwrap();
+    assert_eq!(told, "the gateway no longer allows the client's address");
+    drop(handle);
+    gateways.stop().await;
+}
+
+/// A key taken from the gateway ends the sessions that came in with it.
+#[tokio::test]
+async fn ends_a_session_whose_key_was_taken_from_the_gateway() {
+    let gateways = Gateways::start().await;
+    let (handle, heard) = gateways
+        .sign_in(gateways.open, "anyone", &gateways.known)
+        .await
+        .unwrap();
+    let state = std::fs::read_to_string(&gateways.state).unwrap();
+    let known = format!(
+        "{{ id = \"known\", key = \"{}\" }}, ",
+        public(&gateways.known)
+    );
+    assert!(state.contains(&known));
+    std::fs::write(&gateways.state, state.replacen(&known, "", 1)).unwrap();
+    let told = tokio::time::timeout(Duration::from_secs(10), heard.disconnected)
+        .await
+        .expect("the session is ended at once")
+        .unwrap();
+    assert_eq!(told, "the key is no longer one of the gateway's keys");
+    drop(handle);
+    gateways.stop().await;
+}
+
+/// A key whose users are changed to leave out a session's user ends that
+/// session, and told why; one whose user it still names runs on.
+#[tokio::test]
+async fn ends_a_session_whose_user_its_key_may_no_longer_sign_in_as() {
+    let gateways = Gateways::start().await;
+    let (handle, heard) = gateways
+        .sign_in(gateways.open, "ops", &gateways.only_ops)
+        .await
+        .unwrap();
+    let state = std::fs::read_to_string(&gateways.state).unwrap();
+    assert!(state.contains("users = [\"ops\"]"));
+    std::fs::write(
+        &gateways.state,
+        state.replacen("users = [\"ops\"]", "users = [\"ops\", \"more\"]", 1),
+    )
+    .unwrap();
+    let (output, _) = run(&handle, "echo still here").await;
+    assert_eq!(
+        output, b"still here\n",
+        "a user the key still names runs on"
+    );
+    std::fs::write(
+        &gateways.state,
+        state.replacen("users = [\"ops\"]", "users = [\"deploy\"]", 1),
+    )
+    .unwrap();
+    let told = tokio::time::timeout(Duration::from_secs(10), heard.disconnected)
+        .await
+        .expect("the session is ended at once")
+        .unwrap();
+    assert_eq!(told, "the key may no longer sign in as ops");
+    drop(handle);
+    gateways.stop().await;
+}
+
 #[tokio::test]
 async fn forwards_the_agent_to_a_socket_only_the_session_user_reaches_at_a_path_nobody_can_guess() {
     let gateways = Gateways::start().await;

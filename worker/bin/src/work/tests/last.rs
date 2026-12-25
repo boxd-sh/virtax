@@ -323,6 +323,7 @@ impl Coming {
                             tops: std::collections::BTreeMap::new(),
                         }),
                         kept_in_pool: false,
+                        blocks: Vec::new(),
                         segments: Vec::new(),
                         disks: Vec::new(),
                         ready: false,
