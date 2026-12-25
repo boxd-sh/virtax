@@ -106,6 +106,10 @@ pub struct Services {
     places: Arc<Places>,
     children: Arc<Children>,
     kept: Mutex<BTreeMap<String, Kept>>,
+    /// The keepers of services let go and still ending: a stop waits for
+    /// them too, so that no service runs on once the machine's services are
+    /// stopped (its disks are let go next).
+    leaving: Mutex<Vec<(String, JoinHandle<bool>)>>,
 }
 
 fn config_text(service: &UsesService) -> String {
@@ -121,6 +125,7 @@ impl Services {
             }),
             children,
             kept: Mutex::new(BTreeMap::new()),
+            leaving: Mutex::new(Vec::new()),
         }
     }
 
@@ -169,11 +174,15 @@ impl Services {
             .filter(|name| !wanted.iter().any(|service| &service.service == *name))
             .cloned()
             .collect();
+        let mut leaving = self.leaving.lock().unwrap_or_else(PoisonError::into_inner);
+        leaving.retain(|(_, keeper)| !keeper.is_finished());
         for name in gone {
             if let Some(service) = kept.remove(&name) {
                 let _ = service.orders.send(Order::Stop);
+                leaving.push((name, service.keeper));
             }
         }
+        drop(leaving);
         for service in wanted {
             let order = Order::Run {
                 config: config_text(service),
@@ -211,12 +220,15 @@ impl Services {
     pub async fn stop(&self) -> Vec<String> {
         let keepers: Vec<(String, JoinHandle<bool>)> = {
             let mut kept = self.kept();
+            let leaving =
+                std::mem::take(&mut *self.leaving.lock().unwrap_or_else(PoisonError::into_inner));
             std::mem::take(&mut *kept)
                 .into_iter()
                 .map(|(name, service)| {
                     let _ = service.orders.send(Order::Stop);
                     (name, service.keeper)
                 })
+                .chain(leaving)
                 .collect()
         };
         let mut left = Vec::new();
@@ -703,6 +715,8 @@ mod tests {
             assert!(!named_well(bad), "{bad:?}");
         }
     }
+    use std::os::unix::fs::PermissionsExt;
+
     use prost::Message;
     use tonic::Request;
     use virtax_init_proto::init::guest_server::{Guest, GuestServer};
@@ -968,5 +982,76 @@ mod tests {
         services.stop().await;
         assert!(!sockets.join("fake.sock").exists());
         assert!(!sockets.join("quiet.sock").exists());
+    }
+
+    /// A service let go is still ending when the machine's services are
+    /// stopped: the stop waits for it too, so none runs on when the disks
+    /// are let go next. The service takes a second to end on SIGTERM. In a
+    /// process of its own: init's children are reaped with waitpid(-1).
+    #[test]
+    fn a_stop_waits_for_a_service_let_go_that_is_still_ending() {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "services::tests::inside_a_stop_waits_for_a_service_let_go",
+                "--ignored",
+                "--test-threads=1",
+            ])
+            .env("VIRTAX_INIT_TEST_LET_GO", "1")
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("the test's own program runs");
+        let mut said = String::new();
+        std::io::Read::read_to_string(child.stdout.as_mut().unwrap(), &mut said).unwrap();
+        let _ = child.wait();
+        assert!(said.contains("test result: ok. 1 passed"), "{said}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "run in a process of its own by a_stop_waits_for_a_service_let_go_that_is_still_ending"]
+    async fn inside_a_stop_waits_for_a_service_let_go() {
+        if std::env::var_os("VIRTAX_INIT_TEST_LET_GO").is_none() {
+            return;
+        }
+        let place = tempfile::tempdir().unwrap();
+        let files = place.path().join("services");
+        let sockets = place.path().join("sockets");
+        let program = files.join("slow").join("bin/slow");
+        std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+        std::fs::write(
+            &program,
+            "#!/bin/sh\ntrap 'sleep 1; exit 0' TERM\nwhile :; do sleep 0.1; done\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            files.join("slow.json"),
+            serde_json::json!({ "command": ["bin/slow"] }).to_string(),
+        )
+        .unwrap();
+        let services = Services::new(&files, &sockets, Children::start([]));
+        services.keep(&[uses("slow", None)], "mac-1");
+        let mut pid = services.kept()["slow"].pid.clone();
+        let pid = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let started = *pid.borrow_and_update();
+                if let Some(pid) = started {
+                    return pid;
+                }
+                pid.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("the service starts");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        services.keep(&[], "mac-1");
+        let left = services.stop().await;
+        assert!(left.is_empty(), "{left:?}");
+        // SAFETY: kill with signal 0 only asks whether the process is there.
+        let there = unsafe { libc::kill(pid, 0) } == 0;
+        assert!(
+            !there,
+            "the service let go still ran when the stop was answered"
+        );
     }
 }
