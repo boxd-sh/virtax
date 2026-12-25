@@ -34,10 +34,10 @@ fn seen(chain: *const Chain, index: u64, bounce: *?*kernel.Page, away: *?Away_) 
             kernel.page.get(page);
             return page;
         }
-        const slot = kernel.store.slot(layer.store, index);
-        if (slot != 0) {
+        const entry = kernel.store.entry(layer.store, index);
+        if (Away.slotOf(entry) != 0) {
             // Read later with the group's other pages put away, by runs.
-            away.* = .{ .store = layer.store, .slot = slot };
+            away.* = .{ .store = layer.store, .entry = entry };
             _ = try spare(bounce);
             return null;
         }
@@ -54,10 +54,10 @@ fn seen(chain: *const Chain, index: u64, bounce: *?*kernel.Page, away: *?Away_) 
 /// copy to the caller may fault, and the fault may put pages away and write
 /// a file, all on the same kernel stack.
 /// A page of a group that is put away: the store it is put away from and
-/// its slot, as the store says it.
+/// its entry there (kernel.store.entry: its slot and its writing).
 const Away_ = struct {
     store: *kernel.Store,
-    slot: u64,
+    entry: u64,
 };
 
 const Scratch = struct {
@@ -88,11 +88,12 @@ fn readAways(scratch: *Scratch, first: u64, looked: u64) Error!void {
             const away = scratch.aways[next] orelse continue;
             if (away.store != store) break;
             scratch.indices[count] = first + next;
-            scratch.slots[count] = away.slot;
+            scratch.slots[count] = away.entry;
             scratch.into[count] = scratch.bounces[next].?;
             scratch.done[count] = false;
             count += 1;
         }
+        kernel.away.holdListed();
         Away.readAway(store, scratch.indices[0..count], scratch.slots[0..count], scratch.into[0..count], scratch.done[0..count]);
         for (scratch.indices[0..count], scratch.done[0..count]) |index, done| {
             const offset = index - first;

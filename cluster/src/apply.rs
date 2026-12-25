@@ -222,7 +222,6 @@ failures! {
     proto::NoSuchKey => "virtax.cluster.NoSuchKey", Missing, "no such API key";
     proto::Malformed => "virtax.cluster.Malformed", Invalid, "the change does not carry what applying it needs";
     proto::NotWaiting => "virtax.cluster.NotWaiting", Missing, "nothing of that is waiting; it may have taken too long";
-    proto::TooManyWaiting => "virtax.cluster.TooManyWaiting", Exhausted, "too many sign-ins or pairings are waiting; ask again later";
     proto::NoAddressFree => "virtax.cluster.NoAddressFree", Exhausted, "no address of the machines' block is free";
     proto::NoSuchRange => "virtax.cluster.NoSuchRange", Missing, "no such range";
     proto::NoSuchPort => "virtax.cluster.NoSuchPort", Missing, "no such public port";

@@ -1509,6 +1509,9 @@ pub enum Exhausted {
         /// The path, as bytes.
         path: Vec<u8>,
     },
+    /// As many sign-ins or pairings as may wait at once are waiting: one more is refused until some are done or
+    /// have lasted their ten minutes.
+    TooManyWaiting,
     /// A failure of this class that this SDK does not know by name, with the API's own words.
     Other {
         /// The API's name for the failure; empty when it sent none.
@@ -1529,6 +1532,7 @@ impl Exhausted {
             Self::PoolFull { .. } => "the pool has no room left to hand out",
             Self::NoFreePort { .. } => "no port is free",
             Self::NoSpace { .. } => "the file system is full",
+            Self::TooManyWaiting => "too many sign-ins or pairings are waiting; ask again later",
             Self::Other { reason, .. } => reason,
         }
     }
@@ -1556,6 +1560,7 @@ impl fmt::Display for Exhausted {
             Self::NoSpace { path } => {
                 Said::new(self.reason()).field("path", String::from_utf8_lossy(path))
             }
+            Self::TooManyWaiting => Said::new(self.reason()),
             Self::Other { .. } => Said::new(self.reason()),
         }
         .fmt(f)
@@ -1919,6 +1924,10 @@ fn known(name: &str, bytes: &[u8], sentence: &str) -> Option<Error> {
         "virtax.control.access.NoSuchPairing" => {
             let _: api::access::NoSuchPairing = decoded(bytes)?;
             Error::Missing(Missing::NoSuchPairing)
+        }
+        "virtax.control.access.TooManyWaiting" => {
+            let _: api::access::TooManyWaiting = decoded(bytes)?;
+            Error::Exhausted(Exhausted::TooManyWaiting)
         }
         "virtax.control.access.NoSuchAttempt" => {
             let _: api::access::NoSuchAttempt = decoded(bytes)?;

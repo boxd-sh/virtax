@@ -190,6 +190,7 @@ __all__ = [
     "StoreInUse",
     "TimedOut",
     "TooLong",
+    "TooManyWaiting",
     "Unavailable",
     "UnavailableFailure",
     "Unneeded",
@@ -652,6 +653,13 @@ class NoAddressFree(ExhaustedFailure):
 
     names: ClassVar[tuple[str, ...]] = ("virtax.cluster.NoAddressFree",)
     block: str
+
+
+@dataclass(frozen=True, slots=True)
+class TooManyWaiting(ExhaustedFailure):
+    """Too many sign-ins or pairings are waiting; ask again later."""
+
+    names: ClassVar[tuple[str, ...]] = ("virtax.control.access.TooManyWaiting",)
 
 
 @dataclass(frozen=True, slots=True)

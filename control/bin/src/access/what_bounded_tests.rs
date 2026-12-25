@@ -93,8 +93,9 @@ async fn a_pairing_is_refused_while_as_many_as_may_wait_are_waiting() {
         tonic::Code::ResourceExhausted,
         "{refused:?}"
     );
-    assert!(
-        crate::failure::detail_of::<virtax_cluster::proto::TooManyWaiting>(&refused).is_some(),
+    assert_eq!(
+        crate::failure::detail_name(&refused).as_deref(),
+        Some("virtax.control.access.TooManyWaiting"),
         "{refused:?}"
     );
     assert_eq!(

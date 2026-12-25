@@ -1346,6 +1346,10 @@ pub struct Worker<C, P> {
     /// at every pass, and until then no machine without a vmm known here is
     /// started.
     unanswered: BTreeSet<PathBuf>,
+    /// The machines found running in a vmm here, at the start or once their
+    /// vmm answered: whether this worker is still named as their disks'
+    /// holder is looked at once (`hold_found_again`).
+    found: BTreeSet<MachineId>,
     /// The nets of the machines found running at start, whose taps take this
     /// worker's program once the first pass has applied the routes.
     found_running: Option<Vec<(MachineId, Vec<crate::state::Net>)>>,
@@ -2098,6 +2102,17 @@ impl Drop for Marked<'_> {
         for layer in &self.layers {
             unmark(&mut now.marks, layer);
         }
+    }
+}
+
+/// Waits for the keep of what the worker holds that a hold began on a
+/// blocking task: a panic there is this task's, and a keep cancelled as the
+/// runtime shuts down kept nothing, so what would follow it does not.
+async fn held_written(writing: tokio::task::JoinHandle<()>) -> anyhow::Result<()> {
+    match writing.await {
+        Ok(()) => Ok(()),
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        Err(_) => bail!("what the worker holds was not kept: its keep was cancelled"),
     }
 }
 
@@ -3094,6 +3109,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             absent: None,
             woken,
             unanswered: BTreeSet::new(),
+            found: BTreeSet::new(),
             found_running: Some(Vec::new()),
             copies: BTreeMap::new(),
             send_again: BTreeMap::new(),
@@ -3967,6 +3983,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             }
             Ok(Holding::Machine(id, phase, has, boots, ..)) => {
                 tracing::info!(%id, %phase, socket = %socket.display(), "found a machine running");
+                self.found.insert(id.clone());
                 if let Some(found) = &mut self.found_running {
                     found.push((id.clone(), has.nets.clone()));
                 }
@@ -4571,6 +4588,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             }
             kept
         });
+        self.hold_found_again(&state);
         self.drop_idle_volumes(&state);
         self.drop_removed_not_served(&state);
         self.freeze_what_the_state_froze(&state);
@@ -4597,9 +4615,69 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         record_machine_counts(&state, &node);
     }
 
+    /// Names this worker again as the holder of the disks of each machine
+    /// found running here whose disk the state has open here and held by
+    /// none, as a build before left it once its vmm answered late: it
+    /// reports the phase the machine is in, as at any transition, which names
+    /// it. Looked at once for each machine found, at the first pass that
+    /// follows the cluster; only a machine the state has here in the phase
+    /// its vmm says, wanted so, and not moving.
+    fn hold_found_again(&mut self, state: &State) {
+        if self.found.is_empty() || !self.shared.parts.cluster.follows_now() {
+            return;
+        }
+        let node = self.shared.node();
+        for id in std::mem::take(&mut self.found) {
+            let Some(seen) = self.slots.get(&id).and_then(|slot| slot.seen.as_ref()) else {
+                continue;
+            };
+            let Some(machine) = state.machines.get(&id) else {
+                continue;
+            };
+            let settled = machine.on.as_ref() == Some(&node)
+                && machine.phase == seen.phase
+                && machine.wanted == seen.phase
+                && matches!(seen.phase, Phase::Running | Phase::Paused)
+                && machine.moving.is_none()
+                && machine.arriving.is_none();
+            let unheld: Vec<&VolumeName> = machine
+                .disks
+                .iter()
+                .map(|disk| &disk.volume)
+                .filter(|volume| {
+                    state.volumes.get(*volume).is_some_and(|volume| {
+                        volume.open.as_ref() == Some(&node) && volume.held.is_none()
+                    })
+                })
+                .collect();
+            if settled && !unheld.is_empty() {
+                tracing::warn!(%id, phase = %seen.phase, disks = ?unheld, "a machine found running here has disks open here that the cluster says no worker holds: this worker reports its phase again, which names it their holder");
+                self.shared.report(&id, seen.phase);
+            }
+        }
+    }
+
     /// The disks of every machine this worker has or works on, as the state
-    /// lists them and as their vmms hold them.
+    /// lists them and as their vmms hold them; and while a vmm here has not
+    /// said what it holds, those of every machine the state places here
+    /// with no vmm known here, as any of them may be that vmm's and run on.
     fn in_use(&self, state: &State) -> BTreeSet<VolumeName> {
+        let node = self.shared.node();
+        let unknown: Vec<VolumeName> = match self.unanswered.is_empty() {
+            true => Vec::new(),
+            false => state
+                .machines
+                .iter()
+                .filter(|(id, machine)| {
+                    machine.on.as_ref() == Some(&node)
+                        && self
+                            .slots
+                            .get(*id)
+                            .is_none_or(|slot| slot.running.is_none())
+                })
+                .flat_map(|(_, machine)| machine.disks.iter().map(|disk| disk.volume.clone()))
+                .collect(),
+        };
         self.slots
             .iter()
             .filter(|(_, slot)| slot.busy.is_some() || slot.seen.is_some())
@@ -4612,6 +4690,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                     .chain(slot.seen.iter().flat_map(|seen| &seen.has.blocks))
                     .map(|disk| disk.volume.clone())
             })
+            .chain(unknown)
             .collect()
     }
 
@@ -5922,15 +6001,16 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// worker they came from, which no new store refuses).
     fn keep_held(&self, keeping: durable::Keeping) {
         self.mark_served();
-        let (bytes, generation, left) = {
+        // Told under the same lock as the bytes are taken: two keeps at once
+        // never leave the older release points told after the newer.
+        let (bytes, generation) = {
             let held = lock(&self.held);
+            self.parts.link.heard.keep_left(held.left());
             (
                 serde_json::to_vec_pretty(&*held),
                 self.held_file.generation(),
-                held.left(),
             )
         };
-        self.parts.link.heard.keep_left(left);
         match bytes {
             Ok(bytes) => self.held_file.keep(
                 &*self.steps,
@@ -10359,6 +10439,26 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 return Err(error);
             }
         };
+        // What the worker holds is known whole once the memory is frozen: a
+        // point's synced keep of it is begun now, beside the disks' freezes,
+        // ahead of the syncs the storage server makes once they are frozen,
+        // and the Taken waits for it below as before.
+        if let Some(entry) = lock(&self.held).0.get_mut(id) {
+            for (region, made) in entry.regions.iter_mut().zip(&frozen) {
+                region.under.clone_from(&made.under);
+                region.own = made.own.clone();
+                region.unsure = false;
+            }
+        }
+        let held_kept = match held_for {
+            HeldFor::Move(..) => None,
+            HeldFor::Point => {
+                let shared = Arc::clone(&self.shared);
+                Some(tokio::task::spawn_blocking(move || {
+                    shared.keep_held(durable::Keeping::Synced);
+                }))
+            }
+        };
         let now = self.parts.cluster.state();
         let tenth = self.parts.cluster.rules() >= 10;
         // Nothing but a point's own hold freezes the layer it names as a
@@ -10502,10 +10602,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             false => BTreeMap::new(),
         };
         if waited.is_err() || resume(kept) {
-            let running = self
-                .running
-                .as_mut()
-                .ok_or_else(|| anyhow!("it has no vmm on this worker"))?;
+            let Some(running) = self.running.as_mut() else {
+                if let Some(writing) = held_kept {
+                    held_written(writing).await?;
+                }
+                bail!("it has no vmm on this worker");
+            };
             if was == Phase::Running {
                 let resumed = running
                     .orders
@@ -10514,21 +10616,19 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     .map_err(refused("resume"));
                 if let Err(resume) = resumed {
                     self.stays_paused(id, &held_for, &resume);
+                    if let Some(writing) = held_kept
+                        && let Err(unkept) = held_written(writing).await
+                    {
+                        return Err(resume.context(format!("{unkept:#}")));
+                    }
                     return Err(resume);
                 }
             }
         }
-        if let Some(entry) = lock(&self.held).0.get_mut(id) {
-            for (region, made) in entry.regions.iter_mut().zip(&frozen) {
-                region.under.clone_from(&made.under);
-                region.own = made.own.clone();
-                region.unsure = false;
-            }
+        match held_kept {
+            Some(writing) => held_written(writing).await?,
+            None => self.keep_held(durable::Keeping::InHeldStill),
         }
-        self.keep_held(match held_for {
-            HeldFor::Move(..) => durable::Keeping::InHeldStill,
-            HeldFor::Point => durable::Keeping::Synced,
-        });
         waited?;
         let taken = Taken {
             on: self.shared.node(),

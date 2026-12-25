@@ -57,7 +57,7 @@ fn descriptor(memory: &GuestMemoryMmap, index: u16, at: u64, len: u32, flags: u1
 /// A machine that writes 4 KiB at a time through the disk's vhost-user
 /// socket, one request after another, until a request is not answered
 /// within 5 s: the times each was answered.
-fn write_on(socket: &Path, writing: &AtomicBool) -> Vec<Instant> {
+pub(super) fn write_on(socket: &Path, writing: &AtomicBool) -> Vec<Instant> {
     let file = memfd();
     let region = MmapRegion::from_file(
         FileOffset::new(file.try_clone().expect("a copy"), 0),

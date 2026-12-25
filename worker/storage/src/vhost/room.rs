@@ -3,7 +3,7 @@ use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How much of a live layer's log may wait to be pushed to the pool before its
 /// disk's writes wait.
@@ -132,6 +132,11 @@ struct Holding {
     held: VecDeque<Box<dyn Waiting>>,
     going: usize,
     forced: bool,
+    /// Since when the disk's writes have waited: stamped when the held
+    /// writes stop being none, cleared when they are none again. While they
+    /// never are, it keeps its first stamp, though the write held then may
+    /// have gone on since.
+    since: Option<Instant>,
     /// The session ended: the machine's memory is no longer mapped, so
     /// nothing held or held from now on is carried out.
     abandoned: bool,
@@ -160,6 +165,7 @@ impl Gate {
         }
         if holding.held.is_empty() {
             tracing::info!(volume = %self.name, why = %holding.short.map(|short| short.to_string()).unwrap_or_default(), "the disk's writes wait for room");
+            holding.since = Some(Instant::now());
         }
         holding.held.push_back(request);
         None
@@ -187,6 +193,7 @@ impl Gate {
                 let next = holding.held.pop_front();
                 if holding.held.is_empty() {
                     tracing::info!(volume = %self.name, "the disk's writes go on");
+                    holding.since = None;
                 }
                 next
             };
@@ -229,6 +236,7 @@ impl Gate {
         let held: Vec<Box<dyn Waiting>> = {
             let mut holding = locked(&self.holding);
             holding.abandoned = true;
+            holding.since = None;
             holding.held.drain(..).collect()
         };
         if !held.is_empty() {
@@ -266,6 +274,15 @@ pub struct WatcherStats {
     pub volumes_waiting: u64,
     pub local_total: Option<u64>,
     pub local_free: Option<u64>,
+}
+
+/// The disks whose writes have waited for room on the worker's own disk,
+/// and what that disk had free of the reserve when last looked at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShortHere {
+    pub volumes: Vec<String>,
+    pub free: u64,
+    pub reserve: u64,
 }
 
 type Seen = Box<dyn Fn(Free, u64) + Send + Sync>;
@@ -337,6 +354,34 @@ impl Watcher {
             local_total: last.map(|f| f.total),
             local_free: last.map(|f| f.free),
         }
+    }
+
+    /// The disks whose writes have waited at least `long` for room
+    /// on the worker's own disk; none when no disk has.
+    pub fn short_here(&self, long: Duration) -> Option<ShortHere> {
+        let gates: Vec<Arc<Gate>> = locked(&self.gates)
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        let mut short = None;
+        let mut volumes = Vec::new();
+        for gate in gates {
+            let holding = locked(&gate.holding);
+            if let (Some(Short::Local { free, reserve }), Some(since)) =
+                (holding.short, holding.since)
+                && !holding.forced
+                && since.elapsed() >= long
+            {
+                short = Some((free, reserve));
+                volumes.push(gate.name.clone());
+            }
+        }
+        volumes.sort();
+        short.map(|(free, reserve)| ShortHere {
+            volumes,
+            free,
+            reserve,
+        })
     }
 
     fn look(&self) {

@@ -115,6 +115,7 @@ export type Failure = { readonly message: string } & (
   | { class: "forbidden"; code: "reserved-in-the-fabric"; vni?: Vni; targets: RouteTarget[] }
   | { class: "exhausted"; code: "no-free-port"; address?: string }
   | { class: "exhausted"; code: "no-address-free"; block: string }
+  | { class: "exhausted"; code: "too-many-waiting" }
   | { class: "forbidden"; code: "unproven" }
   | { class: "forbidden"; code: "needs-person" }
   | { class: "forbidden"; code: "not-admitted"; email: string }

@@ -64,3 +64,27 @@ fn a_certificates_secret_takes_only_what_can_be_its_half_of_a_pair() {
         "another store"
     );
 }
+
+/// Of two certificates that name the same secret with keys of their own,
+/// the refusal names the pair of the one taken first, whatever their names.
+#[test]
+fn a_refusal_names_the_pair_of_the_certificate_taken_first() {
+    use virtax_cluster::state::Certificates;
+    let mut state = State::from(virtax_cluster::proto::State::default());
+    for (id, key) in [("c2", "key2"), ("c1", "key1")] {
+        let Ok(_) = state.put::<Certificates>(KeptCertificate {
+            certificate: Some(Certificate {
+                id: id.to_owned(),
+                source: Some(Source::Secrets(FromSecrets {
+                    certificate: Some(reference("cert")),
+                    key: Some(reference(key)),
+                })),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+    }
+    let refused = certificates_take(&state, "sto_1", "cert", b"NOT_A_CERT").expect_err("refused");
+    let said = crate::failure::detail_of::<NotACertificate>(&refused).expect("its detail");
+    assert_eq!(said.key, Some(reference("key2")), "c2's, taken first");
+}
