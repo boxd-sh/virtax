@@ -4,12 +4,29 @@
 # each part's figures under their own names, as p50, p90 and worst (nearest rank) with the count; the memory checked
 # after each wake and the worker's part read for each; a part that runs out of its share of the budget stops and says
 # how many samples it took; each point removed once ready; the memory writer running the stress stage's loop and the
-# disk writer its 4 KiB synced writes on a disk of its own, each removed, the disk writer seen to have written; the moves skipped, in words, without two workers alive, serving and included, and timed with two; and the
-# parts after the wakes left out when the wakes' machine was not made.
+# disk writer its 4 KiB synced writes on a disk of its own, each removed, the disk writer seen to have written; the
+# moves skipped, in words, without two workers alive, serving and included, and timed with two; the parts after the
+# wakes left out when the wakes' machine was not made; and the stage's own numbers when none are given: 200 samples
+# a part, 10 moves, the work shared 45/40/15.
 #
 #   worker/try/nightly/perf-test
 set -uo pipefail
 stage=$(cd "$(dirname "$0")" && pwd)
+env -u NIGHTLY_PERF_SAMPLES -u NIGHTLY_PERF_MOVES python3 - "$stage" <<'PY' || exit 1
+import importlib.machinery
+import importlib.util
+import sys
+
+sys.path.insert(0, sys.argv[1])
+loader = importlib.machinery.SourceFileLoader("perf", f"{sys.argv[1]}/perf")
+spec = importlib.util.spec_from_loader("perf", loader)
+perf = importlib.util.module_from_spec(spec)
+loader.exec_module(perf)
+ok = (perf.SAMPLES, perf.MOVES, perf.SHARES) == (200, 10, (("wakes", 0.45), ("captures", 0.40), ("moves", 0.15)))
+print(("ok: " if ok else "FAILED: ") + "unless told otherwise, 200 samples a part, 10 moves, the work shared 45/40/15"
+      + ("" if ok else f" (it is {perf.SAMPLES}, {perf.MOVES}, {perf.SHARES})"))
+sys.exit(0 if ok else 1)
+PY
 NIGHTLY_PERF_SAMPLES=5 NIGHTLY_PERF_MOVES=4 python3 - "$stage" <<'PY'
 import importlib.machinery
 import importlib.util
