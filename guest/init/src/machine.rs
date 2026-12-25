@@ -733,7 +733,7 @@ pub(crate) fn write_file(
 
 /// How a staged file is made to last before it is renamed into place:
 /// whole, as it is written; or later, by its caller, its own data with
-/// [`Staged::sync_data`] and what describes it with its directory's sync
+/// [`Staged::sync_data_in`] and what describes it with its directory's sync
 /// after the rename.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Durable {
@@ -742,51 +742,139 @@ pub(crate) enum Durable {
 }
 
 /// A file init has written whole under its staged name, beside where it
-/// goes: put in place by [`Staged::place`], or taken away when dropped
-/// unplaced.
+/// goes: put in place by [`Staged::place`] or [`Staged::place_in`], or taken
+/// away when dropped unplaced. It holds its file and its directory open
+/// until [`Staged::let_go`]; from then on it knows its directory by its way
+/// from the root and by what it is (device and inode), and takes it by
+/// that way again only while it is still the same directory.
 pub(crate) struct Staged {
     pub wrote: crate::told::Wrote,
-    pub directory: OwnedFd,
     pub name: Vec<u8>,
+    /// The way to its directory from the root, as told.
+    pub parent: Vec<u8>,
+    root: std::path::PathBuf,
+    within: (u64, u64),
+    directory: Option<OwnedFd>,
     staged: Vec<u8>,
     handle: Option<std::fs::File>,
     placed: bool,
 }
 
 impl Staged {
-    /// Makes the file's own data last: never what other programs wrote on
-    /// the same file system, which a sync of all of it would wait for.
-    pub fn sync_data(&self) -> io::Result<()> {
-        match &self.handle {
-            Some(handle) => handle.sync_data(),
-            None => Ok(()),
+    /// Lets go of its file and of its directory: nothing of it is held open
+    /// any more. Its data is made to last later by
+    /// [`Staged::sync_data_in`].
+    pub fn let_go(&mut self) {
+        self.handle = None;
+        self.directory = None;
+    }
+
+    /// Makes the file's own data last, never what other programs wrote on
+    /// the same file system (which a sync of all of it would wait for), once
+    /// let go: opened again under its staged name in `directory`, taken again
+    /// by its way, and only while both are the ones it was written as.
+    pub fn sync_data_in(&self, directory: &OwnedFd) -> io::Result<()> {
+        if !self.is_within(directory)? {
+            return Err(self.moved());
         }
+        let opened = std::fs::File::from(nix::fcntl::openat(
+            directory,
+            self.staged.as_slice(),
+            nix::fcntl::OFlag::O_RDONLY
+                | nix::fcntl::OFlag::O_NOFOLLOW
+                | nix::fcntl::OFlag::O_NONBLOCK
+                | nix::fcntl::OFlag::O_CLOEXEC,
+            nix::sys::stat::Mode::empty(),
+        )?);
+        if nix::sys::stat::fstat(&opened)?.st_ino != self.wrote.inode {
+            return Err(io::Error::other(format!(
+                "the file staged for /{}/{} is no longer the one written",
+                String::from_utf8_lossy(&self.parent),
+                String::from_utf8_lossy(&self.name)
+            )));
+        }
+        opened.sync_data()
+    }
+
+    /// Whether `directory` is the one the file was written in.
+    pub fn is_within(&self, directory: &OwnedFd) -> io::Result<bool> {
+        let at = nix::sys::stat::fstat(directory)?;
+        Ok((at.st_dev, at.st_ino) == self.within)
     }
 
     /// Renames the file into place: what is at its name from now on. The
     /// rename is made to last only once its directory is synced.
-    pub fn place(mut self) -> io::Result<(OwnedFd, Vec<u8>)> {
+    pub fn place(self) -> io::Result<(OwnedFd, Vec<u8>)> {
+        let directory = match &self.directory {
+            Some(directory) => directory.try_clone()?,
+            None => self.found()?,
+        };
+        let name = self.name.clone();
+        self.place_in(&directory)?;
+        Ok((directory, name))
+    }
+
+    /// As [`Staged::place`], in `directory` taken again by its way: only
+    /// when it is still the one the file was written in, never elsewhere.
+    pub fn place_in(mut self, directory: &OwnedFd) -> io::Result<()> {
+        if !self.is_within(directory)? {
+            return Err(self.moved());
+        }
         nix::fcntl::renameat(
-            &self.directory,
+            directory,
             self.staged.as_slice(),
-            &self.directory,
+            directory,
             self.name.as_slice(),
         )?;
         self.placed = true;
-        let directory = self.directory.try_clone()?;
-        Ok((directory, std::mem::take(&mut self.name)))
+        Ok(())
+    }
+
+    /// Its directory, taken again by its way from the root.
+    fn found(&self) -> io::Result<OwnedFd> {
+        let top = nix::fcntl::open(
+            self.root.as_path(),
+            nix::fcntl::OFlag::O_PATH
+                | nix::fcntl::OFlag::O_DIRECTORY
+                | nix::fcntl::OFlag::O_CLOEXEC,
+            nix::sys::stat::Mode::empty(),
+        )?;
+        let directory = crate::way::existing(&top, &self.parent)?;
+        match self.is_within(&directory)? {
+            true => Ok(directory),
+            false => Err(self.moved()),
+        }
+    }
+
+    fn moved(&self) -> io::Error {
+        io::Error::other(format!(
+            "/{} is no longer the directory a file was written in",
+            String::from_utf8_lossy(&self.parent)
+        ))
     }
 }
 
 impl Drop for Staged {
     fn drop(&mut self) {
-        if !self.placed {
-            let _ = nix::unistd::unlinkat(
-                &self.directory,
-                self.staged.as_slice(),
-                nix::unistd::UnlinkatFlags::NoRemoveDir,
-            );
+        if self.placed {
+            return;
         }
+        let found;
+        let directory = match &self.directory {
+            Some(directory) => directory,
+            None => match self.found() {
+                Ok(directory) => {
+                    found = directory;
+                    &found
+                }
+                Err(_) => return,
+            },
+        };
+        let _ = nix::unistd::unlinkat(
+            directory,
+            self.staged.as_slice(),
+            nix::unistd::UnlinkatFlags::NoRemoveDir,
+        );
     }
 }
 
@@ -852,24 +940,30 @@ fn stage_file_whole(
         staged.as_slice(),
         nix::unistd::UnlinkatFlags::NoRemoveDir,
     );
-    let mut made = Staged {
-        wrote: crate::told::Wrote::default(),
-        directory,
-        name: name.to_vec(),
-        staged,
-        handle: None,
-        placed: false,
-    };
-    let mut handle = std::fs::File::from(nix::fcntl::openat(
-        &made.directory,
-        made.staged.as_slice(),
+    let within = nix::sys::stat::fstat(&directory)?;
+    // Made anew or not at all: nothing to take away when it fails.
+    let opened = nix::fcntl::openat(
+        &directory,
+        staged.as_slice(),
         nix::fcntl::OFlag::O_WRONLY
             | nix::fcntl::OFlag::O_CREAT
             | nix::fcntl::OFlag::O_EXCL
             | nix::fcntl::OFlag::O_NOFOLLOW
             | nix::fcntl::OFlag::O_CLOEXEC,
         nix::sys::stat::Mode::from_bits_truncate(0o600),
-    )?);
+    )?;
+    let mut made = Staged {
+        wrote: crate::told::Wrote::default(),
+        name: name.to_vec(),
+        parent: parent.to_vec(),
+        root: root.to_path_buf(),
+        within: (within.st_dev, within.st_ino),
+        directory: Some(directory),
+        staged,
+        handle: None,
+        placed: false,
+    };
+    let mut handle = std::fs::File::from(opened);
     if let Some(owner) = &owner {
         std::os::unix::fs::fchown(&handle, Some(owner.identity.uid), Some(owner.identity.gid))?;
     }

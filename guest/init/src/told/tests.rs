@@ -797,3 +797,69 @@ fn measure_tellings_cold_and_warm() {
         );
     }
 }
+
+/// A telling of any size holds few files open: one of 5,000 files works
+/// with init's own limit as PID 1 (1,024 open files), set for the test's
+/// whole process while it runs and given back after.
+#[test]
+fn a_telling_of_5000_files_works_within_inits_own_limit_of_open_files() {
+    let open_files = |limit: libc::rlimit| {
+        // SAFETY: a system call on a value of its own type.
+        let set = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) };
+        assert_eq!(set, 0);
+    };
+    let mut was = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: a system call filling a value of its own type.
+    let got = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut was) };
+    assert_eq!(got, 0);
+    open_files(libc::rlimit {
+        rlim_cur: was.rlim_cur.min(1024),
+        rlim_max: was.rlim_max,
+    });
+    let root = tempfile::tempdir().unwrap();
+    let told: Vec<File> = (0..5000)
+        .map(|n| file(&format!("/etc/app/{}/k-{n}", n % 7), b"VAL"))
+        .collect();
+    let first = tell(root.path(), &told, &[]);
+    let mut renewed = told.clone();
+    renewed[1234].bytes = b"NEW".to_vec();
+    renewed.pop();
+    let again = tell(root.path(), &renewed, &told);
+    open_files(was);
+    first.unwrap();
+    again.unwrap();
+    assert_eq!(
+        std::fs::read(at(root.path(), "/etc/app/2/k-1234")).unwrap(),
+        b"NEW"
+    );
+    assert_eq!(
+        std::fs::read(at(root.path(), "/etc/app/0/k-0")).unwrap(),
+        b"VAL"
+    );
+    assert!(!at(root.path(), "/etc/app/1/k-4999").exists());
+}
+
+/// A file written and let go is placed only in the directory it was written
+/// in: when another directory has taken that one's way, it is placed
+/// nowhere.
+#[test]
+fn a_file_let_go_is_placed_only_in_the_directory_it_was_written_in() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(at(root.path(), "/etc")).unwrap();
+    let mut staged = crate::machine::stage_file(
+        root.path(),
+        &file("/etc/k1", b"VAL_1"),
+        |_, _| Ok(()),
+        crate::machine::Durable::Later,
+    )
+    .unwrap();
+    staged.let_go();
+    std::fs::rename(at(root.path(), "/etc"), at(root.path(), "/old")).unwrap();
+    std::fs::create_dir(at(root.path(), "/etc")).unwrap();
+    assert!(staged.place().is_err(), "refused");
+    assert!(!at(root.path(), "/etc/k1").exists());
+    assert!(!at(root.path(), "/old/k1").exists());
+}
