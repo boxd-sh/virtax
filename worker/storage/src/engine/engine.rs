@@ -317,6 +317,13 @@ impl Engine {
             });
         engine.clear_dropped();
         engine.put_back_held()?;
+        // Once every copy an open held aside is back: a follower among them
+        // keeps its link.
+        if let Err(error) = engine.shared.followers.read(&engine.shared.layers_root) {
+            tracing::error!(%error, "the storage server does not start: which layers here follow which could not be read");
+            let _ = engine.stop();
+            return Err(error);
+        }
         Engine::keep_room(&engine);
         engine.find_copies();
         Engine::keep_pins(&engine);
@@ -1252,7 +1259,8 @@ impl Engine {
         fs::rename(held, &dir).map_err(|source| EngineError::Io {
             what: format!("putting {} back", dir.display()),
             source,
-        })
+        })?;
+        self.shared.followers.add_dir(&dir)
     }
 
     /// Puts back, as this engine starts, every copy an open that a crash cut
@@ -2532,6 +2540,12 @@ impl Engine {
             return Ok(layer);
         }
         self.refuse_while_held(volume, name)?;
+        // Opened live here, the layer is written again from now: a layer a
+        // freeze of an older life of it made follows nothing any more.
+        // Forgotten before anything of it is opened, the layer to open live
+        // being decided by now: a link that cannot be read fails the open
+        // with nothing opened, to be read again at the next.
+        self.shared.followers.forget(name)?;
         let identity = self.shared.identity.get();
         if identity.is_some_and(|identity| identity.is_behind(name)) {
             return Err(EngineError::Behind {
@@ -2644,9 +2658,6 @@ impl Engine {
             }
             false => self.give_back_strays(name, &found),
         }
-        // Opened live here, the layer is written again from now: a layer a
-        // freeze of an older life of it made follows nothing any more.
-        super::layer::forget_followers(&self.shared.layers_root, name);
         self.remember(&layer);
         self.start_pushing(&layer);
         Ok(layer)
@@ -2822,7 +2833,7 @@ impl Engine {
         let mut followed: Vec<LayerName> = Vec::new();
         let mut at = live.clone();
         loop {
-            let next = match super::layer::followed_by(root, &at).as_slice() {
+            let next = match self.shared.followers.followed_by(&at)?.as_slice() {
                 [] => break,
                 [next] => next.clone(),
                 [first, second, ..] => {
@@ -3048,7 +3059,7 @@ impl Engine {
         fresh.began_here();
         // Which layer the new one follows, on its own disk, so that a restart
         // goes on in it whatever the cluster heard of this freeze.
-        if let Err(error) = super::layer::follows(&fresh, &old.name) {
+        if let Err(error) = super::layer::follows(&self.shared.followers, &fresh, &old.name) {
             let _ = remove_layer_dir(&fresh);
             return Err(EngineError::Io {
                 what: format!("recording which layer {live} follows"),
@@ -3080,8 +3091,10 @@ impl Engine {
             // Its record of what it follows goes first: a dir that is left
             // never says it follows the layer.
             match fs::remove_file(fresh.store.dir().join(super::layer::FOLLOWS)) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(()) => self.shared.followers.remove(&old.name, &fresh.name),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    self.shared.followers.remove(&old.name, &fresh.name);
+                }
                 Err(error) => {
                     tracing::error!(layer = %fresh.name, %error, "the record of what the new live layer of a refused freeze follows was not removed");
                 }
