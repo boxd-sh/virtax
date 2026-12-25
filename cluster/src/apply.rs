@@ -4422,52 +4422,35 @@ fn point_environment(point: &model::Point) -> Option<&model::Environment> {
     point.inside.as_ref()?.environment.as_ref()
 }
 
-/// The points that have not failed, in the order they are listed.
-fn kept_points(state: &State) -> impl Iterator<Item = &model::Point> {
-    state
-        .table::<Points>()
-        .in_order()
-        .filter(|point| point.failed.is_none())
-}
-
 /// The points not failed that name `secret`, as an env value or as a secret
-/// file, in the environment their machine had when each was taken. A failed
-/// point never becomes ready and no machine is made from it, so it holds
-/// nothing.
+/// file, in the environment their machine had when each was taken
+/// ([`crate::state::PointSecret`]). A failed point never becomes ready and
+/// no machine is made from it, so it holds nothing.
 pub fn points_naming<'a>(
     state: &'a State,
     secret: &'a model::SecretRef,
 ) -> impl Iterator<Item = &'a model::Point> {
-    kept_points(state).filter(move |point| {
-        point_environment(point).is_some_and(|environment| {
-            environment
-                .env
-                .values()
-                .filter_map(|value| match &value.env_value {
-                    Some(model::env_value::EnvValue::Secret(named)) => Some(named),
-                    _ => None,
-                })
-                .chain(
-                    environment
-                        .files
-                        .iter()
-                        .filter_map(|file| file.secret.as_ref()),
-                )
-                .any(|named| named == secret)
-        })
-    })
+    let named = (secret.store.clone(), secret.name.clone());
+    state
+        .table::<Points>()
+        .on::<crate::state::PointSecret>(&named)
+        .collect::<Vec<_>>()
+        .into_iter()
 }
 
 /// The points not failed whose environment, as their machine had it when
-/// each was taken, is taken from the store `store`.
+/// each was taken, is taken from the store `store`
+/// ([`crate::state::PointEnvFrom`]).
 pub fn points_taking_from<'a>(
     state: &'a State,
     store: &'a str,
 ) -> impl Iterator<Item = &'a model::Point> {
-    kept_points(state).filter(move |point| {
-        point_environment(point)
-            .is_some_and(|environment| environment.env_from.iter().any(|from| from == store))
-    })
+    let store = String::from(store);
+    state
+        .table::<Points>()
+        .on::<crate::state::PointEnvFrom>(&store)
+        .collect::<Vec<_>>()
+        .into_iter()
 }
 
 /// Why the secret `secret` is not removed: something refers to it, a point
