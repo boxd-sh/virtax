@@ -298,6 +298,9 @@ pub(super) struct Handed {
     pub(super) phases: Vec<i32>,
     /// What worker-0's host module was asked and read, in order.
     pub(super) asked: Vec<Seen>,
+    /// How many rounds worker-0 had sent at each ask from its rounds' guard
+    /// on, when its module writes from the guard on.
+    pub(super) guard_rounds: Vec<usize>,
     /// How many readers of the machine's memory worker-0 made, and for each
     /// one let go of, how much of `asked` had been asked by then.
     pub(super) readers: usize,
@@ -568,9 +571,11 @@ pub(super) async fn hand_over_shaped(
         local: local.clone(),
         peer: peer_at,
     });
+    let link = Link::open(link_at, local.clone());
+    let heard = Arc::clone(&link.heard);
     let worker = Worker::new(Parts {
         cluster: peered.clone(),
-        link: Link::open(link_at, local.clone()),
+        link,
         memory: Arc::new(memory.clone()),
         processes: processes.clone(),
         paths: Paths {
@@ -629,6 +634,24 @@ pub(super) async fn hand_over_shaped(
     }
     if let Some(shape) = shape.take() {
         shape(&mut memory.0.lock().unwrap());
+    }
+    // A disk the fake storage server says is in the pool as far as
+    // PUSHED_FIRST is moved only once this worker has heard so, as a disk
+    // that was written before its move is: its first telling then names
+    // that place, whatever else runs beside the test.
+    if name.contains("pushed-") {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !heard.read(|heard| {
+                heard
+                    .pushed
+                    .values()
+                    .any(|(through, _)| *through >= super::PUSHED_FIRST)
+            }) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the worker hears how far the disk is in the pool before the move");
     }
 
     local
@@ -931,10 +954,15 @@ pub(super) async fn hand_over_shaped(
         .filter(|(of, _)| *of == MachineId::from(name))
         .map(|(_, why)| why)
         .collect();
-    let (asked, readers, let_go, region_lists) = {
+    let (asked, guard_rounds, readers, let_go, region_lists) = {
         let module = memory.0.lock().unwrap();
         (
             module.seen.clone(),
+            module
+                .from_guard
+                .as_ref()
+                .map(|from_guard| from_guard.asked.clone())
+                .unwrap_or_default(),
             module.readers,
             module.let_go.clone(),
             module.region_lists.clone(),
@@ -950,6 +978,7 @@ pub(super) async fn hand_over_shaped(
         phases,
         kept,
         asked,
+        guard_rounds,
         readers,
         let_go,
         region_lists,

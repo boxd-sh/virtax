@@ -1,7 +1,9 @@
 use std::path::PathBuf;
 
 use tokio_stream::{Stream, StreamExt};
+use tonic::codegen::http::uri::PathAndQuery;
 use tonic::{Request, Response, Status, Streaming};
+use virtax_program::passed::{FailingCodec, Passed, failing, pass_on};
 use virtax_vmm as vmm;
 
 use crate::names::MachineId;
@@ -27,18 +29,21 @@ pub fn reach(
     landing: crate::work::Landing,
     runs: crate::work::runs::Runs,
     check: virtax_cluster::proof::Check,
-) -> tonic::service::interceptor::InterceptedService<
-    ReachServer<Reached>,
-    virtax_cluster::proof::Check,
+) -> virtax_program::passed::CutIsFailure<
+    tonic::service::interceptor::InterceptedService<
+        ReachServer<Reached>,
+        virtax_cluster::proof::Check,
+    >,
 > {
-    ReachServer::with_interceptor(
+    // A caller's stream it cancelled is not ended (rules/grpc `cut`).
+    virtax_program::passed::CutIsFailure(ReachServer::with_interceptor(
         Reached {
             sockets,
             landing,
             runs,
         },
         check,
-    )
+    ))
 }
 
 type Chunks = std::pin::Pin<Box<dyn Stream<Item = Result<Chunk, Status>> + Send>>;
@@ -95,10 +100,6 @@ impl Reached {
             }
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-    }
-
-    async fn orders(&self, machine: &str) -> Result<crate::vmm::Orders, Status> {
-        Ok(crate::vmm::orders(&self.socket(machine).await?))
     }
 }
 
@@ -229,18 +230,44 @@ impl Reach for Reached {
             }) => Some(start),
             _ => None,
         })?;
-        let mut orders = self.orders(&machine).await?;
-        let typed = typed
-            .map_while(Result::ok)
-            .filter_map(|message| match message.request {
-                Some(console_request::Request::Chunk(chunk)) => Some(chunk),
+        let mut orders = crate::vmm::orders_grpc(&self.socket(&machine).await?);
+        let (send, receive) = tokio::sync::mpsc::channel(16);
+        let mut failed = pass_on(
+            typed,
+            |message: ConsoleRequest| match message.request {
+                Some(console_request::Request::Chunk(chunk)) => Some(vmm::ConsoleRequest {
+                    typed: Some(vmm::Characters { bytes: chunk.bytes }),
+                }),
                 Some(console_request::Request::Start(_)) | None => None,
-            })
-            .map(|chunk| vmm::ConsoleRequest {
-                typed: Some(vmm::Characters { bytes: chunk.bytes }),
-            });
-        let answer = orders.console(typed).await?.into_inner();
-        Ok(Response::new(chunks(answer)))
+            },
+            send,
+        );
+        let mut out = Request::new(tokio_stream::wrappers::ReceiverStream::new(receive));
+        out.extensions_mut()
+            .insert(tonic::GrpcMethod::new("virtax.vmm.Vmm", "Console"));
+        let consoled = async {
+            orders.ready().await.map_err(|error| {
+                Status::unavailable(format!("the machine's vmm cannot be reached: {error}"))
+            })?;
+            orders
+                .streaming(
+                    out,
+                    PathAndQuery::from_static("/virtax.vmm.Vmm/Console"),
+                    FailingCodec(tonic_prost::ProstCodec::<
+                        vmm::ConsoleRequest,
+                        vmm::Characters,
+                    >::default()),
+                )
+                .await
+        };
+        let answer = match consoled.await {
+            Ok(answer) => answer.into_inner(),
+            Err(_) if let Some(said) = failed.now() => {
+                return Ok(Response::new(Box::pin(tokio_stream::iter([Err(said)]))));
+            }
+            Err(status) => return Err(status),
+        };
+        Ok(Response::new(chunks(failing(answer, failed))))
     }
 
     async fn call(
@@ -283,8 +310,8 @@ impl Reach for Reached {
             }
             span
         });
-        let mut orders = match self.orders(&machine).await {
-            Ok(orders) => orders,
+        let mut orders = match self.socket(&machine).await {
+            Ok(socket) => crate::vmm::orders_grpc(&socket),
             Err(status) => {
                 if let Some(span) = &span {
                     finish_grpc_span(span, status.code() as i32, Some(status.message()), true);
@@ -292,26 +319,53 @@ impl Reach for Reached {
                 return Err(status);
             }
         };
+        let (send, receive) = tokio::sync::mpsc::channel(16);
         let opened = vmm::CallRequest { method, said: None };
-        let rest = said
-            .map_while(Result::ok)
-            .filter_map(|message| match message.request {
+        if send.send(Passed::Message(opened)).await.is_err() {
+            return Err(Status::unavailable("the machine's vmm cannot be reached"));
+        }
+        // What the caller says goes on until it ends where the caller ended
+        // it; a stream that fails fails the call to the vmm, not ends it.
+        let mut failed = pass_on(
+            said,
+            |message: CallRequest| match message.request {
                 Some(call_request::Request::Chunk(chunk)) => Some(vmm::CallRequest {
                     method: String::new(),
                     said: Some(vmm::Characters { bytes: chunk.bytes }),
                 }),
                 Some(call_request::Request::Start(_)) | None => None,
-            });
-        let mut out = Request::new(tokio_stream::iter([opened]).chain(rest));
+            },
+            send,
+        );
+        let mut out = Request::new(tokio_stream::wrappers::ReceiverStream::new(receive));
         if let Some(span) = &span {
             inject_grpc(&span.context(), out.metadata_mut());
         }
+        out.extensions_mut()
+            .insert(tonic::GrpcMethod::new("virtax.vmm.Vmm", "Call"));
+        let calling = async {
+            orders.ready().await.map_err(|error| {
+                Status::unavailable(format!("the machine's vmm cannot be reached: {error}"))
+            })?;
+            orders
+                .streaming(
+                    out,
+                    PathAndQuery::from_static("/virtax.vmm.Vmm/Call"),
+                    FailingCodec(
+                        tonic_prost::ProstCodec::<vmm::CallRequest, vmm::Characters>::default(),
+                    ),
+                )
+                .await
+        };
         let called = match &span {
-            Some(span) => orders.call(out).instrument(span.clone()).await,
-            None => orders.call(out).await,
+            Some(span) => calling.instrument(span.clone()).await,
+            None => calling.await,
         };
         let answer = match called {
             Ok(response) => response.into_inner(),
+            Err(_) if let Some(said) = failed.now() => {
+                return Ok(Response::new(Box::pin(tokio_stream::iter([Err(said)]))));
+            }
             Err(status) => {
                 if let Some(span) = &span {
                     finish_grpc_span(span, status.code() as i32, Some(status.message()), true);
@@ -320,14 +374,15 @@ impl Reach for Reached {
             }
         };
         match span {
-            Some(span) => Ok(Response::new(chunks(
+            Some(span) => Ok(Response::new(chunks(failing(
                 virtax_program::telemetry::grpc::TracedStream::new(
                     answer,
                     span,
                     virtax_program::telemetry::grpc::Side::Server,
                 ),
-            ))),
-            None => Ok(Response::new(chunks(answer))),
+                failed,
+            )))),
+            None => Ok(Response::new(chunks(failing(answer, failed)))),
         }
     }
 }

@@ -6,6 +6,7 @@ mod machine;
 mod plain;
 mod preface;
 mod secure;
+mod standing;
 mod wake;
 
 use std::collections::{HashMap, HashSet};
