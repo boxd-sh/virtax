@@ -3211,6 +3211,18 @@ pub fn newest_checkpoint(
     Ok(found.into_iter().max_by_key(|checkpoint| checkpoint.seq))
 }
 
+/// A failure to read layer `name`'s checkpoints from the pool, said as such.
+pub fn checkpoints_unread(name: &LayerName, failure: EngineError) -> EngineError {
+    match failure {
+        EngineError::Pool(super::pool::PoolFailure(why)) => {
+            EngineError::Pool(super::pool::PoolFailure(format!(
+                "the checkpoints of layer {name} could not be read from the pool: {why}"
+            )))
+        }
+        failure => failure,
+    }
+}
+
 /// Takes a snapshot of the map once the log has grown enough since the last
 /// checkpoint, and writes it as the next checkpoint once the push has passed
 /// its end: with the log on this worker's disk synced through that end
