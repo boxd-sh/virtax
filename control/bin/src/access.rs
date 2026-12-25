@@ -88,6 +88,11 @@ async fn unproven_turn() -> tokio::sync::SemaphorePermit<'static> {
 /// The waits for unseen pairings in flight on this node.
 static UNSEEN_WAITING: AtomicUsize = AtomicUsize::new(0);
 
+/// The waits for unseen sign-ins in flight on this node, bounded by
+/// [`UNSEEN_AT_ONCE`] apart from the pairings' so that neither crowds out
+/// the other.
+static UNSEEN_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+
 /// One wait for an unseen pairing, counted in `waiting` for as long as it is
 /// held: let go however the call ends, a dropped one included.
 struct Unseen<'a>(&'a AtomicUsize);
@@ -211,7 +216,8 @@ impl Api {
     /// Whether this node has the sign-in `attempt` under way: at once if
     /// its copy has it, else once it comes within [`UNSEEN_PATIENCE`], as
     /// one begun on another node a moment ago does, among at most
-    /// [`UNSEEN_AT_ONCE`] such waits. Nothing is proposed for an attempt
+    /// [`UNSEEN_AT_ONCE`] such waits of its own ([`UNSEEN_ATTEMPTS`]), apart
+    /// from the pairings'. Nothing is proposed for an attempt
     /// it does not have.
     async fn attempt_seen(&self, attempt: &str) -> bool {
         let id = attempt.to_owned();
@@ -223,7 +229,7 @@ impl Api {
         {
             return true;
         }
-        let Some(_held) = Unseen::take(&UNSEEN_WAITING) else {
+        let Some(_held) = Unseen::take(&UNSEEN_ATTEMPTS) else {
             return false;
         };
         let repository = Arc::clone(self.cluster.repository());
