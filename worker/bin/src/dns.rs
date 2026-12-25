@@ -37,6 +37,15 @@ enum Transport {
     Tcp,
 }
 
+impl Transport {
+    const fn other(self) -> Self {
+        match self {
+            Self::Udp => Self::Tcp,
+            Self::Tcp => Self::Udp,
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Directory {
     networks: HashMap<(Scope, Ipv4Addr), String>,
@@ -252,7 +261,10 @@ fn respond(
     };
     let elsewhere = || match directory.asks(scope, from, transport) {
         Some(servers) => Reply::Forward(Arc::clone(servers)),
-        None => no_such_name(&request),
+        None if directory.asks(scope, from, transport.other()).is_some() => {
+            unasked(&request, ResponseCode::Refused)
+        }
+        None => unasked(&request, ResponseCode::NXDomain),
     };
     let (OpCode::Query, [query]) = (request.metadata.op_code, request.queries.as_slice()) else {
         return elsewhere();
@@ -294,14 +306,18 @@ fn respond(
     encoded(&response, limit)
 }
 
-/// The answer to a net that may itself reach no name server (it lets
-/// nothing out, or its rules reach none) for a name that is not of its own
-/// network: there is no such name, so that nothing it asks leaves.
-fn no_such_name(request: &Message) -> Reply {
+/// The answer for a name that is not of the net's own network, asked by a
+/// transport by which the net may itself reach no name server, so that
+/// nothing it asks leaves. `code` is NXDOMAIN where the net reaches no name
+/// server at all (it lets nothing out, or its rules reach none), and REFUSED
+/// where it reaches one by the other transport: the name may well be there,
+/// and a resolver that retries a truncated answer over TCP must not take it
+/// for missing.
+fn unasked(request: &Message, code: ResponseCode) -> Reply {
     let mut response = Message::response(request.metadata.id, request.metadata.op_code);
     response.metadata = Metadata::response_from_request(&request.metadata);
     response.metadata.recursion_available = true;
-    response.metadata.response_code = ResponseCode::NXDomain;
+    response.metadata.response_code = code;
     response.add_queries(request.queries.iter().cloned());
     encoded(&response, PLAIN_UDP)
 }
@@ -1434,7 +1450,60 @@ mod tests {
             &asked(),
             Transport::Tcp,
         ));
-        assert_eq!(over_tcp.metadata.response_code, ResponseCode::NXDomain);
+        assert_eq!(
+            over_tcp.metadata.response_code,
+            ResponseCode::Refused,
+            "by TCP it reaches none, by UDP it does: the name may be there"
+        );
+        assert_eq!(
+            over_tcp.queries,
+            Message::from_vec(&asked()).unwrap().queries
+        );
+    }
+
+    /// A net that reaches name servers by TCP alone: a question over UDP is
+    /// refused, and the same over TCP is asked of them. A net that reaches
+    /// none by either transport still hears there is no such name.
+    #[test]
+    fn a_question_by_a_transport_the_rules_do_not_let_out_is_refused_where_the_other_reaches() {
+        use model::rule::Action::{Allow, Deny};
+        use model::rule::Protocol::Tcp;
+        let directory = asking_with(Some(rules(&[
+            (Allow, "0.0.0.0/0", Some(Tcp), &[53]),
+            (Deny, "0.0.0.0/0", None, &[]),
+        ])));
+        let asked = || question("example.com.", RecordType::A);
+        let over_udp = answered(respond(
+            &directory,
+            Scope::Cluster,
+            ASKER,
+            &asked(),
+            Transport::Udp,
+        ));
+        assert_eq!(over_udp.metadata.response_code, ResponseCode::Refused);
+        assert!(over_udp.metadata.recursion_available);
+        assert_eq!(
+            respond(&directory, Scope::Cluster, ASKER, &asked(), Transport::Tcp),
+            forwarded(&name_servers())
+        );
+        let names_by_tcp_elsewhere = asking_with(Some(rules(&[
+            (Allow, "192.0.2.53/32", Some(Tcp), &[53]),
+            (Deny, "0.0.0.0/0", None, &[]),
+        ])));
+        for transport in [Transport::Udp, Transport::Tcp] {
+            let reply = answered(respond(
+                &names_by_tcp_elsewhere,
+                Scope::Cluster,
+                ASKER,
+                &asked(),
+                transport,
+            ));
+            assert_eq!(
+                reply.metadata.response_code,
+                ResponseCode::NXDomain,
+                "{transport:?}: no name server reached by either"
+            );
+        }
     }
 
     /// A net whose egress says nothing (as an older build stored one) lets
