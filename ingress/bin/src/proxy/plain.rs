@@ -1,4 +1,5 @@
 use std::convert::Infallible;
+use std::net::IpAddr;
 
 use bytes::Bytes;
 use http::header::{self, HeaderValue};
@@ -10,6 +11,7 @@ use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
 
 use super::preface::Ends;
+use crate::addresses;
 use crate::state::{DnsName, Learned, Mode, Served, View};
 
 const CHALLENGES: &str = "/.well-known/acme-challenge/";
@@ -22,9 +24,10 @@ enum Answer {
 }
 
 pub async fn connection(stream: TcpStream, ends: Ends, learned: Learned) {
+    let caller = ends.caller.ip();
     let service = hyper::service::service_fn(move |request: Request<Incoming>| {
         let view = learned.borrow().clone();
-        async move { Ok::<_, Infallible>(respond(answer(&view, &request))) }
+        async move { Ok::<_, Infallible>(respond(answer(&view, caller, &request))) }
     });
     if let Err(error) = hyper::server::conn::http1::Builder::new()
         .serve_connection(TokioIo::new(stream), service)
@@ -34,7 +37,7 @@ pub async fn connection(stream: TcpStream, ends: Ends, learned: Learned) {
     }
 }
 
-fn answer<B>(view: &View, request: &Request<B>) -> Answer {
+fn answer<B>(view: &View, caller: IpAddr, request: &Request<B>) -> Answer {
     if request.method() == Method::GET
         && let Some(token) = request.uri().path().strip_prefix(CHALLENGES)
     {
@@ -45,13 +48,17 @@ fn answer<B>(view: &View, request: &Request<B>) -> Answer {
     let Some(name) = asked_for(request) else {
         return Answer::Refused;
     };
-    match view.served_for(&name) {
-        Some(Served::Own(_)) => redirect(&name, request),
+    let from = match view.served_for(&name) {
+        Some(Served::Own(own)) => own.from.as_deref(),
         Some(Served::Host(host)) => match host.mode {
-            Mode::Http { .. } => redirect(&name, request),
-            Mode::Tls { .. } | Mode::Pass => Answer::Refused,
+            Mode::Http { .. } => host.from.as_deref(),
+            Mode::Tls { .. } | Mode::Pass => return Answer::Refused,
         },
-        None => Answer::Refused,
+        None => return Answer::Refused,
+    };
+    match addresses::allowed(from, caller) {
+        true => redirect(&name, request),
+        false => Answer::Refused,
     }
 }
 
@@ -116,7 +123,7 @@ mod tests {
 
     fn ask(view: &View, host: &str, path: &str) -> Answer {
         let request = Request::get(path).header("host", host).body(()).unwrap();
-        answer(view, &request)
+        answer(view, IpAddr::from([192, 0, 2, 7]), &request)
     }
 
     #[test]

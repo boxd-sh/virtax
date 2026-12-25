@@ -1030,3 +1030,6 @@ async fn the_handshake_ends_at_once_and_a_control_node_that_starts_late_is_waite
     assert!(body.starts_with("console\n/late\n"), "{body}");
     ingress.stop().await;
 }
+
+#[path = "hosts/names.rs"]
+mod names;
