@@ -599,3 +599,69 @@ fn a_memory_taken_open_is_laid_into_until_its_taker_seals_it_and_the_seal_waits_
         "and its region is removed like any other"
     );
 }
+
+/// A region a write() lays into while it is part of no memory is made part
+/// of one only once that write has ended: mapped during it, the write began
+/// laying into no memory and ended laying into the one mapped, whose count
+/// of writes laying went below nothing, and whose seal then waited for ever.
+/// The map is answered busy meanwhile; once the write has ended it maps, the
+/// memory taken open seals at once, and it reads what the write laid.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_region_a_write_lays_into_is_mapped_only_once_the_write_has_ended() {
+    crate::away::test_hooks();
+    const SIZE: u64 = 16;
+    let run = std::process::id();
+    let control = crate::common::open().unwrap();
+    let region = control
+        .create(Bytes(SIZE * PAGE), &[], &own())
+        .unwrap()
+        .unwrap();
+    let name = memory(&format!("written-unmapped-{run}"));
+    let hold = crate::away::hook("hold_write");
+    std::fs::write(&hold, "1\n").expect("the module takes the test's hold");
+    let writing = {
+        let region = region.name.clone();
+        std::thread::spawn(move || {
+            let control = crate::common::open().unwrap();
+            control
+                .write(&region, Bytes(0), &vec![0x44u8; usize::try_from(4 * PAGE).unwrap()])
+                .unwrap()
+                .is_ok()
+        })
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while std::fs::read_to_string(&hold).unwrap().trim() != "2" {
+        assert!(std::time::Instant::now() < deadline, "the write is held");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let during = control.map(&region.name, &name, Bytes(0));
+    let refused = matches!(&during, Err(error) if error.raw_os_error() == Some(libc::EBUSY));
+    std::fs::write(&hold, "0\n").expect("the module lets the write go");
+    assert!(writing.join().expect("the write ends"), "the write lays its pages");
+    if refused {
+        control.map(&region.name, &name, Bytes(0)).unwrap().unwrap();
+    }
+    let taken = Memory::take_open(&name).unwrap().unwrap();
+    let (sealed, seal) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let answer = taken.seal().map(|_| ());
+        let _ = sealed.send(answer.is_ok());
+        drop(taken);
+    });
+    let returned = seal.recv_timeout(std::time::Duration::from_secs(10));
+    println!(
+        "virtax-try: a map during a write() into a region of no memory was {}; the seal of the memory {}",
+        if refused { "answered busy" } else { "let through" },
+        if returned.is_ok() { "returned" } else { "did not return in 10 s" }
+    );
+    assert!(refused, "a map during a write into the region is answered busy");
+    assert_eq!(returned, Ok(true), "the memory's seal returns at once");
+    let mut read = vec![0u8; usize::try_from(SIZE * PAGE).unwrap()];
+    control
+        .read(&region.name, Pages { from: Bytes(0), size: Bytes(SIZE * PAGE) }, &mut read)
+        .unwrap()
+        .unwrap();
+    assert_eq!(read[100], 0x44, "the region holds what the write laid");
+    assert_eq!(control.remove(&region.name).unwrap(), Ok(region.name.clone()));
+}
