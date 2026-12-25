@@ -189,6 +189,10 @@ pub struct Layer {
     /// it was safe): it is never told whole, so no point is ready without
     /// the last of what was written to it.
     short_of_frozen: std::sync::atomic::AtomicBool,
+    /// Whether this layer's record of the layer it follows (see
+    /// [`follows`]) is still to be made safe: done before its push writes
+    /// anything to the pool.
+    follows_unsafe: std::sync::atomic::AtomicBool,
     /// Held while the record of where the layer ends is written or taken
     /// away: a refused freeze's record, written late by a slow disk, is taken
     /// away once written, and never after a later freeze wrote its own.
@@ -733,6 +737,7 @@ impl Layer {
             removed: std::sync::atomic::AtomicBool::new(false),
             syncing: Mutex::new(()),
             short_of_frozen: std::sync::atomic::AtomicBool::new(false),
+            follows_unsafe: std::sync::atomic::AtomicBool::new(false),
             recording: Mutex::new(()),
             freezes: std::sync::atomic::AtomicU64::new(0),
             pushes: std::sync::atomic::AtomicUsize::new(0),
@@ -3364,6 +3369,9 @@ fn write_checkpoint(
 
 pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
     let _ended = PushEnded(layer);
+    // What the layer follows is safe before anything of it is: a power loss
+    // never leaves its pushed writes with nothing that finds them.
+    layer.make_follows_safe();
     let segment = shared.segment;
     let mut told_at = Instant::now();
     let mut wait = Duration::from_millis(50);
@@ -4745,6 +4753,74 @@ pub const SAFE: &str = "safe";
 /// The file in a frozen layer's dir that says where its freeze found it
 /// ends, written and made safe before the freeze is told.
 pub const FROZEN: &str = "frozen";
+
+/// The file in a live layer's dir, made by a freeze, that names the layer
+/// it follows: what a restart goes on in when the cluster never heard of
+/// the freeze.
+pub const FOLLOWS: &str = "follows";
+
+/// Records in new live layer `next`'s dir that it follows `frozen`: written
+/// in place on the freeze's hold, not synced there (see
+/// [`Layer::make_follows_safe`]). A link torn or left empty (the program
+/// ended between the file's making and its write, before the layer took any
+/// write) reads as no link: the layer it would name holds nothing.
+pub fn follows(next: &Layer, frozen: &LayerName) -> std::io::Result<()> {
+    fs::write(
+        next.store.dir().join(FOLLOWS),
+        format!("{frozen}\n{}\n", next.name),
+    )?;
+    next.follows_unsafe
+        .store(true, std::sync::atomic::Ordering::Release);
+    Ok(())
+}
+
+/// The layers whose dirs under `root` record that they follow `frozen`:
+/// the live layer a freeze here made of it, one at the most.
+pub fn followed_by(root: &Path, frozen: &LayerName) -> Vec<LayerName> {
+    let Ok(dirs) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut followers: Vec<LayerName> = dirs
+        .filter_map(Result::ok)
+        .filter_map(|entry| fs::read_to_string(entry.path().join(FOLLOWS)).ok())
+        .filter_map(|record| {
+            let mut lines = record.lines();
+            match (lines.next(), lines.next()) {
+                (Some(follows), Some(name)) if follows == frozen.as_str() => {
+                    Some(LayerName::from(name))
+                }
+                _ => None,
+            }
+        })
+        .collect();
+    followers.sort();
+    followers.dedup();
+    followers
+}
+
+impl Layer {
+    /// Makes this layer's record of the layer it follows safe, if a freeze
+    /// wrote one not made safe yet.
+    pub fn make_follows_safe(&self) {
+        if !self
+            .follows_unsafe
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
+        let dir = self.store.dir();
+        let path = dir.join(FOLLOWS);
+        let made = fs::File::open(&path)
+            .and_then(|file| file.sync_all())
+            .and_then(|()| fs::File::open(dir)?.sync_all());
+        match made {
+            Ok(()) => crate::durable::synced(&path),
+            Err(error) => {
+                tracing::warn!(layer = %self.name, %error, "the record of the layer this one follows was not made safe");
+            }
+        }
+    }
+}
 
 /// Records, made safe itself, that `layer`'s copy is safe through `end`.
 fn made_safe(layer: &Layer, end: u64) -> Result<(), EngineError> {
