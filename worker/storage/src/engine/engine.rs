@@ -1173,7 +1173,10 @@ impl Engine {
                 &found.checkpoint,
                 self.shared.segment,
                 tag(name.as_str()),
-            );
+            )
+            .map_err(|failure| {
+                format!("its checkpoints could not be read from the pool: {failure}")
+            })?;
             if let Some(head) = head {
                 match self.verify_older_copy(name, found, newest.as_ref(), head) {
                     Ok(true) => {
@@ -2336,7 +2339,7 @@ impl Engine {
             &found.checkpoint,
             self.shared.segment,
             layer_tag,
-        );
+        )?;
         let mut reading = Replay::starting(layer_tag, self.shared.segment, newest.as_ref());
         reading.through_end(&store)?;
         // The copy is read back only as far as it was made safe, which its
@@ -2444,7 +2447,7 @@ impl Engine {
             &found.checkpoint,
             self.shared.segment,
             tag(name.as_str()),
-        )
+        )?
         .filter(|checkpoint| checkpoint.at <= end + BLOCK_U64);
         let replayed = match replay(&store, tag(name.as_str()), newest.as_ref()) {
             Ok(replayed) => replayed,

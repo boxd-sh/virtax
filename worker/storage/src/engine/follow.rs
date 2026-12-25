@@ -791,7 +791,7 @@ impl Engine {
             });
         }
         let layer_tag = tag(live.as_str());
-        let newest = newest_checkpoint(None, &found.checkpoint, self.shared.segment, layer_tag);
+        let newest = newest_checkpoint(None, &found.checkpoint, self.shared.segment, layer_tag)?;
         let replay = Replay::starting(layer_tag, self.shared.segment, newest.as_ref());
         // Known: the places read as the layer's. One read before its header
         // was written, or still holding another life's, is read again at the
