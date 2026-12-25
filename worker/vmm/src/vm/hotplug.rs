@@ -185,10 +185,12 @@ impl Hotplug {
                     taken.push(function);
                 }
             }
+            // Before the root is let go, so that an unplug whose wait ends
+            // now finds the device ejected by the machine.
+            lock(&self.pending).ejected |= slots;
         }
         // Ended once the root's lock is let go (see `eject`).
         drop(taken);
-        lock(&self.pending).ejected |= slots;
         self.ejecting.notify_all();
         if late.is_empty() {
             return;
