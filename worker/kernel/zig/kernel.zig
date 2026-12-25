@@ -208,6 +208,14 @@ pub const fault = struct {
 pub const hooks = struct {
     extern fn virtax_refuse_runs_buffer() bool;
     pub const refuseRunsBuffer = virtax_refuse_runs_buffer;
+    extern fn virtax_hold_written_taken() void;
+    extern fn virtax_hold_written_protected() void;
+    /// For the module's tests only (hold_written_taken, hold_written_protected):
+    /// hold a streak of written() once its marks are taken, and once its pages
+    /// are protected. A module built without the hooks has an empty inline
+    /// function here (c/hooks.h).
+    pub const holdWrittenTaken = virtax_hold_written_taken;
+    pub const holdWrittenProtected = virtax_hold_written_protected;
 };
 
 pub const away = struct {

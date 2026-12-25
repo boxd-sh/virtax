@@ -2448,6 +2448,8 @@ pub(crate) fn test_hooks() {
     hook("vmalloc_heap");
     hook("probe_stack");
     hook("refuse_runs_buffer");
+    hook("hold_written_taken");
+    hook("hold_written_protected");
 }
 
 pub(crate) fn fail_writebacks(count: u32) {

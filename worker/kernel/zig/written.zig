@@ -102,7 +102,9 @@ const Streak = struct {
     /// and made its PTE writable after the protect.
     fn close(streak: *Streak, region: *Region) void {
         if (!streak.open) return;
+        kernel.hooks.holdWrittenTaken();
         region.protect(streak.first, streak.last - streak.first + 1);
+        kernel.hooks.holdWrittenProtected();
         for (streak.taken[0..streak.words], streak.word..) |taken, word| {
             if (taken == 0) continue;
             const bucket = Region.bucketOfWord(word);
