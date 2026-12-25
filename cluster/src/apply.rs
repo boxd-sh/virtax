@@ -4422,13 +4422,23 @@ fn point_environment(point: &model::Point) -> Option<&model::Environment> {
     point.inside.as_ref()?.environment.as_ref()
 }
 
-/// The points that name `secret`, as an env value or as a secret file, in
-/// the environment their machine had when each was taken.
+/// The points that have not failed, in the order they are listed.
+fn kept_points(state: &State) -> impl Iterator<Item = &model::Point> {
+    state
+        .table::<Points>()
+        .in_order()
+        .filter(|point| point.failed.is_none())
+}
+
+/// The points not failed that name `secret`, as an env value or as a secret
+/// file, in the environment their machine had when each was taken. A failed
+/// point never becomes ready and no machine is made from it, so it holds
+/// nothing.
 pub fn points_naming<'a>(
     state: &'a State,
     secret: &'a model::SecretRef,
 ) -> impl Iterator<Item = &'a model::Point> {
-    state.table::<Points>().in_order().filter(move |point| {
+    kept_points(state).filter(move |point| {
         point_environment(point).is_some_and(|environment| {
             environment
                 .env
@@ -4448,13 +4458,13 @@ pub fn points_naming<'a>(
     })
 }
 
-/// The points whose environment, as their machine had it when each was
-/// taken, is taken from the store `store`.
+/// The points not failed whose environment, as their machine had it when
+/// each was taken, is taken from the store `store`.
 pub fn points_taking_from<'a>(
     state: &'a State,
     store: &'a str,
 ) -> impl Iterator<Item = &'a model::Point> {
-    state.table::<Points>().in_order().filter(move |point| {
+    kept_points(state).filter(move |point| {
         point_environment(point)
             .is_some_and(|environment| environment.env_from.iter().any(|from| from == store))
     })

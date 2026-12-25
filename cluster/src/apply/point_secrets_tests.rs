@@ -177,3 +177,18 @@ fn a_machine_is_not_made_from_a_point_whose_secret_or_store_is_gone() {
         );
     }
 }
+
+#[test]
+fn a_failed_point_keeps_no_secret_and_no_store() {
+    for environment in [in_env(), in_a_file(), taken_from()] {
+        let mut state = kept_point(environment);
+        state.update::<Points, _>(&String::from("p1"), |point| {
+            point.ready = false;
+            point.failed = Some(String::from(
+                "its machine stopped before the point's state was kept",
+            ));
+        });
+        assert_eq!(secret_removal_refused(&state, &token()), None);
+        assert_eq!(store_removal_refused(&state, "s1"), None);
+    }
+}
