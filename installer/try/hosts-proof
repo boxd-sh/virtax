@@ -1153,9 +1153,13 @@ reach_case() {
     fi
 }
 # The way back (the case of issue 2070) and a machine's own public port, on machines A and B of network NET; the
-# host is reached at ADDRESS, the address the ingress node serves. A serves TCP and UDP on 7000.
+# host is reached at ADDRESS, the address the ingress node serves, and its own port also at PUBLIC, the host's public
+# address as its callers know it, when that is another (a cloud's translated address: the run lets the hosts' own
+# public addresses in on the public ports). The cases of 2070 go by ADDRESS alone: through a translated address A
+# sees the call come from the host's address, not B's, so the same source port never meets itself at A.
+# A serves TCP and UDP on 7000.
 prove_reach() {
-    local arch=$1 net=$2 address=$3 binary a b m aa pt pu id i sp r late bad="" mw reach_b_address
+    local arch=$1 net=$2 address=$3 public=${4:-$3} binary a b m aa pt pu id i sp r late bad="" mw reach_b_address
     binary=$(build_reach "$arch") || { failed "reach: not built: $(tr '\n' ' ' <"$run/reach-build.err" | cut -c1-300)"; return; }
     a=$(new_machine "$(new_disk reach-a "$arch")" reach-a --net "eth0=$net" --cpus 1 --memory 1G) || { failed "reach: no machine A"; return; }
     b=$(new_machine "$(new_disk reach-b "$arch")" reach-b --net "eth0=$net" --cpus 1 --memory 1G) || { failed "reach: no machine B"; return; }
@@ -1207,6 +1211,14 @@ prove_reach() {
     r=$(in_m "$a" "/reach udp 0 $address:$pu" 2>&1)
     [[ "$r" == "answered from=$address:$pu "* ]] && ok "reach: A reaches its own public port by UDP, answered from $address:$pu" ||
         failed "reach: A at its own public port by UDP: ${r:-nothing}"
+    if [ "$public" != "$address" ]; then
+        r=$(in_m "$a" "/reach tcp 0 $public:$pt" 2>&1)
+        [[ "$r" == "answered from=$public:$pt "* ]] && ok "reach: A reaches its own public port at the host's public address by TCP, answered from $public:$pt" ||
+            failed "reach: A at its own public port at the host's public address by TCP: ${r:-nothing}"
+        r=$(in_m "$a" "/reach udp 0 $public:$pu" 2>&1)
+        [[ "$r" == "answered from=$public:$pu "* ]] && ok "reach: A reaches its own public port at the host's public address by UDP, answered from $public:$pu" ||
+            failed "reach: A at its own public port at the host's public address by UDP: ${r:-nothing}"
+    fi
     r=$(in_m "$a" "/reach bulk $address:$pt 4194304" 2>&1)
     [[ "$r" == "same seconds="* ]] && ok "reach: 4 MiB each way through A's own public port, the same sums" &&
         figure own_port_4mib_seconds "${r#same seconds=}" || failed "reach: 4 MiB through A's own public port: ${r:-nothing}"
@@ -1336,7 +1348,7 @@ stage_single() {
         say "skipped: the network's checks (reach): the machine's own checks failed first, so they would say nothing"
         return
     fi
-    prove_reach "$arch" "$net" "$priv"
+    prove_reach "$arch" "$net" "$priv" "$pub"
 }
 
 stage_mixed() {
