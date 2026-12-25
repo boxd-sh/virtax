@@ -15,6 +15,7 @@ use super::forward::{self, Forwarding, Upstream};
 use super::hello::{self, Hello, NoHello};
 use super::machine::{self, Preface, Unanswered};
 use super::preface::Ends;
+use super::standing::{Holds, Standing};
 use super::wake::Wakes;
 use crate::addresses;
 use crate::state::{
@@ -194,7 +195,8 @@ async fn hosted(
                 .map_err(Unanswered::from)?;
             let mut machine = machine::dial(at, preface).await?;
             machine.write_all(&seen).await.map_err(Refused::Broken)?;
-            copy(&mut stream, &mut machine).await?;
+            let standing = Standing::new(learned, name, ends.caller.ip(), &host);
+            held(&mut stream, &mut machine, &standing, &host).await?;
         }
         Mode::Tls { certificate } => {
             let config = server_config(view.certificate(certificate), certificate, Inside::Bytes)?;
@@ -207,7 +209,8 @@ async fn hosted(
                 .into_stream(config)
                 .await
                 .map_err(Refused::Handshake)?;
-            copy(&mut tls, &mut machine).await?;
+            let standing = Standing::new(learned, name, ends.caller.ip(), &host);
+            held(&mut tls, &mut machine, &standing, &host).await?;
         }
         Mode::Http { certificate } => {
             let config = server_config(view.certificate(certificate), certificate, Inside::Http)?;
@@ -216,14 +219,12 @@ async fn hosted(
                 .into_stream(config)
                 .await
                 .map_err(Refused::Handshake)?;
+            let standing = Standing::new(learned.clone(), name.clone(), ends.caller.ip(), &host);
             forward::serve(
                 tls,
                 Forwarding::new(
                     learned,
-                    Upstream::Machine {
-                        host: Box::new(host.clone()),
-                        wakes,
-                    },
+                    Upstream::Machine { standing, wakes },
                     preface,
                     ends.caller.ip(),
                     name,
@@ -233,6 +234,27 @@ async fn hosted(
         }
     }
     Ok(())
+}
+
+/// Passes the bytes both ways while the host still sends its connections to
+/// the machine they go to.
+async fn held<A, B>(
+    outside: &mut A,
+    machine: &mut B,
+    standing: &Standing,
+    host: &Host,
+) -> Result<(), Refused>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    tokio::select! {
+        copied = copy(outside, machine) => copied,
+        lost = standing.lost(Holds::Target(host.to.clone())) => {
+            tracing::info!(host = %host.id, reason = %lost, "ending the connection");
+            Ok(())
+        }
+    }
 }
 
 async fn copy<A, B>(outside: &mut A, machine: &mut B) -> Result<(), Refused>

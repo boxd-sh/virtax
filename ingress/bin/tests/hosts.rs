@@ -29,6 +29,9 @@ use virtax_program::testing::{Running, loopback};
 #[path = "hosts/waking.rs"]
 mod waking;
 
+#[path = "hosts/changed.rs"]
+mod changed;
+
 const PATIENCE: Duration = Duration::from_secs(20);
 const PAUSE: Duration = Duration::from_millis(50);
 
@@ -247,7 +250,10 @@ async fn echo_upgraded(at: Ipv4Addr) -> u16 {
                     hyper::service::service_fn(|mut request: Request<Incoming>| async move {
                         let upgrade = hyper::upgrade::on(&mut request);
                         tokio::spawn(async move {
-                            let upgraded = TokioIo::new(upgrade.await.unwrap());
+                            let Ok(upgraded) = upgrade.await else {
+                                return;
+                            };
+                            let upgraded = TokioIo::new(upgraded);
                             let (mut read, mut write) = tokio::io::split(upgraded);
                             let _ = tokio::io::copy(&mut read, &mut write).await;
                         });
@@ -805,7 +811,10 @@ async fn console(at: Ipv4Addr) {
                         if request.headers().contains_key("upgrade") {
                             let upgrade = hyper::upgrade::on(&mut request);
                             tokio::spawn(async move {
-                                let upgraded = TokioIo::new(upgrade.await.unwrap());
+                                let Ok(upgraded) = upgrade.await else {
+                                    return;
+                                };
+                                let upgraded = TokioIo::new(upgraded);
                                 let (mut read, mut write) = tokio::io::split(upgraded);
                                 let _ = tokio::io::copy(&mut read, &mut write).await;
                             });
