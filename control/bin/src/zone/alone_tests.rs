@@ -1,0 +1,73 @@
+use tonic::Code;
+use virtax_cluster::proto::{DnsRecord, Zone, dns_record::By};
+use virtax_cluster::state::State;
+use virtax_control_api::zone::SetRequest;
+
+use super::*;
+
+fn record(name: &str, kind: RecordKind, by: By) -> DnsRecord {
+    DnsRecord {
+        name: name.to_owned(),
+        kind: kind as i32,
+        values: vec!["198.51.100.1".to_owned()],
+        ttl: 60,
+        by: by as i32,
+    }
+}
+
+fn state() -> State {
+    let mut state = State::from(virtax_cluster::proto::State::default());
+    let Ok(_) = state.put::<virtax_cluster::state::Zones>(Zone {
+        id: "z-1".to_owned(),
+        domain: "example.com".to_owned(),
+        records: vec![
+            record("app.example.com", RecordKind::A, By::Cluster),
+            record("mine.example.com", RecordKind::A, By::Caller),
+        ],
+        ..Default::default()
+    });
+    state
+}
+
+fn set(name: &str, kind: RecordKind) -> SetRequest {
+    SetRequest {
+        zone: "z-1".to_owned(),
+        name: name.to_owned(),
+        kind: kind as i32,
+        values: vec!["target.example".to_owned()],
+        ttl: 60,
+    }
+}
+
+/// A caller's alias is refused, before anything is proposed, on a name the
+/// cluster made a record of and at the zone's own name, both as the
+/// cluster's (MadeByCluster); elsewhere, and any other kind, is left to
+/// the cluster to apply.
+#[test]
+fn a_callers_alias_never_hides_what_the_cluster_answers() {
+    let state = state();
+    for name in [
+        "app.example.com",
+        "App.Example.Com.",
+        "example.com",
+        "EXAMPLE.com.",
+    ] {
+        let refused = alone(&state, &set(name, RecordKind::Cname)).expect_err(name);
+        assert_eq!(
+            refused.code(),
+            Code::FailedPrecondition,
+            "{name}: {refused:?}"
+        );
+        let made = crate::failure::detail_of::<MadeByCluster>(&refused).expect(name);
+        assert_eq!(made.kind, RecordKind::Cname as i32, "{name}");
+        assert_eq!(made.name, virtax_cluster::apply::dns_name(name), "{name}");
+    }
+    for (name, kind) in [
+        ("www.example.com", RecordKind::Cname),
+        ("*.example.com", RecordKind::Cname),
+        ("mine.example.com", RecordKind::Txt),
+        ("app.example.com", RecordKind::Txt),
+    ] {
+        assert!(alone(&state, &set(name, kind)).is_ok(), "{name} {kind:?}");
+    }
+}
