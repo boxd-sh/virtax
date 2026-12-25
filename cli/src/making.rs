@@ -150,7 +150,7 @@ pub struct Making {
         long,
         value_parser = words::egress_word,
         value_name = "NET=RULE",
-        help = "what one of its nets may send out, NET=all, NET=none or NET=RULE; give it once for each rule, in the order they are tried; a net it names nowhere lets everything out"
+        help = "what one of its nets may send out, NET=all, NET=none or NET=RULE; give it once for each rule, in the order they are tried; a net it names nowhere lets out everything, unless said; for a machine made from a point, what its net let out at the point"
     )]
     pub egress: Vec<(String, EgressWord)>,
     #[arg(

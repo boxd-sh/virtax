@@ -508,8 +508,12 @@ async fn a_net_whose_kept_egress_says_nothing_is_shown_as_letting_nothing_out() 
     }
     fake.state.put(kept);
     let machine = client.machines().get("mch_1").await.unwrap();
-    let egress: Vec<&Egress> = machine.shape.nets().map(|net| &net.egress).collect();
-    assert_eq!(egress, [&Egress::Nothing]);
+    let egress: Vec<Option<&Egress>> = machine
+        .shape
+        .nets()
+        .map(|net| net.egress.as_ref())
+        .collect();
+    assert_eq!(egress, [Some(&Egress::Nothing)]);
 }
 
 #[tokio::test]
@@ -552,4 +556,45 @@ async fn a_pin_or_an_unpin_before_the_cluster_agrees_to_its_rules_is_refused_typ
     );
     fake.fail("Point.Unpin", rules());
     refused(client.point("pnt_1").unpin().await.unwrap_err());
+}
+
+/// A net asked for without an egress sends none: the cluster takes it as
+/// everything, or, for a machine made from a point, as what the net of its name
+/// let out at the point. A cluster before that reads none as everything, as it
+/// read what the SDK sent before, so nothing changes against it. An egress
+/// given goes as given.
+#[tokio::test]
+async fn a_net_without_an_egress_sends_none_and_one_with_it_sends_it() {
+    let (fake, client) = Fake::start().await;
+    client
+        .machines()
+        .create_from_point("pnt_1", "dsk_copy")
+        .net(Net::new("main", "net_1"))
+        .net(Net::new("back", "net_2").egress(Egress::Nothing))
+        .await
+        .unwrap();
+    let [asked] = fake
+        .asked::<m::CreateRequest>("Machine.Create")
+        .try_into()
+        .unwrap();
+    let egress: Vec<(String, Option<model::Egress>)> = asked
+        .devices
+        .into_iter()
+        .filter_map(|device| match device.kind {
+            Some(model::device::Kind::Net(net)) => Some((net.name, net.egress)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        egress,
+        [
+            ("main".to_owned(), None),
+            (
+                "back".to_owned(),
+                Some(model::Egress {
+                    egress: Some(model::egress::Egress::Everything(false))
+                })
+            ),
+        ]
+    );
 }

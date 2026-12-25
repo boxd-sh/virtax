@@ -191,7 +191,7 @@ async fn an_egress_rule_read_back_is_never_narrowed_to_fewer_ports_or_widened_to
             virtax::Device::Block(_) => None,
         })
         .unwrap();
-    let virtax::Egress::Rules(rules) = rules else {
+    let Some(virtax::Egress::Rules(rules)) = rules else {
         panic!("{rules:?}")
     };
     assert_eq!(

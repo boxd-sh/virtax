@@ -617,8 +617,11 @@ pub struct Net {
     pub network: NetworkId,
     /// Its address; one is picked when a net is asked for without.
     pub address: Option<String>,
-    /// What the machine may send to the outside through it.
-    pub egress: Egress,
+    /// What the machine may send to the outside through it. A net asked for
+    /// without one says none, and lets out everything, or, for a machine made
+    /// from a point, what the net of its name let out at the point; a net the
+    /// cluster tells of always says its own.
+    pub egress: Option<Egress>,
     /// The names it is found by on its network.
     pub names: Vec<String>,
 }
@@ -631,7 +634,7 @@ impl Net {
             name: name.into(),
             network: network.into(),
             address: None,
-            egress: Egress::Everything,
+            egress: None,
             names: Vec::new(),
         }
     }
@@ -646,7 +649,7 @@ impl Net {
     /// Sending to the outside only as this says.
     #[must_use]
     pub fn egress(mut self, egress: Egress) -> Self {
-        self.egress = egress;
+        self.egress = Some(egress);
         self
     }
 
@@ -691,7 +694,7 @@ impl Device {
                 name: net.name,
                 network: net.network.into(),
                 address: net.address,
-                egress: Egress::from_wire(net.egress)?,
+                egress: Some(Egress::from_wire(net.egress)?),
                 names: net.names,
             }),
         }))
@@ -709,7 +712,7 @@ impl Device {
                     name: net.name,
                     network: net.network.into(),
                     address: net.address,
-                    egress: Some(net.egress.wire()),
+                    egress: net.egress.map(Egress::wire),
                     names: net.names,
                     scope: None,
                 }),
