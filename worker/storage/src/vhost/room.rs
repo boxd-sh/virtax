@@ -132,7 +132,10 @@ struct Holding {
     held: VecDeque<Box<dyn Waiting>>,
     going: usize,
     forced: bool,
-    /// Since when the oldest write still held has waited.
+    /// Since when the disk's writes have waited: stamped when the held
+    /// writes stop being none, cleared when they are none again. While they
+    /// never are, it keeps its first stamp, though the write held then may
+    /// have gone on since.
     since: Option<Instant>,
     /// The session ended: the machine's memory is no longer mapped, so
     /// nothing held or held from now on is carried out.
@@ -353,7 +356,7 @@ impl Watcher {
         }
     }
 
-    /// The disks whose oldest held write has waited at least `long` for room
+    /// The disks whose writes have waited at least `long` for room
     /// on the worker's own disk; none when no disk has.
     pub fn short_here(&self, long: Duration) -> Option<ShortHere> {
         let gates: Vec<Arc<Gate>> = locked(&self.gates)
