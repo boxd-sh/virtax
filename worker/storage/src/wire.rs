@@ -410,11 +410,22 @@ pub fn told(told: &Told) -> crate::Told {
                 layers: layers.iter().map(any_layer_out).collect(),
                 holds_until_resumed: true,
             }),
-            Told::Waiting(volumes) => crate::told::Told::Waiting(crate::TellWaiting {
-                volumes: volumes
+            Told::Waiting {
+                pool,
+                disk,
+                free,
+                reserve,
+            } => crate::told::Told::Waiting(crate::TellWaiting {
+                volumes: pool
                     .iter()
                     .map(|volume| volume.as_str().to_owned())
                     .collect(),
+                disk: disk
+                    .iter()
+                    .map(|volume| volume.as_str().to_owned())
+                    .collect(),
+                free: *free,
+                reserve: *reserve,
             }),
             Told::Pinned { of, whole, lacks } => crate::told::Told::Pinned(crate::TellPinned {
                 of: Some(any_layer_out(of)),

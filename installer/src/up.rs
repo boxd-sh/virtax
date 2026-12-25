@@ -3048,6 +3048,8 @@ pub(crate) fn worker_probe_script(version: &str, files: &RenderedWorker) -> Stri
     script.push_str("mountpoint -q /sys/fs/bpf || echo 'start:/sys/fs/bpf not mounted'\n");
     script.push_str("check_service virtax-storage.service /usr/local/bin/virtax-worker\n");
     script.push_str("check_service virtax-worker.service /usr/local/bin/virtax-worker\n");
+    // A worker that writes the table for the boot is of a release with the unit that loads it.
+    script.push_str("[ ! -e /var/lib/virtax/worker/unanswered.nft ] || systemctl is-enabled --quiet virtax-unanswered.service 2>/dev/null || echo 'start:virtax-unanswered.service not enabled'\n");
     script.push_str(&endpoint_probe(files));
     script
 }
