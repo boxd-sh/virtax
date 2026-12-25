@@ -19,6 +19,7 @@ fn point(of: &str, kept_in_pool: bool) -> Point {
         kept_in_pool,
         segments: Vec::new(),
         disks: Vec::new(),
+        blocks: Vec::new(),
         ready: false,
         failed: false,
     }

@@ -14,7 +14,8 @@ use super::super::extents::ExtentMap;
 use super::super::format::{BLOCK_U64, tag};
 use super::super::layer::referenced;
 use super::super::layer::{
-    Layer, Log, LogBytes, NewestCheckpoint, Phase, ReleasedLog, Replay, Stopped, newest_checkpoint,
+    Layer, Log, LogBytes, NewestCheckpoint, Phase, ReleasedLog, Replay, Stopped,
+    checkpoints_unread, newest_checkpoint,
 };
 use super::super::place::PoolPlace;
 
@@ -791,7 +792,8 @@ impl Engine {
             });
         }
         let layer_tag = tag(live.as_str());
-        let newest = newest_checkpoint(None, &found.checkpoint, self.shared.segment, layer_tag);
+        let newest = newest_checkpoint(None, &found.checkpoint, self.shared.segment, layer_tag)
+            .map_err(|failure| checkpoints_unread(live, failure))?;
         let replay = Replay::starting(layer_tag, self.shared.segment, newest.as_ref());
         // Known: the places read as the layer's. One read before its header
         // was written, or still holding another life's, is read again at the

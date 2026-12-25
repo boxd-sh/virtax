@@ -18,6 +18,9 @@ pub struct Connection {
     gateway: GatewayId,
     learned: Learned,
     backend: Backend,
+    /// The client's address, as the connection came from it: asked of the
+    /// gateway's `from` for as long as the session lasts.
+    peer: std::net::IpAddr,
     signed: Option<Signed>,
     forwards: HashMap<(String, u32), CancellationToken>,
     socket_forwards: HashMap<String, CancellationToken>,
@@ -36,6 +39,8 @@ fn is_root(user: &str) -> bool {
 
 #[derive(Debug, Clone)]
 pub struct Signed {
+    /// The client's address.
+    pub peer: std::net::IpAddr,
     pub user: String,
     pub key: SshKeyId,
     pub machine: MachineId,
@@ -57,6 +62,8 @@ pub enum Ended {
     GatewayGone,
     PointsElsewhere,
     KeyTaken,
+    AddressNotAllowed,
+    UserNotAllowed(String),
     MachineGone(MachineId),
     Machine(MachineId, Resting),
     NodeStopping,
@@ -68,6 +75,10 @@ impl fmt::Display for Ended {
             Self::GatewayGone => f.write_str("the gateway is gone"),
             Self::PointsElsewhere => f.write_str("the gateway points elsewhere now"),
             Self::KeyTaken => f.write_str("the key is no longer one of the gateway's keys"),
+            Self::AddressNotAllowed => {
+                f.write_str("the gateway no longer allows the client's address")
+            }
+            Self::UserNotAllowed(user) => write!(f, "the key may no longer sign in as {user}"),
             Self::MachineGone(machine) => write!(f, "the machine {machine} is gone"),
             Self::Machine(machine, Resting::Stopped) => {
                 write!(f, "the machine {machine} is stopped")
@@ -82,11 +93,17 @@ impl fmt::Display for Ended {
 }
 
 impl Connection {
-    pub fn new(gateway: GatewayId, learned: Learned, backend: Backend) -> Self {
+    pub fn new(
+        gateway: GatewayId,
+        peer: std::net::IpAddr,
+        learned: Learned,
+        backend: Backend,
+    ) -> Self {
         Self {
             gateway,
             learned,
             backend,
+            peer,
             signed: None,
             forwards: HashMap::new(),
             socket_forwards: HashMap::new(),
@@ -143,8 +160,20 @@ pub fn standing(view: &View, gateway: &GatewayId, signed: &Signed) -> Result<(),
     if gateway.to.as_ref() != Some(&signed.machine) {
         return Err(Ended::PointsElsewhere);
     }
-    if !gateway.keys.iter().any(|key| key.id == signed.key) {
-        return Err(Ended::KeyTaken);
+    if !crate::addresses::allowed(gateway.from.as_deref(), signed.peer) {
+        return Err(Ended::AddressNotAllowed);
+    }
+    let key = gateway
+        .keys
+        .iter()
+        .find(|key| key.id == signed.key)
+        .ok_or(Ended::KeyTaken)?;
+    if !key
+        .users
+        .as_ref()
+        .is_none_or(|users| users.iter().any(|allowed| allowed == &signed.user))
+    {
+        return Err(Ended::UserNotAllowed(signed.user.clone()));
     }
     let machine = view
         .machine(&signed.machine)
@@ -291,6 +320,7 @@ impl russh::server::Handler for Connection {
         };
         tracing::info!(gateway = %self.gateway, user, %key, "signed in");
         self.signed = Some(Signed {
+            peer: self.peer,
             user: user.to_owned(),
             key,
             init: self.backend.init(&machine),
