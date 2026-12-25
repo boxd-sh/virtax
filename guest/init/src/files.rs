@@ -14,9 +14,9 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::codegen::BoxStream;
 use tonic::{Request, Response, Status, Streaming};
 use virtax_init_proto::files::{
-    Entry, ListRequest, MkdirRequest, OpenRequest, Opened, PieceRead, Read, ReadRequest,
-    RealpathAnswer, RealpathRequest, RemoveAnswer, RemoveRequest, RenameRequest, StatRequest,
-    WriteRequest, open_request, opened,
+    BrowseRequest, Browsed, Entry, ListRequest, MkdirRequest, OpenRequest, Opened, PieceRead, Read,
+    ReadRequest, RealpathAnswer, RealpathRequest, RemoveAnswer, RemoveRequest, RenameRequest,
+    StatRequest, WriteRequest, browse_request, open_request, opened,
 };
 
 use failure::Failure;
@@ -283,6 +283,87 @@ impl virtax_init_proto::files::files_server::Files for Files {
             }
         });
         Ok(Response::new(Box::pin(ReceiverStream::new(answered))))
+    }
+
+    async fn browse(
+        &self,
+        request: Request<Streaming<BrowseRequest>>,
+    ) -> Result<Response<BoxStream<Browsed>>, Status> {
+        let mut asked = request.into_inner();
+        let Some(BrowseRequest {
+            request: Some(browse_request::Request::Start(start)),
+        }) = asked.message().await?
+        else {
+            return Err(Status::invalid_argument(
+                "a browse begins with the path of the directory it lists",
+            ));
+        };
+        let given = Given::parse(start.path)?;
+        let holding = Holding::take(&self.held).ok_or_else(|| {
+            Status::resource_exhausted("too many files are held open in the machine")
+        })?;
+        // The directory is read on a thread of the user's own, a page each
+        // time one is asked, and held between: counted, and let go when the
+        // caller ends what it asks, no one reads the answers any more, or no
+        // page is asked for so long.
+        let (ask, asks) = mpsc::channel(1);
+        let (answers, mut answered) = mpsc::channel(2);
+        let browsing = answers.clone();
+        let done = as_user(self.place()?, start.user, move |place| {
+            let mut asks = asks;
+            if let Err(refused) = ops::browse(place, &given, &mut asks, &browsing) {
+                let _ = browsing.blocking_send(Err(refused.into()));
+            }
+            Ok(())
+        });
+        let first = answered
+            .recv()
+            .await
+            .ok_or_else(|| Status::internal("the directory's browse ended before it began"))??;
+        let (fail, failed) = tokio::sync::oneshot::channel();
+        let relaying = async move {
+            loop {
+                let next = tokio::select! {
+                    next = asked.message() => next,
+                    () = answers.closed() => return,
+                    () = tokio::time::sleep(IDLE) => {
+                        tracing::debug!("a directory whose caller asked nothing for so long is let go");
+                        let _ = fail.send(Status::aborted(
+                            "the listing was let go: nothing was taken from it for so long",
+                        ));
+                        return;
+                    }
+                };
+                let most = match next {
+                    Ok(Some(BrowseRequest {
+                        request: Some(browse_request::Request::Page(page)),
+                    })) => page.most,
+                    Ok(Some(_)) => {
+                        let _ = fail.send(Status::invalid_argument(
+                            "after its start, a browse asks for pages only",
+                        ));
+                        return;
+                    }
+                    Ok(None) | Err(_) => return,
+                };
+                if ask.send(most).await.is_err() {
+                    return;
+                }
+            }
+        };
+        tokio::spawn(async move {
+            let _holding = holding;
+            relaying.await;
+            // The thread ends once nothing more is asked of it.
+            let _ = done.await;
+        });
+        let rest = EndedOrFailed {
+            answered: ReceiverStream::new(answered),
+            failed: Some(failed),
+        };
+        Ok(Response::new(Box::pin(
+            tokio_stream::once(Ok(first)).chain(rest),
+        )))
     }
 
     async fn read(

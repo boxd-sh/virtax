@@ -16,8 +16,9 @@ use tonic::transport::{Channel, Server};
 use virtax_guest_program::failure_detail;
 use virtax_init_proto::files::files_client::FilesClient;
 use virtax_init_proto::files::{
-    self as proto, Chunk, Entry, EntryType, ListRequest, MkdirRequest, ReadRequest,
-    RealpathRequest, RemoveRequest, RenameRequest, StatRequest, WriteRequest, read,
+    self as proto, BrowseRequest, BrowseStart, Chunk, Entry, EntryType, ListRequest, MkdirRequest,
+    PageAsk, ReadRequest, RealpathRequest, RemoveRequest, RenameRequest, StatRequest, WriteRequest,
+    read,
 };
 
 use super::passwd::from_tables;
@@ -1714,6 +1715,145 @@ async fn a_listing_is_held_as_an_opened_file_is_and_let_go_when_no_one_takes_fro
     let failed = ended.expect("a listing let go fails, never ends as if whole");
     assert_eq!(failed.code(), Code::Aborted, "{failed:?}");
     assert!(taken < NAMES, "{taken}");
+}
+
+fn browsing(path: &[u8], user: Option<String>) -> BrowseRequest {
+    BrowseRequest {
+        request: Some(proto::browse_request::Request::Start(BrowseStart {
+            path: path.to_vec(),
+            user,
+        })),
+    }
+}
+
+fn page_of(most: u32) -> BrowseRequest {
+    BrowseRequest {
+        request: Some(proto::browse_request::Request::Page(PageAsk { most })),
+    }
+}
+
+/// The entries of the page `answers` gives next; None when it says no page.
+async fn next_page(
+    answers: &mut tonic::Streaming<proto::Browsed>,
+) -> Result<Option<Vec<Entry>>, tonic::Status> {
+    match answers.message().await? {
+        Some(proto::Browsed {
+            browsed: Some(proto::browsed::Browsed::Page(page)),
+        }) => Ok(Some(page.entries)),
+        Some(other) => panic!("not a page: {other:?}"),
+        None => Ok(None),
+    }
+}
+
+/// A directory browsed gives its entry, then a page of at most what is asked
+/// (and at most a hundred) each time one is asked, every name once, and an
+/// empty page once all are given; nothing comes that was not asked.
+#[tokio::test]
+async fn a_directory_browsed_gives_a_page_each_time_one_is_asked() {
+    const NAMES: usize = 250;
+    let machine = Machine::start().await;
+    let at = machine.at("/home/me/many");
+    fs::create_dir(&at).unwrap();
+    for n in 0..NAMES {
+        fs::write(at.join(format!("f{n}")), b"").unwrap();
+    }
+    let (ask, asked) = mpsc::channel(2);
+    ask.send(browsing(b"many", machine.user.clone()))
+        .await
+        .unwrap();
+    let mut answers = machine
+        .client
+        .clone()
+        .browse(ReceiverStream::new(asked))
+        .await
+        .unwrap()
+        .into_inner();
+    let first = answers.message().await.unwrap().unwrap();
+    assert!(
+        matches!(&first.browsed, Some(proto::browsed::Browsed::Directory(entry)) if entry.name == b"many"),
+        "{first:?}"
+    );
+    let mut names = std::collections::BTreeSet::new();
+    let mut sizes = Vec::new();
+    loop {
+        ask.send(page_of(1000)).await.unwrap();
+        let page = next_page(&mut answers).await.unwrap().expect("a page");
+        if page.is_empty() {
+            break;
+        }
+        sizes.push(page.len());
+        for entry in page {
+            assert!(names.insert(entry.name), "told twice");
+        }
+    }
+    assert_eq!(names.len(), NAMES);
+    assert_eq!(sizes, [100, 100, 50], "at most a hundred a page");
+    ask.send(page_of(3)).await.unwrap();
+    assert_eq!(
+        next_page(&mut answers).await.unwrap(),
+        Some(Vec::new()),
+        "and empty after"
+    );
+    drop(ask);
+    assert_eq!(next_page(&mut answers).await.unwrap(), None);
+}
+
+/// A directory browsed is held as an opened file is: counted with them, so
+/// that one more browse, or one more Open, is refused RESOURCE_EXHAUSTED
+/// past the most; one whose caller asks nothing for so long is let go, and
+/// a page asked after fails, never reads as its end.
+#[tokio::test]
+async fn a_directory_browsed_is_held_as_an_opened_file_is_and_let_go_when_idle() {
+    let machine = Machine::start().await;
+    let at = machine.at("/home/me/many");
+    fs::create_dir(&at).unwrap();
+    fs::write(at.join("a"), b"").unwrap();
+    fs::write(machine.at("/home/me/f"), b"contents").unwrap();
+    let open_one = || async {
+        let (ask, asked) = mpsc::channel(2);
+        ask.send(browsing(b"many", machine.user.clone()))
+            .await
+            .unwrap();
+        let answers = machine
+            .client
+            .clone()
+            .browse(ReceiverStream::new(asked))
+            .await;
+        (ask, answers)
+    };
+    let mut browses = Vec::new();
+    for _ in 0..super::MOST_HELD {
+        let (ask, answers) = open_one().await;
+        let mut answers = answers.unwrap().into_inner();
+        answers.message().await.unwrap().expect("its entry");
+        browses.push((ask, answers));
+    }
+    let (_, refused) = open_one().await;
+    let refused = refused.map(|_| ()).expect_err("one browse more is refused");
+    assert_eq!(refused.code(), Code::ResourceExhausted, "{refused:?}");
+    let refused = machine
+        .client
+        .clone()
+        .open(tokio_stream::iter([opening(b"f")]).chain(tokio_stream::pending()))
+        .await
+        .map(|_| ())
+        .expect_err("and so is an Open");
+    assert_eq!(refused.code(), Code::ResourceExhausted, "{refused:?}");
+    drop(browses.pop());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (_still, again) = open_one().await;
+    again.expect("one let go, another browsed");
+
+    tokio::time::sleep(super::IDLE + Duration::from_millis(300)).await;
+    assert!(
+        !held(&at),
+        "its directory closed after nothing was asked for so long"
+    );
+    let (ask, mut answers) = browses.pop().unwrap();
+    let _ = ask.send(page_of(10)).await;
+    let after = next_page(&mut answers).await;
+    let failed = after.expect_err("a page asked of a directory let go fails, never as its end");
+    assert_eq!(failed.code(), Code::Aborted, "{failed:?}");
 }
 
 /// Measurement only: fs write and read through init at 1 MiB and 1 GiB, and
