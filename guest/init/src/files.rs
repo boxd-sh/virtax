@@ -14,7 +14,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::codegen::BoxStream;
 use tonic::{Request, Response, Status, Streaming};
 use virtax_init_proto::files::{
-    Chunk, Entry, ListRequest, MkdirRequest, OpenRequest, Opened, Read, ReadRequest,
+    Entry, ListRequest, MkdirRequest, OpenRequest, Opened, PieceRead, Read, ReadRequest,
     RealpathAnswer, RealpathRequest, RemoveAnswer, RemoveRequest, RenameRequest, StatRequest,
     WriteRequest, open_request, opened,
 };
@@ -198,13 +198,13 @@ impl virtax_init_proto::files::files_server::Files for Files {
                     Ok(None) | Err(_) => return,
                 };
                 let held = std::sync::Arc::clone(&file);
+                let offset = piece.offset;
                 let length = usize::try_from(piece.length.min(MOST_PIECE)).unwrap_or(0);
                 let read =
-                    tokio::task::spawn_blocking(move || ops::piece_of(&held, piece.offset, length))
-                        .await;
+                    tokio::task::spawn_blocking(move || ops::piece_of(&held, offset, length)).await;
                 let answer = match read {
                     Ok(Ok(bytes)) => Ok(Opened {
-                        opened: Some(opened::Opened::Chunk(Chunk { bytes })),
+                        opened: Some(opened::Opened::Piece(PieceRead { offset, bytes })),
                     }),
                     Ok(Err(error)) => Err(Status::internal(format!(
                         "the opened file cannot be read: {error}"

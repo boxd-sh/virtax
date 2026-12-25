@@ -1325,7 +1325,7 @@ async fn chunk(answers: &mut tonic::Streaming<proto::Opened>) -> Vec<u8> {
         .unwrap()
         .and_then(|opened| opened.opened)
     {
-        Some(proto::opened::Opened::Chunk(chunk)) => chunk.bytes,
+        Some(proto::opened::Opened::Piece(piece)) => piece.bytes,
         other => panic!("a piece, not {other:?}"),
     }
 }

@@ -346,6 +346,24 @@ async fn reaches_init_through_the_worker_the_machine_is_on() {
     drop(file);
     drop(sftp);
 
+    // A piece answered for another offset than the one asked fails the read:
+    // it is never handed to the client as the piece it asked for.
+    std::fs::write(root.join(worker::OTHER_OFFSET), b"").unwrap();
+    let channel = handle.channel_open_session().await.unwrap();
+    channel.request_subsystem(true, "sftp").await.unwrap();
+    let sftp = russh_sftp::client::SftpSession::new(channel.into_stream())
+        .await
+        .unwrap();
+    let mut file = sftp.open("/inside.txt").await.unwrap();
+    let mut read = Vec::new();
+    assert!(
+        file.read_to_end(&mut read).await.is_err(),
+        "a piece of another offset is a failure: {read:?}"
+    );
+    drop(file);
+    drop(sftp);
+    std::fs::remove_file(root.join(worker::OTHER_OFFSET)).unwrap();
+
     // Under an init from before `Open`, a session reads its files at their
     // path, as before: they are read all the same.
     std::fs::write(root.join(worker::BEFORE_OPEN), b"").unwrap();

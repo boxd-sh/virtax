@@ -929,7 +929,16 @@ impl Opened {
             .map_err(|error| FileFailed::Unreachable(error.to_string()))?
             .opened
         {
-            Some(wire_files::opened::Opened::Chunk(chunk)) => Ok(Bytes::from(chunk.bytes)),
+            // Asked and answered are paired by their order: an answer for
+            // another offset than the one asked is a failure, never handed
+            // to this read as if it were its piece.
+            Some(wire_files::opened::Opened::Piece(read)) if read.offset == offset => {
+                Ok(Bytes::from(read.bytes))
+            }
+            Some(wire_files::opened::Opened::Piece(read)) => Err(FileFailed::Unreachable(format!(
+                "init answered the piece at {} of the opened file when the one at {offset} was asked",
+                read.offset
+            ))),
             _ => Err(FileFailed::Unreachable(
                 "init answered a piece of the opened file with something else".to_owned(),
             )),

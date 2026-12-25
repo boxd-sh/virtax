@@ -35,6 +35,10 @@ pub const BEFORE_OPEN: &str = ".before-open";
 /// may: Open answers RESOURCE_EXHAUSTED.
 pub const ALL_HELD: &str = ".all-held";
 
+/// A file in the fake init's root that makes it answer each piece of an
+/// opened file as if it were the piece after: its offset is not the one asked.
+pub const OTHER_OFFSET: &str = ".other-offset";
+
 pub async fn start(address: IpAddr, root: PathBuf) -> SocketAddr {
     let before_open = root.join(BEFORE_OPEN);
     let init = Backend::fake(root).init(&MachineId::from("m1"));
@@ -476,6 +480,7 @@ impl wire_files::files_server::Files for FakeFiles {
                 ))),
             }))
             .await;
+        let other_offset = self.1.with_file_name(OTHER_OFFSET);
         tokio::spawn(async move {
             while let Ok(Some(wire_files::OpenRequest {
                 request: Some(wire_files::open_request::Request::Piece(piece)),
@@ -486,7 +491,8 @@ impl wire_files::files_server::Files for FakeFiles {
                     .piece(piece.offset, length)
                     .await
                     .map(|bytes| wire_files::Opened {
-                        opened: Some(wire_files::opened::Opened::Chunk(wire_files::Chunk {
+                        opened: Some(wire_files::opened::Opened::Piece(wire_files::PieceRead {
+                            offset: piece.offset + u64::from(other_offset.exists()),
                             bytes: bytes.to_vec(),
                         })),
                     })

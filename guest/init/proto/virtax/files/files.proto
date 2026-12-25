@@ -201,9 +201,16 @@ message OpenRequest {
   }
 }
 
+// The bytes of a piece of an opened file, with the offset it was asked at:
+// an answer is the piece asked, never the one before it.
+message PieceRead {
+  uint64 offset = 1;
+  bytes bytes = 2;
+}
+
 message Opened {
   oneof opened {
     Entry entry = 1;
-    Chunk chunk = 2;
+    PieceRead piece = 2;
   }
 }

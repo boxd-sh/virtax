@@ -16,7 +16,9 @@ const MOST_BUFFERED: u64 = 1 << 30;
 const MOST_READ: u32 = 256 * 1024;
 /// The most files a session holds open to be read at once: one more is
 /// refused as a server whose process has run out of open files refuses it.
-const MOST_HELD: usize = 64;
+/// The same as the most init holds for every session together, which is what
+/// keeps init (PID 1) in descriptors: one session may use all of it.
+const MOST_HELD: usize = 256;
 const LISTED_AT_ONCE: usize = 100;
 const SENT_AT_ONCE: usize = 1 << 20;
 const NEW_FILE_MODE: u32 = 0o644;
