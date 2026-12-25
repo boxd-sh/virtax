@@ -207,7 +207,12 @@ async fn listen(
         tokio::spawn(server::connection(
             Arc::clone(&config),
             socket,
-            server::Connection::new(answered.gateway.clone(), learned.clone(), backend.clone()),
+            server::Connection::new(
+                answered.gateway.clone(),
+                peer.ip(),
+                learned.clone(),
+                backend.clone(),
+            ),
             stop.clone(),
         ));
     }

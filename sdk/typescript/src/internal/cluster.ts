@@ -8,7 +8,7 @@ import { VirtaxError } from "../errors.js";
 import { architectureOut, describing, interruptControllerOut, described, matching, present, ref, time, timestamp, word } from "./convert.js";
 import { inward, outward } from "./ids.js";
 import { jsonOut, phaseOut, secretRefOut, type Machines$ } from "./machines.js";
-import type { Wire } from "./wire.js";
+import { untilCut, type Wire } from "./wire.js";
 
 type W = Record<string, any>;
 
@@ -127,7 +127,7 @@ export class Nodes$ implements Nodes {
       try {
         const now = await this.get(node);
         if (now.membership === "drained") return now;
-        for await (const event of events) {
+        for await (const event of untilCut(events, options.signal)) {
           const out = eventOut(event);
           if (out?.what === "node-membership" && out.node === node && out.to === "drained") break;
         }

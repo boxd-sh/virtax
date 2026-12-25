@@ -33,6 +33,8 @@ mod traced;
 
 #[cfg(test)]
 mod build_id_tests;
+#[cfg(test)]
+mod restore_cut_tests;
 
 use std::collections::BTreeMap;
 use std::path::Path;

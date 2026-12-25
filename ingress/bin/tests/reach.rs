@@ -11,7 +11,7 @@ use russh::client::{self, Handle};
 use russh::keys::ssh_key::LineEnding;
 use russh::keys::ssh_key::private::{Ed25519Keypair, KeypairData};
 use russh::keys::{PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use virtax_program::testing::{Running, loopback};
 
@@ -300,7 +300,85 @@ async fn reaches_init_through_the_worker_the_machine_is_on() {
         .collect();
     assert_eq!(listed, ["hello.txt"]);
     assert!(sftp.metadata("/nothing-here").await.is_err());
+    // A file fetched is the one opened, through the worker as well: a file
+    // renamed over its path between two pieces changes nothing of it.
+    std::fs::write(root.join("state"), vec![b'A'; 3 << 20]).unwrap();
+    let mut file = sftp.open("/state").await.unwrap();
+    let mut piece = vec![0u8; 1 << 15];
+    file.read_exact(&mut piece).await.unwrap();
+    std::fs::write(root.join("state.new"), vec![b'B'; 1 << 20]).unwrap();
+    std::fs::rename(root.join("state.new"), root.join("state")).unwrap();
+    file.seek(std::io::SeekFrom::Start(2 << 20)).await.unwrap();
+    file.read_exact(&mut piece).await.unwrap();
+    assert!(
+        piece.iter().all(|byte| *byte == b'A'),
+        "the piece after the rename is of the file opened"
+    );
+    drop(file);
     drop(sftp);
+
+    // An init that holds as many files as it may refuses one more, and the
+    // client is told so: the file is never read at its path instead, and the
+    // session opens files again once init can hold them.
+    std::fs::write(root.join(worker::ALL_HELD), b"").unwrap();
+    let channel = handle.channel_open_session().await.unwrap();
+    channel.request_subsystem(true, "sftp").await.unwrap();
+    let sftp = russh_sftp::client::SftpSession::new(channel.into_stream())
+        .await
+        .unwrap();
+    let all_held = sftp.open("/inside.txt").await.err().expect("refused");
+    assert!(
+        all_held.to_string().contains("Too many open files"),
+        "{all_held}"
+    );
+    std::fs::remove_file(root.join(worker::ALL_HELD)).unwrap();
+    std::fs::write(root.join("state"), vec![b'A'; 3 << 20]).unwrap();
+    let mut file = sftp.open("/state").await.unwrap();
+    file.read_exact(&mut piece).await.unwrap();
+    std::fs::write(root.join("state.new"), vec![b'B'; 1 << 20]).unwrap();
+    std::fs::rename(root.join("state.new"), root.join("state")).unwrap();
+    file.seek(std::io::SeekFrom::Start(2 << 20)).await.unwrap();
+    file.read_exact(&mut piece).await.unwrap();
+    assert!(
+        piece.iter().all(|byte| *byte == b'A'),
+        "held, not read at its path"
+    );
+    drop(file);
+    drop(sftp);
+
+    // A piece answered for another offset than the one asked fails the read:
+    // it is never handed to the client as the piece it asked for.
+    std::fs::write(root.join(worker::OTHER_OFFSET), b"").unwrap();
+    let channel = handle.channel_open_session().await.unwrap();
+    channel.request_subsystem(true, "sftp").await.unwrap();
+    let sftp = russh_sftp::client::SftpSession::new(channel.into_stream())
+        .await
+        .unwrap();
+    let mut file = sftp.open("/inside.txt").await.unwrap();
+    let mut read = Vec::new();
+    assert!(
+        file.read_to_end(&mut read).await.is_err(),
+        "a piece of another offset is a failure: {read:?}"
+    );
+    drop(file);
+    drop(sftp);
+    std::fs::remove_file(root.join(worker::OTHER_OFFSET)).unwrap();
+
+    // Under an init from before `Open`, a session reads its files at their
+    // path, as before: they are read all the same.
+    std::fs::write(root.join(worker::BEFORE_OPEN), b"").unwrap();
+    let channel = handle.channel_open_session().await.unwrap();
+    channel.request_subsystem(true, "sftp").await.unwrap();
+    let sftp = russh_sftp::client::SftpSession::new(channel.into_stream())
+        .await
+        .unwrap();
+    let mut file = sftp.open("/inside.txt").await.unwrap();
+    let mut read = Vec::new();
+    file.read_to_end(&mut read).await.unwrap();
+    assert_eq!(read, b"made inside");
+    drop(file);
+    drop(sftp);
+    std::fs::remove_file(root.join(worker::BEFORE_OPEN)).unwrap();
 
     let inside = TcpListener::bind(SocketAddr::new(on_worker, 0))
         .await
@@ -326,6 +404,49 @@ async fn reaches_init_through_the_worker_the_machine_is_on() {
     let mut answer = [0; 4];
     stream.read_exact(&mut answer).await.unwrap();
     assert_eq!(&answer, b"pong");
+
+    // A connection inside that breaks while it is forwarded is cut on the SSH
+    // side too: what came arrives, then the channel closes with no EOF,
+    // never the end that a whole one has.
+    let breaking = TcpListener::bind(SocketAddr::new(on_worker, 0))
+        .await
+        .unwrap();
+    let breaks = breaking.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut socket, _) = breaking.accept().await.unwrap();
+        socket.write_all(b"part").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        socket.set_zero_linger().unwrap();
+        drop(socket);
+    });
+    let mut broken = handle
+        .channel_open_direct_tcpip(
+            breaks.ip().to_string(),
+            u32::from(breaks.port()),
+            "127.0.0.1",
+            1,
+        )
+        .await
+        .unwrap();
+    let mut came = Vec::new();
+    let mut eof = false;
+    let closed = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match broken.wait().await {
+                Some(russh::ChannelMsg::Data { data }) => came.extend_from_slice(&data),
+                Some(russh::ChannelMsg::Eof) => eof = true,
+                Some(russh::ChannelMsg::Close) | None => return,
+                Some(_) => {}
+            }
+        }
+    })
+    .await;
+    assert!(closed.is_ok(), "the broken connection's channel is closed");
+    assert_eq!(came, b"part");
+    assert!(
+        !eof,
+        "a connection that broke inside is closed without an EOF"
+    );
 
     let closed = std::net::TcpListener::bind(SocketAddr::new(on_worker, 0))
         .unwrap()

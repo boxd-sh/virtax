@@ -33,16 +33,18 @@ impl Api {
         }
     }
 
-    /// A stream that ends the moment this node is told to stop, so that a
-    /// follower does not hold the node's stop for its grace period; it asks
-    /// again, with `after` for events.
-    pub fn ending<S>(&self, stream: S) -> Ending<S>
+    /// A stream that fails (unavailable) the moment this node is told to
+    /// stop, so that no caller holds the node's stop for its grace period and
+    /// none takes what was cut for the whole: a follower asks again, of
+    /// another node, with `after` for events.
+    pub fn ending<S, T>(&self, stream: S) -> Ending<S>
     where
-        S: tokio_stream::Stream + Send + 'static,
+        S: tokio_stream::Stream<Item = Result<T, Status>> + Send + 'static,
     {
         Ending {
             stream: Box::pin(stream),
-            stop: Box::pin(self.stop.clone().cancelled_owned()),
+            stop: Some(Box::pin(self.stop.clone().cancelled_owned())),
+            over: false,
         }
     }
 
@@ -205,23 +207,60 @@ pub mod lagging;
 #[cfg(test)]
 mod lagging_tests;
 
-/// A stream that ends once its node is told to stop; see [`Api::ending`].
+/// A stream that fails once its node is told to stop; see [`Api::ending`].
 pub struct Ending<S> {
     stream: std::pin::Pin<Box<S>>,
-    stop: std::pin::Pin<Box<tokio_util::sync::WaitForCancellationFutureOwned>>,
+    /// The node's stop, until it has come; then what the stream has ready is
+    /// still given, and it fails once it has nothing ready.
+    stop: Option<std::pin::Pin<Box<tokio_util::sync::WaitForCancellationFutureOwned>>>,
+    /// The stream has ended, whole or failed: nothing more.
+    over: bool,
 }
 
-impl<S: tokio_stream::Stream> tokio_stream::Stream for Ending<S> {
-    type Item = S::Item;
+/// What a stream a stopping node still answers fails with: unavailable, with
+/// no detail of its own, as a connection that broke, so that its caller
+/// asks again.
+pub fn stopping() -> Status {
+    Status::unavailable(
+        "the control node that answered is stopping: this was cut short, not ended; ask again",
+    )
+}
+
+impl<S, T> tokio_stream::Stream for Ending<S>
+where
+    S: tokio_stream::Stream<Item = Result<T, Status>>,
+{
+    type Item = Result<T, Status>;
 
     fn poll_next(
         mut self: std::pin::Pin<&mut Self>,
         context: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
-        if std::future::Future::poll(self.stop.as_mut(), context).is_ready() {
-            return std::task::Poll::Ready(None);
+        use std::task::Poll;
+        if self.over {
+            return Poll::Ready(None);
         }
-        self.stream.as_mut().poll_next(context)
+        let stopped = match self.stop.as_mut() {
+            Some(stop) => std::future::Future::poll(stop.as_mut(), context).is_ready(),
+            None => true,
+        };
+        if stopped {
+            self.stop = None;
+        }
+        match self.stream.as_mut().poll_next(context) {
+            // What is ready is given, at the stop too: a command's Exited,
+            // a listing's last entries.
+            Poll::Ready(Some(said)) => Poll::Ready(Some(said)),
+            Poll::Ready(None) => {
+                self.over = true;
+                Poll::Ready(None)
+            }
+            Poll::Pending if stopped => {
+                self.over = true;
+                Poll::Ready(Some(Err(stopping())))
+            }
+            Poll::Pending => Poll::Pending,
+        }
     }
 }
 

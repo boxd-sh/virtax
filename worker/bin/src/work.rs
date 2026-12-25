@@ -2880,6 +2880,20 @@ async fn fetched_into(
     Ok(bytes)
 }
 
+/// A start the vmm refused because it cannot build the machine on this
+/// host, with why, in the vmm's words: counted as an end at the start.
+#[derive(Debug, thiserror::Error)]
+#[error("the vmm cannot build the machine: {0}")]
+struct CannotBuild(String);
+
+/// A device of the machine that a hold would save otherwise than what is
+/// saved must name, in words: a hibernation and a capture wait with them, a
+/// move is called off with them. What is kept of a machine is always
+/// something its own record, or its point, can build.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct ChangeUnderWay(String);
+
 fn refused(what: &'static str) -> impl FnOnce(tonic::Status) -> anyhow::Error {
     move |status| anyhow!("the vmm refused to {what}: {}", status.message())
 }
@@ -4294,6 +4308,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             let now = back.running.as_ref().map(|running| running.phase);
             let quiet = plain
                 && !back.failed
+                && back.ended.is_none()
                 && was == now
                 && back.captured.is_empty()
                 && shared.parts.cluster.generation() == seen;
@@ -7553,7 +7568,39 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 }
             }
             Job::Reconcile { wanted, captures } => {
-                let reconciled = match self.look(id).await {
+                let looked = self.look(id).await;
+                let mut failures: Vec<(PointId, Unthrough)> = Vec::new();
+                // In the order they were asked, the lowest top first: a later
+                // point's hold would otherwise have to freeze an earlier one's
+                // top, which only that point's own hold freezes.
+                let mut captures = captures;
+                let view = self.parts.cluster.state();
+                captures.sort_by_key(|(point, found)| (asked_at(&view, found), point.clone()));
+                #[cfg(test)]
+                if lock(&MISORDERED).contains(id) {
+                    captures.reverse();
+                }
+                // A capture asked before a change of the machine's devices names
+                // the devices its vmm holds now: every one that does is taken
+                // before the change is made, the rest after it, each in the
+                // order above.
+                let (captures, later): (Vec<_>, Vec<_>) = match (&looked, self.running.as_ref()) {
+                    (Ok(()), Some(running))
+                        if alter::change_under_way(&running.has, running.phase, &wanted)
+                            .is_some() =>
+                    {
+                        captures.into_iter().partition(|(_, found)| {
+                            alter::Named::point(found).is_some_and(|named| {
+                                alter::holds_what_is_named(&running.has, &named)
+                            })
+                        })
+                    }
+                    _ => (Vec::new(), captures),
+                };
+                let rest = self
+                    .take_captures(captures, &mut captured, &mut failures)
+                    .await;
+                let reconciled = match looked {
                     Ok(()) => self.reconcile(state, id, &wanted).await,
                     Err(error) => Err(error),
                 };
@@ -7566,6 +7613,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                             == wanted.wanted
                         {
                             waiting::over(id, waiting::Source::Worker);
+                            waiting::over(id, waiting::Source::Hibernation);
                         }
                     }
                     Err(error) if self.stopping.is_cancelled() && self.running.is_none() => {
@@ -7578,82 +7626,17 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         failed = true;
                     }
                 }
-                let mut failures: Vec<(PointId, Unthrough)> = Vec::new();
-                // In the order they were asked, the lowest top first: a later
-                // point's hold would otherwise have to freeze an earlier one's
-                // top, which only that point's own hold freezes.
-                let mut captures = captures;
-                let view = self.parts.cluster.state();
-                captures.sort_by_key(|(point, found)| (asked_at(&view, found), point.clone()));
-                #[cfg(test)]
-                if lock(&MISORDERED).contains(id) {
-                    captures.reverse();
-                }
-                let mut captures = captures.into_iter();
-                while let Some((point, found)) = captures.next() {
-                    use tracing::Instrument;
-                    if self.running.is_none() {
-                        failures.extend(
-                            std::iter::once(point)
-                                .chain(captures.by_ref().map(|(point, _)| point))
-                                .map(|point| (point, Unthrough::NotTried)),
-                        );
-                        break;
+                match rest {
+                    None => {
+                        if let Some(rest) = self
+                            .take_captures(later, &mut captured, &mut failures)
+                            .await
+                        {
+                            tracing::debug!(%id, ?rest, "captures left for a later pass");
+                        }
                     }
-                    let triggered = self
-                        .parts
-                        .cluster
-                        .triggered(&crate::triggers::Subject::Point(point.clone()), self.at)
-                        .await
-                        .or_else(|| self.triggered.clone());
-                    let span = raft_linked(
-                        tracing::info_span!(
-                            parent: None,
-                            "virtax.machine.capture",
-                            otel.name = virtax_program::telemetry::metrics::spans::MACHINE_CAPTURE,
-                            "virtax.machine.id" = %found.of,
-                            "virtax.point.id" = %point,
-                            "virtax.raft.position" = raft_position(triggered.as_ref(), self.at),
-                        ),
-                        triggered.as_ref(),
-                    );
-                    let started = Instant::now();
-                    let outcome = self.capture(&point, &found).instrument(span).await;
-                    crate::metered::operation(
-                        crate::metered::Operation::Capture,
-                        started,
-                        crate::metered::Outcome::of(&outcome),
-                    );
-                    match outcome {
-                        Ok(_) => {
-                            tracing::info!(%point, machine = %found.of, "captured");
-                            captured.push(point);
-                        }
-                        Err(error) if error.is::<HeldFirst>() => {
-                            // Not tried: a point asked before it is held
-                            // still for first, in this pass if it comes later
-                            // in it, and this one in the next.
-                            tracing::info!(%point, "{error:#}");
-                            failures.push((point, Unthrough::Failed(format!("{error:#}"))));
-                        }
-                        Err(error) => {
-                            tracing::error!(%point, "{error:#}");
-                            // The points asked after it are not held still
-                            // before it: nothing but a point's own hold
-                            // freezes the layer it names as a disk's top.
-                            failures.extend(
-                                std::iter::once((
-                                    point.clone(),
-                                    Unthrough::Failed(format!("{error:#}")),
-                                ))
-                                .chain(
-                                    captures.by_ref().map(|(later, _)| {
-                                        (later, Unthrough::Behind(point.clone()))
-                                    }),
-                                ),
-                            );
-                            break;
-                        }
+                    Some(rest) => {
+                        failures.extend(later.into_iter().map(|(point, _)| (point, rest.clone())))
                     }
                 }
                 say_captures(id, &failures);
@@ -7666,6 +7649,83 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             failed,
             ended: self.ended.take(),
         }
+    }
+
+    /// Takes `captures` in their order, each point taken noted in
+    /// `captured` and each that does not go through in `failures`. Answers
+    /// why those after a capture that did not go through were not tried, if
+    /// one did not: what follows them is not tried either.
+    async fn take_captures(
+        &mut self,
+        captures: Vec<(PointId, Point)>,
+        captured: &mut Vec<PointId>,
+        failures: &mut Vec<(PointId, Unthrough)>,
+    ) -> Option<Unthrough> {
+        let mut captures = captures.into_iter();
+        while let Some((point, found)) = captures.next() {
+            use tracing::Instrument;
+            if self.running.is_none() {
+                failures.extend(
+                    std::iter::once(point)
+                        .chain(captures.by_ref().map(|(point, _)| point))
+                        .map(|point| (point, Unthrough::NotTried)),
+                );
+                return Some(Unthrough::NotTried);
+            }
+            let triggered = self
+                .parts
+                .cluster
+                .triggered(&crate::triggers::Subject::Point(point.clone()), self.at)
+                .await
+                .or_else(|| self.triggered.clone());
+            let span = raft_linked(
+                tracing::info_span!(
+                    parent: None,
+                    "virtax.machine.capture",
+                    otel.name = virtax_program::telemetry::metrics::spans::MACHINE_CAPTURE,
+                    "virtax.machine.id" = %found.of,
+                    "virtax.point.id" = %point,
+                    "virtax.raft.position" = raft_position(triggered.as_ref(), self.at),
+                ),
+                triggered.as_ref(),
+            );
+            let started = Instant::now();
+            let outcome = self.capture(&point, &found).instrument(span).await;
+            crate::metered::operation(
+                crate::metered::Operation::Capture,
+                started,
+                crate::metered::Outcome::of(&outcome),
+            );
+            match outcome {
+                Ok(_) => {
+                    tracing::info!(%point, machine = %found.of, "captured");
+                    captured.push(point);
+                }
+                Err(error) if error.is::<HeldFirst>() => {
+                    // Not tried: a point asked before it is held
+                    // still for first, in this pass if it comes later
+                    // in it, and this one in the next.
+                    tracing::info!(%point, "{error:#}");
+                    failures.push((point, Unthrough::Failed(format!("{error:#}"))));
+                }
+                Err(error) => {
+                    tracing::error!(%point, "{error:#}");
+                    // The points asked after it are not held still
+                    // before it: nothing but a point's own hold
+                    // freezes the layer it names as a disk's top.
+                    failures.extend(
+                        std::iter::once((point.clone(), Unthrough::Failed(format!("{error:#}"))))
+                            .chain(
+                                captures
+                                    .by_ref()
+                                    .map(|(later, _)| (later, Unthrough::Behind(point.clone()))),
+                            ),
+                    );
+                    return Some(Unthrough::Behind(point));
+                }
+            }
+        }
+        None
     }
 
     /// Asks the machine's vmm what it holds, and how. A machine that booted
@@ -8240,7 +8300,24 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 .instrument(span)
                 .await;
                 crate::metered::operation(op, started, crate::metered::Outcome::of(&res));
-                res?;
+                // Only a start of a machine the record has not seen run is an
+                // end at its start: one the record says runs (carried on here,
+                // or whose vmm went) fails as any work does, and is backed off.
+                match res {
+                    Err(error)
+                        if error.downcast_ref::<CannotBuild>().is_some()
+                            && !matches!(wanted.phase, Phase::Running | Phase::Paused) =>
+                    {
+                        tracing::warn!(%id, "{error:#}");
+                        waiting::over(id, waiting::Source::Worker);
+                        self.ended = Some(
+                            error
+                                .downcast_ref::<CannotBuild>()
+                                .map(|cannot| cannot.0.clone()),
+                        );
+                    }
+                    res => res?,
+                }
             }
             (None, Phase::Stopped) => {
                 let holds = lock(&self.held)
@@ -8297,10 +8374,27 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 );
                 let started = Instant::now();
                 let res = async {
-                    let gently = wanted.gently.filter(|_| phase == Phase::Running);
-                    let stopped = match gently {
-                        Some(grace) => self.stop_gently(id, grace, wanted.begin.is_some()).await,
-                        None => false,
+                    // A stop that is not forced lets the guest shut down. A
+                    // machine its vmm holds paused while the record has it
+                    // running was held still for its own hibernation, a move
+                    // or a capture, a hold the stop cut short: it is not a
+                    // paused machine, and runs again to shut down as a running
+                    // one does. One a caller paused is ended at once.
+                    let stopped = match (wanted.gently, phase) {
+                        (Some(grace), Phase::Running) => {
+                            self.stop_gently(id, grace, wanted.begin.is_some()).await
+                        }
+                        (Some(grace), Phase::Paused) if wanted.phase == Phase::Running => match self.order(id, Steer::Resume).await {
+                            Ok(()) => {
+                                tracing::info!(%id, "the machine held still for a hold the stop cut short runs again to shut down");
+                                self.stop_gently(id, grace, wanted.begin.is_some()).await
+                            }
+                            Err(error) => {
+                                tracing::warn!(%id, "the machine held still for a hold cannot run again to shut down, so it is ended at once: {error:#}");
+                                false
+                            }
+                        },
+                        _ => false,
                     };
                     if !stopped {
                         self.end_now(id).await?;
@@ -9939,7 +10033,15 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 crate::metered::begun(vmm_start_at, outcome);
             }
             let busy = start_res
-                .map_err(refused("start the machine"))?
+                .map_err(|status| {
+                    match virtax_program::failure_detail::<machine::CannotStart>(
+                        &status,
+                        "virtax.machine.CannotStart",
+                    ) {
+                        Some(cannot) => anyhow::Error::new(CannotBuild(cannot.why)),
+                        None => refused("start the machine")(status),
+                    }
+                })?
                 .into_inner();
             Ok::<_, anyhow::Error>((
                 phase(busy.phase)?,
@@ -10016,6 +10118,45 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .get(id)
             .ok_or_else(|| anyhow!("no such machine {id}"))?
             .clone();
+        // What is saved is always something its own record can build: a
+        // capture's point names the devices its machine had at the ask, and
+        // a hibernation and a move carry the machine as its record has it.
+        let point_named = state
+            .points
+            .get(point)
+            .filter(|_| *kept == Kept::ForCallers && held_for == HeldFor::Point);
+        if let Some(why) = self.running.as_ref().and_then(|running| match point_named {
+            Some(named) => alter::Named::point(named).and_then(|named| {
+                alter::capture_waits(&running.has, running.phase, &named, &found)
+            }),
+            None => alter::change_under_way(&running.has, running.phase, &found),
+        }) {
+            return Err(anyhow::Error::new(ChangeUnderWay(why)));
+        }
+        // The disks this hold takes: a capture's, those its point names as
+        // its vmm holds them, so that a disk plugged since the ask is not in
+        // it and one gone since is missing from its word; the machine's, as
+        // its record has them, for any other hold.
+        let disks: Vec<Disk> = match (
+            point_named.filter(|named| !named.disks.is_empty() || !named.blocks.is_empty()),
+            self.running.as_ref(),
+        ) {
+            (Some(point), Some(running)) => {
+                let named = alter::Named::point(point);
+                running
+                    .has
+                    .blocks
+                    .iter()
+                    .filter(|held| {
+                        named
+                            .as_ref()
+                            .is_some_and(|named| named.names_as_it_is(held))
+                    })
+                    .cloned()
+                    .collect()
+            }
+            _ => found.disks.clone(),
+        };
         let held = lock(&self.held)
             .0
             .get(id)
@@ -10026,8 +10167,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .get(point)
             .map(|known| known.disks.clone())
             .unwrap_or_default();
-        let lives: Vec<(VolumeName, LayerName)> = found
-            .disks
+        let lives: Vec<(VolumeName, LayerName)> = disks
             .iter()
             .map(|disk| {
                 // From the tenth rules the record names no new live layer at
@@ -10325,8 +10465,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         // left as it is.
         let tops: BTreeMap<BlockName, LayerName> = match tenth && *kept == Kept::ForCallers {
             true => self.parts.link.heard.read(|heard| {
-                found
-                    .disks
+                disks
                     .iter()
                     .filter_map(|disk| {
                         let told = heard.tops.get(&disk.volume).cloned();
@@ -10382,8 +10521,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     layers: made.under.clone(),
                 })
                 .collect(),
-            disks: found
-                .disks
+            disks: disks
                 .iter()
                 .map(|disk| Disk {
                     name: disk.name.clone(),
@@ -10476,6 +10614,17 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     /// are given up only once the point's state and every layer of its memory
     /// are in the pool; until then it stays held, paused, and says why.
     async fn hibernate(&mut self, state: &State, id: &MachineId) -> anyhow::Result<()> {
+        // A change of a running machine's devices under way is made first, as
+        // for any running machine: the hibernation waits for it, and goes on
+        // once it is made.
+        if let Some(wanted) = state.machines.get(id)
+            && let Some(running) = self.running.as_ref()
+            && running.phase == Phase::Running
+            && alter::change_under_way(&running.has, running.phase, wanted).is_some()
+        {
+            self.alter(state, id, wanted).await;
+            self.tell(id, wanted);
+        }
         let (point, taken) = state
             .points
             .iter()
@@ -10528,8 +10677,22 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 taken
             }
             None => {
-                self.held_still(id, &point, &Kept::ForTheMachineAlone, HeldFor::Point)
-                    .await?
+                match self
+                    .held_still(id, &point, &Kept::ForTheMachineAlone, HeldFor::Point)
+                    .await
+                {
+                    Ok(taken) => {
+                        waiting::over(id, waiting::Source::Hibernation);
+                        taken
+                    }
+                    Err(error) if error.is::<ChangeUnderWay>() => {
+                        let why = format!("its hibernation waits: {error}");
+                        tracing::info!(%id, "{why}");
+                        waiting::says(id, waiting::Source::Hibernation, why);
+                        return Ok(());
+                    }
+                    Err(error) => return Err(error),
+                }
             }
         };
         let layers: Vec<MemoryLayerName> = taken
@@ -10792,6 +10955,18 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         wanted: &Machine,
         to: &NodeName,
     ) -> anyhow::Result<()> {
+        // Nothing changes a moving machine's devices (the record refuses a
+        // plug or an unplug while it moves), so a change under way now would
+        // be one at the switch: the move is called off before it begins.
+        if let Some(why) = self
+            .running
+            .as_ref()
+            .and_then(|running| alter::change_under_way(&running.has, running.phase, wanted))
+        {
+            tracing::warn!(%id, %to, "the move is called off: {why}");
+            self.stay(id, wanted, to, &why, None).await;
+            return Ok(());
+        }
         // A new move of it: whatever it was brought back from is over, and
         // nothing of this move's switch is taken back as that one was.
         lock(&self.shared.brought_back).remove(id);
@@ -11575,6 +11750,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         left += more;
                         if passes {
                             tracing::info!(%id, %to, round, left_bytes = left, written_bytes = more, "what the machine wrote while its switch was made ready passes the rounds' rule: one more round");
+                            switching = None;
                             before = Some(left);
                             round += 1;
                             continue;

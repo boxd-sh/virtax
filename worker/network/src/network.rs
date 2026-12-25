@@ -31,7 +31,7 @@ pub const TUNNEL: &str = "virtax-net-tun";
 pub const DEVICE: &str = "virtax-net0";
 pub const FABRIC_TUNNEL: &str = "virtax-net-fab";
 
-const MAPS: [&str; 34] = [
+const MAPS: [&str; 35] = [
     names::NAMES_DEVICES,
     names::NAMES_SCOPES,
     names::NETS,
@@ -54,6 +54,7 @@ const MAPS: [&str; 34] = [
     names::WIDE,
     names::WIDE_HELD,
     names::FLOWS,
+    names::DIRECTLY,
     names::PUBLIC,
     names::ENTERED,
     names::OPENED,
@@ -1683,6 +1684,7 @@ impl Network {
             names::ANSWERS => forget_one::<maps::Back>(&mut self.ebpf, names::ANSWERS, &key)?,
             names::OPENED => forget_one::<u64>(&mut self.ebpf, names::OPENED, &key)?,
             names::LEFT => forget_one::<maps::Left>(&mut self.ebpf, names::LEFT, &key)?,
+            names::DIRECTLY => forget_one::<u8>(&mut self.ebpf, names::DIRECTLY, &key)?,
             _ => false,
         };
         Ok(removed)
@@ -1698,16 +1700,22 @@ impl Network {
     /// Forgets every connection of a machine whose address is not one of
     /// `kept`.
     fn forget_connections_but(&mut self, kept: &BTreeSet<Ipv4Addr>) -> Result<usize, Error> {
-        let machines: Vec<Address> = [names::FLOWS, names::ANSWERS, names::OPENED, names::LEFT]
-            .into_iter()
-            .map(|name| machines_in(&mut self.ebpf, name))
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            .flatten()
-            .filter(|machine| !kept.contains(&Ipv4Addr::from(*machine)))
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
+        let machines: Vec<Address> = [
+            names::FLOWS,
+            names::ANSWERS,
+            names::OPENED,
+            names::LEFT,
+            names::DIRECTLY,
+        ]
+        .into_iter()
+        .map(|name| machines_in(&mut self.ebpf, name))
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .flatten()
+        .filter(|machine| !kept.contains(&Ipv4Addr::from(*machine)))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
         if machines.is_empty() {
             return Ok(0);
         }
@@ -1721,7 +1729,8 @@ impl Network {
             forget_in::<maps::Through>(&mut self.ebpf, names::FLOWS, &machines)?
                 + forget_in::<maps::Back>(&mut self.ebpf, names::ANSWERS, &machines)?
                 + forget_in::<u64>(&mut self.ebpf, names::OPENED, &machines)?
-                + forget_in::<maps::Left>(&mut self.ebpf, names::LEFT, &machines)?,
+                + forget_in::<maps::Left>(&mut self.ebpf, names::LEFT, &machines)?
+                + forget_in::<u8>(&mut self.ebpf, names::DIRECTLY, &machines)?,
         )
     }
 
@@ -2628,6 +2637,7 @@ fn machines_in(ebpf: &mut Ebpf, name: &'static str) -> Result<BTreeSet<Address>,
         names::FLOWS => keys_of::<maps::Through>(ebpf, name)?,
         names::ANSWERS => keys_of::<maps::Back>(ebpf, name)?,
         names::OPENED => keys_of::<u64>(ebpf, name)?,
+        names::DIRECTLY => keys_of::<u8>(ebpf, name)?,
         _ => keys_of::<maps::Left>(ebpf, name)?,
     };
     Ok(found.into_iter().map(|key| key.machine).collect())
@@ -2672,6 +2682,7 @@ pub fn connections_of(
     keys_in::<maps::Back>(pins, names::ANSWERS, &machines, &mut found)?;
     keys_in::<u64>(pins, names::OPENED, &machines, &mut found)?;
     keys_in::<maps::Left>(pins, names::LEFT, &machines, &mut found)?;
+    keys_in::<u8>(pins, names::DIRECTLY, &machines, &mut found)?;
     Ok(found)
 }
 

@@ -5,6 +5,7 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::passed::{FailingCodec, Passed, failing, pass_on};
 use bytes::{Buf, BufMut, Bytes};
 use serde::Deserialize;
 use tokio::sync::watch;
@@ -271,12 +272,18 @@ impl Services {
             return Err(no_such_service(first.service));
         }
         let socket = self.places.socket(&first.service);
-        let messages = tokio_stream::iter(first.said)
-            .chain(
-                said.map_while(Result::ok)
-                    .filter_map(|request| request.said),
-            )
-            .map(|chunk| Bytes::from(chunk.bytes));
+        // What the caller says goes on to the service until it ends where the
+        // caller ended it; a stream that fails fails the call to the service.
+        let (send, receive) = tokio::sync::mpsc::channel(16);
+        if let Some(chunk) = first.said {
+            let _ = send.send(Passed::Message(Bytes::from(chunk.bytes))).await;
+        }
+        let mut failed = pass_on(
+            said,
+            |request: CallRequest| request.said.map(|chunk| Bytes::from(chunk.bytes)),
+            send,
+        );
+        let messages = tokio_stream::wrappers::ReceiverStream::new(receive);
         let channel = listening(&first.service, socket).await?;
         let mut client = tonic::client::Grpc::new(channel)
             .max_decoding_message_size(usize::MAX)
@@ -287,18 +294,28 @@ impl Services {
                 first.service
             ))
         })?;
-        let (mut metadata, answers, _) = client
-            .streaming(tonic::Request::new(messages), path, Raw)
-            .await?
-            .into_parts();
+        let called = client
+            .streaming(tonic::Request::new(messages), path, FailingCodec(Raw))
+            .await;
+        let (mut metadata, answers, _) = match called {
+            Ok(called) => called.into_parts(),
+            Err(_) if let Some(said) = failed.now() => {
+                let answers: BoxStream<Chunk> = Box::pin(tokio_stream::iter([Err(said)]));
+                return Ok(Response::new(answers));
+            }
+            Err(status) => return Err(status),
+        };
         for header in OF_THE_BODY {
             metadata.remove(header);
         }
-        let answers: BoxStream<Chunk> = Box::pin(answers.map(|answer| {
-            answer.map(|bytes| Chunk {
-                bytes: bytes.to_vec(),
-            })
-        }));
+        let answers: BoxStream<Chunk> = Box::pin(failing(
+            answers.map(|answer| {
+                answer.map(|bytes| Chunk {
+                    bytes: bytes.to_vec(),
+                })
+            }),
+            failed,
+        ));
         Ok(Response::from_parts(
             metadata,
             answers,
@@ -564,7 +581,7 @@ async fn configure(places: &Places, name: &str, machine: &str, config: &str, why
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-struct Raw;
+pub(crate) struct Raw;
 
 /// The headers of a guest service's answer that speak of its body, its
 /// length or how it is encoded: init's own answer is another body, each

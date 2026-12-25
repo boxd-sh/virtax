@@ -897,3 +897,73 @@ fn the_msrs_are_said_only_with_a_running_machine_s_build() {
     with_msrs(&mut taken, vec![0x1db]);
     assert_eq!(msrs(&taken), Some(Vec::new()));
 }
+
+/// How a stream this vmm answers (Console, Changes) ends when the vmm stops:
+/// finished when it holds no machine or one that stopped; cut, unavailable,
+/// when it lets go of a machine that runs on (a move, a hibernation, the
+/// worker's stop), so that its caller asks again where the machine is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_vmm_that_stops_ends_its_streams_finished_only_when_its_machine_stopped() {
+    let two = two();
+    for (held, wanted) in [
+        (None, None),
+        (Some(Phase::Stopped), None),
+        (Some(Phase::Running), Some(Code::Unavailable)),
+        (Some(Phase::Paused), Some(Code::Unavailable)),
+    ] {
+        let cache = tempfile::tempdir().expect("a directory");
+        let orders = orders_in(cache.path());
+        if let Some(phase) = held {
+            orders
+                .take(Request::new(taking(&two.first, None, None)))
+                .await
+                .expect("taken");
+            let mut holding = lock(&orders.shared.holding);
+            let Holding::Busy(held) = &mut *holding else {
+                panic!("the machine is taken");
+            };
+            held.phase = phase;
+        }
+        let mut console = until_stopped(
+            tokio_stream::pending::<Result<proto::Characters, Status>>(),
+            &orders.stopping,
+            &orders.shared,
+        );
+        let mut changes = orders
+            .changes(Request::new(proto::ChangesRequest::default()))
+            .await
+            .expect("its changes are followed")
+            .into_inner();
+        changes
+            .next()
+            .await
+            .expect("what it holds now")
+            .expect("said");
+        orders.stopping.cancel();
+        let ended = |answer: Option<Result<(), Status>>| {
+            answer.and_then(Result::err).map(|status| status.code())
+        };
+        let console_ended = tokio::time::timeout(Duration::from_secs(5), console.next())
+            .await
+            .expect("the console ends at once");
+        let changes_ended = tokio::time::timeout(Duration::from_secs(5), changes.next())
+            .await
+            .expect("the changes end at once");
+        assert_eq!(
+            ended(console_ended.map(|said| said.map(|_| ()))),
+            wanted,
+            "console, holding {held:?}"
+        );
+        assert_eq!(
+            ended(changes_ended.map(|said| said.map(|_| ()))),
+            wanted,
+            "changes, holding {held:?}"
+        );
+        if wanted.is_some() {
+            assert!(
+                console.next().await.is_none(),
+                "nothing after the console was cut"
+            );
+        }
+    }
+}
