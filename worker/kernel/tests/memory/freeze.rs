@@ -264,7 +264,11 @@ fn held_written(name: &str, within: Duration) -> bool {
     let path = crate::away::hook(name);
     let deadline = Instant::now() + within;
     loop {
-        if std::fs::read_to_string(&path).expect("the hook reads").trim() == "2" {
+        if std::fs::read_to_string(&path)
+            .expect("the hook reads")
+            .trim()
+            == "2"
+        {
             return true;
         }
         if Instant::now() >= deadline {
@@ -333,15 +337,31 @@ fn two_written_calls_at_once_never_let_a_write_into_the_layer_a_freeze_froze() {
     }
     let_go("hold_written_taken");
     second.join().expect("the second written() call ends");
-    assert_eq!(mapping.page(PAGE_AT)[100], 0x33, "the machine reads its own write");
+    assert_eq!(
+        mapping.page(PAGE_AT)[100],
+        0x33,
+        "the machine reads its own write"
+    );
 
-    let (over, reader) = mapped(&control, SIZE, &[shared.clone()], &format!("written-twice-reader-{run}"));
+    let (over, reader) = mapped(
+        &control,
+        SIZE,
+        std::slice::from_ref(&shared),
+        &format!("written-twice-reader-{run}"),
+    );
     let in_frozen = reader.page(PAGE_AT)[100];
     println!(
         "virtax-try: two written() calls at once ({}): the frozen layer reads {in_frozen:#x} where 0x22 was frozen",
-        if beside { "the second ran beside the first" } else { "the second waited for the first" }
+        if beside {
+            "the second ran beside the first"
+        } else {
+            "the second waited for the first"
+        }
     );
-    assert_eq!(in_frozen, 0x22, "the frozen layer holds what was written before the freeze, not the write after it");
+    assert_eq!(
+        in_frozen, 0x22,
+        "the frozen layer holds what was written before the freeze, not the write after it"
+    );
     removed(&control, vec![(over, reader), (frozen, mapping)]);
     forgotten(&control, [&shared]);
 }
