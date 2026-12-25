@@ -768,7 +768,13 @@ impl Reach {
             .map_err(|status| file_failure(&path, user, &status))
     }
 
-    pub async fn list(&self, user: Option<&str>, path: FilePath) -> Result<Vec<Entry>, FileFailed> {
+    /// Init's list, taken as it is asked for: the call is let go, and init
+    /// stops, when the listing is.
+    pub async fn listing(
+        &self,
+        user: Option<&str>,
+        path: FilePath,
+    ) -> Result<super::Listed, FileFailed> {
         let (send, said) = mpsc::channel(1);
         let request = wire_files::ListRequest {
             path: path.clone(),
@@ -776,15 +782,28 @@ impl Reach {
         };
         let _ = send.send(Bytes::from(request.encode_to_vec())).await;
         drop(send);
-        let failed = |status: Status| file_failure(&path, user, &status);
-        let mut answers = self.call(Method::List, said).await.map_err(failed)?;
-        let mut entries = Vec::new();
-        while let Some(chunk) = answers.message().await.map_err(failed)? {
-            let entry = wire_files::Entry::decode(chunk.bytes.as_slice())
-                .map_err(|error| FileFailed::Unreachable(error.to_string()))?;
-            entries.push(from_wire(entry));
-        }
-        Ok(entries)
+        let mut answers = self
+            .call(Method::List, said)
+            .await
+            .map_err(|status| file_failure(&path, user, &status))?;
+        let user = user.map(str::to_owned);
+        let (give, listed) = super::Listed::new();
+        tokio::spawn(async move {
+            loop {
+                let entry = match answers.message().await {
+                    Ok(Some(chunk)) => wire_files::Entry::decode(chunk.bytes.as_slice())
+                        .map(from_wire)
+                        .map_err(|error| FileFailed::Unreachable(error.to_string())),
+                    Ok(None) => return,
+                    Err(status) => Err(file_failure(&path, user.as_deref(), &status)),
+                };
+                let ends = entry.is_err();
+                if give.send(entry).await.is_err() || ends {
+                    return;
+                }
+            }
+        });
+        Ok(listed)
     }
 
     pub async fn mkdir(

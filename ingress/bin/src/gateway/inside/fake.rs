@@ -684,20 +684,39 @@ impl Fake {
         self.entry(&path, &place).await
     }
 
-    pub async fn list(&self, path: FilePath) -> Result<Vec<Entry>, FileFailed> {
-        let place = self.place(&path)?;
-        let failed = |error| failure(&path, error);
+    /// As init lists: entry by entry, as they are taken, until the listing
+    /// is let go.
+    pub fn listing(self: &std::sync::Arc<Self>, path: FilePath) -> super::Listed {
+        let (give, listed) = super::Listed::new();
+        let fake = std::sync::Arc::clone(self);
+        tokio::spawn(async move {
+            if let Err(failed) = fake.list_into(&path, &give).await {
+                let _ = give.send(Err(failed)).await;
+            }
+        });
+        listed
+    }
+
+    async fn list_into(
+        &self,
+        path: &FilePath,
+        give: &mpsc::Sender<Result<Entry, FileFailed>>,
+    ) -> Result<(), FileFailed> {
+        let place = self.place(path)?;
+        let failed = |error| failure(path, error);
         let mut directory = tokio::fs::read_dir(&place).await.map_err(failed)?;
-        let mut entries = Vec::new();
         while let Some(found) = directory.next_entry().await.map_err(failed)? {
             let mut inner = path.clone();
             if inner.last() != Some(&b'/') {
                 inner.push(b'/');
             }
             inner.extend_from_slice(found.file_name().as_bytes());
-            entries.push(self.entry(&inner, &found.path()).await?);
+            let entry = self.entry(&inner, &found.path()).await?;
+            if give.send(Ok(entry)).await.is_err() {
+                return Ok(());
+            }
         }
-        Ok(entries)
+        Ok(())
     }
 
     pub async fn mkdir(&self, path: FilePath, mode: Option<u32>) -> Result<Entry, FileFailed> {

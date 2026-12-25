@@ -12,7 +12,7 @@ use russh_sftp::server::{Handler, StatusReply};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 
-use super::inside::{Entry, EntryType, FileFailed, FilePath, Files, Held, Opening};
+use super::inside::{Entry, EntryType, FileFailed, FilePath, Files, Held, Listed, Opening};
 
 /// The most a file opened for writing is, and the most one session keeps in
 /// the ingress's memory for every file it has open for writing together.
@@ -178,9 +178,12 @@ struct Writing {
     charge: Charge,
 }
 
+/// A directory opened to be listed: its path until the first READDIR, then
+/// init's listing, taken a READDIR's worth at a time, until its end.
 enum Listing {
     Unread(FilePath),
-    Left(Vec<File>),
+    Reading(Listed),
+    Read,
 }
 
 enum Follow {
@@ -648,23 +651,35 @@ impl Handler for Answering {
             return Err(failure("this handle is not a directory"));
         };
         if let Listing::Unread(path) = listing {
-            let entries = init
-                .list(path.clone())
+            let listed = init
+                .listing(path.clone())
                 .await
                 .map_err(|failed| refused(&failed))?;
-            let files = entries
-                .iter()
-                .map(|entry| File::new(text(&entry.name), attributes(entry, Follow::Own)))
-                .collect();
-            *listing = Listing::Left(files);
+            *listing = Listing::Reading(listed);
         }
-        let Listing::Left(left) = listing else {
+        let Listing::Reading(listed) = listing else {
             return Err(StatusCode::Eof.into());
         };
-        if left.is_empty() {
+        let mut files = Vec::with_capacity(LISTED_AT_ONCE);
+        while files.len() < LISTED_AT_ONCE {
+            match listed.next().await {
+                Some(Ok(entry)) => files.push(File::new(
+                    text(&entry.name),
+                    attributes(&entry, Follow::Own),
+                )),
+                Some(Err(failed)) => {
+                    *listing = Listing::Read;
+                    return Err(refused(&failed));
+                }
+                None => {
+                    *listing = Listing::Read;
+                    break;
+                }
+            }
+        }
+        if files.is_empty() {
             return Err(StatusCode::Eof.into());
         }
-        let files = left.drain(..left.len().min(LISTED_AT_ONCE)).collect();
         Ok(Name { id, files })
     }
 
@@ -1110,6 +1125,49 @@ mod tests {
             "the ended session gave it back"
         );
         written(&mut waiting, b"y").await.unwrap();
+    }
+
+    /// A directory is listed as init gives it, a READDIR's worth at a time:
+    /// every name comes once, at most LISTED_AT_ONCE to an answer, and the
+    /// listing ends with EOF.
+    #[tokio::test]
+    async fn a_large_directory_is_listed_whole_a_readdir_at_a_time() {
+        const NAMES: usize = 1050;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("many")).unwrap();
+        for n in 0..NAMES {
+            std::fs::write(root.path().join(format!("many/f{n}")), b"").unwrap();
+        }
+        let (client, server) = tokio::io::duplex(1 << 20);
+        let init = Backend::fake(root.path().to_path_buf())
+            .init(&MachineId::from("m"))
+            .files(None);
+        serve(init, server);
+        let raw = russh_sftp::client::RawSftpSession::new(client);
+        raw.init().await.unwrap();
+        let handle = raw.opendir("/many").await.unwrap().handle;
+        let mut names = std::collections::BTreeSet::new();
+        loop {
+            match raw.readdir(handle.clone()).await {
+                Ok(answer) => {
+                    assert!(!answer.files.is_empty() && answer.files.len() <= LISTED_AT_ONCE);
+                    for file in answer.files {
+                        assert!(
+                            names.insert(file.filename.as_bytes().to_vec()),
+                            "told twice"
+                        );
+                    }
+                }
+                Err(russh_sftp::client::error::Error::Status(status))
+                    if status.status_code == StatusCode::Eof =>
+                {
+                    break;
+                }
+                Err(error) => panic!("{error}"),
+            }
+        }
+        assert_eq!(names.len(), NAMES);
+        raw.close(handle).await.unwrap();
     }
 
     #[tokio::test]

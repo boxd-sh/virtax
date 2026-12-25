@@ -181,6 +181,24 @@ pub struct Entry {
     pub symlink: Option<Vec<u8>>,
 }
 
+/// The most entries of a directory that wait to be asked for: init gives
+/// the rest as these are taken, and stops when the listing is let go.
+pub const LISTED_WAITING: usize = 100;
+
+/// A directory's entries as init gives them, one by one; a failure ends it.
+pub struct Listed(mpsc::Receiver<Result<Entry, FileFailed>>);
+
+impl Listed {
+    fn new() -> (mpsc::Sender<Result<Entry, FileFailed>>, Self) {
+        let (give, taken) = mpsc::channel(LISTED_WAITING);
+        (give, Self(taken))
+    }
+
+    pub async fn next(&mut self) -> Option<Result<Entry, FileFailed>> {
+        self.0.recv().await
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum FileFailed {
     #[error("nothing is at this path")]
@@ -463,10 +481,22 @@ impl Files {
         }
     }
 
+    /// Every entry of the directory at `path`, gathered.
     pub async fn list(&self, path: FilePath) -> Result<Vec<Entry>, FileFailed> {
+        let mut listed = self.listing(path).await?;
+        let mut entries = Vec::new();
+        while let Some(entry) = listed.next().await {
+            entries.push(entry?);
+        }
+        Ok(entries)
+    }
+
+    /// The entries of the directory at `path`, as init gives them, taken as
+    /// they are asked for.
+    pub async fn listing(&self, path: FilePath) -> Result<Listed, FileFailed> {
         match &self.init {
-            Init::Fake(fake, _) => fake.list(path).await,
-            Init::Reach(reach) => reach.list(self.user.as_deref(), path).await,
+            Init::Fake(fake, _) => Ok(fake.listing(path)),
+            Init::Reach(reach) => reach.listing(self.user.as_deref(), path).await,
         }
     }
 
