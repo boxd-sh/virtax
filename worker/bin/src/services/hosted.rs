@@ -13,6 +13,7 @@ use virtax_cluster::proto::{
     hosted_call_request,
 };
 use virtax_init_proto::init;
+use virtax_program::passed::{FailingCodec, Passed, failing, pass_on};
 use virtax_vmm as vmm;
 
 use crate::names::MachineId;
@@ -96,9 +97,15 @@ impl Hosted for Answering {
                 .encode_to_vec(),
             }),
         };
-        let rest = said
-            .map_while(Result::ok)
-            .filter_map(|message| match message.request {
+        let (send, receive) = tokio::sync::mpsc::channel(16);
+        if send.send(Passed::Message(first)).await.is_err() {
+            return Err(Status::unavailable("the machine's vmm cannot be reached"));
+        }
+        // A host service's call goes on until it ends where the service
+        // ended it; one that fails fails the call into the machine.
+        let mut failed = pass_on(
+            said,
+            |message: HostedCallRequest| match message.request {
                 Some(hosted_call_request::Request::Chunk(chunk)) => Some(vmm::CallRequest {
                     method: String::new(),
                     said: Some(vmm::Characters {
@@ -110,12 +117,35 @@ impl Hosted for Answering {
                     }),
                 }),
                 Some(hosted_call_request::Request::Start(_)) | None => None,
-            });
-        let mut orders = crate::vmm::orders(&socket);
-        let answer = orders
-            .call(tokio_stream::iter([first]).chain(rest))
-            .await?
-            .into_inner();
+            },
+            send,
+        );
+        let mut orders = crate::vmm::orders_grpc(&socket);
+        let mut out = Request::new(tokio_stream::wrappers::ReceiverStream::new(receive));
+        out.extensions_mut()
+            .insert(tonic::GrpcMethod::new("virtax.vmm.Vmm", "Call"));
+        let called = async {
+            orders.ready().await.map_err(|error| {
+                Status::unavailable(format!("the machine's vmm cannot be reached: {error}"))
+            })?;
+            orders
+                .streaming(
+                    out,
+                    tonic::codegen::http::uri::PathAndQuery::from_static("/virtax.vmm.Vmm/Call"),
+                    FailingCodec(
+                        tonic_prost::ProstCodec::<vmm::CallRequest, vmm::Characters>::default(),
+                    ),
+                )
+                .await
+        };
+        let answer = match called.await {
+            Ok(answer) => answer.into_inner(),
+            Err(_) if let Some(said) = failed.now() => {
+                return Ok(Response::new(Box::pin(tokio_stream::iter([Err(said)]))));
+            }
+            Err(status) => return Err(status),
+        };
+        let answer = failing(answer, failed);
         Ok(Response::new(Box::pin(answer.map(|piece| {
             let piece = piece?;
             init::Chunk::decode(piece.bytes.as_slice())
@@ -139,8 +169,9 @@ pub async fn serve(answering: Answering, at: PathBuf, stop: CancellationToken) {
         virtax_program::telemetry::grpc::metrics_only,
     );
     let served = virtax_program::serve_unix(
-        tonic::transport::Server::builder()
-            .add_service(hosted_layer.layer(HostedServer::new(answering))),
+        tonic::transport::Server::builder().add_service(hosted_layer.layer(
+            virtax_program::passed::CutIsFailure(HostedServer::new(answering)),
+        )),
         &at,
         stop,
     )

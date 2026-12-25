@@ -106,7 +106,7 @@ fn decide(ctx: &TcContext, config: &Config, traced: [u32; 5]) -> Outcome {
         && through != NO_INGRESS
         && let Some(flow) = packet.flow(End::Destination)
     {
-        maps::entered(&flow, through);
+        maps::entered(&flow, through, || packet.opens());
         if wrapping.wrapped == wrapped::PUBLIC {
             answers(
                 &wrapping,

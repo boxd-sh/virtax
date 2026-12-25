@@ -48,6 +48,7 @@ enum Method {
     Remove,
     Rename,
     Realpath,
+    Open,
 }
 
 impl Method {
@@ -66,6 +67,7 @@ impl Method {
             Self::Remove => "/virtax.files.Files/Remove",
             Self::Rename => "/virtax.files.Files/Rename",
             Self::Realpath => "/virtax.files.Files/Realpath",
+            Self::Open => "/virtax.files.Files/Open",
         }
     }
 }
@@ -391,9 +393,11 @@ impl Reach {
     ) -> Result<Connection, Status> {
         let (send, said) = mpsc::channel(SAID_WAITING);
         let _ = send.send(Bytes::from(first.encode_to_vec())).await;
-        let mut answers = self.call(method, said).await?;
+        let answers = self.call(method, said).await?;
         let (ours, theirs) = tokio::io::duplex(PIPE);
-        let (mut reading, mut writing) = tokio::io::split(ours);
+        let cut = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cutting = std::sync::Arc::clone(&cut);
+        let (mut reading, writing) = tokio::io::split(ours);
         tokio::spawn(async move {
             let mut buffer = vec![0; PIPE];
             loop {
@@ -408,18 +412,8 @@ impl Reach {
                 }
             }
         });
-        tokio::spawn(async move {
-            while let Ok(Some(chunk)) = answers.message().await {
-                let Ok(said) = wire::Chunk::decode(chunk.bytes.as_slice()) else {
-                    return;
-                };
-                if writing.write_all(&said.bytes).await.is_err() {
-                    return;
-                }
-            }
-            let _ = writing.shutdown().await;
-        });
-        Ok(Box::new(theirs))
+        tokio::spawn(from_the_machine(answers, writing, cutting));
+        Ok(Box::new(Cuttable { pipe: theirs, cut }))
     }
 
     pub async fn tunnel(
@@ -499,8 +493,20 @@ impl Reach {
                     () = arrived.closed() => return,
                     answer = answers.message() => answer,
                 };
-                let Ok(Some(chunk)) = answer else {
-                    return;
+                // A listen that stops takes no more connections and says
+                // nothing into anyone's stream; the log says why.
+                let chunk = match answer {
+                    Ok(Some(chunk)) => chunk,
+                    Ok(None) => {
+                        tracing::info!(
+                            "a forwarded listen in the machine ended there; it takes no more connections"
+                        );
+                        return;
+                    }
+                    Err(status) => {
+                        tracing::warn!(%status, "a forwarded listen's call broke; it takes no more connections");
+                        return;
+                    }
                 };
                 let Ok(said) = wire::ListenAnswer::decode(chunk.bytes.as_slice()) else {
                     continue;
@@ -579,6 +585,130 @@ impl Reach {
             }
         }
         Err(FileFailed::Unreachable("the read was cut short".to_owned()))
+    }
+
+    /// The regular file at `path` opened once by init (`Open`), held for as
+    /// long as the answer is: Unknown from an init of a build before it.
+    pub async fn open(
+        &self,
+        user: Option<&str>,
+        path: FilePath,
+    ) -> Result<super::Opening, FileFailed> {
+        let (ask, said) = mpsc::channel(4);
+        let start = wire_files::OpenRequest {
+            request: Some(wire_files::open_request::Request::Start(
+                wire_files::OpenStart {
+                    path: path.clone(),
+                    user: user.map(str::to_owned),
+                },
+            )),
+        };
+        let _ = ask.send(Bytes::from(start.encode_to_vec())).await;
+        // An init from before Open is read at the path, as before; one that
+        // holds as many files as it may is refused, never read at the path,
+        // which would not be one file.
+        let refused = |status: Status| match status.code() {
+            Code::Unimplemented => Ok(super::Opening::Unknown),
+            Code::ResourceExhausted => Err(FileFailed::TooManyOpen),
+            _ => Err(file_failure(&path, user, &status)),
+        };
+        let mut answers = match self.call(Method::Open, said).await {
+            Ok(answers) => answers,
+            Err(status) => return refused(status),
+        };
+        let first = match answers.message().await {
+            Ok(Some(first)) => first,
+            Ok(None) => return Err(FileFailed::Unreachable("the open was cut short".to_owned())),
+            Err(status) => return refused(status),
+        };
+        let opened = wire_files::Opened::decode(first.bytes.as_slice())
+            .map_err(|error| FileFailed::Unreachable(error.to_string()))?;
+        let Some(wire_files::opened::Opened::Entry(entry)) = opened.opened else {
+            return Err(FileFailed::Unreachable(
+                "init opened the file without saying what it is".to_owned(),
+            ));
+        };
+        Ok(super::Opening::Held(Box::new(super::Held {
+            entry: from_wire(entry),
+            holding: super::Holding::Reach(Box::new(Opened {
+                ask,
+                answers,
+                path,
+                user: user.map(str::to_owned),
+            })),
+        })))
+    }
+
+    /// The regular file at `path` read once from its start to its end: one
+    /// Read, so that every byte is of the file that was there at its start.
+    pub async fn stream(
+        &self,
+        user: Option<&str>,
+        path: FilePath,
+    ) -> Result<super::Streamed, FileFailed> {
+        let (send, said) = mpsc::channel(1);
+        let request = wire_files::ReadRequest {
+            path: path.clone(),
+            offset: None,
+            length: None,
+            user: user.map(str::to_owned),
+        };
+        let _ = send.send(Bytes::from(request.encode_to_vec())).await;
+        drop(send);
+        let user = user.map(str::to_owned);
+        let failed =
+            move |path: &FilePath, status: Status| file_failure(path, user.as_deref(), &status);
+        let mut answers = self
+            .call(Method::Read, said)
+            .await
+            .map_err(|status| failed(&path, status))?;
+        let said = |chunk: Chunk| {
+            wire_files::Read::decode(chunk.bytes.as_slice())
+                .map_err(|error| FileFailed::Unreachable(error.to_string()))
+        };
+        let entry = match answers
+            .message()
+            .await
+            .map_err(|status| failed(&path, status))?
+        {
+            Some(chunk) => match said(chunk)?.read {
+                Some(wire_files::read::Read::Entry(entry)) => from_wire(entry),
+                _ => return Err(FileFailed::Unreachable("init sent no entry".to_owned())),
+            },
+            None => return Err(FileFailed::Unreachable("the read was cut short".to_owned())),
+        };
+        let (bytes, arrive) = mpsc::channel(4);
+        tokio::spawn(async move {
+            let mut arrived = 0u64;
+            loop {
+                let next = match answers.message().await {
+                    Ok(Some(chunk)) => said(chunk),
+                    Ok(None) => Err(FileFailed::Unreachable("the read was cut short".to_owned())),
+                    Err(status) => Err(failed(&path, status)),
+                };
+                let piece = match next.map(|read| read.read) {
+                    Ok(Some(wire_files::read::Read::Chunk(chunk))) => {
+                        arrived = arrived.saturating_add(chunk.bytes.len() as u64);
+                        Ok(Bytes::from(chunk.bytes))
+                    }
+                    Ok(Some(wire_files::read::Read::End(end))) if end.sent == arrived => return,
+                    Ok(Some(wire_files::read::Read::End(end))) => Err(FileFailed::SizeMismatch {
+                        said: end.sent,
+                        arrived,
+                    }),
+                    Ok(Some(wire_files::read::Read::Entry(_)) | None) => continue,
+                    Err(failed) => Err(failed),
+                };
+                let failed = piece.is_err();
+                if bytes.send(piece).await.is_err() || failed {
+                    return;
+                }
+            }
+        });
+        Ok(super::Streamed {
+            entry,
+            bytes: arrive,
+        })
     }
 
     pub async fn write(
@@ -764,6 +894,59 @@ fn from_wire(entry: wire_files::Entry) -> Entry {
         uid: entry.uid,
         gid: entry.gid,
         symlink: entry.symlink,
+    }
+}
+
+/// A file init opened for this gateway and holds for as long as this lives:
+/// dropping it ends what is asked, and init lets the file go.
+pub struct Opened {
+    ask: mpsc::Sender<Bytes>,
+    answers: Streaming<Chunk>,
+    path: FilePath,
+    user: Option<String>,
+}
+
+impl Opened {
+    /// At most `length` bytes of the opened file from `offset`.
+    pub async fn piece(&mut self, offset: u64, length: u32) -> Result<Bytes, FileFailed> {
+        let gone =
+            || FileFailed::Unreachable("the file opened in the machine was let go".to_owned());
+        let asked = wire_files::OpenRequest {
+            request: Some(wire_files::open_request::Request::Piece(
+                wire_files::Piece {
+                    offset,
+                    length: u64::from(length),
+                },
+            )),
+        };
+        self.ask
+            .send(Bytes::from(asked.encode_to_vec()))
+            .await
+            .map_err(|_| gone())?;
+        let answer = self
+            .answers
+            .message()
+            .await
+            .map_err(|status| file_failure(&self.path, self.user.as_deref(), &status))?
+            .ok_or_else(gone)?;
+        match wire_files::Opened::decode(answer.bytes.as_slice())
+            .map_err(|error| FileFailed::Unreachable(error.to_string()))?
+            .opened
+        {
+            // Asked and answered are paired by their order: an answer for
+            // another offset than the one asked is a failure, never handed
+            // to this read as if it were its piece.
+            Some(wire_files::opened::Opened::Piece(read)) if read.offset == offset => {
+                Ok(Bytes::from(read.bytes))
+            }
+            Some(wire_files::opened::Opened::Piece(read)) => Err(FileFailed::Unreachable(format!(
+                "init answered the piece at {} of the opened file when the one at {offset} was asked",
+                read.offset
+            ))),
+            _ => Err(FileFailed::Unreachable(
+                "init answered a piece of the opened file with something else".to_owned(),
+            )),
+        }
     }
 }
 
@@ -958,5 +1141,157 @@ mod gone {
             "it ended after {:?}",
             silenced.elapsed()
         );
+    }
+}
+
+/// Passes what comes from the machine to `writing`, until it ends there: a
+/// call that breaks, or an answer that cannot be read, cuts the connection
+/// (its reader reads a reset, `cut` is marked first), never ends it as if it
+/// were whole.
+async fn from_the_machine<S>(
+    mut answers: S,
+    mut writing: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    cut: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) where
+    S: tokio_stream::Stream<Item = Result<Chunk, Status>> + Unpin,
+{
+    loop {
+        let said = match answers.next().await {
+            Some(Ok(chunk)) => wire::Chunk::decode(chunk.bytes.as_slice()).ok(),
+            None => {
+                let _ = writing.shutdown().await;
+                return;
+            }
+            Some(Err(status)) => {
+                tracing::debug!(%status, "a forwarded connection's call broke");
+                None
+            }
+        };
+        let Some(said) = said else {
+            cut.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = writing.shutdown().await;
+            return;
+        };
+        if writing.write_all(&said.bytes).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// A connection forwarded into the machine, read as it came: where its call
+/// broke it reads a reset, never the end that a whole one reads, so that
+/// what it is passed to is cut too (an SSH channel closed without its EOF).
+struct Cuttable {
+    pipe: tokio::io::DuplexStream,
+    cut: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl tokio::io::AsyncRead for Cuttable {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let read = std::task::ready!(std::pin::Pin::new(&mut self.pipe).poll_read(cx, buf));
+        let ended = read.is_ok() && buf.filled().len() == before && buf.remaining() > 0;
+        std::task::Poll::Ready(
+            match ended && self.cut.load(std::sync::atomic::Ordering::SeqCst) {
+                true => Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "the call into the machine broke",
+                )),
+                false => read,
+            },
+        )
+    }
+}
+
+impl tokio::io::AsyncWrite for Cuttable {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.pipe).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.pipe).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.pipe).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod forwarded_tests {
+    use tokio::io::AsyncReadExt;
+
+    use super::*;
+
+    fn chunk(bytes: &[u8]) -> Result<Chunk, Status> {
+        Ok(Chunk {
+            bytes: wire::Chunk {
+                bytes: bytes.to_vec(),
+            }
+            .encode_to_vec(),
+        })
+    }
+
+    async fn read(answers: Vec<Result<Chunk, Status>>) -> (Vec<u8>, std::io::Result<usize>) {
+        let (ours, theirs) = tokio::io::duplex(64);
+        let cut = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (_reading, writing) = tokio::io::split(ours);
+        tokio::spawn(from_the_machine(
+            tokio_stream::iter(answers),
+            writing,
+            std::sync::Arc::clone(&cut),
+        ));
+        let mut connection = Cuttable { pipe: theirs, cut };
+        let mut got = Vec::new();
+        let mut buffer = [0; 16];
+        loop {
+            match connection.read(&mut buffer).await {
+                Ok(0) => return (got, Ok(0)),
+                Ok(count) => got.extend_from_slice(&buffer[..count]),
+                Err(error) => return (got, Err(error)),
+            }
+        }
+    }
+
+    /// A forwarded connection whose call into the machine ends there reads
+    /// all it carried, then its end.
+    #[tokio::test]
+    async fn a_forwarded_connection_that_ended_in_the_machine_reads_its_end() {
+        let (got, ended) = read(vec![chunk(b"all "), chunk(b"of it")]).await;
+        assert_eq!(got, b"all of it");
+        assert_eq!(ended.unwrap(), 0);
+    }
+
+    /// One whose call broke reads what came, then a reset, never an end, so
+    /// that the SSH channel it is bridged to is closed without its EOF.
+    #[tokio::test]
+    async fn a_forwarded_connection_whose_call_broke_reads_a_reset_not_its_end() {
+        for broken in [
+            Err(Status::unavailable("the worker went away")),
+            Ok(Chunk {
+                bytes: vec![0xff; 3],
+            }),
+        ] {
+            let (got, ended) = read(vec![chunk(b"some"), broken]).await;
+            assert_eq!(got, b"some");
+            assert_eq!(
+                ended.map_err(|error| error.kind()),
+                Err(std::io::ErrorKind::ConnectionReset)
+            );
+        }
     }
 }

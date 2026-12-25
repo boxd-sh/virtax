@@ -20,8 +20,9 @@ use tokio::net::TcpStream;
 
 use super::control::{self, Controls};
 use super::machine::{self, Preface, Unanswered, Unreachable};
+use super::standing::{Holds, Standing};
 use super::wake::Wakes;
-use crate::state::{DnsName, Host, Learned};
+use crate::state::{DnsName, Learned};
 
 type Body = BoxBody<Bytes, hyper::Error>;
 
@@ -48,7 +49,7 @@ const HOP_BY_HOP: [HeaderName; 6] = [
 ];
 
 pub enum Upstream {
-    Machine { host: Box<Host>, wakes: Wakes },
+    Machine { standing: Standing, wakes: Wakes },
     Console(Controls),
 }
 
@@ -97,12 +98,24 @@ impl Forwarding {
     }
 
     async fn pass(&self, mut request: Request<Incoming>) -> Response<Body> {
-        let at = match &self.to {
-            Upstream::Machine { host, wakes } => match wakes.reach(&self.learned, host).await {
-                Ok(at) => at.to_string(),
-                Err(unreachable) => return unanswered(Gone::from(&unreachable)),
-            },
-            Upstream::Console(_) => CONSOLES.to_owned(),
+        let (at, held) = match &self.to {
+            Upstream::Machine { standing, wakes } => {
+                let current = match standing.now() {
+                    Ok(current) => current,
+                    Err(lost) => {
+                        tracing::debug!(reason = %lost, "a request came as its connection ended");
+                        return unanswered(Gone::Nowhere);
+                    }
+                };
+                match wakes.reach(&self.learned, current.host()).await {
+                    Ok(at) => (
+                        at.to_string(),
+                        Some((standing.clone(), Holds::Target(current.host().to.clone()))),
+                    ),
+                    Err(unreachable) => return unanswered(Gone::from(&unreachable)),
+                }
+            }
+            Upstream::Console(_) => (CONSOLES.to_owned(), None),
         };
         let upgrading = upgrading(&request);
         let downstream = match upgrading {
@@ -152,7 +165,7 @@ impl Forwarding {
         match (downstream, response.status()) {
             (Some(downstream), StatusCode::SWITCHING_PROTOCOLS) => {
                 let upstream = hyper::upgrade::on(&mut response);
-                tokio::spawn(join(downstream, upstream));
+                tokio::spawn(join(downstream, upstream, held));
             }
             _ => strip(response.headers_mut(), Upgrading::No),
         }
@@ -164,6 +177,10 @@ pub async fn serve<S>(outside: S, forwarding: Forwarding)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let standing = match &forwarding.to {
+        Upstream::Machine { standing, .. } => Some(standing.clone()),
+        Upstream::Console(_) => None,
+    };
     let forwarding = Arc::new(forwarding);
     let service = hyper::service::service_fn(move |request| {
         let forwarding = Arc::clone(&forwarding);
@@ -183,11 +200,15 @@ where
         .http2()
         .initial_stream_window_size(STREAM_WINDOW)
         .initial_connection_window_size(CONNECTION_WINDOW);
-    if let Err(error) = server
-        .serve_connection_with_upgrades(TokioIo::new(outside), service)
-        .await
-    {
-        tracing::debug!(error = %error, "an https connection ended");
+    let serving = server.serve_connection_with_upgrades(TokioIo::new(outside), service);
+    tokio::select! {
+        biased;
+        lost = lost(standing.as_ref(), Holds::Host) => {
+            tracing::info!(reason = %lost, "ending the connection");
+        }
+        served = serving => if let Err(error) = served {
+            tracing::debug!(error = %error, "an https connection ended");
+        },
     }
 }
 
@@ -233,7 +254,18 @@ fn upstream(at: &str, uri: &Uri) -> Uri {
         .unwrap_or_else(|_| Uri::from_static("/"))
 }
 
-async fn join(downstream: hyper::upgrade::OnUpgrade, upstream: hyper::upgrade::OnUpgrade) {
+async fn lost(standing: Option<&Standing>, holds: Holds) -> super::standing::Lost {
+    match standing {
+        Some(standing) => standing.lost(holds).await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn join(
+    downstream: hyper::upgrade::OnUpgrade,
+    upstream: hyper::upgrade::OnUpgrade,
+    held: Option<(Standing, Holds)>,
+) {
     let (outside, machine) = match tokio::try_join!(downstream, upstream) {
         Ok(both) => both,
         Err(error) => {
@@ -243,15 +275,24 @@ async fn join(downstream: hyper::upgrade::OnUpgrade, upstream: hyper::upgrade::O
     };
     let mut outside = TokioIo::new(outside);
     let mut machine = TokioIo::new(machine);
-    if let Err(error) = tokio::io::copy_bidirectional_with_sizes(
+    let copied = tokio::io::copy_bidirectional_with_sizes(
         &mut outside,
         &mut machine,
         super::BUFFER,
         super::BUFFER,
-    )
-    .await
-    {
-        tracing::debug!(%error, "an upgraded connection broke");
+    );
+    let (standing, holds) = match held {
+        Some((standing, holds)) => (Some(standing), holds),
+        None => (None, Holds::Host),
+    };
+    tokio::select! {
+        biased;
+        lost = lost(standing.as_ref(), holds) => {
+            tracing::info!(reason = %lost, "ending an upgraded connection");
+        }
+        copied = copied => if let Err(error) = copied {
+            tracing::debug!(%error, "an upgraded connection broke");
+        },
     }
 }
 

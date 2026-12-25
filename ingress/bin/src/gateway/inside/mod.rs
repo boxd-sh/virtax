@@ -217,6 +217,9 @@ pub enum FileFailed {
     IoError(FilePath),
     #[error("the machine has no such user")]
     NoSuchUser(String),
+    /// The machine holds as many files open for reading as it may.
+    #[error("Too many open files")]
+    TooManyOpen,
     #[error("{0}")]
     Unreachable(String),
 }
@@ -233,6 +236,49 @@ pub struct Contents {
     pub bytes: Bytes,
 }
 
+/// A regular file of the machine opened once to be read: the file that was at
+/// its path at the opening, read at any offset in any order, whatever is
+/// renamed over the path or removed from it meanwhile, until it is dropped.
+pub struct Held {
+    entry: Entry,
+    holding: Holding,
+}
+
+enum Holding {
+    Fake(Arc<std::fs::File>, FilePath),
+    Reach(Box<reach::Opened>),
+}
+
+impl Held {
+    /// The file as it was at its opening.
+    pub fn entry(&self) -> &Entry {
+        &self.entry
+    }
+
+    /// At most `length` bytes of the file from `offset`: fewer only at its
+    /// end, none past it.
+    pub async fn piece(&mut self, offset: u64, length: u32) -> Result<Bytes, FileFailed> {
+        match &mut self.holding {
+            Holding::Fake(file, path) => fake::piece(Arc::clone(file), path, offset, length).await,
+            Holding::Reach(opened) => opened.piece(offset, length).await,
+        }
+    }
+}
+
+/// What opening a file to be read came to: held, or an init of a build
+/// before `Open`, which can only be read at its path anew for each piece.
+pub enum Opening {
+    Held(Box<Held>),
+    Unknown,
+}
+
+/// A regular file of the machine read once from its start to its end: its
+/// entry, then its bytes as they come.
+pub struct Streamed {
+    pub entry: Entry,
+    pub bytes: mpsc::Receiver<Result<Bytes, FileFailed>>,
+}
+
 #[derive(Debug, Clone)]
 pub enum Backend {
     Fake(Arc<Fake>),
@@ -242,6 +288,12 @@ pub enum Backend {
 impl Backend {
     pub fn fake(root: PathBuf) -> Self {
         Self::Fake(Arc::new(Fake::new(root)))
+    }
+
+    /// A fake whose init is of a build before `Open`.
+    #[cfg(test)]
+    pub fn fake_without_open(root: PathBuf) -> Self {
+        Self::Fake(Arc::new(Fake::new(root).without_open()))
     }
 
     pub fn init(&self, machine: &MachineId) -> Init {
@@ -367,6 +419,23 @@ impl Files {
         match &self.init {
             Init::Fake(fake, _) => fake.read(path, offset, length).await,
             Init::Reach(reach) => reach.read(self.user.as_deref(), path, offset, length).await,
+        }
+    }
+
+    /// The regular file at `path` opened once, to be read at any offset
+    /// until the answer is dropped.
+    pub async fn open(&self, path: FilePath) -> Result<Opening, FileFailed> {
+        match &self.init {
+            Init::Fake(fake, _) => fake.open(path).await,
+            Init::Reach(reach) => reach.open(self.user.as_deref(), path).await,
+        }
+    }
+
+    /// The regular file at `path` read once, from its start to its end.
+    pub async fn stream(&self, path: FilePath) -> Result<Streamed, FileFailed> {
+        match &self.init {
+            Init::Fake(fake, _) => fake.stream(path).await,
+            Init::Reach(reach) => reach.stream(self.user.as_deref(), path).await,
         }
     }
 

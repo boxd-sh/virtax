@@ -1,0 +1,235 @@
+#!/bin/bash
+# Tests worker/try/nightly/perf on this computer, against no staging: the stage is loaded as a module and its parts
+# are run on a stand-in of the operations stage's Operations (its timings given here) and a stand-in stage. Checked:
+# each part's figures under their own names, as p50, p90 and worst (nearest rank) with the count; the memory checked
+# after each wake and the worker's part read for each; a part that runs out of its share of the budget stops and says
+# how many samples it took; each point removed once ready; the memory writer running the stress stage's loop and the
+# disk writer its 4 KiB synced writes on a disk of its own, each removed, the disk writer seen to have written; the moves skipped, in words, without two workers alive, serving and included, and timed with two; and the
+# parts after the wakes left out when the wakes' machine was not made.
+#
+#   worker/try/nightly/perf-test
+set -uo pipefail
+stage=$(cd "$(dirname "$0")" && pwd)
+NIGHTLY_PERF_SAMPLES=5 NIGHTLY_PERF_MOVES=4 python3 - "$stage" <<'PY'
+import importlib.machinery
+import importlib.util
+import sys
+import time
+
+here = sys.argv[1]
+sys.path.insert(0, here)
+loader = importlib.machinery.SourceFileLoader("perf", f"{here}/perf")
+spec = importlib.util.spec_from_loader("perf", loader)
+perf = importlib.util.module_from_spec(spec)
+loader.exec_module(perf)
+nightly = perf.nightly
+bad = 0
+
+
+def check(name, ok):
+    global bad
+    print(("ok: " if ok else "FAILED: ") + name)
+    bad += 0 if ok else 1
+
+
+class Stage:
+    def __init__(self, nodes=None):
+        self.figures, self.checks, self.notes, self.removed = {}, [], [], []
+        self.sha, self.vx_path, self.run, self.label = "abc", "/vx", "t", "virtax.test=nightly-t"
+        self.nodes = nodes or {"members": []}
+        self.spare = 100.0
+
+    def figure(self, name, value, unit, better):
+        self.figures[name] = (value, unit, better)
+
+    def check(self, name, ok, detail=""):
+        self.checks.append((name, ok, detail))
+
+    def say(self, line):
+        pass
+
+    def remove(self, kind, ident, patience=120):
+        self.removed.append((kind, ident))
+        return True
+
+    def vx(self, *args, timeout=60, as_json=True):
+        return True, self.nodes, None
+
+    def left(self):
+        return self.spare
+
+
+class Ops:
+    """The operations stage's Operations, its answers given: hibernates of 1.0 + n/10 s, wakes of WAKES s, the
+    worker's part of each wake 0.1 s shorter, points ready in 2 s, moves of 3 s between worker-0 and worker-1."""
+    label = "virtax.test=nightly-t"
+    WAKES = [0.120, 0.125, 0.130, 0.122, 0.180]
+
+    def __init__(self, stage, held=True, writes=7):
+        self.stage, self.held, self.made, self.n, self.waking, self.on = stage, held, [], 0, 0, "worker-0"
+        self.writes = writes
+        self.commands = []
+
+    def disk_from_image(self, image):
+        return "dsk", 1.0
+
+    def machine(self, disk, *extra, memory="2G", command=("sleep", "infinity")):
+        self.commands.append((extra, command))
+        return f"mch-{len(self.commands)}", 1.0
+
+    def disk_empty(self, size):
+        return f"dsk-{size}", 1.0
+
+    def inside(self, machine, script, timeout=120):
+        self.reads = getattr(self, "reads", 0) + 1
+        return True, str(self.reads * self.writes)
+
+    def marked(self, machine):
+        return "marker"
+
+    def holds(self, machine, marker):
+        return self.held
+
+    def must(self, *args, timeout=240, as_json=True):
+        if args[:2] == ("machine", "hibernate"):
+            self.n += 1
+            return {}, 0.0, 1.0 + (self.n % 5) / 10
+        if args[:2] == ("machine", "move"):
+            self.on = "worker-1" if self.on == "worker-0" else "worker-0"
+            return {}, 10.0, 13.0
+        if args[:2] == ("machine", "get"):
+            return {"on": self.on}, 0.0, 0.0
+        raise AssertionError(args)
+
+    def through(self, call, until, kind=None, timeout=240, poll=0.02):
+        if call[:2] == ["machine", "wake"]:
+            self.waking += 1
+            return {}, self.WAKES[(self.waking - 1) % len(self.WAKES)]
+        if call[:2] == ["machine", "capture"]:
+            self.n += 1
+            return {"id": f"pnt{self.n}"}, 2.0
+        raise AssertionError(call)
+
+    @staticmethod
+    def answering(machine="$id"):
+        return "true"
+
+    def worker_wake(self, machine, logs, sizes):
+        return self.WAKES[(self.waking - 1) % len(self.WAKES)] - 0.1
+
+    def name(self, what):
+        return what
+
+
+nightly.worker_log = lambda worker: f"/log/{worker}"
+nightly.log_size = lambda worker, path: 0
+nightly.move_held = lambda worker, path, since, machine: (40.0, 30.0)
+far = time.monotonic() + 3600
+
+# The wakes: five, every figure under its name, the memory and the worker's part said for each.
+s = Stage()
+p = perf.Perf(s)
+p.ops = Ops(s)
+p.wakes(far)
+f = s.figures
+check("the wake's figures are p50, p90, worst and the count, in ms",
+      f.get("perf_wake_answer_ms_p50", (None,))[0] == 125.0 and f["perf_wake_answer_ms_p90"][0] == 180.0
+      and f["perf_wake_answer_ms_worst"][0] == 180.0 and f["perf_wake_answer_ms_count"][0] == 5
+      and f["perf_wake_answer_ms_p50"][1] == "ms")
+check("the worker's own part of a wake has its own figures",
+      abs(f.get("perf_wake_worker_ms_p50", (0,))[0] - 25.0) < 1e-6 and f["perf_wake_worker_ms_count"][0] == 5)
+check("hibernate is in seconds", f.get("perf_hibernate_seconds_p50", (None, None))[1] == "s"
+      and f["perf_hibernate_seconds_count"][0] == 5)
+check("each wake's memory and the worker's part pass as checks",
+      [(name, ok) for name, ok, _ in s.checks] == [("a woken machine holds its memory", True),
+                                                   ("the worker says its own part of each wake", True)])
+
+s = Stage()
+p = perf.Perf(s)
+p.ops = Ops(s, held=False)
+p.wakes(far)
+check("a wake that loses the memory fails its check, saying how many",
+      ("a woken machine holds its memory", False, "0 of 5 wakes") in s.checks)
+
+# A part out of its share of the budget stops, and says how many samples it took.
+s = Stage()
+p = perf.Perf(s)
+p.ops = Ops(s)
+p.wakes(time.monotonic())
+check("a part with no time left takes no sample, and its count says 0",
+      s.figures.get("perf_wake_answer_ms_count", (None,))[0] == 0 and "perf_wake_answer_ms_p50" not in s.figures
+      and any("wakes: 0 of 5 samples" in note for note in s.notes))
+
+# The captures: idle, with the stress stage's writer and with a disk writer, each point removed once ready.
+s = Stage()
+p = perf.Perf(s)
+p.ops = Ops(s)
+p.machine = "mch0"
+p.captures(far)
+check("the captures' waits have their own figures: idle, writing to memory, writing to disk",
+      s.figures.get("perf_point_wait_ms_idle_p50", (None,))[0] == 2000.0
+      and s.figures.get("perf_point_wait_ms_writer_count", (None,))[0] == 5
+      and s.figures.get("perf_point_wait_ms_disk_writer_count", (None,))[0] == 5)
+check("each point is removed once ready", [k for k, _ in s.removed].count("point") == 15)
+check("the memory writer runs the stress stage's loop, and is removed",
+      p.ops.commands[0] == ((), ("sh", "-c", perf.stress.LOOP)) and ("machine", "mch-1") in s.removed)
+check("the disk writer has a 4 GiB disk of its own at /data, writes 4 KiB pieces with an fsync, and is removed",
+      p.ops.commands[1] == (("--block", "data=dsk-4G:/data"), ("sh", "-c", perf.DISK_WRITER))
+      and "bs=4096 count=1024" in perf.DISK_WRITER and "conv=notrunc,fsync" in perf.DISK_WRITER
+      and ("machine", "mch-2") in s.removed)
+check("the disk writer's having written is a passed check",
+      ("the disk writer wrote while its machine was captured", True,
+       "7 seconds of 4 MiB written before the captures, 14 after") in s.checks)
+s = Stage()
+p = perf.Perf(s)
+p.ops = Ops(s, writes=0)
+p.machine = "mch0"
+p.captures(far)
+check("a disk writer that wrote nothing fails its check",
+      any(name == "the disk writer wrote while its machine was captured" and not ok for name, ok, _ in s.checks))
+
+# The moves: skipped without two workers, timed with them.
+one = {"members": [{"kind": "worker", "name": "worker-0", "health": "alive", "membership": "serving",
+                    "placement": "included"},
+                   {"kind": "worker", "name": "worker-1", "health": "alive", "membership": "draining",
+                    "placement": "included"}]}
+s = Stage(one)
+p = perf.Perf(s)
+p.ops = Ops(s)
+p.machine = "mch0"
+p.moves(far)
+check("without two workers serving, the moves are skipped in words",
+      not s.figures and any(note.startswith("moves skipped: 1 worker alive, serving and included (worker-0)")
+                            for note in s.notes))
+two = {"members": [dict(m, membership="serving") for m in one["members"]]}
+s = Stage(two)
+p = perf.Perf(s)
+p.ops = Ops(s)
+p.machine = "mch0"
+p.moves(far)
+check("the moves: four, each to the other worker, timed and held",
+      s.figures.get("perf_move_seconds_count", (None,))[0] == 4 and s.figures["perf_move_seconds_p50"][0] == 3.0
+      and s.figures["perf_move_held_ms_worst"][0] == 40.0
+      and ("a moved machine is on the other worker with its memory", True, "moved 4, memory kept 4, of 4") in s.checks)
+
+# The body: the parts after the wakes are left out when the wakes' machine was not made.
+s = Stage()
+
+
+class Failing(Ops):
+    def disk_from_image(self, image):
+        raise perf.operations.Gave("no disk")
+
+
+original = perf.operations.Operations
+perf.operations.Operations = Failing
+perf.body(s)
+perf.operations.Operations = original
+check("a wakes' part that fails is a failed check, and the parts after it are left out in words",
+      ("wakes gave what it should", False, "no disk") in s.checks
+      and any(note == "captures skipped: the wakes' machine was not made." for note in s.notes)
+      and any(note == "moves skipped: the wakes' machine was not made." for note in s.notes))
+
+print("PASS" if bad == 0 else f"FAIL ({bad})")
+sys.exit(1 if bad else 0)
+PY
