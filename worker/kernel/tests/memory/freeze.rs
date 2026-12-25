@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use virtax_host_module::{PAGE, Storage};
 
 use crate::common::{
@@ -246,5 +248,120 @@ fn a_freeze_of_a_region_mapped_mostly_read_only_is_brief_and_costs_few_faults_af
     );
     let shared = frozen_layer(&frozen);
     removed(&control, vec![(frozen, mapping)]);
+    forgotten(&control, [&shared]);
+}
+
+/// Sets the test hook `name` to hold the next written() streak that comes to
+/// its point, and says whether one is held there within `within`.
+fn hold_written(name: &str, within: Duration) -> bool {
+    std::fs::write(crate::away::hook(name), "1\n").expect("the module takes the test's hold");
+    held_written(name, within)
+}
+
+/// Whether a written() streak is held at the hook `name`, set already,
+/// within `within`.
+fn held_written(name: &str, within: Duration) -> bool {
+    let path = crate::away::hook(name);
+    let deadline = Instant::now() + within;
+    loop {
+        if std::fs::read_to_string(&path)
+            .expect("the hook reads")
+            .trim()
+            == "2"
+        {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn let_go(name: &str) {
+    std::fs::write(crate::away::hook(name), "0\n").expect("the module lets the hold go");
+}
+
+/// Two written() calls on one region at once never leave a page writable
+/// that a freeze then takes for read only: the second call took the marks
+/// of a write the first call's protect had let fault in, and the first then
+/// cleared that page's writable bit while its PTE was still writable. A
+/// freeze in between skipped the page, and the machine's next write went
+/// into the layer just frozen. Whatever order the module lets two calls run
+/// in, the frozen layer reads as it was frozen.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn two_written_calls_at_once_never_let_a_write_into_the_layer_a_freeze_froze() {
+    crate::away::test_hooks();
+    const SIZE: u64 = 64;
+    const PAGE_AT: u64 = 5;
+    let run = std::process::id();
+    let control = crate::common::open().unwrap();
+    let (region, mapping) = mapped(&control, SIZE, &[], &format!("written-twice-{run}"));
+    mapping.write(PAGE_AT, 0x11);
+    let name = region.name.clone();
+    let size = region.size;
+    let list = {
+        let name = name.clone();
+        move || {
+            let control = crate::common::open().unwrap();
+            control.written(&name, size).unwrap().unwrap()
+        }
+    };
+
+    // The first call holds with the page protected and its writable bit not
+    // yet cleared; the machine writes the page again, which faults it
+    // writable and marks it.
+    let first = std::thread::spawn(list.clone());
+    assert!(
+        hold_written("hold_written_protected", Duration::from_secs(30)),
+        "the first written() call protects the page and holds"
+    );
+    mapping.write(PAGE_AT, 0x22);
+    // A second call takes that mark and holds before its own protect, if the
+    // module lets it run beside the first at all.
+    let second = std::thread::spawn(list);
+    let beside = hold_written("hold_written_taken", Duration::from_secs(1));
+    let_go("hold_written_protected");
+    first.join().expect("the first written() call ends");
+    let frozen = freeze(&control, &region);
+    let shared = frozen_layer(&frozen);
+    // The machine writes the page after the freeze: it must fault and copy
+    // up, never land in the layer just frozen.
+    mapping.write(PAGE_AT, 0x33);
+    if !beside {
+        assert!(
+            held_written("hold_written_taken", Duration::from_secs(30)),
+            "the second written() call runs once the first has ended"
+        );
+    }
+    let_go("hold_written_taken");
+    second.join().expect("the second written() call ends");
+    assert_eq!(
+        mapping.page(PAGE_AT)[100],
+        0x33,
+        "the machine reads its own write"
+    );
+
+    let (over, reader) = mapped(
+        &control,
+        SIZE,
+        std::slice::from_ref(&shared),
+        &format!("written-twice-reader-{run}"),
+    );
+    let in_frozen = reader.page(PAGE_AT)[100];
+    println!(
+        "virtax-try: two written() calls at once ({}): the frozen layer reads {in_frozen:#x} where 0x22 was frozen",
+        if beside {
+            "the second ran beside the first"
+        } else {
+            "the second waited for the first"
+        }
+    );
+    assert_eq!(
+        in_frozen, 0x22,
+        "the frozen layer holds what was written before the freeze, not the write after it"
+    );
+    removed(&control, vec![(over, reader), (frozen, mapping)]);
     forgotten(&control, [&shared]);
 }
