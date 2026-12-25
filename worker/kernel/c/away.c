@@ -169,27 +169,69 @@ void virtax_hold_writeback(void)
 
 /*
  * For the module's tests: set to 1, the next unlocked read of the put-away
- * file waits before it reads until it is set to 0 again; it reads 2 while
- * the read waits.
+ * file waits before it reads, reading 2 while it waits. Set to 0, it reads
+ * and goes on. Set to 3, it reads and waits again once it has read and
+ * before it judges whether what it read is the page's (a bring, a storage
+ * read: virtax_away_hold_judged), reading 4 while it waits, until set to 0.
  */
 static uint hold_reads;
 module_param(hold_reads, uint, 0600);
-MODULE_PARM_DESC(hold_reads, "for tests: 1 holds the next unlocked read of the put-away file, reading 2 while held, until set to 0");
+MODULE_PARM_DESC(hold_reads, "for tests: 1 holds the next unlocked read of the put-away file before it reads (2 while held); 3 then holds it again once read, before it is judged (4 while held); 0 lets it go");
+/* The task whose read hold_reads holds, for its second hold. */
+static struct task_struct *held_reader;
 
 void virtax_away_hold_read(void)
 {
 	if (cmpxchg(&hold_reads, 1, 2) != 1)
 		return;
-	while (READ_ONCE(hold_reads))
+	WRITE_ONCE(held_reader, current);
+	while (READ_ONCE(hold_reads) == 2)
 		msleep(1);
 }
 
-#else
-
-/* Built without the tests' hooks (VIRTAX_MODULE_TEST_HOOKS): no read is held. */
-void virtax_away_hold_read(void)
+void virtax_away_hold_judged(void)
 {
+	if (READ_ONCE(held_reader) != current)
+		return;
+	WRITE_ONCE(held_reader, NULL);
+	if (cmpxchg(&hold_reads, 3, 4) != 3)
+		return;
+	while (READ_ONCE(hold_reads) == 4)
+		msleep(1);
 }
+
+/*
+ * For the module's tests: set to 1, the next read of pages put away that
+ * has looked at their entries waits there, before it counts itself as a
+ * read on its way (readAway), reading 2 while it waits, until set to 0.
+ */
+static uint hold_listed;
+module_param(hold_listed, uint, 0600);
+MODULE_PARM_DESC(hold_listed, "for tests: 1 holds the next read of pages put away once it has their entries and before it counts itself (2 while held), until set to 0");
+
+void virtax_away_hold_listed(void)
+{
+	if (cmpxchg(&hold_listed, 1, 2) != 1)
+		return;
+	while (READ_ONCE(hold_listed) == 2)
+		msleep(1);
+}
+
+/*
+ * For the module's tests: a slot plus one that the next slot taken is, if
+ * it is free (the rest of its run follows it as ever); 0 for none. Read and
+ * cleared at once by the next take.
+ */
+static uint steer_slot;
+module_param(steer_slot, uint, 0600);
+MODULE_PARM_DESC(steer_slot, "for tests: the slot plus one the next page put away takes, if free; 0 for none");
+
+u32 virtax_away_steered(void)
+{
+	return xchg(&steer_slot, 0);
+}
+
+#else
 
 /* Built without the tests' hooks (VIRTAX_MODULE_TEST_HOOKS): no write-back is failed or held. */
 bool virtax_fail_writeback(void)

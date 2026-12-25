@@ -85,6 +85,7 @@ export fn virtax_storage_pages(layer: *Layer, first: u64, count: u64, bounces: [
         at[listed] = offset;
         listed += 1;
     }
+    if (listed >= 2) kernel.away.holdListed();
     if (listed >= 2) Away.readAway(layer.store, indices[0..listed], slots[0..listed], into[0..listed], done[0..listed]);
     for (done[0..listed], at[0..listed]) |was, offset| read[offset] = was;
     for (0..many) |offset| {

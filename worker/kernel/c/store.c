@@ -76,10 +76,18 @@ static bool virtax_counted(void *entry)
  * its slot and again after it says whether the bytes read are that very
  * writing's, and not of the slot freed and taken again meanwhile, for this
  * page or another, while the read was on its way.
+ *
+ * The writing has 31 bits: it comes round to the same value after 2^31
+ * put-aways, over an hour of putting away at 2 GB/s, so a read is fooled
+ * only if it lasts that long and its page is then put away in the same
+ * slot with the same writing. The Zig (Away.zig) has the same bits.
  */
-#define VIRTAX_SLOT_BITS 40
+#define VIRTAX_SLOT_BITS 32
 #define VIRTAX_SLOT_MASK ((1ULL << VIRTAX_SLOT_BITS) - 1)
-#define VIRTAX_WRITINGS (1ULL << 22)
+/* The writing takes every bit an entry has left: an xarray value holds 63. */
+#define VIRTAX_WRITINGS (1ULL << (63 - VIRTAX_SLOT_BITS))
+
+static_assert(BITS_PER_XA_VALUE == 63, "a put-away entry's slot and writing fill an xarray value's 63 bits");
 
 static atomic64_t virtax_writing = ATOMIC64_INIT(0);
 
@@ -512,6 +520,10 @@ struct page *virtax_store_read(struct xarray *store, u64 index, struct page *bou
 		 * changed meanwhile (brought back, the file let go of), look again.
 		 */
 		read = virtax_away_read((put_away & VIRTAX_SLOT_MASK) - 1, bounce) == 0;
+#ifdef VIRTAX_TEST_HOOKS
+		if (read)
+			virtax_away_hold_judged();
+#endif
 		if (virtax_store_entry(store, index) == put_away) {
 			if (read)
 				return bounce;

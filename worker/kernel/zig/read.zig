@@ -93,6 +93,7 @@ fn readAways(scratch: *Scratch, first: u64, looked: u64) Error!void {
             scratch.done[count] = false;
             count += 1;
         }
+        kernel.away.holdListed();
         Away.readAway(store, scratch.indices[0..count], scratch.slots[0..count], scratch.into[0..count], scratch.done[0..count]);
         for (scratch.indices[0..count], scratch.done[0..count]) |index, done| {
             const offset = index - first;

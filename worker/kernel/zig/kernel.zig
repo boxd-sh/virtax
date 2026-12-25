@@ -243,6 +243,9 @@ pub const away = struct {
     extern fn virtax_away_pause() void;
     extern fn virtax_away_rest() void;
     extern fn virtax_away_hold_read() void;
+    extern fn virtax_away_hold_judged() void;
+    extern fn virtax_away_steered() u32;
+    extern fn virtax_away_hold_listed() void;
     extern fn virtax_away_dying() bool;
     pub const held = virtax_held_pages;
     pub const kick = virtax_away_kick;
@@ -254,7 +257,17 @@ pub const away = struct {
     pub const pause = virtax_away_pause;
     pub const rest = virtax_away_rest;
     /// For the module's tests only (hold_reads): holds an unlocked read
-    /// before it reads, once, while a test asks.
+    /// before it reads, once, while a test asks. A module built without
+    /// the hooks has an empty inline function here (c/hooks.h).
     pub const holdRead = virtax_away_hold_read;
+    /// For the module's tests only (hold_reads): holds the read held
+    /// before it read again, once read and before what it read is judged.
+    pub const holdJudged = virtax_away_hold_judged;
+    /// For the module's tests only (steer_slot): the slot plus one the
+    /// next slot taken is, or 0.
+    pub const steered = virtax_away_steered;
+    /// For the module's tests only (hold_listed): holds a read of pages put
+    /// away once it has their entries and before it counts itself.
+    pub const holdListed = virtax_away_hold_listed;
     pub const dying = virtax_away_dying;
 };
