@@ -1,10 +1,26 @@
 #include <linux/slab.h>
+#include <linux/vmalloc.h>
 #include <linux/uaccess.h>
 
 #include "virtax.h"
 
+#ifdef VIRTAX_TEST_HOOKS
+/*
+ * For the module's tests: while set, the module's heap takes every
+ * allocation from vmalloc, which leaves a guard page after it, so that a
+ * read past the end of what was allocated faults at once.
+ */
+static bool vmalloc_heap;
+module_param(vmalloc_heap, bool, 0600);
+MODULE_PARM_DESC(vmalloc_heap, "for tests: the module's heap allocates from vmalloc while set");
+#endif
+
 void *virtax_alloc(size_t size)
 {
+#ifdef VIRTAX_TEST_HOOKS
+	if (READ_ONCE(vmalloc_heap))
+		return vzalloc(size);
+#endif
 	return kvzalloc(size, GFP_KERNEL);
 }
 

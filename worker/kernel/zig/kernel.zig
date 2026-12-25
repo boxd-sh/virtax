@@ -80,6 +80,7 @@ pub const store = struct {
     extern fn virtax_store_next(of: *Store, index: *u64) bool;
     extern fn virtax_store_export(of: *Store, to: *File) c_int;
     extern fn virtax_store_slot(of: *Store, index: u64) u64;
+    extern fn virtax_store_entry(of: *Store, index: u64) u64;
     extern fn virtax_store_put_away(of: *Store, index: u64, page: *Page, slot: u64) bool;
     extern fn virtax_store_restore(of: *Store, index: u64, slot: u64, page: *Page) bool;
     pub const restore = virtax_store_restore;
@@ -87,7 +88,7 @@ pub const store = struct {
     extern fn virtax_store_put(of: *Store) void;
     pub const hold = virtax_store_hold;
     pub const put = virtax_store_put;
-    extern fn virtax_store_bring(of: *Store, index: u64, slot: u64, page: *Page, brought: *bool) ?*Page;
+    extern fn virtax_store_bring(of: *Store, index: u64, entry: u64, page: *Page, brought: *bool) ?*Page;
     extern fn virtax_store_drop(of: *Store, index: u64, page: *Page) bool;
     extern fn virtax_store_next_page(of: *Store, index: *u64) bool;
     extern fn virtax_store_read(of: *Store, index: u64, bounce: *Page) ?*Page;
@@ -105,6 +106,9 @@ pub const store = struct {
     pub const next = virtax_store_next;
     pub const writeTo = virtax_store_export;
     pub const slot = virtax_store_slot;
+    /// The whole entry of a page put away: its slot plus one, and the
+    /// writing it was put away in (Away.slotOf takes the slot from it).
+    pub const entry = virtax_store_entry;
     pub const putAway = virtax_store_put_away;
     pub const bring = virtax_store_bring;
     pub const drop = virtax_store_drop;
@@ -237,6 +241,11 @@ pub const away = struct {
     extern fn virtax_away_wait(seen: u64) c_int;
     extern fn virtax_away_now() u64;
     extern fn virtax_away_pause() void;
+    extern fn virtax_away_rest() void;
+    extern fn virtax_away_hold_read() void;
+    extern fn virtax_away_hold_judged() void;
+    extern fn virtax_away_steered() u32;
+    extern fn virtax_away_hold_listed() void;
     extern fn virtax_away_dying() bool;
     pub const held = virtax_held_pages;
     pub const kick = virtax_away_kick;
@@ -246,5 +255,19 @@ pub const away = struct {
     pub const wait = virtax_away_wait;
     pub const now = virtax_away_now;
     pub const pause = virtax_away_pause;
+    pub const rest = virtax_away_rest;
+    /// For the module's tests only (hold_reads): holds an unlocked read
+    /// before it reads, once, while a test asks. A module built without
+    /// the hooks has an empty inline function here (c/hooks.h).
+    pub const holdRead = virtax_away_hold_read;
+    /// For the module's tests only (hold_reads): holds the read held
+    /// before it read again, once read and before what it read is judged.
+    pub const holdJudged = virtax_away_hold_judged;
+    /// For the module's tests only (steer_slot): the slot plus one the
+    /// next slot taken is, or 0.
+    pub const steered = virtax_away_steered;
+    /// For the module's tests only (hold_listed): holds a read of pages put
+    /// away once it has their entries and before it counts itself.
+    pub const holdListed = virtax_away_hold_listed;
     pub const dying = virtax_away_dying;
 };
