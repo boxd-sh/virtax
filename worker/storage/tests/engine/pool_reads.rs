@@ -332,3 +332,127 @@ fn checkpoint_places(place: &Place, layer: &str) -> Vec<u64> {
         })
         .collect()
 }
+
+/// A pool whose reads, once `armed`, are held until `fail_held` answers
+/// each of them as failed.
+#[derive(Default)]
+struct HeldThenFailed {
+    armed: AtomicBool,
+    held: Mutex<Vec<ReadDone>>,
+}
+
+struct HoldsReads {
+    pool: Arc<dyn PoolIo>,
+    reads: Arc<HeldThenFailed>,
+}
+
+impl through::Through for HoldsReads {
+    fn inner(&self) -> &dyn PoolIo {
+        &*self.pool
+    }
+
+    fn read_then(&self, at: u64, len: usize, done: ReadDone) {
+        match self.reads.armed.load(Ordering::SeqCst) {
+            true => self.reads.held.lock().expect("held").push(done),
+            false => self.pool.read_then(at, len, done),
+        }
+    }
+}
+
+through!(HoldsReads);
+
+impl HeldThenFailed {
+    fn holding(&self) -> usize {
+        self.held.lock().expect("held").len()
+    }
+
+    fn fail_held(&self) {
+        self.armed.store(false, Ordering::SeqCst);
+        let held = std::mem::take(&mut *self.held.lock().expect("held"));
+        for done in held {
+            done(Err(PoolFailure(String::from(
+                "a read the pool did not answer",
+            ))));
+        }
+    }
+}
+
+/// Two reads of one chunk the pool has and this worker does not: the first
+/// begins its fetch, the second joins it for a part the fetch reads in a
+/// later, longer piece. The pool fails every piece: both reads fail, and
+/// neither waits for ever; once the pool answers, the disk reads as written.
+#[test]
+fn a_read_that_joins_a_fetch_whose_pool_read_fails_fails_too() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let first = place.worker("worker-0");
+    let disk = first.warm(&volume).expect("warm");
+    let mut model = Model::new(SIZE);
+    model.write(&disk, 0, &pattern(51, (2 * MIB) as usize));
+    disk.flush().expect("a flush");
+    first
+        .freeze(&volume, LayerName::from("v-1"))
+        .expect("a freeze");
+    settle(&first);
+    drop(disk);
+    assert!(first.stop(), "the server ended");
+    drop(first);
+    // A disk made of v-0, whole in the pool, on a worker that has none of it.
+    place
+        .record
+        .put("copy", SIZE, &["v-0"], Some("copy-0"), Some("worker-1"));
+    let reads = Arc::new(HeldThenFailed::default());
+    let pool = Arc::new(HoldsReads {
+        pool: place.base(),
+        reads: Arc::clone(&reads),
+    });
+    let second = place.worker_on("worker-1", pool as Arc<dyn PoolIo>);
+    let disk = second
+        .warm(&VolumeName::from("copy"))
+        .expect("opened from the pool");
+    reads.armed.store(true, Ordering::SeqCst);
+    let read_at = |at: u64| {
+        let disk = Arc::clone(&disk);
+        thread::spawn(move || {
+            let mut into = vec![0; 4096];
+            disk.read(at, &mut into)
+        })
+    };
+    let beginning = read_at(0);
+    let since = Instant::now();
+    while reads.holding() == 0 {
+        assert!(
+            since.elapsed() < Duration::from_secs(10),
+            "the fetch begins"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    let joining = read_at(512 << 10);
+    thread::sleep(Duration::from_millis(200));
+    assert!(!joining.is_finished(), "the second read waits on the fetch");
+    reads.fail_held();
+    let since = Instant::now();
+    while !(beginning.is_finished() && joining.is_finished()) {
+        assert!(
+            since.elapsed() < Duration::from_secs(10),
+            "every read of a fetch whose pool read failed ends: the first {}, the one that joined {}",
+            beginning.is_finished(),
+            joining.is_finished()
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        beginning.join().expect("a reader").is_err(),
+        "the first read fails"
+    );
+    assert!(
+        joining.join().expect("a reader").is_err(),
+        "the read that joined fails"
+    );
+    model.check(&disk);
+    drop(disk);
+    let _ = second.stop();
+}
