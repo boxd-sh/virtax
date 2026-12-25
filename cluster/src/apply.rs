@@ -4453,10 +4453,18 @@ pub fn points_taking_from<'a>(
         .into_iter()
 }
 
+/// Whether a point not failed names `secret`, counted on its index.
+fn named_by_a_point(state: &State, secret: &model::SecretRef) -> bool {
+    state
+        .table::<Points>()
+        .count::<crate::state::PointSecret>(&(secret.store.clone(), secret.name.clone()))
+        > 0
+}
+
 /// Why the secret `secret` is not removed: something refers to it, a point
 /// as a machine. Control asks it before it proposes the removal.
 pub fn secret_removal_refused(state: &State, secret: &model::SecretRef) -> Option<Refusal> {
-    (refers_to_secret(state, secret) || points_naming(state, secret).next().is_some()).then(|| {
+    (refers_to_secret(state, secret) || named_by_a_point(state, secret)).then(|| {
         model::SecretInUse {
             secret: Some(secret.clone()),
         }
@@ -4471,13 +4479,16 @@ pub fn secret_removal_refused(state: &State, secret: &model::SecretRef) -> Optio
 pub fn store_removal_refused(state: &State, store: &str) -> Option<Refusal> {
     let kept = state.table::<Stores>().get(&String::from(store))?;
     let store_seen = store_of(kept);
-    let by_a_point = points_taking_from(state, store).next().is_some()
+    let by_a_point = state
+        .table::<Points>()
+        .count::<crate::state::PointEnvFrom>(&String::from(store))
+        > 0
         || store_seen.secrets.iter().any(|name| {
             let secret = model::SecretRef {
                 store: String::from(store),
                 name: name.clone(),
             };
-            points_naming(state, &secret).next().is_some()
+            named_by_a_point(state, &secret)
         });
     (refers_to_store(state, &store_seen) || by_a_point).then(|| {
         model::StoreInUse {
