@@ -130,8 +130,8 @@ impl HostCredentials {
 }
 
 /// Keeps `host`'s credentials fresh until no client holds them: asked for
-/// before their end, and again when a store refuses them as ended, at most
-/// once each [`AGAIN`].
+/// before their end, and again when a store refuses them as ended; either
+/// way at most once each [`AGAIN`].
 pub(crate) async fn refreshing(host: Weak<HostCredentials>, mut expires: Timestamp) {
     let Some(ended) = host.upgrade().map(|host| Arc::clone(&host.ended)) else {
         return;
@@ -143,9 +143,14 @@ pub(crate) async fn refreshing(host: Weak<HostCredentials>, mut expires: Timesta
             true => Duration::ZERO,
             false => left.unsigned_abs(),
         };
+        // Never sooner than AGAIN after the last ask, by either way: a
+        // refresh that gives an end already past by this host's clock is
+        // not asked again at once.
+        let soonest = asked + AGAIN;
+        let timer = tokio::time::Instant::now() + left.saturating_sub(EARLY);
         tokio::select! {
-            () = tokio::time::sleep(left.saturating_sub(EARLY).max(Duration::from_secs(1))) => {}
-            () = ended.notified() => tokio::time::sleep_until(asked + AGAIN).await,
+            () = tokio::time::sleep_until(timer.max(soonest)) => {}
+            () = ended.notified() => tokio::time::sleep_until(soonest).await,
         }
         let Some(host) = host.upgrade() else {
             return;
