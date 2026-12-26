@@ -916,6 +916,45 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
+    /// Far past any wait that succeeds, however slow the machine: a wait
+    /// that reaches it never would have.
+    const NEVER: Duration = Duration::from_secs(30);
+
+    /// Waits until `done`, which a session's work done in the background
+    /// (a file closed as it is dropped, a session that ended) brings about.
+    async fn until(what: &str, mut done: impl FnMut() -> bool) {
+        let started = std::time::Instant::now();
+        while !done() {
+            assert!(started.elapsed() < NEVER, "{what} never came");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Whether the file at `path` holds `contents` now.
+    fn holds(path: &std::path::Path, contents: &[u8]) -> bool {
+        std::fs::read(path).is_ok_and(|now| now == contents)
+    }
+
+    /// Opens `path` once a file closed by being dropped has been closed: the
+    /// close goes in the background, and until it is done the open is
+    /// refused as one too many.
+    async fn opened_once_closed(sftp: &SftpSession, path: &str) {
+        let started = std::time::Instant::now();
+        loop {
+            match sftp.open(path).await {
+                Ok(_) => return,
+                Err(refused) if refused.to_string().contains("Too many open files") => {
+                    assert!(
+                        started.elapsed() < NEVER,
+                        "the file dropped was never closed"
+                    );
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(refused) => panic!("{refused}"),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_file_written_through_sftp_is_read_back_listed_renamed_and_removed() {
         let root = tempfile::tempdir().unwrap();
@@ -926,11 +965,8 @@ mod tests {
         file.write_all(b"hello, machine").await.unwrap();
         file.shutdown().await.unwrap();
         drop(file);
-        settle().await;
-        assert_eq!(
-            std::fs::read(root.path().join("notes/a.txt")).unwrap(),
-            b"hello, machine"
-        );
+        let written = root.path().join("notes/a.txt");
+        until("the file's close", || holds(&written, b"hello, machine")).await;
 
         let mut read = String::new();
         sftp.open("/notes/a.txt")
@@ -1346,8 +1382,7 @@ mod tests {
             "{refused}"
         );
         drop(held.pop());
-        settle().await;
-        sftp.open("/f").await.expect("one closed, another opened");
+        opened_once_closed(&sftp, "/f").await;
     }
 
     /// A file written through sftp is one file from its opening to its close:
@@ -1363,11 +1398,8 @@ mod tests {
         file.write_all(&vec![b'A'; 1 << 20]).await.unwrap();
         file.shutdown().await.unwrap();
         drop(file);
-        settle().await;
-        assert_eq!(
-            std::fs::read(root.path().join("put")).unwrap(),
-            vec![b'A'; 2 << 20]
-        );
+        let put = root.path().join("put");
+        until("the file's close", || holds(&put, &vec![b'A'; 2 << 20])).await;
     }
 
     #[tokio::test]
@@ -1381,8 +1413,8 @@ mod tests {
         file.write_all(b"ab").await.unwrap();
         file.shutdown().await.unwrap();
         drop(file);
-        settle().await;
-        assert_eq!(std::fs::read(root.path().join("f")).unwrap(), b"0123ab6789");
+        let f = root.path().join("f");
+        until("the file's close", || holds(&f, b"0123ab6789")).await;
     }
 
     /// MOST_HELD is the most handles a session has open, of every kind
@@ -1409,8 +1441,7 @@ mod tests {
         too_many(sftp.open("/f").await.err().expect("refused"));
         too_many(sftp.read_dir("/").await.err().expect("refused"));
         drop(open.pop());
-        settle().await;
-        sftp.open("/f").await.expect("one closed, another opened");
+        opened_once_closed(&sftp, "/f").await;
 
         let init = Backend::fake_without_open(root.path().to_path_buf())
             .init(&MachineId::from("m"))
@@ -1478,8 +1509,8 @@ mod tests {
     async fn a_session_keeps_at_most_so_much_for_its_files_open_for_writing() {
         const BOUND: u64 = 1 << 20;
         let root = tempfile::tempdir().unwrap();
-        let sftp =
-            session_within(root.path(), Budget::new(BOUND), Budget::new(MOST_BUFFERED)).await;
+        let kept = Budget::new(BOUND);
+        let sftp = session_within(root.path(), kept.clone(), Budget::new(MOST_BUFFERED)).await;
         let mut first = sftp.create("/first").await.unwrap();
         first
             .seek(std::io::SeekFrom::Start(BOUND - 1))
@@ -1508,7 +1539,10 @@ mod tests {
         written(&mut second, &[b'y'; 1 << 10]).await.unwrap();
         first.shutdown().await.unwrap();
         drop(first);
-        settle().await;
+        until("the first file's close", || {
+            kept.used.load(Ordering::Acquire) <= BOUND / 2
+        })
+        .await;
         let mut third = sftp.create("/third").await.unwrap();
         third
             .write_all(&vec![b'z'; (BOUND / 2) as usize])
@@ -1516,15 +1550,12 @@ mod tests {
             .unwrap();
         third.shutdown().await.unwrap();
         second.shutdown().await.unwrap();
-        settle().await;
-        assert_eq!(
-            std::fs::metadata(root.path().join("first")).unwrap().len(),
-            BOUND / 2
-        );
-        assert_eq!(
-            std::fs::read(root.path().join("third")).unwrap().len() as u64,
-            BOUND / 2
-        );
+        let length =
+            |name: &str| std::fs::metadata(root.path().join(name)).map_or(0, |file| file.len());
+        until("the files' closes", || {
+            length("first") == BOUND / 2 && length("third") == BOUND / 2
+        })
+        .await;
     }
 
     /// Every session on a node keeps at most so much together: what one
@@ -1547,12 +1578,10 @@ mod tests {
         larger(written(&mut waiting, b"y").await.expect_err("refused"));
         drop(filled);
         drop(one);
-        settle().await;
-        assert_eq!(
-            node.used.load(Ordering::Acquire),
-            0,
-            "the ended session gave it back"
-        );
+        until("the ended session's giving back", || {
+            node.used.load(Ordering::Acquire) == 0
+        })
+        .await;
         written(&mut waiting, b"y").await.unwrap();
     }
 
@@ -1629,8 +1658,10 @@ mod tests {
                 }
                 false => {
                     larger(opened.err().expect("refused"));
-                    settle().await;
-                    assert_eq!(session.used.load(Ordering::Acquire), 0);
+                    until("the refused file's giving back", || {
+                        session.used.load(Ordering::Acquire) == 0
+                    })
+                    .await;
                 }
             }
         }
