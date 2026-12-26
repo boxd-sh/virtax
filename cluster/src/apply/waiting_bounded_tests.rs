@@ -106,7 +106,10 @@ fn what_is_beyond_a_bound_at_the_raise_is_left() {
     answered(apply(&mut state, begin("more", 101))).unwrap();
     answered(apply(
         &mut state,
-        Change::RaiseRules(proto::RaiseRules { to: 11 }),
+        Change::RaiseRules(proto::RaiseRules {
+            to: 11,
+            judged: Vec::new(),
+        }),
     ))
     .unwrap();
     assert_eq!(

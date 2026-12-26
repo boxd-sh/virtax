@@ -493,6 +493,7 @@ impl Bench {
         if let Err(why) = self
             .try_propose(cluster::change::Change::RaiseRules(cluster::RaiseRules {
                 to,
+                judged: Vec::new(),
             }))
             .await
         {

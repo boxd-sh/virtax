@@ -795,6 +795,13 @@ fn applied(state: &mut State, change: Change) -> Applied {
         Change::BringBack(back) => bring_back(state, &back),
         Change::Identify(identify) => self::identify(state, &identify),
         Change::SetLicense(set) => set_license(state, set),
+        Change::JudgeCertificates(judge) => match crate::rules::eleventh(state) {
+            true => {
+                public::take_judged(state, &judge.judged);
+                noted()
+            }
+            false => Err(malformed("the change is empty")),
+        },
         Change::EndpointSaid(said) => match crate::rules::seventh(state) {
             true => fabric::endpoint_said(state, said),
             false => Err(unknown_below_seventh()),
@@ -2265,7 +2272,7 @@ fn raise_rules(state: &mut State, raise: &proto::RaiseRules) -> Applied {
         holds_nothing::at_the_raise(state);
     }
     if below_the_eleventh && crate::rules::eleventh(state) {
-        eleventh::at_the_raise(state);
+        eleventh::at_the_raise(state, raise);
     }
     noted()
 }
@@ -4785,12 +4792,13 @@ fn create_store(state: &mut State, change: proto::CreateStore) -> Applied {
 }
 
 fn set_secret(state: &mut State, change: proto::SetSecret) -> Applied {
+    let judged = change.judged;
     let Some(secret) = change.secret else {
         return Err(malformed("the secret"));
     };
     given(&secret.name, "the secret's name")?;
     store_at(state, &secret.store)?;
-    change_store(state, &secret.store, |kept| {
+    let answer = change_store(state, &secret.store, |kept| {
         kept.sealed.insert(secret.name.clone(), change.sealed);
         match change.made {
             Some(made) => kept.set.insert(secret.name.clone(), made),
@@ -4802,7 +4810,11 @@ fn set_secret(state: &mut State, change: proto::SetSecret) -> Applied {
             store.secrets.sort();
         }
         Answer::of(store)
-    })
+    })?;
+    if crate::rules::eleventh(state) {
+        public::take_judged(state, &judged);
+    }
+    Ok(answer)
 }
 
 fn set_all_secrets(state: &mut State, change: proto::SetAllSecrets) -> Applied {
@@ -4846,12 +4858,16 @@ fn set_all_secrets(state: &mut State, change: proto::SetAllSecrets) -> Applied {
                 .collect()
         })
         .unwrap_or_default();
-    change_store(state, &change.store, |store| {
+    let answer = change_store(state, &change.store, |store| {
         store.set = set;
         store.sealed = change.sealed;
         store_mut(store).secrets = kept;
         Answer::of(store_mut(store))
-    })
+    })?;
+    if crate::rules::eleventh(state) {
+        public::take_judged(state, &change.judged);
+    }
+    Ok(answer)
 }
 
 fn remove_secret(state: &mut State, change: proto::RemoveSecret) -> Applied {

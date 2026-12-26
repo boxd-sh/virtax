@@ -22,10 +22,14 @@ use crate::state::{State, Volumes};
 /// Puts right, once, at the change that raises the cluster to the eleventh
 /// rules, what each piece says of what a cluster at the tenth holds: one
 /// line a piece, in the order the pieces came.
-pub(crate) fn at_the_raise(state: &mut State) {
+pub(crate) fn at_the_raise(state: &mut State, raise: &crate::proto::RaiseRules) {
     held_where_open(state);
     super::public::aliases_beside_the_clusters_go(state);
     stopped_with_an_unkept_from(state);
+    // A certificate made elsewhere is shown with the pair its secrets hold
+    // now, when the proposing node found it whole and covering its hosts;
+    // otherwise its why says what they hold, and what was shown goes on.
+    super::public::take_judged(state, &raise.judged);
 }
 
 /// A disk in use on the worker that has it open, and that the record has

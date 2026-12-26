@@ -392,6 +392,7 @@ impl Proposer {
             change: Some(crate::proto::change::Change::RaiseRules(
                 crate::proto::RaiseRules {
                     to: self.applies.to,
+                    judged: Vec::new(),
                 },
             )),
         };

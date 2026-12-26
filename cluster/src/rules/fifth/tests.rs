@@ -7,7 +7,10 @@ use crate::state::members::with_members;
 
 fn raise(to: u32) -> proto::Change {
     proto::Change {
-        change: Some(Change::RaiseRules(proto::RaiseRules { to })),
+        change: Some(Change::RaiseRules(proto::RaiseRules {
+            to,
+            judged: Vec::new(),
+        })),
     }
 }
 

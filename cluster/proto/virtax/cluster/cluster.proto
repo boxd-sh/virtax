@@ -213,6 +213,10 @@ message Change {
     Identify identify = 118;
     SetLicense set_license = 119;
     EndpointSaid endpoint_said = 120;
+    // From the eleventh rules: what a control node found again of
+    // certificates made elsewhere whose shown pair is not of what their
+    // secrets now hold.
+    JudgeCertificates judge_certificates = 124;
     HasSaid has_said = 121;
     Pin pin = 122;
     PinnedSaid pinned_said = 123;

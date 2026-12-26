@@ -56,7 +56,10 @@ fn at_nine() -> State {
 fn raised(state: &mut State, to: u32) {
     done::<proto::Noted>(apply(
         state,
-        change(Change::RaiseRules(proto::RaiseRules { to })),
+        change(Change::RaiseRules(proto::RaiseRules {
+            to,
+            judged: Vec::new(),
+        })),
     ));
     assert_eq!(crate::rules_of(state), to);
 }

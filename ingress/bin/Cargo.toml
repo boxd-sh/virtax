@@ -40,7 +40,7 @@ virtax-init-proto.workspace = true
 virtax-machine.workspace = true
 virtax-network.workspace = true
 opentelemetry.workspace = true
-virtax-program = { workspace = true, features = ["otel"] }
+virtax-program = { workspace = true, features = ["otel", "pair"] }
 x509-parser.workspace = true
 
 [build-dependencies]

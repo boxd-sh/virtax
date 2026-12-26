@@ -465,6 +465,7 @@ fn changes() -> Vec<(&'static str, Change)> {
                     (String::from("key"), vec![6]),
                 ]),
                 made: None,
+                judged: Vec::new(),
             }),
         ),
         (
@@ -642,6 +643,7 @@ fn changes() -> Vec<(&'static str, Change)> {
                 store: String::from("s-1"),
                 sealed: HashMap::from([(String::from("cert"), vec![5])]),
                 made: None,
+                judged: Vec::new(),
             }),
         ),
         (

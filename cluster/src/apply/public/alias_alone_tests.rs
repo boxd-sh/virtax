@@ -122,7 +122,13 @@ fn from_the_eleventh_rules_an_alias_is_alone_and_hides_nothing_at_the_change() {
 #[test]
 fn at_the_raise_a_callers_alias_beside_the_clusters_record_goes() {
     let mut state = zone(10);
-    crate::apply::eleventh::at_the_raise(&mut state);
+    crate::apply::eleventh::at_the_raise(
+        &mut state,
+        &proto::RaiseRules {
+            to: 11,
+            judged: Vec::new(),
+        },
+    );
     let records: Vec<(String, i32, i32)> = state
         .table::<Zones>()
         .get(&"z-1".to_owned())
