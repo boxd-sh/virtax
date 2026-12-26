@@ -466,8 +466,9 @@ fn the_door_and_the_change_answer_a_capture_of_an_arriving_machine_alike() {
         (refusal.code, refusal.reason.as_str()),
         (
             tonic::Code::FailedPrecondition as i32,
-            <model::DiskNotLetGo as Failure>::REASON
-        )
+            NOT_LET_GO_BEFORE,
+        ),
+        "below the eleventh rules, in the words it had"
     );
     assert_eq!(capture_refused(&state, "no-such-machine"), None);
 }
