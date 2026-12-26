@@ -420,6 +420,19 @@ pub struct Noted {
     pub touched: crate::state::Touched,
 }
 
+/// The words DiskNotLetGo had below the eleventh rules.
+const NOT_LET_GO_BEFORE: &str = "another worker has not let the disk go yet";
+
+/// `refusal` in the words it has at the rules `state` applies: below the
+/// eleventh, DiskNotLetGo keeps the words it had, so that a build before
+/// them, beside this one, leaves the same outcome for every change.
+fn in_its_words(state: &State, mut refusal: Refusal) -> Refusal {
+    if !crate::rules::eleventh(state) && refusal.detail_type == "virtax.machine.DiskNotLetGo" {
+        NOT_LET_GO_BEFORE.clone_into(&mut refusal.reason);
+    }
+    refusal
+}
+
 /// Applies `change` as [`apply_to`] does, and says what it came to: see [`Noted`].
 pub fn apply_noting(state: &mut State, change: proto::Change) -> Noted {
     let before = keys_looked_at(state, &change).then(|| state.copy_noting());
@@ -485,7 +498,10 @@ pub(crate) fn applied_noting(state: &mut State, change: proto::Change) -> Noted 
     };
     let (outcome, collected) = match applied {
         Ok(answer) => (Outcome::Done(answer), settle(state)),
-        Err(refusal) => (Outcome::Refused(refusal), Collected::Nothing),
+        Err(refusal) => (
+            Outcome::Refused(in_its_words(state, refusal)),
+            Collected::Nothing,
+        ),
     };
     #[cfg(debug_assertions)]
     images::SETTLED_BEFORE.set(false);
@@ -542,7 +558,7 @@ pub(crate) fn apply_own_noting(
             settle(state);
             Outcome::Done(answer)
         }
-        Err(refusal) => Outcome::Refused(refusal),
+        Err(refusal) => Outcome::Refused(in_its_words(state, refusal)),
     };
     (outcome, state.take_touched())
 }
@@ -575,7 +591,7 @@ pub fn apply_again(state: &mut State, change: proto::Change, collected: Collecte
             }
             Outcome::Done(answer)
         }
-        Err(refusal) => Outcome::Refused(refusal),
+        Err(refusal) => Outcome::Refused(in_its_words(state, refusal)),
     };
     drop(state.take_touched());
     outcome
