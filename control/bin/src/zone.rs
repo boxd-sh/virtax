@@ -1,7 +1,7 @@
 use tonic::{Request, Response, Status};
 use virtax_cluster::proto::{
-    CreateZone, MadeByCluster, NoSuchZone, RecordKind, RemoveZone, Removed, SetRecord, UnsetRecord,
-    UpdateZone, Zone, change::Change, dns_record::By,
+    AliasAlone, CreateZone, MadeByCluster, NoSuchZone, RecordKind, RemoveZone, Removed, SetRecord,
+    UnsetRecord, UpdateZone, Zone, change::Change, dns_record::By,
 };
 use virtax_control_api::zone::zone_server::Zone as Service;
 use virtax_control_api::zone::{
@@ -15,11 +15,11 @@ use crate::things::matches;
 
 /// A caller's alias never hides what the cluster answers: it is refused on
 /// a name the cluster made a record of, and at the zone's own name, whose
-/// name servers' records are the cluster's.
+/// name servers' records are the cluster's. And an alias is the only record
+/// of its name: an alias set where the caller has a record of another kind,
+/// and a record of another kind set where the caller has an alias, are
+/// refused (AliasAlone); an alias set again on its name replaces it.
 fn alone(state: &virtax_cluster::state::State, request: &SetRequest) -> Result<(), Status> {
-    if request.kind != RecordKind::Cname as i32 {
-        return Ok(());
-    }
     // A zone this node does not know of yet is left for the cluster to say.
     let Some(zone) = state
         .table::<virtax_cluster::state::Zones>()
@@ -28,6 +28,18 @@ fn alone(state: &virtax_cluster::state::State, request: &SetRequest) -> Result<(
         return Ok(());
     };
     let name = virtax_cluster::apply::dns_name(&request.name);
+    let alias = request.kind == RecordKind::Cname as i32;
+    let beside = zone.records.iter().any(|record| {
+        record.name == name
+            && record.by() == By::Caller
+            && (record.kind == RecordKind::Cname as i32) != alias
+    });
+    if beside {
+        return Err(refused(&AliasAlone { name }));
+    }
+    if !alias {
+        return Ok(());
+    }
     let at_top = name == virtax_cluster::apply::dns_name(&zone.domain);
     let by_cluster = zone
         .records

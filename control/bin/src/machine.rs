@@ -313,7 +313,10 @@ pub(crate) async fn unplugged(
     agrees: &impl Agrees,
     request: UnplugRequest,
 ) -> Result<Placed, Status> {
-    if let Some(refusal) = arriving(&agrees.state(), &request.machine) {
+    let state = agrees.state();
+    if let Some(refusal) = arriving(&state, &request.machine)
+        .or_else(|| paused_block(&state, &request.machine, &request.name))
+    {
         return Err(refusal);
     }
     agrees
@@ -332,6 +335,25 @@ fn arriving(state: &virtax_cluster::state::State, machine: &str) -> Option<Statu
         .table::<virtax_cluster::state::Machines>()
         .get(&String::from(machine))
         .filter(|placed| placed.arriving.is_some())?;
+    Some(crate::failure::of_refusal(
+        virtax_machine::proto::WrongPhase {
+            phase: placed.phase,
+            toward: Some(placed.wanted),
+        }
+        .into(),
+    ))
+}
+
+/// The refusal of an unplug of block `name` from `machine` while it is
+/// paused: its guest cannot let the disk go, nor write what it still holds
+/// for it, until it runs. A net is taken from a paused machine; none for a
+/// machine that is not paused, or is not known.
+fn paused_block(state: &virtax_cluster::state::State, machine: &str, name: &str) -> Option<Status> {
+    let placed = state
+        .table::<virtax_cluster::state::Machines>()
+        .get(&String::from(machine))
+        .filter(|placed| placed.phase() == virtax_machine::proto::Phase::Paused)
+        .filter(|placed| block_names(placed).iter().any(|block| block == name))?;
     Some(crate::failure::of_refusal(
         virtax_machine::proto::WrongPhase {
             phase: placed.phase,
@@ -886,6 +908,8 @@ mod arriving_tests;
 mod back_tests;
 #[cfg(test)]
 mod not_arriving_tests;
+#[cfg(test)]
+mod paused_tests;
 
 #[cfg(test)]
 mod left_tests;

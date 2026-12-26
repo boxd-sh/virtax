@@ -178,7 +178,7 @@ failures! {
     model::NoInterruptControllerThere => "virtax.machine.NoInterruptControllerThere", Invalid, "only an arm64 machine has an interrupt controller to choose";
     model::NetworkInUse => "virtax.machine.NetworkInUse", Conflict, "machines still have nets on the network";
     model::DiskInUse => "virtax.machine.DiskInUse", Conflict, "a machine has the disk as a block";
-    model::DiskFrozen => "virtax.machine.DiskFrozen", Conflict, "a frozen disk can be copied, and no machine can have it as a block";
+    model::DiskFrozen => "virtax.machine.DiskFrozen", Conflict, "a frozen disk can be copied, and no machine can have it as a block: copy it and give the copy";
     model::DiskHeld => "virtax.machine.DiskHeld", Conflict, "a point still has the disk";
     model::DiskNotLetGo => "virtax.machine.DiskNotLetGo", Conflict, "another worker has not let the disk go yet";
     model::DiskNotWhole => "virtax.machine.DiskNotWhole", Conflict, "the disk was let go by a move that did not finish, and its newest writes were never made whole in the pool";
@@ -246,6 +246,7 @@ failures! {
     proto::ZoneTaken => "virtax.cluster.ZoneTaken", Conflict, "another zone already covers this name, or a name under it";
     proto::NotInZone => "virtax.cluster.NotInZone", Invalid, "the name is not in the zone";
     proto::MadeByCluster => "virtax.cluster.MadeByCluster", Conflict, "the cluster made this record, and only the cluster changes it";
+    proto::AliasAlone => "virtax.cluster.AliasAlone", Conflict, "a name that has an alias has no other record";
     proto::ZoneInUse => "virtax.cluster.ZoneInUse", Conflict, "hosts or certificates still use names in the zone";
     proto::NoSuchIssuer => "virtax.cluster.NoSuchIssuer", Missing, "the configuration has no such issuer";
     proto::NoSuchCertificate => "virtax.cluster.NoSuchCertificate", Missing, "no such certificate";

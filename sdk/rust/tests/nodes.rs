@@ -422,6 +422,69 @@ async fn a_drain_waited_on_ends_when_the_worker_is_drained() {
     );
 }
 
+/// A drain's events that break between two events of one change are followed again from the position before, where
+/// the second still is; the drain reads the worker again after it, and ends once it is drained.
+#[tokio::test]
+async fn a_drain_whose_events_break_inside_a_change_follows_them_again_from_the_position_before() {
+    let (fake, client) = Fake::start().await;
+    fake.answer("Cluster.Drain", &a_worker(cluster::Membership::Draining));
+    fake.answer(
+        "Cluster.Node",
+        &api::NodeAnswer {
+            node: Some(api::node_answer::Node::Member(a_worker(
+                cluster::Membership::Draining,
+            ))),
+        },
+    );
+    let waiting = tokio::spawn({
+        let client = client.clone();
+        async move { client.node("worker-1").drain().wait().await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    fake.state
+        .emit(api::event::What::NodeHealth(api::NodeHealth {
+            node: "worker-1".into(),
+            to: api::node_health::To::Alive.into(),
+        }));
+    let together = fake.state.next_at();
+    *fake::lock(&fake.state.cut) = Some((together, 1));
+    fake.answer(
+        "Cluster.Node",
+        &api::NodeAnswer {
+            node: Some(api::node_answer::Node::Member(a_worker(
+                cluster::Membership::Drained,
+            ))),
+        },
+    );
+    fake.state.emit_together(vec![
+        api::event::What::NodeHealth(api::NodeHealth {
+            node: "worker-1".into(),
+            to: api::node_health::To::Dead.into(),
+        }),
+        api::event::What::NodeMembership(api::NodeMembership {
+            node: "worker-1".into(),
+            to: api::node_membership::To::Drained.into(),
+        }),
+    ]);
+    let drained = tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let Member::Worker(worker) = drained else {
+        panic!("a worker")
+    };
+    assert_eq!(worker.membership, Membership::Drained);
+    let events = fake.asked::<api::EventsRequest>("Cluster.Events");
+    assert_eq!(events.len(), 2, "followed again once");
+    assert_eq!(events[0].after, None);
+    assert_eq!(
+        events[1].after,
+        Some(together - 1),
+        "followed again from the position before the last one seen, which the second event shares"
+    );
+}
+
 #[tokio::test]
 async fn a_node_whose_build_cannot_follow_is_refused_with_what_it_applies() {
     let (fake, client) = Fake::start().await;

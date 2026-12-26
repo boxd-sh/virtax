@@ -1283,3 +1283,29 @@ fn a_drained_worker_is_given_what_is_left_of_the_drain_timeout_to_wait_for_its_h
         "a drained worker is told how long it may wait"
     );
 }
+
+#[test]
+fn a_worker_that_kept_its_table_for_the_boot_without_the_unit_enabled_is_converged_without_a_drain()
+{
+    let spec = sample_spec();
+    let temp = TempDir::new().expect("temp dir");
+    let state = ClusterState::load_or_init(temp.path(), true).expect("init state");
+    let rendered = render_all(&spec, &state).expect("render");
+    let script = worker_probe_script("0.2.0", &rendered.workers[0]);
+    assert!(script.lines().any(|line| line
+        == "[ ! -e /var/lib/virtax/worker/unanswered.nft ] || systemctl is-enabled --quiet virtax-unanswered.service 2>/dev/null || echo 'start:virtax-unanswered.service not enabled'"));
+    let probe = parse_probe_output("start:virtax-unanswered.service not enabled\n");
+    assert!(!probe.is_up_to_date());
+    assert!(!probe.needs_drain());
+}
+
+#[test]
+fn an_ingress_node_that_kept_its_table_for_the_boot_without_the_unit_enabled_is_converged() {
+    let spec = sample_spec();
+    let temp = TempDir::new().expect("temp dir");
+    let state = ClusterState::load_or_init(temp.path(), true).expect("init state");
+    let rendered = render_all(&spec, &state).expect("render");
+    let script = ingress_probe_script("0.2.0", &rendered.ingress[0]);
+    assert!(script.lines().any(|line| line
+        == "[ ! -e /var/lib/virtax/ingress/unanswered.nft ] || systemctl is-enabled --quiet virtax-unanswered.service 2>/dev/null || echo 'start:virtax-unanswered.service not enabled'"));
+}

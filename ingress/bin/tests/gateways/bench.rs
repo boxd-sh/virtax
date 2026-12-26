@@ -190,3 +190,41 @@ async fn bench_an_sftp_listing() {
     drop(handle);
     gateways.stop().await;
 }
+
+/// A keystroke's echo: a line sent to a command through a gateway (`cat`,
+/// which init runs under /bin/sh -c) and read back, one at a time, as the
+/// echo of what a person types comes back to them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measure, run by hand"]
+async fn bench_a_keystrokes_echo() {
+    let gateways = Gateways::start().await;
+    let (handle, _heard) = gateways
+        .sign_in(gateways.open, "anyone", &gateways.known)
+        .await
+        .unwrap();
+    let mut channel = handle.channel_open_session().await.unwrap();
+    channel.exec(true, "cat").await.unwrap();
+    let mut took = Vec::new();
+    for _ in 0..220 {
+        let started = Instant::now();
+        channel.data(&b"x\n"[..]).await.unwrap();
+        loop {
+            match channel.wait().await {
+                Some(ChannelMsg::Data { data }) if data.contains(&b'\n') => break,
+                Some(_) => {}
+                None => panic!("the command ended"),
+            }
+        }
+        took.push(started.elapsed());
+    }
+    let mut took = took.split_off(20);
+    took.sort();
+    println!(
+        "BENCH gateway echo median={:?} p90={:?}",
+        took[took.len() / 2],
+        took[took.len() * 9 / 10]
+    );
+    drop(channel);
+    drop(handle);
+    gateways.stop().await;
+}

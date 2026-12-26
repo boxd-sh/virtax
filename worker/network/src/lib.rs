@@ -28,7 +28,8 @@ pub use naming::{
     all_ready as names_devices_ready, device as names_device, ready as names_device_ready,
 };
 pub use network::{
-    Carried, Counted, DEVICE, FABRIC_TUNNEL, FoundTap, Marks, Network, TUNNEL, connections_of,
+    Carried, Counted, DEVICE, FABRIC_TUNNEL, FoundTap, HardwareLooked, HardwareWanted, Marks,
+    Network, TUNNEL, connections_of, keep_the_hardware,
 };
 pub use programs::programs;
 pub use single_node::{
@@ -44,9 +45,12 @@ pub use virtax_network_maps::{MOST_RULES, MTU, PIN_DIRECTORY, SINGLE_NODE_PIN_DI
 /// # Errors
 ///
 /// When nft cannot be run.
+pub use outside::keep_unanswered_at_the_edge;
+
 pub fn outside_holds(
     card: &CardName,
     nets: &std::collections::BTreeSet<std::net::Ipv4Addr>,
+    unanswered: bool,
 ) -> Result<bool, Error> {
-    outside::holds(card, nets)
+    outside::holds(card, nets, unanswered)
 }

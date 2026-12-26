@@ -69,9 +69,38 @@ static bool virtax_counted(void *entry)
 	return entry && !xa_is_value(entry) && entry != virtax_zero_page();
 }
 
-static u64 virtax_slot_of(void *entry)
+/*
+ * A page put away is an entry of its store that says its slot plus one in
+ * the low VIRTAX_SLOT_BITS bits and, above them, the writing it was put away
+ * in: each put-away is a new writing. So an entry looked at before a read of
+ * its slot and again after it says whether the bytes read are that very
+ * writing's, and not of the slot freed and taken again meanwhile, for this
+ * page or another, while the read was on its way.
+ *
+ * The writing has 31 bits: it comes round to the same value after 2^31
+ * put-aways, over an hour of putting away at 2 GB/s, so a read is fooled
+ * only if it lasts that long and its page is then put away in the same
+ * slot with the same writing. The Zig (Away.zig) has the same bits.
+ */
+#define VIRTAX_SLOT_BITS 32
+#define VIRTAX_SLOT_MASK ((1ULL << VIRTAX_SLOT_BITS) - 1)
+/* The writing takes every bit an entry has left: an xarray value holds 63. */
+#define VIRTAX_WRITINGS (1ULL << (63 - VIRTAX_SLOT_BITS))
+
+static_assert(BITS_PER_XA_VALUE == 63, "a put-away entry's slot and writing fill an xarray value's 63 bits");
+
+static atomic64_t virtax_writing = ATOMIC64_INIT(0);
+
+/* The whole entry put away: its slot plus one and its writing; 0 for none. */
+static u64 virtax_entry_of(void *entry)
 {
 	return xa_is_value(entry) ? xa_to_value(entry) : 0;
+}
+
+/* The slot plus one an entry is put away in; 0 for none. */
+static u64 virtax_slot_of(void *entry)
+{
+	return virtax_entry_of(entry) & VIRTAX_SLOT_MASK;
 }
 
 void *virtax_store_new(void)
@@ -165,7 +194,7 @@ struct page *virtax_store_get(struct xarray *store, u64 index)
 	return xa_is_value(entry) ? NULL : entry;
 }
 
-static struct page *virtax_store_get_held(struct xarray *store, u64 index, u64 *slot)
+static struct page *virtax_store_get_held(struct xarray *store, u64 index, u64 *put_away)
 {
 	struct page *page = NULL;
 	void *entry;
@@ -173,7 +202,7 @@ static struct page *virtax_store_get_held(struct xarray *store, u64 index, u64 *
 	rcu_read_lock();
 	for (;;) {
 		entry = xa_load(store, index);
-		*slot = virtax_slot_of(entry);
+		*put_away = virtax_entry_of(entry);
 		if (!entry || xa_is_value(entry)) {
 			page = NULL;
 			break;
@@ -192,6 +221,11 @@ static struct page *virtax_store_get_held(struct xarray *store, u64 index, u64 *
 u64 virtax_store_slot(struct xarray *store, u64 index)
 {
 	return virtax_slot_of(xa_load(store, index));
+}
+
+u64 virtax_store_entry(struct xarray *store, u64 index)
+{
+	return virtax_entry_of(xa_load(store, index));
 }
 
 bool virtax_store_absent(struct xarray *store, u64 index)
@@ -304,7 +338,8 @@ int virtax_store_lay(struct xarray *store, u64 first, u64 count, struct page **p
  */
 bool virtax_store_put_away(struct xarray *store, u64 index, struct page *page, u64 slot)
 {
-	void *old = xa_cmpxchg(store, index, page, xa_mk_value(slot + 1), GFP_KERNEL);
+	u64 writing = (u64)atomic64_inc_return(&virtax_writing) % VIRTAX_WRITINGS;
+	void *old = xa_cmpxchg(store, index, page, xa_mk_value((writing << VIRTAX_SLOT_BITS) | (slot + 1)), GFP_KERNEL);
 
 	if (old != page)
 		return false;
@@ -323,33 +358,44 @@ bool virtax_store_put_away(struct xarray *store, u64 index, struct page *page, u
 bool virtax_store_restore(struct xarray *store, u64 index, u64 slot, struct page *page)
 {
 	struct virtax_store *whole = virtax_store_of(store);
-	void *old = NULL;
+	bool restored = false;
 
 	/*
 	 * Under `emptying`, so that a store being emptied (its layer gone) gets
 	 * no page back behind its walk, and the page is counted before that
 	 * walk can take it away again. The entry exists, so replacing it needs
 	 * no memory; the counts are atomics, so nothing here sleeps or locks.
+	 * The entry is matched by its slot alone: the slot is still the batch's,
+	 * never freed or taken again, so the entry naming it is its writing.
 	 */
 	spin_lock(&whole->emptying);
-	if (!whole->empty)
-		old = xa_cmpxchg(store, index, xa_mk_value(slot + 1), page, GFP_NOWAIT);
-	if (old == xa_mk_value(slot + 1)) {
+	if (!whole->empty) {
+		void *was = xa_load(store, index);
+
+		if (virtax_slot_of(was) == slot + 1)
+			restored = xa_cmpxchg(store, index, was, page, GFP_NOWAIT) == was;
+	}
+	if (restored) {
 		virtax_holds(store, 1);
 		virtax_away_counted(store, -1);
 	}
 	spin_unlock(&whole->emptying);
-	return old == xa_mk_value(slot + 1);
+	return restored;
 }
 
-struct page *virtax_store_bring(struct xarray *store, u64 index, u64 slot, struct page *page, bool *brought)
+/*
+ * Puts `page`, read from the writing `entry` names, in its place, if the
+ * entry is still that very writing; else the page there now, or NULL when
+ * the entry is put away again or gone, for the caller to look again.
+ */
+struct page *virtax_store_bring(struct xarray *store, u64 index, u64 entry, struct page *page, bool *brought)
 {
-	void *old = xa_cmpxchg(store, index, xa_mk_value(slot + 1), page, GFP_KERNEL);
+	void *old = xa_cmpxchg(store, index, xa_mk_value(entry), page, GFP_KERNEL);
 
 	*brought = false;
 	if (xa_is_err(old))
 		return NULL;
-	if (old == xa_mk_value(slot + 1)) {
+	if (old == xa_mk_value(entry)) {
 		virtax_holds(store, 1);
 		virtax_away_counted(store, -1);
 		*brought = true;
@@ -457,20 +503,32 @@ bool virtax_store_next_page(struct xarray *store, u64 *index)
 struct page *virtax_store_read(struct xarray *store, u64 index, struct page *bounce)
 {
 	for (;;) {
-		u64 slot;
-		struct page *page = virtax_store_get_held(store, index, &slot);
+		u64 put_away;
+		struct page *page = virtax_store_get_held(store, index, &put_away);
+		bool read;
 
 		if (page) {
 			copy_highpage(bounce, page);
 			put_page(page);
 			return bounce;
 		}
-		if (!slot)
+		if (!put_away)
 			return NULL;
-		if (virtax_away_read(slot - 1, bounce) < 0)
+		/*
+		 * The bytes are the page's only if the entry is the same writing
+		 * after the read: else, or when the read failed because the entry
+		 * changed meanwhile (brought back, the file let go of), look again.
+		 */
+		read = virtax_away_read((put_away & VIRTAX_SLOT_MASK) - 1, bounce) == 0;
+#ifdef VIRTAX_TEST_HOOKS
+		if (read)
+			virtax_away_hold_judged();
+#endif
+		if (virtax_store_entry(store, index) == put_away) {
+			if (read)
+				return bounce;
 			return NULL;
-		if (virtax_store_slot(store, index) == slot)
-			return bounce;
+		}
 	}
 }
 

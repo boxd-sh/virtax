@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { connect, failed, GiB, VirtaxError, type Client, type DiskId, type Network, type OciMachine, type OciPoint } from "virtax";
+import { connect, failed, GiB, VirtaxError, type Client, type DiskId, type Egress, type Machine, type NetState, type Network, type OciMachine, type OciPoint } from "virtax";
 import { control, type Control } from "../src/testing/control.js";
 import { program, tool } from "../examples/access.js";
 import { windows } from "../examples/efi.js";
@@ -47,7 +47,7 @@ async function code(promise: Promise<unknown>): Promise<string> {
   return (error as VirtaxError).failure.code;
 }
 
-async function aMachine(withData = false): Promise<OciMachine> {
+async function aMachine(withData = false, egress?: Egress): Promise<OciMachine> {
   return client.machine.create({
     name: "web",
     labels: { app: "web" },
@@ -57,7 +57,7 @@ async function aMachine(withData = false): Promise<OciMachine> {
     most: { cpus: 8, memory: GiB(16) },
     from: await client.image.oci("docker.io/library/nginx:1.29"),
     devices: [
-      client.machine.device.net({ name: "main", network }),
+      client.machine.device.net({ name: "main", network, ...(egress !== undefined ? { egress } : {}) }),
       ...(withData ? [client.machine.device.block({ name: "data", disk: await client.disk.create({ size: GiB(1) }), mountAt: "/data" })] : []),
     ],
   });
@@ -205,4 +205,21 @@ test("a failure from the API is the sketch's failure", async () => {
   const error = await client.machine.remove(machine).catch((caught: unknown) => caught);
   expect(failed(error, "conflict")).toBe(true);
   expect((error as VirtaxError).failure).toEqual({ class: "conflict", code: "wrong-phase", phase: "running", message: "the machine cannot do this in the phase it is in" });
+});
+
+function mainNet(machine: Machine): NetState {
+  const net = machine.devices.find((device): device is NetState => device.kind === "net" && device.name === "main");
+  expect(net).toBeDefined();
+  return net!;
+}
+
+test("rollback and fork: a machine made from a point is given the egress its source's net had", async () => {
+  const rules: Egress = [{ action: "allow", to: "10.0.0.0/8", protocol: "tcp", ports: [443] }];
+  for (const egress of [false, rules]) {
+    const current = await aMachine(false, egress);
+    const point = (await client.machine.capture(current)) as OciPoint;
+    expect(mainNet(await rollback(client, current, point)).egress).toEqual(egress);
+    expect(mainNet(await forkAll(client, await aMachine(true, egress), network)).egress).toEqual(egress);
+    expect(mainNet(await fork(client, await aMachine(false, egress), network)).egress).toEqual(egress);
+  }
 });

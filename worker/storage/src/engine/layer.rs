@@ -65,6 +65,9 @@ pub struct Layer {
     pub store: Arc<LayerStore>,
     map: RwLock<ExtentMap>,
     log: Mutex<Log>,
+    /// The log's tail with no place, as the last append or look left it: for
+    /// a look that finds the log held (see `Layer::unplaced_tail_seen`).
+    tail_seen: std::sync::atomic::AtomicU64,
     changed: Condvar,
     map_places: Mutex<BTreeMap<u32, PoolPlace>>,
     checkpoints: Mutex<Checkpoints>,
@@ -186,6 +189,12 @@ pub struct Layer {
     /// nothing left to sync waits for one under way to end, so that what
     /// either took up is on the disk once it answers.
     syncing: Mutex<()>,
+    /// Segments of the log filled to their end and not synced yet: synced
+    /// in the background (see `Layer::sync_filled`), so that what a freeze
+    /// finds unsynced is at most the segment the log ends in.
+    filled: Mutex<Vec<u32>>,
+    /// How far the log's writeback was begun (see `Layer::write_back`).
+    written_back: std::sync::atomic::AtomicU64,
     /// Set for a frozen layer whose end, as its freeze recorded it, neither
     /// this worker's copy nor the pool reaches (a power loss took it before
     /// it was safe): it is never told whole, so no point is ready without
@@ -722,6 +731,9 @@ pub struct Replayed {
 
 impl Layer {
     pub fn new(name: LayerName, store: Arc<LayerStore>, mut map: ExtentMap, log: Log) -> Arc<Self> {
+        // Written back from where the log ends as it is opened: what it
+        // holds already is no write of this run.
+        let opened_at = log.end;
         map.count_in(store.segment_size());
         Arc::new(Self {
             tag: tag(name.as_str()),
@@ -729,6 +741,7 @@ impl Layer {
             store,
             map: RwLock::new(map),
             log: Mutex::new(log),
+            tail_seen: std::sync::atomic::AtomicU64::new(0),
             changed: Condvar::new(),
             map_places: Mutex::new(BTreeMap::new()),
             checkpoints: Mutex::new(Checkpoints::default()),
@@ -743,6 +756,8 @@ impl Layer {
             starved: std::sync::atomic::AtomicBool::new(false),
             removed: std::sync::atomic::AtomicBool::new(false),
             syncing: Mutex::new(()),
+            filled: Mutex::new(Vec::new()),
+            written_back: std::sync::atomic::AtomicU64::new(opened_at),
             short_of_frozen: std::sync::atomic::AtomicBool::new(false),
             follows_unsafe: std::sync::atomic::AtomicBool::new(false),
             follows_making: Mutex::new(()),
@@ -1261,6 +1276,16 @@ impl Layer {
     /// How many places the layer's next checkpoint lacks in its slot, which a
     /// loan of the tail must leave a return for: one while that slot holds
     /// none (its first is taken only while the pool has room), else none.
+    /// How many of the layer's two checkpoint slots hold no place for their
+    /// first segment yet: the room it takes before its log grows (see
+    /// `log_place`), kept for it by the look at the worker's room.
+    pub(super) fn checkpoint_places_lacking(&self) -> u64 {
+        let held = self.checkpoints();
+        (0..2)
+            .filter(|slot| !held.places[*slot].contains_key(&0))
+            .count() as u64
+    }
+
     pub(super) fn checkpoint_room_lacking(&self) -> u32 {
         let held = self.checkpoints();
         u32::from(!held.places[usize::from(held.next_slot)].contains_key(&0))
@@ -1922,6 +1947,8 @@ impl Layer {
         {
             self.append_batch(log, batch)?;
         }
+        self.tail_seen
+            .store(self.unplaced_in(log), std::sync::atomic::Ordering::Release);
         Ok(())
     }
 
@@ -2036,10 +2063,31 @@ impl Layer {
         self.room_wanted.load(std::sync::atomic::Ordering::Acquire) != 0
     }
 
-    /// Whether the layer takes the guest's writes here.
-    pub(super) fn is_live(&self) -> bool {
-        let log = self.log();
-        log.phase == Phase::Live && !log.released && !log.dropped
+    /// Whether the layer takes the guest's writes here, without waiting for
+    /// the log: one held is being written to, and so live.
+    pub(super) fn is_live_seen(&self) -> bool {
+        match self.log.try_lock() {
+            Ok(log) => log.phase == Phase::Live && !log.released && !log.dropped,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                let log = poisoned.into_inner();
+                log.phase == Phase::Live && !log.released && !log.dropped
+            }
+            Err(std::sync::TryLockError::WouldBlock) => true,
+        }
+    }
+
+    /// As [`Layer::unplaced_tail`], without waiting for the log: one held
+    /// answers as its last append left it.
+    pub(super) fn unplaced_tail_seen(&self) -> u64 {
+        match self.log.try_lock() {
+            Ok(log) => {
+                let tail = self.unplaced_in(&log);
+                self.tail_seen
+                    .store(tail, std::sync::atomic::Ordering::Release);
+                tail
+            }
+            Err(_) => self.tail_seen.load(std::sync::atomic::Ordering::Acquire),
+        }
     }
 
     /// How many segments the log has written into, past what is pushed, that
@@ -2310,6 +2358,10 @@ impl Layer {
         if log.end % segment + bytes > segment {
             let ordinal = self.store.ordinal(log.end);
             log.ends.insert(ordinal, log.end);
+            self.filled
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(ordinal);
             log.end = (u64::from(ordinal) + 1) * segment + BLOCK_U64;
         }
         let at = log.end;
@@ -2335,7 +2387,101 @@ impl Layer {
         log.seq += 1;
         if log.end.is_multiple_of(segment) {
             log.ends.insert(self.store.ordinal(at), log.end);
+            self.filled
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(self.store.ordinal(at));
             log.end += BLOCK_U64;
+        }
+        Ok(())
+    }
+
+    /// Begins the writeback of what the log holds past where it was begun
+    /// last, without waiting for it: so that little of the copy is left dirty
+    /// for a hold's sync of its small files to write out, on a file system
+    /// that writes a file's new data with the next commit of its journal.
+    pub fn write_back(&self) {
+        let end = self.log().end;
+        // Never below where this copy's own log begins, nor into a file the
+        // log does not have: a write back makes nothing.
+        let from = self
+            .written_back
+            .swap(end, std::sync::atomic::Ordering::AcqRel)
+            .max(self.store.local_from());
+        if end <= from {
+            return;
+        }
+        let segment = self.store.segment_size();
+        let mut at = from;
+        while at < end {
+            let ordinal = self.store.ordinal(at);
+            let stop = end.min((u64::from(ordinal) + 1) * segment);
+            if let Ok(file) = self.store.existing(ordinal) {
+                use std::os::fd::AsRawFd as _;
+                // SAFETY: a valid fd, a range within its file, and a flag that
+                // only begins writeback.
+                let _ = unsafe {
+                    libc::sync_file_range(
+                        file.as_raw_fd(),
+                        (at % segment) as libc::off64_t,
+                        (stop - at) as libc::off64_t,
+                        libc::SYNC_FILE_RANGE_WRITE,
+                    )
+                };
+            }
+            at = stop;
+        }
+    }
+
+    /// Syncs the segments of the copy's log filled since the last time: off
+    /// every guest path and every hold (see `filled`). One whose sync fails
+    /// stays dirty, for the next sync of the layer.
+    pub fn sync_filled(&self) {
+        let filled = std::mem::take(
+            &mut *self
+                .filled
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        if filled.is_empty() {
+            return;
+        }
+        let _syncing = self
+            .syncing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for ordinal in filled {
+            if !self.log().dirty.contains(&ordinal) {
+                continue;
+            }
+            match self.store.sync(ordinal) {
+                Ok(()) => {
+                    self.log().dirty.remove(&ordinal);
+                }
+                Err(error) => {
+                    tracing::warn!(layer = %self.name, ordinal, %error, "a filled segment of the log was not synced on this worker's disk; it is synced again with the layer");
+                }
+            }
+        }
+    }
+
+    /// Syncs what of the copy's log lies from segment `from` on: the part
+    /// the pool does not have yet, at a freeze with the push behind.
+    pub fn sync_from(&self, from: u32) -> Result<(), StoreError> {
+        let _syncing = self
+            .syncing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let tail: Vec<u32> = self
+            .log()
+            .dirty
+            .iter()
+            .copied()
+            .filter(|ordinal| *ordinal >= from)
+            .collect();
+        for ordinal in &tail {
+            self.store.sync(*ordinal)?;
+            self.log().dirty.remove(ordinal);
         }
         Ok(())
     }
@@ -4294,6 +4440,29 @@ fn log_place(
             return Err(EngineError::Stopped);
         }
         match shared.segment(any.clone()) {
+            // What gives room back is held first: a checkpoint slot of a live
+            // layer that has no place yet takes the grant, and the log asks
+            // again. The two slots then hold their places before the log
+            // grows past its first segment, so no checkpoint, which is what
+            // frees the segments its map no longer reaches, ever waits for a
+            // place.
+            Ok(segment) if ordinal > 0 && layer.log().phase == Phase::Live => {
+                match slot_without_place(layer) {
+                    Some(slot) => {
+                        let place = taken(
+                            shared,
+                            &layer.name,
+                            segment,
+                            SegmentKind::Checkpoint,
+                            u32::from(slot),
+                        )?;
+                        layer.checkpoints().places[usize::from(slot)].insert(0, place);
+                        layer.trace(|| format!("checkpoint slot {slot} takes its place before segment {ordinal} of the log"));
+                        continue;
+                    }
+                    None => break segment,
+                }
+            }
             Ok(segment) => break segment,
             // A question not answered is not a short pool: asked again.
             Err(super::cluster::Asking::Unanswered(why)) => {
@@ -4382,6 +4551,13 @@ fn log_place(
     layer.store.set_place(ordinal, place.clone());
     layer.changed.notify_all();
     Ok(place)
+}
+
+/// The checkpoint slot of `layer` that holds no place for its first segment,
+/// if one does not.
+fn slot_without_place(layer: &Layer) -> Option<u8> {
+    let held = layer.checkpoints();
+    (0..2u8).find(|slot| !held.places[usize::from(*slot)].contains_key(&0))
 }
 
 /// Gives back the places of the checkpoint slot `layer` writes next, for a
@@ -5311,28 +5487,11 @@ fn finish(shared: &Arc<Shared>, layer: &Arc<Layer>) -> Result<(), EngineError> {
         tracing::error!(layer = %layer.name, end = layer.log().end, "a frozen layer reaches less than where its freeze recorded it ends, in this worker's copy and in the pool: a power loss took the rest before it was safe. It is never told whole, and no point of it becomes ready");
         return Ok(());
     }
-    // This worker reads a whole layer's log from its own copy without a
-    // checksum: the copy is made safe before the layer is told whole, synced
-    // while the map is written to the pool.
-    let (synced, written) = std::thread::scope(|scope| {
-        let syncing = scope.spawn(|| layer.sync());
-        let written = write_whole_map(shared, layer);
-        (syncing.join(), written)
-    });
-    let (places, end, extents) = written?;
-    synced
-        .map_err(|_| EngineError::Invalid("syncing the layer's copy panicked".to_owned()))?
-        .map_err(|error| EngineError::Invalid(error.to_string()))?;
-    // A copy whose sync ever failed is never recorded safe: the layer is
-    // whole in the pool, and what the copy wrote of its own log is read from
-    // there from now on.
-    match layer.store.sync_failed() {
-        true => {
-            tracing::error!(layer = %layer.name, "a sync of this frozen layer's copy failed: the copy is never recorded safe, and the layer is read from the pool");
-            layer.store.distrust_own_log(end);
-        }
-        false => made_safe(layer, end)?,
-    }
+    // Whole in the pool once its map is written there: a power loss costs
+    // nothing of it. The copy is made safe behind (see `made_safe_behind`),
+    // for this worker's own reads after a restart, which read a copy only as
+    // far as its `safe` says.
+    let (places, end, extents) = write_whole_map(shared, layer)?;
     give_back_unreached(shared, layer);
     let any = AnyLayer::Disk(layer.name.clone());
     let of = layer
@@ -5347,6 +5506,13 @@ fn finish(shared: &Arc<Shared>, layer: &Arc<Layer>) -> Result<(), EngineError> {
     // its next look.
     shared.kept_gone_before(&any, "whole")?;
     tracing::info!(layer = %layer.name, extents, end, places = of.as_ref().map(Vec::len), "a frozen layer is whole in the pool");
+    // The copy's sync behind the Whole is begun before the Whole is told: a
+    // stop takes the engine's threads, this one with them, so that a copy
+    // synced well is recorded safe at a stop too.
+    let syncing = Arc::clone(layer);
+    let _ = shared.spawn(format!("virtax-safe-{}", layer.name), move || {
+        made_safe_behind(&syncing, end);
+    });
     shared.tell(Told::Whole { layer: any, of });
     layer.log().phase = Phase::Whole;
     // Made whole holding nothing: said so, for the record to take it out of
@@ -5357,6 +5523,29 @@ fn finish(shared: &Arc<Shared>, layer: &Arc<Layer>) -> Result<(), EngineError> {
     layer.changed.notify_all();
     shared.may_drop();
     Ok(())
+}
+
+/// Makes the copy of `layer`, told whole through `end`, safe behind its
+/// Whole: synced, then recorded safe. This worker reads a whole layer's log
+/// from its own copy without a checksum, after a restart only as far as the
+/// record says. A copy whose sync fails is never recorded safe, and what it
+/// wrote of its own log is read from the pool from now on. A stop waits for
+/// it, so a copy synced well is recorded safe at a stop too; one let go
+/// meanwhile is left unrecorded, and a dir set aside meanwhile takes no
+/// record.
+fn made_safe_behind(layer: &Layer, end: u64) {
+    let synced = layer.sync();
+    if synced.is_err() || layer.store.sync_failed() {
+        tracing::error!(layer = %layer.name, error = ?synced.err(), "a sync of this frozen layer's copy failed: the copy is never recorded safe, and the layer is read from the pool");
+        layer.store.distrust_own_log(end);
+        return;
+    }
+    if layer.is_removed() || layer.log().dropped {
+        return;
+    }
+    if let Err(error) = made_safe(layer, end) {
+        tracing::warn!(layer = %layer.name, %error, "a whole layer's copy was not recorded safe: it is read from the pool after a restart");
+    }
 }
 
 #[cfg(test)]

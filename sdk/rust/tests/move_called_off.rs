@@ -520,3 +520,54 @@ async fn a_move_called_off_before_its_first_read_ends_the_wait_though_its_stream
     let moved = order.iter().position(|method| method == "Machine.Move");
     assert!(events < moved, "{order:?}");
 }
+
+/// Several events can share one position, the events of one change. A wait whose events break between two of them
+/// follows them again from the position before, so the second still comes: here the call-off's event, the only thing
+/// that tells a call-off the node behind the move still shows is this move's.
+#[tokio::test]
+async fn a_call_off_told_after_another_event_of_its_change_ends_the_wait_though_the_events_broke_between_them()
+ {
+    let (fake, client) = Fake::start().await;
+    let mut placed = fake::placed("mch_1", model::Phase::Running);
+    placed.on = Some("worker-0".into());
+    placed.called_off = Some(cluster::LastCalledOff {
+        doing: cluster::Doing::Move.into(),
+        why: WHY.into(),
+        at: None,
+    });
+    fake.state.put(placed);
+    fake.behave(Behaviour {
+        behind: true,
+        ..Behaviour::default()
+    });
+    let waiting = tokio::spawn({
+        let client = client.clone();
+        async move { client.machine("mch_1").move_().to("worker-1").wait().await }
+    });
+    read_since_the_move(&fake).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !waiting.is_finished(),
+        "a call-off read on a node behind the move may be the one before it"
+    );
+    *fake::lock(&fake.state.cut) = Some((fake.state.next_at(), 1));
+    fake.state.emit_together(vec![
+        c::event::What::DiskReady(c::DiskReady {
+            disk: "dsk_1".into(),
+        }),
+        c::event::What::MachineCalledOff(c::MachineCalledOff {
+            machine: "mch_1".into(),
+            doing: c::machine_called_off::Doing::Move.into(),
+            why: WHY.into(),
+        }),
+    ]);
+    let arrival = tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("the wait ends: the call-off's event came though the events broke before it")
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(arrival, Arrival::CalledOff { doing: Doing::Move, ref why, .. } if why == WHY),
+        "{arrival:?}"
+    );
+}

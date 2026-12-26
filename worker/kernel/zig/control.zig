@@ -83,7 +83,9 @@ fn exportLayer(argument: *abi.Export) c_int {
 fn mapRegion(argument: *abi.Map) c_int {
     if (!names.isValid(&argument.into) or argument.at % page_size != 0) return -E.INVAL;
     const region = Region.find(&argument.region) orelse return failed(argument, .no_such_region);
-    if (region.memory != null) return -E.BUSY;
+    // A region a write() lays into now stays out of every memory until that
+    // write has ended: it began laying into no memory, and lays past any seal.
+    if (region.memory != null or region.isWritten()) return -E.BUSY;
     const existing = Memory.find(&argument.into);
     if (existing) |memory| {
         if (memory.overlaps(argument.at / page_size, region.pages)) return -E.INVAL;
@@ -103,6 +105,47 @@ fn freezeRegion(argument: *abi.Freeze) c_int {
     };
     region.describe(&argument.region);
     return done(argument);
+}
+
+/// The layers a merge holds while it brings their pages back.
+const Merging = struct {
+    layers: [abi.most_layers]*Layer = undefined,
+    count: usize = 0,
+
+    /// Lets the layers go once the merge is done: eviction may take their
+    /// pages again.
+    fn done(merging: *const Merging) void {
+        for (merging.layers[0..merging.count]) |layer| {
+            _ = @atomicRmw(u32, &layer.merging, .Sub, 1, .acq_rel);
+            layer.put();
+        }
+    }
+};
+
+/// Before a merge takes the module's lock: the pages its layers have put away
+/// are brought back with that lock not held ([`merge.bringBack`]), each
+/// layer held and left by eviction until the merge is done, so that the
+/// merge itself reads next to nothing from the file while every other call,
+/// every fault that makes room and the away thread wait for it. Whatever
+/// the merge refuses is left to it to refuse, under the lock.
+fn bringBackForMerge(argument: *const abi.Merge, merging: *Merging) void {
+    if (!Away.limited() and Away.usedPages() == 0) return;
+    if (argument.count == 0 or argument.count > abi.most_layers) return;
+    var pages: u64 = 0;
+    kernel.lock.hold();
+    if (Region.find(&argument.region.name)) |region| {
+        pages = region.pages;
+        if (merge.find(region.chain, argument.layers[0..argument.count])) |at| {
+            for (region.chain.layers[at .. at + argument.count]) |layer| {
+                layer.hold();
+                _ = @atomicRmw(u32, &layer.merging, .Add, 1, .acq_rel);
+                merging.layers[merging.count] = layer;
+                merging.count += 1;
+            }
+        }
+    }
+    kernel.lock.release();
+    @call(.never_inline, merge.bringBack, .{ merging.layers[0..merging.count], pages });
 }
 
 fn mergeLayers(argument: *abi.Merge) c_int {
@@ -131,7 +174,8 @@ fn mergeLayers(argument: *abi.Merge) c_int {
 /// Finds the region under the module's lock and pins it, so that it is not
 /// removed, then tells its written pages without that lock: the runs are
 /// copied to the caller, which may fault on a region's mapping, and such a
-/// fault takes the module's lock when pages are put away.
+/// fault takes the module's lock when pages are put away. One call at a
+/// time tells a region's pages; another waits for it.
 fn writtenPages(argument: *abi.Written) c_int {
     kernel.lock.hold();
     const region = Region.find(&argument.region) orelse {
@@ -141,6 +185,8 @@ fn writtenPages(argument: *abi.Written) c_int {
     region.pin();
     kernel.lock.release();
     defer region.unpin();
+    region.beginListing();
+    defer region.endListing();
     const answer = written.list(region, argument.from, argument.runs, argument.capacity, &argument.count, &argument.next);
     if (answer != 0) return answer;
     return done(argument);
@@ -251,7 +297,10 @@ fn writePages(argument: *abi.Write) c_int {
         kernel.lock.release();
         return failed(argument, .no_such_region);
     };
-    if (region.memory) |memory| {
+    // The memory the write lays into is the one it began laying into, kept
+    // here: the region's own may be read again only under the module's lock.
+    const laying = region.memory;
+    if (laying) |memory| {
         if (memory.isSealed()) {
             kernel.lock.release();
             return failed(argument, .region_in_use);
@@ -259,9 +308,12 @@ fn writePages(argument: *abi.Write) c_int {
         memory.beginLaying();
     }
     region.pin();
+    region.beginWriting();
     kernel.lock.release();
     defer region.unpin();
-    defer if (region.memory) |memory| memory.endLaying();
+    defer region.endWriting();
+    defer if (laying) |memory| memory.endLaying();
+    kernel.hooks.holdWrite();
     var no_room = false;
     const answer = write.pages(region, argument.from / kernel.page_size, argument.size / kernel.page_size, argument.buffer, &argument.written, &no_room);
     if (answer != 0) return answer;
@@ -279,6 +331,22 @@ export fn virtax_control_ioctl(command: u32, argument: [*]u8) callconv(.c) c_int
     if (command == abi.control.written) return writtenPages(@ptrCast(@alignCast(argument)));
     if (command == abi.control.holds) return holdsLayer(@ptrCast(@alignCast(argument)));
     if (command == abi.control.regions) return listRegions(@ptrCast(@alignCast(argument)));
+    if (command == abi.control.merge) return @call(.never_inline, mergeBroughtBack, .{argument});
+    return @call(.never_inline, locked, .{ command, argument });
+}
+
+/// A merge: its layers' pages brought back first with the module's lock not
+/// held, then the merge under it. Its own frame keeps the layers it holds
+/// off the ioctl's.
+fn mergeBroughtBack(argument: [*]u8) c_int {
+    var merging: Merging = .{};
+    @call(.never_inline, bringBackForMerge, .{ @as(*const abi.Merge, @ptrCast(@alignCast(argument))), &merging });
+    defer merging.done();
+    return @call(.never_inline, locked, .{ abi.control.merge, argument });
+}
+
+/// The module's calls made under its lock.
+fn locked(command: u32, argument: [*]u8) c_int {
     kernel.lock.hold();
     const answer = switch (command) {
         abi.control.import => importLayer(@ptrCast(@alignCast(argument))),
