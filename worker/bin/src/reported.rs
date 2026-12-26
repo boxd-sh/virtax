@@ -167,6 +167,15 @@ pub fn reporting(change: &Change) -> Reporting {
             machine: machine.0.clone(),
             why: why.clone(),
         }),
+        Change::Reached {
+            machine,
+            asked,
+            memory,
+        } => R::Reached(cluster::reported::Reached {
+            machine: machine.0.clone(),
+            asked: *asked,
+            memory: *memory,
+        }),
         Change::Taken {
             point,
             machine,

@@ -551,6 +551,12 @@ impl Local {
         self.rules.store(10, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Has the cluster at the eleventh rules from now on.
+    #[cfg(test)]
+    pub fn at_the_eleventh_rules(&self) {
+        self.rules.store(11, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Has this worker's view keep `volume`'s chain as `frozen` under
     /// `live`, whatever the record applies, until [`Local::caught_up`].
     #[cfg(test)]
@@ -720,7 +726,8 @@ impl Local {
             | Change::Regions { machine, .. }
             | Change::Moved { machine, .. }
             | Change::Stayed { machine, .. }
-            | Change::Waiting { machine, .. } => machine,
+            | Change::Waiting { machine, .. }
+            | Change::Reached { machine, .. } => machine,
             _ => return None,
         };
         let state = self.state.lock().expect("the state is not poisoned");

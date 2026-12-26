@@ -604,6 +604,15 @@ message Reported {
     string machine = 1;
     optional string why = 2;
   }
+  // From rules 11: the memory a running machine has after a resize its guest
+  // could not give up all of, by the worker it runs on. `asked` is the memory
+  // the record had when the worker resized it: a report of a resize the
+  // record has since changed again is not taken.
+  message Reached {
+    string machine = 1;
+    uint64 asked = 2;
+    uint64 memory = 3;
+  }
   oneof reported {
     Transition transition = 1;
     Granted granted = 2;
@@ -633,6 +642,8 @@ message Reported {
     // reporter's storage server found holds nothing. The record takes it out
     // of every chain that names it.
     string holds_nothing = 25;
+    // From rules 11: the record takes it as the machine's memory.
+    Reached reached = 26;
   }
   string by = 100;
   uint64 incarnation = 101;
