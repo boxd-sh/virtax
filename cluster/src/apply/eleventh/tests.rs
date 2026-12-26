@@ -22,7 +22,13 @@ fn a_disk_open_on_a_worker_and_held_by_none_is_held_by_it_again() {
             ..Default::default()
         });
     }
-    at_the_raise(&mut state);
+    at_the_raise(
+        &mut state,
+        &crate::proto::RaiseRules {
+            to: 11,
+            judged: Vec::new(),
+        },
+    );
     let held = |name: &str| {
         state
             .table::<Volumes>()

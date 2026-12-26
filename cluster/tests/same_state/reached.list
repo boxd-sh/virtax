@@ -31,6 +31,7 @@ virtax.cluster.Certificate.FromSecrets
 virtax.cluster.Certificate.LabelsEntry
 virtax.cluster.CertificateFailed
 virtax.cluster.CertificateIssued
+virtax.cluster.CertificateJudged
 virtax.cluster.CertificateOrdered
 virtax.cluster.CertifyHost
 virtax.cluster.ChainLayer
@@ -196,6 +197,7 @@ virtax.cluster.SetOwnNames.Named
 virtax.cluster.SetRecord
 virtax.cluster.SetSecret
 virtax.cluster.SetServices
+virtax.cluster.ShownPair
 virtax.cluster.SignInAttempt
 virtax.cluster.SignOut
 virtax.cluster.Sized

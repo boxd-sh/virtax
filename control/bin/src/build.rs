@@ -208,8 +208,9 @@ pub async fn raise(api: Api, stop: CancellationToken) {
         let state = api.state();
         if leading && virtax_cluster::rules::founding(&state) {
             let to = virtax_cluster::APPLIES.to;
+            let judged = api.judged_at_the_raise(&state, to);
             match api
-                .propose::<Noted>(Change::RaiseRules(RaiseRules { to }))
+                .propose::<Noted>(Change::RaiseRules(RaiseRules { to, judged }))
                 .await
             {
                 Ok(_) => tracing::info!(
@@ -261,8 +262,9 @@ pub async fn raise(api: Api, stop: CancellationToken) {
             continue;
         };
         let agreed = virtax_cluster::rules_of(&state);
+        let judged = api.judged_at_the_raise(&state, to);
         match api
-            .propose::<Noted>(Change::RaiseRules(RaiseRules { to }))
+            .propose::<Noted>(Change::RaiseRules(RaiseRules { to, judged }))
             .await
         {
             Ok(_) => tracing::info!(from = agreed, to, "the cluster's rules are raised"),

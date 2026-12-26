@@ -371,6 +371,17 @@ message KeptCertificate {
   bool renewing = 5;
   // The order made for it that the authority may still answer.
   Ordered ordered = 6;
+  // From the eleventh rules, for a certificate made elsewhere: the pair the
+  // cluster last found whole and covering its hosts, which every ingress
+  // node shows.
+  ShownPair shown = 7;
+}
+
+// A certificate made elsewhere's pair: its chain, and its key sealed as its
+// key's secret held it.
+message ShownPair {
+  string chain = 1;
+  bytes key = 2;
 }
 
 message Ordered {

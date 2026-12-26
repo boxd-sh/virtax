@@ -262,7 +262,10 @@ fn below_the_tenth_rules_a_layer_said_to_hold_nothing_is_refused_as_before() {
 fn raised(state: &mut State) {
     done::<proto::Noted>(apply_to(
         state,
-        change(Change::RaiseRules(proto::RaiseRules { to: 10 })),
+        change(Change::RaiseRules(proto::RaiseRules {
+            to: 10,
+            judged: Vec::new(),
+        })),
     ));
 }
 
@@ -307,7 +310,10 @@ fn a_raise_that_does_not_cross_into_the_tenth_rules_takes_nothing_out() {
     never_written(&mut state, "d1-base");
     done::<proto::Noted>(apply_to(
         &mut state,
-        change(Change::RaiseRules(proto::RaiseRules { to: 9 })),
+        change(Change::RaiseRules(proto::RaiseRules {
+            to: 9,
+            judged: Vec::new(),
+        })),
     ));
     assert_eq!(layers(&state, "d1"), [frozen("d1-base"), live("d1-live")]);
 }

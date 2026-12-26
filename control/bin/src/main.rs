@@ -31,6 +31,7 @@ mod identity;
 mod inside;
 mod issue;
 mod issuer;
+mod judged;
 mod license;
 mod limits;
 mod machine;
