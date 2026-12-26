@@ -215,7 +215,13 @@ impl Engine {
             {
                 break;
             }
-            if let Err(error) = virtax_pool::in_background(|| layer.store.fetch_chunks(batch)) {
+            // Fetched as a read is, under the layer's readers: a drop of its
+            // local copies waits for them, and none begins while it drops.
+            let fetched = {
+                let _reading = layer.reading();
+                virtax_pool::in_background(|| layer.store.fetch_chunks(batch))
+            };
+            if let Err(error) = fetched {
                 tracing::info!(layer = %name, %error, "chunks of a pinned layer did not come");
                 break;
             }

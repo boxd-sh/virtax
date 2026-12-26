@@ -7,7 +7,9 @@ use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 
 use crate::addresses;
-use crate::state::{DnsName, Host, HostId, HostTarget, Learned, Mode, ServedAt, View};
+use crate::state::{
+    DnsName, Host, HostId, HostTarget, Learned, Mode, Program, Served, ServedAt, View,
+};
 
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum Lost {
@@ -180,6 +182,59 @@ impl Asked {
         match holds {
             Holds::Target(to) if host.to != *to => Err(Lost::Elsewhere(self.name.clone())),
             Holds::Target(_) | Holds::Host => Ok(()),
+        }
+    }
+}
+
+/// What a connection to one of the cluster's own names (its API or its
+/// console) holds to, for as long as it lasts: the name, as long as it
+/// serves the same program and its from lets the caller in, as a host's
+/// connection holds to its host.
+#[derive(Clone)]
+pub struct OwnStanding {
+    learned: Learned,
+    name: DnsName,
+    program: Program,
+    caller: IpAddr,
+}
+
+impl OwnStanding {
+    pub fn new(learned: Learned, name: DnsName, program: Program, caller: IpAddr) -> Self {
+        Self {
+            learned,
+            name,
+            program,
+            caller: caller.to_canonical(),
+        }
+    }
+
+    fn holds(&self, view: &View) -> Result<(), Lost> {
+        match view.served_for(&self.name) {
+            Some(Served::Own(own)) if own.program == self.program => {
+                match addresses::allowed(own.from.as_deref(), self.caller) {
+                    true => Ok(()),
+                    false => Err(Lost::NotFrom {
+                        caller: self.caller,
+                        name: self.name.clone(),
+                    }),
+                }
+            }
+            Some(Served::Own(_) | Served::Host(_)) | None => Err(Lost::Removed(self.name.clone())),
+        }
+    }
+
+    /// Comes once the connection holds no longer: at once, if the view
+    /// already says so.
+    pub async fn lost(&self) -> Lost {
+        let mut learned = self.learned.clone();
+        loop {
+            let held = self.holds(&learned.borrow_and_update());
+            if let Err(lost) = held {
+                return lost;
+            }
+            if learned.changed().await.is_err() {
+                return std::future::pending().await;
+            }
         }
     }
 }

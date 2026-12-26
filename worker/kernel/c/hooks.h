@@ -48,6 +48,10 @@ static inline void virtax_hold_freeze_protect(void)
 static inline void virtax_hold_copied(void)
 {
 }
+
+static inline void virtax_hold_looked(void)
+{
+}
 #endif
 
 #endif

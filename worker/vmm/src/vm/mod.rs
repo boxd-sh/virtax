@@ -279,7 +279,7 @@ fn mend(
             };
             let root = lock(&root);
             match root.slot_of(label.kind, &label.name) {
-                Some(slot) if root.lost_at(slot) => {}
+                Some(slot) if root.waiting_at(slot) => {}
                 _ => return,
             }
         }
@@ -317,7 +317,7 @@ fn mend(
                     tracing::warn!(device = %label.name, error = format!("{error:#}"), "a device whose link broke cannot be joined again yet: it is lost, and tried again until it can be had, its requests waiting meanwhile");
                 }
                 root.lose(slot);
-                root.lost_at(slot)
+                root.waiting_at(slot)
             }
         };
         drop(root);
@@ -936,6 +936,7 @@ impl Built {
         let add = |label: Label, device: Box<dyn Backend>| -> anyhow::Result<()> {
             maker.add(label, device).map(drop)
         };
+        lock(&root).boots_from(machine.boot.block.as_str());
         let mut blocks: Vec<_> = machine.blocks.iter().collect();
         blocks.sort_by_key(|block| block.name != machine.boot.block);
         for block in blocks {

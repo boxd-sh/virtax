@@ -7,7 +7,7 @@ use std::time::Duration;
 use virtax_control_api::access::access_server::Access as _;
 use virtax_control_api::access::{BeginRequest, FinishRequest, PairRequest};
 
-use super::{UNPROVEN, UNPROVEN_AT_ONCE};
+use super::{DISCOVERING, UNPROVEN, UNPROVEN_AT_ONCE};
 
 /// A control node of its own, alone in its cluster, with a sign-in
 /// provider: a pairing is proposed and answered on it.
@@ -76,6 +76,21 @@ async fn a_pairing_beyond_the_calls_with_no_proof_at_once_waits_its_turn() {
     cluster.stop().await;
 }
 
+/// Held by each test that has begins wait on its provider: they fill the
+/// turns of [`DISCOVERING`], which the whole test binary shares.
+static FILLING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Waits, bounded, until `taken` of the turns of [`DISCOVERING`] are taken.
+async fn discovering(taken: usize) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while UNPROVEN_AT_ONCE - DISCOVERING.available_permits() != taken {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{taken} sign-ins come to ask their provider"));
+}
+
 /// A sign-in provider that takes every connection and never answers.
 async fn provider_that_hangs() -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -103,6 +118,8 @@ async fn leading(cluster: &virtax_cluster::Cluster) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn sign_ins_waiting_on_a_provider_that_hangs_hold_no_turn_from_a_pairing() {
+    let _filling = FILLING.lock().await;
+    discovering(0).await;
     let keep = tempfile::tempdir().expect("a directory");
     let (issuer, _provider) = provider_that_hangs().await;
     let cluster = control_node_with(keep.path(), &issuer).await;
@@ -115,7 +132,7 @@ async fn sign_ins_waiting_on_a_provider_that_hangs_hold_no_turn_from_a_pairing()
             api.begin(tonic::Request::new(BeginRequest {})).await
         }));
     }
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    discovering(UNPROVEN_AT_ONCE).await;
     tokio::time::timeout(
         Duration::from_secs(5),
         api.pair(tonic::Request::new(PairRequest {
@@ -197,5 +214,40 @@ async fn a_finish_waits_for_its_sign_in_whatever_pairings_are_waited_for() {
         Some("virtax.control.access.NoSuchAttempt"),
         "the sign-in that came while it waited is taken, not refused as none: {refused:?}"
     );
+    cluster.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sign_ins_asking_the_provider_are_at_most_as_many_as_the_calls_with_no_proof() {
+    let _filling = FILLING.lock().await;
+    discovering(0).await;
+    let keep = tempfile::tempdir().expect("a directory");
+    let (issuer, _provider) = provider_that_hangs().await;
+    let cluster = control_node_with(keep.path(), &issuer).await;
+    leading(&cluster).await;
+    let api = std::sync::Arc::new(crate::api::Api::new(std::sync::Arc::clone(&cluster)));
+    let mut begins = Vec::new();
+    for _ in 0..UNPROVEN_AT_ONCE {
+        let api = std::sync::Arc::clone(&api);
+        begins.push(tokio::spawn(async move {
+            api.begin(tonic::Request::new(BeginRequest {})).await
+        }));
+    }
+    discovering(UNPROVEN_AT_ONCE).await;
+    let one_more = tokio::time::timeout(
+        Duration::from_secs(1),
+        api.begin(tonic::Request::new(BeginRequest {})),
+    )
+    .await
+    .expect("one more is answered at once")
+    .expect_err("and refused");
+    assert_eq!(
+        crate::failure::detail_name(&one_more).as_deref(),
+        Some("virtax.control.access.TooManyWaiting"),
+        "{one_more:?}"
+    );
+    for begin in begins {
+        begin.abort();
+    }
     cluster.stop().await;
 }

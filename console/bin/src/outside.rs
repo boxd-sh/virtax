@@ -127,6 +127,23 @@ mod tests {
     }
 
     #[test]
+    fn a_forwarded_name_at_another_port_is_the_page_s_own() {
+        let forwarded = headers(&[
+            ("host", "console.example.test:8443"),
+            ("x-forwarded-proto", "https"),
+            ("x-forwarded-host", "console.example.test:8443"),
+        ]);
+        assert!(own(
+            &forwarded,
+            &HeaderValue::from_static("https://console.example.test:8443")
+        ));
+        assert!(!own(
+            &forwarded,
+            &HeaderValue::from_static("https://console.example.test")
+        ));
+    }
+
+    #[test]
     fn without_forwarding_the_page_is_on_the_host_it_asked() {
         let direct = headers(&[("host", "localhost:5173")]);
         assert_eq!(Scheme::of(&direct), Scheme::Http);

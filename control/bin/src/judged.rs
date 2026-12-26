@@ -48,9 +48,14 @@ impl Api {
     /// The certificates made elsewhere, in the order taken, judged with their
     /// secrets as they are now, up to [`BUDGET`]: what a raise to the
     /// eleventh rules is given. Those past it are judged after the raise by
-    /// [`judge_again`].
+    /// [`judge_again`]. A node without the kek gives none: what it read
+    /// would be taken as judged, and its secrets never judged again; the
+    /// first leader with the kek judges them after the raise.
     pub fn judged_at_the_raise(&self, state: &State, to: u32) -> Vec<CertificateJudged> {
-        if virtax_cluster::rules::eleventh(state) || !virtax_cluster::rules::eleventh_number(to) {
+        if virtax_cluster::rules::eleventh(state)
+            || !virtax_cluster::rules::eleventh_number(to)
+            || self.cluster.common().kek.is_none()
+        {
             return Vec::new();
         }
         self.judged(state, &|_| None, &|_, _, _, _| true)
@@ -83,9 +88,12 @@ impl Api {
         for kept in
             state.in_taken_order::<virtax_cluster::state::Certificates>(certificates.in_order())
         {
-            let Some(one) = self.judge(state, kept, pending, asked) else {
+            let Some(mut one) = self.judge(state, kept, pending, asked) else {
                 continue;
             };
+            if prost::Message::encoded_len(&one) > BUDGET {
+                one.verdict = Some(Verdict::Why(TOO_LONG.to_owned()));
+            }
             used += prost::Message::encoded_len(&one);
             if used > BUDGET {
                 break;
@@ -147,6 +155,11 @@ impl Api {
 /// propose; what is past it is judged at the next try.
 const BUDGET: usize = 1 << 20;
 
+/// What a certificate whose chain alone is past [`BUDGET`] shows: it is
+/// judged so, with what was read of its secrets, and the judging goes on
+/// past it.
+const TOO_LONG: &str = "its chain is too long to be judged";
+
 /// From the eleventh rules, on the leader: each time the agreed state moves
 /// on (a change applied, a snapshot installed, the first entry of a new
 /// leader's term), one try at a change of verdicts for the certificates made
@@ -159,29 +172,43 @@ pub async fn judge_again(api: Api, stop: tokio_util::sync::CancellationToken) {
     let Some(mut moves) = api.cluster.repository().moves() else {
         return;
     };
+    let mut leading = Some(api.cluster.leading());
     loop {
+        try_again(&api).await;
         tokio::select! {
             () = stop.cancelled() => return,
             moved = moves.moved() => if moved.is_none() { return },
+            changed = async {
+                match leading.as_mut() {
+                    Some(leading) => leading.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => if changed.is_err() { leading = None },
         }
-        if !api.cluster.is_leader() || api.cluster.common().kek.is_none() {
-            continue;
-        }
-        let judged = api.judged_again(&api.state());
-        if judged.is_empty() {
-            continue;
-        }
-        let count = judged.len();
-        if let Err(status) = api
-            .propose::<virtax_cluster::proto::Noted>(
-                virtax_cluster::proto::change::Change::JudgeCertificates(
-                    virtax_cluster::proto::JudgeCertificates { judged },
-                ),
-            )
-            .await
-        {
-            tracing::debug!(%status, count, "certificates made elsewhere are judged again at the next try");
-        }
+    }
+}
+
+/// One try of [`judge_again`]: at its start, after each move of the agreed
+/// state, and when the leader changes, so that a node that comes to lead
+/// with nothing more to apply still judges what is left.
+async fn try_again(api: &Api) {
+    if !api.cluster.is_leader() || api.cluster.common().kek.is_none() {
+        return;
+    }
+    let judged = api.judged_again(&api.state());
+    if judged.is_empty() {
+        return;
+    }
+    let count = judged.len();
+    if let Err(status) = api
+        .propose::<virtax_cluster::proto::Noted>(
+            virtax_cluster::proto::change::Change::JudgeCertificates(
+                virtax_cluster::proto::JudgeCertificates { judged },
+            ),
+        )
+        .await
+    {
+        tracing::debug!(%status, count, "certificates made elsewhere are judged again at the next try");
     }
 }
 

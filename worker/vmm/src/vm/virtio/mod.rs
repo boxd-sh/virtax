@@ -177,6 +177,9 @@ pub trait Backend: Send {
     /// is left to end (each thread, joined) is ended where no lock is held.
     fn reset(&mut self) -> Ending;
     fn watch(&mut self, _changes: Changes) {}
+    /// Has what joins it again after its link broke try, off this thread:
+    /// its driver's start found it out of reach.
+    fn mend_later(&self) {}
     /// What joins the backend again after its link broke, done off the PCI
     /// root's lock however long it waits: `None` when joining it again
     /// waits for nothing.
@@ -283,6 +286,9 @@ pub struct Transport {
     /// Whether the device's backend was lost and could not be had back: the
     /// machine must not run on with it as if it answered.
     lost: bool,
+    /// A block whose driver's start found its storage server out of reach:
+    /// it is started once the server is back.
+    unjoined: bool,
     /// Whether the device needs a reset because the queues the machine set
     /// cannot be used, not because the host could not start it.
     unusable: bool,
@@ -416,6 +422,7 @@ impl Transport {
             stale: false,
             held: None,
             lost: false,
+            unjoined: false,
             unusable: false,
             config,
             msix_at,
@@ -626,6 +633,14 @@ impl Transport {
             Err(Unstarted::Backend(error)) => {
                 tracing::error!(error = format!("{error:#}"), device = %self.label.name, "the host cannot start a device");
                 self.status |= NEEDS_RESET;
+                // A block's storage server may be out of reach for a while,
+                // as while it starts again: the block is started as its
+                // driver asked once the server is back, since a driver
+                // resets no device on its own.
+                if self.label.kind == saved::Kind::Block {
+                    self.unjoined = true;
+                    self.backend.mend_later();
+                }
             }
         }
     }
@@ -731,6 +746,7 @@ impl Transport {
         self.ending = std::mem::take(&mut self.ending).and(ended);
         self.held = None;
         self.lost = false;
+        self.unjoined = false;
         self.unusable = false;
         self.status = 0;
         self.begun = false;
@@ -806,6 +822,10 @@ impl Transport {
     /// request the machine was answered, so what was asked and not answered
     /// is carried out.
     pub fn repair(&mut self) {
+        if self.unjoined {
+            self.start_unjoined();
+            return;
+        }
         if !self.running() {
             return;
         }
@@ -831,6 +851,29 @@ impl Transport {
 
     pub fn lost(&self) -> bool {
         self.lost
+    }
+
+    /// Starts a block whose driver's start found its storage server out of
+    /// reach, as its driver asked, now that the server may be back; one
+    /// still out of reach waits on.
+    fn start_unjoined(&mut self) {
+        self.status &= !NEEDS_RESET;
+        match self.start(Activated::ByDriver, &[]) {
+            Ok(()) => {
+                self.unjoined = false;
+                tracing::info!(device = %self.label.name, "a block its driver could not start is started, its storage server back");
+            }
+            Err(Unstarted::Queues(error)) => {
+                tracing::warn!(error = format!("{error:#}"), device = %self.label.name, "a device cannot start on the queues its driver set");
+                self.unjoined = false;
+                self.unusable = true;
+                self.status |= NEEDS_RESET;
+            }
+            Err(Unstarted::Backend(error)) => {
+                tracing::debug!(error = format!("{error:#}"), device = %self.label.name, "a block its driver could not start waits still for its storage server");
+                self.status |= NEEDS_RESET;
+            }
+        }
     }
 
     /// The device by its kind and name, such as net eth0, when the machine
@@ -1076,6 +1119,10 @@ impl Function for Transport {
         if self.running() {
             self.lost = true;
         }
+    }
+
+    fn unjoined(&self) -> bool {
+        self.unjoined
     }
 
     fn announce(&self) {

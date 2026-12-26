@@ -188,8 +188,9 @@ fn fromStore(layer: *Layer, index: u64) Error!?*kernel.Page {
 /// that the layer has no page there.
 pub fn storePage(layer: *Layer, index: u64) Error!?*kernel.Page {
     while (true) {
-        if (kernel.store.get(layer.store, index)) |page| return page;
-        const entry = kernel.store.entry(layer.store, index);
+        var entry: u64 = 0;
+        if (kernel.store.look(layer.store, index, &entry)) |page| return page;
+        if (layer.is != .own) kernel.hooks.holdLooked();
         if (Away.slotOf(entry) == 0) return null;
         if (try Away.bring(layer, index, entry)) |page| return page;
     }

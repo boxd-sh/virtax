@@ -1046,3 +1046,37 @@ mod names;
 
 #[path = "hosts/bench.rs"]
 mod bench;
+
+/// The console is asked for by its own name only, checked as a machine's
+/// host is: another name is answered 421, one that is not a name 400, and
+/// the console is sent the name as checked, its port kept in Host and
+/// X-Forwarded-Host alike, as its same-origin check compares Origin with them.
+#[tokio::test]
+async fn the_console_is_asked_for_by_its_own_name_only() {
+    let at = address(93);
+    let control = address(94);
+    console(control).await;
+    let made = certificate(&["console.example.test", "other.example.test"]);
+    let state = own_names(
+        &["console.example.test"],
+        &made,
+        &own_name("console", "console.example.test", ""),
+    );
+    let ingress = Ingress::with_control(at, control, &state).await;
+    let mut send = http(tls(at, "console.example.test", &[]).await.unwrap()).await;
+    let (status, _) = get(&mut send, "other.example.test", "/").await;
+    assert_eq!(status, StatusCode::MISDIRECTED_REQUEST);
+    let mut send = http(tls(at, "console.example.test", &[]).await.unwrap()).await;
+    let (status, _) = get(&mut send, "user@console.example.test", "/").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let mut send = http(tls(at, "console.example.test", &[]).await.unwrap()).await;
+    let (status, body) = get(&mut send, "console.example.test:8443", "/").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let lines: Vec<&str> = body.lines().collect();
+    assert!(lines.contains(&"host: console.example.test:8443"), "{body}");
+    assert!(
+        lines.contains(&"x-forwarded-host: console.example.test:8443"),
+        "{body}"
+    );
+    ingress.stop().await;
+}
