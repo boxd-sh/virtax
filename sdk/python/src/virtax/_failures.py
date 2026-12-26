@@ -337,7 +337,7 @@ class DiskInUse(ConflictFailure):
 
 @dataclass(frozen=True, slots=True)
 class DiskNotLetGo(ConflictFailure):
-    """Another worker has not let the disk go yet."""
+    """A worker has not let the disk go yet."""
 
     names: ClassVar[tuple[str, ...]] = ("virtax.machine.DiskNotLetGo",)
     disk: DiskId

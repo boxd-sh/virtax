@@ -1267,7 +1267,7 @@ impl Conflict {
                 "a frozen disk can be copied, and no machine can have it as a block"
             }
             Self::DiskHeld { .. } => "a point still has the disk",
-            Self::DiskNotLetGo { .. } => "another worker has not let the disk go yet",
+            Self::DiskNotLetGo { .. } => "a worker has not let the disk go yet",
             Self::DiskInDoubt { .. } => {
                 "what the disk holds cannot be vouched for: a layer it shares names a place in the pool that another layer holds"
             }
