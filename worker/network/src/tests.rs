@@ -5096,11 +5096,47 @@ fn a_host_whose_forward_path_drops_what_machines_send_out_is_found_by_its_rules(
         for rule in rules.lines() {
             sh(&format!("ip netns exec {} {rule}", host.0));
         }
-        let found = host.within(|| crate::forward_path(machines));
+        let found = host
+            .within(|| crate::forward::forward_path(&crate::forward::Looks::new(), machines))
+            .expect("the rules are read");
         assert_eq!(
             found.as_ref().map(|dropping| dropping.chain.as_str()),
             drops,
             "{what}: {found:?}"
         );
     }
+}
+
+/// nft's generation moves on at every change of the host's rules, and the
+/// ruleset is read again only then: an unchanged host is asked one number.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN: ./check runs it with sudo"]
+fn the_host_s_rules_are_read_again_only_once_they_changed() {
+    if Named::cannot_be_made() {
+        return;
+    }
+    let machines: crate::Block = "10.64.0.0/10".parse().expect("a block");
+    let host = Named::new("vx-fwd-gen");
+    let looks = crate::forward::Looks::new();
+    host.within(|| {
+        let first = crate::forward::nft_generation().expect("the generation");
+        assert_eq!(crate::forward::forward_path(&looks, machines), Some(None));
+        assert_eq!(crate::forward::forward_path(&looks, machines), Some(None));
+        assert_eq!(looks.dumps(), 1, "read once while nothing changed");
+        sh("iptables-nft -P FORWARD DROP");
+        assert_ne!(crate::forward::nft_generation(), Some(first), "moved on");
+        assert!(
+            matches!(
+                crate::forward::forward_path(&looks, machines),
+                Some(Some(_))
+            ),
+            "a change is read"
+        );
+        assert_eq!(looks.dumps(), 2);
+        assert!(matches!(
+            crate::forward::forward_path(&looks, machines),
+            Some(Some(_))
+        ));
+        assert_eq!(looks.dumps(), 2, "and not again until the next change");
+    });
 }

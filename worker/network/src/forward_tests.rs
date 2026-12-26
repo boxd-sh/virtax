@@ -124,7 +124,7 @@ fn the_lines_let_the_machines_out_and_their_answers_in() {
 
 #[test]
 fn it_is_said_once_and_again_only_after_a_change() {
-    let said = Said::new();
+    let said = Looks::new();
     assert!(
         !say(&said, None, machines()),
         "nothing to say of a host that drops nothing"
@@ -168,5 +168,80 @@ fn a_chain_is_judged_by_its_own_policy_not_one_after_it() {
     assert_eq!(
         dropping(Some(&dropping_one), None, machines()).map(|dropping| dropping.chain),
         Some(String::from("table ip filter, chain FORWARD"))
+    );
+}
+
+#[test]
+fn a_table_of_ipv6_alone_is_not_on_machines_way() {
+    let six = docker("").replace("table ip filter", "table ip6 filter");
+    assert_eq!(
+        dropping(Some(&six), None, machines()),
+        None,
+        "machines send IPv4"
+    );
+    let inet = docker("").replace("table ip filter", "table inet filter");
+    assert!(
+        dropping(Some(&inet), None, machines()).is_some(),
+        "inet sees IPv4 too"
+    );
+}
+
+#[test]
+fn only_a_rule_that_accepts_lets_the_machines_through() {
+    let dropping_all = "\t\tip saddr 0.0.0.0/0 tcp dport 25 drop\n";
+    assert!(
+        dropping(Some(&docker(dropping_all)), None, machines()).is_some(),
+        "a block named by a rule that drops lets nothing through"
+    );
+    let rules = "-P FORWARD DROP\n-A FORWARD -s 0.0.0.0/0 -p tcp --dport 25 -j DROP\n";
+    assert!(dropping(None, Some(rules), machines()).is_some());
+    let accepting = "-P FORWARD DROP\n-A FORWARD -s 0.0.0.0/0 -j ACCEPT\n";
+    assert_eq!(dropping(None, Some(accepting), machines()), None);
+}
+
+#[test]
+fn a_program_that_runs_too_long_is_ended_and_read_as_failed() {
+    let started = std::time::Instant::now();
+    assert_eq!(
+        read("sleep", &["10"], Duration::from_millis(200)),
+        Read::Failed
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        read("virtax-no-such-program", &[], Duration::from_secs(1)),
+        Read::Absent
+    );
+    assert_eq!(read("false", &[], Duration::from_secs(1)), Read::Failed);
+    assert_eq!(
+        read("echo", &["-n", "rules"], Duration::from_secs(1)),
+        Read::Rules(String::from("rules"))
+    );
+}
+
+#[test]
+fn a_read_that_fails_leaves_the_last_word_as_it_was() {
+    let drops = dropping(Some(&docker("")), None, machines());
+    assert_eq!(
+        combined(Some(None), &Read::Failed, machines()),
+        None,
+        "iptables-legacy there but busy: no word, not rules that drop nothing"
+    );
+    assert_eq!(
+        combined(None, &Read::Absent, machines()),
+        None,
+        "nft not read"
+    );
+    assert_eq!(
+        combined(Some(None), &Read::Absent, machines()),
+        Some(None),
+        "a host without iptables-legacy is read by nft alone"
+    );
+    assert_eq!(
+        combined(Some(drops.clone()), &Read::Rules(String::new()), machines()).flatten(),
+        drops
     );
 }

@@ -5,6 +5,7 @@
 
 use std::net::Ipv4Addr;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use crate::Block;
 
@@ -25,7 +26,12 @@ pub struct Dropping {
 /// one: the first chain of the host's that drops it, if one does. A guess
 /// from the rules' text: it sees what drops by default and is let through by
 /// no rule that names the machines' block, so its silence promises nothing.
-pub fn dropping(nft: Option<&str>, legacy: Option<&str>, machines: Block) -> Option<Dropping> {
+#[cfg(test)]
+pub(crate) fn dropping(
+    nft: Option<&str>,
+    legacy: Option<&str>,
+    machines: Block,
+) -> Option<Dropping> {
     nft.and_then(|ruleset| in_nft(ruleset, machines))
         .or_else(|| legacy.and_then(|rules| in_legacy(rules, machines)))
 }
@@ -37,11 +43,11 @@ fn in_nft(ruleset: &str, machines: Block) -> Option<Dropping> {
     tables.find_map(|table| {
         let (name, body) = table.split_once('{')?;
         let name = name.trim();
-        if name
-            .split_whitespace()
-            .nth(1)
-            .is_some_and(|own| own.starts_with("virtax"))
-        {
+        let mut words = name.split_whitespace();
+        let (family, table_name) = (words.next()?, words.next()?);
+        // Machines send IPv4: only a table of the families that see it, and
+        // none of the worker's own.
+        if !matches!(family, "ip" | "inet") || table_name.starts_with("virtax") {
             return None;
         }
         let chain = body.split("chain ").skip(1).find_map(|chain| {
@@ -51,7 +57,13 @@ fn in_nft(ruleset: &str, machines: Block) -> Option<Dropping> {
             let forward = header.contains("hook forward") && header.contains("policy drop");
             forward.then(|| chain_name.trim().to_owned())
         })?;
-        if names_the_machines(body, machines) {
+        let accepting = body
+            .lines()
+            .filter(|line| line.split_whitespace().any(|word| word == "accept"));
+        if accepting
+            .into_iter()
+            .any(|line| names_the_machines(line, machines))
+        {
             return None;
         }
         Some(Dropping {
@@ -63,7 +75,11 @@ fn in_nft(ruleset: &str, machines: Block) -> Option<Dropping> {
 
 fn in_legacy(rules: &str, machines: Block) -> Option<Dropping> {
     let drops = rules.lines().any(|line| line.trim() == "-P FORWARD DROP");
-    (drops && !names_the_machines(rules, machines)).then(|| Dropping {
+    let let_through = rules
+        .lines()
+        .filter(|line| line.contains("-j ACCEPT"))
+        .any(|line| names_the_machines(line, machines));
+    (drops && !let_through).then(|| Dropping {
         chain: String::from("iptables-legacy, chain FORWARD"),
         into: into(rules.lines().any(|line| line.trim() == "-N DOCKER-USER")),
     })
@@ -76,8 +92,8 @@ const fn into(docker: bool) -> &'static str {
     }
 }
 
-/// Whether any address or block written in `rules` holds every address of
-/// `machines`, as a rule that lets them through names them.
+/// Whether any address or block written in `rules`, a rule that accepts,
+/// holds every address of `machines`.
 fn names_the_machines(rules: &str, machines: Block) -> bool {
     rules
         .split(|character: char| {
@@ -100,52 +116,240 @@ pub fn lines(dropping: &Dropping, machines: Block) -> String {
     )
 }
 
-/// What was last said of the host's forward path: said again only once it
-/// changes.
-pub(crate) struct Said(Mutex<Option<Option<Dropping>>>);
+/// How long each program that reads the host's rules is given: one that
+/// hangs (a lock held by another writer of rules) ends the read, not the
+/// look of the host after it.
+const READ_WITHIN: Duration = Duration::from_secs(3);
 
-impl Said {
-    pub(crate) const fn new() -> Self {
-        Self(Mutex::new(None))
+/// What one of the host's programs gave for its rules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Read {
+    /// The host has no such program: nothing of its rules to read.
+    Absent,
+    /// The program is there and gave nothing: refused, failed or hung.
+    Failed,
+    Rules(String),
+}
+
+/// Runs `program` with `arguments` for its standard output, within
+/// `within`: one that runs longer is killed.
+pub(crate) fn read(program: &str, arguments: &[&str], within: Duration) -> Read {
+    use std::io::Read as _;
+    let spawned = std::process::Command::new(program)
+        .args(arguments)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    let mut child = match spawned {
+        Ok(child) => child,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Read::Absent,
+        Err(_) => return Read::Failed,
+    };
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Read::Failed;
+    };
+    let reading = std::thread::spawn(move || {
+        let mut text = String::new();
+        stdout.read_to_string(&mut text).map(|_| text)
+    });
+    let deadline = Instant::now() + within;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            Ok(None) | Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    match (status, reading.join()) {
+        (Some(status), Ok(Ok(text))) if status.success() => Read::Rules(text),
+        _ => Read::Failed,
     }
 }
 
-/// What this worker last said of its host's forward path.
-static SAID: Said = Said::new();
+/// What the worker keeps of its looks at the host's forward path: what it
+/// last said, and what nft's ruleset gave at the generation it was read at,
+/// which is read again only once the generation changes.
+pub(crate) struct Looks(Mutex<Looked>);
+
+#[derive(Default)]
+struct Looked {
+    said: Option<Option<Dropping>>,
+    nft: Option<(u32, Option<Dropping>)>,
+    dumps: u64,
+}
+
+impl Looks {
+    pub(crate) const fn new() -> Self {
+        Self(Mutex::new(Looked {
+            said: None,
+            nft: None,
+            dumps: 0,
+        }))
+    }
+
+    fn looked(&self) -> std::sync::MutexGuard<'_, Looked> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// How many times nft's whole ruleset was read.
+    #[cfg(test)]
+    pub(crate) fn dumps(&self) -> u64 {
+        self.looked().dumps
+    }
+}
+
+/// What this worker keeps of its looks at its host's forward path.
+static LOOKS: Looks = Looks::new();
 
 /// What the host's rules, read now, do to what machines of `machines` send
-/// out: `nft list ruleset`, and `iptables-legacy -S` where the host has it,
-/// both read only. Called with no lock of the network's held.
-pub fn forward_path(machines: Block) -> Option<Dropping> {
-    let read = |program: &str, arguments: &[&str]| {
-        std::process::Command::new(program)
-            .args(arguments)
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
-            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+/// out, or None when a program the host has could not be read (it is busy,
+/// or hung): the last word then stands. nft's ruleset is read again only
+/// when its generation is not the one it was last read at; iptables-legacy's
+/// rules of the filter table each time, as there is no such number for
+/// them. Read only, with no lock of the network's held.
+pub(crate) fn forward_path(looks: &Looks, machines: Block) -> Option<Option<Dropping>> {
+    let generation = nft_generation();
+    let kept = looks.looked().nft.clone();
+    let nft = match (generation, kept) {
+        (Some(now), Some((then, dropping))) if now == then => Some(dropping),
+        _ => match read("nft", &["list", "ruleset"], READ_WITHIN) {
+            Read::Absent => Some(None),
+            Read::Failed => None,
+            Read::Rules(ruleset) => {
+                let dropping = in_nft(&ruleset, machines);
+                let mut looked = looks.looked();
+                looked.dumps += 1;
+                looked.nft = generation.map(|generation| (generation, dropping.clone()));
+                Some(dropping)
+            }
+        },
     };
-    let nft = read("nft", &["list", "ruleset"]);
-    let legacy = read("iptables-legacy", &["-S"]);
-    dropping(nft.as_deref(), legacy.as_deref(), machines)
+    combined(
+        nft,
+        &read("iptables-legacy", &["-S"], READ_WITHIN),
+        machines,
+    )
+}
+
+/// What nft's ruleset (None: it could not be read) and iptables-legacy's
+/// rules say together: the first chain that drops; None when either could
+/// not be read, so that a busy or hung program never reads as rules that
+/// drop nothing.
+pub(crate) fn combined(
+    nft: Option<Option<Dropping>>,
+    legacy: &Read,
+    machines: Block,
+) -> Option<Option<Dropping>> {
+    let nft = nft?;
+    let legacy = match legacy {
+        Read::Absent => None,
+        Read::Failed => return None,
+        Read::Rules(rules) => in_legacy(rules, machines),
+    };
+    Some(nft.or(legacy))
+}
+
+/// nf_tables' generation: a number the kernel moves on at every change of
+/// its rules, iptables-nft's and Docker's among them, asked of it in one
+/// netlink message. None where it cannot be asked.
+pub(crate) fn nft_generation() -> Option<u32> {
+    const NETLINK_NETFILTER: libc::c_int = 12;
+    const NFNL_SUBSYS_NFTABLES: u16 = 10;
+    const NFT_MSG_GETGEN: u16 = 16;
+    const NFT_MSG_NEWGEN: u16 = 15;
+    const NFTA_GEN_ID: u16 = 1;
+    // SAFETY: socket has no memory preconditions; the descriptor is owned at once.
+    let raw = unsafe {
+        libc::socket(
+            libc::AF_NETLINK,
+            libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+            NETLINK_NETFILTER,
+        )
+    };
+    if raw < 0 {
+        return None;
+    }
+    // SAFETY: raw is a descriptor just made and owned by nothing else.
+    let socket = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(raw) };
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&socket);
+    let timeout = libc::timeval {
+        tv_sec: 1,
+        tv_usec: 0,
+    };
+    // SAFETY: setsockopt reads the timeval it is given, which lives across the call.
+    unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            (&raw const timeout).cast(),
+            u32::try_from(size_of::<libc::timeval>()).ok()?,
+        );
+    }
+    let kind = (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_GETGEN;
+    let mut request = Vec::with_capacity(20);
+    request.extend(20_u32.to_ne_bytes());
+    request.extend(kind.to_ne_bytes());
+    request.extend((libc::NLM_F_REQUEST as u16).to_ne_bytes());
+    request.extend(1_u32.to_ne_bytes());
+    request.extend(0_u32.to_ne_bytes());
+    request.extend([libc::AF_UNSPEC as u8, 0, 0, 0]);
+    // SAFETY: send reads the request's bytes, which live across the call.
+    let sent = unsafe { libc::send(fd, request.as_ptr().cast(), request.len(), 0) };
+    if usize::try_from(sent).ok() != Some(request.len()) {
+        return None;
+    }
+    let mut answer = [0_u8; 512];
+    // SAFETY: recv writes at most the buffer's length into it, which lives across the call.
+    let got = unsafe { libc::recv(fd, answer.as_mut_ptr().cast(), answer.len(), 0) };
+    let answer = answer.get(..usize::try_from(got).ok()?)?;
+    let header = |at: usize| -> Option<u16> {
+        Some(u16::from_ne_bytes(answer.get(at..at + 2)?.try_into().ok()?))
+    };
+    if header(4)? != (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_NEWGEN {
+        return None;
+    }
+    let mut at = 20;
+    while at + 4 <= answer.len() {
+        let length = usize::from(header(at)?);
+        let kind = header(at + 2)? & 0x3fff;
+        if length < 4 {
+            return None;
+        }
+        if kind == NFTA_GEN_ID && length >= 8 {
+            return Some(u32::from_be_bytes(
+                answer.get(at + 4..at + 8)?.try_into().ok()?,
+            ));
+        }
+        at += (length + 3) & !3;
+    }
+    None
 }
 
 /// Reads the host's rules and says, once and again only after a change,
-/// whether they drop what machines of `machines` send out.
+/// whether they drop what machines of `machines` send out. A read that
+/// could not be made says nothing: the last word stands.
 pub fn look_at_the_forward_path(machines: Block) {
-    say(&SAID, forward_path(machines), machines);
+    if let Some(now) = forward_path(&LOOKS, machines) {
+        say(&LOOKS, now, machines);
+    }
 }
 
 /// Says `now` of the host's forward path, unless it is what was last said:
 /// a chain that drops, or that none does any more after one did. Whether
 /// it said anything.
-pub(crate) fn say(said: &Said, now: Option<Dropping>, machines: Block) -> bool {
-    let mut said = said
-        .0
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if said.as_ref() == Some(&now) {
+pub(crate) fn say(looks: &Looks, now: Option<Dropping>, machines: Block) -> bool {
+    let mut looked = looks.looked();
+    if looked.said.as_ref() == Some(&now) {
         return false;
     }
     let spoke = match &now {
@@ -157,13 +361,13 @@ pub(crate) fn say(said: &Said, now: Option<Dropping>, machines: Block) -> bool {
             );
             true
         }
-        None if said.as_ref().is_some_and(Option::is_some) => {
+        None if looked.said.as_ref().is_some_and(Option::is_some) => {
             tracing::info!("the host's own rules no longer drop what machines send out");
             true
         }
         None => false,
     };
-    *said = Some(now);
+    looked.said = Some(now);
     spoke
 }
 
