@@ -356,6 +356,10 @@ pub struct State {
     /// cluster's state, whether the cluster stores the layer or not.
     #[serde(default)]
     pub memory_placed: BTreeSet<MemoryLayerName>,
+    /// Why a machine is not started here: its environment names a secret or
+    /// a store that is gone. Only machines that name one are here.
+    #[serde(default)]
+    pub unfilled: BTreeMap<MachineId, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -760,6 +764,7 @@ impl State {
             sizes: BTreeMap::new(),
             stated: BTreeSet::new(),
             memory_placed: BTreeSet::new(),
+            unfilled: BTreeMap::new(),
         }
     }
 

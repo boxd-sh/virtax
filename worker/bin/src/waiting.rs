@@ -9,6 +9,9 @@ use crate::names::MachineId;
 pub enum Source {
     /// The worker cannot make the machine as the state wants it.
     Worker,
+    /// The machine's environment names a secret or a store that is gone: it
+    /// is not started.
+    Gone,
     /// A hibernation waits for a change of the machine's devices to be made:
     /// nothing is saved that the machine's record could not build.
     Hibernation,
