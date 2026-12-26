@@ -29,6 +29,21 @@ pub enum PduKind {
 }
 
 impl PduKind {
+    /// The header length NVMe/TCP fixes for the kind, with no digests: what
+    /// a PDU of it must say, as its header's fields lie in those bytes.
+    const fn header_len(self) -> usize {
+        match self {
+            Self::IcReq | Self::IcResp => IC_LEN,
+            Self::CapsuleCmd => CAPSULE_HEADER,
+            Self::H2cTermReq
+            | Self::C2hTermReq
+            | Self::CapsuleResp
+            | Self::H2cData
+            | Self::C2hData
+            | Self::R2t => DATA_HEADER,
+        }
+    }
+
     const fn code(self) -> u8 {
         match self {
             Self::IcReq => 0x00,
@@ -97,6 +112,20 @@ pub enum Protocol {
     SuccessNotLast(u16),
     #[error("an answer to command {got} where command {want} was waited for")]
     WrongCommand { want: u16, got: u16 },
+    #[error("data for command {cid} from {offset} where {received} bytes of it were received")]
+    OutOfOrder {
+        cid: u16,
+        offset: u32,
+        received: usize,
+    },
+    #[error("command {cid} answered as done with {received} of the {size} bytes it reads")]
+    ShortRead {
+        cid: u16,
+        received: usize,
+        size: usize,
+    },
+    #[error("a namespace of {blocks} blocks of 2^{block_shift} bytes, more than can be said")]
+    NamespaceSize { blocks: u64, block_shift: u8 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,7 +148,7 @@ impl Header {
             plen: u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
         };
         let hlen = usize::from(header.hlen);
-        let fits = (COMMON_HEADER..=MAX_HEADER).contains(&hlen)
+        let fits = hlen == kind.header_len()
             && header.plen >= u32::from(header.hlen)
             && (header.pdo == 0 || header.pdo >= header.hlen)
             && u32::from(header.pdo) <= header.plen;
@@ -690,7 +719,14 @@ impl NamespaceIdentity {
     }
 
     pub fn bytes(&self) -> u64 {
-        self.blocks << self.block_shift
+        self.checked_bytes().unwrap_or(0)
+    }
+
+    /// The namespace's size in bytes, none where its blocks and their size
+    /// say more than 64 bits hold.
+    pub fn checked_bytes(&self) -> Option<u64> {
+        let size = 1u64.checked_shl(u32::from(self.block_shift))?;
+        self.blocks.checked_mul(size)
     }
 }
 
@@ -835,6 +871,54 @@ mod tests {
             cpda,
             max_h2c_data: 131_072,
         }
+    }
+
+    /// Each kind's header is as long as NVMe/TCP fixes: a shorter one, whose
+    /// fields would be read from bytes never sent, is refused.
+    #[test]
+    fn a_header_is_as_long_as_its_kind_s() {
+        let of = |kind: PduKind, hlen: u8| {
+            let mut b = [0u8; COMMON_HEADER];
+            Header {
+                kind,
+                flags: 0,
+                hlen,
+                pdo: 0,
+                plen: u32::from(hlen),
+            }
+            .encode(&mut b);
+            Header::parse(&b)
+        };
+        for kind in [
+            PduKind::CapsuleResp,
+            PduKind::C2hData,
+            PduKind::R2t,
+            PduKind::C2hTermReq,
+        ] {
+            assert!(of(kind, 8).is_err(), "{kind:?} of 8 bytes");
+            assert!(of(kind, 16).is_err(), "{kind:?} of 16 bytes");
+            assert!(of(kind, 24).is_ok(), "{kind:?} of 24 bytes");
+        }
+        assert!(of(PduKind::IcResp, 24).is_err(), "an IcResp of 24 bytes");
+        assert!(of(PduKind::IcResp, 128).is_ok(), "an IcResp of 128 bytes");
+    }
+
+    /// A namespace whose blocks and their size say more than 64 bits hold has
+    /// no size this side can keep to: it is said as none, never as a wrapped
+    /// number.
+    #[test]
+    fn a_namespace_too_large_to_say_has_no_size() {
+        let of = |blocks: u64, block_shift: u8| NamespaceIdentity {
+            nsid: 1,
+            nguid: [0; 16],
+            blocks,
+            block_shift,
+            ana_group: 0,
+        };
+        assert_eq!(of(1 << 20, 9).checked_bytes(), Some(1 << 29));
+        assert_eq!(of(1 << 40, 30).checked_bytes(), None);
+        assert_eq!(of(1, 64).checked_bytes(), None);
+        assert_eq!(of(1, 64).bytes(), 0);
     }
 
     #[test]

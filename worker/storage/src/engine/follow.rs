@@ -547,6 +547,12 @@ impl Engine {
                 follower.live, tail.live
             )));
         }
+        // Taken over here, the layer is written again from now: a layer a
+        // freeze of an older life of it made here follows nothing any more,
+        // as at an open of it live. Forgotten before anything of it is
+        // opened: a link that cannot be read fails the take-over with
+        // nothing opened, to be tried again.
+        self.shared.followers.forget(&tail.live)?;
         let mut guard = follower.state();
         let following: &mut Following = &mut guard;
         following.carry(&[], &segments);

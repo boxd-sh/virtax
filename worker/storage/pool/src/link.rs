@@ -28,6 +28,9 @@ pub(crate) enum Outcome {
 struct Held {
     command: Command,
     deadline: Instant,
+    /// The bytes of a read received so far, each piece from where the one
+    /// before ended: settled as done only once all of them are.
+    received: usize,
 }
 
 struct Slots {
@@ -136,6 +139,7 @@ impl Link {
             slots.held[usize::from(cid)] = Some(Held {
                 command,
                 deadline: Instant::now() + self.timeout,
+                received: 0,
             });
         }
         let written = lock(&self.writer).write_all(&capsule);
@@ -145,7 +149,33 @@ impl Link {
         Ok(())
     }
 
+    /// Takes command `cid` to settle it as done: a read only once every byte
+    /// it reads was received.
     fn take(&self, cid: u16) -> Result<Command, Protocol> {
+        let mut slots = lock(&self.slots);
+        let held = slots
+            .held
+            .get(usize::from(cid))
+            .and_then(Option::as_ref)
+            .ok_or(Protocol::UnknownCommand(cid))?;
+        if let Work::Read { into, .. } = &held.command.work
+            && held.received != into.len()
+        {
+            return Err(Protocol::ShortRead {
+                cid,
+                received: held.received,
+                size: into.len(),
+            });
+        }
+        let held = slots.held[usize::from(cid)]
+            .take()
+            .ok_or(Protocol::UnknownCommand(cid))?;
+        slots.free.push(cid);
+        Ok(held.command)
+    }
+
+    /// Takes command `cid` to settle it as refused: whatever it received.
+    fn take_refused(&self, cid: u16) -> Result<Command, Protocol> {
         let mut slots = lock(&self.slots);
         let held = slots
             .held
@@ -213,10 +243,9 @@ impl Link {
         match header.kind {
             PduKind::CapsuleResp => {
                 let cqe = Cqe::parse(&head[COMMON_HEADER..]);
-                let command = self.take(cqe.cid)?;
-                let outcome = match cqe.outcome() {
-                    Ok(_) => Outcome::Done,
-                    Err(status) => Outcome::Refused(status),
+                let (command, outcome) = match cqe.outcome() {
+                    Ok(_) => (self.take(cqe.cid)?, Outcome::Done),
+                    Err(status) => (self.take_refused(cqe.cid)?, Outcome::Refused(status)),
                 };
                 shared.settle(command, outcome, &self.session);
             }
@@ -257,6 +286,14 @@ impl Link {
             let Work::Read { into, .. } = &mut held.command.work else {
                 return Err(Protocol::DataForNoRead(data.cid).into());
             };
+            if data.offset as usize != held.received {
+                return Err(Protocol::OutOfOrder {
+                    cid: data.cid,
+                    offset: data.offset,
+                    received: held.received,
+                }
+                .into());
+            }
             let size = into.len();
             let fits = (data.offset as usize)
                 .checked_add(data.len as usize)
@@ -278,6 +315,7 @@ impl Link {
                     work: Work::Read { into, .. },
                     ..
                 },
+            received,
             ..
         }) = lock(&self.slots)
             .held
@@ -285,6 +323,9 @@ impl Link {
             .and_then(Option::as_mut)
         {
             *into = buf;
+            if got.is_ok() {
+                *received += data.len as usize;
+            }
         }
         got.map_err(Fault::from)
     }

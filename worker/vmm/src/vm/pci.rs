@@ -53,6 +53,11 @@ pub trait Function: Send {
     }
     /// What serves the function is lost until it can be had back.
     fn lose(&mut self) {}
+    /// Whether its driver's start found what serves it out of reach, and it
+    /// waits to be started once it is back: it does not hold a resume up.
+    fn unjoined(&self) -> bool {
+        false
+    }
     /// What the function is, by its kind and name, when the machine left it
     /// needing a reset: it cannot run until the machine resets it.
     fn reset(&self) -> Option<String> {
@@ -420,7 +425,10 @@ impl Root {
 
     /// Tries again each function whose backend was lost.
     pub fn repair_lost(&mut self) {
-        for function in self.functions().filter(|function| function.lost()) {
+        for function in self
+            .functions()
+            .filter(|function| function.lost() || function.unjoined())
+        {
             function.repair();
         }
     }
@@ -438,13 +446,19 @@ impl Root {
         matches!(self.functions.get(slot), Some(Some(function)) if function.lost())
     }
 
+    /// Whether the function in `slot` waits for what serves it: lost, or
+    /// never started by its driver for want of it.
+    pub fn waiting_at(&self, slot: usize) -> bool {
+        matches!(self.functions.get(slot), Some(Some(function)) if function.lost() || function.unjoined())
+    }
+
     /// Sets the function in `slot` going again after its link broke, and
     /// answers whether it is lost still.
     pub fn repair(&mut self, slot: usize) -> bool {
         match self.functions.get_mut(slot) {
             Some(Some(function)) => {
                 function.repair();
-                function.lost()
+                function.lost() || function.unjoined()
             }
             _ => false,
         }

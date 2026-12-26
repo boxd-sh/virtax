@@ -2186,3 +2186,112 @@ async fn a_page_asked_of_none_is_a_whole_page() {
         Some(3)
     );
 }
+
+/// The directories Mkdir makes are given their mode each, and nothing else
+/// is changed: not what another program puts at a new directory's name
+/// meanwhile, nor what that points at.
+#[tokio::test]
+async fn mkdir_changes_the_mode_of_what_it_makes_alone() {
+    let machine = Machine::start().await;
+    let parent = machine.at("/home/me/p");
+    fs::create_dir(&parent).unwrap();
+    let other = machine.at("/home/me/other");
+    fs::write(&other, b"").unwrap();
+    fs::set_permissions(&other, fs::Permissions::from_mode(0o600)).unwrap();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let swapping = {
+        let (parent, other, stop) = (parent.clone(), other.clone(), stop.clone());
+        std::thread::spawn(move || {
+            let mut n = 0u64;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                n += 1;
+                if fs::rename(parent.join("a"), parent.join(format!("moved-{n}"))).is_ok() {
+                    let _ = symlink(&other, parent.join("a"));
+                }
+            }
+        })
+    };
+    let started = std::time::Instant::now();
+    while started.elapsed() < Duration::from_secs(5) {
+        let _ = machine.mkdir(b"p/a/b", Some(0o711)).await;
+        let _ = fs::remove_file(parent.join("a"));
+        let _ = fs::remove_dir_all(parent.join("a"));
+        if fs::metadata(&other).unwrap().mode() & 0o7777 != 0o600 {
+            break;
+        }
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    swapping.join().unwrap();
+    assert_eq!(
+        fs::metadata(&other).unwrap().mode() & 0o7777,
+        0o600,
+        "what the name was swapped for is untouched"
+    );
+    let made = machine.mkdir(b"p/all/the/way", Some(0o777)).await.unwrap();
+    assert_eq!(made.mode, 0o777, "the mode asked, whatever the umask");
+    let special = machine.mkdir(b"p/special", Some(0o2750)).await.unwrap();
+    assert_eq!(special.mode, 0o2750, "setgid too, given to what was made");
+    assert_eq!(
+        fs::metadata(parent.join("all/the/way")).unwrap().mode() & 0o7777,
+        0o777
+    );
+}
+
+/// Nor is another directory put at a new directory's name meanwhile, of the
+/// same owner: it keeps its own mode.
+#[tokio::test]
+async fn mkdir_leaves_a_directory_put_at_its_name_as_it_is() {
+    let machine = Machine::start().await;
+    let parent = machine.at("/home/me/p");
+    let pool = parent.join("pool");
+    fs::create_dir_all(&pool).unwrap();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let swapping = {
+        let (parent, pool, stop) = (parent.clone(), pool.clone(), stop.clone());
+        std::thread::spawn(move || {
+            let mut n = 0u64;
+            let mut ready = Vec::new();
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                if ready.is_empty() {
+                    for _ in 0..200 {
+                        n += 1;
+                        let other = pool.join(format!("other-{n}"));
+                        fs::create_dir(&other).unwrap();
+                        fs::set_permissions(&other, fs::Permissions::from_mode(0o700)).unwrap();
+                        fs::write(other.join("other"), b"").unwrap();
+                        ready.push(other);
+                    }
+                }
+                n += 1;
+                if fs::rename(parent.join("a"), parent.join(format!("moved-{n}"))).is_ok() {
+                    let other = ready.pop().unwrap();
+                    let _ = fs::rename(&other, parent.join("a"));
+                }
+            }
+        })
+    };
+    let mut changed = Vec::new();
+    let started = std::time::Instant::now();
+    while started.elapsed() < Duration::from_secs(8) && changed.is_empty() {
+        let _ = machine.mkdir(b"p/a/b", Some(0o711)).await;
+        for entry in fs::read_dir(&parent).unwrap().flatten() {
+            let path = entry.path();
+            if path == pool {
+                continue;
+            }
+            if path.join("other").exists() {
+                let mode = fs::metadata(&path).map_or(0o700, |seen| seen.mode() & 0o7777);
+                if mode != 0o700 {
+                    changed.push(format!("{}: {mode:o}", path.display()));
+                }
+            }
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    swapping.join().unwrap();
+    assert!(
+        changed.is_empty(),
+        "the other directories keep 0700: {changed:?}"
+    );
+}
