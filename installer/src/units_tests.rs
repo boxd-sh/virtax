@@ -325,7 +325,7 @@ const WORKER_PROGRAM: &str = include_str!("../../worker/bin/src/main.rs");
 const INGRESS_PROGRAM: &str = include_str!("../../ingress/bin/src/lib.rs");
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -415,7 +415,7 @@ fn the_host_loads_what_the_worker_and_the_ingress_node_kept_for_its_boot_before_
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]

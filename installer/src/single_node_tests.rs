@@ -63,7 +63,7 @@ fn functions() -> String {
 const NOT_MADE: &str = "ExecStartPre=/bin/sh -c 'systemctl is-active --quiet virtax-single-node.service || { echo \"the network of this single node is not made, so this node has no address of its own to listen at: systemctl status virtax-single-node.service says why\" >&2; exit 1; }'";
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -147,7 +147,7 @@ fn calls(root: &Path) -> String {
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -218,7 +218,7 @@ fn the_network_is_made_once_made_again_when_what_it_is_given_changes_and_taken_o
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -350,7 +350,7 @@ fn judged(stands: Stands) -> (String, String) {
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -380,7 +380,7 @@ fn a_service_is_started_again_by_what_it_runs_not_by_whether_its_run_changed_the
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -417,7 +417,7 @@ fn judged_by_role(role: &str) -> String {
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -598,7 +598,7 @@ fn packages_for(role: &str, single_node: bool) -> String {
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -620,7 +620,7 @@ fn on_a_single_node_the_control_node_s_run_brings_nft_which_makes_the_network() 
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -657,7 +657,7 @@ fn packages_after_update(refused: &str) -> (bool, String) {
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -740,7 +740,7 @@ fn configurations_read(help: Help, storage_unread: bool) -> (bool, String) {
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]

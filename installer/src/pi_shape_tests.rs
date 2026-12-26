@@ -95,7 +95,7 @@ fn checked(scripts: &[String]) -> (Vec<String>, Vec<String>) {
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]

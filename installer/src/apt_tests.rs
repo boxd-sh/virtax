@@ -58,7 +58,7 @@ fn run(apt: &str, others: &str, script: &str) -> (String, String, Vec<String>) {
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -94,7 +94,7 @@ fn apt_waits_for_the_dpkg_lock_and_says_once_for_which_program() {
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -125,7 +125,7 @@ fn update_is_tried_again_while_the_lists_are_locked_and_ends_at_once_on_anything
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -168,7 +168,7 @@ fn apt_that_still_finds_the_locks_held_after_the_wait_says_it_gave_up() {
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]

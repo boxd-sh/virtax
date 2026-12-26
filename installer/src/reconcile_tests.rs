@@ -539,7 +539,7 @@ fn install_node_does_not_restart_active_unchanged_worker_services() {
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -561,7 +561,7 @@ fn install_node_restarts_only_worker_when_storage_is_unchanged() {
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -590,7 +590,7 @@ fn install_node_stops_worker_before_restarting_storage_without_double_restart() 
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -651,7 +651,7 @@ fn worker_systemd_unit_preserves_running_vmms_across_worker_restarts() {
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -746,7 +746,7 @@ fn worker_holds_here(dir: &std::path::Path, argv: &str, device: &str) -> String 
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -806,7 +806,7 @@ fn the_installer_reads_a_drained_worker_holding_a_machine_still_as_not_drained()
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -904,7 +904,7 @@ fn swap_refused(loaded: bool, kept: bool, holds: &str) -> (bool, String) {
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -995,7 +995,7 @@ fn module_holds_here(loaded: bool, device: &std::path::Path) -> String {
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -1117,7 +1117,7 @@ fn kvm_reload(
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -1206,7 +1206,7 @@ fn swap_waited_from(
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -1222,7 +1222,7 @@ fn a_module_built_ahead_of_time_that_still_holds_something_is_refused_with_why_i
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -1236,7 +1236,7 @@ fn a_drained_worker_s_host_module_is_waited_for_until_it_holds_nothing() {
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -1252,7 +1252,7 @@ fn a_host_module_that_still_holds_something_when_the_wait_ends_is_not_drained() 
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]

@@ -123,7 +123,7 @@ fn listens(said: &str, host: &str, port: u16, program: Option<&str>) -> bool {
 
 #[test]
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 fn the_wait_ends_once_the_ingress_s_own_program_listens_at_its_address_and_not_before() {
@@ -149,7 +149,7 @@ fn the_wait_ends_once_the_ingress_s_own_program_listens_at_its_address_and_not_b
 
 #[test]
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 fn on_a_single_node_the_ingress_is_looked_for_in_its_own_network_namespace() {
@@ -195,7 +195,7 @@ fn the_namespace_looked_in_is_the_one_install_node_sh_runs_the_ingress_in() {
 
 #[test]
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 fn a_dot_of_the_address_is_a_dot() {

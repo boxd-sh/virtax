@@ -87,7 +87,7 @@ const SHORT: Host = Host {
 
 #[test]
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 fn a_worker_this_run_installs_with_less_free_than_a_worker_keeps_is_refused() {
@@ -103,7 +103,7 @@ fn a_worker_this_run_installs_with_less_free_than_a_worker_keeps_is_refused() {
 
 #[test]
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 fn a_worker_that_runs_already_is_taken_and_told_that_its_machines_writes_wait_now() {
@@ -119,7 +119,7 @@ fn a_worker_that_runs_already_is_taken_and_told_that_its_machines_writes_wait_no
 
 #[test]
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 fn a_file_pool_on_the_same_file_system_whose_growing_would_leave_less_is_said() {
@@ -156,7 +156,7 @@ fn a_file_pool_on_the_same_file_system_whose_growing_would_leave_less_is_said() 
 
 #[test]
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 fn a_host_whose_look_says_nothing_is_not_judged() {

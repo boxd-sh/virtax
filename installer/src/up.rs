@@ -3358,7 +3358,7 @@ mod way_back_tests {
     }
 
     #[cfg_attr(
-        windows,
+        not(target_os = "linux"),
         ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
     )]
     #[test]

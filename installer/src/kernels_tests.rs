@@ -155,7 +155,7 @@ pub(crate) fn changed(calls: &[String]) -> Vec<&String> {
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -171,7 +171,7 @@ fn a_worker_below_6_17_is_refused_before_anything_is_fetched_or_changed() {
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -192,7 +192,7 @@ fn a_worker_given_a_release_without_the_modules_package_is_refused_before_anythi
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]

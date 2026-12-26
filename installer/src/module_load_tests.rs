@@ -382,7 +382,7 @@ fn package_then(host: Host, then: &str) -> Ran {
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -410,7 +410,7 @@ fn the_package_path_decides_the_keep_before_the_package_replaces_the_file() {
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -429,7 +429,7 @@ fn a_failed_build_leaves_the_module_loaded_and_says_so() {
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -450,7 +450,7 @@ fn a_half_configured_package_is_configured_again() {
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -477,7 +477,7 @@ fn a_module_dkms_built_that_does_not_load_puts_the_very_file_before_back() {
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -512,7 +512,7 @@ fn a_package_swap_refused_after_the_stop_leaves_the_earlier_releases_module_on_d
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -532,7 +532,7 @@ fn a_module_dkms_kept_that_is_not_ours_stays_where_dkms_kept_it() {
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -569,7 +569,7 @@ fn a_module_an_earlier_release_built_ahead_of_time_is_another_source_though_it_r
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -600,7 +600,7 @@ fn dkms_s_module_of_another_source_is_swapped_with_the_spare_vmms_ended_first_an
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -626,7 +626,7 @@ fn a_host_module_that_cannot_be_unloaded_leaves_the_worker_running_as_it_was() {
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -672,7 +672,7 @@ fn a_failure_before_the_workers_programs_are_installed_puts_the_module_and_the_p
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -694,7 +694,7 @@ fn a_loaded_module_whose_file_cannot_be_told_is_not_swapped_and_nothing_is_chang
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -727,7 +727,7 @@ fn a_host_with_a_higher_dated_package_takes_the_releases_package() {
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -746,7 +746,7 @@ fn a_host_with_a_higher_dated_package_takes_the_releases_package_by_apt_3s_plan_
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -779,7 +779,7 @@ fn a_held_package_is_said_held_with_how_to_release_it_and_nothing_changes() {
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -815,7 +815,7 @@ fn a_package_install_that_would_downgrade_or_remove_another_package_changes_noth
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]

@@ -183,7 +183,7 @@ fn preflight_package_reaching(
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -198,7 +198,7 @@ fn a_kernel_the_module_can_be_built_for_passes_the_preflight() {
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -247,7 +247,7 @@ fn a_release_without_the_modules_package_is_refused_for_every_worker_in_words() 
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -266,7 +266,7 @@ fn a_kernel_below_6_17_is_refused_though_the_release_carries_the_package() {
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -298,7 +298,7 @@ fn dkms_counts_installed_or_from_apt_and_the_refusal_names_both() {
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -319,7 +319,7 @@ fn a_kernel_built_by_clang_is_refused_until_the_package_is_tried_with_one() {
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -415,7 +415,7 @@ fn a_host_whose_archive_does_not_answer_apt_is_refused_before_anything_is_change
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -458,7 +458,7 @@ fn raspberry_pi(running: &str, pages: &str, helpers: bool) -> (bool, String) {
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]

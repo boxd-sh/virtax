@@ -412,7 +412,7 @@ fn the_node_writer_syncs_the_file_before_it_is_put_in_place_and_the_directory_af
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -554,7 +554,7 @@ fn probed(record: &Path) -> String {
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -581,7 +581,7 @@ fn a_host_whose_program_is_empty_beside_a_good_record_is_installed_again() {
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -599,7 +599,7 @@ fn a_record_of_the_build_before_names_no_file_and_is_installed_once_more() {
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]

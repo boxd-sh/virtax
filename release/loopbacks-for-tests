@@ -1,0 +1,20 @@
+#!/bin/sh
+# Gives this macOS host's loopback every address vx's, the installer's and the Rust SDK's tests listen on: each of
+# their fakes of the API listens on a loopback address of its own, at the API's port 7400, which Linux and Windows
+# answer on all of 127.0.0.0/8 and macOS only on the addresses its lo0 is given. Each block of 256 that a test names
+# (127.A.B.x) is given whole, as the tests count their fakes' last octet up from 1. Found in the tests themselves, so
+# a block a test adds is given too. Needs sudo; changes nothing but lo0's aliases, which end with the host's boot.
+set -eu
+cd "$(dirname "$0")/.."
+[ "$(uname -s)" = Darwin ] || { echo "release/loopbacks-for-tests: for macOS alone" >&2; exit 1; }
+blocks=$(grep -rhoE '"127\.[0-9]+\.[0-9]+\.[0-9]+|Ipv4Addr::new\(127, *[0-9]+, *[0-9]+,' cli sdk/rust installer client |
+    sed -E 's/"127\.([0-9]+)\.([0-9]+)\..*/127.\1.\2/; s/Ipv4Addr::new\(127, *([0-9]+), *([0-9]+),/127.\1.\2/' |
+    grep -v '^127\.0\.0$' | sort -u)
+for block in $blocks; do
+    last=1
+    while [ "$last" -le 254 ]; do
+        sudo ifconfig lo0 alias "$block.$last" up
+        last=$((last + 1))
+    done
+done
+echo "release/loopbacks-for-tests: lo0 holds" $(printf '%s.1-254 ' $blocks)

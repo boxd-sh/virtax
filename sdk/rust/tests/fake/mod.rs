@@ -173,7 +173,12 @@ pub struct Fake {
 impl Fake {
     pub async fn start() -> (Fake, Client) {
         let last = NEXT.fetch_add(1, Ordering::SeqCst);
+        // Each test binary on a loopback block of its own; on macOS, whose loopback holds only the addresses given
+        // it, one block that release/loopbacks-for-tests gives it.
+        #[cfg(not(target_os = "macos"))]
         let at = Ipv4Addr::new(127, 81, std::process::id() as u8, last);
+        #[cfg(target_os = "macos")]
+        let at = Ipv4Addr::new(127, 81, 0, last);
         let listener = TcpListener::bind(SocketAddr::from((at, 7400)))
             .await
             .expect("a loopback address to listen on");

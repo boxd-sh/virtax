@@ -64,7 +64,7 @@ fn outside_named(
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -350,7 +350,7 @@ fn glibc(needed: Option<&str>, said: &str) -> (bool, String) {
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -441,7 +441,7 @@ fn what_a_run_would_install_is_refused_when_it_brings_a_kernel_or_a_newer_c_libr
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -516,7 +516,7 @@ fn dnf_judged(plan: &str) -> (bool, String) {
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -538,7 +538,7 @@ fn a_dry_run_that_does_not_complete_is_refused_not_taken_for_nothing_to_refuse()
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -597,7 +597,7 @@ fn carried_by(manifest: &str, machine: &str, glibc: &str) -> (bool, String) {
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -682,7 +682,7 @@ fn put_away(file: &str, kind: &str) -> (bool, String, String, String) {
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
@@ -711,7 +711,7 @@ fn a_file_to_put_memory_away_in_on_a_file_system_in_memory_is_refused_before_any
 }
 
 #[cfg_attr(
-    windows,
+    not(target_os = "linux"),
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
