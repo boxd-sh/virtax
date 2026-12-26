@@ -3347,6 +3347,7 @@ impl Engine {
         volume: &VolumeName,
         dropping: DropFor,
     ) -> Result<(), EngineError> {
+        let started = Instant::now();
         // Not open here: a slot left by a warm or a take-over that did not
         // open goes with the drop (a warm below makes its own again).
         if self.disk(volume).is_none() {
@@ -3492,7 +3493,7 @@ impl Engine {
             self.give_up_unused(&layers)?;
             self.whole_again_before_letting_go(volume, &layers);
         }
-        tracing::info!(%volume, "a volume is dropped from this worker");
+        tracing::info!(%volume, took_ms = started.elapsed().as_millis(), "a volume is dropped from this worker");
         self.tell_dropped(volume)?;
         // Its layers are no longer used here: their directories may go.
         self.shared.may_drop();
