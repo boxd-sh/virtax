@@ -4028,6 +4028,18 @@ impl Log {
                 })),
             }),
         }));
+        // From the eleventh rules a block is not taken from a paused
+        // machine: the unplug while it is paused is refused.
+        if virtax_cluster::rules::eleventh_number(self.rules) {
+            self.push(C::PauseMachine(proto::PauseMachine { machine: m() }));
+            self.transition(machine, model::Phase::Paused, on);
+            self.push(C::UnplugDevice(proto::UnplugDevice {
+                machine: m(),
+                name: String::from("data"),
+            }));
+            self.push(C::ResumeMachine(proto::ResumeMachine { machine: m() }));
+            self.transition(machine, model::Phase::Running, on);
+        }
         for name in ["data", "boot", "nothing"] {
             self.push(C::UnplugDevice(proto::UnplugDevice {
                 machine: m(),
