@@ -997,7 +997,11 @@ function processOf(
           had += written["errors"].length;
           errors.push(new Uint8Array(written["errors"]));
         } else if (written["written"] === "joined") told(Number(written["joined"]["read"] ?? 0));
-        else if (written["written"] === "missed") gone += Number(written["missed"]);
+        else if (written["written"] === "missed") {
+          // What is gone counts in what was had: the next join goes on after it, and is not given it again.
+          gone += Number(written["missed"]);
+          had += Number(written["missed"]);
+        }
         else if (written["written"] === "exited") {
           const how = written["exited"];
           finish(how["exited"] === "signal" ? { signal: how["signal"] } : { code: how["code"] ?? 0 });

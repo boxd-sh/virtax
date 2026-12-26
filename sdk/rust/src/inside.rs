@@ -290,7 +290,9 @@ pub enum Written {
         read: u64,
     },
     /// Said to a join right after [`Written::Joined`], only when what the caller had not yet had of what the command
-    /// wrote is no longer all kept: so many bytes of it are gone, and what follows is not whole.
+    /// wrote is no longer all kept: so many bytes of it are gone, and what follows is not whole. They count in what
+    /// the caller has had, the `had` of a [`MachineHandle::join_again`](crate::MachineHandle::join_again) after it:
+    /// it goes on after them, and is not given them again.
     Missed(u64),
 }
 

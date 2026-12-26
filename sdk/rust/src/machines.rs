@@ -229,7 +229,8 @@ impl MachineHandle {
     }
 
     /// Joins again a kept command whose call broke, going on exactly after the `had` bytes of what it wrote
-    /// (output and errors together) the caller has had, and typing again what `kept` has that the command had not
+    /// (output and errors together, and the bytes each [`Written::Missed`](crate::Written::Missed) said are gone)
+    /// the caller has had, and typing again what `kept` has that the command had not
     /// read, before what `typed` gives: nothing it wrote and nothing typed is lost or given twice, unless more than
     /// is kept came meanwhile, which [`Written::Missed`](crate::Written::Missed) says. The answer begins with
     /// [`Written::Joined`](crate::Written::Joined). What `typed` gives is kept too, for the join after.

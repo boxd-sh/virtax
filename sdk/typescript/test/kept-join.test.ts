@@ -141,7 +141,7 @@ test("joinAgain goes on after what the caller had and writes again, once, what t
     if (said.join("").includes("kept:two")) break;
   }
   expect(typedToJoin.join("")).toBe("two\n");
-  expect(joined.had()).toBe(had + "kept:two\n".length);
+  expect(joined.had()).toBe(had + 3 + "kept:two\n".length);
   expect(joined.missed()).toBe(3);
   await joined.close();
 });
