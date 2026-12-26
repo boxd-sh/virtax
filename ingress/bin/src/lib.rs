@@ -24,6 +24,11 @@ use virtax_program::telemetry::grpc::{GrpcServerLayer, GrpcTrust, metrics_only};
 use crate::configuration::Configuration;
 use crate::state::Source;
 
+/// Where the ingress node keeps the table that keeps its host from answering
+/// a caller's packet for a public port before its programs carry it, which
+/// the host loads as it boots (virtax-unanswered.service).
+pub const UNANSWERED: &str = "/var/lib/virtax/ingress/unanswered.nft";
+
 pub struct Flags {
     pub config: PathBuf,
     pub state: Option<PathBuf>,
@@ -77,6 +82,19 @@ pub async fn run(flags: Flags) -> anyhow::Result<()> {
         .iter()
         .map(|card| card.parse())
         .collect::<Result<Vec<_>, _>>()?;
+    // A single node's ingress node is in a namespace of its own: the host's
+    // public ports are the worker's to keep unanswered, on its card.
+    if flags.single_node_pins.is_none() {
+        let mut public = Vec::with_capacity(ingress.addresses.len());
+        for block in &ingress.addresses {
+            public.extend(virtax_network::Block::v4(&block.to_string())?);
+        }
+        virtax_network::keep_unanswered_at_the_edge(
+            &cards,
+            &public,
+            std::path::Path::new(UNANSWERED),
+        );
+    }
     let _carried = match cards.is_empty() {
         false => Some(public::serve(
             public::settings(

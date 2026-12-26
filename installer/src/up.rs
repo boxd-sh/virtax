@@ -3116,6 +3116,8 @@ pub(crate) fn ingress_probe_script(version: &str, files: &RenderedIngress) -> St
         .push_str("[ -x /usr/local/bin/virtax-ingress ] || echo 'drain:ingress binary missing'\n");
     script.push_str("mountpoint -q /sys/fs/bpf || echo 'start:/sys/fs/bpf not mounted'\n");
     script.push_str("check_service virtax-ingress.service /usr/local/bin/virtax-ingress\n");
+    // An ingress node that writes the table for the boot is of a release with the unit that loads it.
+    script.push_str("[ ! -e /var/lib/virtax/ingress/unanswered.nft ] || systemctl is-enabled --quiet virtax-unanswered.service 2>/dev/null || echo 'start:virtax-unanswered.service not enabled'\n");
     script
 }
 
