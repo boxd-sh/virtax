@@ -169,14 +169,20 @@ int virtax_file_start(struct file *file, u64 first, u64 last)
 					((loff_t)(last + 1) << PAGE_SHIFT) - 1);
 }
 
+/*
+ * Waits for the run's write-back, and only its failure fails the batch. The
+ * written pages then leave the host's cache where they can: one the file
+ * system cannot let go of yet stays, counted in the cache's bound
+ * (virtax_file_cached), and is tidied later (virtax_file_tidy).
+ */
 int virtax_file_finish(struct file *file, u64 first, u64 last)
 {
 	struct address_space *mapping = file->f_mapping;
 	int error = filemap_fdatawait_range(mapping, (loff_t)first << PAGE_SHIFT,
 					    ((loff_t)(last + 1) << PAGE_SHIFT) - 1);
-	int dropped = invalidate_inode_pages2_range(mapping, first, last);
 
-	return error ? error : dropped;
+	invalidate_inode_pages2_range(mapping, first, last);
+	return error;
 }
 
 u64 virtax_file_cached(struct file *file)

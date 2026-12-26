@@ -47,6 +47,7 @@ pub use virtax_network_maps::{MOST_RULES, MTU, PIN_DIRECTORY, SINGLE_NODE_PIN_DI
 pub fn outside_holds(
     card: &CardName,
     nets: &std::collections::BTreeSet<std::net::Ipv4Addr>,
+    unanswered: bool,
 ) -> Result<bool, Error> {
-    outside::holds(card, nets)
+    outside::holds(card, nets, unanswered)
 }

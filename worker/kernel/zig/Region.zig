@@ -18,6 +18,11 @@ words: u64,
 table: *kernel.Buckets,
 memory: ?*Memory,
 pins: u32,
+/// 1 while a written() call tells the region's pages: one at a time, since
+/// one call clears a page's writable bit only for marks no other call took
+/// meanwhile, and a second call taking them in between left a writable PTE
+/// unmarked, for a freeze to pass over.
+listing: u32,
 at: u64,
 next: ?*Region,
 sibling: ?*Region,
@@ -67,6 +72,7 @@ pub fn create(under: []const *Layer, name: abi.Name, pages: u64) error{OutOfMemo
         .table = table,
         .memory = null,
         .pins = 0,
+        .listing = 0,
         .at = 0,
         .next = all,
         .sibling = null,
@@ -120,6 +126,16 @@ pub fn pin(region: *Region) void {
 
 pub fn unpin(region: *Region) void {
     _ = @atomicRmw(u32, &region.pins, .Sub, 1, .acq_rel);
+}
+
+/// Waits until no other written() call tells the region's pages, with no
+/// lock held: a fault never waits for it.
+pub fn beginListing(region: *Region) void {
+    while (@cmpxchgWeak(u32, &region.listing, 0, 1, .acquire, .monotonic) != null) kernel.nap();
+}
+
+pub fn endListing(region: *Region) void {
+    @atomicStore(u32, &region.listing, 0, .release);
 }
 
 pub fn isPinned(region: *Region) bool {

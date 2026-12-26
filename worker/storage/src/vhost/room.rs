@@ -9,7 +9,6 @@ use std::time::{Duration, Instant};
 /// disk's writes wait.
 pub const BUDGET: u64 = 2 << 30;
 const LOOK: Duration = Duration::from_millis(100);
-const LEAST_RESERVE: u64 = 20 << 30;
 
 /// What the file system the local layers are on has free, of how much.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,7 +51,7 @@ pub fn reserve(total: u64) -> u64 {
             return set;
         }
     }
-    LEAST_RESERVE.max(total / 50)
+    virtax_program::kept_free::kept_free(total)
 }
 
 /// The reserve a test sets in place of the usual, for a test whose local
