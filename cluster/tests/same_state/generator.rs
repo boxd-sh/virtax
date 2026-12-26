@@ -3068,10 +3068,6 @@ fn seeded_beside(state: &mut proto::State) -> Beside {
 )]
 pub const NOT_MADE: &[(&str, &str)] = &[
     (
-        "Reported::Reached",
-        "of the eleventh rules, and the fixtures are logs at rules 5: below them it is refused as a report of nothing, as by every build before; a log made for the eleventh rules has it after a covered machine's shrink, and apply's reached_tests apply it at 11",
-    ),
-    (
         "Reported::HoldsNothing",
         "of the tenth rules, and the fixtures are logs at rules 5: below them it is refused as a report of nothing, as by every build before",
     ),
@@ -3194,6 +3190,9 @@ impl Log {
             if round + 1 == ROUNDS {
                 self.covered_volumes_out_of_key_order();
                 self.covered_waiting_start(&machine, &on);
+                if self.rules >= 11 {
+                    self.covered_waiting_bounded();
+                }
                 self.covered_failed_disk_under_ready_point();
                 self.covered_regions(round);
                 self.covered_captures(round);
@@ -4731,6 +4730,42 @@ impl Log {
         for which in [format!("cert{host}"), issued, given, String::from("nocert")] {
             self.push(C::RemoveCertificate(proto::RemoveCertificate {
                 certificate: which,
+            }));
+        }
+    }
+
+    /// From the eleventh rules the bound on sign-ins begun and pairings asked
+    /// for in progress is held at the change: as many of each as it lets be,
+    /// lasting a second, then one more of each, refused, and once those have
+    /// lasted their time one more of each again, taken. They roll no dice, so
+    /// that the rest of the log is as at the rules before.
+    fn covered_waiting_bounded(&mut self) {
+        let most = virtax_cluster::apply::WAITING_AT_MOST;
+        let names = (0..=most).map(|n| format!("bounded{n}"));
+        let (now, soon, after) = (self.time(), self.later(1), self.later(2));
+        for (id, until, made) in names.map(|id| (id, soon, now)).chain([(
+            String::from("bounded-after"),
+            self.later(600),
+            after,
+        )]) {
+            self.push(C::BeginSignIn(proto::BeginSignIn {
+                attempt: Some(proto::SignInAttempt {
+                    id: id.clone(),
+                    nonce: format!("n{id}"),
+                    until,
+                }),
+                made,
+            }));
+            self.push(C::Pair(proto::Pair {
+                pairing: Some(proto::WaitingPairing {
+                    code: format!("BOUND{id}"),
+                    id,
+                    what: None,
+                    since: now,
+                    until,
+                    approved: None,
+                }),
+                made,
             }));
         }
     }

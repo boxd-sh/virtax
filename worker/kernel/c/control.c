@@ -8,6 +8,23 @@
 
 #ifdef VIRTAX_TEST_HOOKS
 /*
+ * For the module's tests: set to 1, the next write() waits once it has let
+ * the module's lock go, before it lays anything, until it is set to 0 again;
+ * it reads 2 while that write waits.
+ */
+static uint hold_write;
+module_param(hold_write, uint, 0600);
+MODULE_PARM_DESC(hold_write, "for tests: 1 holds the next write() before it lays anything, reading 2 while held, until set to 0");
+
+void virtax_hold_write(void)
+{
+	if (cmpxchg(&hold_write, 1, 2) != 1)
+		return;
+	while (READ_ONCE(hold_write))
+		msleep(1);
+}
+
+/*
  * For the module's tests: set to 1, the next streak of a written() call that
  * comes to this point waits there until it is set to 0 again; it reads 2
  * while that streak waits. hold_written_taken holds a streak whose marks are

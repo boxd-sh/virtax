@@ -499,6 +499,15 @@ fn every_kind_of_change_the_protocol_has_is_made_over_the_fixtures_seeds() {
             }
         }
     }
+    // A kind made only from newer rules is made by a log made for the newest
+    // this build applies: never made is judged over both, listed as never
+    // made over the fixtures' rules alone, as NOT_MADE says of each.
+    let mut made_newest: std::collections::BTreeSet<String> = Default::default();
+    for seed in SEEDS {
+        for change in generator::generated(seed, steps(seed), virtax_cluster::APPLIES.to) {
+            made_newest.insert(kind(&change));
+        }
+    }
     let unknown: Vec<&String> = made.keys().filter(|kind| !kinds.contains(kind)).collect();
     assert!(
         unknown.is_empty(),
@@ -508,6 +517,7 @@ fn every_kind_of_change_the_protocol_has_is_made_over_the_fixtures_seeds() {
         .iter()
         .filter(|kind| {
             !made.contains_key(*kind)
+                && !made_newest.contains(*kind)
                 && !generator::NOT_MADE.iter().any(|(listed, _)| listed == kind)
         })
         .collect();

@@ -247,3 +247,22 @@ fn what_a_machine_reached_is_taken_only_from_the_worker_it_runs_on_and_never_pas
     );
     assert_eq!(memory(&state), GIB);
 }
+
+#[test]
+fn a_grow_the_guest_takes_only_partly_leaves_the_record_with_what_was_reached() {
+    let mut state = running(crate::rules::ELEVENTH);
+    resize(&mut state, GIB);
+    resize(&mut state, 3 * GIB);
+    done::<proto::Placed>(reached(&mut state, "w1", 3 * GIB, 2 * GIB));
+    assert_eq!(
+        memory(&state),
+        2 * GIB,
+        "the record has what the machine took"
+    );
+    assert_eq!(place::given_to(&state, "w1"), 2 * GIB);
+    assert_eq!(
+        place::given_to(&state, "w1"),
+        place::given_to_walked(&state, "w1")
+    );
+    assert_eq!(capture(&mut state, "p1"), 2 * GIB);
+}

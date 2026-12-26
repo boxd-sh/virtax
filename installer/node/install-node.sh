@@ -856,6 +856,11 @@ install_server_bundle() {
     ingress)
         install_binary "$unpack/bin/virtax-ingress" virtax-ingress
         install_unit "$unpack/systemd/virtax-ingress.service" virtax-ingress.service
+        # A release before the unit has none: its ingress node writes no table for the boot either.
+        if [ -f "$unpack/systemd/virtax-unanswered.service" ]; then
+            install_unit "$unpack/systemd/virtax-unanswered.service" virtax-unanswered.service
+            note_installed "$lines" "$unpack/systemd/virtax-unanswered.service" /etc/systemd/system/virtax-unanswered.service
+        fi
         note_installed "$lines" "$unpack/bin/virtax-ingress" /usr/local/bin/virtax-ingress
         note_installed "$lines" "$unpack/systemd/virtax-ingress.service" /etc/systemd/system/virtax-ingress.service
         ;;
@@ -2432,6 +2437,9 @@ worker)
     programs_down=0
     ;;
 ingress)
+    if [ -f /etc/systemd/system/virtax-unanswered.service ]; then
+        systemctl enable virtax-unanswered.service >/dev/null
+    fi
     ensure_service virtax-ingress.service "$restart_ingress"
     ;;
 esac

@@ -793,6 +793,7 @@ fn network(
             card: card.parse()?,
             source_ports,
             public: answered_from_worker(public)?,
+            public_ports: public_ports.clone(),
             kept_for_boot: PathBuf::from(UNANSWERED),
         }),
         None => None,

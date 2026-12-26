@@ -6,7 +6,8 @@ its results directory.
 
 DIR is the run's results directory: stress/operations.tsv (every operation of the stress hour), soak/moves.tsv
 (every move of the soak), moves/judge.log (the move tests), and each stage's result.json (operations, postgres,
-disk, preflight). Percentiles are by linear interpolation between the two nearest samples. An action of the
+disk, preflight, perf). The perf stage's figures are its own percentiles, nearest rank, as it gives
+them. Percentiles are by linear interpolation between the two nearest samples. An action of the
 operations stage is a median with its worst and its number of runs, as the stage keeps it: its single runs are not
 kept. Reads only; needs nothing but Python 3.
 """
@@ -106,6 +107,32 @@ def figures(results, stage, title):
     print()
 
 
+def perf(results):
+    """The perf stage's many samples: each measure's count, p50, p90 and worst, as the stage gives them
+    (perf_NAME_count, _p50, _p90, _worst), and what its notes say of a part skipped or cut short."""
+    path = results / "perf" / "result.json"
+    if not path.exists():
+        return
+    result = json.loads(path.read_text())
+    shown, measures = result.get("figures", {}), {}
+    for name, figure in shown.items():
+        found = re.fullmatch(r"perf_(.+)_(count|p50|p90|worst)", name)
+        if found:
+            measures.setdefault(found.group(1), {})[found.group(2)] = figure
+    if not measures:
+        return
+    print("perf, many samples (measure, n, p50, p90, worst, unit)")
+    for measure, parts in measures.items():
+        values = [parts.get(part, {}).get("value") for part in ("p50", "p90", "worst")]
+        unit = next((parts[part].get("unit") for part in ("p50", "p90", "worst") if part in parts), "")
+        print("  %-26s %5s  %s %s" % (measure, parts.get("count", {}).get("value", "?"),
+                                      " ".join("%9s" % ("-" if value is None else value) for value in values), unit))
+    for note in re.split(r"(?<=\.) ", result.get("notes", "")):
+        if "skipped" in note or " samples within" in note:
+            print("  " + note)
+    print()
+
+
 def postgres(results):
     log = results / "postgres" / "stage.log"
     if log.exists():
@@ -126,6 +153,7 @@ def main():
     figures(results, "operations", "single operations")
     figures(results, "disk", "a disk from inside a machine")
     figures(results, "preflight", "the control node before the tests")
+    perf(results)
 
 
 main()
