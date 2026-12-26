@@ -1380,3 +1380,59 @@ async fn a_tunnel_to_a_service_that_closed_whole_ends_once_the_caller_sends_agai
     assert!(matches!(ended, Ok(None)), "ended whole: {ended:?}");
     drop(running);
 }
+
+/// A caller that said halves may send its last bytes with its end: they reach
+/// the service before the service reads the end.
+#[tokio::test]
+async fn the_last_bytes_sent_with_a_callers_end_reach_the_service() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port to listen on");
+    let port = listener.local_addr().expect("a bound port").port();
+    let service = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("a connection");
+        let mut heard = Vec::new();
+        stream
+            .read_to_end(&mut heard)
+            .await
+            .expect("the service reads to the end");
+        heard
+    });
+    let assets = assets();
+    let (running, channel) = start(&assets).await;
+    let (send, receive) = mpsc::channel(16);
+    send.send(TunnelRequest {
+        to: Some(to_port(port)),
+        sent: None,
+        r#as: None,
+        halves: Some(true),
+    })
+    .await
+    .expect("the tunnel takes its request");
+    send.send(sent(b"first, "))
+        .await
+        .expect("the tunnel takes bytes");
+    send.send(TunnelRequest {
+        to: None,
+        sent: Some(Chunk {
+            bytes: b"and the last".to_vec(),
+            ended: true,
+        }),
+        r#as: None,
+        halves: None,
+    })
+    .await
+    .expect("the tunnel takes its end");
+    let _answers = InitClient::new(channel)
+        .tunnel(ReceiverStream::new(receive))
+        .await
+        .expect("the tunnel is made")
+        .into_inner();
+    let heard = tokio::time::timeout(std::time::Duration::from_secs(10), service)
+        .await
+        .expect("the service hears the caller's end")
+        .expect("the service ends");
+    assert_eq!(heard, b"first, and the last");
+    drop(send);
+    drop(running);
+}

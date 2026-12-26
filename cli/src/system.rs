@@ -320,11 +320,14 @@ mod windows {
     /// to a sink.
     pub fn end_stdout() {
         let handle = standard(STD_OUTPUT_HANDLE);
+        // Where standard error is the same handle (a parent may give one for both), it is left open: closing it
+        // would end standard error too, and the handle's value could be given to another.
+        let shared = handle == standard(STD_ERROR_HANDLE);
         // SAFETY: the process's own standard output handle, replaced with none first so that nothing writes to it
         // after it is closed.
         unsafe {
             SetStdHandle(STD_OUTPUT_HANDLE, std::ptr::null_mut());
-            if !handle.is_null() {
+            if !handle.is_null() && !shared {
                 CloseHandle(handle);
             }
         }

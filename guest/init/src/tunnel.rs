@@ -579,7 +579,12 @@ where
         loop {
             match requests.message().await {
                 Ok(Some(request)) => match sent(request) {
+                    // The last bytes the caller sends may come with its end:
+                    // they are written before the service is told the end.
                     Some(chunk) if chunk.ended => {
+                        if writing.write_all(&chunk.bytes).await.is_err() {
+                            return Sent::Stopped;
+                        }
                         let _ = writing.shutdown().await;
                         return Sent::Ended;
                     }
