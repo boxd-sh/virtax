@@ -8,11 +8,11 @@ use virtio_queue::{Queue, QueueT};
 use vm_memory::{Bytes as _, GuestAddress, GuestMemoryMmap};
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
-use super::Block;
 use super::inflight::Tracked;
 use super::request::{self, Asked, ID_BYTES, Order};
 use super::room::{Gate, Waiting};
 use super::workers::Workers;
+use super::{Block, CHAIN_MOST};
 
 pub type Call = Arc<Mutex<Option<EventFd>>>;
 
@@ -58,18 +58,19 @@ fn chain_at(memory: &GuestMemoryMmap, table: u64, size: u16, head: u16) -> Optio
             .ok()
     };
     let first = read(table, head).filter(|_| head < size)?;
-    let (table, entries, mut at) = match first.refers_to_indirect_table() {
+    // A chain in the ring is no longer than the ring, one through an
+    // indirect table no longer than the device takes.
+    let (table, entries, most, mut at) = match first.refers_to_indirect_table() {
         true => {
             let entries = u16::try_from(first.len() / 16).ok()?;
-            (first.addr().0, entries, 0)
+            (first.addr().0, entries, CHAIN_MOST, 0)
         }
-        false => (table, size, head),
+        false => (table, size, usize::from(size), head),
     };
     let mut chain = Vec::new();
     loop {
         let descriptor = read(table, at)?;
-        // No chain is longer than its ring, an indirect table's included.
-        if chain.len() >= usize::from(size) || descriptor.refers_to_indirect_table() {
+        if chain.len() >= most || descriptor.refers_to_indirect_table() {
             return None;
         }
         let next = descriptor.has_next().then(|| descriptor.next());
@@ -103,9 +104,9 @@ pub enum Broken {
         size: u16,
     },
     #[error(
-        "the guest wrote a request at head {head} whose chain is longer than its ring of {size}"
+        "the guest wrote a request at head {head} whose chain is longer than the {most} descriptors the device takes"
     )]
-    Chain { head: u16, size: u16 },
+    Chain { head: u16, most: usize },
     #[error(transparent)]
     Queue(#[from] virtio_queue::Error),
 }
@@ -114,7 +115,8 @@ pub enum Broken {
 type Taken = Vec<(u16, Vec<Descriptor>)>;
 
 /// What one pass over a ring takes: at most the ring's size of requests,
-/// each a chain no longer than the ring, and whether more may wait. A pass
+/// each a chain no longer than the device takes (`CHAIN_MOST`), and whether
+/// more may wait. A pass
 /// that took a ring's worth says more wait with the guest's notifications
 /// still off, so that what it took is carried out before the next pass,
 /// whatever the guest goes on writing.
@@ -129,9 +131,12 @@ fn pass(queue: &mut Queue, memory: &GuestMemoryMmap) -> Result<(Taken, bool), Br
             return Ok((taken, more));
         };
         let head = chain.head_index();
-        let descriptors: Vec<Descriptor> = chain.take(usize::from(size) + 1).collect();
-        if descriptors.len() > usize::from(size) {
-            return Err(Broken::Chain { head, size });
+        let descriptors: Vec<Descriptor> = chain.take(CHAIN_MOST + 1).collect();
+        if descriptors.len() > CHAIN_MOST {
+            return Err(Broken::Chain {
+                head,
+                most: CHAIN_MOST,
+            });
         }
         taken.push((head, descriptors));
         #[cfg(test)]

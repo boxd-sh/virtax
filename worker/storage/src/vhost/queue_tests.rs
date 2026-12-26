@@ -3,14 +3,15 @@ use std::cell::RefCell;
 use virtio_queue::{Queue, QueueT};
 use vm_memory::{Bytes as _, GuestAddress, GuestMemoryMmap};
 
-use super::{Broken, chain_at, pass};
+use super::{Broken, CHAIN_MOST, chain_at, pass};
 
-const SIZE: u16 = 8;
+/// The ring the vmm gives a disk.
+const SIZE: u16 = 256;
 const TABLE: u64 = 0x0;
 const AVAILABLE: u64 = 0x1000;
 const USED: u64 = 0x2000;
 const INDIRECT: u64 = 0x10000;
-const BUFFERS: u64 = 0x20000;
+const BUFFERS: u64 = 0x30000;
 const NEXT: u16 = 1;
 const WRITE: u16 = 2;
 const REFERS: u16 = 4;
@@ -107,7 +108,7 @@ fn indirect(memory: &GuestMemoryMmap, entries: u16, chained: u16) {
         descriptor(
             memory,
             INDIRECT + u64::from(at) * 16,
-            BUFFERS + u64::from(at) * 512,
+            BUFFERS + u64::from(at % 16) * 512,
             512,
             flags,
             at + 1,
@@ -115,20 +116,26 @@ fn indirect(memory: &GuestMemoryMmap, entries: u16, chained: u16) {
     }
 }
 
-/// A request whose chain, through an indirect table, is longer than the ring
-/// is one no guest may write: the queue is broken, and nothing of it is
-/// collected past the ring's length.
+/// A request through an indirect table may be as long as the device says it
+/// takes (its segments, header and status: 1,024), whatever the ring's size:
+/// taken whole. One longer than that is one no guest may write: the queue is
+/// broken, and nothing of it is collected past that length.
 #[test]
-fn a_chain_longer_than_its_ring_breaks_the_queue() {
+fn a_chain_as_long_as_the_device_takes_is_taken_and_a_longer_one_breaks_the_queue() {
+    let most = u16::try_from(CHAIN_MOST).expect("a u16");
     let memory = memory();
-    indirect(&memory, 64, 64);
+    indirect(&memory, most, most);
     offer(&memory, 0, 0);
     let mut queue = queue();
+    let (taken, _) = pass(&mut queue, &memory).expect("a pass");
+    assert_eq!(taken.len(), 1);
+    assert_eq!(taken[0].1.len(), CHAIN_MOST, "the whole chain");
+    let memory = self::memory();
+    indirect(&memory, most + 1, most + 1);
+    offer(&memory, 0, 0);
+    let mut queue = self::queue();
     match pass(&mut queue, &memory) {
-        Err(Broken::Chain {
-            head: 0,
-            size: SIZE,
-        }) => {}
+        Err(Broken::Chain { head: 0, most }) if most == CHAIN_MOST => {}
         other => panic!(
             "the queue is broken: {:?}",
             other.map(|(taken, more)| (taken.len(), more))
@@ -137,20 +144,21 @@ fn a_chain_longer_than_its_ring_breaks_the_queue() {
 }
 
 /// A request taken again from the vmm's region is held to the same length:
-/// an indirect table larger than the ring may hold a chain as long as the
-/// ring, not longer.
+/// a chain as long as the device takes, in an indirect table larger still,
+/// is taken again; one longer is not.
 #[test]
-fn a_chain_taken_again_is_no_longer_than_its_ring() {
+fn a_chain_taken_again_is_held_to_what_the_device_takes() {
+    let most = u16::try_from(CHAIN_MOST).expect("a u16");
     let memory = memory();
-    indirect(&memory, 64, 64);
+    indirect(&memory, most + 1, most + 1);
     assert!(
         chain_at(&memory, TABLE, SIZE, 0).is_none(),
-        "longer than the ring"
+        "longer than the device takes"
     );
-    indirect(&memory, 64, SIZE);
+    indirect(&memory, most + 1, most);
     assert_eq!(
         chain_at(&memory, TABLE, SIZE, 0).map(|chain| chain.len()),
-        Some(usize::from(SIZE)),
-        "as long as the ring, in a larger table"
+        Some(CHAIN_MOST),
+        "as long as the device takes, in a larger table"
     );
 }
