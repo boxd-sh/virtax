@@ -223,6 +223,20 @@ impl Asking {
         self.grounds.retain(|id, _| still.contains(id));
     }
 
+    /// Whether the certificate `id`, wanted for `wanted`, of an issuer this
+    /// node answers for itself (an own CA, or one the configuration no
+    /// longer has) is tried now: when it is due as [`Self::due_for`] has it,
+    /// on no grounds, and from then on as tried. A certificate that could
+    /// not be renewed is tried again no sooner than an hour after, whatever
+    /// its issuer.
+    fn tried_now(&mut self, id: &str, wanted: Wanted) -> bool {
+        if !self.due_for(id, wanted, &[]) {
+            return false;
+        }
+        self.renewed.insert(String::from(id), Instant::now());
+        true
+    }
+
     /// Whether the certificate `id`, wanted for `wanted`, is asked for now,
     /// on `grounds`. A failure first seen is only noted, with its time and
     /// grounds, and asked for again once AGAIN has passed or its grounds
@@ -334,9 +348,6 @@ async fn pass(api: &Api, asking: &Arc<Mutex<Asking>>) {
             else {
                 continue;
             };
-            let Wanted {
-                asked, running_out, ..
-            } = wanted;
             let (id, hostnames, from) = (id.clone(), hostnames.clone(), from.clone());
             let issuer = api
                 .cluster
@@ -346,9 +357,16 @@ async fn pass(api: &Api, asking: &Arc<Mutex<Asking>>) {
                 .find(|issuer| issuer.name().as_str() == from.issuer)
                 .cloned();
             let change = match issuer {
-                Some(configuration::Issuer::Ca(_)) | None if !asked && !running_out => continue,
+                Some(configuration::Issuer::Ca(_)) | None
+                    if !asking
+                        .lock()
+                        .expect("the certificates asked for are not poisoned")
+                        .tried_now(&id, wanted) =>
+                {
+                    continue;
+                }
                 Some(configuration::Issuer::Ca(ca)) => match issued(&ca, &hostnames) {
-                    Ok((chain, key, _)) => issued_change(&api, &id, chain, &key),
+                    Ok((chain, key, _)) => issued_change(api, &id, chain, &key),
                     Err(error) => Change::CertificateFailed(CertificateFailed {
                         certificate: id.clone(),
                         why: format!("the issuer could not sign it: {error}"),
@@ -373,7 +391,7 @@ async fn pass(api: &Api, asking: &Arc<Mutex<Asking>>) {
                         asking.renewed.insert(id.clone(), Instant::now());
                         asking.grounds.insert(id.clone(), now_grounds);
                     }
-                    let (api, asking) = (api.clone(), asking.clone());
+                    let (api, asking, kept) = (api.clone(), asking.clone(), kept.clone());
                     tokio::spawn(async move {
                         use tracing::Instrument;
                         let span = tracing::info_span!(
@@ -400,7 +418,9 @@ async fn pass(api: &Api, asking: &Arc<Mutex<Asking>>) {
                                     })
                                 }
                             };
-                            record(&api, &id, change).await;
+                            if !already_said(&kept, &change) {
+                                record(&api, &id, change).await;
+                            }
                             asking
                                 .lock()
                                 .expect("the certificates asked for are not poisoned")
@@ -417,7 +437,25 @@ async fn pass(api: &Api, asking: &Arc<Mutex<Asking>>) {
                     why: format!("the configuration has no issuer {}", from.issuer),
                 }),
             };
-            record(&api, &id, change).await;
+            if !already_said(kept, &change) {
+                record(api, &id, change).await;
+            }
         }
     }
+}
+
+/// Whether `change` would leave `kept` as it is: a failure whose reason the
+/// certificate says already, of one neither pending nor being renewed. Why a
+/// certificate failed is kept once, and again only when the reason changes.
+fn already_said(kept: &KeptCertificate, change: &Change) -> bool {
+    let (Change::CertificateFailed(failed), Some(held)) = (change, kept.certificate.as_ref())
+    else {
+        return false;
+    };
+    !kept.renewing
+        && matches!(
+            held.state(),
+            certificate::State::Issued | certificate::State::Failed
+        )
+        && held.why.as_deref() == Some(failed.why.as_str())
 }

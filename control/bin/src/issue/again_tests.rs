@@ -72,7 +72,12 @@ async fn a_certificate_whose_issuer_is_gone_is_tried_once_in_a_minute() {
     let keep = tempfile::tempdir().expect("a directory");
     let cluster = control_node(keep.path()).await;
     let api = Api::new(Arc::clone(&cluster));
-    issued_until(&api, "crt_own", SystemTime::now() + Duration::from_secs(600)).await;
+    issued_until(
+        &api,
+        "crt_own",
+        SystemTime::now() + Duration::from_secs(600),
+    )
+    .await;
     let asking = Arc::new(Mutex::new(Asking::default()));
     let (before, _) = cluster.repository().agreed();
     // A minute of the loop, which comes by every EVERY.
@@ -104,7 +109,12 @@ async fn a_certificate_past_its_date_with_no_new_one_is_shown_expired() {
     let keep = tempfile::tempdir().expect("a directory");
     let cluster = control_node(keep.path()).await;
     let api = Api::new(Arc::clone(&cluster));
-    issued_until(&api, "crt_past", SystemTime::now() - Duration::from_secs(60)).await;
+    issued_until(
+        &api,
+        "crt_past",
+        SystemTime::now() - Duration::from_secs(60),
+    )
+    .await;
     let kept = api
         .get(tonic::Request::new(GetRequest {
             certificate: String::from("crt_past"),
