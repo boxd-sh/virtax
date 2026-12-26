@@ -80,10 +80,11 @@ async fn a_pass_connection_for_a_host_that_wakes_is_held_until_its_machine_runs(
     ingress.stop().await;
 }
 
-/// A machine that does not run within ten seconds is answered as one that
-/// does not answer: 502 for an http host.
+/// A machine that the cluster's state never shows waking (wanted running)
+/// after its wake was asked is answered as one that does not answer once
+/// the wake counts as given up: 502 for an http host, after a few seconds.
 #[tokio::test]
-async fn a_machine_that_does_not_wake_within_ten_seconds_is_answered_502() {
+async fn a_machine_never_seen_waking_is_answered_502() {
     let at = address(63);
     let made = certificate(&["*.example.test", "a.example.test"]);
     let ingress =
@@ -94,9 +95,39 @@ async fn a_machine_that_does_not_wake_within_ten_seconds_is_answered_502() {
     assert_eq!(status, StatusCode::BAD_GATEWAY);
     let waited = started.elapsed();
     assert!(
-        waited >= Duration::from_secs(10) && waited < Duration::from_secs(15),
+        waited >= Duration::from_secs(5) && waited < Duration::from_secs(9),
         "{waited:?}"
     );
+    ingress.stop().await;
+}
+
+/// A request for a host that wakes is held for as long as the cluster wakes
+/// its machine, past ten seconds, and goes on once it runs.
+#[tokio::test]
+async fn a_request_is_held_for_as_long_as_the_machine_wakes() {
+    let at = address(71);
+    let made = certificate(&["*.example.test", "a.example.test"]);
+    let echo = echo_http(at, "woken").await;
+    let ingress =
+        Ingress::start(at, &waking_state(at, &made, Mode::Http, echo, "hibernated")).await;
+    let mut send = http(tls(at, "a.example.test", &[b"http/1.1"]).await.unwrap()).await;
+    let asked = tokio::spawn(async move { get(&mut send, "a.example.test", "/long").await });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    ingress.change(
+        &waking_state(at, &made, Mode::Http, echo, "hibernated").replace(
+            r#"phase = "hibernated""#,
+            "phase = \"hibernated\"\n        wanted = \"running\"",
+        ),
+    );
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    assert!(!asked.is_finished(), "held while the machine wakes");
+    ingress.change(&waking_state(at, &made, Mode::Http, echo, "running"));
+    let (status, body) = tokio::time::timeout(PATIENCE, asked)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.starts_with("woken\n/long\n"), "{body}");
     ingress.stop().await;
 }
 
@@ -294,10 +325,9 @@ async fn a_machine_waking_already_holds_the_connection_until_it_runs() {
 }
 
 /// A wake the cluster refuses leaves the machine as it is, and the held
-/// connection is answered as for a machine that does not answer, at ten
-/// seconds.
+/// connection is answered as for a machine that does not answer, at once.
 #[tokio::test]
-async fn a_wake_the_cluster_refuses_is_answered_502_at_ten_seconds() {
+async fn a_wake_the_cluster_refuses_is_answered_502_at_once() {
     let (at, control) = (address(69), address(70));
     let asked = control_node(control, Answering::DoesNotWake);
     let made = certificate(&["*.example.test", "a.example.test"]);
@@ -312,10 +342,7 @@ async fn a_wake_the_cluster_refuses_is_answered_502_at_ten_seconds() {
     let (status, _) = get(&mut send, "a.example.test", "/").await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
     let waited = started.elapsed();
-    assert!(
-        waited >= Duration::from_secs(10) && waited < Duration::from_secs(15),
-        "{waited:?}"
-    );
+    assert!(waited < Duration::from_secs(3), "{waited:?}");
     assert_eq!(woken(&asked).len(), 1);
     ingress.stop().await;
 }

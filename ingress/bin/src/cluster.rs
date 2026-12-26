@@ -450,6 +450,7 @@ fn machine(placed: &proto::Placed) -> Machine {
             virtax_machine::proto::Phase::Paused => Phase::Paused,
             virtax_machine::proto::Phase::Hibernated => Phase::Hibernated,
         }),
+        waiting: placed.waiting.clone(),
         nets: nets
             .iter()
             .map(|net| Net {

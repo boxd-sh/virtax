@@ -9,6 +9,8 @@ use crate::state::{HostName, HostTarget, Machine, Mode, View};
 #[derive(Default)]
 struct Cluster {
     asked: Mutex<Vec<(MachineId, HostId)>>,
+    /// Why it refuses a wake, when it does.
+    refuses: Mutex<Option<String>>,
 }
 
 struct Asking(Arc<Cluster>);
@@ -20,24 +22,49 @@ impl Asker for Asking {
             .lock()
             .unwrap()
             .push((machine.clone(), host.clone()));
-        Box::pin(async { Ok(()) })
+        let refused = self.0.refuses.lock().unwrap().clone();
+        Box::pin(async move { refused.map_or(Ok(()), |why| Err(NotTaken::Refused(why))) })
     }
 }
 
 const AT: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 64, 0, 3));
 
 fn view(phase: Phase) -> Arc<View> {
+    wanted(phase, None)
+}
+
+fn wanted(phase: Phase, wanted: Option<Phase>) -> Arc<View> {
+    said(phase, wanted, None)
+}
+
+fn said(phase: Phase, wanted: Option<Phase>, waiting: Option<&str>) -> Arc<View> {
     Arc::new(View {
         machines: vec![Machine {
             id: MachineId::from("m"),
             address: Some(AT),
             on: None,
             phase,
-            wanted: None,
+            wanted,
+            waiting: waiting.map(str::to_owned),
             nets: Vec::new(),
         }],
         ..Default::default()
     })
+}
+
+/// The machine as the cluster has it while it wakes it.
+fn waking() -> Arc<View> {
+    wanted(Phase::Hibernated, Some(Phase::Running))
+}
+
+fn not_running(reached: &Result<SocketAddr, Unreachable>) -> bool {
+    matches!(
+        reached,
+        Err(Unreachable::NotRunning {
+            phase: Phase::Hibernated,
+            ..
+        })
+    )
 }
 
 fn host(wakes: bool) -> Host {
@@ -60,9 +87,10 @@ fn wakes() -> (Wakes, Arc<Cluster>) {
     (Wakes::new(Arc::new(Asking(cluster.clone()))), cluster)
 }
 
-/// Connections for a hibernated machine's host that wakes are held, the
-/// cluster is asked once however many arrive while it wakes, and each goes
-/// on to the machine the moment this node's view shows it running.
+/// Connections for a hibernated machine's host that wakes are held for as
+/// long as the cluster wakes it, the cluster is asked once however many
+/// arrive meanwhile, and each goes on to the machine the moment this node's
+/// view shows it running.
 #[tokio::test(start_paused = true)]
 async fn connections_are_held_while_the_machine_wakes_and_carried_on_once_it_runs() {
     let (wakes, cluster) = wakes();
@@ -74,7 +102,9 @@ async fn connections_are_held_while_the_machine_wakes_and_carried_on_once_it_run
             tokio::spawn(async move { wakes.reach(&learned, &host).await })
         })
         .collect();
-    tokio::time::sleep(Duration::from_secs(4)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    tell.send_replace(waking());
+    tokio::time::sleep(Duration::from_secs(60)).await;
     assert!(held.iter().all(|one| !one.is_finished()), "they are held");
     assert_eq!(
         *cluster.asked.lock().unwrap(),
@@ -87,25 +117,113 @@ async fn connections_are_held_while_the_machine_wakes_and_carried_on_once_it_run
     }
 }
 
-/// A machine that does not run within ten seconds is answered as one that
-/// does not answer, and a connection after that may ask again.
+/// A machine the cluster still wakes after WAKING is answered then as one
+/// that does not answer, and a connection after that asks again.
 #[tokio::test(start_paused = true)]
-async fn a_machine_not_running_after_ten_seconds_is_answered_as_not_running() {
+async fn a_machine_still_waking_after_the_most_is_answered_as_not_running() {
+    let (wakes, cluster) = wakes();
+    let (tell, learned) = watch::channel(view(Phase::Hibernated));
+    let started = Instant::now();
+    let held = {
+        let (wakes, learned) = (wakes.clone(), learned.clone());
+        tokio::spawn(async move { wakes.reach(&learned, &host(true)).await })
+    };
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    tell.send_replace(waking());
+    tokio::time::sleep(WAKING - Duration::from_secs(2)).await;
+    assert!(!held.is_finished(), "held while it wakes");
+    assert!(not_running(&held.await.unwrap()));
+    assert!(started.elapsed() >= WAKING && started.elapsed() < WAKING + Duration::from_secs(1));
+    assert_eq!(cluster.asked.lock().unwrap().len(), 1);
+    tell.send_replace(view(Phase::Hibernated));
+    let again = {
+        let (wakes, learned) = (wakes.clone(), learned.clone());
+        tokio::spawn(async move { wakes.reach(&learned, &host(true)).await })
+    };
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(cluster.asked.lock().unwrap().len(), 2, "asked again later");
+    drop(again);
+}
+
+/// A wake that is over before the machine runs has its held connections
+/// answered at once: given up (no longer wanted running), the machine
+/// hibernated or stopped again meanwhile, or the wake refused.
+#[tokio::test(start_paused = true)]
+async fn a_wake_that_is_over_has_its_held_connections_answered_at_once() {
+    for after in [Some(Phase::Hibernated), None, Some(Phase::Stopped)] {
+        let (wakes, _cluster) = wakes();
+        let (tell, learned) = watch::channel(view(Phase::Hibernated));
+        let held = {
+            let (wakes, learned) = (wakes.clone(), learned.clone());
+            tokio::spawn(async move { wakes.reach(&learned, &host(true)).await })
+        };
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        tell.send_replace(waking());
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert!(!held.is_finished(), "held while it wakes");
+        tell.send_replace(wanted(Phase::Hibernated, after));
+        let answered = Instant::now();
+        let reached = held.await.unwrap();
+        assert!(
+            matches!(reached, Err(Unreachable::NotRunning { .. })),
+            "{after:?}: {reached:?}"
+        );
+        assert_eq!(answered.elapsed(), Duration::ZERO, "{after:?}: at once");
+    }
+    let (wakes, cluster) = wakes();
+    *cluster.refuses.lock().unwrap() = Some("the host does not wake".to_owned());
+    let (_tell, learned) = watch::channel(view(Phase::Hibernated));
+    let started = Instant::now();
+    assert!(not_running(&wakes.reach(&learned, &host(true)).await));
+    assert_eq!(started.elapsed(), Duration::ZERO, "a refused wake: at once");
+}
+
+/// A wake the cluster took, which this node's view never shows wanted
+/// running, is given up after TAKEN, and its connections answered then.
+#[tokio::test(start_paused = true)]
+async fn a_wake_taken_but_never_seen_is_given_up_after_a_while() {
     let (wakes, cluster) = wakes();
     let (_tell, learned) = watch::channel(view(Phase::Hibernated));
     let started = Instant::now();
-    let reached = wakes.reach(&learned, &host(true)).await;
-    assert!(matches!(
-        reached,
-        Err(Unreachable::NotRunning {
-            phase: Phase::Hibernated,
-            ..
-        })
-    ));
-    assert!(started.elapsed() >= WAKING && started.elapsed() < WAKING + Duration::from_secs(1));
-    assert_eq!(cluster.asked.lock().unwrap().len(), 1);
+    assert!(not_running(&wakes.reach(&learned, &host(true)).await));
+    assert!(started.elapsed() >= TAKEN && started.elapsed() < TAKEN + Duration::from_secs(1));
     let _ = wakes.reach(&learned, &host(true)).await;
-    assert_eq!(cluster.asked.lock().unwrap().len(), 2, "asked again later");
+    assert_eq!(cluster.asked.lock().unwrap().len(), 2, "asked again after");
+}
+
+/// At most MOST_HELD connections are held for one host: one more is answered
+/// at once, and once one goes another is held again.
+#[tokio::test(start_paused = true)]
+async fn at_most_so_many_connections_are_held_for_a_host() {
+    let (wakes, _cluster) = wakes();
+    let (tell, learned) = watch::channel(view(Phase::Hibernated));
+    let held: Vec<_> = (0..MOST_HELD)
+        .map(|_| {
+            let (wakes, learned) = (wakes.clone(), learned.clone());
+            tokio::spawn(async move { wakes.reach(&learned, &host(true)).await })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    tell.send_replace(waking());
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(held.iter().all(|one| !one.is_finished()), "all held");
+    let started = Instant::now();
+    assert!(not_running(&wakes.reach(&learned, &host(true)).await));
+    assert_eq!(started.elapsed(), Duration::ZERO, "one more: at once");
+    let mut held = held;
+    held.pop().unwrap().abort();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let another = {
+        let (wakes, learned) = (wakes.clone(), learned.clone());
+        tokio::spawn(async move { wakes.reach(&learned, &host(true)).await })
+    };
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!another.is_finished(), "held again once one went");
+    tell.send_replace(view(Phase::Running));
+    assert_eq!(another.await.unwrap().unwrap(), SocketAddr::new(AT, 80));
+    for one in held {
+        assert_eq!(one.await.unwrap().unwrap(), SocketAddr::new(AT, 80));
+    }
 }
 
 /// Only a hibernated machine is woken, and only for a host that wakes: a
@@ -190,4 +308,31 @@ async fn a_machine_that_ran_and_sleeps_again_is_woken_for_the_next_connection() 
 #[tokio::test(start_paused = true)]
 async fn a_machine_woken_for_a_connection_that_left_is_woken_again_once_it_slept() {
     woken_again_for_the_next(false).await;
+}
+
+/// A wake whose failure the machine's waiting words come to say after the
+/// ask (the machine still hibernated and wanted running, the start tried
+/// again) has its held connections answered at once; words it waited on
+/// before the ask do not end it.
+#[tokio::test(start_paused = true)]
+async fn a_wake_whose_failure_is_said_has_its_held_connections_answered_at_once() {
+    let (wakes, _cluster) = wakes();
+    let before = Some("the worker had no room for it");
+    let (tell, learned) = watch::channel(said(Phase::Hibernated, None, before));
+    let held = {
+        let (wakes, learned) = (wakes.clone(), learned.clone());
+        tokio::spawn(async move { wakes.reach(&learned, &host(true)).await })
+    };
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    tell.send_replace(said(Phase::Hibernated, Some(Phase::Running), before));
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert!(!held.is_finished(), "the words of before do not end it");
+    tell.send_replace(said(
+        Phase::Hibernated,
+        Some(Phase::Running),
+        Some("its memory could not be brought from the pool in time"),
+    ));
+    let answered = Instant::now();
+    assert!(not_running(&held.await.unwrap()));
+    assert_eq!(answered.elapsed(), Duration::ZERO, "at once");
 }
