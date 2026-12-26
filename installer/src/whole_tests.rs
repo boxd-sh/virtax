@@ -361,6 +361,10 @@ fn path_with(bin: &Path) -> String {
 }
 
 #[cfg(unix)]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn the_node_writer_syncs_the_file_before_it_is_put_in_place_and_the_directory_after() {
     let dir = TempDir::new().expect("a directory");
