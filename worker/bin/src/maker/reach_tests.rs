@@ -87,6 +87,7 @@ fn images(scratch: &std::path::Path) -> Images {
         pools,
         scratch: scratch.join("scratch"),
         reach: Arc::new(virtax_images::Public::default),
+        room: Arc::new(super::Plenty),
     }
 }
 

@@ -6,6 +6,7 @@ mod mapped;
 mod queue;
 mod request;
 mod room;
+pub use room::reserve;
 #[cfg(feature = "testing")]
 pub use room::reserve_for_tests;
 #[cfg(test)]

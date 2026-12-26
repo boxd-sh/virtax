@@ -221,6 +221,23 @@ pub struct Images {
     pub pools: virtax_images::Pools,
     pub scratch: PathBuf,
     pub reach: Arc<dyn Fn() -> virtax_images::Public + Send + Sync>,
+    /// The room of the file system `scratch` is on.
+    pub room: Arc<dyn virtax_storage::vhost::Room>,
+}
+
+/// A scratch file system with room for anything: for tests, whose scratch is
+/// on a file system smaller than what a worker keeps for itself.
+#[cfg(test)]
+pub struct Plenty;
+
+#[cfg(test)]
+impl virtax_storage::vhost::Room for Plenty {
+    fn free(&self) -> std::io::Result<virtax_storage::vhost::Free> {
+        Ok(virtax_storage::vhost::Free {
+            free: 1 << 50,
+            total: 1 << 50,
+        })
+    }
 }
 
 /// What a disk someone asked for may be fetched from, as the agreed state
@@ -376,6 +393,7 @@ impl Maker for Images {
             pools: &self.pools,
             scratch: &self.scratch,
             public: &public,
+            room: self.room.as_ref(),
         };
         let made =
             match virtax_images::make(&source, &layer, &making, Arc::new(Bridge(hooks.clone()))) {

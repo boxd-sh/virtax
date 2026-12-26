@@ -383,6 +383,7 @@ impl Pool {
                     spare: 0,
                     sockets: Sockets::default(),
                     maker: Some(Arc::new(crate::maker::Images {
+                        room: Arc::new(crate::maker::Plenty),
                         node: "worker-0".into(),
                         pools: virtax_images::open_pools(&pools)?,
                         scratch: directory.join("worker-0").join("scratch"),

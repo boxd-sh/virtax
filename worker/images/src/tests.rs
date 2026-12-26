@@ -698,6 +698,7 @@ mod made {
                 pools: &pools,
                 scratch: &scratch,
                 public: &here(),
+                room: &Plenty,
             },
             cluster.clone(),
         );
@@ -771,6 +772,7 @@ mod made {
                 pools: &pools,
                 scratch: &scratch,
                 public,
+                room: &Plenty,
             },
             cluster.clone(),
         )
@@ -998,6 +1000,139 @@ mod made {
         );
     }
 
+    /// A scratch file system with room for anything.
+    struct Plenty;
+
+    impl virtax_storage::vhost::Room for Plenty {
+        fn free(&self) -> io::Result<virtax_storage::vhost::Free> {
+            Ok(virtax_storage::vhost::Free {
+                free: 1 << 50,
+                total: 1 << 50,
+            })
+        }
+    }
+
+    /// A scratch file system of 100 GiB with 1 GiB free, under the 20 GiB
+    /// a worker keeps, for its first `short` looks, and 100 GiB free after.
+    struct ShortAtFirst {
+        short: u64,
+        looks: AtomicU64,
+    }
+
+    impl virtax_storage::vhost::Room for ShortAtFirst {
+        fn free(&self) -> io::Result<virtax_storage::vhost::Free> {
+            let look = self.looks.fetch_add(1, Ordering::Relaxed);
+            Ok(virtax_storage::vhost::Free {
+                free: if look < self.short { GIB } else { 100 * GIB },
+                total: 100 * GIB,
+            })
+        }
+    }
+
+    const SHORT_SAID: &str = "its disk waits for room on the worker worker-1's own disk, which has 1 GiB free, under the 20 GiB it keeps for itself; asked ";
+
+    fn file_pool(directory: &Path) -> Pools {
+        open_pools(
+            &[(
+                POOL.to_owned(),
+                virtax_storage::config::PoolSource::File {
+                    path: directory.join(POOL),
+                    size: GIB,
+                },
+            )]
+            .into(),
+        )
+        .expect("the pool volume opens")
+    }
+
+    /// What a disk is made of is written to scratch only while the file
+    /// system keeps the room the worker keeps for itself: short of it, the
+    /// make waits, its disk says so in figures, what it wrote is taken away,
+    /// and it is made once there is room.
+    #[test]
+    fn a_make_short_of_room_on_the_workers_own_disk_waits_says_so_and_goes_on_once_there_is() {
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let scratch = directory.path().join("scratch");
+        std::fs::create_dir(&scratch).expect("a scratch directory");
+        let pools = file_pool(directory.path());
+        let cluster = Arc::new(Cluster::default());
+        let room = ShortAtFirst {
+            short: 2,
+            looks: AtomicU64::new(0),
+        };
+        let made = make(
+            &Source::Empty { size: 256 * MIB },
+            &LayerName::from("base"),
+            &Making {
+                node: NodeName::from(NODE),
+                pools: &pools,
+                scratch: &scratch,
+                public: &here(),
+                room: &room,
+            },
+            cluster.clone(),
+        )
+        .expect("made once there is room");
+        assert_eq!(made.size, 256 * MIB);
+        let waits = cluster.waits.lock().expect("not poisoned").clone();
+        assert!(
+            matches!(&waits[..], [Some(first), Some(second), None]
+                if first.starts_with(SHORT_SAID) && second.starts_with(SHORT_SAID)),
+            "{waits:?}"
+        );
+        assert_eq!(
+            std::fs::read_dir(&scratch).expect("scratch reads").count(),
+            0,
+            "nothing is left in scratch"
+        );
+    }
+
+    /// A make that can never have room, as an image larger than the worker's
+    /// own disk, waits until its disk is removed, and ends at once then.
+    #[test]
+    fn a_make_short_of_room_ends_at_once_when_its_disk_is_removed() {
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let scratch = directory.path().join("scratch");
+        std::fs::create_dir(&scratch).expect("a scratch directory");
+        let pools = file_pool(directory.path());
+        let cluster = Arc::new(RemovedWhileWaiting::default());
+        let room = ShortAtFirst {
+            short: u64::MAX,
+            looks: AtomicU64::new(0),
+        };
+        let began = std::time::Instant::now();
+        let ended = make(
+            &Source::Empty { size: 256 * MIB },
+            &LayerName::from("base"),
+            &Making {
+                node: NodeName::from(NODE),
+                pools: &pools,
+                scratch: &scratch,
+                public: &here(),
+                room: &room,
+            },
+            cluster.clone(),
+        );
+        assert!(
+            matches!(ended, Err(MakeError::NotWanted { settled: true })),
+            "{ended:?}"
+        );
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(2),
+            "ended in {:?}",
+            began.elapsed()
+        );
+        let waits = cluster.waits.lock().expect("not poisoned").clone();
+        assert!(
+            matches!(&waits[..], [Some(why), None] if why.starts_with(SHORT_SAID)),
+            "{waits:?}"
+        );
+        assert_eq!(
+            std::fs::read_dir(&scratch).expect("scratch reads").count(),
+            0
+        );
+    }
+
     /// A cluster whose disk is removed once the make says it waits.
     #[derive(Default)]
     struct RemovedWhileWaiting {
@@ -1054,6 +1189,7 @@ mod made {
                 pools: &pools,
                 scratch: directory.path(),
                 public: &here(),
+                room: &Plenty,
             },
             cluster.clone(),
         );
@@ -1098,6 +1234,7 @@ mod made {
                 pools: &pools,
                 scratch: directory.path(),
                 public: &public,
+                room: &Plenty,
             },
             cluster.clone(),
         );

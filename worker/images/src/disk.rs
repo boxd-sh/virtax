@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io;
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -10,6 +11,7 @@ use virtax_storage::engine::{
     MemoryLayerName, NoSuchLayer, NoSuchPoint, NoSuchVolume, NodeName, PointId, PoolFull, PoolIo,
     PoolName, Segment, Told, VolumeName,
 };
+use virtax_storage::vhost::Room;
 
 use crate::{
     Credentials, EmptyError, FinishError, ImageDigest, ImageError, ImageName, ImageSays, Public,
@@ -73,6 +75,10 @@ pub struct Making<'a> {
     pub pools: &'a Pools,
     pub scratch: &'a Path,
     pub public: &'a Public,
+    /// The room of the file system `scratch` is on: what is written there
+    /// stops before it would leave less free than the worker keeps for
+    /// itself ([`virtax_storage::vhost::reserve`]).
+    pub room: &'a dyn Room,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,7 +186,7 @@ pub fn make(
     if !hooks.wanted() {
         return Err(MakeError::NotWanted { settled: true });
     }
-    let (says, size) = written_while_wanted(source, making.public, &path, hooks.as_ref())?;
+    let (says, size) = written_while_wanted(source, making, &path, hooks.as_ref())?;
     if !hooks.wanted() {
         return Err(MakeError::NotWanted { settled: true });
     }
@@ -289,7 +295,102 @@ fn passing(error: &MakeError) -> bool {
     matches!(
         error,
         MakeError::Image(ImageError::Busy { .. }) | MakeError::Url(UrlError::Busy { .. })
-    )
+    ) || short(error).is_some()
+}
+
+/// The room the scratch file system was short of, when that stopped `error`'s
+/// write.
+fn short(error: &MakeError) -> Option<&Short> {
+    let (MakeError::Image(ImageError::Sink(error))
+    | MakeError::Url(UrlError::Sink(error))
+    | MakeError::Empty(EmptyError::Sink(error))
+    | MakeError::Scratch(error)) = error
+    else {
+        return None;
+    };
+    error.get_ref()?.downcast_ref::<Short>()
+}
+
+/// Why a make that waits waits, as its disk says it: a registry's or a
+/// server's answer, or the room of the worker's own disk.
+fn why_waiting(error: &MakeError, node: &NodeName) -> String {
+    match short(error) {
+        Some(short) => format!(
+            "its disk waits for room on the worker {node}'s own disk, which has {} free, under the {} it keeps for itself",
+            in_gib(short.free),
+            in_gib(short.keep),
+        ),
+        None => error.to_string(),
+    }
+}
+
+fn in_gib(bytes: u64) -> String {
+    const GIB: u64 = 1 << 30;
+    match bytes % GIB {
+        0 => format!("{} GiB", bytes / GIB),
+        rest => format!("{}.{} GiB", bytes / GIB, rest * 10 / GIB),
+    }
+}
+
+/// The scratch file system had `free`, under the `keep` the worker keeps
+/// for itself, when a write would have grown what is written there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the worker's own disk has {free} bytes free, under the {keep} it keeps for itself")]
+pub struct Short {
+    pub free: u64,
+    pub keep: u64,
+}
+
+/// How far a scratch file may grow after a look at its file system's room
+/// before the next look: other writers share the file system.
+const LOOK_EVERY: u64 = 64 << 20;
+
+/// A scratch file that stops growing before its file system would have less
+/// free than the worker keeps for itself: what an image or a URL holds is
+/// not bounded by its disk's size, which follows from it.
+struct Kept<'a> {
+    file: File,
+    room: &'a dyn Room,
+    /// How far the file reaches.
+    reached: u64,
+    /// How far it may reach before the room is looked at again.
+    may_reach: u64,
+}
+
+impl<'a> Kept<'a> {
+    fn new(file: File, room: &'a dyn Room) -> Self {
+        Self {
+            file,
+            room,
+            reached: 0,
+            may_reach: 0,
+        }
+    }
+}
+
+impl Sink for Kept<'_> {
+    fn write_at(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        let end = offset.saturating_add(bytes.len() as u64);
+        if end > self.may_reach {
+            let free = self.room.free()?;
+            let keep = virtax_storage::vhost::reserve(free.total);
+            let grows = end.saturating_sub(self.reached);
+            let spare = free.free.saturating_sub(keep);
+            if spare < grows {
+                return Err(io::Error::new(
+                    io::ErrorKind::StorageFull,
+                    Short {
+                        free: free.free,
+                        keep,
+                    },
+                ));
+            }
+            self.may_reach = end + (spare - grows).min(LOOK_EVERY);
+        }
+        self.file.write_all_at(bytes, offset)?;
+        self.reached = self.reached.max(end);
+        Ok(())
+    }
 }
 
 /// What [`write`] makes of `source`, asked again, with a pause that grows,
@@ -297,7 +398,7 @@ fn passing(error: &MakeError) -> bool {
 /// still wanted; meanwhile `hooks` is told what it answered.
 fn written_while_wanted(
     source: &Source,
-    public: &Public,
+    making: &Making<'_>,
     path: &Path,
     hooks: &dyn ClusterHooks,
 ) -> Result<(Option<ImageSays>, u64), MakeError> {
@@ -305,11 +406,15 @@ fn written_while_wanted(
     let mut waited = false;
     let (mut times, mut since) = (0, None);
     loop {
-        match write(source, public, path) {
+        match write(source, making, path) {
             Err(error) if passing(&error) => {
                 times += 1;
                 let since = *since.get_or_insert_with(std::time::SystemTime::now);
-                let why = format!("{error}; {}", crate::asked_again(times, since, pause));
+                let why = format!(
+                    "{}; {}",
+                    why_waiting(&error, &making.node),
+                    crate::asked_again(times, since, pause)
+                );
                 tracing::warn!(%why, "what a disk is made of is not served now: it is asked again");
                 hooks.waiting(Some(&why));
                 waited = true;
@@ -340,14 +445,16 @@ fn written_while_wanted(
 
 fn write(
     source: &Source,
-    public: &Public,
+    making: &Making<'_>,
     path: &Path,
 ) -> Result<(Option<ImageSays>, u64), MakeError> {
-    let mut file = File::create_new(path).map_err(MakeError::Scratch)?;
+    let public = making.public;
+    let file = File::create_new(path).map_err(MakeError::Scratch)?;
+    let mut kept = Kept::new(file, making.room);
     match source {
         Source::Empty { size } => {
-            empty(&mut file)?;
-            drop(file);
+            empty(&mut kept)?;
+            drop(kept);
             finish(path, *size)?;
             Ok((None, length(path)?))
         }
@@ -365,15 +472,15 @@ fn write(
                 credentials.as_ref(),
                 &reach,
                 *architecture,
-                &mut file,
+                &mut kept,
             )?;
-            drop(file);
+            drop(kept);
             finish(path, *size)?;
             Ok((Some(converted.says), length(path)?))
         }
         Source::Url { url } => {
             let started = std::time::Instant::now();
-            let mut timed = Timed(&mut file, std::time::Duration::ZERO);
+            let mut timed = Timed(&mut kept, std::time::Duration::ZERO);
             let bytes = from_url(url, public, &mut timed)?;
             let fetching_ms = started.elapsed().saturating_sub(timed.1).as_millis();
             let writing_ms = timed.1.as_millis();
@@ -384,15 +491,15 @@ fn write(
                 "a disk's bytes were fetched from its URL"
             );
             let size = bytes.next_multiple_of(SECTOR);
-            file.set_len(size).map_err(MakeError::Scratch)?;
+            kept.file.set_len(size).map_err(MakeError::Scratch)?;
             Ok((None, size))
         }
     }
 }
 
-struct Timed<'a>(&'a mut File, std::time::Duration);
+struct Timed<'a, 'b>(&'a mut Kept<'b>, std::time::Duration);
 
-impl Sink for Timed<'_> {
+impl Sink for Timed<'_, '_> {
     fn write_at(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
         let started = std::time::Instant::now();
         let written = self.0.write_at(offset, bytes);
