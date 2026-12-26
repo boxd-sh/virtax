@@ -1,8 +1,8 @@
 //! From the eleventh rules, what the record has as a machine's memory is the
 //! memory the machine really has: when its guest could not give up all that
-//! a resize asked, the worker it runs on says how much it has now, and the
-//! record takes that. What the worker is counted as giving, and what a point
-//! of the machine records, follow the record.
+//! a resize asked, or could not take all of it, the worker it runs on says how
+//! much it has now, and the record takes that. What the worker is counted as
+//! giving, and what a point of the machine records, follow the record.
 
 use super::{Answer, Applied, change_machine, machine_at, noted};
 use crate::proto;
