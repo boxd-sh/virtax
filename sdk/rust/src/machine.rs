@@ -624,9 +624,10 @@ pub struct Net {
     /// The names it is found by on its network.
     pub names: Vec<String>,
     /// Whether its egress was said: by `egress`, or by the cluster of a net it
-    /// tells of. One not said is sent as none, which the cluster takes as
-    /// everything, or, for a machine made from a point, as the net of its
-    /// name at the point.
+    /// tells of. A net whose egress is everything and was not said is sent
+    /// with none, which the cluster takes as everything, or, for a machine
+    /// made from a point, as the net of its name at the point; any other is
+    /// sent as it is, however it was set, so none is ever more than asked.
     egress_said: bool,
 }
 
@@ -719,7 +720,8 @@ impl Device {
                     name: net.name,
                     network: net.network.into(),
                     address: net.address,
-                    egress: net.egress_said.then(|| net.egress.wire()),
+                    egress: (net.egress_said || net.egress != Egress::Everything)
+                        .then(|| net.egress.wire()),
                     names: net.names,
                     scope: None,
                 }),

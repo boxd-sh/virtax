@@ -594,3 +594,45 @@ async fn a_net_without_an_egress_sends_none_and_one_with_it_sends_it() {
         ]
     );
 }
+
+/// An egress set on the field itself, not through `egress`, is sent as it is: only a net left at everything goes
+/// with none, so nothing is ever sent as more than the caller asked.
+#[tokio::test]
+async fn an_egress_set_on_the_field_is_sent_as_it_is() {
+    let (fake, client) = Fake::start().await;
+    let mut back = Net::new("back", "net_2");
+    back.egress = Egress::Nothing;
+    let mut main = Net::new("main", "net_1");
+    main.egress = Egress::Everything;
+    client
+        .machines()
+        .create_from_point("pnt_1", "dsk_copy")
+        .net(main)
+        .net(back)
+        .await
+        .unwrap();
+    let [asked] = fake
+        .asked::<m::CreateRequest>("Machine.Create")
+        .try_into()
+        .unwrap();
+    let egress: Vec<(String, Option<model::Egress>)> = asked
+        .devices
+        .into_iter()
+        .filter_map(|device| match device.kind {
+            Some(model::device::Kind::Net(net)) => Some((net.name, net.egress)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        egress,
+        [
+            ("main".to_owned(), None),
+            (
+                "back".to_owned(),
+                Some(model::Egress {
+                    egress: Some(model::egress::Egress::Everything(false))
+                })
+            ),
+        ]
+    );
+}
