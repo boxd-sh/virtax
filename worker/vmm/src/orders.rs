@@ -723,6 +723,7 @@ impl Shared {
             .clone()
             .map_or(Backing::Plain, Backing::Module);
         let storage = self.storage.for_machine(&held.machine.id);
+        self.out.serves(&held.machine.id);
         let setup = Setup {
             machine: &held.machine,
             fittings: &held.fittings,
@@ -777,6 +778,7 @@ impl Shared {
             .clone()
             .map_or(Backing::Plain, Backing::Module);
         let storage = self.storage.for_machine(&held.machine.id);
+        self.out.serves(&held.machine.id);
         let setup = Setup {
             machine: &held.machine,
             fittings: &held.fittings,

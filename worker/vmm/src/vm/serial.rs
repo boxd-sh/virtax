@@ -1,6 +1,6 @@
 use std::io;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
@@ -21,8 +21,8 @@ impl Trigger for Raise {
     }
 }
 
-/// How many writes of the machine's serial output wait for their reader.
-pub const WAITING: usize = 1024;
+/// The most bytes of the machine's serial output that wait for their reader.
+pub const WAITING: usize = 1 << 20;
 
 /// The most bytes of serial output forwarded at once.
 pub const CHUNK: usize = 4096;
@@ -31,85 +31,119 @@ pub const CHUNK: usize = 4096;
 /// said, when it never catches up.
 const SAID_AT_LEAST: Duration = Duration::from_secs(1);
 
-/// Where the machine's serial output goes: at most [`WAITING`] writes wait
+/// Where the machine's serial output goes: at most [`WAITING`] bytes wait
 /// for their reader; what comes past them is dropped and counted.
 #[derive(Clone)]
 pub struct Output {
-    sender: mpsc::Sender<Vec<u8>>,
-    dropped: Arc<AtomicU64>,
+    shared: Arc<Shared>,
+    wake: mpsc::Sender<()>,
+}
+
+struct Shared {
+    written: Mutex<Vec<u8>>,
+    /// The bytes written that the reader has not taken yet.
+    waiting: AtomicUsize,
+    dropped: AtomicU64,
+    machine: Mutex<Option<String>>,
 }
 
 /// What reads the machine's serial output.
 pub struct Written {
-    receiver: mpsc::Receiver<Vec<u8>>,
-    dropped: Arc<AtomicU64>,
+    shared: Arc<Shared>,
+    wake: mpsc::Receiver<()>,
     carried: Vec<u8>,
+    at: usize,
     said: Instant,
 }
 
 pub fn output() -> (Output, Written) {
-    let (sender, receiver) = mpsc::channel(WAITING);
-    let dropped = Arc::new(AtomicU64::new(0));
+    let (wake, woken) = mpsc::channel(1);
+    let shared = Arc::new(Shared {
+        written: Mutex::new(Vec::new()),
+        waiting: AtomicUsize::new(0),
+        dropped: AtomicU64::new(0),
+        machine: Mutex::new(None),
+    });
     (
         Output {
-            sender,
-            dropped: dropped.clone(),
+            shared: shared.clone(),
+            wake,
         },
         Written {
-            receiver,
-            dropped,
+            shared,
+            wake: woken,
             carried: Vec::new(),
+            at: 0,
             said: Instant::now(),
         },
     )
 }
 
+impl Output {
+    /// The machine whose output this is from now on, as what is dropped of
+    /// it is said.
+    pub fn serves(&self, machine: impl std::fmt::Display) {
+        *lock(&self.shared.machine) = Some(machine.to_string());
+    }
+}
+
 impl Written {
     /// The next at most [`CHUNK`] bytes of serial output, as many as wait; or
-    /// none once every [`Output`] is gone. What was dropped is said in the
-    /// log once the reader has caught up, or once a second while it has not.
+    /// none once every [`Output`] is gone and nothing waits. What was
+    /// dropped is said in the log once the reader has caught up, or once a
+    /// second while it has not.
     pub async fn recv(&mut self) -> Option<Vec<u8>> {
-        let bytes = std::mem::take(&mut self.carried);
-        let bytes = if bytes.is_empty() {
-            self.receiver.recv().await?
-        } else {
-            bytes
-        };
-        Some(self.gathered(bytes))
+        loop {
+            if let Some(bytes) = self.taken() {
+                return Some(bytes);
+            }
+            if self.wake.recv().await.is_none() {
+                return self.taken();
+            }
+        }
     }
 
     /// [`Written::recv`], for what reads outside the runtime.
     pub fn blocking_recv(&mut self) -> Option<Vec<u8>> {
-        let bytes = std::mem::take(&mut self.carried);
-        let bytes = if bytes.is_empty() {
-            self.receiver.blocking_recv()?
-        } else {
-            bytes
-        };
-        Some(self.gathered(bytes))
+        loop {
+            if let Some(bytes) = self.taken() {
+                return Some(bytes);
+            }
+            if self.wake.blocking_recv().is_none() {
+                return self.taken();
+            }
+        }
     }
 
-    fn gathered(&mut self, mut bytes: Vec<u8>) -> Vec<u8> {
-        while bytes.len() < CHUNK {
-            let Ok(more) = self.receiver.try_recv() else {
-                break;
-            };
-            bytes.extend_from_slice(&more);
+    fn taken(&mut self) -> Option<Vec<u8>> {
+        if self.at == self.carried.len() {
+            self.carried = std::mem::take(&mut *lock(&self.shared.written));
+            self.at = 0;
+            if self.carried.is_empty() {
+                return None;
+            }
         }
-        if bytes.len() > CHUNK {
-            self.carried = bytes.split_off(CHUNK);
-        }
-        let caught_up = self.carried.is_empty() && self.receiver.is_empty();
+        let end = self.carried.len().min(self.at + CHUNK);
+        let bytes = self.carried[self.at..end].to_vec();
+        self.at = end;
+        let left = self
+            .shared
+            .waiting
+            .fetch_sub(bytes.len(), Ordering::Relaxed)
+            - bytes.len();
+        let caught_up = left == 0;
         if caught_up || self.said.elapsed() >= SAID_AT_LEAST {
             self.say_dropped();
         }
-        bytes
+        Some(bytes)
     }
 
     fn say_dropped(&mut self) {
-        let dropped = self.dropped.swap(0, Ordering::Relaxed);
+        let dropped = self.shared.dropped.swap(0, Ordering::Relaxed);
         if dropped > 0 {
+            let machine = lock(&self.shared.machine).clone().unwrap_or_default();
             tracing::warn!(
+                %machine,
                 "{dropped} bytes of the machine's serial output were dropped: its reader fell behind"
             );
         }
@@ -117,15 +151,30 @@ impl Written {
     }
 }
 
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 pub struct Out(pub Output);
 
 impl io::Write for Out {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if let Err(mpsc::error::TrySendError::Full(lost)) = self.0.sender.try_send(bytes.to_vec()) {
-            self.0
-                .dropped
-                .fetch_add(lost.len() as u64, Ordering::Relaxed);
+        let shared = &self.0.shared;
+        {
+            let mut written = lock(&shared.written);
+            let room = WAITING.saturating_sub(shared.waiting.load(Ordering::Relaxed));
+            let kept = bytes.len().min(room);
+            written.extend_from_slice(&bytes[..kept]);
+            shared.waiting.fetch_add(kept, Ordering::Relaxed);
+            if kept < bytes.len() {
+                shared
+                    .dropped
+                    .fetch_add((bytes.len() - kept) as u64, Ordering::Relaxed);
+            }
         }
+        let _ = self.0.wake.try_send(());
         Ok(bytes.len())
     }
 
@@ -209,43 +258,53 @@ mod tests {
 
     use super::*;
 
-    #[tokio::test]
-    async fn at_most_so_many_writes_wait_and_what_comes_past_them_is_counted() {
-        let (output, mut written) = output();
-        let mut out = Out(output);
-        for _ in 0..1024 + 100 {
-            out.write_all(b"ab").expect("a write is taken");
+    /// Writes `count` bytes one at a time, as the serial port does.
+    fn byte_by_byte(out: &mut Out, count: usize) {
+        for byte in 0..count {
+            out.write_all(&[byte as u8]).expect("a write is taken");
+            out.flush().expect("a flush is taken");
         }
-        assert_eq!(written.dropped.load(Ordering::Relaxed), 200);
-        let mut read = 0;
-        while let Some(bytes) = written.recv().await {
-            read += bytes.len();
-            if read == 1024 * 2 {
-                break;
-            }
-        }
-        assert_eq!(written.dropped.load(Ordering::Relaxed), 0);
-        assert!(written.receiver.is_empty());
     }
 
     #[tokio::test]
-    async fn output_is_forwarded_in_chunks_of_at_most_so_many_bytes() {
+    async fn a_boot_s_log_written_byte_by_byte_waits_whole_for_a_late_reader() {
         let (output, mut written) = output();
         let mut out = Out(output);
-        let write = [7u8; 1000];
-        for _ in 0..WAITING {
-            out.write_all(&write).expect("a write is taken");
-        }
+        byte_by_byte(&mut out, 64 << 10);
         drop(out);
-        let mut read = 0;
+        let mut read = Vec::new();
         while let Some(bytes) = written.recv().await {
             assert!(
-                bytes.len() <= CHUNK,
+                bytes.len() <= 4096,
                 "{} bytes forwarded at once",
                 bytes.len()
             );
-            read += bytes.len();
+            read.extend_from_slice(&bytes);
         }
-        assert_eq!(read, WAITING * write.len());
+        assert_eq!(read.len(), 64 << 10);
+        assert!(read.iter().enumerate().all(|(at, byte)| *byte == at as u8));
+        assert_eq!(written.shared.dropped.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn what_comes_past_so_many_waiting_bytes_is_counted_and_said() {
+        let (output, mut written) = output();
+        output.serves("m-1");
+        let mut out = Out(output);
+        byte_by_byte(&mut out, (1 << 20) + 100);
+        assert_eq!(written.shared.dropped.load(Ordering::Relaxed), 100);
+        let mut read = 0;
+        while read < 1 << 20 {
+            read += written.recv().await.expect("output waits").len();
+        }
+        assert_eq!(read, 1 << 20);
+        assert_eq!(
+            written.shared.dropped.load(Ordering::Relaxed),
+            0,
+            "said once the reader caught up"
+        );
+        byte_by_byte(&mut out, 10);
+        assert_eq!(written.recv().await.map(|bytes| bytes.len()), Some(10));
+        assert_eq!(written.shared.dropped.load(Ordering::Relaxed), 0);
     }
 }
