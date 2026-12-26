@@ -365,6 +365,7 @@ unsafe fn mounts_of_its_own() {
 /// known once [`Starting::started`] returns, which waits for as long as the start takes.
 pub struct Starting {
     pub pid: i32,
+    pub pidfd: Option<OwnedFd>,
     report: OwnedFd,
     failures: OwnedFd,
 }
@@ -450,8 +451,16 @@ pub fn join(plan: &Plan, world: Option<BorrowedFd<'_>>) -> io::Result<Starting> 
             let pid = read_number(&report)?
                 .filter(|pid| *pid > 0)
                 .ok_or_else(|| io::Error::other("cannot start the command"))?;
+            // SAFETY: pidfd_open takes plain numbers and returns a new descriptor or -1.
+            let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+            let pidfd = RawFd::try_from(pidfd)
+                .ok()
+                .filter(|pidfd| *pidfd >= 0)
+                // SAFETY: a descriptor pidfd_open just made, which nothing else owns.
+                .map(|pidfd| unsafe { OwnedFd::from_raw_fd(pidfd) });
             Ok(Starting {
                 pid,
+                pidfd,
                 report,
                 failures,
             })
