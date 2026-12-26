@@ -749,6 +749,7 @@ impl Side {
                     spare: 1,
                     sockets,
                     maker: Some(Arc::new(crate::maker::Images {
+                        room: Arc::new(crate::maker::Plenty),
                         node: name.as_str().into(),
                         pools: virtax_images::open_pools(&pools)?,
                         scratch: directory.join("scratch"),
