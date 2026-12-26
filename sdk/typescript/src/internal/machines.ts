@@ -6,6 +6,7 @@ import type { Point } from "../point.js";
 import type { SecretRef } from "../secret.js";
 import type { GuestChannel } from "../services.js";
 import { channelOver } from "./channel.js";
+import { FollowedAgain } from "./followed-again.js";
 import type { MachineFs } from "../fs.js";
 import type {
   Arrival,
@@ -433,9 +434,10 @@ export class Machines$ implements Machines {
   async *watch(machine: Ref<Machine>, options: Cancel = {}): AsyncIterable<Machine> {
     const id = ref(machine);
     let given: Machine | undefined;
-    let last: number | undefined;
+    const followed = new FollowedAgain();
     for (;;) {
-      const request: W = { machine: inward("machine", id), follow: true, ...(last !== undefined ? { after: last } : {}) };
+      const after = followed.after();
+      const request: W = { machine: inward("machine", id), follow: true, ...(after !== undefined ? { after } : {}) };
       const events = await this.wire.follow("Cluster", "Events", request, options);
       if (given === undefined) {
         given = await this.get(id);
@@ -449,7 +451,7 @@ export class Machines$ implements Machines {
         }
       }
       for await (const event of untilCut(events, options.signal)) {
-        if (event["at"] !== undefined) last = event["at"];
+        if (!followed.fresh(event)) continue;
         if (event["what"] === "machine_removed" || (event["what"] === "changed" && event["changed"]?.["gone"])) return;
         const now = await this.get(id);
         if (JSON.stringify(now) === JSON.stringify(given)) continue;
@@ -559,13 +561,15 @@ export class Machines$ implements Machines {
     const ending = new AbortController();
     const end = () => ending.abort(signal?.reason);
     signal?.addEventListener("abort", end, { once: true });
-    let last: number | undefined;
+    const followed = new FollowedAgain();
     // The first stream must have started before anything is asked, or the wait fails having asked nothing: what is done
     // before it starts is told to no one, and a read cannot tell a call-off from the one before it. One followed again
-    // later carries on after the last event seen, and is read for on a period meanwhile.
+    // later carries on from the position before the last event seen, which more events may share, and is read for on a
+    // period meanwhile.
     const follow = async (first = false): Promise<AsyncIterator<W> | undefined> => {
       try {
-        const request: W = { follow: true, ...(machine !== undefined ? { machine } : {}), ...(last !== undefined ? { after: last } : {}) };
+        const after = followed.after();
+        const request: W = { follow: true, ...(machine !== undefined ? { machine } : {}), ...(after !== undefined ? { after } : {}) };
         return (await this.wire.follow("Cluster", "Events", request, { signal: ending.signal }))[Symbol.asyncIterator]();
       } catch (error) {
         if (first || ending.signal.aborted) throw error;
@@ -597,7 +601,7 @@ export class Machines$ implements Machines {
             if (ending.signal.aborted) throw ending.signal.reason;
             events = await follow();
           } else {
-            if (got.next.value["at"] !== undefined) last = got.next.value["at"];
+            if (!followed.fresh(got.next.value)) continue;
             if (!about(got.next.value, machine)) continue;
             seen?.(got.next.value);
           }

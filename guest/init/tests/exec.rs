@@ -177,6 +177,76 @@ async fn a_command_that_outlives_its_timeout_is_killed() {
     assert!(running.stop().await.success());
 }
 
+/// A command whose program has not started by its timeout is killed then, as one that outlives it: here its start
+/// waits on a lease of its program's file, as a start waits on a disk that waits for room.
+#[tokio::test]
+async fn a_command_that_has_not_started_by_its_timeout_is_killed_then() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().expect("a directory for the program");
+    let program = directory.path().join("held");
+    std::fs::copy("/bin/true", &program).expect("a program to run");
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+        .expect("the program runs");
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&program)
+        .expect("the program's file opens");
+    // SAFETY: ignoring SIGIO, which the kernel sends the lease's holder when the lease is to be broken.
+    unsafe { libc::signal(libc::SIGIO, libc::SIG_IGN) };
+    // SAFETY: the descriptor is open for as long as the call.
+    let leased = unsafe { libc::fcntl(held.as_raw_fd(), libc::F_SETLEASE, libc::F_WRLCK) };
+    assert_eq!(leased, 0, "a lease: {}", std::io::Error::last_os_error());
+    let assets = assets();
+    let (running, channel) = start(&assets).await;
+    let init = running.id().expect("init runs");
+    let held_by_init = || {
+        let count = |what: &str| {
+            std::fs::read_dir(format!("/proc/{init}/{what}"))
+                .map(Iterator::count)
+                .unwrap_or_default()
+        };
+        (count("task"), count("fd"))
+    };
+    let first = run(channel.clone(), exec(&["true"]), vec![]).await.unwrap();
+    assert_eq!(first.exited, Some(exited::Exited::Code(0)));
+    let before = held_by_init();
+    for _ in 0..3 {
+        let mut request = exec(&[program.to_str().expect("a path in UTF-8")]);
+        request.timeout = Some(1.0);
+        let started = std::time::Instant::now();
+        let seen = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            run(channel.clone(), request, vec![]),
+        )
+        .await
+        .expect("the call ends at its timeout while the start waits")
+        .unwrap();
+        assert_eq!(seen.exited, Some(exited::Exited::Signal("kill".into())));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "ended after {:?}",
+            started.elapsed()
+        );
+    }
+    let next = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        run(channel, exec(&["true"]), vec![]),
+    )
+    .await
+    .expect("another exec is answered while the lease still holds the program")
+    .unwrap();
+    assert_eq!(next.exited, Some(exited::Exited::Code(0)));
+    let after = held_by_init();
+    assert!(
+        after.0 <= before.0 && after.1 <= before.1,
+        "init holds no more threads or descriptors after starts cut short: {before:?} then {after:?}"
+    );
+    drop(held);
+    assert!(running.stop().await.success());
+}
+
 #[tokio::test]
 async fn a_command_that_cannot_start_ends_with_127() {
     let assets = assets();

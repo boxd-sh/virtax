@@ -441,6 +441,15 @@ impl m::machine_server::Machine for Fake {
             note(&ORDER, "create m-new".to_owned());
             return Ok(Response::new(waited_for("m-new").unwrap_or_else(placed)));
         }
+        for device in &request.devices {
+            if let Some(model::device::Kind::Net(net)) = &device.kind {
+                let said = match &net.egress {
+                    Some(_) => "said",
+                    None => "not said",
+                };
+                note(&ORDER, format!("create net {} egress {said}", net.name));
+            }
+        }
         let mut machine = placed();
         if let Some(shape) = machine.shape.as_mut() {
             shape.devices = request.devices;
@@ -886,7 +895,7 @@ fn a_machine_from_a_point_takes_no_size() {
     assert_eq!(output.status.code(), Some(2));
     assert_eq!(
         text(&output.stderr),
-        "error: a machine made from a point takes its kind, its size and what it runs from the point\n  flag: --cpus\n"
+        "error: a machine made from a point takes its kind, its size and what it runs from the point: leave the flag out\n  flag: --cpus\n"
     );
 }
 
@@ -935,7 +944,7 @@ fn an_efi_machine_and_one_from_a_point_take_no_interrupt_controller() {
     assert_eq!(output.status.code(), Some(2));
     assert_eq!(
         text(&output.stderr),
-        "error: a machine made from a point takes its kind, its size and what it runs from the point\n  flag: --interrupt-controller\n",
+        "error: a machine made from a point takes its kind, its size and what it runs from the point: leave the flag out\n  flag: --interrupt-controller\n",
         "after --kind and --architecture, before --cpus"
     );
     let output = offline(&[
@@ -1004,7 +1013,7 @@ fn an_oci_machine_and_one_from_a_point_take_no_architecture() {
     assert_eq!(output.status.code(), Some(2));
     assert_eq!(
         text(&output.stderr),
-        "error: a machine made from a point takes its kind, its size and what it runs from the point\n  flag: --architecture\n",
+        "error: a machine made from a point takes its kind, its size and what it runs from the point: leave the flag out\n  flag: --architecture\n",
         "--architecture comes after --kind and before --cpus in what is named first"
     );
 }
@@ -2064,6 +2073,13 @@ async fn egress_is_said_at_create_for_each_net_and_at_plug() {
     assert_eq!(devices[1]["egress"].as_array().map(Vec::len), Some(2));
     assert_eq!(devices[1]["egress"][0]["action"], "deny");
     assert_eq!(devices[2]["egress"], serde_json::json!(true));
+    assert!(
+        has(&ORDER, "create net eth0 egress said") && has(&ORDER, "create net eth1 egress said")
+    );
+    assert!(
+        has(&ORDER, "create net eth2 egress not said"),
+        "a net given without --egress sends none: the cluster takes it as everything, or for a machine made from a point as what the net of its name let out there, and a cluster before that reads none as everything"
+    );
 
     for wrong in [
         ["--egress", "eth9=none", "--egress", "eth0=none"],

@@ -341,12 +341,18 @@ impl Network {
         let held = hold_the_pins(&settings.pins)?;
         let mut netlink = Netlink::open()?;
         system::look_at_the_host();
-        let tunnel = device(&mut netlink, TUNNEL, Kind::Tunnel { port: GENEVE_PORT })?;
+        let tunnel = device(
+            &mut netlink,
+            TUNNEL,
+            Kind::Tunnel { port: GENEVE_PORT },
+            None,
+        )?;
         system::unchecked(TUNNEL);
-        let device = device(&mut netlink, DEVICE, Kind::Dummy)?;
-        netlink.set(
-            device,
-            Change::Hardware(maps::hardware(settings.gateway.octets())),
+        let device = device(
+            &mut netlink,
+            DEVICE,
+            Kind::Dummy,
+            Some(maps::hardware(settings.gateway.octets())),
         )?;
         netlink.add_address(device, settings.gateway)?;
 
@@ -692,7 +698,7 @@ impl Network {
             );
             self.netlink.remove(index)?;
         }
-        self.netlink.make(FABRIC_TUNNEL, kind)?;
+        self.netlink.make(FABRIC_TUNNEL, kind, None)?;
         let index = system::index(FABRIC_TUNNEL).ok_or(Error::FabricPort)?;
         quiet(&mut self.netlink, index);
         attach(
@@ -775,6 +781,49 @@ impl Network {
             }
         }
         Ok(None)
+    }
+
+    /// Gives each device of the worker's that is to have the gateway's
+    /// hardware address, and has another, the gateway's again, and says so:
+    /// the worker's own device, every tap set up here and every device for
+    /// names. Under another address nothing a machine sends through the
+    /// device is answered. The names of the devices put right, with the
+    /// address each had.
+    pub fn keep_the_hardware(&mut self) -> Result<Vec<(String, String)>, Error> {
+        let gateway = maps::hardware(self.settings.gateway.octets());
+        let devices: Vec<(String, u32)> = iter::once((DEVICE.to_owned(), self.device))
+            .chain(
+                self.tapped
+                    .iter()
+                    .map(|(name, tapped)| (name.as_str().to_owned(), tapped.index)),
+            )
+            .chain(
+                self.names_made
+                    .iter()
+                    .map(|(vni, index)| (naming::device(*vni), *index)),
+            )
+            .collect();
+        let mut put_right = Vec::new();
+        for (name, index) in devices {
+            if system::index(&name) != Some(index) {
+                continue;
+            }
+            let Some(had) = self.netlink.hardware(index)? else {
+                continue;
+            };
+            if had == gateway {
+                continue;
+            }
+            let had = had
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<Vec<_>>()
+                .join(":");
+            self.netlink.set(index, Change::Hardware(gateway))?;
+            warn!(device = %name, index, had = %had, "the device had another hardware address than the gateway's, under which nothing a machine sends through it is answered: it has the gateway's again");
+            put_right.push((name, had));
+        }
+        Ok(put_right)
     }
 
     /// Has the next pass apply everything, the connected networks' part
@@ -2495,9 +2544,21 @@ fn quiet(netlink: &mut Netlink, index: u32) {
     }
 }
 
-fn device(netlink: &mut Netlink, name: &str, kind: Kind) -> Result<u32, Error> {
-    let made = netlink.make(name, kind)?;
+/// Device `name` of `kind`, made when it is not there, with `hardware` from
+/// its making; one kept from an earlier run is given `hardware` again.
+fn device(
+    netlink: &mut Netlink,
+    name: &str,
+    kind: Kind,
+    hardware: Option<maps::Hardware>,
+) -> Result<u32, Error> {
+    let made = netlink.make(name, kind, hardware)?;
     let index = system::index(name).ok_or_else(|| Error::NoDevice(name.to_owned()))?;
+    if let Some(hardware) = hardware
+        && !made
+    {
+        netlink.set(index, Change::Hardware(hardware))?;
+    }
     quiet(netlink, index);
     netlink.set(index, Change::Up)?;
     match made {

@@ -89,6 +89,20 @@ impl Api {
     }
 }
 
+/// `certificate` as it is shown at `now`: one issued whose time has passed
+/// with no new one is expired, whatever kept it from being renewed.
+pub(crate) fn shown(mut certificate: Certificate, now: std::time::SystemTime) -> Certificate {
+    let passed = certificate.expires.as_ref().is_some_and(|expires| {
+        std::time::SystemTime::UNIX_EPOCH
+            + std::time::Duration::from_secs(u64::try_from(expires.seconds).unwrap_or(0))
+            <= now
+    });
+    if passed && certificate.state() == State::Issued {
+        certificate.set_state(State::Expired);
+    }
+    certificate
+}
+
 fn state_of(certificate: &Certificate) -> State {
     State::try_from(certificate.state).unwrap_or(State::Pending)
 }
@@ -123,7 +137,7 @@ impl Service for Api {
             key_read,
         }))
         .await
-        .map(Response::new)
+        .map(|certificate| Response::new(shown(certificate, std::time::SystemTime::now())))
     }
 
     async fn issue(&self, request: Request<IssueRequest>) -> Result<Response<Certificate>, Status> {
@@ -138,7 +152,7 @@ impl Service for Api {
             described: request.described,
         }))
         .await
-        .map(Response::new)
+        .map(|certificate| Response::new(shown(certificate, std::time::SystemTime::now())))
     }
 
     async fn get(&self, request: Request<GetRequest>) -> Result<Response<Certificate>, Status> {
@@ -148,7 +162,7 @@ impl Service for Api {
             .table::<virtax_cluster::state::Certificates>()
             .get(&request.certificate)
             .and_then(|kept| kept.certificate.clone())
-            .map(Response::new)
+            .map(|certificate| Response::new(shown(certificate, std::time::SystemTime::now())))
             .ok_or_else(|| {
                 refused(&NoSuchCertificate {
                     certificate: request.certificate,
@@ -168,6 +182,7 @@ impl Service for Api {
                 .state()
                 .taken_order::<virtax_cluster::state::Certificates>()
                 .filter_map(|kept| kept.certificate.clone())
+                .map(|certificate| shown(certificate, std::time::SystemTime::now()))
                 .filter(|certificate| {
                     request.issuer.as_ref().is_none_or(|issuer| {
                         matches!(&certificate.source, Some(Source::Issuer(from)) if from.issuer == *issuer)
@@ -197,7 +212,7 @@ impl Service for Api {
             described: request.described,
         }))
         .await
-        .map(Response::new)
+        .map(|certificate| Response::new(shown(certificate, std::time::SystemTime::now())))
     }
 
     async fn ready(&self, request: Request<ReadyRequest>) -> Result<Response<Certificate>, Status> {
@@ -219,7 +234,7 @@ impl Service for Api {
             }
         })
         .await
-        .map(Response::new)
+        .map(|certificate| Response::new(shown(certificate, std::time::SystemTime::now())))
     }
 
     async fn renew(&self, request: Request<RenewRequest>) -> Result<Response<Certificate>, Status> {
@@ -229,7 +244,7 @@ impl Service for Api {
             certificate: request.certificate,
         }))
         .await
-        .map(Response::new)
+        .map(|certificate| Response::new(shown(certificate, std::time::SystemTime::now())))
     }
 
     async fn remove(

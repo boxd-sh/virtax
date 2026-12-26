@@ -289,6 +289,36 @@ async fn events_follow_again_from_the_last_one_when_the_stream_breaks() {
     assert_eq!(positions, ["11", "12", "13", "14", "15", "16"], "{shown}");
 }
 
+/// Several events can share one position, the events of one change: a stream that breaks between two of them is
+/// followed again from the position before, so the second still comes, and what was shown already is not shown again.
+#[tokio::test(flavor = "multi_thread")]
+async fn events_followed_again_give_every_event_of_a_position_once() {
+    let fake = serve(fake_control::SHARED_AT).await;
+    let shown = fake
+        .vx_lines(&["--json", "cluster", "events", "--after", "9"], 4)
+        .await;
+    let told: Vec<(u64, String)> = shown
+        .lines()
+        .map(|line| {
+            let event: serde_json::Value = serde_json::from_str(line).expect("JSON");
+            (
+                event["at"].as_u64().unwrap_or_default(),
+                event["what"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        told,
+        [
+            (10, "machine-phase".to_owned()),
+            (11, "disk-ready".to_owned()),
+            (11, "point-failed".to_owned()),
+            (12, "machine-called-off".to_owned()),
+        ],
+        "{shown}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_worker_shows_its_endpoint_in_a_fabric_with_each_link() {
     let fake = serve("127.42.0.21").await;

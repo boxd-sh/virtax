@@ -553,18 +553,45 @@ pub async fn exec(
             return Err(Status::internal(error.to_string()));
         }
     };
+    let timeout = first
+        .timeout
+        .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok());
+    let deadline = timeout.map(|timeout| tokio::time::Instant::now() + timeout);
     let world = machine.world();
-    let joined = tokio::task::spawn_blocking(move || {
-        let joined = spawn::join(&plan, world.as_ref().map(AsFd::as_fd));
+    let starting = tokio::task::spawn_blocking(move || {
+        let starting = spawn::join(&plan, world.as_ref().map(AsFd::as_fd));
         drop(plan);
-        joined
+        starting
     })
     .await
     .map_err(|error| Status::internal(error.to_string()));
     let (send, receive) = mpsc::channel(64);
-    let timeout = first
-        .timeout
-        .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok());
+    let joined = match starting {
+        Ok(Ok(starting)) => {
+            let pid = starting.pid;
+            let started = match deadline {
+                Some(deadline) => tokio::time::timeout_at(deadline, starting.started()).await,
+                None => Ok(starting.started().await),
+            };
+            match started {
+                Ok(started) => Ok(started),
+                Err(_) => {
+                    tracing::info!(
+                        pid,
+                        "a command did not start before its timeout; it is killed"
+                    );
+                    signal(pid, Signal::Kill);
+                    command.forget();
+                    let _ = send.send(Ok(ending(Ending::Signal(libc::SIGKILL)))).await;
+                    return Ok(Box::pin(ReceiverStream::new(receive)));
+                }
+            }
+        }
+        Ok(Err(error)) => Ok(Err(error)),
+        Err(status) => Err(status),
+    };
+    let timeout =
+        deadline.map(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()));
     match joined {
         Ok(Ok(joined)) => {
             command.hold(

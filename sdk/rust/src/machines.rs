@@ -1505,7 +1505,7 @@ impl AddNet {
 
     /// Sending to the outside only as this says.
     pub fn egress(mut self, egress: Egress) -> Self {
-        self.net.egress = egress;
+        self.net = self.net.egress(egress);
         self
     }
 
