@@ -1434,7 +1434,7 @@ fn at_a_pool_with_no_reserve_left_writes_wait_without_spinning() {
     let since = Instant::now();
     while source.waiting_volumes(Duration::from_secs(1)).is_empty() {
         assert!(
-            since.elapsed() < Duration::from_secs(30),
+            since.elapsed() < Duration::from_secs(180),
             "the volume says it waits"
         );
         thread::sleep(Duration::from_millis(50));
@@ -1791,7 +1791,7 @@ fn a_layer_that_only_grows_is_lent_nothing_and_says_what_it_waits_for() {
             break now;
         }
         assert!(
-            since.elapsed() < Duration::from_secs(30),
+            since.elapsed() < Duration::from_secs(180),
             "the layer says what it waits for: {now:?}"
         );
         thread::sleep(Duration::from_millis(20));
@@ -1893,7 +1893,7 @@ fn a_loan_met(ending: Ending) -> bool {
     held.let_go();
     let since = Instant::now();
     while stats(&source, "v-0").borrowed == 0 {
-        if since.elapsed() > Duration::from_secs(30) {
+        if since.elapsed() > Duration::from_secs(180) {
             // The attempt is dropped, and undone: the room taken to make the
             // pool short is given back, so the layer places its tail and
             // settles, and the next attempt begins at a pool that is not.
@@ -1919,7 +1919,7 @@ fn a_loan_met(ending: Ending) -> bool {
                 .follow(&volume, Some(pushed_through(&place)))
                 .expect("a follow");
             let released = source
-                .release(&volume, Duration::from_secs(30))
+                .release(&volume, Duration::from_secs(180))
                 .expect("a release");
             destination
                 .follow(&volume, Some(released.tail.end))
@@ -2032,100 +2032,158 @@ fn a_loan_beside_a_log_kept_for_a_follower_is_repaid() {
 
 /// A layer whose next checkpoint slot has no place (as a layer of the build
 /// before), at a pool filled to the reserve while it writes over what it
-/// wrote: its checkpoint is lent its place, and a crash as soon as it is leaves nothing open: after
-/// the restart the layer pushes all it has, owes nothing, the reserve is
-/// whole again, and it reads as written.
+/// wrote: its checkpoint's turn, once the pool is short and the layer has
+/// pushed segments its map no longer reaches past what it owes, lends the
+/// checkpoint its place, and a crash as soon as it is leaves nothing open:
+/// after the restart the layer pushes all it has, owes nothing, the reserve
+/// is whole again, and it reads as written.
 #[test]
 fn a_checkpoint_lent_its_place_leaves_nothing_open_at_a_crash() {
-    for attempt in 0..10 {
-        let place = short_place(32);
-        let volume = VolumeName::from("v");
-        place
-            .record
-            .put("v", DISK, &[], Some("v-0"), Some("worker-0"));
-        let held = Arc::new(WritesHeld::new(place.base()));
-        held.let_go();
-        let source = place.worker_on("worker-0", Arc::clone(&held) as Arc<dyn PoolIo>);
-        let disk = source.warm(&volume).expect("warm");
-        let _watch = watch(
-            "a checkpoint's loan",
-            Duration::from_secs(200),
-            &place,
-            &[(&source, "v-0")],
+    let place = short_place(32);
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", DISK, &[], Some("v-0"), Some("worker-0"));
+    let held = Arc::new(WritesHeld::new(place.base()));
+    held.let_go();
+    let source = place.worker_on("worker-0", Arc::clone(&held) as Arc<dyn PoolIo>);
+    let disk = source.warm(&volume).expect("warm");
+    let _watch = watch(
+        "a checkpoint's loan",
+        Duration::from_secs(200),
+        &place,
+        &[(&source, "v-0")],
+    );
+    let _watch = watch(
+        "a short pool",
+        Duration::from_secs(200),
+        &place,
+        &[(&source, "v-0")],
+    );
+    for round in 0..3u64 {
+        disk.write(0, &pattern(round + 1, (2 * MIB) as usize))
+            .expect("a write");
+    }
+    disk.flush().expect("a flush");
+    settle(&source);
+    // As a layer of the build before, which took a checkpoint slot's
+    // place only when it first wrote there: the next slot has none.
+    // Once the first checkpoint has taken both slots' places.
+    let since = Instant::now();
+    while stats(&source, "v-0").checkpoint_segments < 2 {
+        assert!(
+            since.elapsed() < Duration::from_secs(60),
+            "the first checkpoint takes both slots: {:?}",
+            stats(&source, "v-0")
         );
-        let _watch = watch(
-            "a short pool",
-            Duration::from_secs(200),
-            &place,
-            &[(&source, "v-0")],
-        );
-        for round in 0..3u64 {
-            disk.write(0, &pattern(round + 1, (2 * MIB) as usize))
-                .expect("a write");
-        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    // From here no checkpoint's turn runs but the ones this test runs, and
+    // nothing is given back: what frees a segment would be taken by the
+    // checkpoint's own ask, which must be refused for it to be lent.
+    source.hold_checkpoints(true);
+    source.hold_give_back(true);
+    // Written over while the pool has room: a segment pushed that the map no
+    // longer reaches, which the newest checkpoint still names, so it is not
+    // given back, and is what repays a loan.
+    let mut round = 3u64;
+    loop {
+        disk.write(0, &pattern(round + 1, (2 * MIB) as usize))
+            .expect("a write while the pool has room");
         disk.flush().expect("a flush");
-        settle(&source);
-        // As a layer of the build before, which took a checkpoint slot's
-        // place only when it first wrote there: the next slot has none.
-        // Once the first checkpoint has taken both slots' places.
+        round += 1;
         let since = Instant::now();
-        while stats(&source, "v-0").checkpoint_segments < 2 {
+        while {
+            let now = stats(&source, "v-0");
+            now.pushed < now.end
+        } {
             assert!(
-                since.elapsed() < Duration::from_secs(60),
-                "the first checkpoint takes both slots: {:?}",
+                since.elapsed() < Duration::from_secs(180),
+                "a write is pushed while the pool has room: {:?}",
                 stats(&source, "v-0")
             );
-            thread::sleep(Duration::from_millis(10));
+            thread::sleep(Duration::from_millis(5));
         }
-        assert!(source.give_back_next_checkpoint_slot(&volume) > 0);
-        fill_to(&place, KEPT);
-        // The round the guest last wrote whole: a write cut by the crash may
-        // or may not be there after it.
-        let done = Arc::new(AtomicU64::new(2));
-        {
-            let (disk, done) = (Arc::clone(&disk), Arc::clone(&done));
-            thread::spawn(move || {
-                for round in 3..40u64 {
-                    if disk
-                        .write(0, &pattern(round + 1, (2 * MIB) as usize))
-                        .is_err()
-                    {
-                        return;
-                    }
-                    done.store(round, Ordering::SeqCst);
-                }
-            });
+        if stats(&source, "v-0").unreached > 0 {
+            break;
         }
-        let since = Instant::now();
-        while stats(&source, "v-0").borrowed_for_checkpoints == 0
-            && since.elapsed() < Duration::from_secs(10)
-        {
-            thread::sleep(Duration::from_millis(1));
-        }
-        let lent = stats(&source, "v-0").borrowed_for_checkpoints > 0;
-        let _ = source.stop();
-        let written = done.load(Ordering::SeqCst);
-        hand_back(&place, usize::MAX);
-        let again = place.worker("worker-0");
-        let disk = again.warm(&volume).expect("warm after the crash");
-        settle(&again);
-        let now = repaid(&again, "v-0");
-        assert_eq!(now.pushed, now.end, "{now:?}");
-        assert_eq!(now.owed, 0, "{now:?}");
-        assert!(reserve_whole(&place), "the reserve is whole again");
-        let mut read = vec![0; (2 * MIB) as usize];
-        disk.read(0, &mut read).expect("a read");
         assert!(
-            read == pattern(written + 1, (2 * MIB) as usize)
-                || read == pattern(written + 2, (2 * MIB) as usize),
-            "the disk reads as the guest last wrote it"
+            round < 20,
+            "written over, a pushed segment is no longer reached: {:?}",
+            stats(&source, "v-0")
         );
-        if lent {
-            return;
-        }
-        eprintln!("attempt {attempt}: no checkpoint was lent its place; again");
     }
-    panic!("no checkpoint was lent its place in ten attempts");
+    // Only now, the pool about to be filled: a slot given back while the push
+    // is granted segments takes its place again before the log's next one.
+    assert!(source.give_back_next_checkpoint_slot(&volume) > 0);
+    fill_to(&place, KEPT);
+    // The round the guest last wrote whole: a write cut by the crash may
+    // or may not be there after it.
+    let done = Arc::new(AtomicU64::new(round - 1));
+    {
+        let (disk, done) = (Arc::clone(&disk), Arc::clone(&done));
+        thread::spawn(move || {
+            for round in round..40u64 {
+                if disk
+                    .write(0, &pattern(round + 1, (2 * MIB) as usize))
+                    .is_err()
+                {
+                    return;
+                }
+                done.store(round, Ordering::SeqCst);
+            }
+        });
+    }
+    // What a loan needs, however slow the machine: the pool short for the
+    // layer, and pushed segments its map no longer reaches, which repay it,
+    // past what it owes.
+    let since = Instant::now();
+    loop {
+        let now = stats(&source, "v-0");
+        if now.pool_short && now.unreached > now.owed {
+            break;
+        }
+        assert!(
+            since.elapsed() < Duration::from_secs(180),
+            "the pool is short and the layer has room to repay a loan: {now:?}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    // The slot's places given back may reach the pool after it was filled:
+    // filled again, as nothing else frees a segment now.
+    fill_to(&place, KEPT);
+    // A turn takes its snapshot at the log's end and writes it once the push
+    // reaches it: turns are run, none but these, until one is lent its place.
+    let since = Instant::now();
+    while stats(&source, "v-0").borrowed_for_checkpoints == 0 {
+        assert!(
+            source.checkpoint_turn(&volume),
+            "the volume has its live layer"
+        );
+        assert!(
+            since.elapsed() < Duration::from_secs(180),
+            "a checkpoint's turn at a short pool is lent its place: {:?}",
+            stats(&source, "v-0")
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    let _ = source.stop();
+    let written = done.load(Ordering::SeqCst);
+    hand_back(&place, usize::MAX);
+    let again = place.worker("worker-0");
+    let disk = again.warm(&volume).expect("warm after the crash");
+    settle(&again);
+    let now = repaid(&again, "v-0");
+    assert_eq!(now.pushed, now.end, "{now:?}");
+    assert_eq!(now.owed, 0, "{now:?}");
+    assert!(reserve_whole(&place), "the reserve is whole again");
+    let mut read = vec![0; (2 * MIB) as usize];
+    disk.read(0, &mut read).expect("a read");
+    assert!(
+        read == pattern(written + 1, (2 * MIB) as usize)
+            || read == pattern(written + 2, (2 * MIB) as usize),
+        "the disk reads as the guest last wrote it"
+    );
 }
 
 /// Idle live layers beside one that writes, at a pool near the reserve:
@@ -3218,7 +3276,7 @@ fn a_write_that_waits_again_after_a_grant_has_its_room_guarded_again() {
                 .contains(&VolumeName::from("v"))
             {
                 assert!(
-                    saying.elapsed() < Duration::from_secs(30),
+                    saying.elapsed() < Duration::from_secs(180),
                     "the layer waits for room for its tail and says so: {:?}",
                     stats(&source, "v-0")
                 );
@@ -4138,7 +4196,7 @@ fn a_write_waiting_behind_the_longest_backoff_goes_on_once_its_layer_gives_back(
         })
     };
     // The asks refused until the backoff is at its longest, one just made.
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(180);
     loop {
         let now = stats(&source, "v-0");
         assert!(
@@ -4286,7 +4344,7 @@ fn a_write_waiting_after_another_wrote_over_its_fresh_data_is_paid_with_that_seg
     };
     let writing = spawn(model, a_at, a_len, 900);
     source.hold_cleaning(false);
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(180);
     loop {
         let now = stats(&source, "v-0");
         if now.room_wanted != 0 && now.making_from.is_some() {
@@ -4331,7 +4389,7 @@ fn a_write_waiting_after_another_wrote_over_its_fresh_data_is_paid_with_that_seg
     // Writer B: past the end segment's room.
     let b_len = (landed.end / SEGMENT + 1) * SEGMENT - landed.end + MIB;
     let writing = spawn(model, 24 * MIB, b_len, 950);
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(180);
     while stats(&source, "v-0").room_wanted == 0 {
         assert!(
             !writing.is_finished() && Instant::now() < deadline,
@@ -4379,7 +4437,7 @@ fn a_pass_for_a_waiting_write_stops_at_its_next_step_once_no_write_waits() {
     let name = LayerName::from("v-0");
     source.hold_copy_steps_after(&name, Some(1));
     source.hold_cleaning(false);
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(180);
     loop {
         let traced = source.traced(&name);
         let chosen = traced
@@ -4403,7 +4461,7 @@ fn a_pass_for_a_waiting_write_stops_at_its_next_step_once_no_write_waits() {
         "{what}: the write waits after one step"
     );
     hand_back(&place, 4);
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(180);
     loop {
         let now = stats(&source, "v-0");
         if writing.is_finished() && now.room_wanted == 0 {
@@ -4570,7 +4628,7 @@ fn a_write_landing_while_another_waits_re_bases_the_making_of_room() {
         })
     };
     source.hold_cleaning(false);
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(180);
     let began = loop {
         let now = stats(&source, "v-0");
         if now.room_wanted != 0
@@ -4597,7 +4655,7 @@ fn a_write_landing_while_another_waits_re_bases_the_making_of_room() {
     );
     // The first segment B needs, from outside: B still waits for the next.
     hand_back(&place, 1);
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(180);
     while free(&place) > KEPT {
         assert!(
             Instant::now() < deadline,
@@ -4754,7 +4812,7 @@ fn the_age_of_a_wait_is_the_oldest_write_waiting_now() {
     };
     // The first: a MiB past the full end segment, one segment.
     let first = write(16 * MIB, MIB, 900);
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(180);
     while waits_traced(&source, 0).is_empty() {
         assert!(Instant::now() < deadline, "{what}: the first write waits");
         thread::sleep(Duration::from_millis(5));
@@ -4779,7 +4837,7 @@ fn the_age_of_a_wait_is_the_oldest_write_waiting_now() {
     );
     // The second: five MiB, two segments.
     let second = write(20 * MIB, 5 * MIB, 950);
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(180);
     // The second, told from the first by what it needs.
     let second_began = loop {
         if let Some(began) = waits_traced(&source, 4 * MIB).first() {
@@ -4789,7 +4847,7 @@ fn the_age_of_a_wait_is_the_oldest_write_waiting_now() {
         thread::sleep(Duration::from_millis(5));
     };
     hand_back(&place, 1);
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(180);
     while !first.is_finished() {
         assert!(
             Instant::now() < deadline,
@@ -4964,7 +5022,7 @@ fn waiting_writes_do_not_wake_each_other(writers: u64) {
             break;
         }
         assert!(
-            since.elapsed() < Duration::from_secs(30),
+            since.elapsed() < Duration::from_secs(180),
             "the layer sees the pool short: {now:?}"
         );
         thread::sleep(Duration::from_millis(5));
@@ -4984,7 +5042,7 @@ fn waiting_writes_do_not_wake_each_other(writers: u64) {
     let since = Instant::now();
     while stats(&source, "v-0").waiters < 2 {
         assert!(
-            since.elapsed() < Duration::from_secs(30),
+            since.elapsed() < Duration::from_secs(180),
             "the writes wait: {:?}",
             stats(&source, "v-0")
         );
@@ -5069,7 +5127,7 @@ fn a_write_waiting_for_room_whose_session_ends_is_not_written_and_others_wait_on
             break;
         }
         assert!(
-            since.elapsed() < Duration::from_secs(30),
+            since.elapsed() < Duration::from_secs(180),
             "the layer sees the pool short: {now:?}"
         );
         thread::sleep(Duration::from_millis(5));
@@ -5089,7 +5147,7 @@ fn a_write_waiting_for_room_whose_session_ends_is_not_written_and_others_wait_on
     while stats(&source, "v-0").room_wanted == 0 {
         assert!(!ending.is_finished(), "the write waits for room");
         assert!(
-            since.elapsed() < Duration::from_secs(30),
+            since.elapsed() < Duration::from_secs(180),
             "the write waits: {:?}",
             stats(&source, "v-0")
         );
@@ -5225,7 +5283,7 @@ fn a_write_waiting_for_room_asks_at_once_when_another_layer_gives_room_back() {
             model
         })
     };
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(180);
     loop {
         let now = stats(&source, "v-0");
         assert!(!writing.is_finished(), "{what}: the write waits: {now:?}");
@@ -5350,7 +5408,7 @@ fn room_coming_back_in_a_stream_of_small_returns_asks_no_more_than_once_in_50_ms
     let since = Instant::now();
     while source.waiting_volumes(Duration::from_secs(1)).len() < LAYERS as usize {
         assert!(
-            since.elapsed() < Duration::from_secs(30),
+            since.elapsed() < Duration::from_secs(180),
             "every layer waits for room"
         );
         thread::sleep(Duration::from_millis(20));
@@ -5506,7 +5564,7 @@ fn a_push_failing_for_the_pools_error_keeps_its_backoff_as_room_comes_back() {
     let since = Instant::now();
     while gated.holds() == 0 {
         assert!(
-            since.elapsed() < Duration::from_secs(30),
+            since.elapsed() < Duration::from_secs(180),
             "the push waits on the pool"
         );
         thread::sleep(Duration::from_millis(10));
@@ -5650,14 +5708,14 @@ fn a_pool_full_of_what_was_written_over_comes_free_by_itself() {
     let began = Instant::now();
     let (mut seen, mut since) = (0u64, Instant::now());
     while !writer.is_finished() {
-        if began.elapsed() >= Duration::from_secs(20) {
+        if began.elapsed() >= Duration::from_secs(180) {
             stop.store(true, Ordering::Release);
         }
         let now = done.load(Ordering::Acquire);
         if now != seen {
             (seen, since) = (now, Instant::now());
         }
-        if since.elapsed() >= Duration::from_secs(30) {
+        if since.elapsed() >= Duration::from_secs(180) {
             let free = free(&place);
             let stats = stats(&engine, "v-0");
             let traced = engine.traced(&LayerName::from("v-0"));

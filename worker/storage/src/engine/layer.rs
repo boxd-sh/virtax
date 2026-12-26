@@ -3386,6 +3386,24 @@ pub fn checkpoints_unread(name: &LayerName, failure: EngineError) -> EngineError
 /// for the log to come within its bound, so that the dead segments it reaches
 /// are given back as soon as the push passes the log's end of that moment.
 fn checkpoint(shared: &Arc<Shared>, layer: &Arc<Layer>, pushed: u64) {
+    if shared
+        .checkpoints_held
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return;
+    }
+    checkpoint_turn(shared, layer, pushed);
+}
+
+/// One checkpoint's turn of `layer`, at what its log has pushed: a test's.
+#[cfg(feature = "testing")]
+pub(super) fn checkpoint_turn_at_pushed(shared: &Arc<Shared>, layer: &Arc<Layer>) {
+    let pushed = layer.log().pushed;
+    checkpoint_turn(shared, layer, pushed);
+}
+
+/// One checkpoint's turn of `layer`, whose log is pushed to `pushed`.
+pub(super) fn checkpoint_turn(shared: &Arc<Shared>, layer: &Arc<Layer>, pushed: u64) {
     let begun = {
         let log = layer.log();
         if log.phase != Phase::Live || log.dropped || log.released {

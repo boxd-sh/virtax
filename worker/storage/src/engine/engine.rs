@@ -1727,6 +1727,26 @@ impl Engine {
         }
     }
 
+    /// Holds every checkpoint's own turn while `held`, for a test that runs
+    /// one when it chooses with [`Engine::checkpoint_turn`].
+    #[cfg(feature = "testing")]
+    pub fn hold_checkpoints(&self, held: bool) {
+        self.shared
+            .checkpoints_held
+            .store(held, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Runs one checkpoint's turn of `volume`'s live layer, at what its log
+    /// has pushed, held or not; false when the volume has no live layer here.
+    #[cfg(feature = "testing")]
+    pub fn checkpoint_turn(&self, volume: &VolumeName) -> bool {
+        let Some(live) = self.disk(volume).and_then(|disk| disk.chain().live.clone()) else {
+            return false;
+        };
+        super::layer::checkpoint_turn_at_pushed(&self.shared, &live);
+        true
+    }
+
     /// Holds every live layer's cleaning, or lets it go on, for a test that
     /// builds a log over its bound while the pool has room.
     #[cfg(feature = "testing")]

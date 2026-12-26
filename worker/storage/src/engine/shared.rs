@@ -89,6 +89,9 @@ pub struct Shared {
     /// Whether no live layer is cleaned, for a test that builds a log over
     /// its bound.
     pub cleaning_held: AtomicBool,
+    /// No checkpoint's turn runs on its own while set: a test runs one when
+    /// it chooses (`Engine::checkpoint_turn`).
+    pub checkpoints_held: AtomicBool,
     /// Set by a test: the worker's room is not looked at, so no live layer
     /// learns from a look that the pool is short.
     pub looks_held: AtomicBool,
@@ -153,6 +156,7 @@ impl Shared {
             whole: Mutex::new(std::collections::BTreeSet::new()),
             empty_said: Mutex::new(std::collections::BTreeSet::new()),
             cleaning_held: AtomicBool::new(false),
+            checkpoints_held: AtomicBool::new(false),
             looks_held: AtomicBool::new(false),
             give_back_held: AtomicBool::new(false),
             room_asks_held: AtomicBool::new(false),
