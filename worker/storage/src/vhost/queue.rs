@@ -58,7 +58,7 @@ fn chain_at(memory: &GuestMemoryMmap, table: u64, size: u16, head: u16) -> Optio
             .ok()
     };
     let first = read(table, head).filter(|_| head < size)?;
-    let (table, size, mut at) = match first.refers_to_indirect_table() {
+    let (table, entries, mut at) = match first.refers_to_indirect_table() {
         true => {
             let entries = u16::try_from(first.len() / 16).ok()?;
             (first.addr().0, entries, 0)
@@ -68,18 +68,23 @@ fn chain_at(memory: &GuestMemoryMmap, table: u64, size: u16, head: u16) -> Optio
     let mut chain = Vec::new();
     loop {
         let descriptor = read(table, at)?;
+        // No chain is longer than its ring, an indirect table's included.
         if chain.len() >= usize::from(size) || descriptor.refers_to_indirect_table() {
             return None;
         }
         let next = descriptor.has_next().then(|| descriptor.next());
         chain.push(descriptor);
         match next {
-            Some(next) if next < size => at = next,
+            Some(next) if next < entries => at = next,
             Some(_) => return None,
             None => return Some(chain),
         }
     }
 }
+
+#[cfg(test)]
+#[path = "queue_tests.rs"]
+mod tests;
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -97,8 +102,42 @@ pub enum Broken {
         waiting: u16,
         size: u16,
     },
+    #[error(
+        "the guest wrote a request at head {head} whose chain is longer than its ring of {size}"
+    )]
+    Chain { head: u16, size: u16 },
     #[error(transparent)]
     Queue(#[from] virtio_queue::Error),
+}
+
+/// The requests taken from a ring, each by its head.
+type Taken = Vec<(u16, Vec<Descriptor>)>;
+
+/// What one pass over a ring takes: at most the ring's size of requests,
+/// each a chain no longer than the ring, and whether more may wait. A pass
+/// that took a ring's worth says more wait with the guest's notifications
+/// still off, so that what it took is carried out before the next pass,
+/// whatever the guest goes on writing.
+fn pass(queue: &mut Queue, memory: &GuestMemoryMmap) -> Result<(Taken, bool), Broken> {
+    reachable(queue, memory)?;
+    let size = queue.size();
+    queue.disable_notification(memory)?;
+    let mut taken = Vec::new();
+    while taken.len() < usize::from(size) {
+        let Some(chain) = queue.pop_descriptor_chain(memory) else {
+            let more = queue.enable_notification(memory)?;
+            return Ok((taken, more));
+        };
+        let head = chain.head_index();
+        let descriptors: Vec<Descriptor> = chain.take(usize::from(size) + 1).collect();
+        if descriptors.len() > usize::from(size) {
+            return Err(Broken::Chain { head, size });
+        }
+        taken.push((head, descriptors));
+        #[cfg(test)]
+        tests::popped();
+    }
+    Ok((taken, true))
 }
 
 /// Whether the ring the guest wrote is one a queue can take from: no more
@@ -197,16 +236,7 @@ impl<B: Block> Shared<B> {
 
     fn take(self: &Arc<Self>) -> Result<bool, Broken> {
         let memory = self.serving.memory.as_ref();
-        let mut taken: Vec<(u16, Vec<Descriptor>)> = Vec::new();
-        let more = {
-            let mut queue = locked(&self.queue);
-            reachable(&queue, memory)?;
-            queue.disable_notification(memory)?;
-            while let Some(chain) = queue.pop_descriptor_chain(memory) {
-                taken.push((chain.head_index(), chain.collect()));
-            }
-            queue.enable_notification(memory)?
-        };
+        let (taken, more) = pass(&mut locked(&self.queue), memory)?;
         if let Some(tracked) = &self.tracked {
             for (head, _) in &taken {
                 tracked.taken(*head, self.counter.fetch_add(1, Ordering::Relaxed));
