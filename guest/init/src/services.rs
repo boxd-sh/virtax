@@ -61,15 +61,25 @@ struct Manifest {
     hooks: Vec<Moment>,
 }
 
+/// What a guest service is configured with: its config, and the machine it
+/// runs in. A machine started from a point of another is another machine,
+/// and its services are configured again, as for a config changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Given {
+    machine: String,
+    config: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Order {
-    Run { config: String },
+    Run(Given),
     Stop,
 }
 
 struct Kept {
     orders: watch::Sender<Order>,
     pid: watch::Receiver<Option<i32>>,
+    configured: watch::Receiver<Option<Given>>,
     keeper: JoinHandle<bool>,
 }
 
@@ -155,7 +165,10 @@ impl Services {
                     service.name.clone(),
                     Running {
                         pid,
-                        configured: Some(service.config.clone()),
+                        configured: Some(Given {
+                            machine: machine.to_owned(),
+                            config: service.config.clone(),
+                        }),
                     },
                 ))
             })
@@ -185,9 +198,10 @@ impl Services {
         }
         drop(leaving);
         for service in wanted {
-            let order = Order::Run {
+            let order = Order::Run(Given {
+                machine: machine.to_owned(),
                 config: config_text(service),
-            };
+            });
             if let Some(known) = kept.get(&service.service) {
                 known.orders.send_if_modified(|current| {
                     let changed = *current != order;
@@ -198,13 +212,14 @@ impl Services {
             }
             let (orders, ordered) = watch::channel(order);
             let (told_pid, pid) = watch::channel(None);
+            let (told_configured, configured) = watch::channel(None);
             let keeper = Keeper {
                 name: service.service.clone(),
-                machine: machine.to_owned(),
                 places: Arc::clone(&self.places),
                 children: Arc::clone(&self.children),
                 orders: ordered,
                 pid: told_pid,
+                configured: told_configured,
             };
             let running = running.get(&service.service).cloned();
             kept.insert(
@@ -212,6 +227,7 @@ impl Services {
                 Kept {
                     orders,
                     pid,
+                    configured,
                     keeper: tokio::spawn(keeper.keep(running)),
                 },
             );
@@ -245,7 +261,7 @@ impl Services {
         self.kept()
             .iter()
             .filter_map(|(name, service)| {
-                let Order::Run { config } = service.orders.borrow().clone() else {
+                let Order::Run(Given { config, .. }) = service.orders.borrow().clone() else {
                     return None;
                 };
                 let pid = *service.pid.borrow();
@@ -324,10 +340,24 @@ impl Services {
         ))
     }
 
+    /// Tells each guest service that asks for `moment` of it. After a start
+    /// from a point, each is told only once it is configured with what it
+    /// is to have now, this machine's own id among it, within the same wait
+    /// as the hook's.
     pub async fn told(&self, moment: Hook) -> ToldAnswer {
-        let names: Vec<String> = self.kept().keys().cloned().collect();
+        let kept: Vec<(String, Order, watch::Receiver<Option<Given>>)> = self
+            .kept()
+            .iter()
+            .map(|(name, kept)| {
+                (
+                    name.clone(),
+                    kept.orders.borrow().clone(),
+                    kept.configured.clone(),
+                )
+            })
+            .collect();
         let mut telling = tokio::task::JoinSet::new();
-        for name in names {
+        for (name, order, mut configured) in kept {
             let asked = self
                 .places
                 .read(&name)
@@ -337,9 +367,23 @@ impl Services {
             }
             let socket = self.places.socket(&name);
             telling.spawn(async move {
+                let until = tokio::time::Instant::now() + HOOK_WAIT;
+                if moment == Hook::AfterStartFromPoint
+                    && let Order::Run(given) = order
+                {
+                    let ready = tokio::time::timeout_at(
+                        until,
+                        configured.wait_for(|configured| configured.as_ref() == Some(&given)),
+                    )
+                    .await;
+                    if !matches!(ready, Ok(Ok(_))) {
+                        tracing::warn!(service = %name, ?moment, "a guest service was not configured in time with this machine's id, so it is not told");
+                        return None;
+                    }
+                }
                 let mut client = GuestClient::new(virtax_guest_program::unix_channel(socket));
-                let told = tokio::time::timeout(
-                    HOOK_WAIT,
+                let told = tokio::time::timeout_at(
+                    until,
                     client.hook(HookRequest {
                         moment: moment.into(),
                     }),
@@ -396,7 +440,7 @@ fn method(named: &str) -> Result<PathAndQuery, Status> {
 #[derive(Debug, Clone)]
 struct Running {
     pid: i32,
-    configured: Option<String>,
+    configured: Option<Given>,
 }
 
 enum Outcome {
@@ -406,11 +450,13 @@ enum Outcome {
 
 struct Keeper {
     name: String,
-    machine: String,
     places: Arc<Places>,
     children: Arc<Children>,
     orders: watch::Receiver<Order>,
     pid: watch::Sender<Option<i32>>,
+    /// What the running service was last configured with: none while it
+    /// does not run, or runs not yet configured.
+    configured: watch::Sender<Option<Given>>,
 }
 
 impl Keeper {
@@ -439,6 +485,7 @@ impl Keeper {
                     self.pid.send_replace(Some(current.pid));
                     let outcome = self.watch(current).await;
                     self.pid.send_replace(None);
+                    self.configured.send_replace(None);
                     match outcome {
                         Outcome::Stopped { whole } => return whole,
                         Outcome::Ended => {}
@@ -503,6 +550,7 @@ impl Keeper {
         let children = Arc::clone(&self.children);
         let mut ended = Box::pin(async move { children.wait(pid).await });
         let mut configured = running.configured;
+        self.configured.send_replace(configured.clone());
         let mut why = if configured.is_some() {
             Why::ConfigChanged
         } else {
@@ -510,22 +558,23 @@ impl Keeper {
         };
         loop {
             let order = self.orders.borrow_and_update().clone();
-            let config = match order {
-                Order::Run { config } => config,
+            let given = match order {
+                Order::Run(given) => given,
                 Order::Stop => {
                     return Outcome::Stopped {
                         whole: self.end(pid, ended).await,
                     };
                 }
             };
-            if configured.as_ref() != Some(&config) {
+            if configured.as_ref() != Some(&given) {
                 tokio::select! {
                     status = &mut ended => {
                         tracing::warn!(service = %self.name, status, "a guest service ended");
                         return Outcome::Ended;
                     }
-                    () = configure(&self.places, &self.name, &self.machine, &config, why) => {
-                        configured = Some(config);
+                    () = configure(&self.places, &self.name, &given, why) => {
+                        configured = Some(given);
+                        self.configured.send_replace(configured.clone());
                         why = Why::ConfigChanged;
                         continue;
                     }
@@ -561,12 +610,12 @@ impl Keeper {
     }
 }
 
-async fn configure(places: &Places, name: &str, machine: &str, config: &str, why: Why) {
+async fn configure(places: &Places, name: &str, given: &Given, why: Why) {
     let mut client = GuestClient::new(virtax_guest_program::unix_channel(places.socket(name)));
     loop {
         let request = ConfigureRequest {
-            config: config.to_owned(),
-            machine: machine.to_owned(),
+            config: given.config.clone(),
+            machine: given.machine.clone(),
             why: why.into(),
         };
         match client.configure(request).await {
@@ -965,6 +1014,40 @@ mod tests {
             "said configured though it could not: {logs}"
         );
         services.keep(&[], "mac-1");
+    }
+
+    /// Issue 2352: a machine started from a point of another has its own id,
+    /// and its guest services, running already in the point's memory, are
+    /// configured again with it before they are told of the start from the
+    /// point; the same machine again (a wake, a move) configures nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_machine_from_a_point_configures_its_services_with_its_own_id_before_the_hook() {
+        let place = tempfile::tempdir().unwrap();
+        let files = place.path().join("services");
+        let sockets = place.path().join("sockets");
+        give(&files, "fake", &["after-start-from-point"]);
+        let services = Services::new(&files, &sockets, Children::start([]));
+        services.keep(&[uses("fake", Some(r#"{"a":1}"#))], "mac-1");
+        until(&services, "fake", r#"mac-1 WHY_STARTED {"a":1}"#).await;
+
+        services.keep(&[uses("fake", Some(r#"{"a":1}"#))], "mac-2");
+        let told = services.told(Hook::AfterStartFromPoint).await;
+        assert_eq!(told.answered, ["fake"]);
+        assert_eq!(
+            call(&services, "fake").await.unwrap(),
+            "mac-1 WHY_STARTED {\"a\":1}\nmac-2 WHY_CONFIG_CHANGED {\"a\":1}\nHOOK_AFTER_START_FROM_POINT",
+            "configured with its own id, then told"
+        );
+
+        services.keep(&[uses("fake", Some(r#"{"a":1}"#))], "mac-2");
+        services.keep(&[uses("fake", Some(r#"{"a":2}"#))], "mac-2");
+        until(
+            &services,
+            "fake",
+            "mac-1 WHY_STARTED {\"a\":1}\nmac-2 WHY_CONFIG_CHANGED {\"a\":1}\nHOOK_AFTER_START_FROM_POINT\nmac-2 WHY_CONFIG_CHANGED {\"a\":2}",
+        )
+        .await;
+        services.keep(&[], "mac-2");
     }
 
     #[tokio::test(flavor = "multi_thread")]
