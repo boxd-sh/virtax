@@ -61,6 +61,10 @@ struct Kept {
     /// How many bytes of what was typed went to the command's input.
     read: std::sync::Arc<std::sync::atomic::AtomicU64>,
     held: Vec<Written>,
+    /// Where in all the command wrote what is held begins, and how much it
+    /// wrote.
+    held_from: u64,
+    wrote: u64,
     holder: Option<Holder>,
     ended: Option<Exited>,
 }
@@ -73,10 +77,15 @@ struct Holder {
 
 impl Kept {
     fn hold(&mut self, said: Written) {
+        if self.held.is_empty() {
+            self.held_from = self.wrote - written_len(&said) as u64;
+        }
         self.held.push(said);
         let mut size: usize = self.held.iter().map(written_len).sum();
         while size > KEPT && !self.held.is_empty() {
-            size -= written_len(&self.held.remove(0));
+            let gone = written_len(&self.held.remove(0));
+            size -= gone;
+            self.held_from += gone as u64;
         }
     }
 
@@ -256,9 +265,9 @@ impl Fake {
         &self,
         machine: &MachineId,
         name: &str,
+        had: u64,
         typed: mpsc::Receiver<Typed>,
     ) -> Result<mpsc::Receiver<Written>, JoinFailed> {
-        let (written, out) = mpsc::channel(4096);
         let mut kept = self
             .kept
             .lock()
@@ -269,12 +278,23 @@ impl Fake {
         else {
             return Err(JoinFailed::NoSuchExec(name.to_owned()));
         };
+        // As init's: room for what it gives at once, and as many again as a
+        // caller that reads keeps up with.
+        let (written, out) = mpsc::channel(command.held.len() + 66);
         if let Some(before) = command.holder.take() {
             before.typing.abort();
             let _ = before.written.try_send(Written::Taken);
         }
         let read = command.read.load(std::sync::atomic::Ordering::SeqCst);
         let _ = written.try_send(Written::Joined(read));
+        let from = if command.held.is_empty() {
+            command.wrote
+        } else {
+            command.held_from
+        };
+        if had < from {
+            let _ = written.try_send(Written::Missed(from - had));
+        }
         for said in command.held.drain(..) {
             let _ = written.try_send(said);
         }
@@ -296,30 +316,59 @@ impl Fake {
         let fake = std::sync::Arc::clone(self);
         tokio::spawn(async move {
             while let Some(written) = said.recv().await {
-                let mut kept = fake
-                    .kept
-                    .lock()
-                    .expect("the kept commands are not poisoned");
-                let Some(command) = kept.get_mut(&name) else {
-                    return;
-                };
-                let sent = match &command.holder {
-                    Some(holder) => holder.written.try_send(written.clone()).is_ok(),
-                    None => false,
-                };
-                match (written, sent) {
-                    (Written::Exited(_), true) => {
-                        kept.remove(&name);
+                {
+                    let mut kept = fake
+                        .kept
+                        .lock()
+                        .expect("the kept commands are not poisoned");
+                    let Some(command) = kept.get_mut(&name) else {
                         return;
+                    };
+                    command.wrote += written_len(&written) as u64;
+                }
+                // Handed to whoever has the command as init does, waiting
+                // while they read.
+                loop {
+                    let to = {
+                        let mut kept = fake
+                            .kept
+                            .lock()
+                            .expect("the kept commands are not poisoned");
+                        let Some(command) = kept.get_mut(&name) else {
+                            return;
+                        };
+                        match &command.holder {
+                            Some(holder) => holder.written.clone(),
+                            None => {
+                                match written {
+                                    Written::Exited(exited) => command.ended = Some(exited),
+                                    other => command.hold(other),
+                                }
+                                break;
+                            }
+                        }
+                    };
+                    let sent = to.send(written.clone()).await.is_ok();
+                    let mut kept = fake
+                        .kept
+                        .lock()
+                        .expect("the kept commands are not poisoned");
+                    let Some(command) = kept.get_mut(&name) else {
+                        return;
+                    };
+                    if sent {
+                        if matches!(written, Written::Exited(_)) {
+                            kept.remove(&name);
+                            return;
+                        }
+                        break;
                     }
-                    (Written::Exited(exited), false) => {
+                    if command
+                        .holder
+                        .as_ref()
+                        .is_some_and(|holder| holder.written.same_channel(&to))
+                    {
                         command.let_go();
-                        command.ended = Some(exited);
-                    }
-                    (_, true) => {}
-                    (other, false) => {
-                        command.let_go();
-                        command.hold(other);
                     }
                 }
             }
@@ -357,6 +406,8 @@ impl Fake {
                     input: input.clone(),
                     read: read.clone(),
                     held: Vec::new(),
+                    held_from: 0,
+                    wrote: 0,
                     holder: Some(Holder {
                         written,
                         typing: typing_into(typed, input, read),

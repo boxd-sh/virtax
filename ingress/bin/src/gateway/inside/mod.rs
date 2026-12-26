@@ -347,7 +347,7 @@ impl Init {
         typed: mpsc::Receiver<Typed>,
     ) -> Result<mpsc::Receiver<Written>, JoinFailed> {
         match self {
-            Self::Fake(fake, machine) => fake.join(machine, name, typed).await,
+            Self::Fake(fake, machine) => fake.join(machine, name, had, typed).await,
             Self::Reach(reach) => reach.join(name, had, typed).await,
         }
     }

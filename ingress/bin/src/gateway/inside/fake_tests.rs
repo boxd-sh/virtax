@@ -35,7 +35,7 @@ async fn a_join_takes_a_kept_command_and_the_one_who_had_it_is_told() {
         .await
         .unwrap();
     let (typing, typed) = mpsc::channel(4);
-    let mut joined = fake.join(&machine, "k1", typed).await.unwrap();
+    let mut joined = fake.join(&machine, "k1", 0, typed).await.unwrap();
     assert_eq!(said(&mut first).await, Written::Taken);
     assert!(first.recv().await.is_none(), "nothing after taken");
     assert_eq!(
@@ -50,7 +50,7 @@ async fn a_join_takes_a_kept_command_and_the_one_who_had_it_is_told() {
     assert_eq!(said(&mut joined).await, Written::Output("got:hi\n".into()));
     let (_typing, typed) = mpsc::channel(4);
     assert!(matches!(
-        fake.join(&machine, "nobody", typed).await,
+        fake.join(&machine, "nobody", 0, typed).await,
         Err(JoinFailed::NoSuchExec(_))
     ));
 }
