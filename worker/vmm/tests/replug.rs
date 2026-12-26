@@ -217,7 +217,7 @@ async fn a_machine_booted_by_kernel_keeps_its_net_when_carried_on_and_nets_plug_
     println!("\nvirtax-try: booted with {before}");
     assert!(before.contains("02:00:0a:40:00:03"), "{before}");
 
-    vm.pause();
+    let _ = vm.pause();
     let state = virtax_vmm::saved::decode(&virtax_vmm::saved::encode(
         &vm.save().expect("the machine is saved"),
     ))

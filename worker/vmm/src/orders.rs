@@ -1423,7 +1423,14 @@ impl vmm_server::Vmm for Orders {
             let (Phase::Running, Some(vm)) = (held.phase, &held.vm) else {
                 return Err(wrong_phase(held.phase));
             };
-            vm.pause();
+            // A processor whose thread ended leaves the machine ending: its
+            // state is never taken, and it runs on as before until its end
+            // stops or restarts it.
+            if vm.pause() == crate::vm::vcpu::Paused::Ended {
+                tracing::info!(machine = %held.machine.id, "the machine is not paused: one of its processors ended, and the machine with it");
+                let _ = vm.resume();
+                return Err(ending());
+            }
             held.phase = Phase::Paused;
             let reply = busy(held);
             shared.publish(&holding);

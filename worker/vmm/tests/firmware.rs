@@ -260,7 +260,7 @@ async fn a_machine_boots_by_firmware_and_carries_on_from_its_state() {
         .run(&vm, "ip -br link | tr '\\n' ' '", "links")
         .await;
 
-    vm.pause();
+    let _ = vm.pause();
     let state =
         virtax_vmm::saved::decode(&virtax_vmm::saved::encode(&vm.save().expect("saved"))).unwrap();
     tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();

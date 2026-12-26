@@ -1566,14 +1566,15 @@ impl Vm {
             .eject(slot, hotplug::patience(EJECT_PATIENCE))?)
     }
 
-    pub fn pause(&self) {
+    pub fn pause(&self) -> vcpu::Paused {
         let started = std::time::Instant::now();
         self.maker.joins.hold();
-        self.processors.pause();
+        let paused = self.processors.pause();
         self.paused_us.store(
             u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
             std::sync::atomic::Ordering::Relaxed,
         );
+        paused
     }
 
     /// Lets the machine's processors run only `share` of the time; 1 lets

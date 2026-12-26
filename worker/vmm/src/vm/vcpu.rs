@@ -162,6 +162,17 @@ pub struct Processor {
     thread: JoinHandle<()>,
 }
 
+/// What a pause found of the machine's processors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum Paused {
+    /// Each is held still where it was.
+    Whole,
+    /// One's thread had ended (the machine powered off or reset, or KVM
+    /// failed it): the machine is ending, and its state is not to be taken.
+    Ended,
+}
+
 pub type Vcpu = Arc<Mutex<VcpuFd>>;
 
 pub struct Processors {
@@ -277,8 +288,9 @@ impl Processors {
     /// Holds the machine's processors still: returns once each processor
     /// whose thread still runs has parked. A processor whose thread ended (the
     /// machine powered off, reset, or KVM failed it) never parks, and is not
-    /// waited on.
-    pub fn pause(&self) {
+    /// waited on: the pause says so. A parked processor runs nothing, so none
+    /// ends while the machine is held.
+    pub fn pause(&self) -> Paused {
         self.gate.set(Wanted::Pause);
         self.kick();
         while !self
@@ -286,9 +298,13 @@ impl Processors {
             .all_parked(self.still_running(), Duration::from_millis(20))
         {
             if self.gate.wanted() != Wanted::Pause {
-                return;
+                break;
             }
             self.kick();
+        }
+        match self.still_running() < self.running.len() {
+            true => Paused::Ended,
+            false => Paused::Whole,
         }
     }
 

@@ -255,7 +255,7 @@ async fn a_machine_is_carried_on_over_the_assets_it_was_saved_on_and_never_other
             println!("virtax-try across: began {began:?}");
             assert!(began.is_ok(), "{began:?}");
         }
-        vm.pause();
+        let _ = vm.pause();
         let mut state = vm.save().expect("the try goes on");
         let naming = Instant::now();
         let (name, file) = shown.seen(&cache).expect("the try goes on");

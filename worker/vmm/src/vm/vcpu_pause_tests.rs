@@ -36,15 +36,14 @@ fn processors(gate: &Arc<Gate>, threads: Vec<JoinHandle<()>>) -> Arc<Processors>
     })
 }
 
-/// Whether `processors` pause within `within`.
-fn paused_within(processors: &Arc<Processors>, within: Duration) -> bool {
+/// What a pause of `processors` found, when it returns within `within`.
+fn paused_within(processors: &Arc<Processors>, within: Duration) -> Option<Paused> {
     let (done, paused) = std::sync::mpsc::channel();
     let pausing = processors.clone();
     std::thread::spawn(move || {
-        pausing.pause();
-        let _ = done.send(());
+        let _ = done.send(pausing.pause());
     });
-    paused.recv_timeout(within).is_ok()
+    paused.recv_timeout(within).ok()
 }
 
 #[test]
@@ -55,9 +54,10 @@ fn a_pause_waits_only_for_the_processors_whose_threads_still_run() {
         std::thread::sleep(Duration::from_millis(1));
     }
     let processors = processors(&gate, vec![parking(&gate, 0), ended, parking(&gate, 2)]);
-    assert!(
+    assert_eq!(
         paused_within(&processors, Duration::from_secs(5)),
-        "the two processors still running parked"
+        Some(Paused::Ended),
+        "the two processors still running parked, and the pause says one ended"
     );
     processors.resume();
 }
@@ -70,14 +70,27 @@ fn a_pause_still_waits_for_a_processor_that_runs_and_has_not_parked() {
         let _ = held.recv();
     });
     let processors = processors(&gate, vec![parking(&gate, 0), busy]);
-    assert!(
-        !paused_within(&processors, Duration::from_millis(300)),
+    assert_eq!(
+        paused_within(&processors, Duration::from_millis(300)),
+        None,
         "a running processor that has not parked is waited on"
     );
     drop(go);
-    assert!(
+    assert_eq!(
         paused_within(&processors, Duration::from_secs(5)),
-        "and not once its thread ended"
+        Some(Paused::Ended),
+        "and not once its thread ended, which the pause says"
+    );
+    processors.resume();
+}
+
+#[test]
+fn a_pause_of_processors_that_all_park_holds_the_machine_whole() {
+    let gate = Arc::new(Gate::new(Wanted::Run, vec![true, true]));
+    let processors = processors(&gate, vec![parking(&gate, 0), parking(&gate, 1)]);
+    assert_eq!(
+        paused_within(&processors, Duration::from_secs(5)),
+        Some(Paused::Whole)
     );
     processors.resume();
 }

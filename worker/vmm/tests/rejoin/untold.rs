@@ -20,7 +20,7 @@ async fn answers_the_machine_was_not_told_of_and_requests_it_still_waits_on_are_
     vm.resume().expect("the machine resumes");
     type_line(&vm, READER).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
-    vm.pause();
+    let _ = vm.pause();
     let waiting: u16 = rings
         .iter()
         .map(|ring| ring.asked(&machine).wrapping_sub(ring.answered(&machine)))
