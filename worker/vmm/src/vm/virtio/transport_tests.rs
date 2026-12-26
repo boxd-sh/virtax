@@ -1019,6 +1019,32 @@ fn a_driver_s_start_over_a_running_device_leaves_no_thread_on_its_ring() {
     assert_eq!(used(), CHAINS, "each request is served once");
 }
 
+/// A device whose link broke while it ran, and that its driver then reset,
+/// is not lost: a pause leaves it resumable while it stays reset, and its
+/// driver starts it again afresh.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_device_its_driver_reset_after_its_link_broke_is_resumable_and_starts_again() {
+    let activated = Arc::new(AtomicUsize::new(0));
+    let mut device = transport(&activated);
+    started(&mut device, 0x1000);
+    Function::lose(&mut device);
+    assert!(device.lost(), "its link broke while it ran");
+    device.write_common(0x14, 0);
+    assert!(!device.lost(), "reset by its driver, nothing of it is owed");
+    device.quiesce().expect("paused");
+    device.thaw();
+    device.repair();
+    assert!(!device.lost(), "and a resume finds nothing lost");
+    started(&mut device, 0x1000);
+    assert!(device.running() && !device.lost());
+    assert_eq!(
+        activated.load(Ordering::SeqCst),
+        2,
+        "its driver started it again"
+    );
+}
+
 /// A driver that writes a queue's addresses eight bytes at once sets each
 /// whole, as one that writes them four bytes at a time does.
 #[test]

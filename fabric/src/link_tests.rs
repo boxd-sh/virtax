@@ -248,3 +248,61 @@ fn a_discriminator_is_had_even_when_no_random_one_can_be_drawn() {
     });
     assert_eq!(drawn.get(), 7, "a zero drawn is drawn again");
 }
+
+#[test]
+fn as_many_connections_of_the_switch_as_may_wait_are_counted_the_session_apart() {
+    let mut connections = Connections::new(Ipv4Addr::new(10, 255, 0, 1));
+    for id in 1..=MOST_WAITING as u64 {
+        connections.add(id, Opened::ByThem);
+    }
+    connections.add(99, Opened::ByUs);
+    assert_eq!(connections.waiting(Opened::ByThem), MOST_WAITING);
+    assert_eq!(
+        connections.up(1).map(|others| others.len()),
+        Some(MOST_WAITING)
+    );
+    assert_eq!(
+        connections.waiting(Opened::ByThem),
+        MOST_WAITING - 1,
+        "the session waits no more"
+    );
+    connections.ended(2);
+    assert_eq!(connections.waiting(Opened::ByThem), MOST_WAITING - 2);
+}
+
+#[test]
+fn bfd_sends_from_the_first_free_port_of_its_range_from_the_link_s_own() {
+    let first: Vec<u16> = sources_from(7).take(3).collect();
+    assert_eq!(first, [49159, 49160, 49161]);
+    let all: Vec<u16> = sources_from(16383).collect();
+    assert_eq!(all.len(), 16384, "each port of the range once");
+    assert_eq!(all[0], 65535);
+    assert_eq!(all[1], 49152, "past the end, from the start");
+    let mut seen = all.clone();
+    seen.sort_unstable();
+    seen.dedup();
+    assert_eq!(seen.len(), 16384);
+
+    let held = std::net::UdpSocket::bind("[::1]:0").expect("a port held by another socket");
+    let port = held.local_addr().expect("bound").port();
+    let bound = first_free([port, 0].into_iter(), |port| {
+        std::net::UdpSocket::bind(std::net::SocketAddr::from((Ipv6Addr::LOCALHOST, port)))
+    })
+    .expect("the next port is taken");
+    assert_ne!(bound.local_addr().expect("bound").port(), port);
+
+    let refused = first_free([1, 2].into_iter(), |_| -> io::Result<()> {
+        Err(io::Error::from(io::ErrorKind::PermissionDenied))
+    });
+    assert_eq!(
+        refused.expect_err("another failure ends the search").kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    let none = first_free([1, 2].into_iter(), |_| -> io::Result<()> {
+        Err(io::Error::from(io::ErrorKind::AddrInUse))
+    });
+    assert_eq!(
+        none.expect_err("none free").kind(),
+        io::ErrorKind::AddrInUse
+    );
+}

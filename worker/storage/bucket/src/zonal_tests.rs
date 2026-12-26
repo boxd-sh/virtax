@@ -3,7 +3,7 @@ use std::sync::mpsc;
 
 use tokio::sync::mpsc as channel;
 use tokio_stream::wrappers::ReceiverStream;
-use virtax_bucket_store::zonal::{BUCKET, Cut, ROUTE, Zonal as StandIn};
+use virtax_bucket_store::zonal::{BUCKET, Cut, Misread, ROUTE, Zonal as StandIn};
 
 use super::streams::MESSAGE;
 use super::*;
@@ -2263,4 +2263,45 @@ fn a_piece_past_the_first_page_of_a_listing_keeps_the_pool_unmarked() {
         Ok(None),
         "not marked"
     );
+}
+
+/// A read takes the store's ranges only end to end from where it asked:
+/// bytes that begin before it, or a range left out between two, fail the
+/// read; they never fill it.
+#[test]
+fn a_read_takes_the_store_s_ranges_only_end_to_end_from_where_it_asked() {
+    for misread in [Misread::Before(16), Misread::Before(8192), Misread::Hole] {
+        let rig = rig_with(|switches| switches.misreads = Some((u32::MAX, misread)));
+        let zonal = client(&rig);
+        let content = pattern(1, 12288);
+        rig.put("p/a", &content, false);
+        let by = Instant::now() + Duration::from_secs(1);
+        let read = wait(|done| zonal.read("p/a", 4096, vec![0; 4096], by, done));
+        assert!(
+            read.is_err(),
+            "{misread:?}: {:?}",
+            read.map(|(bytes, found)| (bytes == content[4096..8192], found))
+        );
+        rig.clean();
+    }
+}
+
+/// A writing read back to go on after a cut is judged on the bytes that came:
+/// a description that says more than came is not taken as the start of
+/// these bytes, nor read past.
+#[test]
+fn a_writing_read_back_after_a_cut_is_judged_on_the_bytes_that_came() {
+    let rig = rig();
+    let zonal = client(&rig);
+    rig.stand_in.switch(|switches| {
+        switches.cut = Some(Cut {
+            after: 2,
+            flush_lands: false,
+        });
+        switches.misreads = Some((u32::MAX, Misread::Overstated(16)));
+    });
+    let data = pattern(1, MESSAGE + 4096);
+    let written = first(&zonal, "p/a", &data, Shape::Grows, Tried::First);
+    assert!(written.is_err(), "{written:?}");
+    rig.clean();
 }

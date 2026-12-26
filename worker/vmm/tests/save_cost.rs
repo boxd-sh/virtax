@@ -392,7 +392,7 @@ async fn what_holding_a_machine_still_and_taking_its_state_costs() {
     let mut order: Vec<String> = Vec::new();
     for _ in 0..ROUNDS {
         let started = Instant::now();
-        vm.pause();
+        let _ = vm.pause();
         let (state, steps) = vm.save_timed().expect("the state is taken");
         let encoding = Instant::now();
         let bytes = virtax_vmm::saved::encode(&state);

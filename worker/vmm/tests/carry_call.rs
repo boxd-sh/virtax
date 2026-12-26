@@ -165,7 +165,7 @@ async fn the_first_connection_after_carrying_on_is_answered_at_once() {
             .connect(ROOT_PORT)
             .await
             .expect("another before the capture");
-        vm.pause();
+        let _ = vm.pause();
         let state = virtax_vmm::saved::decode(&virtax_vmm::saved::encode(
             &vm.save().expect("the machine is saved"),
         ))
