@@ -92,6 +92,17 @@ impl Presence {
         self.read(id) & ASKED != 0
     }
 
+    /// The machine turned processor `id` off by itself, once it is stopped:
+    /// `on` is cleared before a removal is looked for, as [`Presence::remove`]
+    /// marks the removal before it reads `on`, so that one of the two sees
+    /// the other and the processor is given up.
+    pub fn turned_off(&self, id: usize, on: &std::sync::atomic::AtomicBool) {
+        on.store(false, std::sync::atomic::Ordering::SeqCst);
+        if self.removing(id) {
+            self.given_up(id);
+        }
+    }
+
     /// The machine gave processor `id` up, as an eject says on x86-64.
     pub fn given_up(&self, id: usize) {
         self.write(id, EJECT);
@@ -327,5 +338,46 @@ mod tests {
         );
         assert_eq!(removing.join().unwrap().unwrap(), Removed::Kept);
         assert!(presence.given(2), "kept, it is given again");
+    }
+
+    /// A processor the machine turns off is taken, whether it is turned off
+    /// before its removal is asked for or while the removal waits for it.
+    #[test]
+    #[ignore = "needs /dev/kvm"]
+    fn a_processor_the_machine_turns_off_is_taken_before_or_while_it_is_removed() {
+        for turned_off_first in [true, false] {
+            let presence = presence();
+            let on = Arc::new(AtomicBool::new(true));
+            presence.stopped_by(Box::new({
+                let on = on.clone();
+                move |id| id == 2 && !on.load(Ordering::SeqCst)
+            }));
+            if turned_off_first {
+                presence.turned_off(2, &on);
+            }
+            let removing = std::thread::spawn({
+                let presence = presence.clone();
+                move || presence.remove(2, Duration::from_secs(10)).unwrap()
+            });
+            if !turned_off_first {
+                while !presence.removing(2) {
+                    std::thread::yield_now();
+                }
+                // Past its look at `on`, the removal waits for the machine.
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            let asked = Instant::now();
+            if !turned_off_first {
+                presence.turned_off(2, &on);
+            }
+            assert_eq!(removing.join().unwrap(), Removed::ByTheMachine);
+            assert!(
+                asked.elapsed() < Duration::from_secs(1),
+                "{:?}",
+                asked.elapsed()
+            );
+            assert!(!presence.given(2));
+            assert_eq!(presence.count(), 2);
+        }
     }
 }

@@ -60,6 +60,7 @@ impl Wire {
         self.stream
             .write_all(&pdu::capsule(&sqe, inline, &self.ic))
             .map_err(&on)?;
+        let mut received = 0usize;
         loop {
             let mut head = [0u8; MAX_HEADER];
             self.stream
@@ -76,9 +77,11 @@ impl Wire {
                 PduKind::CapsuleResp => {
                     let cqe = Cqe::parse(&head[COMMON_HEADER..]);
                     check(cid, cqe.cid)?;
-                    return cqe
+                    let answer = cqe
                         .outcome()
-                        .map_err(|status| Fault::Refused { step, status });
+                        .map_err(|status| Fault::Refused { step, status })?;
+                    whole(cid, received, incoming)?;
+                    return Ok(answer);
                 }
                 PduKind::C2hData => {
                     let data = DataHeader::parse(&head);
@@ -88,6 +91,11 @@ impl Wire {
                         .as_deref_mut()
                         .ok_or(Protocol::DataForNoRead(data.cid))?;
                     let (at, len) = (data.offset as usize, data.len as usize);
+                    (at == received).ok_or(Protocol::OutOfOrder {
+                        cid: data.cid,
+                        offset: data.offset,
+                        received,
+                    })?;
                     let end = at
                         .checked_add(len)
                         .filter(|&end| end <= buf.len() && len == header.data_len())
@@ -98,8 +106,10 @@ impl Wire {
                             size: buf.len(),
                         })?;
                     self.stream.read_exact(&mut buf[at..end]).map_err(&on)?;
+                    received = end;
                     if header.is_success() {
                         header.is_last().ok_or(Protocol::SuccessNotLast(data.cid))?;
+                        whole(cid, received, incoming)?;
                         return Ok(0);
                     }
                 }
@@ -114,6 +124,15 @@ impl Wire {
         self.stream.set_write_timeout(None)?;
         Ok((self.stream, self.ic))
     }
+}
+
+/// Whether command `cid`, which reads `size` bytes, received all of them.
+fn whole(cid: u16, received: usize, size: usize) -> Result<(), Protocol> {
+    (received == size).ok_or(Protocol::ShortRead {
+        cid,
+        received,
+        size,
+    })
 }
 
 fn check(want: u16, got: u16) -> Result<(), Protocol> {

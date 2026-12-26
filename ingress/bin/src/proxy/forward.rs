@@ -21,7 +21,7 @@ use tokio::net::TcpStream;
 
 use super::control::{self, Controls};
 use super::machine::{self, Preface, Unanswered, Unreachable};
-use super::standing::{Current, Holds, Standing};
+use super::standing::{Current, Holds, OwnStanding, Standing};
 use super::wake::Wakes;
 use crate::state::{DnsName, Learned, Served};
 
@@ -50,8 +50,21 @@ const HOP_BY_HOP: [HeaderName; 6] = [
 ];
 
 pub enum Upstream {
-    Machine { standing: Standing, wakes: Wakes },
-    Console(Controls),
+    Machine {
+        standing: Standing,
+        wakes: Wakes,
+    },
+    /// The console, at one of the cluster's own names, held to as long as
+    /// the name serves it to the caller.
+    Console(Controls, OwnStanding),
+}
+
+/// What a connection, or a stream upgraded on it, holds to: its host (and
+/// the machine it goes to), or the cluster's own name it is for.
+#[derive(Clone)]
+enum Watch {
+    Host(Standing, Holds),
+    Own(OwnStanding),
 }
 
 pub struct Forwarding {
@@ -84,7 +97,7 @@ impl Forwarding {
     ) -> Self {
         let controls = match &to {
             Upstream::Machine { .. } => None,
-            Upstream::Console(controls) => Some(controls.clone()),
+            Upstream::Console(controls, _) => Some(controls.clone()),
         };
         let client = Client::builder(TokioExecutor::new())
             .pool_timer(TokioTimer::new())
@@ -99,6 +112,7 @@ impl Forwarding {
     }
 
     async fn pass(&self, mut request: Request<Incoming>) -> Response<Body> {
+        let upgrading = upgrading(&request);
         let (at, held, sent) = match &self.to {
             Upstream::Machine { standing, wakes } => {
                 let current = match standing.now() {
@@ -118,18 +132,37 @@ impl Forwarding {
                         false => return unanswered(Gone::AnotherName),
                     },
                 };
+                // A stream upgraded for another name than the connection's,
+                // one its host's wildcard covers, holds to that name: it ends
+                // once that name is no longer this host's, or no longer lets
+                // the caller in, as the connection does for its own.
+                let holding = match (&upgrading, &asking) {
+                    (Upgrading::Yes, Some(asking)) if asking.name != self.name => Standing::new(
+                        self.learned.clone(),
+                        asking.name.clone(),
+                        self.caller,
+                        current.host(),
+                    ),
+                    _ => standing.clone(),
+                };
                 match wakes.reach(&self.learned, current.host()).await {
                     Ok(at) => (
                         at.to_string(),
-                        Some((standing.clone(), Holds::Target(current.host().to.clone()))),
+                        Some(Watch::Host(
+                            holding,
+                            Holds::Target(current.host().to.clone()),
+                        )),
                         Sent::Machine(asking),
                     ),
                     Err(unreachable) => return unanswered(Gone::from(&unreachable)),
                 }
             }
-            Upstream::Console(_) => (CONSOLES.to_owned(), None, Sent::Console),
+            Upstream::Console(_, own) => (
+                CONSOLES.to_owned(),
+                Some(Watch::Own(own.clone())),
+                Sent::Console,
+            ),
         };
-        let upgrading = upgrading(&request);
         let downstream = match upgrading {
             Upgrading::Yes => Some(hyper::upgrade::on(&mut request)),
             Upgrading::No => None,
@@ -185,7 +218,7 @@ impl Forwarding {
                 tracing::debug!(error = ?anyhow::Error::from(error), %at, "a request was not answered");
                 return unanswered(match self.to {
                     Upstream::Machine { .. } => Gone::Silent,
-                    Upstream::Console(_) => Gone::NoConsole,
+                    Upstream::Console(..) => Gone::NoConsole,
                 });
             }
         };
@@ -302,9 +335,9 @@ pub async fn serve<S>(outside: S, forwarding: Forwarding)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let standing = match &forwarding.to {
-        Upstream::Machine { standing, .. } => Some(standing.clone()),
-        Upstream::Console(_) => None,
+    let watch = match &forwarding.to {
+        Upstream::Machine { standing, .. } => Watch::Host(standing.clone(), Holds::Host),
+        Upstream::Console(_, own) => Watch::Own(own.clone()),
     };
     let forwarding = Arc::new(forwarding);
     let service = hyper::service::service_fn(move |request| {
@@ -313,7 +346,7 @@ where
             let started = std::time::Instant::now();
             let upstream = match forwarding.to {
                 Upstream::Machine { .. } => crate::metered::UpstreamKind::Machine,
-                Upstream::Console(_) => crate::metered::UpstreamKind::Console,
+                Upstream::Console(..) => crate::metered::UpstreamKind::Console,
             };
             let response = forwarding.pass(request).await;
             crate::metered::http_forwarded(upstream, response.status().as_u16(), started);
@@ -328,7 +361,7 @@ where
     let serving = server.serve_connection_with_upgrades(TokioIo::new(outside), service);
     tokio::select! {
         biased;
-        lost = lost(standing.as_ref(), Holds::Host) => {
+        lost = lost(Some(&watch)) => {
             tracing::info!(reason = %lost, "ending the connection");
         }
         served = serving => if let Err(error) = served {
@@ -379,9 +412,10 @@ fn upstream(at: &str, uri: &Uri) -> Uri {
         .unwrap_or_else(|_| Uri::from_static("/"))
 }
 
-async fn lost(standing: Option<&Standing>, holds: Holds) -> super::standing::Lost {
-    match standing {
-        Some(standing) => standing.lost(holds).await,
+async fn lost(watch: Option<&Watch>) -> super::standing::Lost {
+    match watch {
+        Some(Watch::Host(standing, holds)) => standing.lost(holds.clone()).await,
+        Some(Watch::Own(own)) => own.lost().await,
         None => std::future::pending().await,
     }
 }
@@ -389,7 +423,7 @@ async fn lost(standing: Option<&Standing>, holds: Holds) -> super::standing::Los
 async fn join(
     downstream: hyper::upgrade::OnUpgrade,
     upstream: hyper::upgrade::OnUpgrade,
-    held: Option<(Standing, Holds)>,
+    held: Option<Watch>,
 ) {
     let (outside, machine) = match tokio::try_join!(downstream, upstream) {
         Ok(both) => both,
@@ -406,13 +440,9 @@ async fn join(
         super::BUFFER,
         super::BUFFER,
     );
-    let (standing, holds) = match held {
-        Some((standing, holds)) => (Some(standing), holds),
-        None => (None, Holds::Host),
-    };
     tokio::select! {
         biased;
-        lost = lost(standing.as_ref(), holds) => {
+        lost = lost(held.as_ref()) => {
             tracing::info!(reason = %lost, "ending an upgraded connection");
         }
         copied = copied => if let Err(error) = copied {

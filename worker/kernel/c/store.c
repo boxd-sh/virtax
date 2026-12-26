@@ -228,6 +228,20 @@ u64 virtax_store_entry(struct xarray *store, u64 index)
 	return virtax_entry_of(xa_load(store, index));
 }
 
+/*
+ * The page at `index`, or NULL with the whole entry it is put away as in
+ * `*entry` (0 where the store has neither): one load answers both, so that a
+ * page brought back between two looks is never taken for one the store does
+ * not have.
+ */
+struct page *virtax_store_look(struct xarray *store, u64 index, u64 *entry)
+{
+	void *found = xa_load(store, index);
+
+	*entry = virtax_entry_of(found);
+	return xa_is_value(found) ? NULL : found;
+}
+
 bool virtax_store_absent(struct xarray *store, u64 index)
 {
 	void *entry = xa_load(store, index);

@@ -279,7 +279,7 @@ fn mend(
             };
             let root = lock(&root);
             match root.slot_of(label.kind, &label.name) {
-                Some(slot) if root.lost_at(slot) => {}
+                Some(slot) if root.waiting_at(slot) => {}
                 _ => return,
             }
         }
@@ -317,7 +317,7 @@ fn mend(
                     tracing::warn!(device = %label.name, error = format!("{error:#}"), "a device whose link broke cannot be joined again yet: it is lost, and tried again until it can be had, its requests waiting meanwhile");
                 }
                 root.lose(slot);
-                root.lost_at(slot)
+                root.waiting_at(slot)
             }
         };
         drop(root);

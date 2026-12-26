@@ -11426,7 +11426,13 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             );
             format!("{} of {} GiB", gib(done), gib(all))
         };
-        let peers = self.move_clients_of(id, to);
+        // A worker told to move machines through the pool hands each over
+        // there, whatever peer the other worker is: with no rounds, only
+        // the pool holds all of its memory.
+        let peers = match self.move_way {
+            virtax_cluster::configuration::MoveWay::Pool => Vec::new(),
+            virtax_cluster::configuration::MoveWay::Straight => self.move_clients_of(id, to),
+        };
         let mut last = None;
         if !peers.is_empty() {
             let held = lock(&self.held)

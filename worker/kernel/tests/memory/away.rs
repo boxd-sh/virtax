@@ -2451,6 +2451,11 @@ pub(crate) fn test_hooks() {
     hook("hold_written_taken");
     hook("hold_written_protected");
     hook("hold_write");
+    hook("hold_zap_flush");
+    hook("hold_zap_at");
+    hook("hold_freeze_protect");
+    hook("hold_copied");
+    hook("hold_looked");
 }
 
 pub(crate) fn fail_writebacks(count: u32) {
@@ -3240,5 +3245,92 @@ fn a_write_to_a_page_being_unmapped_is_served_once_the_unmap_has_ended() {
     });
     removed(&control, vec![(region, mapping)]);
     forgotten(&control, [&frozen]);
+    stop_putting_away(&control);
+}
+
+/// Two machines over the same two layers, every page put away, the upper
+/// layer's page 0x22 and the lower's 0x11. One machine's look for a page
+/// finds it not in memory and is held there; the other machine brings that
+/// very page back meanwhile. The held one then finds the page its upper
+/// layer has, brought back by the other, and never the lower layer's.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_page_brought_back_by_another_machine_while_one_looks_for_it_is_found() {
+    test_hooks();
+    const PAGES: u64 = 256;
+    const PAGE_AT: u64 = 100;
+    let run = std::process::id();
+    let control = crate::common::open().unwrap();
+    let file = File::made("looked", 64 * MIB);
+    let (region, mapping) = mapped(&control, PAGES, &[], &format!("looked-{run}"));
+    for index in 0..PAGES {
+        mapping.write(index, 0x11);
+    }
+    let region = freeze(&control, &region);
+    for index in 0..PAGES {
+        mapping.write(index, 0x22);
+    }
+    let region = freeze(&control, &region);
+    let layers: Vec<_> = region
+        .chain
+        .under
+        .iter()
+        .map(|under| match under {
+            virtax_host_module::Under::Shared(layer)
+            | virtax_host_module::Under::Provided(layer) => layer.clone(),
+        })
+        .collect();
+    let machines: Vec<_> = (0..2)
+        .map(|nth| mapped(&control, PAGES, &layers, &format!("looked-{run}-{nth}")))
+        .collect();
+    let away = put_away(&control, &file, 0);
+    settled(&control, Asked::PutAway(2 * PAGES * PAGE));
+    ordered(&control, Some(&file.host()), Some(Bytes(256 * MIB)))
+        .expect("the test machine can do this");
+    std::fs::write(hook("hold_looked"), "1\n").expect("the module holds the next look");
+    let (first, second) = (machines[0].1.address(), machines[1].1.address());
+    let (first, second) = (&first, &second);
+    // The byte `Mapping::write` writes.
+    let byte = |address: &Address| {
+        let offset = usize::try_from(PAGE_AT * PAGE).expect("the test machine can do this") + 100;
+        // SAFETY: a byte inside the live mapping.
+        unsafe { address.0.add(offset).read_volatile() }
+    };
+    let (seen, held) = std::thread::scope(|scope| {
+        let looking = scope.spawn(move || byte(first));
+        let until = Instant::now() + SETTLE_WITHIN;
+        let mut held = true;
+        while std::fs::read_to_string(hook("hold_looked"))
+            .expect("the module says how its look is held")
+            .trim()
+            != "2"
+        {
+            if Instant::now() >= until {
+                held = false;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let brought = if held { byte(second) } else { 0x22 };
+        std::fs::write(hook("hold_looked"), "0\n").expect("the module lets the look go");
+        assert_eq!(
+            brought, 0x22,
+            "the other machine reads its upper layer's page"
+        );
+        (looking.join().expect("the held look ends"), held)
+    });
+    assert!(
+        held,
+        "the first machine's look was held once it did not find the page in memory"
+    );
+    assert_eq!(
+        seen, 0x22,
+        "a page brought back by another machine while one looked for it is found: the upper layer's, never the lower's"
+    );
+    println!("virtax-try: a page brought back by another machine while one looks for it is found");
+    removed(&control, machines);
+    removed(&control, vec![(region, mapping)]);
+    forgotten(&control, layers.iter().rev());
+    drop(away);
     stop_putting_away(&control);
 }
