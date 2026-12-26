@@ -3984,6 +3984,11 @@ fn stayed(state: &mut State, stayed: proto::reported::Stayed, by: &str) -> Appli
     let id = stayed.machine.clone();
     let doing = stayed.doing();
     let machine = machine_at(state, &id)?;
+    let eleventh = crate::rules::eleventh(state);
+    // From the eleventh rules a worker calls off a start that keeps failing,
+    // while the machine is still wanted up and has not run; and says that a
+    // machine it ran ended by a fault, once it is stopped. Below them a
+    // worker says neither, and either is nothing.
     let told = match doing {
         proto::Doing::Move => true,
         proto::Doing::Hibernation => {
@@ -3991,11 +3996,17 @@ fn stayed(state: &mut State, stayed: proto::reported::Stayed, by: &str) -> Appli
                 && !stayed.point.is_empty()
                 && machine.from.as_deref() == Some(stayed.point.as_str())
         }
-        proto::Doing::Start => false,
+        proto::Doing::Start => {
+            eleventh
+                && machine.phase() == Phase::Stopped
+                && matches!(machine.wanted(), Phase::Running | Phase::Paused)
+        }
+        proto::Doing::Run => eleventh && machine.phase() == Phase::Stopped,
     };
     if !told {
         return Ok(Answer::of(machine));
     }
+    let given_up = matches!(doing, proto::Doing::Start | proto::Doing::Run);
     let hibernating = doing == proto::Doing::Hibernation && machine.wanted() == Phase::Hibernated;
     if doing == proto::Doing::Move && !stayed.point.is_empty() {
         let point = stayed.point.clone();
@@ -4026,6 +4037,12 @@ fn stayed(state: &mut State, stayed: proto::reported::Stayed, by: &str) -> Appli
             let phase = machine.phase();
             machine.set_wanted(phase);
             forget_dropped_from(machine, &dropped);
+        }
+        if given_up {
+            machine.set_wanted(Phase::Stopped);
+            machine.on = None;
+            machine.waiting = None;
+            machine.gently = None;
         }
         machine.called_off = Some(proto::LastCalledOff {
             doing: doing.into(),
@@ -4235,6 +4252,7 @@ fn open_on(machine: &proto::Placed) -> Option<String> {
 
 fn unplug(state: &mut State, change: proto::UnplugDevice) -> Applied {
     let ninth = crate::rules::ninth(state);
+    let eleventh = crate::rules::eleventh(state);
     if let Ok(machine) = machine_at(state, &change.machine) {
         not_arriving(machine, ninth)?;
         let after = nets(machine.shape.as_ref()).find(|net| net.name != change.name);
@@ -4251,6 +4269,8 @@ fn unplug(state: &mut State, change: proto::UnplugDevice) -> Applied {
             if change.name == BOOT_BLOCK {
                 return Err(model::BootBlockStays { block: change.name }.into());
             }
+            let paused = machine.phase() == model::Phase::Paused;
+            let (phase, toward) = (machine.phase, machine.wanted);
             let shape = machine.shape.get_or_insert_with(Default::default);
             let Some(position) = shape.devices.iter().position(|device| {
                 device
@@ -4260,6 +4280,22 @@ fn unplug(state: &mut State, change: proto::UnplugDevice) -> Applied {
             }) else {
                 return Err(model::NoSuchDevice { name: change.name }.into());
             };
+            // From the eleventh rules a block is not taken from a paused
+            // machine: its guest cannot let the disk go, nor write what it
+            // still holds for it, until it runs. A net is.
+            if eleventh
+                && paused
+                && matches!(
+                    shape.devices[position].kind,
+                    Some(model::device::Kind::Block(_))
+                )
+            {
+                return Err(model::WrongPhase {
+                    phase,
+                    toward: Some(toward),
+                }
+                .into());
+            }
             let removed = shape.devices.remove(position);
             Ok((removed, Answer::of(&*machine)))
         })??;
@@ -5846,6 +5882,12 @@ fn stop_hibernated(state: &mut State, machine: String) -> Applied {
 mod hibernated_stop_tests;
 
 #[cfg(test)]
+mod given_up_tests;
+
+#[cfg(test)]
+mod stopped_in_hibernation_tests;
+
+#[cfg(test)]
 mod hibernation_called_off_tests;
 
 /// Takes out what was taken of the points tied to `machine`, but for the
@@ -5920,8 +5962,31 @@ fn forget_dropped_from(machine: &mut proto::Placed, dropped: &HashSet<String>) {
 
 const STOPPED_FIRST: &str = "the machine was stopped before it could be hibernated";
 
+/// Whether `from` names neither a point of the record nor a kept
+/// hibernation: what a machine stopped in its own hibernation was to carry
+/// on from, half made.
+pub(crate) fn unkept_from(state: &State, from: &str) -> bool {
+    let from = String::from(from);
+    state.table::<Points>().get(&from).is_none()
+        && !state
+            .table::<Taken>()
+            .get(&from)
+            .is_some_and(|taken| taken.kept)
+}
+
 fn transitioned(state: &mut State, transition: proto::Transition) -> Applied {
     let to = transition.to();
+    // From the eleventh rules a machine stopped while its own hibernation
+    // was under way keeps no point to carry on from: the one its `from`
+    // names is the hibernation's, half made: no point of the record and no
+    // kept hibernation. A machine made from a point keeps it, to start from
+    // it, and so does one made from a point that carries a kept hibernation.
+    let from_unkept = to == Phase::Stopped
+        && crate::rules::eleventh(state)
+        && machine_at(state, &transition.machine)
+            .ok()
+            .and_then(|machine| machine.from.as_ref())
+            .is_some_and(|from| unkept_from(state, from));
     let (woke, stopped_first, arrived, carried, through, open, disks, answer) =
         change_machine(state, &transition.machine, |machine| {
             let woke = machine.phase() == Phase::Hibernated
@@ -5969,6 +6034,9 @@ fn transitioned(state: &mut State, transition: proto::Transition) -> Applied {
                 && machine.moving.is_some()
                 && machine.moving == machine.on;
             let carried = machine.from.clone();
+            if from_unkept {
+                machine.from = None;
+            }
             if arrived {
                 machine.moving = None;
             }
@@ -6078,6 +6146,8 @@ pub mod pin;
 
 #[cfg(test)]
 mod fabric_tests;
+#[cfg(test)]
+mod paused_unplug_tests;
 mod registries;
 mod room;
 /// The size of the pieces the cluster hands a pool volume out in, one to a worker at a time.

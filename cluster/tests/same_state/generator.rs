@@ -4039,11 +4039,54 @@ impl Log {
                 })),
             }),
         }));
+        // From the eleventh rules a block is not taken from a paused
+        // machine: the unplug while it is paused is refused.
+        if virtax_cluster::rules::eleventh_number(self.rules) {
+            self.push(C::PauseMachine(proto::PauseMachine { machine: m() }));
+            self.transition(machine, model::Phase::Paused, on);
+            self.push(C::UnplugDevice(proto::UnplugDevice {
+                machine: m(),
+                name: String::from("data"),
+            }));
+            self.push(C::ResumeMachine(proto::ResumeMachine { machine: m() }));
+            self.transition(machine, model::Phase::Running, on);
+        }
         for name in ["data", "boot", "nothing"] {
             self.push(C::UnplugDevice(proto::UnplugDevice {
                 machine: m(),
                 name: String::from(name),
             }));
+        }
+        // From the eleventh rules a machine stopped while its own
+        // hibernation is under way keeps no point to carry on from: a stop
+        // meets one, and the machine is started and runs again.
+        if virtax_cluster::rules::eleventh_number(self.rules) {
+            self.push(C::HibernateMachine(proto::HibernateMachine {
+                machine: m(),
+            }));
+            self.report(Reported::Taken(proto::TakenHere {
+                point: format!("{machine}.c{round}"),
+                of: Some(proto::Taken {
+                    memory: vec![proto::MemoryRegion {
+                        at: 0,
+                        size: 1 << 30,
+                        layers: vec![format!("{machine}-cut{round}")],
+                    }],
+                    disks: Vec::new(),
+                }),
+                machine: m(),
+            }));
+            self.push(C::StopMachine(proto::StopMachine {
+                machine: m(),
+                force: false,
+                grace: 10,
+            }));
+            self.transition(machine, model::Phase::Stopped, on);
+            self.push(C::StartMachine(proto::StartMachine {
+                machine: m(),
+                on: String::from(on),
+            }));
+            self.transition(machine, model::Phase::Running, on);
         }
         self.push(C::HibernateMachine(proto::HibernateMachine {
             machine: m(),
@@ -4173,6 +4216,37 @@ impl Log {
                 at: self.time(),
                 ..Default::default()
             }));
+        }
+        // From the eleventh rules a worker says that a machine that ran
+        // ended by a fault, and calls off a start that keeps failing: the
+        // machine is wanted stopped, then started again and runs.
+        if virtax_cluster::rules::eleventh_number(self.rules) {
+            self.transition(machine, model::Phase::Stopped, on);
+            self.report(Reported::Stayed(proto::reported::Stayed {
+                machine: m(),
+                why: String::from("a processor of the machine faulted: system event 7"),
+                doing: proto::Doing::Run as i32,
+                at: self.time(),
+                ..Default::default()
+            }));
+            self.push(C::StartMachine(proto::StartMachine {
+                machine: m(),
+                on: String::from(on),
+            }));
+            self.report(Reported::Stayed(proto::reported::Stayed {
+                machine: m(),
+                why: String::from(
+                    "its vmm ended as it started, 5 times in a row: its vmm ended by a fault",
+                ),
+                doing: proto::Doing::Start as i32,
+                at: self.time(),
+                ..Default::default()
+            }));
+            self.push(C::StartMachine(proto::StartMachine {
+                machine: m(),
+                on: String::from(on),
+            }));
+            self.transition(machine, model::Phase::Running, on);
         }
     }
 

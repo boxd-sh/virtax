@@ -273,7 +273,7 @@ export function machineOut(wire: W): Machine {
     needs: needsOut(wire["needs"]),
     ...(present(wire, "waiting") && wire["waiting"] ? { waiting: wire["waiting"] } : {}),
     ...(present(wire, "called_off") && wire["called_off"]
-      ? { calledOff: { doing: word(wire["called_off"]["doing"], "doing") as "move" | "hibernation" | "start", why: wire["called_off"]["why"] ?? "", at: time(wire["called_off"]["at"]) } }
+      ? { calledOff: { doing: word(wire["called_off"]["doing"], "doing") as "move" | "hibernation" | "start" | "run", why: wire["called_off"]["why"] ?? "", at: time(wire["called_off"]["at"]) } }
       : {}),
   };
   if (shape.kind === "efi") return { ...common, kind: "efi" };
@@ -307,7 +307,7 @@ function runIn(options: W): W {
 
 /** A phase, or a move to the worker its answer said it was going to (undefined only when the answer did not say). */
 type Until = { phase: Phase } | { moved: NodeName | undefined; from: NodeName | undefined };
-type Doing = "move" | "hibernation" | "start";
+type Doing = "move" | "hibernation" | "start" | "run";
 
 /** What a move's wait has seen of the move so far. `switched`: its switch, a read with the machine on `to` or the event that it moved there (a
  * record merely arriving from elsewhere may be an earlier move's, far behind). `current`: a read at or past the move's agreement, one with the machine
