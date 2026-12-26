@@ -246,6 +246,7 @@ failures! {
     proto::ZoneTaken => "virtax.cluster.ZoneTaken", Conflict, "another zone already covers this name, or a name under it";
     proto::NotInZone => "virtax.cluster.NotInZone", Invalid, "the name is not in the zone";
     proto::MadeByCluster => "virtax.cluster.MadeByCluster", Conflict, "the cluster made this record, and only the cluster changes it";
+    proto::AliasAlone => "virtax.cluster.AliasAlone", Conflict, "a name that has an alias has no other record";
     proto::ZoneInUse => "virtax.cluster.ZoneInUse", Conflict, "hosts or certificates still use names in the zone";
     proto::NoSuchIssuer => "virtax.cluster.NoSuchIssuer", Missing, "the configuration has no such issuer";
     proto::NoSuchCertificate => "virtax.cluster.NoSuchCertificate", Missing, "no such certificate";

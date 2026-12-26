@@ -29,6 +29,7 @@ fn state() -> State {
                 By::Cluster,
             ),
             record("mine.example.com", RecordKind::A, By::Caller),
+            record("alias.example.com", RecordKind::Cname, By::Caller),
         ],
         ..Default::default()
     });
@@ -76,6 +77,38 @@ fn a_callers_alias_never_hides_what_the_cluster_answers() {
         ("*.example.com", RecordKind::Cname),
         ("mine.example.com", RecordKind::Txt),
         ("app.example.com", RecordKind::Txt),
+    ] {
+        assert!(alone(&state, &set(name, kind)).is_ok(), "{name} {kind:?}");
+    }
+}
+
+/// An alias is the only record of its name: one set where the caller has a
+/// record of another kind, and a record of another kind set where the
+/// caller has an alias, are refused (AliasAlone, a Conflict) before anything
+/// is proposed, however the name is spelt; an alias set again on its own
+/// name, and a record beside one the cluster made, are left to the cluster.
+#[test]
+fn an_alias_is_alone_on_its_name() {
+    let state = state();
+    for (name, kind) in [
+        ("mine.example.com", RecordKind::Cname),
+        ("Mine.Example.Com.", RecordKind::Cname),
+        ("alias.example.com", RecordKind::A),
+        ("alias.example.com.", RecordKind::Txt),
+    ] {
+        let refused = alone(&state, &set(name, kind)).expect_err(name);
+        assert_eq!(
+            refused.code(),
+            Code::FailedPrecondition,
+            "{name}: {refused:?}"
+        );
+        let said = crate::failure::detail_of::<AliasAlone>(&refused).expect(name);
+        assert_eq!(said.name, virtax_cluster::apply::dns_name(name), "{name}");
+    }
+    for (name, kind) in [
+        ("alias.example.com", RecordKind::Cname),
+        ("mine.example.com", RecordKind::Txt),
+        ("other.example.com", RecordKind::A),
     ] {
         assert!(alone(&state, &set(name, kind)).is_ok(), "{name} {kind:?}");
     }
