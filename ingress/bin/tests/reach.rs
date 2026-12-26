@@ -682,3 +682,147 @@ async fn reaches_init_through_the_worker_the_machine_is_on() {
     );
     assert!(running.stop().await.success());
 }
+
+/// A directory of so many names listed through sftp on the Reach path (the
+/// gateway's init behind a fake worker): the time to its last name and the
+/// rise of the ingress's peak memory, for each size.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measure, run by hand"]
+async fn bench_a_listing_through_reach() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("inside");
+    std::fs::create_dir(&root).unwrap();
+    let address = IpAddr::V4(loopback());
+    let on_worker = IpAddr::V4(loopback());
+    worker::start(on_worker, root.clone()).await;
+    let port = free(address);
+    let host = key(1);
+    let known = key(2);
+    let config = directory.path().join("ingress.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+            [common]
+            controls = [{{ name = "ctl-0", at = "127.0.0.1" }}]
+            kek = "kek"
+            node_key = "node key"
+
+            [own]
+            name = "ingress-0"
+            at = "{address}"
+            listen = "{address}"
+            addresses = []
+            "#
+        ),
+    )
+    .unwrap();
+    let state = directory.path().join("state.toml");
+    std::fs::write(
+        &state,
+        format!(
+            r#"
+            [[ranges]]
+            name = "ports"
+            use = "ports"
+            blocks = ["{address}/32"]
+            held = [{{ address = "{address}", by = "ingress-0" }}]
+
+            [[workers]]
+            name = "worker-0"
+            at = "{on_worker}"
+
+            [[machines]]
+            id = "m1"
+            on = "worker-0"
+            phase = "running"
+
+            [[gateways]]
+            id = "through-reach"
+            address = "{address}"
+            port = {port}
+            to = "m1"
+            host-key = """{host}"""
+            keys = [{{ id = "known", key = "{known}" }}]
+            "#,
+            host = host.to_openssh(LineEnding::LF).unwrap().as_str(),
+            known = known.public_key().to_openssh().unwrap(),
+        ),
+    )
+    .unwrap();
+    let running = Running::start(
+        env!("CARGO_BIN_EXE_virtax-ingress"),
+        &[
+            "--config",
+            config.to_str().unwrap(),
+            "--state",
+            state.to_str().unwrap(),
+        ],
+    );
+    let at = SocketAddr::new(address, port);
+    for _ in 0..100 {
+        if TcpStream::connect(at).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let mut handle = client::connect(
+        Arc::new(client::Config::default()),
+        at,
+        Client(host.public_key().clone()),
+    )
+    .await
+    .unwrap();
+    let signed = handle
+        .authenticate_publickey(
+            "anyone",
+            PrivateKeyWithHashAlg::new(Arc::new(known.clone()), None),
+        )
+        .await
+        .unwrap();
+    assert!(signed.success());
+    let ingress = running.id().unwrap();
+    let peak = || {
+        let status = std::fs::read_to_string(format!("/proc/{ingress}/status")).unwrap();
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix("VmHWM:"))
+            .and_then(|rest| {
+                rest.trim()
+                    .trim_end_matches("kB")
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+            })
+            .unwrap()
+            / 1024.0
+    };
+    for names in [1_000u32, 100_000, 1_000_000] {
+        let listed = root.join(format!("d{names}"));
+        std::fs::create_dir(&listed).unwrap();
+        for n in 0..names {
+            std::fs::File::create(listed.join(format!("file-{n:07}"))).unwrap();
+        }
+        let channel = handle.channel_open_session().await.unwrap();
+        channel.request_subsystem(true, "sftp").await.unwrap();
+        let sftp = russh_sftp::client::SftpSession::new(channel.into_stream())
+            .await
+            .unwrap();
+        sftp.set_timeout(3600);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        std::fs::write(format!("/proc/{ingress}/clear_refs"), "5").unwrap();
+        let before = peak();
+        let started = std::time::Instant::now();
+        let count = sftp.read_dir(format!("/d{names}")).await.unwrap().count();
+        let took = started.elapsed();
+        assert_eq!(count, names as usize);
+        println!(
+            "BENCH reach sftp-listing names={names} took={took:?} peak-rise={:.0}MiB",
+            peak() - before
+        );
+        drop(sftp);
+        std::fs::remove_dir_all(&listed).unwrap();
+    }
+    drop(handle);
+    assert!(running.stop().await.success());
+}
