@@ -726,7 +726,8 @@ impl Local {
             | Change::Regions { machine, .. }
             | Change::Moved { machine, .. }
             | Change::Stayed { machine, .. }
-            | Change::Waiting { machine, .. } => machine,
+            | Change::Waiting { machine, .. }
+            | Change::Reached { machine, .. } => machine,
             _ => return None,
         };
         let state = self.state.lock().expect("the state is not poisoned");

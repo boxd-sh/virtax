@@ -167,6 +167,7 @@ virtax.cluster.Reported.Granted
 virtax.cluster.Reported.Here
 virtax.cluster.Reported.Local
 virtax.cluster.Reported.Moved
+virtax.cluster.Reported.Reached
 virtax.cluster.Reported.Resolved
 virtax.cluster.Reported.RoomGiven
 virtax.cluster.Reported.RoomWanted
