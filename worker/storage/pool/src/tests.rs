@@ -256,6 +256,41 @@ fn a_flush_goes_to_every_controller_that_took_writes_and_none_when_nothing_was_w
     assert_eq!(f.state.flushes.load(Ordering::SeqCst), flushes);
 }
 
+/// A flush answers only once every flush asked before it has been answered:
+/// a write made before it may be in one of those, and is safe only then.
+#[test]
+fn a_flush_answers_only_once_every_flush_asked_before_it_is_answered() {
+    let f = fake(Options::default(), 1);
+    let v = Arc::new(connect(&f, 1, Duration::from_secs(5)));
+    v.write(0, &pattern(1, 4096)).expect("writes");
+    f.state.hold_flushes.store(true, Ordering::SeqCst);
+    let first = {
+        let v = Arc::clone(&v);
+        thread::spawn(move || v.flush())
+    };
+    assert!(until(Duration::from_secs(5), || f
+        .state
+        .flushes
+        .load(Ordering::SeqCst)
+        == 1));
+    let (answered, answer) = mpsc::channel();
+    let second = {
+        let v = Arc::clone(&v);
+        thread::spawn(move || answered.send(v.flush()).expect("told"))
+    };
+    assert!(
+        answer.recv_timeout(Duration::from_millis(300)).is_err(),
+        "a flush answers while one asked before it is not answered"
+    );
+    f.state.hold_flushes.store(false, Ordering::SeqCst);
+    first.join().expect("the first").expect("flushes");
+    answer
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the second is answered")
+        .expect("flushes");
+    second.join().expect("the second");
+}
+
 #[test]
 fn a_flush_after_losing_a_controller_that_took_writes_says_so_once() {
     let f = fake(Options::default(), 1);
@@ -466,3 +501,64 @@ fn a_connection_that_comes_back_to_a_larger_volume_is_taken_again() {
 }
 
 mod ana;
+
+/// What a flat-out writer that flushes after each MiB gets, beside a second
+/// writer that flushes every 20 ms, each Flush taking `VIRTAX_FLUSH_MICROS`
+/// (1,000) to be answered: MB/s, and each writer's flush time.
+#[test]
+#[ignore = "a bench, run by hand"]
+fn flushes_beside_another_writer_bench() {
+    let micros: u64 = std::env::var("VIRTAX_FLUSH_MICROS")
+        .ok()
+        .and_then(|micros| micros.parse().ok())
+        .unwrap_or(1000);
+    let f = fake(
+        Options {
+            size: 256 << 20,
+            ..Options::default()
+        },
+        1,
+    );
+    f.state.flush_micros.store(micros, Ordering::SeqCst);
+    let v = Arc::new(connect(&f, 4, Duration::from_secs(5)));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let percentiles = |mut took: Vec<Duration>| {
+        took.sort();
+        let at = |p: usize| took[(took.len() * p / 100).min(took.len() - 1)];
+        (took.len(), at(50), at(99))
+    };
+    let other = {
+        let (v, stop) = (Arc::clone(&v), Arc::clone(&stop));
+        thread::spawn(move || {
+            let mut took = Vec::new();
+            let block = pattern(2, 64 << 10);
+            while !stop.load(Ordering::SeqCst) {
+                v.write(200 << 20, &block).expect("writes");
+                let asked = Instant::now();
+                v.flush().expect("flushes");
+                took.push(asked.elapsed());
+                thread::sleep(Duration::from_millis(20));
+            }
+            took
+        })
+    };
+    let block = pattern(1, 1 << 20);
+    let began = Instant::now();
+    let mut took = Vec::new();
+    let mut at = 0u64;
+    while began.elapsed() < Duration::from_secs(5) {
+        v.write(at, &block).expect("writes");
+        at = (at + (1 << 20)) % (128 << 20);
+        let asked = Instant::now();
+        v.flush().expect("flushes");
+        took.push(asked.elapsed());
+    }
+    let seconds = began.elapsed().as_secs_f64();
+    stop.store(true, Ordering::SeqCst);
+    let (writes, p50, p99) = percentiles(took);
+    let (others, o50, o99) = percentiles(other.join().expect("the other"));
+    eprintln!(
+        "BENCH flush {micros} us: writer {:.1} MB/s, flush p50 {p50:?} p99 {p99:?}; other writer's flush p50 {o50:?} p99 {o99:?} ({others} flushes)",
+        writes as f64 / seconds
+    );
+}

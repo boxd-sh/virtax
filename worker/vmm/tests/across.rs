@@ -175,7 +175,7 @@ async fn started(
         tokio::runtime::Handle::current(),
     );
     let seen = Arc::new(Mutex::new(String::new()));
-    let (out, mut written) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (out, mut written) = virtax_vmm::vm::serial::output();
     {
         let seen = seen.clone();
         tokio::spawn(async move {
@@ -255,7 +255,7 @@ async fn a_machine_is_carried_on_over_the_assets_it_was_saved_on_and_never_other
             println!("virtax-try across: began {began:?}");
             assert!(began.is_ok(), "{began:?}");
         }
-        vm.pause();
+        let _ = vm.pause();
         let mut state = vm.save().expect("the try goes on");
         let naming = Instant::now();
         let (name, file) = shown.seen(&cache).expect("the try goes on");
