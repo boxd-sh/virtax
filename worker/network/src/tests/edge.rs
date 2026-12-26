@@ -840,3 +840,83 @@ fn a_network_waits_a_moment_for_the_one_it_replaces_to_let_go() {
         });
     });
 }
+
+/// A connection held open through a public port while its machine's
+/// address leaves the routes and comes back (a hibernation and a wake) is
+/// taken up again by the caller's next segment, whatever it is: the edge
+/// keeps it again from a segment that is no opening, as it does from the
+/// first.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_connection_through_a_public_port_is_kept_again_from_any_segment_once_its_machine_is_back() {
+    const ACK: u8 = 0x10;
+    isolated("edge-back-again", |settings| {
+        let name = tap("vx-card-k");
+        system::make_tap(&name).expect("a card");
+        let card = system::queue(&name).expect("a queue of the card");
+        let index = system::index(name.as_str()).expect("the card");
+        Netlink::open()
+            .expect("a netlink socket")
+            .set(index, Change::Up)
+            .expect("the card up");
+        let settings = with_edge(settings, name.as_str().parse().expect("a device name"));
+        let mut network = Network::open(settings).expect("the network opens");
+        let machine = tap("vx-back-k");
+        network
+            .tap(&machine, crate::Scope::Cluster, MACHINE)
+            .expect("the tap");
+        let mut given: Routes = routes(&machine);
+        given.nets.truncate(1);
+        given.nets[0].owner = String::from("mch_held");
+        given.public = vec![public(
+            7778,
+            Transport::Tcp,
+            target(MACHINE, 80),
+            Some(vec![callers()]),
+        )];
+        network.apply(&given).expect("apply");
+        let _queue = system::queue(&machine).expect("a queue of the tap, as a vmm opens it");
+        let key = maps::FlowKey {
+            machine: MACHINE.octets(),
+            caller: CALLER.octets(),
+            machine_port: 80u16.to_be_bytes(),
+            caller_port: 40007u16.to_be_bytes(),
+            protocol: 6,
+            _pad: [0; 3],
+        };
+        let kept = |network: &mut Network| {
+            table::<maps::FlowKey, maps::Back>(edge(network), names::ENTERED)
+                .expect("the connections entered")
+                .get(&key, 0)
+                .is_ok()
+        };
+        let segment = |network: &mut Network| {
+            (0..15).any(|_| {
+                let frame = tcp_frame((CALLER, 40007), (PUBLIC, 7778), ACK);
+                std::io::Write::write_all(&mut &card, &frame).expect("the caller sends");
+                std::thread::sleep(Duration::from_millis(100));
+                kept(network)
+            })
+        };
+        assert!(
+            segment(&mut network),
+            "a segment that is no opening is kept"
+        );
+        let net = given.nets.remove(0);
+        network
+            .apply(&given)
+            .expect("the address leaves the routes");
+        let left: Vec<Ipv4Addr> =
+            std::mem::take(&mut network.to_forget().lock().expect("the marks").pending)
+                .into_iter()
+                .collect();
+        network.forget_connections_of(&left).expect("forgotten");
+        assert!(!kept(&mut network), "forgotten while the machine is away");
+        given.nets.push(net);
+        network.apply(&given).expect("the address is back");
+        assert!(
+            segment(&mut network),
+            "the caller's next segment is kept again"
+        );
+    });
+}
