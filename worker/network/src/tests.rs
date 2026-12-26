@@ -4522,21 +4522,57 @@ fn kept_for_boot() -> std::path::PathBuf {
     ))
 }
 
-/// A network namespace of its own name, which other threads may enter;
-/// deleted when dropped.
+/// A network namespace of a name of its own, which other threads may enter;
+/// deleted when dropped, at a test's end and at its panic alike. Each is
+/// named for this test binary and numbered, so that tests running at once
+/// never share one.
 struct Named(String);
 
 impl Named {
     fn new(name: &str) -> Self {
-        let named = Self(format!("{name}-{}", std::process::id()));
+        static MADE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let made = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let named = Self(format!("{name}-{}-{made}", std::process::id()));
         let _ = std::process::Command::new("ip")
             .args(["netns", "del", &named.0])
+            .stderr(std::process::Stdio::null())
             .status();
         sh(&format!(
             "ip netns add {0}\nip -n {0} link set lo up",
             named.0
         ));
         named
+    }
+
+    /// Whether no named namespace can be made here, said as the test's
+    /// skip: `ip netns add` needs CAP_SYS_ADMIN and a /run/netns it may
+    /// mount, which a container without them refuses.
+    fn cannot_be_made() -> bool {
+        let cannot = !Self::can_be_made();
+        if cannot {
+            eprintln!(
+                "skipped: no named network namespace can be made here (ip netns add needs CAP_SYS_ADMIN and a /run/netns it may mount)"
+            );
+        }
+        cannot
+    }
+
+    /// Whether named namespaces can be made here at all; asked once.
+    fn can_be_made() -> bool {
+        static CAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *CAN.get_or_init(|| {
+            let name = format!("vx-netns-probe-{}", std::process::id());
+            let made = std::process::Command::new("ip")
+                .args(["netns", "add", &name])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success());
+            let _ = std::process::Command::new("ip")
+                .args(["netns", "del", &name])
+                .stderr(std::process::Stdio::null())
+                .status();
+            made
+        })
     }
 
     /// Runs `inside` on a thread of its own in this namespace.
@@ -4861,8 +4897,12 @@ ip -n {m} route replace default via 10.64.0.1",
             after
         });
         std::thread::sleep(Duration::from_secs(2));
+        // The boot cuts the host's cables first: a namespace deleted is torn
+        // down later, its tables and connections before its devices, and
+        // for that while the old host would hold its address with no table
+        // and answer the outside with a reset that no boot gives.
         sh(&format!(
-            "ip netns del {0}\nip netns add {0}\nip -n {0} link set lo up",
+            "ip -n {0} link del card\nip -n {0} link del mach\nip netns del {0}\nip netns add {0}\nip -n {0} link set lo up",
             host.0
         ));
         std::thread::sleep(Duration::from_secs(3));
@@ -4881,6 +4921,9 @@ ip -n {m} route replace default via 10.64.0.1",
 #[test]
 #[ignore = "needs CAP_NET_ADMIN: ./check runs it with sudo"]
 fn a_machine_s_connection_through_a_host_that_boots_is_reset_without_the_table_kept_for_the_boot() {
+    if Named::cannot_be_made() {
+        return;
+    }
     let (reset, _) = through_a_boot(false);
     assert!(reset, "the host answers the outside's repeat with a reset");
 }
@@ -4888,6 +4931,9 @@ fn a_machine_s_connection_through_a_host_that_boots_is_reset_without_the_table_k
 #[test]
 #[ignore = "needs CAP_NET_ADMIN: ./check runs it with sudo"]
 fn a_machine_s_connection_through_a_host_that_boots_goes_on_with_the_table_kept_for_the_boot() {
+    if Named::cannot_be_made() {
+        return;
+    }
     let (reset, taken) = through_a_boot(true);
     assert!(!reset, "nothing of the outside's is answered with a reset");
     assert!(
