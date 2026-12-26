@@ -1049,7 +1049,8 @@ mod bench;
 
 /// The console is asked for by its own name only, checked as a machine's
 /// host is: another name is answered 421, one that is not a name 400, and
-/// what reaches the console is the connection's own name.
+/// the console is sent the name as checked, its port kept in Host and
+/// X-Forwarded-Host alike, as its same-origin check compares Origin with them.
 #[tokio::test]
 async fn the_console_is_asked_for_by_its_own_name_only() {
     let at = address(93);
@@ -1069,11 +1070,12 @@ async fn the_console_is_asked_for_by_its_own_name_only() {
     let (status, _) = get(&mut send, "user@console.example.test", "/").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let mut send = http(tls(at, "console.example.test", &[]).await.unwrap()).await;
-    let (status, body) = get(&mut send, "console.example.test:443", "/").await;
+    let (status, body) = get(&mut send, "console.example.test:8443", "/").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let lines: Vec<&str> = body.lines().collect();
+    assert!(lines.contains(&"host: console.example.test:8443"), "{body}");
     assert!(
-        lines.contains(&"x-forwarded-host: console.example.test"),
+        lines.contains(&"x-forwarded-host: console.example.test:8443"),
         "{body}"
     );
     ingress.stop().await;

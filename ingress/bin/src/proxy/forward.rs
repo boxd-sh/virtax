@@ -188,13 +188,13 @@ impl Forwarding {
                 let own = HeaderValue::from_str(self.name.as_str()).ok();
                 (own.clone(), own)
             }
-            Sent::Console(asking) => (
-                asking
+            Sent::Console(asking) => {
+                let host = asking
                     .as_ref()
                     .and_then(|asking| HeaderValue::from_str(&asking.sent()).ok())
-                    .or_else(|| HeaderValue::from_str(self.name.as_str()).ok()),
-                HeaderValue::from_str(self.name.as_str()).ok(),
-            ),
+                    .or_else(|| HeaderValue::from_str(self.name.as_str()).ok());
+                (host.clone(), host)
+            }
         };
         strip(&mut parts.headers, upgrading);
         if let Some(host) = host {
@@ -251,8 +251,8 @@ impl Forwarding {
 }
 
 /// What a request's Host is made of: the name it asked for as it was
-/// checked, or the connection's own; the console is told the connection's
-/// own name as the one forwarded.
+/// checked, with the port it was given, or the connection's own; the console
+/// is forwarded the same, so a page's origin at another port is its own.
 enum Sent {
     Machine(Option<Asking>),
     Console(Option<Asking>),
