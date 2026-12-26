@@ -1596,8 +1596,19 @@ impl vmm_server::Vmm for Orders {
                 }
             }
         });
-        let stream = BroadcastStream::new(self.console.subscribe())
-            .filter_map(|written| written.ok().map(|bytes| Ok(proto::Characters { bytes })));
+        let mut missed = crate::vm::serial::Missed::of(&self.shared.out);
+        let stream =
+            BroadcastStream::new(self.console.subscribe()).filter_map(
+                move |written| match written {
+                    Ok(bytes) => Some(Ok(proto::Characters { bytes })),
+                    Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(
+                        pieces,
+                    )) => {
+                        missed.skipped(pieces);
+                        None
+                    }
+                },
+            );
         Ok(Response::new(until_stopped(
             stream,
             &self.stopping,
