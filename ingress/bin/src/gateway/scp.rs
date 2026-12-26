@@ -274,13 +274,26 @@ fn shown(path: &[u8]) -> String {
         .collect()
 }
 
+/// Where a name to be sent comes from: the last part of a path the client
+/// named, as given (`.`, `..` or `/` among them), or init's listing of a
+/// directory.
+#[derive(Clone, Copy)]
+enum Named {
+    Asked,
+    Child,
+}
+
 /// Why a name cannot be sent as the name of one record, as a client takes
 /// it: none when it can. One with a newline is skipped as OpenSSH's own scp
-/// skips it; an empty one, `.`, `..`, or one with a slash or a zero byte is
-/// no name of one file a directory can hold, and is skipped too.
-fn unsendable(name: &[u8]) -> Option<&'static str> {
+/// skips it, and for a path the client named that is all. A directory's
+/// child that is empty, `.`, `..`, or has a slash or a zero byte is no name
+/// of one file a directory can hold, and is skipped too.
+fn unsendable(name: &[u8], named: Named) -> Option<&'static str> {
     if name.contains(&b'\n') {
         return Some("skipping, filename contains a newline");
+    }
+    if let Named::Asked = named {
+        return None;
     }
     let whole = !name.is_empty()
         && name != b"."
@@ -580,7 +593,7 @@ where
             Err(failed) => return self.complain(&path, &failed.to_string()).await,
         };
         match (entry.target, recursive) {
-            (Some(EntryType::File), _) => self.send_file(&path, &entry, times).await,
+            (Some(EntryType::File), _) => self.send_file(&path, &entry, Named::Asked, times).await,
             (Some(EntryType::Directory), Recursive::Yes) => {
                 self.send_directory(path, &entry, times).await
             }
@@ -615,7 +628,10 @@ where
         times: Times,
     ) -> Result<(), Broken> {
         let mut levels = Vec::new();
-        levels.extend(self.opened_directory(path, entry, times).await?);
+        levels.extend(
+            self.opened_directory(path, entry, Named::Asked, times)
+                .await?,
+        );
         loop {
             let depth = levels.len();
             let Some(level) = levels.last_mut() else {
@@ -630,13 +646,18 @@ where
                     }
                 };
                 match entry.target {
-                    Some(EntryType::File) => self.send_file(&child, &entry, times).await?,
+                    Some(EntryType::File) => {
+                        self.send_file(&child, &entry, Named::Child, times).await?;
+                    }
                     Some(EntryType::Directory) if depth > MOST_DEPTH => {
                         self.complain(&child, "too many levels of directories")
                             .await?;
                     }
                     Some(EntryType::Directory) => {
-                        levels.extend(self.opened_directory(child, &entry, times).await?);
+                        levels.extend(
+                            self.opened_directory(child, &entry, Named::Child, times)
+                                .await?,
+                        );
                     }
                     Some(EntryType::Symlink | EntryType::Other) | None => {
                         self.complain(&child, "not a regular file").await?;
@@ -669,9 +690,10 @@ where
         &mut self,
         path: FilePath,
         entry: &Entry,
+        named: Named,
         times: Times,
     ) -> Result<Option<Level>, Broken> {
-        if let Some(why) = unsendable(&entry.name) {
+        if let Some(why) = unsendable(&entry.name, named) {
             self.complain(&path, why).await?;
             return Ok(None);
         }
@@ -706,9 +728,10 @@ where
         &mut self,
         path: &FilePath,
         named: &Entry,
+        from: Named,
         times: Times,
     ) -> Result<(), Broken> {
-        if let Some(why) = unsendable(&named.name) {
+        if let Some(why) = unsendable(&named.name, from) {
             return self.complain(path, why).await;
         }
         let mut streamed = match self.init.stream(path.clone()).await {
@@ -967,6 +990,43 @@ mod tests {
             ]
         );
         assert_eq!(serving.await.unwrap(), 1);
+    }
+
+    /// A path the client names is sent by its last part as given, as
+    /// OpenSSH's own source sends it: `scp -r host:. backup/` sends the
+    /// home as `D… .` and all in it.
+    #[tokio::test]
+    async fn the_home_named_as_dot_is_sent_whole() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(root.path().join("kept"), b"y").unwrap();
+        let init = init(root.path());
+        let (client, server) = tokio::io::duplex(1 << 16);
+        let (server_reads, server_writes) = tokio::io::split(server);
+        let scp = parse("scp -r -f .").unwrap();
+        let serving =
+            tokio::spawn(async move { serve(&init, scp, server_reads, server_writes).await });
+        let (mut reads, mut writes) = tokio::io::split(client);
+        writes.write_all(&[0]).await.unwrap();
+        let mut reads = BufReader::new(&mut reads);
+        let mut lines = Vec::new();
+        loop {
+            let mut line = Vec::new();
+            if reads.read_until(b'\n', &mut line).await.unwrap() == 0 {
+                break;
+            }
+            writes.write_all(&[0]).await.unwrap();
+            if line.first() == Some(&b'C') {
+                let mut contents = [0u8; 2];
+                reads.read_exact(&mut contents).await.unwrap();
+                assert_eq!(&contents, b"y\0");
+                writes.write_all(&[0]).await.unwrap();
+            }
+            lines.push(String::from_utf8_lossy(&line).into_owned());
+        }
+        assert_eq!(lines, ["D0755 0 .\n", "C0644 1 kept\n", "E\n"]);
+        assert_eq!(serving.await.unwrap(), 0);
     }
 
     /// A file sent from the machine is one file from its opening to its end:
