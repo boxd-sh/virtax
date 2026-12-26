@@ -277,6 +277,18 @@ impl Command {
     }
 }
 
+/// A command not yet held by its call: should the call end before it is (its caller gone while the command starts),
+/// its name is let go.
+struct Unheld(Option<Arc<Command>>);
+
+impl Drop for Unheld {
+    fn drop(&mut self) {
+        if let Some(command) = self.0.take() {
+            command.forget();
+        }
+    }
+}
+
 fn exec_name_taken(exec: String) -> Status {
     virtax_guest_program::failure(
         Code::FailedPrecondition,
@@ -449,6 +461,7 @@ pub async fn exec(
         }
         kept.insert(name.clone(), Arc::clone(&command));
     }
+    let mut unheld = Unheld(Some(Arc::clone(&command)));
     let plan = match machine::plan(&first.command, &variables, &cwd, user, stdio) {
         Ok(plan) => plan,
         Err(error) => {
@@ -459,7 +472,7 @@ pub async fn exec(
     let timeout = first
         .timeout
         .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok());
-    let deadline = timeout.map(|timeout| tokio::time::Instant::now() + timeout);
+    let deadline = timeout.and_then(|timeout| tokio::time::Instant::now().checked_add(timeout));
     let world = machine.world();
     let starting = tokio::task::spawn_blocking(move || {
         let starting = spawn::join(&plan, world.as_ref().map(AsFd::as_fd));
@@ -470,8 +483,9 @@ pub async fn exec(
     .map_err(|error| Status::internal(error.to_string()));
     let (send, receive) = mpsc::channel(64);
     let joined = match starting {
-        Ok(Ok(starting)) => {
+        Ok(Ok(mut starting)) => {
             let pid = starting.pid;
+            let pidfd = starting.pidfd.take();
             let started = match deadline {
                 Some(deadline) => tokio::time::timeout_at(deadline, starting.started()).await,
                 None => Ok(starting.started().await),
@@ -479,11 +493,25 @@ pub async fn exec(
             match started {
                 Ok(started) => Ok(started),
                 Err(_) => {
+                    let killed = pidfd.as_ref().is_some_and(|pidfd| {
+                        // SAFETY: pidfd_send_signal takes the pidfd this call owns and plain numbers.
+                        let sent = unsafe {
+                            libc::syscall(
+                                libc::SYS_pidfd_send_signal,
+                                pidfd.as_raw_fd(),
+                                libc::SIGKILL,
+                                std::ptr::null::<libc::siginfo_t>(),
+                                0,
+                            )
+                        };
+                        sent == 0
+                    });
                     tracing::info!(
                         pid,
+                        pidfd = pidfd.as_ref().map(AsRawFd::as_raw_fd),
+                        killed,
                         "a command did not start before its timeout; it is killed"
                     );
-                    signal(pid, Signal::Kill);
                     command.forget();
                     let _ = send.send(Ok(ending(Ending::Signal(libc::SIGKILL)))).await;
                     return Ok(Box::pin(ReceiverStream::new(receive)));
@@ -497,6 +525,7 @@ pub async fn exec(
         deadline.map(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()));
     match joined {
         Ok(Ok(joined)) => {
+            unheld.0 = None;
             command.hold(
                 &mut command.held(),
                 send,
