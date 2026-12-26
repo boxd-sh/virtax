@@ -586,7 +586,9 @@ impl Drain {
     /// leaves meanwhile.
     pub async fn wait(self) -> Result<Member, Error> {
         let mut followed = FollowedAgain::default();
-        let mut events = self.follow(followed.after(None)).await?;
+        // None while the events could not be followed again: the worker is read meanwhile, and they are tried again
+        // at each turn, as a machine's wait does.
+        let mut events = Some(self.follow(followed.after(None)).await?);
         let answer = self.ask().await?;
         match &answer {
             Member::Worker(worker) if worker.membership == Membership::Drained => {
@@ -598,7 +600,11 @@ impl Drain {
         let mut seen_draining = false;
         loop {
             loop {
-                let Ok(next) = tokio::time::timeout(READ_EVERY, events.next()).await else {
+                let Some(stream) = &mut events else {
+                    events = self.again(&mut followed).await;
+                    break;
+                };
+                let Ok(next) = tokio::time::timeout(READ_EVERY, stream.next()).await else {
                     break;
                 };
                 match next {
@@ -614,7 +620,7 @@ impl Drain {
                         }
                     }
                     Some(Err(_)) | None => {
-                        events = self.follow(followed.after(None)).await?;
+                        events = self.again(&mut followed).await;
                         break;
                     }
                 }
@@ -637,6 +643,19 @@ impl Drain {
                 },
             }
         }
+    }
+
+    /// The node's events followed again a moment after they ended or broke, from the position before the last one
+    /// seen; none when that fails, and the wait goes on by reading.
+    async fn again(&self, followed: &mut FollowedAgain) -> Option<tonic::Streaming<api::Event>> {
+        tokio::time::sleep(crate::wait::FOLLOWED_AGAIN).await;
+        tokio::time::timeout(
+            crate::wait::STARTED_WITHIN,
+            self.follow(followed.after(None)),
+        )
+        .await
+        .ok()?
+        .ok()
     }
 
     async fn follow(&self, after: Option<u64>) -> Result<tonic::Streaming<api::Event>, Error> {

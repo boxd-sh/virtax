@@ -1,6 +1,7 @@
 use serde_json::json;
 use virtax::{Client, Doing, Machine, NodeName, Phase};
 use virtax_client::api::cluster::{self as cluster_api, event::What, machine_called_off};
+use virtax_client::api::followed_again::FollowedAgain;
 
 use crate::failure::{Class, Failure};
 use crate::json::Json;
@@ -26,8 +27,10 @@ pub struct Following {
     client: Client,
     cluster: Cluster,
     machine: String,
-    events: Box<tonic::Streaming<cluster_api::Event>>,
-    last: Option<u64>,
+    /// None while the events could not be followed again: the machine is read meanwhile, and they are tried again at
+    /// each next.
+    events: Option<Box<tonic::Streaming<cluster_api::Event>>>,
+    followed: FollowedAgain,
 }
 
 /// How long the operation waits for its stream of events to have started; it is asked for only once the stream has.
@@ -45,10 +48,10 @@ pub async fn follow(client: &Client, machine: &str) -> Result<Following, Failure
     let cluster = client.services().cluster.clone();
     Ok(Following {
         client: client.clone(),
-        events: start(&cluster, Some(machine)).await?,
+        events: Some(start(&cluster, Some(machine)).await?),
         cluster,
         machine: machine.to_owned(),
-        last: None,
+        followed: FollowedAgain::default(),
     })
 }
 
@@ -57,10 +60,10 @@ pub async fn follow_all(client: &Client) -> Result<Following, Failure> {
     let cluster = client.services().cluster.clone();
     Ok(Following {
         client: client.clone(),
-        events: start(&cluster, None).await?,
+        events: Some(start(&cluster, None).await?),
         cluster,
         machine: String::new(),
-        last: None,
+        followed: FollowedAgain::default(),
     })
 }
 
@@ -83,18 +86,27 @@ async fn start(
     }
 }
 
+/// How long the events wait before they are followed again after they ended or broke, as in the SDKs.
+const FOLLOWED_AGAIN: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// The events followed again a moment after they ended or broke, from `after`; none when that fails, and the wait
+/// goes on by reading, as the SDKs' waits do.
 async fn open(
     cluster: &mut Cluster,
     machine: Option<&str>,
     after: Option<u64>,
-) -> Result<tonic::Streaming<cluster_api::Event>, Failure> {
+) -> Option<Box<tonic::Streaming<cluster_api::Event>>> {
+    tokio::time::sleep(FOLLOWED_AGAIN).await;
     let request = cluster_api::EventsRequest {
         after,
         follow: Some(true),
         machine: machine.map(str::to_owned),
         node: None,
     };
-    Ok(cluster.events(request).await?.into_inner())
+    match tokio::time::timeout(STARTED_WITHIN, cluster.events(request)).await {
+        Ok(Ok(opened)) => Some(Box::new(opened.into_inner())),
+        Ok(Err(_)) | Err(_) => None,
+    }
 }
 
 /// A machine once it is where it was asked to be.
@@ -272,7 +284,7 @@ impl Following {
 
     /// Waits until the machine is there, saying what is being done and, whenever it changes, what the machine waits
     /// for. The machine is read once at the start and again whenever an event about it arrives; a lost stream is
-    /// followed again from the last event seen.
+    /// followed again from the position before the last one seen, and while they cannot be, read every READ_EVERY.
     ///
     /// A move is over only by a read that shows it landed: the machine on the worker it was going to and no longer
     /// arriving there, or arriving elsewhere from there. The event that it moved there is
@@ -313,10 +325,9 @@ impl Following {
                     out.status(Status::Doing, &format!("Waiting for: {waiting}"));
                 }
             }
-            let next = match tokio::time::timeout(READ_EVERY, self.next()).await {
-                Ok(next) => next?,
-                Err(_) => Next::About,
-            };
+            let next = tokio::time::timeout(READ_EVERY, self.next())
+                .await
+                .unwrap_or(Next::About);
             match (next, &until) {
                 (Next::Moved(moved), Until::Moved { to: Some(to), .. }) if moved == to.as_str() => {
                     seen.switched = true;
@@ -331,25 +342,32 @@ impl Following {
 
     /// Waits for the next event about the machine: that it moved, and where to; that what was asked of it was called
     /// off; or anything else about it.
-    async fn next(&mut self) -> Result<Next, Failure> {
-        let events = &mut self.events;
+    async fn next(&mut self) -> Next {
         loop {
-            let event = match events.message().await {
+            let message = match &mut self.events {
+                Some(events) => events.message().await,
+                None => Ok(None),
+            };
+            let event = match message {
                 Ok(Some(event)) => event,
                 Ok(None) | Err(_) => {
-                    *self.events = open(&mut self.cluster, Some(&self.machine), self.last).await?;
-                    return Ok(Next::About);
+                    self.events = None;
+                    let after = self.followed.after(None);
+                    self.events = open(&mut self.cluster, Some(&self.machine), after).await;
+                    return Next::About;
                 }
             };
-            self.last = Some(event.at);
+            if !self.followed.fresh(&event) {
+                continue;
+            }
             match &event.what {
                 Some(What::MachineCalledOff(off)) if off.machine == self.machine => {
-                    return Ok(Next::CalledOff(called_off(&self.machine, off)));
+                    return Next::CalledOff(called_off(&self.machine, off));
                 }
                 Some(What::MachineMoved(moved)) if moved.machine == self.machine => {
-                    return Ok(Next::Moved(moved.to.clone()));
+                    return Next::Moved(moved.to.clone());
                 }
-                Some(what) if about(what, &self.machine) => return Ok(Next::About),
+                Some(what) if about(what, &self.machine) => return Next::About,
                 _ => {}
             }
         }

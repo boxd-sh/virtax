@@ -651,3 +651,50 @@ async fn a_drain_waited_on_ends_with_the_worker_serving_when_someone_has_meanwhi
     };
     assert_eq!(worker.membership, Membership::Serving);
 }
+
+/// A drain's wait whose events break and cannot be followed again goes on by
+/// reading the worker, as a machine's wait does.
+#[tokio::test]
+async fn a_drain_wait_goes_on_by_reads_when_its_events_cannot_be_followed_again() {
+    let (fake, client) = Fake::start().await;
+    let draining = api::NodeAnswer {
+        node: Some(api::node_answer::Node::Member(a_worker(
+            cluster::Membership::Draining,
+        ))),
+    };
+    fake.answer("Cluster.Drain", &a_worker(cluster::Membership::Draining));
+    fake.answer("Cluster.Node", &draining);
+    let waiting = tokio::spawn({
+        let client = client.clone();
+        async move { client.node("worker-1").drain().wait().await }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    fake.fail_always("Cluster.Events", || {
+        tonic::Status::unavailable("no control node")
+    });
+    *fake::lock(&fake.state.cut) = Some((fake.state.next_at(), 1));
+    fake.state
+        .emit(api::event::What::NodeHealth(api::NodeHealth {
+            node: "worker-1".into(),
+            to: api::node_health::To::Dead.into(),
+        }));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!waiting.is_finished(), "the wait goes on");
+    fake.answer(
+        "Cluster.Node",
+        &api::NodeAnswer {
+            node: Some(api::node_answer::Node::Member(a_worker(
+                cluster::Membership::Drained,
+            ))),
+        },
+    );
+    let drained = tokio::time::timeout(Duration::from_secs(10), waiting)
+        .await
+        .expect("read on")
+        .unwrap()
+        .unwrap();
+    let Member::Worker(worker) = drained else {
+        panic!("a worker")
+    };
+    assert_eq!(worker.membership, Membership::Drained);
+}
