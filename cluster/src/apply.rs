@@ -3304,6 +3304,25 @@ fn create_machine(state: &mut State, change: proto::CreateMachine) -> Applied {
         }
     }
     not_held_for_another(state, &start.disk)?;
+    if crate::rules::eleventh(state)
+        && let Some(point) = &start.from
+    {
+        let blocks = change
+            .devices
+            .iter()
+            .filter_map(|device| match &device.kind {
+                Some(proto::new_device::Kind::Block(block)) => {
+                    Some((block.name.as_str(), block.disk.as_str()))
+                }
+                _ => None,
+            });
+        if let Some(refusal) = point_disks_refused(state, &point.id, &start.disk, blocks) {
+            return Err(refusal);
+        }
+        if let Some(refusal) = point_secrets_refused(state, &point.id) {
+            return Err(refusal);
+        }
+    }
     for device in &change.devices {
         if let Some(proto::new_device::Kind::Block(block)) = &device.kind {
             not_held_for_another(state, &block.disk)?;
@@ -3600,6 +3619,15 @@ fn start(state: &mut State, change: proto::StartMachine) -> Applied {
     if let Some(doubted) = in_doubt(state, disks_of(machine).iter().map(String::as_str)) {
         return Err(doubted.into());
     }
+    if crate::rules::eleventh(state)
+        && let Some(environment) = machine
+            .inside
+            .as_ref()
+            .and_then(|inside| inside.environment.as_ref())
+    {
+        environment_refers(state, environment)?;
+    }
+    let machine = machine_at(state, &change.machine)?;
     let need = place::Need::of_machine(state, machine);
     let placing = match (&machine.on, change.on.is_empty()) {
         (Some(on), true) => place::Placing::On(on.clone()),
@@ -4693,6 +4721,12 @@ fn set_secret(state: &mut State, change: proto::SetSecret) -> Applied {
 
 fn set_all_secrets(state: &mut State, change: proto::SetAllSecrets) -> Applied {
     let kept = names(&change.sealed);
+    if crate::rules::eleventh(state)
+        && let Some(refusal) =
+            secrets_dropped_refused(state, &change.store, kept.iter().map(String::as_str))
+    {
+        return Err(refusal);
+    }
     let before = store_of(store_at(state, &change.store)?);
     if let Some(name) = before
         .secrets
@@ -4745,6 +4779,11 @@ fn remove_secret(state: &mut State, change: proto::RemoveSecret) -> Applied {
         }
         .into());
     }
+    if crate::rules::eleventh(state)
+        && let Some(refusal) = secret_removal_refused(state, &secret)
+    {
+        return Err(refusal);
+    }
     store_at(state, &secret.store)?;
     change_store(state, &secret.store, |kept| {
         kept.sealed.remove(&secret.name);
@@ -4762,6 +4801,11 @@ fn remove_store(state: &mut State, change: proto::RemoveStore) -> Applied {
             store: change.store,
         }
         .into());
+    }
+    if crate::rules::eleventh(state)
+        && let Some(refusal) = store_removal_refused(state, &change.store)
+    {
+        return Err(refusal);
     }
     state.delete::<Stores>(&change.store);
     Ok(removed(change.store))
