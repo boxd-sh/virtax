@@ -356,6 +356,7 @@ impl Network {
         let held = hold_the_pins(&settings.pins)?;
         let mut netlink = Netlink::open()?;
         system::look_at_the_host();
+        crate::forward::look_at_the_forward_path(settings.addresses);
         let tunnel = device(
             &mut netlink,
             TUNNEL,

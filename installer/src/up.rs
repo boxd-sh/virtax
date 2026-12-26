@@ -3305,6 +3305,9 @@ fn print_dry_run(spec: &ClusterSpec, state: &ClusterState, rendered: &RenderedCl
     for line in crate::firewall::dry_run(spec) {
         println!("{line}");
     }
+    if let Some(line) = crate::firewall::dry_run_forward_path(spec) {
+        println!("{line}");
+    }
     if !(rendered.workers.is_empty() && rendered.ingress.is_empty()) {
         println!(
             "  forwarding: turned on where it is off on each worker's and ingress node's host (net.ipv4.ip_forward = 1, kept by /etc/sysctl.d/60-virtax-forward.conf); a host that forwards already is left as it is"

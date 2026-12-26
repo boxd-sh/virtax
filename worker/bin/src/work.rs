@@ -1925,10 +1925,13 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         // gateway's is given it again, and each put right or failing says so
         // itself: which devices is taken under the lock, the host is asked
         // with none held.
-        let wanted = network
-            .lock()
-            .expect("the network is not poisoned")
-            .hardware_wanted();
+        let (wanted, machines) = {
+            let network = network.lock().expect("the network is not poisoned");
+            (network.hardware_wanted(), network.settings().addresses)
+        };
+        // Whether the host's own rules drop what machines send out, read
+        // with no lock held, and said once and again only after a change.
+        virtax_network::look_at_the_forward_path(machines);
         virtax_network::keep_the_hardware(&wanted);
         let drifted = {
             let mut network = network.lock().expect("the network is not poisoned");

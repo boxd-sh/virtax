@@ -5062,3 +5062,45 @@ fn an_ingress_node_s_host_answers_no_caller_s_segment_for_a_public_port_its_prog
         assert!(answered((PUBLIC, 443), ACK));
     });
 }
+
+/// The host's own rules as `nft` and iptables read them, in a host
+/// namespace: a forward policy of drop is found, whichever iptables set it,
+/// and one that accepts, or rules that let the machines' block through,
+/// are not.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN: ./check runs it with sudo"]
+fn a_host_whose_forward_path_drops_what_machines_send_out_is_found_by_its_rules() {
+    if Named::cannot_be_made() {
+        return;
+    }
+    let machines: crate::Block = "10.64.0.0/10".parse().expect("a block");
+    for (what, rules, drops) in [
+        ("accepting", "", None),
+        (
+            "iptables-nft",
+            "iptables-nft -P FORWARD DROP",
+            Some("table ip filter, chain FORWARD"),
+        ),
+        (
+            "iptables-legacy",
+            "iptables-legacy -P FORWARD DROP",
+            Some("iptables-legacy, chain FORWARD"),
+        ),
+        (
+            "let through",
+            "iptables-nft -P FORWARD DROP\niptables-nft -I FORWARD 1 -s 10.64.0.0/10 -j ACCEPT\niptables-nft -I FORWARD 1 -d 10.64.0.0/10 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
+            None,
+        ),
+    ] {
+        let host = Named::new("vx-fwd");
+        for rule in rules.lines() {
+            sh(&format!("ip netns exec {} {rule}", host.0));
+        }
+        let found = host.within(|| crate::forward_path(machines));
+        assert_eq!(
+            found.as_ref().map(|dropping| dropping.chain.as_str()),
+            drops,
+            "{what}: {found:?}"
+        );
+    }
+}

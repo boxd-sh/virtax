@@ -2,6 +2,7 @@ mod boundary;
 mod edge;
 mod entries;
 mod error;
+mod forward;
 mod here;
 mod model;
 mod naming;
@@ -18,6 +19,7 @@ mod tests;
 pub use edge::edge_programs;
 pub use entries::{egress_entries, lets_reach};
 pub use error::Error;
+pub use forward::{Dropping, forward_path, look_at_the_forward_path};
 pub use model::{
     Action, Block, CardName, ConnectedRoute, Connections, Edge, Egress, Endpoint, Flow, HostKind,
     HostRoute, NetRoute, NetworkId, Outside, OutsideFlow, Place, Ports, Position, Protocol,

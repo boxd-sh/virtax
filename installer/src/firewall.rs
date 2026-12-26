@@ -294,6 +294,18 @@ pub(crate) async fn look(spec: &ClusterSpec, hosts: &BTreeMap<String, String>) {
     }
 }
 
+/// What the dry run says of a worker's host's forward path, when the file has a worker: a host that forwards is left
+/// as it is, and one whose iptables FORWARD policy drops (as Docker and ufw leave it) forwards nothing of the
+/// machines' until a rule lets it, which the run warns of and the worker says in its log.
+pub(crate) fn dry_run_forward_path(spec: &ClusterSpec) -> Option<String> {
+    let machines = machines(spec);
+    (!spec.worker.is_empty()).then(|| {
+        format!(
+            "  forward path: not looked at in a dry run; a worker's host whose iptables FORWARD policy is DROP (as Docker or ufw leaves it) forwards nothing machines send out until a rule lets it, which the run warns of and the worker says in its log; the lines, in DOCKER-USER where Docker is (else FORWARD): iptables -I DOCKER-USER -s {machines} -j ACCEPT; iptables -I DOCKER-USER -d {machines} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT"
+        )
+    })
+}
+
 /// What the dry run says of each host's firewall: it is not looked at, and the lines each firewall would need. A file
 /// whose nodes all have one ssh target may be a single node, whose firewall's lines come from its own network: none
 /// of these is said for it, only that its run says them.
