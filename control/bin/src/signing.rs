@@ -81,9 +81,27 @@ fn not_admitted(email: &str) -> Status {
     )
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Signing {
     http: reqwest::Client,
+}
+
+/// How long a connection to the sign-in provider may take to open, and how
+/// long one of its answers may take whole: past either it is answered as a
+/// provider that does not answer, as one that cannot be reached is.
+const PROVIDER_CONNECTS: Duration = Duration::from_secs(10);
+const PROVIDER_ANSWERS: Duration = Duration::from_secs(30);
+
+impl Default for Signing {
+    fn default() -> Self {
+        Self {
+            http: reqwest::Client::builder()
+                .connect_timeout(PROVIDER_CONNECTS)
+                .timeout(PROVIDER_ANSWERS)
+                .build()
+                .unwrap_or_default(),
+        }
+    }
 }
 
 fn refused(why: impl std::fmt::Display) -> Status {
@@ -177,7 +195,10 @@ impl Signing {
             .map_err(refused)?
             .json()
             .await
-            .map_err(refused)?;
+            .map_err(|error| match error.is_timeout() {
+                true => unreachable(error),
+                false => refused(error),
+            })?;
         let payload = tokens
             .id_token
             .split('.')

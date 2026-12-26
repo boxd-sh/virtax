@@ -41,6 +41,9 @@ mark_restart() {
     virtax-speaker.service)
         restart_speaker=1
         ;;
+    virtax-unanswered.service)
+        # Loaded as the host boots; the worker keeps the same table from its own start.
+        ;;
     *)
         echo "unknown service for --restart: $1" >&2
         exit 2
@@ -839,6 +842,11 @@ install_server_bundle() {
         install_binary "$unpack/bin/virtax-vmm" virtax-vmm
         install_unit "$unpack/systemd/virtax-storage.service" virtax-storage.service
         install_unit "$unpack/systemd/virtax-worker.service" virtax-worker.service
+        # A release before the unit has none: its worker writes no table for the boot either.
+        if [ -f "$unpack/systemd/virtax-unanswered.service" ]; then
+            install_unit "$unpack/systemd/virtax-unanswered.service" virtax-unanswered.service
+            note_installed "$lines" "$unpack/systemd/virtax-unanswered.service" /etc/systemd/system/virtax-unanswered.service
+        fi
         swap_armed=0
         note_installed "$lines" "$unpack/bin/virtax-worker" /usr/local/bin/virtax-worker
         note_installed "$lines" "$unpack/bin/virtax-vmm" /usr/local/bin/virtax-vmm
@@ -848,6 +856,11 @@ install_server_bundle() {
     ingress)
         install_binary "$unpack/bin/virtax-ingress" virtax-ingress
         install_unit "$unpack/systemd/virtax-ingress.service" virtax-ingress.service
+        # A release before the unit has none: its ingress node writes no table for the boot either.
+        if [ -f "$unpack/systemd/virtax-unanswered.service" ]; then
+            install_unit "$unpack/systemd/virtax-unanswered.service" virtax-unanswered.service
+            note_installed "$lines" "$unpack/systemd/virtax-unanswered.service" /etc/systemd/system/virtax-unanswered.service
+        fi
         note_installed "$lines" "$unpack/bin/virtax-ingress" /usr/local/bin/virtax-ingress
         note_installed "$lines" "$unpack/systemd/virtax-ingress.service" /etc/systemd/system/virtax-ingress.service
         ;;
@@ -1181,6 +1194,66 @@ module_buildable_rpm() {
     rpm -q dkms >/dev/null 2>&1 || needed="$needed dkms"
     # shellcheck disable=SC2086
     no_side_upgrade $needed
+}
+
+# What a worker uses of kernel $1 that a kernel may be built without, found before anything on the host is changed,
+# each as driver, configuration symbol and what the worker does with it: the device its machines' gateway is on, the
+# tunnel between the workers, a machine's tap and the kernel's side of its network card, nftables with the nat chain
+# and masquerade of the machines' way out, and, with $2 set (an endpoint in a fabric), the tunnel to the fabric and the
+# boundary's look at where a packet came from in a table of nftables' inet family, and with $3 set (a single node's
+# host) the veth between the host and its ingress node. A driver is had when the kernel is built with it, or, as a module or not
+# at all, when modinfo finds a module of that name for this kernel (one DKMS built included); a module the kernel is
+# built to load whose file is not here is not had. The BPF programs of the worker's network, and the links of tc they
+# are attached by, are the kernel's own or not at all. With no configuration to read, module_buildable refuses the
+# host already, and nothing is said here. POSIX sh, as module_buildable.
+worker_drivers() {
+    running=$1 fabric=${2:-} single=${3:-}
+    config=/lib/modules/$running/build/include/config/auto.conf
+    [ -f "$config" ] || config=/boot/config-$running
+    [ -f "$config" ] || return 0
+    without="" wanted=""
+    while IFS=: read -r driver symbol use only; do
+        [ -n "$driver" ] || continue
+        built=$(sed -n "s/^CONFIG_$symbol=//p" "$config")
+        if [ "$only" = wanted ]; then
+            # Not had, the worker runs all the same and says so: a warning, never a refusal.
+            [ "$built" = y ] || /sbin/modinfo -k "$running" "$driver" >/dev/null 2>&1 || wanted="$wanted, $driver (CONFIG_$symbol)"
+            continue
+        fi
+        if [ "$driver" = - ]; then
+            [ "$built" = y ] || without="$without; a kernel built with CONFIG_$symbol, for $use"
+            continue
+        fi
+        [ "$built" != y ] || continue
+        ! /sbin/modinfo -k "$running" "$driver" >/dev/null 2>&1 || continue
+        if [ "$built" = m ]; then
+            without="$without; the kernel's $driver driver, for $use, which this kernel is built to load as a module whose file is not installed for it (CONFIG_$symbol=m, and modinfo finds no $driver)"
+        else
+            without="$without; the kernel's $driver driver, for $use, which this kernel is built without (CONFIG_$symbol) and no module of which is installed for it"
+        fi
+    done <<DRIVERS
+dummy:DUMMY:the device its machines' gateway is on
+geneve:GENEVE:the tunnel between the workers
+tun:TUN:a machine's network card
+vhost_net:VHOST_NET:the kernel's side of a machine's network card
+nf_tables:NF_TABLES:the machines' way out
+nft_chain_nat:NFT_NAT:the machines' way out
+nft_masq:NFT_MASQ:the machines' way out
+nft_socket:NFT_SOCKET:-:wanted
+nf_socket_ipv4:NF_SOCKET_IPV4:-:wanted
+-:NF_TABLES_IPV4:the machines' way out, a table of nftables' ip family
+$([ -z "$fabric" ] || printf '%s\n' "vxlan:VXLAN:the tunnel to the fabric" "nft_fib_inet:NFT_FIB_INET:the fabric's boundary" "-:NF_TABLES_INET:the fabric's boundary, a table of nftables' inet family")
+$([ -z "$single" ] || printf '%s\n' "veth:VETH:the single node's way between the host and its ingress node")
+-:BPF_SYSCALL:the BPF programs of the worker's network
+-:NET_XGRESS:tc's links (tcx) the worker's programs are attached by
+DRIVERS
+    if [ -n "$wanted" ]; then
+        echo "warning: kernel $running has no ${wanted#, }: the worker runs without the rule that keeps its host from answering a machine's connection to the outside, so the host may answer one with a reset after a boot"
+    fi
+    if [ -n "$without" ]; then
+        echo "this host runs kernel $running, which a worker cannot run on: it lacks ${without#; } (a distribution's generic kernel has them all; a driver this kernel is built without may be added as a module DKMS builds for it)" >&2
+        return 1
+    fi
 }
 
 # Of the files apt says it would fetch ($1, apt-get --print-uris' lines: 'URI' name size hash), the places that do not
@@ -2326,6 +2399,9 @@ control)
     ;;
 worker)
     systemctl enable virtax-storage.service virtax-worker.service >/dev/null
+    if [ -f /etc/systemd/system/virtax-unanswered.service ]; then
+        systemctl enable virtax-unanswered.service >/dev/null
+    fi
     if [ "$restart_storage" -eq 1 ]; then
         if systemctl is-active --quiet virtax-worker.service; then
             systemctl stop virtax-worker.service
@@ -2361,6 +2437,9 @@ worker)
     programs_down=0
     ;;
 ingress)
+    if [ -f /etc/systemd/system/virtax-unanswered.service ]; then
+        systemctl enable virtax-unanswered.service >/dev/null
+    fi
     ensure_service virtax-ingress.service "$restart_ingress"
     ;;
 esac

@@ -6,8 +6,8 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
@@ -20,8 +20,8 @@ use virtax_machine::MachineId;
 
 use super::{
     AcceptFailed, Arrived, Connection, ConnectionId, Contents, Entry, EntryType, Exec, ExecFailed,
-    Exited, FileFailed, FilePath, JoinFailed, ListenFailed, Place, Signal, Size, TunnelFailed,
-    Typed, Unreachable, Written,
+    Exited, FileFailed, FilePath, Held, Holding, JoinFailed, ListenFailed, Opening, Place, Signal,
+    Size, Streamed, TunnelFailed, Typed, Unreachable, Written,
 };
 use crate::state::Learned;
 
@@ -43,6 +43,13 @@ pub struct Fake {
     waiting: Mutex<HashMap<ConnectionId, Waiting>>,
     made: AtomicU64,
     kept: Mutex<HashMap<String, Kept>>,
+    /// Whether its init knows `Open`, as one from before it does not.
+    opens: bool,
+    /// The size a file read is grown to just before it is read, as a
+    /// program in the machine might write it between a stat and a read.
+    grows: Option<u64>,
+    /// The most bytes one read has given.
+    largest_read: AtomicU64,
 }
 
 /// A command started with keep and a name: what it wrote while nobody had
@@ -120,7 +127,76 @@ impl Fake {
             waiting: Mutex::new(HashMap::new()),
             made: AtomicU64::new(0),
             kept: Mutex::new(HashMap::new()),
+            opens: true,
+            grows: None,
+            largest_read: AtomicU64::new(0),
         }
+    }
+
+    /// The fake with every file grown to `size` just before it is read.
+    #[cfg(test)]
+    pub fn growing_to(mut self, size: u64) -> Self {
+        self.grows = Some(size);
+        self
+    }
+
+    /// The most bytes one read has given.
+    #[cfg(test)]
+    pub fn largest_read(&self) -> u64 {
+        self.largest_read.load(Ordering::Acquire)
+    }
+
+    /// The fake as an init of a build before `Open`.
+    #[cfg(test)]
+    pub fn without_open(mut self) -> Self {
+        self.opens = false;
+        self
+    }
+
+    /// The regular file at `path`, its entry and the file opened.
+    async fn regular(&self, path: &FilePath) -> Result<(Entry, std::fs::File), FileFailed> {
+        let place = self.place(path)?;
+        let file = std::fs::File::open(&place).map_err(|error| failure(path, error))?;
+        let entry = self.entry(path, &place).await?;
+        match entry.target {
+            Some(EntryType::File) => Ok((entry, file)),
+            Some(EntryType::Directory) => Err(FileFailed::IsDirectory(path.clone())),
+            _ => Err(FileFailed::NotRegular(path.clone())),
+        }
+    }
+
+    pub async fn open(&self, path: FilePath) -> Result<Opening, FileFailed> {
+        if !self.opens {
+            return Ok(Opening::Unknown);
+        }
+        let (entry, file) = self.regular(&path).await?;
+        Ok(Opening::Held(Box::new(Held {
+            entry,
+            holding: Holding::Fake(Arc::new(file), path),
+        })))
+    }
+
+    pub async fn stream(&self, path: FilePath) -> Result<Streamed, FileFailed> {
+        let (entry, file) = self.regular(&path).await?;
+        let (send, bytes) = mpsc::channel(4);
+        tokio::task::spawn_blocking(move || {
+            use std::io::Read;
+            let mut file = file;
+            let mut buffer = vec![0u8; CHUNK];
+            loop {
+                let said = match file.read(&mut buffer) {
+                    Ok(0) => return,
+                    Ok(count) => Ok(Bytes::copy_from_slice(&buffer[..count])),
+                    Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                    Err(error) => Err(failure(&path, error)),
+                };
+                let failed = said.is_err();
+                if send.blocking_send(said).is_err() || failed {
+                    return;
+                }
+            }
+        });
+        Ok(Streamed { entry, bytes })
     }
 
     /// Follows the machines' workers in this node's view: when a machine
@@ -544,6 +620,15 @@ impl Fake {
             _ => return Err(FileFailed::NotRegular(path)),
         }
         let failed = |error| failure(&path, error);
+        if let Some(size) = self.grows {
+            let grown = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&place)
+                .map_err(failed)?;
+            if grown.metadata().map_err(failed)?.len() < size {
+                grown.set_len(size).map_err(failed)?;
+            }
+        }
         let mut file = tokio::fs::File::open(&place).await.map_err(failed)?;
         let start = offset.unwrap_or(0);
         file.seek(std::io::SeekFrom::Start(start))
@@ -555,6 +640,10 @@ impl Fake {
             .read_to_end(&mut bytes)
             .await
             .map_err(failed)?;
+        self.largest_read.fetch_max(
+            u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+            Ordering::AcqRel,
+        );
         Ok(Contents {
             entry,
             bytes: bytes.into(),
@@ -989,4 +1078,32 @@ async fn run_on_terminal(
         Err(_) => Exited::Code(-1),
     };
     let _ = written.send(Written::Exited(ended)).await;
+}
+
+/// At most `length` bytes of the fake's opened `file` from `offset`.
+pub(super) async fn piece(
+    file: Arc<std::fs::File>,
+    path: &FilePath,
+    offset: u64,
+    length: u32,
+) -> Result<Bytes, FileFailed> {
+    let length = usize::try_from(length).unwrap_or(usize::MAX);
+    let read = tokio::task::spawn_blocking(move || {
+        use std::os::unix::fs::FileExt;
+        let mut bytes = vec![0u8; length];
+        let mut filled = 0;
+        while filled < length {
+            match file.read_at(&mut bytes[filled..], offset.saturating_add(filled as u64)) {
+                Ok(0) => break,
+                Ok(count) => filled += count,
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        bytes.truncate(filled);
+        Ok(Bytes::from(bytes))
+    })
+    .await
+    .map_err(|error| FileFailed::Unreachable(error.to_string()))?;
+    read.map_err(|error| failure(path, error))
 }

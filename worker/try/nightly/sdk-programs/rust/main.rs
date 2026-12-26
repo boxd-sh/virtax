@@ -176,6 +176,23 @@ where
     }
 }
 
+/// WORK asked again, once a second, while it is refused because a worker has not let a disk go yet: an unplugged
+/// disk is held by its worker until it says it let it go, and the same call then goes through. The step's own time
+/// bounds it.
+async fn let_go<T, W>(work: impl Fn() -> W) -> Result<T, Error>
+where
+    W: IntoFuture<Output = Result<T, Error>>,
+{
+    loop {
+        match work().into_future().await {
+            Err(Error::Conflict(Conflict::DiskNotLetGo { .. })) => {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            done => return done,
+        }
+    }
+}
+
 /// A call that must be refused, and refused as RIGHT says.
 async fn refused<T, W>(name: &str, work: W, right: impl FnOnce(&Error) -> bool)
 where
@@ -2179,7 +2196,7 @@ async fn machine(
         step(
             "MachineHandle::plug",
             120,
-            call!(m => plug(Block::new("spare", spare.id.clone()))),
+            let_go(|| call!(m => plug(Block::new("spare", spare.id.clone())))),
             |x| (!x.shape.blocks().any(|b| b.name == "spare")).then(|| "not plugged".to_owned()),
         )
         .await;

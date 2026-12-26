@@ -188,6 +188,12 @@ fn worker_settings(names: &Names) -> Settings {
             source_ports: virtax_network::widest_outside(
                 &std::iter::once(PORT..=PORT + 10).collect::<Vec<_>>(),
             ),
+            public: Vec::new(),
+            public_ports: std::iter::once(PORT..=PORT + 10).collect(),
+            kept_for_boot: std::env::temp_dir().join(format!(
+                "virtax-unanswered-single-node-{}.nft",
+                std::process::id()
+            )),
         }),
         edges: Vec::new(),
         answered_from: Vec::new(),

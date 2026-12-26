@@ -652,12 +652,14 @@ fn deaf_server(place: &Place, pool: Arc<dyn PoolIo>, deaf: &Arc<AtomicBool>) -> 
 /// layer was all in the pool before the server went away, or not (its
 /// pushes held).
 fn a_freeze_the_cluster_missed(how: Away, pushed: bool) {
-    a_freeze_the_cluster_missed_then(how, pushed, true);
+    a_freeze_the_cluster_missed_then(how, pushed, true, false);
 }
 
 /// As [`a_freeze_the_cluster_missed`]; `warm`: the disk is had again on
-/// the storage server started again, or let go there without it.
-fn a_freeze_the_cluster_missed_then(how: Away, pushed: bool, warm: bool) {
+/// the storage server started again, or let go there without it;
+/// `in_record`: the link is in the new layer's record and not in a file of
+/// its own, as a later build writes it.
+fn a_freeze_the_cluster_missed_then(how: Away, pushed: bool, warm: bool, in_record: bool) {
     let place = Place::small();
     let volume = VolumeName::from("v");
     place
@@ -696,6 +698,13 @@ fn a_freeze_the_cluster_missed_then(how: Away, pushed: bool, warm: bool) {
         }
     }
     drop(first);
+    if in_record {
+        let layers = place.dir.path().join("worker-0").join("layers");
+        assert!(
+            virtax_storage::engine::link_into_record(&layers, "v-1").expect("the link moved"),
+            "the new layer had its link"
+        );
+    }
     deaf.store(false, Ordering::SeqCst);
     let again = place.worker("worker-0");
     if warm {
@@ -739,7 +748,160 @@ fn a_write_flushed_after_a_freeze_the_cluster_missed_reads_back_with_the_frozen_
 
 #[test]
 fn a_write_flushed_after_a_freeze_the_cluster_missed_reads_back_after_a_let_go_with_no_warm() {
-    a_freeze_the_cluster_missed_then(Away::Stopped, true, false);
+    a_freeze_the_cluster_missed_then(Away::Stopped, true, false, false);
+}
+
+/// The link in the new layer's record, as a later build writes it, is
+/// read as the file is: every flushed write reads back after a kill.
+#[test]
+fn a_write_flushed_after_a_freeze_the_cluster_missed_reads_back_with_its_link_in_the_record() {
+    a_freeze_the_cluster_missed_then(Away::Killed, true, true, true);
+}
+
+/// And so on a let-go with no warm.
+#[test]
+fn a_write_flushed_after_a_freeze_the_cluster_missed_reads_back_after_a_let_go_with_its_link_in_the_record()
+ {
+    a_freeze_the_cluster_missed_then(Away::Stopped, true, false, true);
+}
+
+/// worker-0's storage server, as [`deaf_server`] with its cluster hearing
+/// everything: the start's refusal, if it is refused.
+fn started(place: &Place) -> Result<Arc<Engine>, virtax_storage::engine::EngineError> {
+    Engine::new(EngineConfig {
+        node: NodeName::from("worker-0"),
+        local: place.dir.path().join("worker-0"),
+        pools: HashMap::from([(PoolName::from("pool-a"), place.base())]),
+        chunk: place.chunk,
+        segment: place.segment,
+        cluster: Arc::new(DeafToFrozen {
+            inner: place.record.view("worker-0"),
+            deaf: Arc::new(AtomicBool::new(false)),
+        }),
+        pieces: virtax_storage::engine::PIECES,
+    })
+}
+
+/// A freeze of v-0 into v-1 the cluster never hears of, writes flushed into
+/// v-1 and pushed, and the storage server killed: what every flushed write
+/// reads back as.
+fn a_missed_freeze_killed(place: &Place) -> Model {
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let deaf = Arc::new(AtomicBool::new(false));
+    let first = deaf_server(place, place.base(), &deaf);
+    let disk = first.warm(&volume).expect("warm");
+    let mut model = Model::new(SIZE);
+    scribble(&mut model, &disk, 61, 50);
+    disk.flush().expect("a flush");
+    deaf.store(true, Ordering::SeqCst);
+    first
+        .freeze(&volume, LayerName::from("v-1"))
+        .expect("a freeze the cluster does not hear of");
+    scribble(&mut model, &disk, 62, 50);
+    disk.flush().expect("a flush");
+    settle(&first);
+    drop(disk);
+    away(&first, Away::Killed);
+    model
+}
+
+/// The layer a missed freeze made, held aside by an open a kill cut short
+/// (as an open holds a copy it may not read), is put back as the storage
+/// server starts again and keeps its link: the disk goes on in it, and
+/// every flushed write reads back.
+#[test]
+fn a_follower_an_open_held_aside_is_gone_on_in_once_it_is_put_back() {
+    let place = Place::small();
+    let model = a_missed_freeze_killed(&place);
+    let layers = place.dir.path().join("worker-0").join("layers");
+    std::fs::create_dir_all(layers.join("%held")).expect("the holding dir");
+    std::fs::rename(layers.join("v-1"), layers.join("%held").join("v-1")).expect("v-1 held aside");
+    let again = place.worker("worker-0");
+    let disk = again
+        .warm(&VolumeName::from("v"))
+        .expect("the disk is had again");
+    model.check(&disk);
+    drop(disk);
+    let _ = again.stop();
+}
+
+/// A layer's dir the start cannot read (its mode 000) is never taken as one
+/// with no link: the start fails, naming it; once it can be read, the next
+/// start goes on in the layer the missed freeze made, every flushed write
+/// read back.
+#[test]
+fn a_start_that_cannot_read_a_layers_dir_fails_naming_it_and_goes_on_once_it_can() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let place = Place::small();
+    let model = a_missed_freeze_killed(&place);
+    let dir = place.dir.path().join("worker-0").join("layers").join("v-1");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).expect("unreadable");
+    let refused = started(&place).err();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).expect("readable");
+    let said = refused.expect("the start is refused").to_string();
+    assert!(said.contains("v-1"), "the refusal names the dir: {said}");
+    let again = place.worker("worker-0");
+    let disk = again
+        .warm(&VolumeName::from("v"))
+        .expect("the disk is had again");
+    model.check(&disk);
+    drop(disk);
+    let _ = again.stop();
+}
+
+/// A link the table holds that cannot be read at an open (its dir's mode
+/// 000) is kept, and that open fails naming it; the next open, the dir
+/// readable again, goes on in the layer the missed freeze made.
+#[test]
+fn an_open_that_cannot_read_a_link_fails_and_the_next_goes_on_in_its_layer() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let place = Place::small();
+    let model = a_missed_freeze_killed(&place);
+    let dir = place.dir.path().join("worker-0").join("layers").join("v-1");
+    let again = place.worker("worker-0");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).expect("unreadable");
+    let refused = again.warm(&VolumeName::from("v")).err();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).expect("readable");
+    let said = refused.expect("the open is refused").to_string();
+    assert!(said.contains("v-1"), "the refusal names the dir: {said}");
+    let disk = again
+        .warm(&VolumeName::from("v"))
+        .expect("the disk is had again");
+    model.check(&disk);
+    drop(disk);
+    let _ = again.stop();
+}
+
+/// A `follows` whose bytes are not text (a write cut inside a name, or a
+/// power loss's leavings) is a torn link: no link, and the storage server
+/// starts and opens the disk with every flushed write.
+#[test]
+fn a_link_that_is_not_text_is_no_link_and_the_start_goes_on() {
+    let place = Place::small();
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let first = place.worker("worker-0");
+    let disk = first.warm(&VolumeName::from("v")).expect("warm");
+    let mut model = Model::new(SIZE);
+    scribble(&mut model, &disk, 63, 50);
+    disk.flush().expect("a flush");
+    drop(disk);
+    let _ = first.stop();
+    drop(first);
+    let torn = place.dir.path().join("worker-0").join("layers").join("v-7");
+    std::fs::create_dir_all(&torn).expect("a dir");
+    std::fs::write(torn.join("follows"), [0xff, 0xfe, 0x0a, 0x80, 0x0a]).expect("torn bytes");
+    let again = started(&place).expect("the storage server starts");
+    let disk = again
+        .warm(&VolumeName::from("v"))
+        .expect("the disk is had again");
+    model.check(&disk);
+    drop(disk);
+    let _ = again.stop();
 }
 
 /// Two layers on the worker's disk say they follow the record's live layer
@@ -851,11 +1013,12 @@ fn a_disk_whose_link_was_left_empty_opens_with_every_flushed_write() {
 }
 
 /// A write flushed on worker-0 while the pool does not answer; the record
-/// then has the disk open nowhere (an unplug, or its machine removed), and
-/// worker-0 lets it go for `dropping`, its storage server started again in
-/// between with `restarted`. The pool answers again before the let-go.
-/// Every flushed write reads back on worker-1.
-fn a_disk_open_nowhere_let_go(restarted: bool, dropping: DropFor) {
+/// then answers the disk open on `answered` (none: an unplug or a removal
+/// as the cluster has it), and worker-0 lets it go for `dropping`, its
+/// storage server started again in between with `restarted`. The pool
+/// answers again before the let-go. Every flushed write reads back on
+/// worker-1.
+fn a_disk_let_go(answered: Option<&str>, restarted: bool, dropping: DropFor) {
     let place = Place::small();
     let volume = VolumeName::from("v");
     place
@@ -877,7 +1040,7 @@ fn a_disk_open_nowhere_let_go(restarted: bool, dropping: DropFor) {
     } else {
         gated.let_go();
     }
-    place.record.put("v", SIZE, &[], Some("v-0"), None);
+    place.record.put("v", SIZE, &[], Some("v-0"), answered);
     let before = place.record.told().len();
     server
         .drop_volume_for(&volume, dropping)
@@ -906,7 +1069,16 @@ fn a_disk_open_nowhere_let_go(restarted: bool, dropping: DropFor) {
 
 #[test]
 fn an_unplugged_disk_let_go_by_the_storage_server_that_wrote_it_reads_back_elsewhere() {
-    a_disk_open_nowhere_let_go(false, DropFor::Stop);
+    a_disk_let_go(None, false, DropFor::Stop);
+}
+
+/// An unplugged disk its worker still holds, answered open on that worker
+/// as the worker answers a disk it holds: a storage server started again
+/// before the write is in the pool opens it, puts the write in the pool,
+/// and only then lets it go.
+#[test]
+fn a_held_disk_is_put_in_the_pool_by_a_storage_server_started_again_before_it_is_let_go() {
+    a_disk_let_go(Some("worker-0"), true, DropFor::Stop);
 }
 
 /// The live layer written last by another worker, which took the disk
@@ -949,6 +1121,277 @@ fn a_disk_open_nowhere_whose_live_layer_another_worker_wrote_last_is_let_go_unop
             .any(|told| matches!(told, Told::Frozen { .. })),
         "no freeze is told of a layer another worker wrote last"
     );
+    let _ = again.stop();
+}
+
+/// This worker froze v-0 into v-1 and the cluster never heard of it;
+/// another worker took v-0 over and wrote it; back here, v-0 is opened live
+/// again, which forgets v-1's link, and written and flushed. A power loss
+/// then: the link stays forgotten, and every flushed write reads back, not
+/// what v-1 holds.
+#[test]
+fn a_link_forgotten_stays_forgotten_across_a_power_loss() {
+    a_link_forgotten_then(false);
+}
+
+/// As [`a_link_forgotten_stays_forgotten_across_a_power_loss`], the sync
+/// that makes the forgetting safe failing at the first open: that open is
+/// refused, nothing opened, and the next goes on as the first would have.
+#[test]
+fn an_open_whose_forgetting_is_not_made_safe_is_refused_and_the_next_goes_on() {
+    a_link_forgotten_then(true);
+}
+
+fn a_link_forgotten_then(sync_fails_first: bool) {
+    use virtax_storage::durable::{PowerLoss, fail_syncs, watch};
+    let place = Place::small();
+    let root = place.dir.path().join("worker-0");
+    std::fs::create_dir_all(&root).expect("the worker's disk");
+    watch(&root);
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let deaf = Arc::new(AtomicBool::new(false));
+    // Nothing pushed: v-0 never whole, so another worker takes it over.
+    let gated = Arc::new(WritesHeld::new(place.base()));
+    let first = deaf_server(&place, Arc::clone(&gated) as Arc<dyn PoolIo>, &deaf);
+    let disk = first.warm(&volume).expect("warm");
+    let mut stale = Model::new(SIZE);
+    scribble(&mut stale, &disk, 41, 4);
+    deaf.store(true, Ordering::SeqCst);
+    first
+        .freeze(&volume, LayerName::from("v-1"))
+        .expect("a freeze the cluster does not hear of");
+    scribble(&mut stale, &disk, 42, 4);
+    disk.flush().expect("a flush");
+    // The freeze's sync thread makes v-1's link safe meanwhile.
+    thread::sleep(Duration::from_millis(500));
+    drop(disk);
+    let _ = first.stop_within(Duration::ZERO);
+    gated.fail();
+    assert!(first.stop(), "the halted engine's threads have ended");
+    drop(first);
+    let link = root.join("layers").join("v-1").join("follows");
+    assert!(link.exists(), "v-1 says it follows v-0");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-1"));
+    let other = place.worker("worker-1");
+    let disk = other.warm(&volume).expect("taken over on worker-1");
+    let mut model = Model::new(SIZE);
+    disk.read(0, &mut model.bytes).expect("what worker-1 has");
+    scribble(&mut model, &disk, 43, 20);
+    disk.flush().expect("a flush");
+    drop(disk);
+    settle(&other);
+    away(&other, Away::Killed);
+    drop(other);
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let again = place.worker("worker-0");
+    if sync_fails_first {
+        let dir = root.join("layers").join("v-1");
+        fail_syncs(&dir, true);
+        let refused = again.warm(&volume).err();
+        fail_syncs(&dir, false);
+        let said = refused.expect("the open is refused").to_string();
+        assert!(
+            said.contains("v-1"),
+            "the refusal names the follower: {said}"
+        );
+    }
+    let disk = again.warm(&volume).expect("v-0 opened live here again");
+    assert!(!link.exists(), "v-1's link is forgotten");
+    scribble(&mut model, &disk, 44, 20);
+    disk.flush().expect("a flush");
+    drop(disk);
+    // In the pool before the power goes: a flush makes nothing safe here.
+    settle(&again);
+    let loss = PowerLoss::cut(&root);
+    let _ = again.stop();
+    drop(again);
+    loss.come_back().expect("the worker's disk comes back");
+    let after = place.worker("worker-0");
+    let disk = after.warm(&volume).expect("the disk is had again");
+    model.check(&disk);
+    drop(disk);
+    let _ = after.stop();
+    assert!(
+        !link.exists(),
+        "a power loss does not put the forgotten link back"
+    );
+}
+
+/// A freeze the cluster never hears of, writes into the new layer, and a
+/// stop whose push deadline ends before the freeze's sync thread has made
+/// the new layer's link safe: the stop writes the layer's log out to this
+/// worker's disk, and its link with it. A power loss then: every write
+/// reads back, in the layer the freeze made.
+#[test]
+fn a_stop_soon_after_a_missed_freeze_writes_out_the_new_layers_link_with_its_log() {
+    use virtax_storage::durable::{PowerLoss, slow_starts, watch};
+    let place = Place::small();
+    let root = place.dir.path().join("worker-0");
+    std::fs::create_dir_all(&root).expect("the worker's disk");
+    watch(&root);
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let deaf = Arc::new(AtomicBool::new(false));
+    let first = deaf_server(&place, place.base(), &deaf);
+    let disk = first.warm(&volume).expect("warm");
+    let mut model = Model::new(SIZE);
+    scribble(&mut model, &disk, 55, 8);
+    settle(&first);
+    let link = root.join("layers").join("v-1").join("follows");
+    // The freeze's sync thread late: the link's bytes wait for it.
+    slow_starts(&link, Duration::from_secs(3));
+    deaf.store(true, Ordering::SeqCst);
+    first
+        .freeze(&volume, LayerName::from("v-1"))
+        .expect("a freeze the cluster does not hear of");
+    scribble(&mut model, &disk, 56, 8);
+    drop(disk);
+    // A stop's push to its marks, its deadline passed before the link is
+    // safe, and its write-out (as `push_to_then_stop`); the power goes
+    // before the stop has waited for the freeze's sync thread.
+    let marks = first.mark();
+    let _ = first.settle_to(&marks, Duration::from_millis(200));
+    first.write_out();
+    let loss = PowerLoss::cut(&root);
+    away(&first, Away::Killed);
+    drop(first);
+    slow_starts(&link, Duration::ZERO);
+    loss.come_back().expect("the worker's disk comes back");
+    deaf.store(false, Ordering::SeqCst);
+    let again = place.worker("worker-0");
+    let disk = again
+        .warm(&volume)
+        .expect("the disk is had again after the power loss");
+    model.check(&disk);
+    drop(disk);
+    let _ = again.stop();
+}
+
+/// A freeze the cluster never hears of, writes into the new layer, and its
+/// link's own sync failing: nothing of the new layer is made safe ahead of
+/// it. Its push waits past LINK_WAITS, and a stop's write-out leaves its log
+/// as it is: a power loss then finds no log of it on the disk beside a torn
+/// link, and the disk opens as it was before the freeze. Once the link's
+/// sync answers, the push goes on.
+#[test]
+fn a_layer_whose_links_sync_fails_has_nothing_made_safe_ahead_of_it() {
+    use virtax_storage::durable::{PowerLoss, fail_syncs, watch};
+    let place = Place::small();
+    let root = place.dir.path().join("worker-0");
+    std::fs::create_dir_all(&root).expect("the worker's disk");
+    watch(&root);
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let deaf = Arc::new(AtomicBool::new(false));
+    let first = deaf_server(&place, place.base(), &deaf);
+    let disk = first.warm(&volume).expect("warm");
+    let mut model = Model::new(SIZE);
+    scribble(&mut model, &disk, 59, 8);
+    settle(&first);
+    let before_freeze = snapshot(&model);
+    let link = root.join("layers").join("v-1").join("follows");
+    fail_syncs(&link, true);
+    deaf.store(true, Ordering::SeqCst);
+    first
+        .freeze(&volume, LayerName::from("v-1"))
+        .expect("a freeze the cluster does not hear of");
+    let pushed = stats(&first, "v-1").pushed;
+    scribble(&mut model, &disk, 60, 8);
+    thread::sleep(Duration::from_secs(7));
+    assert_eq!(
+        stats(&first, "v-1").pushed,
+        pushed,
+        "the push waits for the link, past LINK_WAITS"
+    );
+    first.write_out();
+    let loss = PowerLoss::cut(&root);
+    fail_syncs(&link, false);
+    let since = Instant::now();
+    while stats(&first, "v-1").pushed == pushed {
+        assert!(
+            since.elapsed() < Duration::from_secs(10),
+            "the push goes on once the link's sync answers"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    drop(disk);
+    away(&first, Away::Killed);
+    drop(first);
+    loss.come_back().expect("the worker's disk comes back");
+    let log = std::fs::read(root.join("layers").join("v-1").join("0")).unwrap_or_default();
+    assert!(
+        log.iter().all(|byte| *byte == 0),
+        "the stop's write-out left the log of a layer whose link is not safe as it was"
+    );
+    deaf.store(false, Ordering::SeqCst);
+    let again = place.worker("worker-0");
+    let disk = again
+        .warm(&volume)
+        .expect("the disk is had again after the power loss");
+    before_freeze.check(&disk);
+    drop(disk);
+    let _ = again.stop();
+}
+
+/// Two freezes the cluster never hears of, the second soon after the first
+/// (v-0 into v-1, then v-1 into v-2), writes into v-1 between them, and v-1's
+/// own link not made safe yet by the first freeze's sync thread: the second
+/// freeze's sync thread writes v-1's log out, and its link with it. A power
+/// loss then: every write before the second freeze reads back.
+#[test]
+fn a_layer_frozen_soon_after_its_freeze_has_its_link_safe_with_its_log() {
+    use virtax_storage::durable::{PowerLoss, slow_starts, watch};
+    let place = Place::small();
+    let root = place.dir.path().join("worker-0");
+    std::fs::create_dir_all(&root).expect("the worker's disk");
+    watch(&root);
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let deaf = Arc::new(AtomicBool::new(false));
+    let first = deaf_server(&place, place.base(), &deaf);
+    let disk = first.warm(&volume).expect("warm");
+    let mut model = Model::new(SIZE);
+    scribble(&mut model, &disk, 57, 8);
+    settle(&first);
+    let link = root.join("layers").join("v-1").join("follows");
+    // The first freeze's sync thread late: v-1's link waits for it.
+    slow_starts(&link, Duration::from_secs(3));
+    deaf.store(true, Ordering::SeqCst);
+    first
+        .freeze(&volume, LayerName::from("v-1"))
+        .expect("a freeze the cluster does not hear of");
+    scribble(&mut model, &disk, 58, 8);
+    first
+        .freeze(&volume, LayerName::from("v-2"))
+        .expect("a second freeze the cluster does not hear of");
+    // The second freeze's sync thread: v-2's link, then v-1's log.
+    thread::sleep(Duration::from_millis(500));
+    let loss = PowerLoss::cut(&root);
+    drop(disk);
+    away(&first, Away::Killed);
+    drop(first);
+    slow_starts(&link, Duration::ZERO);
+    loss.come_back().expect("the worker's disk comes back");
+    deaf.store(false, Ordering::SeqCst);
+    let again = place.worker("worker-0");
+    let disk = again
+        .warm(&volume)
+        .expect("the disk is had again after the power loss");
+    model.check(&disk);
+    drop(disk);
     let _ = again.stop();
 }
 
@@ -1021,4 +1464,64 @@ fn taken_over_then(opens: &[Option<&str>]) {
         );
         let _ = again.stop();
     }
+}
+
+/// A layer taken over from the pool, its log 32 MiB long, makes no file of
+/// its copy that its reads do not: the background thread that begins the
+/// writeback of what the live log writes begins it only for what this run
+/// wrote.
+#[test]
+fn a_layer_taken_over_makes_no_file_of_its_copy_its_reads_do_not() {
+    let place = Place::small();
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let first = place.worker("worker-0");
+    let disk = first.warm(&VolumeName::from("v")).expect("warm");
+    for at in 0..32u64 {
+        disk.write(at * MIB % SIZE, &pattern(at, MIB as usize))
+            .expect("a write");
+    }
+    drop(disk);
+    settle(&first);
+    let _ = first.stop();
+    drop(first);
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-1"));
+    let other = place.worker("worker-1");
+    let disk = other.warm(&VolumeName::from("v")).expect("taken over");
+    let dir = place.dir.path().join("worker-1").join("layers").join("v-0");
+    let segments = || -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .filter_map(|entry| entry.file_name().into_string().ok())
+                    .filter(|name| name.parse::<u32>().is_ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    };
+    let at_warm = segments();
+    let last = at_warm
+        .iter()
+        .filter_map(|name| name.parse::<u32>().ok())
+        .max()
+        .unwrap_or(0);
+    thread::sleep(Duration::from_millis(300));
+    // The log goes on past where it ended; nothing comes back below it.
+    let made: Vec<String> = segments()
+        .into_iter()
+        .filter(|name| !at_warm.contains(name))
+        .filter(|name| name.parse::<u32>().is_ok_and(|ordinal| ordinal < last))
+        .collect();
+    assert!(
+        made.is_empty(),
+        "no file of the copy below its log's end is made: {made:?}, at the warm {at_warm:?}"
+    );
+    drop(disk);
+    let _ = other.stop();
 }

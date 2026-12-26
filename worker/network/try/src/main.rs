@@ -163,6 +163,9 @@ fn settings(host: &Host) -> anyhow::Result<Settings> {
                 card.parse::<CardName>().map(|card| Outside {
                     card,
                     source_ports: None,
+                    public: Vec::new(),
+                    public_ports: Vec::new(),
+                    kept_for_boot: std::env::temp_dir().join("virtax-network-try-unanswered.nft"),
                 })
             })
             .transpose()?,

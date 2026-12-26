@@ -346,6 +346,77 @@ async fn a_vmm_that_does_not_answer_the_inventory_keeps_its_socket_and_its_machi
     worker.end().await;
 }
 
+/// The disk of a machine whose vmm does not say what it holds after a
+/// restart of the worker is never let go here, as if no machine here used
+/// it, while that vmm has not answered.
+#[tokio::test]
+async fn a_vmm_that_answers_late_after_a_restart_keeps_its_machines_disk_held() {
+    let mut worker = Restartable::new().await;
+    worker.create("answers-late").await;
+    let volume = "answers-late.root".to_owned();
+    worker.stop().await;
+    let starts = Arc::clone(&worker.processes.starts);
+    starts.holding_fails.store(3, Ordering::SeqCst);
+    worker.start();
+    eventually("the vmm answered at last", || {
+        starts.holding_fails.load(Ordering::SeqCst) == 0
+    })
+    .await;
+    worker.nudge("answers-late-nudge").await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    {
+        let here = worker.here.lock().unwrap();
+        let let_go: Vec<&(&str, String)> = here
+            .disks
+            .iter()
+            .filter(|(_, disk)| *disk == volume)
+            .collect();
+        assert!(
+            !here.dropped.contains(&volume) && let_go.is_empty(),
+            "the disk of the machine its vmm holds is never let go here: dropped {:?}, let go {let_go:?}",
+            here.dropped
+        );
+    }
+    assert_eq!(
+        worker.in_vmm("answers-late"),
+        Some(i32::from(machine::Phase::Running))
+    );
+    worker.end().await;
+}
+
+/// A vmm that does not answer keeps only the disks of the machines that may
+/// be its: a warm disk no machine of this worker has is dropped all the same.
+#[tokio::test]
+async fn a_vmm_that_answers_late_keeps_no_disk_of_no_machine_here() {
+    let mut worker = Restartable::new().await;
+    worker.create("late-beside").await;
+    worker.stop().await;
+    let idle = "nobodys.root".to_owned();
+    worker.here.lock().unwrap().warmed.push(idle.clone());
+    let starts = Arc::clone(&worker.processes.starts);
+    starts.holding_fails.store(3, Ordering::SeqCst);
+    worker.start();
+    eventually("the idle disk is dropped", || {
+        worker.here.lock().unwrap().dropped.contains(&idle)
+    })
+    .await;
+    assert!(
+        starts.holding_fails.load(Ordering::SeqCst) > 0,
+        "dropped while the vmm had not answered yet"
+    );
+    eventually("the vmm answered at last", || {
+        starts.holding_fails.load(Ordering::SeqCst) == 0
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let dropped = worker.here.lock().unwrap().dropped.clone();
+    assert!(
+        !dropped.contains(&"late-beside.root".to_owned()),
+        "the machine's own disk is never dropped: {dropped:?}"
+    );
+    worker.end().await;
+}
+
 /// Leaves `machine` paused in its vmm on worker-0 while the cluster has it
 /// running on worker-1, as a move whose switch was agreed does when the
 /// program of worker-0 is stopped before the move's last step; then starts

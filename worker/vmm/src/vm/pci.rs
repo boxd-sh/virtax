@@ -228,14 +228,16 @@ impl Root {
 
     /// Takes away the device in `slot` though the machine has not let go of
     /// it: the slot stays empty until the machine ejects it.
+    /// A slot already empty is left as it is: owed only for a device taken.
     pub fn take_away(&mut self, slot: usize) -> Option<Box<dyn Function>> {
+        let taken = self.remove(slot)?;
         self.owed |= slot_bit(slot);
         tracing::warn!(
             slot,
             owed = self.owed.count_ones(),
             "a device is taken away before the machine let go of it: its slot takes no device until the machine ejects it"
         );
-        self.remove(slot)
+        Some(taken)
     }
 
     /// The slots whose eject the machine owes, for its saved state.

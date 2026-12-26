@@ -265,11 +265,13 @@ esac
     )
 }
 
-/// The worker's check that the host module can be built on it from the
-/// release's package, the one way a worker gets its module (install-node.sh's
-/// own `module_buildable`), or, for a release that carries no package, its
-/// refusal: this installer installs no module built ahead of time.
-pub(crate) fn kernel_check(version: &str, package: bool) -> String {
+/// The worker's check that its kernel has what a worker uses of it
+/// (install-node.sh's own `worker_drivers`, with what an endpoint in a fabric
+/// adds when `fabric` and what a single node's host adds when `single`) and that the host module can be built on it from the
+/// release's package, the one way a worker gets its module (its own
+/// `module_buildable`), both said at once; or, for a release that carries no
+/// package, its refusal: this installer installs no module built ahead of time.
+pub(crate) fn kernel_check(version: &str, package: bool, fabric: bool, single: bool) -> String {
     let version = shell_quote(version);
     if !package {
         return format!(
@@ -291,14 +293,20 @@ exit 1
         "packaging",
         "side_upgrades",
         "version_at_least",
+        "worker_drivers",
     ]
     .iter()
     .map(|name| install_node_function(name).unwrap_or_default())
     .collect::<String>();
+    let fabric = if fabric { "1" } else { "" };
+    let single = if single { "1" } else { "" };
     format!(
         r#"running=$(uname -r)
 version={version}
-{functions}module_buildable "$running" || exit 1
+{functions}lacks=0
+worker_drivers "$running" {fabric:?} {single:?} || lacks=1
+module_buildable "$running" || lacks=1
+[ "$lacks" -eq 0 ] || exit 1
 "#
     )
 }
@@ -801,14 +809,32 @@ async fn preflight(
     for node in &spec.worker {
         let name = node.name.clone();
         let target = node.ssh.clone();
-        let mut check = kernel_check(&manifest.version, manifest.host_module_deb.is_some());
-        if let Some(endpoint) = node.endpoint(&spec.cluster)? {
+        let endpoint = node.endpoint(&spec.cluster)?;
+        let mut check = kernel_check(
+            &manifest.version,
+            manifest.host_module_deb.is_some(),
+            endpoint.is_some(),
+            spec.single_node.is_some(),
+        );
+        if let Some(endpoint) = endpoint {
             check.push_str(&links_check(node.at, &endpoint));
             endpoints.insert(name.clone(), endpoint);
         }
         if let Some(outside) = &node.outside {
             check.push_str(&outside_check(&name, outside));
         }
+        let file_pools: Vec<(&str, u64)> = node
+            .storage
+            .pools
+            .values()
+            .filter_map(|pool| match pool {
+                crate::spec::StoragePoolSpec::File { file, size, .. } => {
+                    Some((file.as_str(), size.0))
+                }
+                _ => None,
+            })
+            .collect();
+        check.push_str(&crate::disk::disk_check(&node.storage.local, &file_pools));
         if let Some(put_away) = &node.put_away {
             let file = put_away
                 .file
@@ -859,6 +885,8 @@ async fn preflight(
     let mut ours = Vec::new();
     let mut single = Vec::new();
     let mut hosts = BTreeMap::new();
+    let mut memory = BTreeMap::new();
+    let mut disks = BTreeMap::new();
     while let Some(joined) = checks.join_next().await {
         match joined.context("preflight task panicked")? {
             Ok(((name, said, asked), host)) => {
@@ -878,7 +906,13 @@ async fn preflight(
                     }
                     Identity::Fresh => {}
                 }
-                hosts.insert(name, host);
+                if let Some(said) = host.memory {
+                    memory.insert(name.clone(), said);
+                }
+                if let Some(look) = host.disk {
+                    disks.insert(name.clone(), look);
+                }
+                hosts.insert(name, host.host);
             }
             Err(error) => failed.push(format!("{error:#}")),
         }
@@ -889,6 +923,21 @@ async fn preflight(
     failed.extend(listens_by_host(&hosts, &listening));
     failed.extend(reached_by_host(&hosts, &addresses(spec), &listening));
     failed.extend(ingress_beside_worker(spec, &hosts));
+    let (short, mut below) = memory_by_host(spec, &hosts, &memory);
+    failed.extend(short);
+    for node in &spec.worker {
+        let Some(look) = disks.get(&node.name) else {
+            continue;
+        };
+        let installs = installed
+            .iter()
+            .find(|(name, ..)| *name == node.name)
+            .is_none_or(|(_, _, release)| release.is_none());
+        let (refused, said) =
+            crate::disk::disk_judged(&node.name, &node.storage.local, look, installs);
+        failed.extend(refused);
+        below.extend(said);
+    }
     if !strict.is_empty() {
         let known = known_of(base_url, &installed, &manifest.version).await;
         failed.extend(strict_refusals(
@@ -899,6 +948,9 @@ async fn preflight(
         ));
     }
     preflight_refusal(failed)?;
+    for said in below {
+        println!("  warning: {said}");
+    }
     if !others.is_empty() {
         let leftovers = leftovers_of(spec, &others).await;
         not_this_cluster(others, leftovers)?;
@@ -2054,7 +2106,7 @@ async fn preflight_host(
     target: &str,
     worker_kernel: Option<&str>,
     checks: &str,
-) -> Result<String> {
+) -> Result<HostLooked> {
     let mut script = String::from(
         r#"set -eu
 sudo -n true >/dev/null 2>&1 || { echo "passwordless sudo is required" >&2; exit 1; }
@@ -2078,6 +2130,8 @@ sudo -n true >/dev/null 2>&1 || { echo "passwordless sudo is required" >&2; exit
     script.push_str(
         "echo \"host $(cat /etc/machine-id 2>/dev/null) $(cat /proc/sys/kernel/random/boot_id 2>/dev/null)\"\n",
     );
+    script
+        .push_str("echo \"memory $(awk '/^MemTotal:/ { print $2 }' /proc/meminfo 2>/dev/null)\"\n");
 
     let output = ssh::run_stdin(target, "sh -s", script.as_bytes())
         .await
@@ -2090,11 +2144,144 @@ sudo -n true >/dev/null 2>&1 || { echo "passwordless sudo is required" >&2; exit
         .map(str::trim)
         .filter(|host| !host.is_empty())
         .map_or_else(|| format!("node {name}"), |host| format!("machine {host}"));
+    let memory = output
+        .stdout
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix("memory "))
+        .and_then(|kib| kib.trim().parse::<u64>().ok())
+        .and_then(|kib| kib.checked_mul(1024));
     println!("  ok: {name} ({target})");
     for warning in warnings(&output.stdout) {
         println!("  warning: {name} ({target}): {warning}");
     }
-    Ok(host)
+    let disk = crate::disk::disk_look(&output.stdout);
+    Ok(HostLooked { host, memory, disk })
+}
+
+/// What the preflight found of the host a node is on: the host, as the host
+/// tells it, its memory as the kernel counts it (MemTotal), and for a worker
+/// the room of its layers' file system, when it says them.
+pub(crate) struct HostLooked {
+    host: String,
+    memory: Option<u64>,
+    /// What a worker's host said of the file system its layers are on.
+    disk: Option<crate::disk::DiskLook>,
+}
+
+const MIB: u64 = 1 << 20;
+const GIB: u64 = 1 << 30;
+
+/// The floors of a host's memory (installer:enoughMemory), the least its nodes
+/// run in and what is recommended: 512 MiB and 1 GiB for a control or an
+/// ingress node, 2 GiB and 4 GiB where a worker is among the host's nodes.
+const FLOORS: [(bool, u64, u64); 2] = [(false, 512 * MIB, GIB), (true, 2 * GIB, 4 * GIB)];
+
+/// Whether `memory`, as the kernel counts it, is a host's `size`: the kernel
+/// does not count what it and the machine's firmware keep for themselves, so a
+/// host of 2 GiB says some 1.9 GiB (a Raspberry Pi's less, for its graphics);
+/// 7/8 of a size counts as having it.
+fn has(memory: u64, size: u64) -> bool {
+    memory >= size / 8 * 7
+}
+
+/// A size as a person says it: MiB under a GiB, GiB with a tenth above.
+pub(crate) fn shown(bytes: u64) -> String {
+    match bytes < GIB {
+        true => format!("{} MiB", bytes / MIB),
+        false => {
+            let tenths = (bytes * 10 + GIB / 2) / GIB;
+            match tenths % 10 {
+                0 => format!("{} GiB", tenths / 10),
+                tenth => format!("{}.{tenth} GiB", tenths / 10),
+            }
+        }
+    }
+}
+
+/// The nodes a host carries, named: "node 'a'", "nodes 'a' and 'b'", "nodes 'a', 'b' and 'c'".
+fn named(nodes: &[&str]) -> String {
+    let quoted: Vec<String> = nodes.iter().map(|node| format!("'{node}'")).collect();
+    match quoted.as_slice() {
+        [one] => format!("node {one}"),
+        [rest @ .., last] => format!("nodes {} and {last}", rest.join(", ")),
+        [] => String::new(),
+    }
+}
+
+/// What the hosts' memory says against the nodes each carries
+/// (installer:enoughMemory): a host below the least its nodes run in is
+/// refused, one below what is recommended is said, with how little it leaves
+/// for machines where a worker is, and the run goes on. A host that did not
+/// say its memory is not judged.
+pub(crate) fn memory_by_host(
+    spec: &ClusterSpec,
+    hosts: &BTreeMap<String, String>,
+    memory: &BTreeMap<String, u64>,
+) -> (Vec<String>, Vec<String>) {
+    let workers: BTreeSet<&str> = spec.worker.iter().map(|node| node.name.as_str()).collect();
+    let mut by_host: BTreeMap<&str, (Vec<&str>, Option<u64>)> = BTreeMap::new();
+    let names = spec
+        .control
+        .iter()
+        .map(|node| node.name.as_str())
+        .chain(workers.iter().copied())
+        .chain(spec.ingress.iter().map(|node| node.name.as_str()));
+    for name in names {
+        let Some(host) = hosts.get(name) else {
+            continue;
+        };
+        let (nodes, said) = by_host.entry(host.as_str()).or_default();
+        nodes.push(name);
+        *said = said.or(memory.get(name).copied());
+    }
+    let (mut refused, mut below) = (Vec::new(), Vec::new());
+    for (nodes, said) in by_host.values() {
+        let Some(have) = *said else {
+            continue;
+        };
+        let worker = nodes.iter().any(|node| workers.contains(node));
+        let Some(&(_, least, recommended)) = FLOORS.iter().find(|(with, ..)| *with == worker)
+        else {
+            continue;
+        };
+        let (who, kind) = (
+            named(nodes),
+            match worker {
+                true => "a host where a worker is",
+                false => "a host of a control or an ingress node",
+            },
+        );
+        let are = match nodes.len() {
+            1 => "is",
+            _ => "are",
+        };
+        if !has(have, least) {
+            refused.push(format!(
+                "{who} {are} on a host with {} of memory, and {kind} needs {} at the least: give the host more memory, or put {} on a host that has it",
+                shown(have),
+                shown(least),
+                match nodes.len() {
+                    1 => "it",
+                    _ => "them",
+                }
+            ));
+        } else if !has(have, recommended) {
+            let left = match worker {
+                true => format!(
+                    ": about {} is left for machines once the system and the node's own programs have theirs",
+                    shown(have.saturating_sub(GIB))
+                ),
+                false => String::new(),
+            };
+            below.push(format!(
+                "{who} {are} on a host with {} of memory, below the {} recommended for {kind}{left}",
+                shown(have),
+                shown(recommended)
+            ));
+        }
+    }
+    (refused, below)
 }
 
 /// What a worker host's preflight says of the host's check of a packet's
@@ -2579,6 +2766,7 @@ async fn reconcile_ingress(
         );
         let restarts = write_ingress_configs(&node.ssh, files).await?;
         run_node_installer(&node.ssh, "ingress", base_url, version, &restarts, None).await?;
+        wait_for_ingress(node, spec.single_node.is_some()).await?;
 
         let claims = runs_release(&node.ssh, "ingress", version).await;
         let joined = session.join_ingress(&node.name, &node.at, claims).await?;
@@ -2611,6 +2799,7 @@ async fn reconcile_ingress(
         );
         let restarts = write_ingress_configs(&node.ssh, files).await?;
         run_node_installer(&node.ssh, "ingress", base_url, version, &restarts, None).await?;
+        wait_for_ingress(node, spec.single_node.is_some()).await?;
     }
 
     for name in &plan.ingress_to_remove {
@@ -2622,6 +2811,34 @@ async fn reconcile_ingress(
         }
     }
 
+    Ok(())
+}
+
+/// Waits until an ingress node its install started listens where the cluster
+/// reaches it, by the ingress's own program, so that a node whose program
+/// does not run is never said to have joined: in the ingress's network
+/// namespace on a single node's host (`single`), where it runs, and as long as
+/// a worker's join is waited for, since the ingress first opens its keep and
+/// replays its log.
+async fn wait_for_ingress(node: &crate::spec::IngressNode, single: bool) -> Result<()> {
+    let listens = node
+        .listen
+        .map_or_else(|| node.at.clone(), |listen| listen.to_string());
+    let port = virtax_cluster::ports::REPLICA;
+    let look = Look::Program {
+        name: "virtax-ingress",
+        namespace: single.then_some(crate::one_host::INGRESS_NAMESPACE),
+    };
+    let tries = u32::try_from(WORKER_READY_TIMEOUT.as_millis() / 500).unwrap_or(u32::MAX);
+    ssh::run(&node.ssh, &listens_command(&listens, port, tries, look))
+        .await
+        .with_context(|| {
+            format!(
+                "ingress '{}' did not listen on {listens}:{port} within {} s: its program does not run, or is still starting (journalctl -u virtax-ingress on its host says which)",
+                node.name,
+                WORKER_READY_TIMEOUT.as_secs()
+            )
+        })?;
     Ok(())
 }
 
@@ -2831,6 +3048,8 @@ pub(crate) fn worker_probe_script(version: &str, files: &RenderedWorker) -> Stri
     script.push_str("mountpoint -q /sys/fs/bpf || echo 'start:/sys/fs/bpf not mounted'\n");
     script.push_str("check_service virtax-storage.service /usr/local/bin/virtax-worker\n");
     script.push_str("check_service virtax-worker.service /usr/local/bin/virtax-worker\n");
+    // A worker that writes the table for the boot is of a release with the unit that loads it.
+    script.push_str("[ ! -e /var/lib/virtax/worker/unanswered.nft ] || systemctl is-enabled --quiet virtax-unanswered.service 2>/dev/null || echo 'start:virtax-unanswered.service not enabled'\n");
     script.push_str(&endpoint_probe(files));
     script
 }
@@ -2897,6 +3116,8 @@ pub(crate) fn ingress_probe_script(version: &str, files: &RenderedIngress) -> St
         .push_str("[ -x /usr/local/bin/virtax-ingress ] || echo 'drain:ingress binary missing'\n");
     script.push_str("mountpoint -q /sys/fs/bpf || echo 'start:/sys/fs/bpf not mounted'\n");
     script.push_str("check_service virtax-ingress.service /usr/local/bin/virtax-ingress\n");
+    // An ingress node that writes the table for the boot is of a release with the unit that loads it.
+    script.push_str("[ ! -e /var/lib/virtax/ingress/unanswered.nft ] || systemctl is-enabled --quiet virtax-unanswered.service 2>/dev/null || echo 'start:virtax-unanswered.service not enabled'\n");
     script
 }
 
@@ -2946,14 +3167,57 @@ async fn probe_ingress(
 }
 
 async fn wait_for_tcp(target: &str, host: &str, port: u16, node_name: &str) -> Result<()> {
-    let cmd = format!(
-        "sh -eu -c 'host=$1; port=$2; for _ in $(seq 1 120); do out=$(ss -ltn); if printf \"%s\\n\" \"$out\" | grep -qE \"(^|[[:space:]])(\\[?$host\\]?|\\*|0\\.0\\.0\\.0|\\[::\\]):$port([[:space:]]|$)\"; then exit 0; fi; sleep 0.5; done; echo \"timed out waiting for $host:$port\" >&2; exit 1' _ {} {port}",
-        shell_quote(host),
-    );
+    let cmd = listens_command(host, port, 120, Look::Any);
     ssh::run(target, &cmd)
         .await
         .with_context(|| format!("node '{node_name}' did not listen on {host}:{port}"))?;
     Ok(())
+}
+
+/// Whose listener the host's look waits for.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Look<'a> {
+    /// Any program's.
+    Any,
+    /// The program `name`'s own, in the network namespace `namespace` when it
+    /// runs in one (a single node's ingress), else in the host's.
+    Program {
+        name: &'a str,
+        namespace: Option<&'a str>,
+    },
+}
+
+/// The host's own look, every half second `tries` times, for a listener on
+/// `host` and `port` (or on every address), whose `look` says: it ends 0 once
+/// there is one.
+pub(crate) fn listens_command(host: &str, port: u16, tries: u32, look: Look<'_>) -> String {
+    const LOOK: &str = r#"host=$1; port=$2; tries=$3; program=$4; namespace=$5
+host=$(printf '%s\n' "$host" | sed 's/[.]/\\./g')
+at="(^|[[:space:]])(\[?$host\]?|\*|0\.0\.0\.0|\[::\]):$port([[:space:]]|$)"
+for _ in $(seq 1 "$tries"); do
+    if [ -z "$program" ]; then
+        if ss -ltn | grep -qE "$at"; then exit 0; fi
+    elif [ -z "$namespace" ]; then
+        if sudo -n ss -ltnp | grep -E "$at" | grep -qF "((\"$program\","; then exit 0; fi
+    elif sudo -n ss -N "$namespace" -ltnp | grep -E "$at" | grep -qF "((\"$program\","; then
+        exit 0
+    fi
+    sleep 0.5
+done
+echo "timed out waiting for $1:$port" >&2
+exit 1
+"#;
+    let (program, namespace) = match look {
+        Look::Any => ("", ""),
+        Look::Program { name, namespace } => (name, namespace.unwrap_or("")),
+    };
+    format!(
+        "sh -eu -c {} _ {} {port} {tries} {} {}",
+        shell_quote(LOOK),
+        shell_quote(host),
+        shell_quote(program),
+        shell_quote(namespace),
+    )
 }
 
 /// What the dry run says of each pool volume that is a bucket: its name and prefix, never its key.

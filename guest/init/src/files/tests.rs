@@ -1296,3 +1296,433 @@ async fn a_user_can_be_named_by_number() {
     let written = machine.write(b"/open/theirs", b"x").await.unwrap();
     assert_eq!((written.uid, written.gid), (65534, 65534));
 }
+
+/// Whether this process holds the file at `path` open: what an opened file
+/// is let go by.
+fn held(path: &Path) -> bool {
+    let wanted = path.as_os_str().as_bytes();
+    fs::read_dir("/proc/self/fd").unwrap().flatten().any(|fd| {
+        fs::read_link(fd.path()).is_ok_and(|to| {
+            let to = to.as_os_str().as_bytes();
+            to == wanted || to.strip_prefix(wanted) == Some(b" (deleted)")
+        })
+    })
+}
+
+fn piece(offset: u64, length: u64) -> proto::OpenRequest {
+    proto::OpenRequest {
+        request: Some(proto::open_request::Request::Piece(proto::Piece {
+            offset,
+            length,
+        })),
+    }
+}
+
+async fn chunk(answers: &mut tonic::Streaming<proto::Opened>) -> Vec<u8> {
+    match answers
+        .message()
+        .await
+        .unwrap()
+        .and_then(|opened| opened.opened)
+    {
+        Some(proto::opened::Opened::Piece(piece)) => piece.bytes,
+        other => panic!("a piece, not {other:?}"),
+    }
+}
+
+/// An opened file is the file that was at the path at its opening, read at
+/// the offsets asked in any order, whatever is renamed over the path or
+/// removed from it meanwhile; it is let go when the caller ends what it asks,
+/// and when the call is cut.
+#[tokio::test]
+async fn an_opened_file_is_the_one_at_its_path_at_the_opening_until_it_is_let_go() {
+    const SIZE: usize = 3 << 20;
+    let machine = Machine::start().await;
+    let at = machine.at("/home/me/state");
+    fs::write(&at, vec![b'A'; SIZE]).unwrap();
+
+    let (ask, asked) = mpsc::channel(4);
+    ask.send(proto::OpenRequest {
+        request: Some(proto::open_request::Request::Start(proto::OpenStart {
+            path: b"state".to_vec(),
+            user: None,
+        })),
+    })
+    .await
+    .unwrap();
+    let mut answers = machine
+        .client
+        .clone()
+        .open(ReceiverStream::new(asked))
+        .await
+        .unwrap()
+        .into_inner();
+    let Some(proto::opened::Opened::Entry(entry)) = answers
+        .message()
+        .await
+        .unwrap()
+        .and_then(|opened| opened.opened)
+    else {
+        panic!("an open answers its entry first");
+    };
+    assert_eq!(entry.size, SIZE as u64);
+    ask.send(piece(0, 1 << 15)).await.unwrap();
+    assert_eq!(chunk(&mut answers).await, vec![b'A'; 1 << 15]);
+
+    fs::write(machine.at("/home/me/state.new"), vec![b'B'; SIZE / 2]).unwrap();
+    fs::rename(machine.at("/home/me/state.new"), &at).unwrap();
+    ask.send(piece(2 << 20, 1 << 15)).await.unwrap();
+    assert_eq!(
+        chunk(&mut answers).await,
+        vec![b'A'; 1 << 15],
+        "renamed over"
+    );
+    fs::remove_file(&at).unwrap();
+    ask.send(piece(1 << 20, 5)).await.unwrap();
+    assert_eq!(
+        chunk(&mut answers).await,
+        b"AAAAA",
+        "removed, and asked out of order"
+    );
+    ask.send(piece(SIZE as u64 - 3, 10)).await.unwrap();
+    assert_eq!(chunk(&mut answers).await, b"AAA", "fewer at the end");
+    ask.send(piece(SIZE as u64, 10)).await.unwrap();
+    assert!(chunk(&mut answers).await.is_empty(), "none past it");
+    ask.send(piece(0, 8 << 20)).await.unwrap();
+    assert_eq!(
+        chunk(&mut answers).await.len(),
+        1 << 20,
+        "a piece is a MiB at most"
+    );
+
+    assert!(held(&at));
+    drop(ask);
+    assert!(
+        answers.message().await.unwrap().is_none(),
+        "ended as its caller ended"
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!held(&at), "let go once its caller ended what it asks");
+
+    // A call cut: what its caller asks never ends, and the call is dropped.
+    fs::write(&at, vec![b'C'; 10]).unwrap();
+    let start = proto::OpenRequest {
+        request: Some(proto::open_request::Request::Start(proto::OpenStart {
+            path: b"/home/me/state".to_vec(),
+            user: None,
+        })),
+    };
+    let socket = machine._dir.path().join("files.sock");
+    let connection = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+    let cut = connection.try_clone().unwrap();
+    connection.set_nonblocking(true).unwrap();
+    let connection = std::sync::Mutex::new(Some(connection));
+    let channel = tonic::transport::Endpoint::from_static("http://localhost")
+        .connect_with_connector(tower::service_fn(move |_: tonic::transport::Uri| {
+            let taken = connection.lock().unwrap().take();
+            async move {
+                let taken = taken.ok_or_else(|| std::io::Error::other("one connection only"))?;
+                tokio::net::UnixStream::from_std(taken).map(hyper_util::rt::TokioIo::new)
+            }
+        }))
+        .await
+        .unwrap();
+    let _answers = FilesClient::new(channel)
+        .open(tokio_stream::iter([start]).chain(tokio_stream::pending()))
+        .await
+        .unwrap()
+        .into_inner();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(held(&at));
+    cut.shutdown(std::net::Shutdown::Both).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!held(&at), "let go once the call was cut");
+}
+
+/// Only a regular file that is there is opened.
+#[tokio::test]
+async fn only_a_regular_file_is_opened() {
+    let machine = Machine::start().await;
+    fs::create_dir(machine.at("/home/me/dir")).unwrap();
+    for (path, code) in [
+        (&b"nothing-here"[..], Code::NotFound),
+        (&b"dir"[..], Code::FailedPrecondition),
+    ] {
+        let start = proto::OpenRequest {
+            request: Some(proto::open_request::Request::Start(proto::OpenStart {
+                path: path.to_vec(),
+                user: None,
+            })),
+        };
+        let refused = machine
+            .client
+            .clone()
+            .open(tokio_stream::iter([start]))
+            .await
+            .map(|_| ())
+            .expect_err("refused");
+        assert_eq!(
+            refused.code(),
+            code,
+            "{}: {refused:?}",
+            String::from_utf8_lossy(path)
+        );
+    }
+}
+
+/// A start of an open of `path`.
+fn opening(path: &[u8]) -> proto::OpenRequest {
+    proto::OpenRequest {
+        request: Some(proto::open_request::Request::Start(proto::OpenStart {
+            path: path.to_vec(),
+            user: None,
+        })),
+    }
+}
+
+/// The entry an opened or read file is said to have is of that file, never of
+/// one renamed over its path as it was opened: its size is what is read of it,
+/// for Read and for Open, while the path is renamed over again and again.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_entry_of_a_file_opened_is_of_the_file_opened_while_its_path_is_renamed_over() {
+    let machine = Machine::start().await;
+    let at = machine.at("/home/me/state");
+    let new = machine.at("/home/me/state.new");
+    fs::write(&at, vec![b'0'; 1000]).unwrap();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let renaming = std::thread::spawn({
+        let (at, new, stop) = (at.clone(), new.clone(), std::sync::Arc::clone(&stop));
+        move || {
+            let mut round = 0usize;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                round += 1;
+                fs::write(
+                    &new,
+                    vec![b'0' + (round % 10) as u8; 1000 * (1 + round % 3)],
+                )
+                .unwrap();
+                fs::rename(&new, &at).unwrap();
+                std::thread::sleep(Duration::from_micros(300));
+            }
+        }
+    });
+    let (mut reads, mut opens) = (0, 0);
+    for _ in 0..300 {
+        let mut said = machine
+            .client
+            .clone()
+            .read(ReadRequest {
+                path: b"state".to_vec(),
+                offset: None,
+                length: None,
+                user: None,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let (mut size, mut arrived) = (None, 0);
+        while let Some(read) = said.message().await.unwrap() {
+            match read.read {
+                Some(read::Read::Entry(entry)) => size = Some(entry.size),
+                Some(read::Read::Chunk(chunk)) => arrived += chunk.bytes.len() as u64,
+                _ => {}
+            }
+        }
+        assert_eq!(size, Some(arrived), "a Read's entry is of the file read");
+        reads += 1;
+
+        let (ask, asked) = mpsc::channel(2);
+        ask.send(opening(b"state")).await.unwrap();
+        ask.send(piece(0, 1 << 20)).await.unwrap();
+        let mut answers = machine
+            .client
+            .clone()
+            .open(ReceiverStream::new(asked))
+            .await
+            .unwrap()
+            .into_inner();
+        let Some(proto::opened::Opened::Entry(entry)) = answers
+            .message()
+            .await
+            .unwrap()
+            .and_then(|opened| opened.opened)
+        else {
+            panic!("an open answers its entry first");
+        };
+        let bytes = chunk(&mut answers).await;
+        assert_eq!(
+            entry.size,
+            bytes.len() as u64,
+            "an Open's entry is of the file opened"
+        );
+        opens += 1;
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    renaming.join().unwrap();
+    assert_eq!((reads, opens), (300, 300));
+}
+
+/// An opening overtaken by a rename between its look and its opening is
+/// tried again, so that a file that was at the path all along is not said to
+/// be missing; one overtaken every time is.
+#[test]
+fn an_opening_overtaken_by_a_rename_is_tried_again() {
+    use super::ops::{Opening, tried};
+    let mut tries = 0;
+    let opened = tried(b"f", || {
+        tries += 1;
+        match tries {
+            1 | 2 => Err(Opening::Overtaken),
+            _ => Ok(tries),
+        }
+    });
+    assert!(matches!(opened, Ok(3)));
+    let mut tries = 0;
+    let missing = tried::<()>(b"f", || {
+        tries += 1;
+        Err(Opening::Overtaken)
+    });
+    assert!(missing.is_err());
+    assert_eq!(tries, 5, "tried a few times, then refused");
+}
+
+/// Init holds at most so many files for Open at once; one more is refused
+/// RESOURCE_EXHAUSTED until one is let go. A file whose caller asks nothing
+/// for so long is let go, and a piece asked after fails.
+#[tokio::test]
+async fn init_holds_so_many_files_open_at_most_and_lets_an_idle_one_go() {
+    let machine = Machine::start().await;
+    let at = machine.at("/home/me/f");
+    fs::write(&at, b"contents").unwrap();
+    let mut holding = Vec::new();
+    for _ in 0..super::MOST_HELD {
+        let (ask, asked) = mpsc::channel(2);
+        ask.send(opening(b"f")).await.unwrap();
+        let answers = machine
+            .client
+            .clone()
+            .open(ReceiverStream::new(asked))
+            .await
+            .unwrap()
+            .into_inner();
+        holding.push((ask, answers));
+    }
+    let refused = machine
+        .client
+        .clone()
+        .open(tokio_stream::iter([opening(b"f")]).chain(tokio_stream::pending()))
+        .await
+        .map(|_| ())
+        .expect_err("one more is refused");
+    assert_eq!(refused.code(), Code::ResourceExhausted, "{refused:?}");
+    drop(holding.pop());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (ask, asked) = mpsc::channel(2);
+    ask.send(opening(b"f")).await.unwrap();
+    let mut answers = machine
+        .client
+        .clone()
+        .open(ReceiverStream::new(asked))
+        .await
+        .expect("one let go, another held")
+        .into_inner();
+    answers.message().await.unwrap().expect("its entry");
+    drop(holding);
+
+    tokio::time::sleep(super::IDLE + Duration::from_millis(300)).await;
+    assert!(!held(&at), "let go after asking nothing for so long");
+    let _ = ask.send(piece(0, 4)).await;
+    let after = answers.message().await;
+    assert!(
+        !matches!(after, Ok(Some(_))),
+        "a piece asked of a file let go fails: {after:?}"
+    );
+}
+
+/// Measurement only: fs write and read through init at 1 MiB and 1 GiB, and
+/// a write of 10,000 small pieces, on the file system TMPDIR is on.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement"]
+async fn measure_fs_through_init() {
+    const PIECE: usize = 1 << 20;
+    let machine = Machine::start().await;
+    let median = |mut took: Vec<f64>| {
+        took.sort_by(f64::total_cmp);
+        (took[took.len() / 2], took[0], took[took.len() - 1])
+    };
+    let write = |path: &'static str, size: usize, piece: usize| {
+        let mut client = machine.client.clone();
+        async move {
+            let mut asked = vec![proto::WriteRequest {
+                path: path.as_bytes().to_vec(),
+                size: Some(size as u64),
+                ..Default::default()
+            }];
+            let mut left = size;
+            while left > 0 {
+                let now = left.min(piece);
+                asked.push(proto::WriteRequest {
+                    bytes: Some(Chunk {
+                        bytes: vec![7; now],
+                    }),
+                    ..Default::default()
+                });
+                left -= now;
+            }
+            let started = std::time::Instant::now();
+            client.write(tokio_stream::iter(asked)).await.unwrap();
+            started.elapsed().as_secs_f64() * 1000.0
+        }
+    };
+    let read = |path: &'static str, size: usize| {
+        let mut client = machine.client.clone();
+        async move {
+            let started = std::time::Instant::now();
+            let mut answers = client
+                .read(ReadRequest {
+                    path: path.as_bytes().to_vec(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            let mut got = 0usize;
+            while let Some(said) = answers.message().await.unwrap() {
+                if let Some(read::Read::Chunk(chunk)) = said.read {
+                    got += chunk.bytes.len();
+                }
+            }
+            assert_eq!(got, size);
+            started.elapsed().as_secs_f64() * 1000.0
+        }
+    };
+    for (what, size, rounds) in [("1 MiB", 1usize << 20, 21), ("1 GiB", 1usize << 30, 3)] {
+        let (mut wrote, mut read_back) = (Vec::new(), Vec::new());
+        for _ in 0..rounds {
+            wrote.push(write("/home/me/big", size, PIECE).await);
+            read_back.push(read("/home/me/big", size).await);
+        }
+        println!(
+            "MEASURED fs write {what}: median {:.1} ms (range {:.1}..{:.1})",
+            median(wrote.clone()).0,
+            median(wrote.clone()).1,
+            median(wrote).2
+        );
+        println!(
+            "MEASURED fs read {what}: median {:.1} ms (range {:.1}..{:.1})",
+            median(read_back.clone()).0,
+            median(read_back.clone()).1,
+            median(read_back).2
+        );
+    }
+    let mut small = Vec::new();
+    for _ in 0..7 {
+        small.push(write("/home/me/small", 10_000 * 100, 100).await);
+    }
+    println!(
+        "MEASURED a write of 10,000 pieces of 100 bytes: median {:.1} ms (range {:.1}..{:.1})",
+        median(small.clone()).0,
+        median(small.clone()).1,
+        median(small).2
+    );
+}

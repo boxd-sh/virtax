@@ -12,6 +12,11 @@ mod cluster_part;
 #[cfg(test)]
 mod cluster_part_tests;
 mod control_api;
+mod disk;
+#[cfg(test)]
+mod disk_tests;
+#[cfg(test)]
+mod drivers_tests;
 #[cfg(any(test, feature = "try"))]
 mod endpoint;
 #[cfg(test)]
@@ -27,6 +32,8 @@ mod follows_tests;
 #[cfg(all(test, unix))]
 mod forward_tests;
 #[cfg(test)]
+mod ingress_answers_tests;
+#[cfg(test)]
 mod join_tests;
 #[cfg(test)]
 mod kernels_tests;
@@ -34,6 +41,8 @@ mod kernels_tests;
 mod license_tests;
 #[cfg(test)]
 mod machines_block_tests;
+#[cfg(test)]
+mod memory_tests;
 #[cfg(test)]
 mod module_load_tests;
 #[cfg(test)]
@@ -54,6 +63,8 @@ mod render;
 mod single_node_stays_tests;
 #[cfg(test)]
 mod single_node_tests;
+#[cfg(test)]
+mod skipped_tests;
 mod spec;
 mod ssh;
 mod state;
@@ -110,6 +121,10 @@ Quickstart:
 Requirements:
   - Target hosts: a Linux with systemd of Debian's family (Debian, Ubuntu 24.04 or later) or of
     Fedora's and RHEL's, on an architecture the release carries (x86_64, aarch64)
+  - Memory: 2 GiB at the least for a host with a worker, a single node's included (4 GiB or more
+    recommended), and 512 MiB for a host of a control or an ingress node (1 GiB recommended)
+  - Disk: 20 GiB free (or 2% of it, when that is more) where a worker keeps its layers
+    (storage.local), besides the pool file when a file pool is on the same file system
   - Access: non-interactive SSH (~/.ssh/config, ssh-agent, ProxyJump) and passwordless sudo
   - Workers: /dev/kvm, NVMe-oF storage (a file pool only in a cluster of one worker), and a
     kernel of 6.17 or later the host module is built for on the worker (a distribution's

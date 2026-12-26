@@ -59,6 +59,9 @@ pub struct Shared {
     /// each woken once as room comes back (see [`Shared::room_came_back`]).
     waiting_for_room: Mutex<Vec<std::sync::Weak<super::layer::Layer>>>,
     pub layers_root: PathBuf,
+    /// Which layers here follow which, read once at the start (see
+    /// [`super::Engine::new`]).
+    pub followers: super::layer::Followers,
     pub memory_root: PathBuf,
     pub pools: Pools,
     /// Segments given back while a write of them was on its way: given back
@@ -91,6 +94,9 @@ pub struct Shared {
     pub looks_held: AtomicBool,
     /// Set by a test: no live layer gives back segments of its log.
     pub give_back_held: AtomicBool,
+    /// Set by a test: a guest's write that waits for room does not ask the
+    /// pool for it, so what comes back goes to the push.
+    pub room_asks_held: AtomicBool,
     /// The identity of the local store, once the server has it: an engine
     /// made without one refuses nothing for its store.
     pub identity: std::sync::OnceLock<Arc<crate::identity::Identity>>,
@@ -132,6 +138,7 @@ impl Shared {
             room_woken: (Mutex::new(()), std::sync::Condvar::new()),
             room_pause_wakes: AtomicU64::new(0),
             waiting_for_room: Mutex::new(Vec::new()),
+            followers: super::layer::Followers::default(),
             layers_root,
             memory_root,
             segment: pools.segment,
@@ -148,6 +155,7 @@ impl Shared {
             cleaning_held: AtomicBool::new(false),
             looks_held: AtomicBool::new(false),
             give_back_held: AtomicBool::new(false),
+            room_asks_held: AtomicBool::new(false),
             droppable: writer.droppable,
             identity: std::sync::OnceLock::new(),
             given_back_later: Mutex::new(Vec::new()),

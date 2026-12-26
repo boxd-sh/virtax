@@ -1518,6 +1518,54 @@ pub async fn heard_for_test<C: Cluster>(cluster: &C, heard: &Hearing, told: wire
     let _ = hear(cluster, heard, said).await;
 }
 
+/// Says, for each machine on this worker, whether one of its disks waits
+/// for room in the pool or on this worker's own disk, as the storage server
+/// told; a storage server of a build before the latter tells no disk of it.
+fn told_waiting<C: Cluster>(cluster: &C, waiting: wire::TellWaiting) {
+    use crate::waiting::{Source, over, says};
+    let pool: BTreeSet<String> = waiting.volumes.into_iter().collect();
+    let here: BTreeSet<String> = waiting.disk.into_iter().collect();
+    let state = cluster.state();
+    let pool_why = cluster
+        .no_piece()
+        .unwrap_or_else(|| String::from("its disk waits for room in the pool to be freed"));
+    let here_why = format!(
+        "its disk waits for room on the worker {}'s own disk, which has {} free, under the {} it keeps for itself",
+        cluster.node(),
+        in_gib(waiting.free),
+        in_gib(waiting.reserve)
+    );
+    for (id, machine) in &state.machines {
+        if machine.on.as_ref() != Some(cluster.node()) {
+            continue;
+        }
+        let waits = |volumes: &BTreeSet<String>| {
+            machine
+                .disks
+                .iter()
+                .any(|disk| volumes.contains(&disk.volume.0))
+        };
+        for (source, volumes, why) in [
+            (Source::PoolRoom, &pool, &pool_why),
+            (Source::DiskRoom, &here, &here_why),
+        ] {
+            match waits(volumes) {
+                true => says(id, source, why),
+                false => over(id, source),
+            }
+        }
+    }
+}
+
+/// Bytes in GiB to a tenth, the tenth cut down, as the pool's words have them.
+fn in_gib(bytes: u64) -> String {
+    const GIB: u64 = 1 << 30;
+    match bytes % GIB {
+        0 => format!("{} GiB", bytes / GIB),
+        rest => format!("{}.{} GiB", bytes / GIB, rest * 10 / GIB),
+    }
+}
+
 async fn hear<C: Cluster>(
     cluster: &C,
     heard: &Hearing,
@@ -1818,29 +1866,7 @@ async fn hear<C: Cluster>(
                             .collect(),
                     );
                 }
-                T::Waiting(waiting) => {
-                    let volumes: std::collections::BTreeSet<String> =
-                        waiting.volumes.into_iter().collect();
-                    let state = cluster.state();
-                    let why = cluster.no_piece().unwrap_or_else(|| {
-                        String::from("its disk waits for room in the pool to be freed")
-                    });
-                    for (id, machine) in &state.machines {
-                        if machine.on.as_ref() != Some(cluster.node()) {
-                            continue;
-                        }
-                        match machine
-                            .disks
-                            .iter()
-                            .any(|disk| volumes.contains(&disk.volume.0))
-                        {
-                            true => {
-                                crate::waiting::says(id, crate::waiting::Source::PoolRoom, &why)
-                            }
-                            false => crate::waiting::over(id, crate::waiting::Source::PoolRoom),
-                        }
-                    }
-                }
+                T::Waiting(waiting) => told_waiting(cluster, waiting),
                 T::Saving(saving) => heard.change(|heard| {
                     heard.saving.insert(
                         MemoryLayerName::from(saving.layer),
@@ -2677,6 +2703,8 @@ mod known_tests;
 mod own_left_tests;
 #[cfg(test)]
 mod pins_tests;
+#[cfg(test)]
+mod waiting_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2733,6 +2761,7 @@ mod tests {
                         },
                         taken: None,
                         kept_in_pool: false,
+                        blocks: Vec::new(),
                         segments: Vec::new(),
                         disks: Vec::new(),
                         ready: false,

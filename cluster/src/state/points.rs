@@ -44,7 +44,46 @@ index!(
     pub ByOf on Points: String = |point| Some(point.of.clone())
 );
 
-indexes!(pub PointIndexes for Points { ByDisk, Unready, ByOf });
+/// The environment a point keeps, its machine's when it was taken, for a
+/// point that has not failed: a failed point never becomes ready and no
+/// machine is made from it, so it holds no secret and no store.
+fn kept_environment(point: &model::Point) -> Option<&model::Environment> {
+    point
+        .failed
+        .is_none()
+        .then(|| point.inside.as_ref()?.environment.as_ref())
+        .flatten()
+}
+
+index!(
+    /// The points by each secret the environment they keep names, as
+    /// (store, name): as an env value or as a secret file.
+    pub PointSecret on Points: (String, String) = |point| {
+        kept_environment(point).into_iter().flat_map(|environment| {
+            environment
+                .env
+                .values()
+                .filter_map(|value| match &value.env_value {
+                    Some(model::env_value::EnvValue::Secret(named)) => Some(named),
+                    _ => None,
+                })
+                .chain(environment.files.iter().filter_map(|file| file.secret.as_ref()))
+                .map(|named| (named.store.clone(), named.name.clone()))
+        })
+    }
+);
+
+index!(
+    /// The points by each secret store the environment they keep is taken
+    /// from.
+    pub PointEnvFrom on Points: String = |point| {
+        kept_environment(point)
+            .into_iter()
+            .flat_map(|environment| environment.env_from.iter().cloned())
+    }
+);
+
+indexes!(pub PointIndexes for Points { ByDisk, Unready, ByOf, PointSecret, PointEnvFrom });
 
 impl super::taken::Ordered for Points {
     const TAKEN: &'static str = "points_taken";

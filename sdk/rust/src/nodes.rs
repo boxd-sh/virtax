@@ -5,6 +5,7 @@ use std::pin::Pin;
 use tokio_stream::{Stream, StreamExt};
 use virtax_client::api::cluster as api;
 use virtax_client::api::cluster::event::What;
+use virtax_client::api::followed_again::FollowedAgain;
 use virtax_cluster_proto as cluster;
 
 use crate::Error;
@@ -578,8 +579,8 @@ impl Drain {
     /// What the drain is refused with, and [`Missing::NoSuchNode`](crate::Missing::NoSuchNode) when the worker
     /// leaves meanwhile.
     pub async fn wait(self) -> Result<Member, Error> {
-        let mut events = self.follow(None).await?;
-        let mut last = None;
+        let mut followed = FollowedAgain::default();
+        let mut events = self.follow(followed.after(None)).await?;
         let mut now = self.ask().await?;
         loop {
             match &now {
@@ -594,7 +595,9 @@ impl Drain {
             loop {
                 match events.next().await {
                     Some(Ok(event)) => {
-                        last = Some(event.at);
+                        if !followed.fresh(&event) {
+                            continue;
+                        }
                         if matches!(
                             event.what,
                             Some(What::NodeMembership(_) | What::NodeLeft(_))
@@ -603,7 +606,7 @@ impl Drain {
                         }
                     }
                     Some(Err(_)) | None => {
-                        events = self.follow(last).await?;
+                        events = self.follow(followed.after(None)).await?;
                         break;
                     }
                 }

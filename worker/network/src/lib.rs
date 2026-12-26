@@ -16,7 +16,7 @@ mod system;
 mod tests;
 
 pub use edge::edge_programs;
-pub use entries::egress_entries;
+pub use entries::{egress_entries, lets_reach};
 pub use error::Error;
 pub use model::{
     Action, Block, CardName, ConnectedRoute, Connections, Edge, Egress, Endpoint, Flow, HostKind,
@@ -44,9 +44,12 @@ pub use virtax_network_maps::{MOST_RULES, MTU, PIN_DIRECTORY, SINGLE_NODE_PIN_DI
 /// # Errors
 ///
 /// When nft cannot be run.
+pub use outside::keep_unanswered_at_the_edge;
+
 pub fn outside_holds(
     card: &CardName,
     nets: &std::collections::BTreeSet<std::net::Ipv4Addr>,
+    unanswered: bool,
 ) -> Result<bool, Error> {
-    outside::holds(card, nets)
+    outside::holds(card, nets, unanswered)
 }

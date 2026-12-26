@@ -54,6 +54,22 @@ static LASTS: Mutex<Vec<(String, u32, u32)>> = Mutex::new(Vec::new());
 /// and how many runs the chunk carried.
 static CHUNKS: Mutex<Vec<(String, usize)>> = Mutex::new(Vec::new());
 
+/// Every round a fake worker-1 was sent, by every test, empty or not: the
+/// machine and the round.
+static ROUNDS: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
+
+/// How many rounds a fake worker-1 was sent of `machine`.
+fn rounds_of(machine: &str) -> usize {
+    ROUNDS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(of, _)| of == machine)
+        .map(|(_, round)| *round)
+        .collect::<BTreeSet<u32>>()
+        .len()
+}
+
 /// Taps the stand-in vmms refuse to hold.
 static HOLD_REFUSED: std::sync::LazyLock<Mutex<BTreeSet<String>>> =
     std::sync::LazyLock::new(Mutex::default);
@@ -88,6 +104,16 @@ static ANSWERED_LATE: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 /// When a fake worker-1 was asked each Pushed, by every test, in order.
 static PUSHED_AT: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+
+/// The blocks and nets a fake vmm held when it saved the state of a machine
+/// named `…as-held…`, by machine: a fake vmm that takes such a state holds
+/// what the state had, as a vmm carries on a state kept with other devices
+/// than its machine has (a device the state lacks left out, one only the
+/// state has stood in for, with no volume or address of its own).
+static SAVED_DEVICES: Mutex<BTreeMap<String, SavedDevices>> = Mutex::new(BTreeMap::new());
+
+/// The blocks and the nets a fake vmm held at a save, by name.
+type SavedDevices = (Vec<String>, Vec<String>);
 
 /// How far short of where it was told a fake worker-1 answers late.
 const SEGMENT_BEHIND: u64 = 64 << 20;
@@ -203,6 +229,7 @@ impl crate::proto::workers_server::Workers for TakesPages {
                 machine.clone_from(&chunk.machine);
                 round = chunk.round;
                 AGAINS.lock().unwrap().push((machine.clone(), chunk.again));
+                ROUNDS.lock().unwrap().push((machine.clone(), round));
                 if (machine.contains("stalls-once") && chunk.again == 0)
                     || (machine.contains("stalls-twice") && chunk.again < 2)
                 {
@@ -517,6 +544,8 @@ struct Module {
     at_freeze: Vec<(u64, u64)>,
     /// Runs written just before each ask, the first entry for the first ask.
     asks: std::collections::VecDeque<Vec<(u64, u64)>>,
+    /// Runs written before the guard's ask and before every ask after it.
+    from_guard: Option<FromGuard>,
     /// A run written while a round reads the machine's memory: the first read
     /// writes it, once.
     during_read: Vec<(u64, u64)>,
@@ -536,6 +565,44 @@ struct Module {
     /// copy to the caller fails: the marks it took are lost.
     failing_ask: Option<usize>,
     asked: usize,
+}
+
+/// Runs a machine writes from the guard of its move's rounds on. The guard's
+/// is the first ask after one with no round sent between them: every other
+/// ask before it follows a round, and a round the switch waits for (when its
+/// disks or volumes are not ready yet) is a round like any.
+struct FromGuard {
+    machine: String,
+    runs: Vec<(u64, u64)>,
+    /// How many rounds were sent at the last ask, none before the first.
+    rounds_then: Option<usize>,
+    /// How many rounds were sent at each ask from the guard's on.
+    asked: Vec<usize>,
+}
+
+impl FromGuard {
+    fn new(machine: &str, runs: Vec<(u64, u64)>) -> Self {
+        Self {
+            machine: machine.to_owned(),
+            runs,
+            rounds_then: None,
+            asked: Vec::new(),
+        }
+    }
+
+    /// What is written before this ask.
+    fn ask(&mut self) -> Vec<(u64, u64)> {
+        let rounds = rounds_of(&self.machine);
+        let at_guard = self.rounds_then == Some(rounds);
+        self.rounds_then = Some(rounds);
+        match at_guard || !self.asked.is_empty() {
+            true => {
+                self.asked.push(rounds);
+                self.runs.clone()
+            }
+            false => Vec::new(),
+        }
+    }
 }
 
 /// How a fake host module answers what its regions are.
@@ -836,7 +903,10 @@ impl Memory for FakeMemory {
         let mut module = self.0.lock().unwrap();
         let ask = module.asked;
         module.asked += 1;
-        let written = module.asks.pop_front().unwrap_or_default();
+        let mut written = module.asks.pop_front().unwrap_or_default();
+        if let Some(from_guard) = module.from_guard.as_mut() {
+            written.extend(from_guard.ask());
+        }
         module.pending.extend(written);
         if module.failing_ask == Some(ask) {
             module.pending.clear();
@@ -1160,6 +1230,9 @@ struct StartsOf {
     /// The vmms' machines end as they start, before they run, with this
     /// reason, none as a vmm of an older build gives.
     ending: Mutex<Option<Option<String>>>,
+    /// The vmms refuse every start as a vmm that cannot build the machine on
+    /// its host does (CannotStart), with this reason.
+    cannot_build: Mutex<Option<String>>,
     asked: std::sync::atomic::AtomicUsize,
     /// The vmms are of a build that cannot be built ahead for a machine.
     old: std::sync::atomic::AtomicBool,
@@ -1379,10 +1452,29 @@ impl Vmm for FakeVmm {
                     states.restore(&machine, &state.bytes)?;
                 }
             }
-            held.holding = Some((
-                request.machine.unwrap_or_default(),
-                machine::Phase::Stopped.into(),
-            ));
+            let mut taken = request.machine.unwrap_or_default();
+            let saved = SAVED_DEVICES.lock().unwrap().get(&taken.id).cloned();
+            if let Some((blocks, nets)) = saved.filter(|_| held.taken_with_state) {
+                taken.blocks.retain(|block| blocks.contains(&block.name));
+                for block in &blocks {
+                    if !taken.blocks.iter().any(|held| held.name == *block) {
+                        taken.blocks.push(machine::Block {
+                            name: block.clone(),
+                            volume: String::new(),
+                        });
+                    }
+                }
+                taken.nets.retain(|net| nets.contains(&net.name));
+                for net in &nets {
+                    if !taken.nets.iter().any(|held| held.name == *net) {
+                        taken.nets.push(machine::Net {
+                            name: net.clone(),
+                            address: String::new(),
+                        });
+                    }
+                }
+            }
+            held.holding = Some((taken, machine::Phase::Stopped.into()));
         }
         self.6.gate.pass(overtaken::Step::Take).await;
         self.busy()
@@ -1484,6 +1576,15 @@ impl Vmm for FakeVmm {
         if self.6.refusing.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(Status::failed_precondition(
                 "the state cannot be read: it is not a state a vmm saved",
+            ));
+        }
+        let cannot_build = self.6.cannot_build.lock().unwrap().clone();
+        if let Some(why) = cannot_build {
+            return Err(virtax_program::failure(
+                tonic::Code::Unavailable,
+                format!("the machine cannot start: {why}"),
+                "virtax.machine.CannotStart",
+                &machine::CannotStart { why },
             ));
         }
         let ending = self.6.ending.lock().unwrap().clone();
@@ -1644,6 +1745,23 @@ impl Vmm for FakeVmm {
             });
             if let Some(devices) = devices {
                 held.did.push(Did::Saved(devices));
+            }
+            if let Some((machine, _)) = held
+                .holding
+                .as_ref()
+                .filter(|(machine, _)| machine.id.contains("as-held"))
+            {
+                SAVED_DEVICES.lock().unwrap().insert(
+                    machine.id.clone(),
+                    (
+                        machine
+                            .blocks
+                            .iter()
+                            .map(|block| block.name.clone())
+                            .collect(),
+                        machine.nets.iter().map(|net| net.name.clone()).collect(),
+                    ),
+                );
             }
             if held
                 .holding
@@ -8916,6 +9034,7 @@ fn a_point_ready_before_it_is_taken_holds_up_no_freeze_and_no_move() {
         },
         taken: None,
         kept_in_pool: ready,
+        blocks: Vec::new(),
         segments: Vec::new(),
         disks: vec![Disk {
             name: "root".into(),

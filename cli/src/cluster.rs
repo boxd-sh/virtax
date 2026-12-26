@@ -1,6 +1,7 @@
 use clap::{Args, Subcommand, ValueEnum};
 use virtax_cluster_proto::{self as model, Health, Membership, Placement, learner, overcommit};
 use virtax_control_api::cluster::{self as api, event::What};
+use virtax_control_api::followed_again::FollowedAgain;
 use virtax_machine::proto::Phase;
 
 use crate::Ran;
@@ -839,17 +840,19 @@ impl Cluster {
                     tokio::time::sleep(FOLLOW_AGAIN_AFTER).await;
                 },
                 Self::Events(command) => {
-                    let mut after = command.after;
+                    let mut followed = FollowedAgain::default();
                     loop {
                         let request = api::EventsRequest {
-                            after,
+                            after: followed.after(command.after),
                             follow: None,
                             machine: command.machine.clone(),
                             node: command.node.clone(),
                         };
                         let mut events = control.events(request).await?.into_inner();
                         while let Ok(Some(event)) = events.message().await {
-                            after = Some(event.at);
+                            if !followed.fresh(&event) {
+                                continue;
+                            }
                             out.item(
                                 json::of(&event, "virtax.control.cluster.Event"),
                                 event_row(&event),

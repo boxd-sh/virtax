@@ -195,7 +195,7 @@ impl Said {
             // again on a new conversation: nothing to remember.
             Told::Local(_)
             | Told::Disk(_)
-            | Told::Waiting(_)
+            | Told::Waiting { .. }
             | Told::Deleted(_)
             | Told::Deleting(_)
             | Told::Unwritten { .. }

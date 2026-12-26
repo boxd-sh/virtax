@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
@@ -89,7 +89,9 @@ pub struct Layer {
     /// How many push threads of the layer have not returned.
     pushes: std::sync::atomic::AtomicUsize,
     /// Whether the last segment the push asked for was refused: the
-    /// worker's share of the pool is short. Cleared by the next one granted.
+    /// worker's share of the pool is short. Cleared by the next one granted
+    /// that leaves room above the reserve, or by the room granted to a
+    /// guest's write that waits.
     short: std::sync::atomic::AtomicBool,
     /// Whether the worker's room is within the band over what it keeps for
     /// what is new (see Engine::look_at_room): the guest's writes wait for
@@ -184,6 +186,12 @@ pub struct Layer {
     /// nothing left to sync waits for one under way to end, so that what
     /// either took up is on the disk once it answers.
     syncing: Mutex<()>,
+    /// Segments of the log filled to their end and not synced yet: synced
+    /// in the background (see `Layer::sync_filled`), so that what a freeze
+    /// finds unsynced is at most the segment the log ends in.
+    filled: Mutex<Vec<u32>>,
+    /// How far the log's writeback was begun (see `Layer::write_back`).
+    written_back: std::sync::atomic::AtomicU64,
     /// Set for a frozen layer whose end, as its freeze recorded it, neither
     /// this worker's copy nor the pool reaches (a power loss took it before
     /// it was safe): it is never told whole, so no point is ready without
@@ -193,10 +201,15 @@ pub struct Layer {
     /// [`follows`]) is still to be made safe: done before its push writes
     /// anything to the pool.
     follows_unsafe: std::sync::atomic::AtomicBool,
+    /// Held while the link is made safe, by the sync thread or the push.
+    follows_making: Mutex<()>,
     /// Held while the record of where the layer ends is written or taken
     /// away: a refused freeze's record, written late by a slow disk, is taken
     /// away once written, and never after a later freeze wrote its own.
     recording: Mutex<()>,
+    /// The last freeze refused (see `freeze_begun`), 0 for none: its record,
+    /// however late its write begins, is never written.
+    freeze_refused: std::sync::atomic::AtomicU64,
     /// How many freezes of the layer were begun: a refused one's record is
     /// taken away only while no later one was begun.
     freezes: std::sync::atomic::AtomicU64,
@@ -715,6 +728,9 @@ pub struct Replayed {
 
 impl Layer {
     pub fn new(name: LayerName, store: Arc<LayerStore>, mut map: ExtentMap, log: Log) -> Arc<Self> {
+        // Written back from where the log ends as it is opened: what it
+        // holds already is no write of this run.
+        let opened_at = log.end;
         map.count_in(store.segment_size());
         Arc::new(Self {
             tag: tag(name.as_str()),
@@ -736,9 +752,13 @@ impl Layer {
             starved: std::sync::atomic::AtomicBool::new(false),
             removed: std::sync::atomic::AtomicBool::new(false),
             syncing: Mutex::new(()),
+            filled: Mutex::new(Vec::new()),
+            written_back: std::sync::atomic::AtomicU64::new(opened_at),
             short_of_frozen: std::sync::atomic::AtomicBool::new(false),
             follows_unsafe: std::sync::atomic::AtomicBool::new(false),
+            follows_making: Mutex::new(()),
             recording: Mutex::new(()),
+            freeze_refused: std::sync::atomic::AtomicU64::new(0),
             freezes: std::sync::atomic::AtomicU64::new(0),
             pushes: std::sync::atomic::AtomicUsize::new(0),
             short: std::sync::atomic::AtomicBool::new(false),
@@ -2301,6 +2321,10 @@ impl Layer {
         if log.end % segment + bytes > segment {
             let ordinal = self.store.ordinal(log.end);
             log.ends.insert(ordinal, log.end);
+            self.filled
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(ordinal);
             log.end = (u64::from(ordinal) + 1) * segment + BLOCK_U64;
         }
         let at = log.end;
@@ -2326,7 +2350,101 @@ impl Layer {
         log.seq += 1;
         if log.end.is_multiple_of(segment) {
             log.ends.insert(self.store.ordinal(at), log.end);
+            self.filled
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(self.store.ordinal(at));
             log.end += BLOCK_U64;
+        }
+        Ok(())
+    }
+
+    /// Begins the writeback of what the log holds past where it was begun
+    /// last, without waiting for it: so that little of the copy is left dirty
+    /// for a hold's sync of its small files to write out, on a file system
+    /// that writes a file's new data with the next commit of its journal.
+    pub fn write_back(&self) {
+        let end = self.log().end;
+        // Never below where this copy's own log begins, nor into a file the
+        // log does not have: a write back makes nothing.
+        let from = self
+            .written_back
+            .swap(end, std::sync::atomic::Ordering::AcqRel)
+            .max(self.store.local_from());
+        if end <= from {
+            return;
+        }
+        let segment = self.store.segment_size();
+        let mut at = from;
+        while at < end {
+            let ordinal = self.store.ordinal(at);
+            let stop = end.min((u64::from(ordinal) + 1) * segment);
+            if let Ok(file) = self.store.existing(ordinal) {
+                use std::os::fd::AsRawFd as _;
+                // SAFETY: a valid fd, a range within its file, and a flag that
+                // only begins writeback.
+                let _ = unsafe {
+                    libc::sync_file_range(
+                        file.as_raw_fd(),
+                        (at % segment) as libc::off64_t,
+                        (stop - at) as libc::off64_t,
+                        libc::SYNC_FILE_RANGE_WRITE,
+                    )
+                };
+            }
+            at = stop;
+        }
+    }
+
+    /// Syncs the segments of the copy's log filled since the last time: off
+    /// every guest path and every hold (see `filled`). One whose sync fails
+    /// stays dirty, for the next sync of the layer.
+    pub fn sync_filled(&self) {
+        let filled = std::mem::take(
+            &mut *self
+                .filled
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        if filled.is_empty() {
+            return;
+        }
+        let _syncing = self
+            .syncing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for ordinal in filled {
+            if !self.log().dirty.contains(&ordinal) {
+                continue;
+            }
+            match self.store.sync(ordinal) {
+                Ok(()) => {
+                    self.log().dirty.remove(&ordinal);
+                }
+                Err(error) => {
+                    tracing::warn!(layer = %self.name, ordinal, %error, "a filled segment of the log was not synced on this worker's disk; it is synced again with the layer");
+                }
+            }
+        }
+    }
+
+    /// Syncs what of the copy's log lies from segment `from` on: the part
+    /// the pool does not have yet, at a freeze with the push behind.
+    pub fn sync_from(&self, from: u32) -> Result<(), StoreError> {
+        let _syncing = self
+            .syncing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let tail: Vec<u32> = self
+            .log()
+            .dirty
+            .iter()
+            .copied()
+            .filter(|ordinal| *ordinal >= from)
+            .collect();
+        for ordinal in &tail {
+            self.store.sync(*ordinal)?;
+            self.log().dirty.remove(ordinal);
         }
         Ok(())
     }
@@ -2970,23 +3088,50 @@ fn local_slot(dir: &Path, slot: u8) -> std::path::PathBuf {
 fn decoded(
     layer_tag: u64,
     slot: u8,
-    read: impl Fn(u64, &mut [u8]) -> Option<()>,
-) -> Option<Checkpoint> {
+    read: impl Fn(u64, &mut [u8]) -> Result<Option<()>, EngineError>,
+) -> Result<Option<Checkpoint>, EngineError> {
     let mut head = vec![0; BLOCK];
-    read(0, &mut head)?;
-    let header = MapHeader::decode(&head).ok()?;
-    if header.tag != layer_tag || header.log_end < BLOCK_U64 {
-        return None;
+    if read(0, &mut head)?.is_none() {
+        return Ok(None);
     }
-    let mut body = vec![0; usize::try_from(header.stream_bytes() - BLOCK_U64).ok()?];
-    read(BLOCK_U64, &mut body)?;
-    let extents = decode_extents(&header, &body).ok()?;
-    Some(Checkpoint {
+    let Ok(header) = MapHeader::decode(&head) else {
+        return Ok(None);
+    };
+    if header.tag != layer_tag || header.log_end < BLOCK_U64 {
+        return Ok(None);
+    }
+    let Ok(len) = usize::try_from(header.stream_bytes() - BLOCK_U64) else {
+        return Ok(None);
+    };
+    let mut body = vec![0; len];
+    if read(BLOCK_U64, &mut body)?.is_none() {
+        return Ok(None);
+    }
+    let Ok(extents) = decode_extents(&header, &body) else {
+        return Ok(None);
+    };
+    Ok(Some(Checkpoint {
         extents,
         at: header.log_end,
         seq: header.next_seq,
         slot,
-    })
+    }))
+}
+
+/// Reads `into` at `from` of a checkpoint stream held in `places`: none
+/// where the stream has no place there (a slot not whole), and the pool's
+/// failure as a failure, never as a slot with nothing in it.
+fn read_slot(
+    layout: Stream,
+    places: &BTreeMap<u32, PoolPlace>,
+    from: u64,
+    into: &mut [u8],
+) -> Result<Option<()>, EngineError> {
+    match layout.read(places, from, into) {
+        Ok(()) => Ok(Some(())),
+        Err(EngineError::Invalid(_)) => Ok(None),
+        Err(failure) => Err(failure),
+    }
 }
 
 /// A checkpoint slot of a layer that held two places or more for one of its
@@ -3087,8 +3232,9 @@ pub fn settle_checkpoint_slots(
                 })
                 .collect();
             let Some(read) = decoded(layer_tag, slot, |from, into| {
-                layout.read(&chosen, from, into).ok()
-            }) else {
+                read_slot(layout, &chosen, from, into)
+            })?
+            else {
                 continue;
             };
             match &best {
@@ -3152,7 +3298,7 @@ pub fn newest_checkpoint(
     pooled: &BTreeMap<u32, PoolPlace>,
     segment: u64,
     layer_tag: u64,
-) -> Option<Checkpoint> {
+) -> Result<Option<Checkpoint>, EngineError> {
     let mut found = Vec::new();
     if let Some(dir) = dir {
         for slot in 0..2u8 {
@@ -3160,10 +3306,15 @@ pub fn newest_checkpoint(
                 continue;
             };
             found.extend(decoded(layer_tag, slot, |from, into| {
-                let from = usize::try_from(from).ok()?;
-                into.copy_from_slice(stream.get(from..from + into.len())?);
-                Some(())
-            }));
+                let Some(local) = usize::try_from(from)
+                    .ok()
+                    .and_then(|from| stream.get(from..from + into.len()))
+                else {
+                    return Ok(None);
+                };
+                into.copy_from_slice(local);
+                Ok(Some(()))
+            })?);
         }
     }
     let layout = Stream { segment };
@@ -3172,10 +3323,22 @@ pub fn newest_checkpoint(
             continue;
         }
         found.extend(decoded(layer_tag, slot as u8, |from, into| {
-            layout.read(places, from, into).ok()
-        }));
+            read_slot(layout, places, from, into)
+        })?);
     }
-    found.into_iter().max_by_key(|checkpoint| checkpoint.seq)
+    Ok(found.into_iter().max_by_key(|checkpoint| checkpoint.seq))
+}
+
+/// A failure to read layer `name`'s checkpoints from the pool, said as such.
+pub fn checkpoints_unread(name: &LayerName, failure: EngineError) -> EngineError {
+    match failure {
+        EngineError::Pool(super::pool::PoolFailure(why)) => {
+            EngineError::Pool(super::pool::PoolFailure(format!(
+                "the checkpoints of layer {name} could not be read from the pool: {why}"
+            )))
+        }
+        failure => failure,
+    }
 }
 
 /// Takes a snapshot of the map once the log has grown enough since the last
@@ -3371,7 +3534,9 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
     let _ended = PushEnded(layer);
     // What the layer follows is safe before anything of it is: a power loss
     // never leaves its pushed writes with nothing that finds them.
-    layer.make_follows_safe();
+    if !layer.link_made_safe(shared) {
+        return;
+    }
     let segment = shared.segment;
     let mut told_at = Instant::now();
     let mut wait = Duration::from_millis(50);
@@ -4302,9 +4467,26 @@ fn log_place(
     layer
         .starved
         .store(false, std::sync::atomic::Ordering::Release);
-    layer
-        .short
-        .store(false, std::sync::atomic::Ordering::Release);
+    // A grant says the pool is no longer short only where it leaves room
+    // above the reserve: one that takes the last segment over it leaves the
+    // pool as short as the refusal before, and the guest's writes that wait
+    // go on only once their own room is granted. Asked only after a refusal,
+    // so a grant at a pool with room asks nothing more.
+    // Asked only after a refusal of the push's own (not while the pool is
+    // only within the band over its reserve, which its looks clear).
+    let still_short = layer.short.load(std::sync::atomic::Ordering::Acquire)
+        && shared
+            .cluster
+            .room()
+            .is_some_and(|(free, kept)| free <= kept);
+    layer.trace(|| {
+        format!("the push is granted segment {ordinal}: the pool is short still: {still_short}")
+    });
+    if !still_short {
+        layer
+            .short
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
     let place = taken(shared, &layer.name, segment, SegmentKind::Log, ordinal)?;
     layer.store.set_place(ordinal, place.clone());
     layer.changed.notify_all();
@@ -4591,6 +4773,12 @@ fn room_for_waiting(shared: &Shared, layer: &Arc<Layer>) {
     if wanted == 0 {
         return;
     }
+    if shared
+        .room_asks_held
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return;
+    }
     hand_back_kept(shared, layer);
     let first = {
         let log = layer.log();
@@ -4754,95 +4942,314 @@ pub const SAFE: &str = "safe";
 /// ends, written and made safe before the freeze is told.
 pub const FROZEN: &str = "frozen";
 
-/// The file in a live layer's dir, made by a freeze, that names the layer
-/// it follows: what a restart goes on in when the cluster never heard of
-/// the freeze.
-pub const FOLLOWS: &str = "follows";
+pub use super::store::FOLLOWS;
 
-/// Records in new live layer `next`'s dir that it follows `frozen`: written
-/// in place on the freeze's hold, not synced there (see
+/// How long a new live layer's push waits for its link to be made safe by
+/// the freeze's sync thread before it makes it safe itself.
+const LINK_WAITS: Duration = Duration::from_secs(5);
+
+/// Records that new live layer `next`, made by a freeze of `frozen` with its
+/// link already in its dir (see [`LayerStore::open_following`]), follows it:
+/// its link is made safe off the hold, before anything of it is pushed (see
 /// [`Layer::make_follows_safe`]). A link torn or left empty (the program
 /// ended between the file's making and its write, before the layer took any
 /// write) reads as no link: the layer it would name holds nothing.
-pub fn follows(next: &Layer, frozen: &LayerName) -> std::io::Result<()> {
-    fs::write(
-        next.store.dir().join(FOLLOWS),
-        format!("{frozen}\n{}\n", next.name),
-    )?;
+pub fn follows(followers: &Followers, next: &Layer, frozen: &LayerName) {
+    // After the file, which the layer's opening wrote: the table never
+    // names a link the disk lacks for long, and no walk of this layer runs
+    // meanwhile (its volume is warm here).
+    followers.add(frozen, &next.name, next.store.dir().to_path_buf());
     next.follows_unsafe
         .store(true, std::sync::atomic::Ordering::Release);
-    Ok(())
 }
 
-/// The layers whose dirs under `root` record that they follow `frozen`:
-/// the live layer a freeze here made of it, one at the most.
-pub fn followed_by(root: &Path, frozen: &LayerName) -> Vec<LayerName> {
-    let Ok(dirs) = fs::read_dir(root) else {
-        return Vec::new();
-    };
-    let mut followers: Vec<LayerName> = dirs
-        .filter_map(Result::ok)
-        .filter_map(|entry| fs::read_to_string(entry.path().join(FOLLOWS)).ok())
-        .filter_map(|record| {
-            let mut lines = record.lines();
-            match (lines.next(), lines.next()) {
-                (Some(follows), Some(name)) if follows == frozen.as_str() => {
-                    Some(LayerName::from(name))
-                }
-                _ => None,
+/// The link the layer whose dir is `dir` has: the layer followed, and the
+/// one that follows it. None when it has none, or one torn (bytes that are
+/// not text among them: a write cut inside a name); a failure to read it
+/// otherwise is said as such.
+fn link_at(dir: &Path) -> std::io::Result<Option<(LayerName, LayerName)>> {
+    Ok(super::store::link_of(dir)?
+        .map(|(frozen, follower)| (LayerName::from(frozen), LayerName::from(follower))))
+}
+
+fn unread(path: &Path, source: std::io::Error) -> EngineError {
+    EngineError::Io {
+        what: format!(
+            "reading {}, which says whether a layer here follows another",
+            path.display()
+        ),
+        source,
+    }
+}
+
+/// Which layers here follow which, by the links in their dirs (a `follows`
+/// file, or a record that carries the link): read from every dir once, as
+/// the storage server starts (after the copies an open held aside are put
+/// back), and kept in step by the freezes that make links, the copies put
+/// back and the openings that forget them, so that opening a disk reads no
+/// dir but those a link names. What it holds is every link on the disk and
+/// perhaps more: a dir let go takes its link with it, and a link asked for
+/// is read again from its dir, so one gone (or torn) is no link and leaves
+/// the table as it is found. What cannot be read is never taken as no link:
+/// the start, or the open, fails saying so.
+#[derive(Default)]
+pub struct Followers {
+    by_frozen: Mutex<BTreeMap<LayerName, BTreeMap<LayerName, PathBuf>>>,
+    /// The dirs of links to a layer whose removal was not made safe (its
+    /// dir's sync failed): made safe at the next forgetting of the layer,
+    /// before its open goes on.
+    unsafe_removals: Mutex<BTreeMap<LayerName, Vec<PathBuf>>>,
+}
+
+impl Followers {
+    /// Adds every link in the layers' dirs under `root`.
+    /// The dirs are looked in from up to READERS threads at once: on a cold
+    /// cache each look is a read of the disk, and the disk answers many at
+    /// once faster than one after another. The table is the same in any
+    /// order, and a failure in any one fails the read.
+    pub fn read(&self, root: &Path) -> Result<(), EngineError> {
+        const READERS: usize = 16;
+        let started = Instant::now();
+        let dirs = fs::read_dir(root)
+            .map_err(|source| unread(root, source))?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<Result<Vec<PathBuf>, _>>()
+            .map_err(|source| unread(root, source))?;
+        let each = dirs.len().div_ceil(READERS).max(1);
+        std::thread::scope(|scope| {
+            // Every reader is joined, whatever an earlier one answered: the
+            // first failure is the read's.
+            let mut failed = None;
+            let mut readers = Vec::new();
+            for (at, dirs) in dirs.chunks(each).enumerate() {
+                let reader = std::thread::Builder::new()
+                    .name(format!("virtax-links-{at}"))
+                    .spawn_scoped(scope, move || {
+                        dirs.iter().try_for_each(|dir| self.add_dir(dir))
+                    });
+                let reader = match reader {
+                    Ok(reader) => reader,
+                    // No thread for these: they are read here.
+                    Err(_) => {
+                        if let Err(error) = dirs.iter().try_for_each(|dir| self.add_dir(dir)) {
+                            failed.get_or_insert(error);
+                        }
+                        continue;
+                    }
+                };
+                readers.push((reader, dirs));
             }
-        })
-        .collect();
-    followers.sort();
-    followers.dedup();
-    followers
-}
+            for (reader, dirs) in readers {
+                let read = reader.join().unwrap_or_else(|_| {
+                    Err(EngineError::Invalid(format!(
+                        "a reader of the links of the layers here panicked, reading the dirs from {} to {}",
+                        dirs.first().map_or_else(String::new, |dir| dir.display().to_string()),
+                        dirs.last().map_or_else(String::new, |dir| dir.display().to_string()),
+                    )))
+                });
+                if let Err(error) = read {
+                    failed.get_or_insert(error);
+                }
+            }
+            failed.map_or(Ok(()), Err)
+        })?;
+        tracing::info!(dirs = dirs.len(), took = ?started.elapsed(), "the links of the layers here to those they follow are read");
+        Ok(())
+    }
 
-/// Takes away every record under `root` that a layer follows `live`,
-/// which is opened live and written again: a layer a freeze made of an
-/// older life of it is never gone on in.
-pub fn forget_followers(root: &Path, live: &LayerName) {
-    let Ok(dirs) = fs::read_dir(root) else {
-        return;
-    };
-    for entry in dirs.filter_map(Result::ok) {
-        let path = entry.path().join(FOLLOWS);
-        let Some(record) = fs::read_to_string(&path).ok() else {
-            continue;
+    /// Adds the link of the layer whose dir is `dir`, if it has one: a dir
+    /// put back into the layers' root.
+    pub fn add_dir(&self, dir: &Path) -> Result<(), EngineError> {
+        if let Some((frozen, follower)) = link_at(dir).map_err(|source| unread(dir, source))? {
+            self.add(&frozen, &follower, dir.to_path_buf());
+        }
+        Ok(())
+    }
+
+    fn links(
+        &self,
+    ) -> std::sync::MutexGuard<'_, BTreeMap<LayerName, BTreeMap<LayerName, PathBuf>>> {
+        self.by_frozen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn add(&self, frozen: &LayerName, follower: &LayerName, dir: PathBuf) {
+        self.links()
+            .entry(frozen.clone())
+            .or_default()
+            .insert(follower.clone(), dir);
+    }
+
+    /// Takes away the link of `follower` to `frozen`, whose dir no longer
+    /// says it.
+    pub fn remove(&self, frozen: &LayerName, follower: &LayerName) {
+        let mut links = self.links();
+        if let Some(followers) = links.get_mut(frozen) {
+            followers.remove(follower);
+            if followers.is_empty() {
+                links.remove(frozen);
+            }
+        }
+    }
+
+    /// The links to `frozen` whose dirs still say so. A row goes only when
+    /// its dir says no such link; one that cannot be read stays, and the ask
+    /// fails, to be read again at the next.
+    fn of(&self, frozen: &LayerName) -> Result<Vec<(LayerName, PathBuf)>, EngineError> {
+        let mut links = self.links();
+        let Some(followers) = links.get_mut(frozen) else {
+            return Ok(Vec::new());
         };
-        let mut lines = record.lines();
-        if lines.next() != Some(live.as_str()) {
-            continue;
+        let mut failed = None;
+        followers.retain(|follower, dir| match link_at(dir) {
+            Ok(link) => link.is_some_and(|(to, by)| to == *frozen && by == *follower),
+            Err(source) => {
+                failed.get_or_insert_with(|| unread(dir, source));
+                true
+            }
+        });
+        if let Some(failed) = failed {
+            return Err(failed);
         }
-        let follower = lines.next().unwrap_or("");
-        tracing::warn!(layer = %live, follower, "a layer this worker froze, and the cluster did not hear of, is written again here: the layer the freeze made is left on this worker's disk, never told and never served; what was written to it was lost when another worker went on with the layer");
-        if let Err(error) = fs::remove_file(&path) {
-            tracing::error!(layer = %live, follower, %error, "the record that a layer follows one opened live again was not taken away");
+        let found = followers
+            .iter()
+            .map(|(follower, dir)| (follower.clone(), dir.clone()))
+            .collect();
+        if followers.is_empty() {
+            links.remove(frozen);
         }
+        Ok(found)
+    }
+
+    /// The layers here that record that they follow `frozen`: the live
+    /// layer a freeze here made of it, one at the most.
+    pub fn followed_by(&self, frozen: &LayerName) -> Result<Vec<LayerName>, EngineError> {
+        Ok(self
+            .of(frozen)?
+            .into_iter()
+            .map(|(follower, _)| follower)
+            .collect())
+    }
+
+    /// Takes away every link here to `live`, which is opened live and
+    /// written again: a layer a freeze made of an older life of it is never
+    /// gone on in.
+    pub fn forget(&self, live: &LayerName) -> Result<(), EngineError> {
+        let pending = self
+            .unsafe_removals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(live)
+            .unwrap_or_default();
+        for (at, dir) in pending.iter().enumerate() {
+            if let Err(source) = super::store::sync_dir(dir) {
+                self.unsafe_removals
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .entry(live.clone())
+                    .or_default()
+                    .extend(pending[at..].iter().cloned());
+                return Err(EngineError::Io {
+                    what: format!(
+                        "making safe the removal of a record that a layer follows layer {live}, which is opened live again ({})",
+                        dir.display()
+                    ),
+                    source,
+                });
+            }
+        }
+        for (follower, dir) in self.of(live)? {
+            tracing::warn!(layer = %live, %follower, "a layer this worker froze, and the cluster did not hear of, is written again here: the layer the freeze made is left on this worker's disk, never told and never served; what was written to it was lost when another worker went on with the layer");
+            // Not taken away for good, the layer is not opened: written again
+            // with the link left, a power loss could have the next start go
+            // on in the layer the freeze made. The row stays, for the next
+            // open to try again.
+            if let Err(source) = super::store::forget_link(&dir) {
+                // The file may be gone already, its removal not safe: the
+                // next forgetting makes it safe whatever the row says then.
+                self.unsafe_removals
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .entry(live.clone())
+                    .or_default()
+                    .push(dir.clone());
+                tracing::error!(layer = %live, %follower, %source, "the record that a layer follows one opened live again was not taken away: the layer is not opened");
+                return Err(EngineError::Io {
+                    what: format!(
+                        "taking away the record that layer {follower} follows layer {live}, which is opened live again"
+                    ),
+                    source,
+                });
+            }
+            self.remove(live, &follower);
+        }
+        Ok(())
     }
 }
 
 impl Layer {
     /// Makes this layer's record of the layer it follows safe, if a freeze
-    /// wrote one not made safe yet.
-    pub fn make_follows_safe(&self) {
+    /// wrote one not made safe yet: whether it is safe now. One whose sync
+    /// fails stays to be made safe, and nothing of the layer is made safe
+    /// ahead of it: its push waits and tries again, and a write-out leaves
+    /// the layer's log as it is.
+    pub fn make_follows_safe(&self) -> bool {
+        let _making = self
+            .follows_making
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !self
             .follows_unsafe
-            .swap(false, std::sync::atomic::Ordering::AcqRel)
+            .load(std::sync::atomic::Ordering::Acquire)
         {
-            return;
+            return true;
         }
-        let dir = self.store.dir();
-        let path = dir.join(FOLLOWS);
-        let made = fs::File::open(&path)
-            .and_then(|file| file.sync_all())
-            .and_then(|()| fs::File::open(dir)?.sync_all());
-        match made {
-            Ok(()) => crate::durable::synced(&path),
-            Err(error) => {
-                tracing::warn!(layer = %self.name, %error, "the record of the layer this one follows was not made safe");
+        // Its place in the dir was made safe with the layer's record, on the
+        // hold: only what it holds is left.
+        let path = self.store.dir().join(FOLLOWS);
+        let synced = match crate::durable::sync_fails(&path) {
+            true => Err(std::io::Error::other(
+                "the disk failed to write the link out",
+            )),
+            false => fs::File::open(&path).and_then(|file| file.sync_all()),
+        };
+        if let Err(error) = synced {
+            tracing::warn!(layer = %self.name, %error, "the record of the layer this one follows was not made safe: nothing of the layer is made safe before it is");
+            return false;
+        }
+        crate::durable::synced(&path);
+        self.follows_unsafe
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.changed.notify_all();
+        true
+    }
+
+    /// Waits for this layer's link to be made safe by the freeze's sync
+    /// thread, beside the frozen layer's copy; made safe here if that has not
+    /// come within LINK_WAITS, or never was wanted. False if the layer's push
+    /// is to end first.
+    fn link_made_safe(&self, shared: &Shared) -> bool {
+        let began = Instant::now();
+        while self
+            .follows_unsafe
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            if shared.is_stopped() || self.is_removed() {
+                return false;
             }
+            // Made safe here past LINK_WAITS, tried again each second while
+            // it fails.
+            if began.elapsed() >= LINK_WAITS {
+                if self.make_follows_safe() {
+                    break;
+                }
+                self.wait_changed(Duration::from_secs(1));
+                continue;
+            }
+            self.wait_changed(Duration::from_millis(20));
         }
+        true
     }
 }
 
@@ -4851,12 +5258,27 @@ fn made_safe(layer: &Layer, end: u64) -> Result<(), EngineError> {
     record_safely(layer, SAFE, end)
 }
 
-/// Records, made safe itself, where frozen `layer` ends.
-pub fn frozen_at(layer: &Layer, end: u64) -> Result<(), EngineError> {
+/// Records, made safe itself, where `layer`, frozen by freeze `attempt`,
+/// ends: only while that freeze is the last begun and was not refused, so a
+/// write begun late never leaves the record of a refused freeze, or of an
+/// earlier one over a later one's.
+pub fn frozen_at(layer: &Layer, end: u64, attempt: u64) -> Result<(), EngineError> {
+    crate::durable::start_waits(&layer.store.dir().join(FROZEN));
     let _recording = layer
         .recording
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if layer.freezes.load(std::sync::atomic::Ordering::Acquire) != attempt
+        || layer
+            .freeze_refused
+            .load(std::sync::atomic::Ordering::Acquire)
+            == attempt
+    {
+        return Err(EngineError::Invalid(format!(
+            "where layer {} ends is not recorded: its freeze was refused, or another begun since",
+            layer.name
+        )));
+    }
     record_safely(layer, FROZEN, end)
 }
 
@@ -4880,6 +5302,10 @@ pub fn not_frozen(layer: &Layer, refused: u64) {
     if layer.freezes.load(std::sync::atomic::Ordering::Acquire) != refused {
         return;
     }
+    // A record of it not begun yet is never written.
+    layer
+        .freeze_refused
+        .store(refused, std::sync::atomic::Ordering::Release);
     let dir = layer.store.dir();
     match fs::remove_file(dir.join(FROZEN)) {
         Ok(()) => {
@@ -4994,28 +5420,11 @@ fn finish(shared: &Arc<Shared>, layer: &Arc<Layer>) -> Result<(), EngineError> {
         tracing::error!(layer = %layer.name, end = layer.log().end, "a frozen layer reaches less than where its freeze recorded it ends, in this worker's copy and in the pool: a power loss took the rest before it was safe. It is never told whole, and no point of it becomes ready");
         return Ok(());
     }
-    // This worker reads a whole layer's log from its own copy without a
-    // checksum: the copy is made safe before the layer is told whole, synced
-    // while the map is written to the pool.
-    let (synced, written) = std::thread::scope(|scope| {
-        let syncing = scope.spawn(|| layer.sync());
-        let written = write_whole_map(shared, layer);
-        (syncing.join(), written)
-    });
-    let (places, end, extents) = written?;
-    synced
-        .map_err(|_| EngineError::Invalid("syncing the layer's copy panicked".to_owned()))?
-        .map_err(|error| EngineError::Invalid(error.to_string()))?;
-    // A copy whose sync ever failed is never recorded safe: the layer is
-    // whole in the pool, and what the copy wrote of its own log is read from
-    // there from now on.
-    match layer.store.sync_failed() {
-        true => {
-            tracing::error!(layer = %layer.name, "a sync of this frozen layer's copy failed: the copy is never recorded safe, and the layer is read from the pool");
-            layer.store.distrust_own_log(end);
-        }
-        false => made_safe(layer, end)?,
-    }
+    // Whole in the pool once its map is written there: a power loss costs
+    // nothing of it. The copy is made safe behind (see `made_safe_behind`),
+    // for this worker's own reads after a restart, which read a copy only as
+    // far as its `safe` says.
+    let (places, end, extents) = write_whole_map(shared, layer)?;
     give_back_unreached(shared, layer);
     let any = AnyLayer::Disk(layer.name.clone());
     let of = layer
@@ -5030,6 +5439,13 @@ fn finish(shared: &Arc<Shared>, layer: &Arc<Layer>) -> Result<(), EngineError> {
     // its next look.
     shared.kept_gone_before(&any, "whole")?;
     tracing::info!(layer = %layer.name, extents, end, places = of.as_ref().map(Vec::len), "a frozen layer is whole in the pool");
+    // The copy's sync behind the Whole is begun before the Whole is told: a
+    // stop takes the engine's threads, this one with them, so that a copy
+    // synced well is recorded safe at a stop too.
+    let syncing = Arc::clone(layer);
+    let _ = shared.spawn(format!("virtax-safe-{}", layer.name), move || {
+        made_safe_behind(&syncing, end);
+    });
     shared.tell(Told::Whole { layer: any, of });
     layer.log().phase = Phase::Whole;
     // Made whole holding nothing: said so, for the record to take it out of
@@ -5040,6 +5456,29 @@ fn finish(shared: &Arc<Shared>, layer: &Arc<Layer>) -> Result<(), EngineError> {
     layer.changed.notify_all();
     shared.may_drop();
     Ok(())
+}
+
+/// Makes the copy of `layer`, told whole through `end`, safe behind its
+/// Whole: synced, then recorded safe. This worker reads a whole layer's log
+/// from its own copy without a checksum, after a restart only as far as the
+/// record says. A copy whose sync fails is never recorded safe, and what it
+/// wrote of its own log is read from the pool from now on. A stop waits for
+/// it, so a copy synced well is recorded safe at a stop too; one let go
+/// meanwhile is left unrecorded, and a dir set aside meanwhile takes no
+/// record.
+fn made_safe_behind(layer: &Layer, end: u64) {
+    let synced = layer.sync();
+    if synced.is_err() || layer.store.sync_failed() {
+        tracing::error!(layer = %layer.name, error = ?synced.err(), "a sync of this frozen layer's copy failed: the copy is never recorded safe, and the layer is read from the pool");
+        layer.store.distrust_own_log(end);
+        return;
+    }
+    if layer.is_removed() || layer.log().dropped {
+        return;
+    }
+    if let Err(error) = made_safe(layer, end) {
+        tracing::warn!(layer = %layer.name, %error, "a whole layer's copy was not recorded safe: it is read from the pool after a restart");
+    }
 }
 
 #[cfg(test)]
@@ -5109,19 +5548,25 @@ mod tests {
         fs::write(local_slot(dir.path(), 0), &older).expect("slot 0");
         fs::write(local_slot(dir.path(), 1), &newer).expect("slot 1");
         let none = BTreeMap::new();
-        let found =
-            newest_checkpoint(Some(dir.path()), &none, 1 << 26, layer_tag).expect("a checkpoint");
+        let found = newest_checkpoint(Some(dir.path()), &none, 1 << 26, layer_tag)
+            .expect("a read")
+            .expect("a checkpoint");
         assert_eq!((found.slot, found.at, found.seq), (1, 9 * 4096, 9));
         assert_eq!(found.extents, extents(20));
         let mut torn = newer.clone();
         torn[BLOCK + 30] ^= 0xff;
         fs::write(local_slot(dir.path(), 1), &torn).expect("a torn slot 1");
         let found = newest_checkpoint(Some(dir.path()), &none, 1 << 26, layer_tag)
+            .expect("a read")
             .expect("the other checkpoint");
         assert_eq!((found.slot, found.at, found.seq), (0, 5 * 4096, 5));
         fs::write(local_slot(dir.path(), 1), &newer[..BLOCK]).expect("a short slot 1");
-        let found = newest_checkpoint(Some(dir.path()), &none, 1 << 26, layer_tag);
+        let found = newest_checkpoint(Some(dir.path()), &none, 1 << 26, layer_tag).expect("a read");
         assert_eq!(found.map(|found| found.slot), Some(0));
-        assert!(newest_checkpoint(Some(dir.path()), &none, 1 << 26, tag("other")).is_none());
+        assert!(
+            newest_checkpoint(Some(dir.path()), &none, 1 << 26, tag("other"))
+                .expect("a read")
+                .is_none()
+        );
     }
 }

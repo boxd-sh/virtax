@@ -31,7 +31,7 @@ pub const TUNNEL: &str = "virtax-net-tun";
 pub const DEVICE: &str = "virtax-net0";
 pub const FABRIC_TUNNEL: &str = "virtax-net-fab";
 
-const MAPS: [&str; 34] = [
+const MAPS: [&str; 35] = [
     names::NAMES_DEVICES,
     names::NAMES_SCOPES,
     names::NETS,
@@ -54,6 +54,7 @@ const MAPS: [&str; 34] = [
     names::WIDE,
     names::WIDE_HELD,
     names::FLOWS,
+    names::DIRECTLY,
     names::PUBLIC,
     names::ENTERED,
     names::OPENED,
@@ -229,6 +230,10 @@ pub struct Network {
     /// them, so a move's applies write nothing; none until the first write,
     /// and none again after a write that failed.
     translated: Option<BTreeSet<Ipv4Addr>>,
+    /// Whether the host took the table that keeps it from answering its
+    /// machines' connections at its last write: a kernel without nft_socket
+    /// does not, and is then never asked for it.
+    unanswered: bool,
     /// How many times the translation was written, for the tests.
     pub(crate) translations: u64,
     _watch: Watch,
@@ -413,6 +418,7 @@ impl Network {
             dropped: Vec::new(),
             nodes,
             translated: None,
+            unanswered: false,
             translations: 0,
             _watch: watch,
             #[cfg(test)]
@@ -433,7 +439,7 @@ impl Network {
         )?;
         network.fabric = network.open_fabric()?;
         if let Some(outside) = &network.settings.outside {
-            outside::keep(outside)?;
+            network.unanswered = outside::keep(outside)?;
         }
         network.edge = match network.settings.edges.as_slice() {
             [] => {
@@ -1257,12 +1263,18 @@ impl Network {
         Ok(())
     }
 
-    /// The outside card and the nets its translation was last written for:
-    /// what a look at the host, outside the network's lock, compares the
-    /// host's table with. None without an outside card or a write yet.
-    pub fn outside_written(&self) -> Option<(CardName, BTreeSet<Ipv4Addr>)> {
+    /// The outside card, the nets its translation was last written for, and
+    /// whether the host took the table that keeps it from answering its
+    /// machines' connections: what a look at the host, outside the network's
+    /// lock, compares the host's tables with. None without an outside card or
+    /// a write yet.
+    pub fn outside_written(&self) -> Option<(CardName, BTreeSet<Ipv4Addr>, bool)> {
         let outside = self.settings.outside.as_ref()?;
-        Some((outside.card.clone(), self.translated.clone()?))
+        Some((
+            outside.card.clone(),
+            self.translated.clone()?,
+            self.unanswered,
+        ))
     }
 
     /// Writes the outside card's table and its translation again, for the
@@ -1271,7 +1283,7 @@ impl Network {
         let (Some(outside), Some(nets)) = (&self.settings.outside, &self.translated) else {
             return Ok(());
         };
-        outside::keep(outside)?;
+        self.unanswered = outside::keep(outside)?;
         self.translations += 1;
         outside::translate(nets.iter().copied())
     }
@@ -1683,6 +1695,7 @@ impl Network {
             names::ANSWERS => forget_one::<maps::Back>(&mut self.ebpf, names::ANSWERS, &key)?,
             names::OPENED => forget_one::<u64>(&mut self.ebpf, names::OPENED, &key)?,
             names::LEFT => forget_one::<maps::Left>(&mut self.ebpf, names::LEFT, &key)?,
+            names::DIRECTLY => forget_one::<u8>(&mut self.ebpf, names::DIRECTLY, &key)?,
             _ => false,
         };
         Ok(removed)
@@ -1698,16 +1711,22 @@ impl Network {
     /// Forgets every connection of a machine whose address is not one of
     /// `kept`.
     fn forget_connections_but(&mut self, kept: &BTreeSet<Ipv4Addr>) -> Result<usize, Error> {
-        let machines: Vec<Address> = [names::FLOWS, names::ANSWERS, names::OPENED, names::LEFT]
-            .into_iter()
-            .map(|name| machines_in(&mut self.ebpf, name))
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            .flatten()
-            .filter(|machine| !kept.contains(&Ipv4Addr::from(*machine)))
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
+        let machines: Vec<Address> = [
+            names::FLOWS,
+            names::ANSWERS,
+            names::OPENED,
+            names::LEFT,
+            names::DIRECTLY,
+        ]
+        .into_iter()
+        .map(|name| machines_in(&mut self.ebpf, name))
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .flatten()
+        .filter(|machine| !kept.contains(&Ipv4Addr::from(*machine)))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
         if machines.is_empty() {
             return Ok(0);
         }
@@ -1721,7 +1740,8 @@ impl Network {
             forget_in::<maps::Through>(&mut self.ebpf, names::FLOWS, &machines)?
                 + forget_in::<maps::Back>(&mut self.ebpf, names::ANSWERS, &machines)?
                 + forget_in::<u64>(&mut self.ebpf, names::OPENED, &machines)?
-                + forget_in::<maps::Left>(&mut self.ebpf, names::LEFT, &machines)?,
+                + forget_in::<maps::Left>(&mut self.ebpf, names::LEFT, &machines)?
+                + forget_in::<u8>(&mut self.ebpf, names::DIRECTLY, &machines)?,
         )
     }
 
@@ -2043,8 +2063,8 @@ impl Network {
                 _ => unpin(&entry.path())?,
             }
         }
-        if self.settings.outside.is_some() {
-            outside::remove()?;
+        if let Some(outside) = &self.settings.outside {
+            outside::remove(outside)?;
         }
         self.netlink.remove(self.tunnel)?;
         if let Some(fabric) = self.fabric {
@@ -2628,6 +2648,7 @@ fn machines_in(ebpf: &mut Ebpf, name: &'static str) -> Result<BTreeSet<Address>,
         names::FLOWS => keys_of::<maps::Through>(ebpf, name)?,
         names::ANSWERS => keys_of::<maps::Back>(ebpf, name)?,
         names::OPENED => keys_of::<u64>(ebpf, name)?,
+        names::DIRECTLY => keys_of::<u8>(ebpf, name)?,
         _ => keys_of::<maps::Left>(ebpf, name)?,
     };
     Ok(found.into_iter().map(|key| key.machine).collect())
@@ -2672,6 +2693,7 @@ pub fn connections_of(
     keys_in::<maps::Back>(pins, names::ANSWERS, &machines, &mut found)?;
     keys_in::<u64>(pins, names::OPENED, &machines, &mut found)?;
     keys_in::<maps::Left>(pins, names::LEFT, &machines, &mut found)?;
+    keys_in::<u8>(pins, names::DIRECTLY, &machines, &mut found)?;
     Ok(found)
 }
 

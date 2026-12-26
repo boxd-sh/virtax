@@ -206,6 +206,13 @@ message MadeByCluster {
   RecordKind kind = 2;
 }
 
+// A name that has an alias has no other record: an alias set on a name that
+// has another record of the caller's own, and another record set on a name
+// that has the caller's own alias, are refused, and nothing is changed.
+message AliasAlone {
+  string name = 1;
+}
+
 message ZoneInUse {
   string zone = 1;
 }

@@ -392,13 +392,20 @@ impl Maker {
             tap.largest.bytes(),
             tap.tap.as_str(),
             usize::from(self.cpus),
+            &self.guest,
         )
-        .with_context(|| {
-            format!(
-                "cannot open the tap {} for the net {}",
+        .map_err(|unmade| match unmade {
+            virtio::net::Unmade::Tap(error) => anyhow::anyhow!(
+                "cannot open the tap {} for the net {}: {error}",
                 tap.tap.as_str(),
                 net.name
-            )
+            ),
+            virtio::net::Unmade::Vhost { path, error } => {
+                anyhow::anyhow!("cannot open {path} for the net {}: {error}", net.name)
+            }
+            virtio::net::Unmade::Owned { path, error } => {
+                anyhow::anyhow!("cannot set up {path} for the net {}: {error:#}", net.name)
+            }
         })?;
         Ok((
             Label {
@@ -541,6 +548,101 @@ impl Steps {
         );
     }
 }
+
+/// How a state's blocks and nets differ from its machine's, as a state kept
+/// by a build before while a change of the machine's devices was under way:
+/// those the state lacks are left out, for the worker to give after, and
+/// each one only the state has is stood in for by a device that does nothing.
+#[derive(Debug, Default)]
+pub struct Differing {
+    lacking: Vec<(saved::Kind, String)>,
+    standing_in: Vec<saved::Device>,
+}
+
+impl Differing {
+    pub fn of(machine: &Machine, state: &saved::State) -> Self {
+        let has = |kind: saved::Kind, name: &str| {
+            state
+                .devices
+                .iter()
+                .any(|device| device.kind() == kind && device.name == name)
+        };
+        let named: Vec<(saved::Kind, &str)> = machine
+            .blocks
+            .rest
+            .iter()
+            .map(|block| (saved::Kind::Block, block.name.as_str()))
+            .chain(
+                machine
+                    .nets
+                    .iter()
+                    .map(|net| (saved::Kind::Net, net.name.as_str())),
+            )
+            .collect();
+        // A state of a build that kept no slots is restored in order: it is
+        // taken as it is, as before.
+        if state.devices.iter().all(|device| device.slot == 0) {
+            return Self::default();
+        }
+        Self {
+            lacking: named
+                .iter()
+                .filter(|(kind, name)| !has(*kind, name))
+                .map(|(kind, name)| (*kind, (*name).to_owned()))
+                .collect(),
+            standing_in: state
+                .devices
+                .iter()
+                .filter(|device| {
+                    matches!(device.kind(), saved::Kind::Block | saved::Kind::Net)
+                        && device.name != machine.blocks.first.name.as_str()
+                        && !named
+                            .iter()
+                            .any(|(kind, name)| *kind == device.kind() && *name == device.name)
+                })
+                .cloned()
+                .collect(),
+        }
+    }
+
+    /// The machine built for the state: without what the state lacks.
+    pub fn kept(&self, machine: &Machine) -> Machine {
+        let lacks = |kind: saved::Kind, name: &str| {
+            self.lacking
+                .iter()
+                .any(|(lacking, named)| *lacking == kind && named == name)
+        };
+        let mut kept = machine.clone();
+        kept.blocks
+            .rest
+            .retain(|block| !lacks(saved::Kind::Block, block.name.as_str()));
+        kept.nets
+            .retain(|net| !lacks(saved::Kind::Net, net.name.as_str()));
+        kept
+    }
+
+    /// The machine as it is carried on: what it was built with, and each
+    /// device stood in for, with no volume or address of its own.
+    pub fn carried(&self, machine: &Machine) -> Machine {
+        let mut carried = self.kept(machine);
+        for device in &self.standing_in {
+            match device.kind() {
+                saved::Kind::Block => carried.blocks.rest.push(Block {
+                    name: device.name.as_str().into(),
+                    volume: "".into(),
+                }),
+                _ => carried.nets.push(Net {
+                    name: device.name.as_str().into(),
+                    address: "".into(),
+                }),
+            }
+        }
+        carried
+    }
+}
+
+#[cfg(test)]
+mod differing_tests;
 
 /// What a vmm builds a machine as, from the machine or from a state: a state
 /// is restored only into a machine built the same.
@@ -720,11 +822,6 @@ impl Built {
                 "this host's KVM gives no aborts without a syndrome: cache maintenance on the assets ends the machine"
             );
         }
-        let irqchip = arch::create(&vm, fittings.interrupt_controller, room.cpus)?;
-        let early = match arch::PROCESSORS_FIRST {
-            true => Some(processors(&vm, &irqchip, room.cpus)?),
-            false => None,
-        };
         let memory::Made {
             guest,
             growth,
@@ -738,9 +835,10 @@ impl Built {
             assets.as_ref().map_or(0, |mapping| mapping.bytes()),
         )?;
         steps.mark("vm");
+        // The slots are given before the interrupt controller: a slot given
+        // just after it waits two or three ticks for a grace period its
+        // creation leaves under way.
         memory::register(&vm, &guest)?;
-        steps.mark("memory");
-        let routes = Arc::new(Routes::new(vm.clone(), irqchip.messages())?);
         let mut readonly = Vec::new();
         let assets = match assets {
             Some(mapping) => {
@@ -753,6 +851,14 @@ impl Built {
             }
             None => None,
         };
+        steps.mark("memory");
+        let irqchip = arch::create(&vm, fittings.interrupt_controller, room.cpus)?;
+        let early = match arch::PROCESSORS_FIRST {
+            true => Some(processors(&vm, &irqchip, room.cpus)?),
+            false => None,
+        };
+        steps.mark("chip");
+        let routes = Arc::new(Routes::new(vm.clone(), irqchip.messages())?);
 
         let interrupt = EventFd::new(EFD_NONBLOCK)?;
         vm.register_irqfd(&interrupt, arch::SERIAL_INTERRUPT)?;
@@ -1222,7 +1328,23 @@ impl Vm {
             Beginning::Carry(state) => {
                 let shape = Shape::of_state(state)?;
                 fits(state, shape.room.cpus, setup.memory)?;
+                let differing = Differing::of(setup.machine, state);
+                let kept = differing.kept(setup.machine);
+                let setup = Setup {
+                    machine: &kept,
+                    ..setup
+                };
                 let mut built = Built::make(setup, shape, false)?;
+                for device in &differing.standing_in {
+                    tracing::warn!(kind = ?device.kind(), name = %device.name, "the state has a device the machine no longer has, as a state kept while its unplug was under way: a device that does nothing stands in for it until it is taken away");
+                    built.maker.add(
+                        Label {
+                            kind: device.kind(),
+                            name: device.name.clone(),
+                        },
+                        Box::new(virtio::stand_in::StandIn::of(device)?),
+                    )?;
+                }
                 comeback::carried(&built.guest)?;
                 built.set(state)?;
                 built.finish(wanted, How::Carried)

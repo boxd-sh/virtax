@@ -438,6 +438,49 @@ mod tests {
         assert!(itself.answers.is_empty());
     }
 
+    /// A wildcard one level under a zone's own name is not the zone's own
+    /// name: an alias there is served, and followed, for every name under
+    /// the zone that has nothing of its own.
+    #[test]
+    fn a_wildcard_alias_under_the_top_of_a_zone_is_served() {
+        let view: View = toml::from_str(
+            r#"
+            [[zones]]
+            id = "z1"
+            domain = "w.test"
+            name-servers = []
+            records = [
+                { name = "*.w.test", kind = "cname", values = ["target.w.test"], ttl = 60 },
+                { name = "target.w.test", kind = "a", values = ["198.51.100.9"], ttl = 60 },
+                { name = "own.w.test", kind = "a", values = ["198.51.100.10"], ttl = 60 },
+            ]
+            "#,
+        )
+        .unwrap();
+        let authority = Authority::new(&view, &"ns.cluster.test".parse::<DnsName>().unwrap());
+        let asked = |name: &str| {
+            found(answer(
+                &authority,
+                &LowerName::new(&Name::from_ascii(name).unwrap()),
+                RecordType::A,
+            ))
+        };
+        let missing = asked("missing.w.test.");
+        assert_eq!(missing.code, ResponseCode::NoError);
+        assert_eq!(
+            addresses(&missing),
+            vec![
+                ("missing.w.test.".to_owned(), "target.w.test.".to_owned()),
+                ("target.w.test.".to_owned(), "198.51.100.9".to_owned()),
+            ]
+        );
+        assert_eq!(
+            addresses(&asked("own.w.test.")),
+            vec![("own.w.test.".to_owned(), "198.51.100.10".to_owned())],
+            "a name with its own records keeps them"
+        );
+    }
+
     #[test]
     fn a_wildcard_alias_is_followed() {
         let aliased = found(ask("q.alias.example.test.", RecordType::A));

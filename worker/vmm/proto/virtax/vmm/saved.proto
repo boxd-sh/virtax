@@ -122,6 +122,9 @@ message Device {
   bytes device_config = 7;
   Plugged plugged = 8;
   uint32 next_port = 9;
+  // A net's queue pairs its driver carries packets on (VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET);
+  // 0 in a state of a build before, whose nets carried packets on all their pairs.
+  uint32 pairs_used = 10;
 }
 
 message Plugged {

@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::UNIX_EPOCH;
 
 use bytes::Bytes;
@@ -10,10 +12,21 @@ use russh_sftp::server::{Handler, StatusReply};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 
-use super::inside::{Entry, EntryType, FileFailed, FilePath, Files};
+use super::inside::{Entry, EntryType, FileFailed, FilePath, Files, Held, Opening};
 
+/// The most a file opened for writing is, and the most one session keeps in
+/// the ingress's memory for every file it has open for writing together.
 const MOST_BUFFERED: u64 = 1 << 30;
+/// What the sessions of a host whose memory cannot be read keep together.
+const BUFFERED_WITHOUT_MEMORY: u64 = 256 << 20;
 const MOST_READ: u32 = 256 * 1024;
+/// The most handles a session has open at once, of every kind together: one
+/// more is refused as a server whose process has run out of open files
+/// refuses it. The files init holds are among them, so this is also the most
+/// a session has init hold, the same as the most init holds for every
+/// session together, which is what keeps init (PID 1) in descriptors: one
+/// session may use all of it.
+const MOST_HELD: usize = 256;
 const LISTED_AT_ONCE: usize = 100;
 const SENT_AT_ONCE: usize = 1 << 20;
 const NEW_FILE_MODE: u32 = 0o644;
@@ -23,24 +36,125 @@ pub fn serve<S>(init: Files, stream: S)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    serve_within(init, stream, Budget::new(MOST_BUFFERED), node_budget());
+}
+
+fn serve_within<S>(init: Files, stream: S, session: Arc<Budget>, node: Arc<Budget>)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let files = Answering {
         init,
         opened: HashMap::new(),
         made: 0,
+        opens_unknown: false,
+        session,
+        node,
     };
     tokio::spawn(russh_sftp::server::run(stream, files));
+}
+
+/// What every session on this node keeps in memory together for the files
+/// it has open for writing: a quarter of the host's memory.
+fn node_budget() -> Arc<Budget> {
+    static NODE: LazyLock<Arc<Budget>> = LazyLock::new(|| {
+        Budget::new(
+            nix::sys::sysinfo::sysinfo()
+                .map_or(BUFFERED_WITHOUT_MEMORY, |info| info.ram_total() / 4),
+        )
+    });
+    NODE.clone()
+}
+
+/// Bytes kept in the ingress's memory for files opened for writing, by one
+/// session or by every session on the node together.
+struct Budget {
+    most: u64,
+    used: AtomicU64,
+}
+
+impl Budget {
+    fn new(most: u64) -> Arc<Self> {
+        Arc::new(Self {
+            most,
+            used: AtomicU64::new(0),
+        })
+    }
+
+    fn take(&self, bytes: u64) -> bool {
+        self.used
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                used.checked_add(bytes).filter(|total| *total <= self.most)
+            })
+            .is_ok()
+    }
+
+    fn give(&self, bytes: u64) {
+        self.used.fetch_sub(bytes, Ordering::AcqRel);
+    }
+}
+
+/// What one file opened for writing takes of its session's budget and of
+/// the node's, given back as it shrinks, is closed, or its session ends.
+struct Charge {
+    session: Arc<Budget>,
+    node: Arc<Budget>,
+    bytes: u64,
+}
+
+impl Charge {
+    fn to(&mut self, bytes: u64) -> Answer<()> {
+        match bytes.checked_sub(self.bytes) {
+            Some(more) => {
+                if !self.session.take(more) {
+                    return Err(too_large());
+                }
+                if !self.node.take(more) {
+                    self.session.give(more);
+                    return Err(too_large());
+                }
+            }
+            None => {
+                let less = self.bytes - bytes;
+                self.session.give(less);
+                self.node.give(less);
+            }
+        }
+        self.bytes = bytes;
+        Ok(())
+    }
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        self.session.give(self.bytes);
+        self.node.give(self.bytes);
+    }
 }
 
 struct Answering {
     init: Files,
     opened: HashMap<Vec<u8>, Opened>,
     made: u64,
+    /// The machine's init is of a build before `Open`: its files are read at
+    /// their path anew for each piece, as they were then.
+    opens_unknown: bool,
+    session: Arc<Budget>,
+    node: Arc<Budget>,
 }
 
 enum Opened {
-    Reading(FilePath),
+    Reading(Reading),
     Writing(Writing),
     Listing(Listing),
+}
+
+/// A file opened to be read: held by init, so that every piece is of the
+/// file that was at the path at the opening; or, under an init of a build
+/// before `Open`, its path.
+enum Reading {
+    Held(Box<Held>),
+    Path(FilePath),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -61,6 +175,7 @@ struct Writing {
     mode: Option<u32>,
     placement: Placement,
     change: Change,
+    charge: Charge,
 }
 
 enum Listing {
@@ -148,20 +263,39 @@ fn too_large() -> StatusReply {
     failure("the file is larger than a gateway takes in one write")
 }
 
-fn place(buffer: &mut Vec<u8>, offset: u64, data: &[u8]) -> Answer<()> {
-    let end = offset
-        .checked_add(length_of(data.len()))
-        .filter(|end| *end <= MOST_BUFFERED)
-        .ok_or_else(too_large)?;
-    let start = usize::try_from(offset).map_err(|_| too_large())?;
-    let end = usize::try_from(end).map_err(|_| too_large())?;
-    if buffer.len() < end {
-        buffer.resize(end, 0);
+impl Writing {
+    fn place(&mut self, offset: u64, data: &[u8]) -> Answer<()> {
+        let end = offset
+            .checked_add(length_of(data.len()))
+            .ok_or_else(too_large)?;
+        if end > length_of(self.buffer.len()) {
+            self.resize(end)?;
+        }
+        let start = usize::try_from(offset).map_err(|_| too_large())?;
+        let end = usize::try_from(end).map_err(|_| too_large())?;
+        if let Some(window) = self.buffer.get_mut(start..end) {
+            window.copy_from_slice(data);
+        }
+        Ok(())
     }
-    if let Some(window) = buffer.get_mut(start..end) {
-        window.copy_from_slice(data);
+
+    /// The file made `size` long, refused beyond what a gateway takes in one
+    /// write or what the session and the node have left to keep.
+    fn resize(&mut self, size: u64) -> Answer<()> {
+        if size > MOST_BUFFERED {
+            return Err(too_large());
+        }
+        let length = usize::try_from(size).map_err(|_| too_large())?;
+        if length > self.buffer.len() {
+            self.charge.to(size)?;
+            self.buffer.resize(length, 0);
+        } else if length < self.buffer.len() {
+            self.buffer.truncate(length);
+            self.buffer.shrink_to_fit();
+            self.charge.to(size)?;
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 fn must_be_regular(entry: &Entry) -> Answer<()> {
@@ -180,6 +314,21 @@ impl Answering {
         self.made = self.made.wrapping_add(1);
         self.opened.insert(handle.clone(), opened);
         SftpHandle::from(handle)
+    }
+
+    fn room(&self) -> Answer<()> {
+        match self.opened.len() < MOST_HELD {
+            true => Ok(()),
+            false => Err(failure("Too many open files")),
+        }
+    }
+
+    fn charge(&self) -> Charge {
+        Charge {
+            session: self.session.clone(),
+            node: self.node.clone(),
+            bytes: 0,
+        }
     }
 
     fn opened(&mut self, handle: &SftpHandle) -> Answer<&mut Opened> {
@@ -210,6 +359,7 @@ impl Answering {
         attrs: &FileAttributes,
     ) -> Answer<SftpHandle> {
         let existing = self.existing(&path).await?;
+        let mut charge = self.charge();
         let (buffer, mode, change) = match existing {
             Some(_) if flags.contains(OpenFlags::EXCLUDE) => {
                 return Err(failure("something is at this path already"));
@@ -221,12 +371,8 @@ impl Answering {
                 } else if entry.size > MOST_BUFFERED {
                     return Err(too_large());
                 } else {
-                    let contents = self
-                        .init
-                        .read(path.clone(), None, None)
-                        .await
-                        .map_err(|failed| refused(&failed))?;
-                    (contents.bytes.to_vec(), None, Change::Unchanged)
+                    let contents = self.read_charged(&path, entry.size, &mut charge).await?;
+                    (contents, None, Change::Unchanged)
                 }
             }
             None if flags.contains(OpenFlags::CREATE) => {
@@ -247,7 +393,58 @@ impl Answering {
             mode,
             placement,
             change,
+            charge,
         })))
+    }
+
+    /// The whole of the file at `path`, found `size` long: read no further
+    /// than is charged first (one byte more, which tells that it grew since,
+    /// and is charged too), and read again with more charged while it grows,
+    /// up to what a gateway takes in one write.
+    async fn read_charged(
+        &self,
+        path: &FilePath,
+        size: u64,
+        charge: &mut Charge,
+    ) -> Answer<Vec<u8>> {
+        let mut most = size;
+        loop {
+            let asked = match most < MOST_BUFFERED {
+                true => most + 1,
+                false => MOST_BUFFERED,
+            };
+            charge.to(asked)?;
+            let contents = self
+                .init
+                .read(path.clone(), None, Some(asked))
+                .await
+                .map_err(|failed| refused(&failed))?;
+            let read = length_of(contents.bytes.len());
+            if read <= most {
+                // At the bound no byte more is read: the file's size after
+                // tells whether it is past it.
+                if read == MOST_BUFFERED && self.entry(path.clone()).await?.size > MOST_BUFFERED {
+                    return Err(too_large());
+                }
+                charge.to(read)?;
+                return Ok(Vec::from(contents.bytes));
+            }
+            most = most.saturating_mul(2).clamp(most + 1, MOST_BUFFERED);
+        }
+    }
+
+    /// The file at `path` opened to be read: held by init when it can, so
+    /// that every piece is of this one file; else its path, as before.
+    async fn open_for_reading(&mut self, path: FilePath) -> Answer<Reading> {
+        if !self.opens_unknown {
+            match self.init.open(path.clone()).await {
+                Ok(Opening::Held(held)) => return Ok(Reading::Held(held)),
+                Ok(Opening::Unknown) => self.opens_unknown = true,
+                Err(failed) => return Err(refused(&failed)),
+            }
+        }
+        must_be_regular(&self.entry(path.clone()).await?)?;
+        Ok(Reading::Path(path))
     }
 
     async fn flush(&self, writing: Writing) -> Answer<()> {
@@ -256,6 +453,7 @@ impl Answering {
             buffer,
             mode,
             change,
+            charge,
             ..
         } = writing;
         if change == Change::Unchanged {
@@ -275,6 +473,7 @@ impl Answering {
             }
         };
         let (written, ()) = tokio::join!(self.init.write(path, mode, Some(size), arrive), sending);
+        drop(charge);
         written.map(|_| ()).map_err(|failed| refused(&failed))
     }
 }
@@ -293,6 +492,7 @@ impl Handler for Answering {
         pflags: OpenFlags,
         attrs: FileAttributes,
     ) -> Answer<Handle> {
+        self.room()?;
         let path = home_if_empty(filename);
         let writes = pflags.intersects(
             OpenFlags::WRITE | OpenFlags::APPEND | OpenFlags::CREATE | OpenFlags::TRUNCATE,
@@ -300,8 +500,8 @@ impl Handler for Answering {
         let handle = if writes {
             self.open_for_writing(path, pflags, &attrs).await?
         } else {
-            must_be_regular(&self.entry(path.clone()).await?)?;
-            self.keep(Opened::Reading(path))
+            let reading = self.open_for_reading(path).await?;
+            self.keep(Opened::Reading(reading))
         };
         Ok(Handle { id, handle })
     }
@@ -313,6 +513,7 @@ impl Handler for Answering {
             .ok_or_else(|| failure("no such handle"))?;
         match opened {
             Opened::Writing(writing) => self.flush(writing).await?,
+            // A file held is let go as its handle is dropped here.
             Opened::Reading(_) | Opened::Listing(_) => {}
         }
         Ok(ok(id))
@@ -322,7 +523,12 @@ impl Handler for Answering {
         let length = len.min(MOST_READ);
         let init = self.init.clone();
         let data = match self.opened(&handle)? {
-            Opened::Reading(path) => init
+            Opened::Reading(Reading::Held(held)) => held
+                .piece(offset, length)
+                .await
+                .map_err(|failed| refused(&failed))?
+                .to_vec(),
+            Opened::Reading(Reading::Path(path)) => init
                 .read(path.clone(), Some(offset), Some(u64::from(length)))
                 .await
                 .map_err(|failed| refused(&failed))?
@@ -363,7 +569,7 @@ impl Handler for Answering {
             Placement::AtOffset => offset,
             Placement::AtEnd => length_of(writing.buffer.len()),
         };
-        place(&mut writing.buffer, at, &data)?;
+        writing.place(at, &data)?;
         writing.change = Change::Changed;
         Ok(ok(id))
     }
@@ -390,7 +596,8 @@ impl Handler for Answering {
     async fn fstat(&mut self, id: u32, handle: SftpHandle) -> Answer<Attrs> {
         let init = self.init.clone();
         let attrs = match self.opened(&handle)? {
-            Opened::Reading(path) => {
+            Opened::Reading(Reading::Held(held)) => attributes(held.entry(), Follow::Resolved),
+            Opened::Reading(Reading::Path(path)) => {
                 let entry = init
                     .stat(path.clone())
                     .await
@@ -437,8 +644,7 @@ impl Handler for Answering {
     ) -> Answer<Status> {
         if let Opened::Writing(writing) = self.opened(&handle)? {
             if let Some(size) = attrs.size {
-                let size = usize::try_from(size.min(MOST_BUFFERED)).map_err(|_| too_large())?;
-                writing.buffer.resize(size, 0);
+                writing.resize(size)?;
                 writing.change = Change::Changed;
             }
             if let Some(bits) = attrs.permissions {
@@ -450,6 +656,7 @@ impl Handler for Answering {
     }
 
     async fn opendir(&mut self, id: u32, path: SftpString) -> Answer<Handle> {
+        self.room()?;
         let path = home_if_empty(path);
         match self.entry(path.clone()).await?.target {
             Some(EntryType::Directory) => {}
@@ -629,6 +836,122 @@ mod tests {
         assert_eq!(sftp.canonicalize(".").await.unwrap().as_bytes(), b"/");
     }
 
+    /// A file fetched is one file from its opening to its end: a new file
+    /// renamed over its path, or its path removed, between two pieces changes
+    /// nothing of what the pieces come from, nor of what fstat says of it.
+    #[tokio::test]
+    async fn a_file_read_is_the_one_opened_whatever_is_renamed_over_its_path() {
+        const SIZE: usize = 3 << 20;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("state"), vec![b'A'; SIZE]).unwrap();
+        let sftp = session(root.path()).await;
+
+        let mut file = sftp.open("/state").await.unwrap();
+        let mut first = vec![0u8; 1 << 15];
+        file.read_exact(&mut first).await.unwrap();
+        assert!(first.iter().all(|byte| *byte == b'A'));
+
+        std::fs::write(root.path().join("state.new"), vec![b'B'; SIZE / 2]).unwrap();
+        std::fs::rename(root.path().join("state.new"), root.path().join("state")).unwrap();
+
+        let size = file.metadata().await.unwrap().size;
+        assert_eq!(
+            size,
+            Some(SIZE as u64),
+            "fstat says what the file opened is"
+        );
+        file.seek(std::io::SeekFrom::Start(2 << 20)).await.unwrap();
+        let mut later = vec![0u8; 1 << 15];
+        file.read_exact(&mut later).await.unwrap();
+        assert!(
+            later.iter().all(|byte| *byte == b'A'),
+            "a piece after the rename came from the file renamed over the path: {:?}",
+            String::from_utf8_lossy(&later[..8])
+        );
+
+        std::fs::remove_file(root.path().join("state")).unwrap();
+        file.seek(std::io::SeekFrom::Start((SIZE - (1 << 15)) as u64))
+            .await
+            .unwrap();
+        let mut last = vec![0u8; 1 << 15];
+        file.read_exact(&mut last).await.unwrap();
+        assert!(
+            last.iter().all(|byte| *byte == b'A'),
+            "nor did its removal end it"
+        );
+    }
+
+    /// Under an init of a build before `Open`, a file is read at its path
+    /// anew for each piece, as it was before: every read still answers, and
+    /// what was renamed over the path is what the pieces after come from.
+    #[tokio::test]
+    async fn under_an_init_without_open_a_file_is_read_at_its_path_as_before() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("state"), vec![b'A'; 1 << 20]).unwrap();
+        let init = Backend::fake_without_open(root.path().to_path_buf())
+            .init(&MachineId::from("m"))
+            .files(None);
+        let (client, server) = tokio::io::duplex(1 << 20);
+        serve(init, server);
+        let sftp = SftpSession::new(client).await.unwrap();
+
+        let mut file = sftp.open("/state").await.unwrap();
+        let mut first = vec![0u8; 1 << 15];
+        file.read_exact(&mut first).await.unwrap();
+        assert!(first.iter().all(|byte| *byte == b'A'));
+        std::fs::write(root.path().join("state.new"), vec![b'B'; 1 << 20]).unwrap();
+        std::fs::rename(root.path().join("state.new"), root.path().join("state")).unwrap();
+        file.seek(std::io::SeekFrom::Start(3 << 18)).await.unwrap();
+        let mut later = vec![0u8; 1 << 15];
+        file.read_exact(&mut later).await.unwrap();
+        assert!(
+            later.iter().all(|byte| *byte == b'B'),
+            "read at its path, as before"
+        );
+    }
+
+    /// A session holds at most MOST_HELD files open to be read; one more is
+    /// refused as a server out of open files refuses it, and closing one
+    /// lets another be opened.
+    #[tokio::test]
+    async fn a_session_holds_at_most_so_many_files_open_to_be_read() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("f"), b"contents").unwrap();
+        let sftp = session(root.path()).await;
+        let mut held = Vec::new();
+        for _ in 0..MOST_HELD {
+            held.push(sftp.open("/f").await.unwrap());
+        }
+        let refused = sftp.open("/f").await.err().expect("refused");
+        assert!(
+            refused.to_string().contains("Too many open files"),
+            "{refused}"
+        );
+        drop(held.pop());
+        settle().await;
+        sftp.open("/f").await.expect("one closed, another opened");
+    }
+
+    /// A file written through sftp is one file from its opening to its close:
+    /// what is renamed over its path meanwhile is replaced by it, whole.
+    #[tokio::test]
+    async fn a_file_written_is_whole_whatever_is_renamed_over_its_path_meanwhile() {
+        let root = tempfile::tempdir().unwrap();
+        let sftp = session(root.path()).await;
+        let mut file = sftp.create("/put").await.unwrap();
+        file.write_all(&vec![b'A'; 1 << 20]).await.unwrap();
+        std::fs::write(root.path().join("other"), vec![b'B'; 10]).unwrap();
+        std::fs::rename(root.path().join("other"), root.path().join("put")).unwrap();
+        file.write_all(&vec![b'A'; 1 << 20]).await.unwrap();
+        file.shutdown().await.unwrap();
+        drop(file);
+        settle().await;
+        assert_eq!(
+            std::fs::read(root.path().join("put")).unwrap(),
+            vec![b'A'; 2 << 20]
+        );
+    }
+
     #[tokio::test]
     async fn a_write_at_an_offset_keeps_the_rest_of_the_file() {
         let root = tempfile::tempdir().unwrap();
@@ -642,6 +965,214 @@ mod tests {
         drop(file);
         settle().await;
         assert_eq!(std::fs::read(root.path().join("f")).unwrap(), b"0123ab6789");
+    }
+
+    /// MOST_HELD is the most handles a session has open, of every kind
+    /// together: files opened for writing and directories opened to be
+    /// listed count as files opened to be read do, under an init without
+    /// `Open` too, and one more is refused as a server out of open files
+    /// refuses it.
+    #[tokio::test]
+    async fn a_session_has_at_most_so_many_handles_open_of_every_kind() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("f"), b"contents").unwrap();
+        let sftp = session(root.path()).await;
+        let mut open = Vec::new();
+        for n in 0..MOST_HELD {
+            open.push(sftp.create(format!("/w{n}")).await.unwrap());
+        }
+        let too_many = |refused: russh_sftp::client::error::Error| {
+            assert!(
+                refused.to_string().contains("Too many open files"),
+                "{refused}"
+            );
+        };
+        too_many(sftp.create("/one-more").await.err().expect("refused"));
+        too_many(sftp.open("/f").await.err().expect("refused"));
+        too_many(sftp.read_dir("/").await.err().expect("refused"));
+        drop(open.pop());
+        settle().await;
+        sftp.open("/f").await.expect("one closed, another opened");
+
+        let init = Backend::fake_without_open(root.path().to_path_buf())
+            .init(&MachineId::from("m"))
+            .files(None);
+        let (client, server) = tokio::io::duplex(1 << 20);
+        serve(init, server);
+        let before_open = SftpSession::new(client).await.unwrap();
+        let mut read = Vec::new();
+        for _ in 0..MOST_HELD {
+            read.push(before_open.open("/f").await.unwrap());
+        }
+        too_many(before_open.open("/f").await.err().expect("refused"));
+    }
+
+    /// A size set on a file opened for writing beyond what a gateway takes
+    /// in one write is refused, as a write that far is: the file is not
+    /// cut short of it, and is left as it was.
+    #[tokio::test]
+    async fn a_size_beyond_what_a_gateway_takes_is_refused_not_cut_short() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("f"), b"before").unwrap();
+        let sftp = session(root.path()).await;
+        let file = sftp.open_with_flags("/f", OpenFlags::WRITE).await.unwrap();
+        let refused = file
+            .set_metadata(FileAttributes {
+                size: Some(MOST_BUFFERED + 1),
+                ..FileAttributes::empty()
+            })
+            .await
+            .expect_err("refused");
+        assert!(refused.to_string().contains("larger than"), "{refused}");
+        drop(file);
+        settle().await;
+        assert_eq!(std::fs::read(root.path().join("f")).unwrap(), b"before");
+    }
+
+    async fn session_within(
+        root: &std::path::Path,
+        session: Arc<Budget>,
+        node: Arc<Budget>,
+    ) -> SftpSession {
+        let init = Backend::fake(root.to_path_buf())
+            .init(&MachineId::from("m"))
+            .files(None);
+        let (client, server) = tokio::io::duplex(1 << 20);
+        serve_within(init, server, session, node);
+        SftpSession::new(client).await.unwrap()
+    }
+
+    async fn written(file: &mut russh_sftp::client::fs::File, data: &[u8]) -> std::io::Result<()> {
+        file.write_all(data).await?;
+        file.flush().await
+    }
+
+    fn larger(refused: impl std::fmt::Display) {
+        assert!(refused.to_string().contains("larger than"), "{refused}");
+    }
+
+    /// What a session keeps in memory for its files open for writing is
+    /// bounded for all of them together, however little it sends to fill
+    /// them: a write far into a file, or a size set on it, beyond what is
+    /// left is refused, and what a file kept is given back as it shrinks or
+    /// is closed.
+    #[tokio::test]
+    async fn a_session_keeps_at_most_so_much_for_its_files_open_for_writing() {
+        const BOUND: u64 = 1 << 20;
+        let root = tempfile::tempdir().unwrap();
+        let sftp =
+            session_within(root.path(), Budget::new(BOUND), Budget::new(MOST_BUFFERED)).await;
+        let mut first = sftp.create("/first").await.unwrap();
+        first
+            .seek(std::io::SeekFrom::Start(BOUND - 1))
+            .await
+            .unwrap();
+        written(&mut first, b"x").await.unwrap();
+        let mut second = sftp.create("/second").await.unwrap();
+        larger(written(&mut second, b"y").await.expect_err("refused"));
+        let sized = sftp.create("/sized").await.unwrap();
+        larger(
+            sized
+                .set_metadata(FileAttributes {
+                    size: Some(1),
+                    ..FileAttributes::empty()
+                })
+                .await
+                .expect_err("refused"),
+        );
+        first
+            .set_metadata(FileAttributes {
+                size: Some(BOUND / 2),
+                ..FileAttributes::empty()
+            })
+            .await
+            .unwrap();
+        written(&mut second, &[b'y'; 1 << 10]).await.unwrap();
+        first.shutdown().await.unwrap();
+        drop(first);
+        settle().await;
+        let mut third = sftp.create("/third").await.unwrap();
+        third
+            .write_all(&vec![b'z'; (BOUND / 2) as usize])
+            .await
+            .unwrap();
+        third.shutdown().await.unwrap();
+        second.shutdown().await.unwrap();
+        settle().await;
+        assert_eq!(
+            std::fs::metadata(root.path().join("first")).unwrap().len(),
+            BOUND / 2
+        );
+        assert_eq!(
+            std::fs::read(root.path().join("third")).unwrap().len() as u64,
+            BOUND / 2
+        );
+    }
+
+    /// Every session on a node keeps at most so much together: what one
+    /// keeps is refused to another until it closes its file, or its session
+    /// ends without closing it.
+    #[tokio::test]
+    async fn the_sessions_of_a_node_keep_at_most_so_much_together() {
+        const BOUND: u64 = 1 << 20;
+        let root = tempfile::tempdir().unwrap();
+        let node = Budget::new(BOUND);
+        let one = session_within(root.path(), Budget::new(MOST_BUFFERED), node.clone()).await;
+        let other = session_within(root.path(), Budget::new(MOST_BUFFERED), node.clone()).await;
+        let mut filled = one.create("/filled").await.unwrap();
+        filled
+            .seek(std::io::SeekFrom::Start(BOUND - 1))
+            .await
+            .unwrap();
+        written(&mut filled, b"x").await.unwrap();
+        let mut waiting = other.create("/waiting").await.unwrap();
+        larger(written(&mut waiting, b"y").await.expect_err("refused"));
+        drop(filled);
+        drop(one);
+        settle().await;
+        assert_eq!(
+            node.used.load(Ordering::Acquire),
+            0,
+            "the ended session gave it back"
+        );
+        written(&mut waiting, b"y").await.unwrap();
+    }
+
+    /// A file opened for writing whole that grows between its stat and its
+    /// read is read no further than is charged: it is read again with more
+    /// charged while that fits, and refused once it does not, never read
+    /// past the bound first.
+    #[tokio::test]
+    async fn a_file_that_grows_before_it_is_read_is_read_no_further_than_is_charged() {
+        const BOUND: u64 = 64 << 10;
+        let root = tempfile::tempdir().unwrap();
+        for (grown_to, fits) in [(BOUND / 2, true), (4 * BOUND, false)] {
+            std::fs::write(root.path().join("f"), b"0123456789").unwrap();
+            let (backend, fake) = Backend::fake_growing_to(root.path().to_path_buf(), grown_to);
+            let init = backend.init(&MachineId::from("m")).files(None);
+            let (client, server) = tokio::io::duplex(1 << 20);
+            let session = Budget::new(BOUND);
+            serve_within(init, server, session.clone(), Budget::new(MOST_BUFFERED));
+            let sftp = SftpSession::new(client).await.unwrap();
+            let opened = sftp.open_with_flags("/f", OpenFlags::WRITE).await;
+            assert!(
+                fake.largest_read() <= BOUND,
+                "read {} past the bound {BOUND}",
+                fake.largest_read()
+            );
+            match fits {
+                true => {
+                    let file = opened.expect("taken whole");
+                    assert_eq!(file.metadata().await.unwrap().size, Some(grown_to));
+                    assert_eq!(session.used.load(Ordering::Acquire), grown_to);
+                }
+                false => {
+                    larger(opened.err().expect("refused"));
+                    settle().await;
+                    assert_eq!(session.used.load(Ordering::Acquire), 0);
+                }
+            }
+        }
     }
 
     #[tokio::test]

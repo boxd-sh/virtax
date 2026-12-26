@@ -92,6 +92,12 @@ message CannotServe {
 
 message UnknownCaller {}
 
+// The volume is served on this worker to a live vmm of another machine.
+message VolumeAttached {
+  string volume = 1;
+  string machine = 2;
+}
+
 message AskVolume {
   string volume = 1;
 }
@@ -408,11 +414,18 @@ message TellReleased {
   optional uint64 newest_at = 7;
 }
 
-// The volumes a machine's write has waited more than a second on, for their
-// live layer's log to come within its bound in the pool; all of them, each
-// time the set changes.
+// What a machine's writes have waited more than a second on, all of it, each
+// time it changes.
 message TellWaiting {
+  // The volumes whose live layer's log waits to come within its bound in the
+  // pool.
   repeated string volumes = 1;
+  // The volumes whose writes wait for room on the worker's own disk, with
+  // what that disk had free and the reserve it keeps, in bytes. An older
+  // storage server tells none.
+  repeated string disk = 2;
+  uint64 free = 3;
+  uint64 reserve = 4;
 }
 
 // How far a save of a layer of memory has come: `saved` of its `of` bytes are
@@ -638,6 +651,10 @@ message TalkAnswer {
 message AttachRequest {
   string volume = 1;
   string as = 2;
+  // The machine of the vmm that asks: a volume another live vmm of another
+  // machine has attached is refused (VolumeAttached), never taken from it.
+  // Empty from a vmm of the build before, which is served as before.
+  string machine = 3;
 }
 
 message AttachAnswer {

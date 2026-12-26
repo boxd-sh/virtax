@@ -63,6 +63,12 @@ struct State {
     unanswered: Option<Ending>,
 }
 
+/// The files a begin is told, and those the begin before it was told.
+struct Telling<'a> {
+    files: &'a [virtax_init_proto::init::File],
+    earlier: &'a [virtax_init_proto::init::File],
+}
+
 struct Changed {
     known: crate::nets::Known,
     dropped: bool,
@@ -77,6 +83,8 @@ enum Unmade {
     Busy { block: String, at: String },
     #[error("the machine has no interface for the net {0} yet")]
     NoInterface(String),
+    #[error("a newer telling came")]
+    Superseded,
     #[error(transparent)]
     Io(#[from] io::Error),
 }
@@ -147,18 +155,30 @@ impl Changed {
     fn make(
         &mut self,
         mounts: Mounts,
-        files: &[virtax_init_proto::init::File],
+        told: Telling<'_>,
         nets: &[virtax_init_proto::init::NetSettings],
         host: &str,
         before: Option<&str>,
+        newer: &dyn Fn() -> bool,
     ) -> Result<(), Unmade> {
+        if newer() {
+            return Err(Unmade::Superseded);
+        }
         crate::hostname::set(host)?;
-        self.known
-            .set(nets)
-            .map_err(|unset| match crate::nets::Known::no_interface(&unset) {
+        self.known.set_unless(nets, newer).map_err(|unset| {
+            if crate::nets::Known::superseded(&unset) {
+                return Unmade::Superseded;
+            }
+            match crate::nets::Known::no_interface(&unset) {
                 Some(net) => Unmade::NoInterface(net.to_owned()),
                 None => Unmade::Io(io::Error::other(unset)),
-            })?;
+            }
+        })?;
+        // A newer telling came while the nets were set: nothing more of this
+        // one is applied, neither disks nor files nor the hostname's file.
+        if newer() {
+            return Err(Unmade::Superseded);
+        }
         let devices = Devices::open()?;
         if !self.dropped {
             disks::drop_into_image(&devices)?;
@@ -251,12 +271,27 @@ impl Changed {
             self.mounted.push(mount);
         }
         self.known.name_servers(Path::new("/"))?;
-        Ok(write_files(files)?)
+        Ok(crate::told::tell(Path::new("/"), told.files, told.earlier)?)
     }
 }
 
 /// How long an ask of how the command ended waits for an end to come.
 const ENDED_WAIT: Duration = Duration::from_secs(30);
+
+/// How long an ask of how the command ended waits: [`ENDED_WAIT`]; a debug
+/// build (init's own benches) may be given a shorter one by
+/// `VIRTAX_INIT_ENDED_WAIT_MS`, so that a test of what its answer does
+/// takes no half minute. A release build reads nothing of it.
+fn ended_wait() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(wait) = std::env::var("VIRTAX_INIT_ENDED_WAIT_MS")
+        .ok()
+        .and_then(|wait| wait.parse().ok())
+    {
+        return Duration::from_millis(wait);
+    }
+    ENDED_WAIT
+}
 /// How long a machine going off because its command ended waits for its
 /// worker to have heard how the command ended.
 const HOLD: Duration = Duration::from_secs(5);
@@ -353,7 +388,7 @@ impl Told {
         // not this machine's (it asked another machine, or before a boot)
         // is told the last end at once.
         let waited = tokio::time::timeout(
-            ENDED_WAIT,
+            ended_wait(),
             last.wait_for(|last| last.is_some_and(|(number, _, _)| number != after)),
         )
         .await
@@ -417,6 +452,10 @@ pub struct Machine {
     state: Mutex<State>,
     services: Services,
     serial: tokio::sync::Mutex<()>,
+    /// How many tellings (begins), stops and hand-offs have come: a begin
+    /// whose number is below it is no longer the newest word, and its wait
+    /// for a net's device gives up.
+    tellings: Arc<std::sync::atomic::AtomicU64>,
     log: Arc<Log>,
     children: Arc<Children>,
     ends: watch::Sender<u32>,
@@ -442,6 +481,26 @@ fn goes_off(state: &State, ending: Ending) -> bool {
         (None, WhenItEnds::RestartOnFailure) => !ending.failed(),
         (None, WhenItEnds::Stop) => true,
     }
+}
+
+/// Whether a newer word (a begin, a stop, a hand-off) has come since the one
+/// that holds it.
+#[derive(Debug, Clone)]
+struct Newer {
+    mine: u64,
+    tellings: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl Newer {
+    fn came(&self) -> bool {
+        self.tellings.load(std::sync::atomic::Ordering::SeqCst) > self.mine
+    }
+}
+
+/// What a begin a newer word overtook answers: its caller, when it still
+/// asks, tells init again.
+fn superseded() -> Status {
+    Status::aborted("a newer telling came")
 }
 
 fn policy(state: &State) -> WhenItEnds {
@@ -655,27 +714,204 @@ fn adopt(fd: i32) -> Option<OwnedFd> {
     (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-fn write_files(files: &[virtax_init_proto::init::File]) -> io::Result<()> {
-    for file in files {
-        write_file(Path::new("/"), file)?;
-    }
-    Ok(())
-}
-
 /// Writes `file` at its path under `root` and nowhere else: its directory is
 /// reached by descriptor ([`crate::way::directory`]), and the file is made
 /// there under a staged name, given its owner and mode, written whole and
-/// only then renamed to its own name, all by that directory's descriptor.
-fn write_file(root: &Path, file: &virtax_init_proto::init::File) -> io::Result<()> {
-    write_file_whole(root, file).map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            format!("the file {} is not written: {error}", file.path),
-        )
-    })
+/// only then renamed to its own name, all by that directory's descriptor,
+/// and the rename made to last: what init wrote, as it left it.
+#[cfg(test)]
+pub(crate) fn write_file(
+    root: &Path,
+    file: &virtax_init_proto::init::File,
+) -> io::Result<crate::told::Wrote> {
+    let staged = stage_file(root, file, |_, _| Ok(()), Durable::Now)?;
+    let wrote = staged.wrote.clone();
+    let (directory, _) = staged.place().map_err(|error| not_written(file, &error))?;
+    crate::told::synced(&directory).map_err(|error| not_written(file, &error))?;
+    Ok(wrote)
 }
 
-fn write_file_whole(root: &Path, file: &virtax_init_proto::init::File) -> io::Result<()> {
+/// How a staged file is made to last before it is renamed into place:
+/// whole, as it is written; or later, by its caller, its own data with
+/// [`Staged::sync_data_again`] and what describes it with its directory's sync
+/// after the rename.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Durable {
+    Now,
+    Later,
+}
+
+/// A file init has written whole under its staged name, beside where it
+/// goes: put in place by [`Staged::place`] or [`Staged::place_in`], or taken
+/// away when dropped unplaced. It holds its file only until
+/// [`Staged::let_go`], and its directory (by an `O_PATH` descriptor, which
+/// the files of a telling in one directory share, see [`Staged::share`])
+/// until it is placed or taken away, wherever that directory goes meanwhile;
+/// a directory past the most a telling holds is taken again by its way each
+/// time, and only while it is the same.
+pub(crate) struct Staged {
+    pub wrote: crate::told::Wrote,
+    pub name: Vec<u8>,
+    /// The way to its directory from the root, as told.
+    pub parent: Vec<u8>,
+    root: std::path::PathBuf,
+    within: (u64, u64),
+    directory: Option<std::sync::Arc<OwnedFd>>,
+    staged: Vec<u8>,
+    handle: Option<std::fs::File>,
+    placed: bool,
+}
+
+impl Staged {
+    /// Lets go of its file: its data is made to last later by
+    /// [`Staged::sync_data_again`].
+    pub fn let_go(&mut self) {
+        self.handle = None;
+    }
+
+    /// Holds its directory by the one descriptor `directories` has of it,
+    /// so that the files of a telling in one directory hold one between
+    /// them; when `directories` holds `most` others already, it lets go of
+    /// it, and takes it again by its way.
+    pub fn share(
+        &mut self,
+        directories: &mut std::collections::BTreeMap<(u64, u64), std::sync::Arc<OwnedFd>>,
+        most: usize,
+    ) {
+        let held = self.directory.take();
+        self.directory = match (directories.get(&self.within), held) {
+            (Some(shared), _) => Some(std::sync::Arc::clone(shared)),
+            (None, Some(own)) if directories.len() < most => {
+                directories.insert(self.within, std::sync::Arc::clone(&own));
+                Some(own)
+            }
+            (None, _) => None,
+        };
+    }
+
+    /// Runs `with` in its directory: the one it holds, or the one at its way
+    /// while that is still the one it was written in.
+    fn in_directory<T>(&self, with: impl FnOnce(&OwnedFd) -> io::Result<T>) -> io::Result<T> {
+        if let Some(directory) = &self.directory {
+            return with(directory);
+        }
+        let top = nix::fcntl::open(
+            self.root.as_path(),
+            nix::fcntl::OFlag::O_PATH
+                | nix::fcntl::OFlag::O_DIRECTORY
+                | nix::fcntl::OFlag::O_CLOEXEC,
+            nix::sys::stat::Mode::empty(),
+        )?;
+        let directory = crate::way::existing(&top, &self.parent)?;
+        self.check_within(&directory)?;
+        with(&directory)
+    }
+
+    fn check_within(&self, directory: &OwnedFd) -> io::Result<()> {
+        let at = nix::sys::stat::fstat(directory)?;
+        match (at.st_dev, at.st_ino) == self.within {
+            true => Ok(()),
+            false => Err(io::Error::other(format!(
+                "/{} is no longer the directory a file was written in",
+                String::from_utf8_lossy(&self.parent)
+            ))),
+        }
+    }
+
+    /// Makes the file's own data last, never what other programs wrote on
+    /// the same file system (which a sync of all of it would wait for), once
+    /// let go: opened again under its staged name in its directory, only
+    /// while it is the file written.
+    pub fn sync_data_again(&self) -> io::Result<()> {
+        self.in_directory(|directory| {
+            let opened = std::fs::File::from(nix::fcntl::openat(
+                directory,
+                self.staged.as_slice(),
+                nix::fcntl::OFlag::O_RDONLY
+                    | nix::fcntl::OFlag::O_NOFOLLOW
+                    | nix::fcntl::OFlag::O_NONBLOCK
+                    | nix::fcntl::OFlag::O_CLOEXEC,
+                nix::sys::stat::Mode::empty(),
+            )?);
+            if nix::sys::stat::fstat(&opened)?.st_ino != self.wrote.inode {
+                return Err(io::Error::other(format!(
+                    "the file staged for /{}/{} is no longer the one written",
+                    String::from_utf8_lossy(&self.parent),
+                    String::from_utf8_lossy(&self.name)
+                )));
+            }
+            opened.sync_data()
+        })
+    }
+
+    /// Renames the file into place in the directory it was written in: what
+    /// is at its name from now on. The rename is made to last only once its
+    /// directory is synced.
+    #[cfg(test)]
+    pub fn place(mut self) -> io::Result<(OwnedFd, Vec<u8>)> {
+        let directory = self.in_directory(|directory| directory.try_clone())?;
+        let name = self.name.clone();
+        nix::fcntl::renameat(
+            &directory,
+            self.staged.as_slice(),
+            &directory,
+            name.as_slice(),
+        )?;
+        self.placed = true;
+        Ok((directory, name))
+    }
+
+    /// As [`Staged::place`], only when `directory`, taken again by its way,
+    /// is still the one the file was written in: never elsewhere, and never
+    /// in that one gone elsewhere. Refused, the staged copy is taken away.
+    pub fn place_in(mut self, directory: &OwnedFd) -> io::Result<()> {
+        self.check_within(directory)?;
+        let held = self.directory.as_deref().unwrap_or(directory);
+        nix::fcntl::renameat(held, self.staged.as_slice(), held, self.name.as_slice())?;
+        self.placed = true;
+        Ok(())
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if !self.placed {
+            let _ = self.in_directory(|directory| {
+                Ok(nix::unistd::unlinkat(
+                    directory,
+                    self.staged.as_slice(),
+                    nix::unistd::UnlinkatFlags::NoRemoveDir,
+                )?)
+            });
+        }
+    }
+}
+
+fn not_written(file: &virtax_init_proto::init::File, error: &io::Error) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        format!("the file {} is not written: {error}", file.path),
+    )
+}
+
+/// Writes `file` whole under a staged name beside its path, its owner and
+/// mode given, nothing at its own name yet. `refuse` sees the directory and
+/// the name before anything is written there, and may refuse them.
+pub(crate) fn stage_file(
+    root: &Path,
+    file: &virtax_init_proto::init::File,
+    refuse: impl Fn(&OwnedFd, &[u8]) -> io::Result<()>,
+    durable: Durable,
+) -> io::Result<Staged> {
+    stage_file_whole(root, file, refuse, durable).map_err(|error| not_written(file, &error))
+}
+
+fn stage_file_whole(
+    root: &Path,
+    file: &virtax_init_proto::init::File,
+    refuse: impl Fn(&OwnedFd, &[u8]) -> io::Result<()>,
+    durable: Durable,
+) -> io::Result<Staged> {
     use std::io::Write;
 
     let path = file.path.trim_start_matches('/').as_bytes();
@@ -703,42 +939,51 @@ fn write_file_whole(root: &Path, file: &virtax_init_proto::init::File) -> io::Re
         nix::sys::stat::Mode::empty(),
     )?;
     let directory = crate::way::directory(&top, parent)?;
+    refuse(&directory, name)?;
     let mode = file.mode.unwrap_or(0o644);
     let mut staged = b".".to_vec();
     staged.extend_from_slice(name);
     staged.extend_from_slice(format!(".virtax-{}", std::process::id()).as_bytes());
-    let gone = || {
-        let _ = nix::unistd::unlinkat(
-            &directory,
-            staged.as_slice(),
-            nix::unistd::UnlinkatFlags::NoRemoveDir,
-        );
+    let _ = nix::unistd::unlinkat(
+        &directory,
+        staged.as_slice(),
+        nix::unistd::UnlinkatFlags::NoRemoveDir,
+    );
+    let within = nix::sys::stat::fstat(&directory)?;
+    // Made anew or not at all: nothing to take away when it fails.
+    let opened = nix::fcntl::openat(
+        &directory,
+        staged.as_slice(),
+        nix::fcntl::OFlag::O_WRONLY
+            | nix::fcntl::OFlag::O_CREAT
+            | nix::fcntl::OFlag::O_EXCL
+            | nix::fcntl::OFlag::O_NOFOLLOW
+            | nix::fcntl::OFlag::O_CLOEXEC,
+        nix::sys::stat::Mode::from_bits_truncate(0o600),
+    )?;
+    let mut made = Staged {
+        wrote: crate::told::Wrote::default(),
+        name: name.to_vec(),
+        parent: parent.to_vec(),
+        root: root.to_path_buf(),
+        within: (within.st_dev, within.st_ino),
+        directory: Some(std::sync::Arc::new(directory)),
+        staged,
+        handle: None,
+        placed: false,
     };
-    gone();
-    let written = (|| {
-        let mut handle = std::fs::File::from(nix::fcntl::openat(
-            &directory,
-            staged.as_slice(),
-            nix::fcntl::OFlag::O_WRONLY
-                | nix::fcntl::OFlag::O_CREAT
-                | nix::fcntl::OFlag::O_EXCL
-                | nix::fcntl::OFlag::O_NOFOLLOW
-                | nix::fcntl::OFlag::O_CLOEXEC,
-            nix::sys::stat::Mode::from_bits_truncate(0o600),
-        )?);
-        if let Some(owner) = &owner {
-            std::os::unix::fs::fchown(&handle, Some(owner.identity.uid), Some(owner.identity.gid))?;
-        }
-        handle.set_permissions(std::fs::Permissions::from_mode(mode))?;
-        handle.write_all(&file.bytes)?;
-        handle.sync_all()?;
-        nix::fcntl::renameat(&directory, staged.as_slice(), &directory, name)?;
-        Ok(())
-    })();
-    if written.is_err() {
-        gone();
+    let mut handle = std::fs::File::from(opened);
+    if let Some(owner) = &owner {
+        std::os::unix::fs::fchown(&handle, Some(owner.identity.uid), Some(owner.identity.gid))?;
     }
-    written
+    handle.set_permissions(std::fs::Permissions::from_mode(mode))?;
+    handle.write_all(&file.bytes)?;
+    if durable == Durable::Now {
+        handle.sync_all()?;
+    }
+    made.wrote = crate::told::Wrote::of(&file.path, &nix::sys::stat::fstat(&handle)?, &file.bytes);
+    made.handle = Some(handle);
+    Ok(made)
 }
 
 impl Machine {
@@ -798,6 +1043,7 @@ impl Machine {
                 Arc::clone(&children),
             ),
             serial: tokio::sync::Mutex::new(()),
+            tellings: Arc::default(),
             log: Log::new(handoff.lines),
             children,
             ends: watch::channel(0).0,
@@ -855,6 +1101,10 @@ impl Machine {
     }
 
     pub async fn hand_off(&self) -> Handoff {
+        // A begin waiting for a net's device gives up, so that the next
+        // library is handed the machine at once; its caller is answered
+        // ABORTED and tells the next library again.
+        self.newer_word();
         let until = tokio::time::Instant::now() + HANDING;
         let _serial = match tokio::time::timeout_at(until, self.serial.lock()).await {
             Ok(serial) => Some(serial),
@@ -1055,9 +1305,56 @@ impl Machine {
         });
     }
 
+    /// Counts a newer word for the machine (a begin, a stop, a hand-off): a
+    /// begin in flight, waiting for a net's device, gives up at once.
+    fn newer_word(&self) -> u64 {
+        self.tellings
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            .saturating_add(1)
+    }
+
+    /// Begins as `request` says, in a task of its own: a begin runs to its
+    /// end, with the machine's serial held and what it did written back,
+    /// also when its caller has given it up, so that nothing of it is ever
+    /// applied after a newer telling. One that a newer telling overtakes
+    /// while it waits for a net's device gives up and applies nothing more.
     async fn begin(self: &Arc<Self>, request: BeginRequest) -> Result<BeginAnswer, Status> {
-        let _serial = self.serial.lock().await;
-        let (dropped, mounted, marks, stopping, known, before) = {
+        self.in_turn(move |machine, newer| async move { machine.begin_now(request, newer).await })
+            .await
+    }
+
+    /// Runs `work` in its turn, as the newest word for now: in a task of its
+    /// own, with the machine's serial held until it ends, whether or not its
+    /// caller still waits. A word that came after it (Newer) makes it give
+    /// up; one that came before it ran makes it run not at all.
+    async fn in_turn<T, Work, Done>(self: &Arc<Self>, work: Work) -> Result<T, Status>
+    where
+        T: Send + 'static,
+        Work: FnOnce(Arc<Self>, Newer) -> Done + Send + 'static,
+        Done: std::future::Future<Output = Result<T, Status>> + Send,
+    {
+        let newer = Newer {
+            mine: self.newer_word(),
+            tellings: Arc::clone(&self.tellings),
+        };
+        let machine = Arc::clone(self);
+        tokio::spawn(async move {
+            let _serial = machine.serial.lock().await;
+            if newer.came() {
+                return Err(superseded());
+            }
+            work(Arc::clone(&machine), newer).await
+        })
+        .await
+        .unwrap_or_else(|error| Err(internal(io::Error::other(error))))
+    }
+
+    async fn begin_now(
+        self: &Arc<Self>,
+        request: BeginRequest,
+        newer: Newer,
+    ) -> Result<BeginAnswer, Status> {
+        let (dropped, mounted, marks, stopping, known, before, earlier) = {
             let state = self.state();
             (
                 state.dropped,
@@ -1068,6 +1365,11 @@ impl Machine {
                 state.begun.as_ref().map(|begun| {
                     crate::hostname::chosen(begun.name.as_deref(), &begun.machine).to_owned()
                 }),
+                state
+                    .begun
+                    .as_ref()
+                    .map(|begun| begun.files.clone())
+                    .unwrap_or_default(),
             )
         };
         if stopping {
@@ -1107,7 +1409,17 @@ impl Machine {
                 gone,
                 marks,
             };
-            let done = changed.make(mounts, &files, &nets, &host, before.as_deref());
+            let done = changed.make(
+                mounts,
+                Telling {
+                    files: &files,
+                    earlier: &earlier,
+                },
+                &nets,
+                &host,
+                before.as_deref(),
+                &|| newer.came(),
+            );
             (changed, done)
         })
         .await
@@ -1135,6 +1447,7 @@ impl Machine {
                 Unmade::NoInterface(net) => Status::failed_precondition(format!(
                     "the machine has no interface for the net {net} yet"
                 )),
+                Unmade::Superseded => superseded(),
                 Unmade::Io(error) => internal(error),
             })?;
             if made_from_another(state.begun.as_ref(), &request) {
@@ -1361,6 +1674,10 @@ impl Machine {
                     }
                     self.hold(number).await;
                 }
+                // Going off is a newer word: a begin left waiting for a
+                // net's device gives up, and does not hold the power-off for
+                // its patience.
+                self.newer_word();
                 let _serial = self.serial.lock().await;
                 if off_already() {
                     return;
@@ -1426,6 +1743,7 @@ impl Machine {
 
     async fn stop(&self, grace: f64) -> StopAnswer {
         self.stop_asked.send_replace(true);
+        self.newer_word();
         let _serial = self.serial.lock().await;
         let (pid, signal) = {
             let mut state = self.state();
@@ -1744,7 +2062,7 @@ for turn in itertools.count():
                 root.path(),
                 &file("/home/nobody/.config/token", b"secret", Some(0o600)),
             ) {
-                Ok(()) => written += 1,
+                Ok(_) => written += 1,
                 Err(_) => refused += 1,
             }
         }
@@ -1913,3 +2231,6 @@ mod handed;
 
 #[cfg(test)]
 mod told;
+
+#[cfg(test)]
+mod turns;

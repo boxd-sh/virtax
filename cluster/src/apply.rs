@@ -246,6 +246,7 @@ failures! {
     proto::ZoneTaken => "virtax.cluster.ZoneTaken", Conflict, "another zone already covers this name, or a name under it";
     proto::NotInZone => "virtax.cluster.NotInZone", Invalid, "the name is not in the zone";
     proto::MadeByCluster => "virtax.cluster.MadeByCluster", Conflict, "the cluster made this record, and only the cluster changes it";
+    proto::AliasAlone => "virtax.cluster.AliasAlone", Conflict, "a name that has an alias has no other record";
     proto::ZoneInUse => "virtax.cluster.ZoneInUse", Conflict, "hosts or certificates still use names in the zone";
     proto::NoSuchIssuer => "virtax.cluster.NoSuchIssuer", Missing, "the configuration has no such issuer";
     proto::NoSuchCertificate => "virtax.cluster.NoSuchCertificate", Missing, "no such certificate";
@@ -1807,6 +1808,25 @@ pub fn not_whole(state: &State, disk: &str) -> Option<model::DiskNotWhole> {
     })
 }
 
+/// Why `disk` is not given to a machine, nor removed: no machine has it,
+/// yet a worker still holds it, open nowhere, for the machine it was taken
+/// from (unplugged, or its machine removed) until that worker says it let
+/// it go: that machine's guest may still have it. Asked again once the
+/// worker has let it go, the same call goes through. A disk a machine still
+/// has is left to the refusal of a disk in use. Control asks it before it
+/// proposes a plug, a machine or a removal of a disk.
+pub fn held_for_another(state: &State, disk: &str) -> Option<model::DiskNotLetGo> {
+    if using(state, disk).is_some() {
+        return None;
+    }
+    let volume = volume(state, disk)?;
+    let holder = volume.held.as_ref().filter(|_| volume.open.is_none())?;
+    Some(model::DiskNotLetGo {
+        disk: String::from(disk),
+        worker: holder.clone(),
+    })
+}
+
 /// Whether `disk` is still being let go, or is nobody's to mark yet: the
 /// machine that has it is on its way between two workers (until it runs on
 /// one of them the worker it came from may still take it back); it is being
@@ -3123,6 +3143,73 @@ fn started(state: &State, start: Option<model::Start>) -> Result<Started, Refusa
 #[cfg(test)]
 mod point_inside_tests;
 
+#[cfg(test)]
+mod point_secrets_tests;
+
+/// Why a machine to be made from `point`, over the boot disk `boot` and the
+/// blocks `blocks` (each by its name and its disk), is refused for its disks:
+/// each block the point names is given only a disk of the same size as the
+/// point's disk of that name, that holds what it holds and to which nothing
+/// has been written since: a copy of it, or the very disk the point was
+/// taken of. Any other disk is refused as not lining up with the point,
+/// naming the block. A block the point does not name, a point there is
+/// none of and one not ready are left to the change, which refuses them.
+/// Control asks it before it proposes the machine.
+pub fn point_disks_refused<'a>(
+    state: &State,
+    point: &str,
+    boot: &'a str,
+    blocks: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Option<Refusal> {
+    let point = state.table::<Points>().get(&String::from(point))?;
+    let given: HashMap<&str, &str> = std::iter::once((BOOT_BLOCK, boot)).chain(blocks).collect();
+    point.disks.iter().find_map(|own| {
+        let disk = given.get(own.name.as_str())?;
+        (!holds_what_it_holds(state, &own.disk, disk)).then(|| {
+            model::Mismatch {
+                device: own.name.clone(),
+            }
+            .into()
+        })
+    })
+}
+
+/// Whether `disk` is of the same size as the point's disk `own`, holds what
+/// it holds and has nothing written to it since: its frozen layers, but for
+/// those that hold nothing, are `own`'s, no worker has it or may still write
+/// to it, and its live layer holds nothing.
+fn holds_what_it_holds(state: &State, own: &str, disk: &str) -> bool {
+    let disks = state.table::<Disks>();
+    let (Some(of_point), Some(given)) = (
+        disks.get(&String::from(own)),
+        disks.get(&String::from(disk)),
+    ) else {
+        return false;
+    };
+    if of_point.size != given.size {
+        return false;
+    }
+    let holding = |volume: &proto::Volume| -> Vec<String> {
+        volume
+            .chain
+            .iter()
+            .filter(|layer| layer.is() == Is::Frozen)
+            .filter(|layer| pool::has_segments(state, &disk_layer(&layer.layer)))
+            .map(|layer| layer.layer.clone())
+            .collect()
+    };
+    let (Some(of_point), Some(given)) = (volume(state, own), volume(state, disk)) else {
+        return false;
+    };
+    let unwritten = !written_by_a_worker(given)
+        && given
+            .chain
+            .last()
+            .filter(|top| top.is() == Is::Live)
+            .is_none_or(|top| !pool::has_segments(state, &disk_layer(&top.layer)));
+    unwritten && holding(given) == holding(of_point)
+}
+
 fn lines_up(point: &model::Point, ours: &[model::device::Kind]) -> Result<(), Refusal> {
     let theirs: Vec<&model::device::Kind> = devices(point.shape.as_ref())
         .filter(|kind| device_name(kind) != BOOT_BLOCK)
@@ -4348,6 +4435,121 @@ fn refers_to_secret(state: &State, secret: &model::SecretRef) -> bool {
                 matches!(&credentials.password,
                         Some(proto::image_credentials::Password::Secret(named)) if named == secret)
             })
+}
+
+/// The environment `point` keeps: its machine's when the point was taken.
+fn point_environment(point: &model::Point) -> Option<&model::Environment> {
+    point.inside.as_ref()?.environment.as_ref()
+}
+
+/// The points not failed that name `secret`, as an env value or as a secret
+/// file, in the environment their machine had when each was taken
+/// ([`crate::state::PointSecret`]). A failed point never becomes ready and
+/// no machine is made from it, so it holds nothing.
+pub fn points_naming<'a>(
+    state: &'a State,
+    secret: &'a model::SecretRef,
+) -> impl Iterator<Item = &'a model::Point> {
+    let named = (secret.store.clone(), secret.name.clone());
+    state
+        .table::<Points>()
+        .on::<crate::state::PointSecret>(&named)
+        .collect::<Vec<_>>()
+        .into_iter()
+}
+
+/// The points not failed whose environment, as their machine had it when
+/// each was taken, is taken from the store `store`
+/// ([`crate::state::PointEnvFrom`]).
+pub fn points_taking_from<'a>(
+    state: &'a State,
+    store: &'a str,
+) -> impl Iterator<Item = &'a model::Point> {
+    let store = String::from(store);
+    state
+        .table::<Points>()
+        .on::<crate::state::PointEnvFrom>(&store)
+        .collect::<Vec<_>>()
+        .into_iter()
+}
+
+/// Whether a point not failed names `secret`, counted on its index.
+fn named_by_a_point(state: &State, secret: &model::SecretRef) -> bool {
+    state
+        .table::<Points>()
+        .count::<crate::state::PointSecret>(&(secret.store.clone(), secret.name.clone()))
+        > 0
+}
+
+/// Why the secret `secret` is not removed: something refers to it, a point
+/// as a machine. Control asks it before it proposes the removal.
+pub fn secret_removal_refused(state: &State, secret: &model::SecretRef) -> Option<Refusal> {
+    (refers_to_secret(state, secret) || named_by_a_point(state, secret)).then(|| {
+        model::SecretInUse {
+            secret: Some(secret.clone()),
+        }
+        .into()
+    })
+}
+
+/// Why the store `store` is not removed: something refers to a secret in
+/// it or takes its environment from it, a point as a machine. Control asks
+/// it before it proposes the removal; a store there is none of is left to
+/// the change.
+pub fn store_removal_refused(state: &State, store: &str) -> Option<Refusal> {
+    let kept = state.table::<Stores>().get(&String::from(store))?;
+    let store_seen = store_of(kept);
+    let by_a_point = state
+        .table::<Points>()
+        .count::<crate::state::PointEnvFrom>(&String::from(store))
+        > 0
+        || store_seen.secrets.iter().any(|name| {
+            let secret = model::SecretRef {
+                store: String::from(store),
+                name: name.clone(),
+            };
+            named_by_a_point(state, &secret)
+        });
+    (refers_to_store(state, &store_seen) || by_a_point).then(|| {
+        model::StoreInUse {
+            store: String::from(store),
+        }
+        .into()
+    })
+}
+
+/// Why setting the store `store` to hold the secrets `kept` alone is
+/// refused: a secret it would drop is referred to, by a point as by a
+/// machine. Control asks it before it proposes the change.
+pub fn secrets_dropped_refused<'a>(
+    state: &State,
+    store: &str,
+    kept: impl IntoIterator<Item = &'a str>,
+) -> Option<Refusal> {
+    let kept: HashSet<&str> = kept.into_iter().collect();
+    let before = store_of(state.table::<Stores>().get(&String::from(store))?);
+    before
+        .secrets
+        .iter()
+        .filter(|name| !kept.contains(name.as_str()))
+        .find_map(|name| {
+            secret_removal_refused(
+                state,
+                &model::SecretRef {
+                    store: String::from(store),
+                    name: name.clone(),
+                },
+            )
+        })
+}
+
+/// Why a machine made from `point` is refused for its secrets: a secret or a
+/// store the environment the point keeps names is gone, as for any machine
+/// that names one. A point there is none of is left to the change. Control
+/// asks it before it proposes the machine.
+pub fn point_secrets_refused(state: &State, point: &str) -> Option<Refusal> {
+    let point = state.table::<Points>().get(&String::from(point))?;
+    environment_refers(state, point_environment(point)?).err()
 }
 
 fn refers_to_store(state: &State, store: &model::SecretStore) -> bool {
