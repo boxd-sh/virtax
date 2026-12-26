@@ -284,7 +284,9 @@ class AsyncMachines:
     ) -> Wanted | Arrival:
         """Wants the machine stopped: it loses its memory, a hibernated one the memory that was put away, and keeps its
         disks. Unless forced, a running machine is first asked to shut down, an oci machine through init and an efi
-        machine through its power button, and is ended when `grace` has passed: 10 seconds unless said."""
+        machine through its power button, and is ended when `grace` has passed: 10 seconds unless said. So is a paused
+        one, which runs again for its shutdown and no longer, and one held still for its hibernation or a move, which
+        is let go first."""
         if not wait:
             return await self._stop(machine, force=force, grace=grace)
 
