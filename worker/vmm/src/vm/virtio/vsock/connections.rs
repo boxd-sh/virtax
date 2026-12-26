@@ -350,7 +350,9 @@ impl Connections {
         }
     }
 
-    fn settle(&mut self) {
+    /// Resets the connections the host let go of that waited [`LINGER`] for
+    /// the machine: how long until the next of those left lapses, if any.
+    pub fn reset_lapsed(&mut self) -> Option<Duration> {
         let now = Instant::now();
         let lapsed: Vec<Key> = self
             .open
@@ -365,6 +367,15 @@ impl Connections {
         for key in lapsed {
             self.reset_dropped(key);
         }
+        self.open
+            .values()
+            .filter_map(|connection| connection.dropped_at)
+            .min()
+            .map(|dropped| LINGER.saturating_sub(now.saturating_duration_since(dropped)))
+    }
+
+    fn settle(&mut self) {
+        self.reset_lapsed();
         let mut owed = Vec::new();
         for (key, connection) in &mut self.open {
             if connection.state != State::Established {
@@ -626,7 +637,8 @@ impl Connections {
     }
 
     /// Ends a connection the host let go of that the machine did not end:
-    /// what is left to send goes, and the machine is told it is reset.
+    /// what was left to send is dropped with it, and the machine is told it
+    /// is reset.
     fn reset_dropped(&mut self, key: Key) {
         if self.open.remove(&key).is_some() {
             self.owe(key, Op::Rst, 0);
@@ -733,6 +745,27 @@ mod tests {
             "reset once its while has passed"
         );
         assert_eq!(connections.count(), 0, "and nothing of it is kept");
+    }
+
+    #[test]
+    fn the_device_is_told_when_the_next_connection_let_go_of_lapses_and_it_is_reset_then() {
+        let mut connections = Connections::default();
+        assert_eq!(connections.reset_lapsed(), None, "nothing lingers");
+        let key = waiting_on_the_machine(&mut connections);
+        let _ = sent(&mut connections);
+        assert_eq!(connections.reset_lapsed(), None, "nothing let go of");
+        connections.release(key);
+        let left = connections.reset_lapsed().expect("it lingers");
+        assert!(
+            left <= LINGER && left > LINGER - Duration::from_secs(1),
+            "{left:?}"
+        );
+        connections.let_go_earlier(Duration::from_secs(20));
+        let left = connections.reset_lapsed().expect("it lingers");
+        assert!(left <= Duration::from_secs(10), "{left:?}");
+        connections.let_go_earlier(Duration::from_secs(10));
+        assert_eq!(connections.reset_lapsed(), None, "reset as it lapses");
+        assert_eq!(connections.count(), 0, "with nothing asked of the machine");
     }
 
     #[test]
