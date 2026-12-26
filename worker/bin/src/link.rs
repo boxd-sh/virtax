@@ -1208,8 +1208,9 @@ impl Hearing {
         self.answered(|waiting| cut.iter().any(|order| waiting.same(order)));
     }
 
-    /// What is left of the orders of `sent` that are not answered yet, each
-    /// once: of a bring answered in part, the layers not here yet.
+    /// What is left of the orders of `sent` that are not answered yet: of a
+    /// bring answered in part, the layers not here yet. Each waiting order is
+    /// the rest of one sent order at most.
     fn still_unanswered(
         &self,
         sent: &[(Order, Option<virtax_program::TraceContext>)],
@@ -1218,16 +1219,38 @@ impl Hearing {
             .unanswered
             .lock()
             .expect("the unanswered orders are not poisoned");
-        let mut left: Vec<(Order, Option<virtax_program::TraceContext>)> = Vec::new();
-        for (order, trace) in sent {
-            let Some(rest) = unanswered.iter().find_map(|waiting| order.left_in(waiting)) else {
+        // Each waiting order is given once, as the rest of one order sent:
+        // first every order still waiting as it was sent, then a bring
+        // answered in part for each sent bring that has none yet.
+        let mut used = vec![false; unanswered.len()];
+        let mut rest: Vec<Option<Order>> = sent
+            .iter()
+            .map(|(order, _)| {
+                let at = unanswered
+                    .iter()
+                    .enumerate()
+                    .position(|(at, waiting)| !used[at] && waiting.same(order))?;
+                used[at] = true;
+                Some(order.clone())
+            })
+            .collect();
+        for ((order, _), found) in sent.iter().zip(rest.iter_mut()) {
+            if found.is_some() {
                 continue;
-            };
-            if !left.iter().any(|(known, _)| *known == rest) {
-                left.push((rest, trace.clone()));
+            }
+            let at = unanswered
+                .iter()
+                .enumerate()
+                .position(|(at, waiting)| !used[at] && order.left_in(waiting).is_some());
+            if let Some(at) = at {
+                used[at] = true;
+                *found = order.left_in(&unanswered[at]);
             }
         }
-        left
+        sent.iter()
+            .zip(rest)
+            .filter_map(|((_, trace), rest)| rest.map(|rest| (rest, trace.clone())))
+            .collect()
     }
 
     pub fn take_local(&self) -> Option<Vec<LocalLayer>> {

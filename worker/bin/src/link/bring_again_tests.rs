@@ -74,3 +74,33 @@ async fn what_is_left_of_a_bring_is_given_to_the_storage_server_that_comes_back(
         "a bring all of whose layers are here is given again to none"
     );
 }
+
+/// Two brings of one layer wait at once, the second wake's own included:
+/// each is given again as the rest of its own, never taken for the other's.
+#[tokio::test]
+async fn two_brings_of_one_layer_are_each_given_again() {
+    let directory = tempfile::tempdir().unwrap();
+    let cluster = worker(&directory);
+    // Two wakes over a base, the first one's top here.
+    let heard = Hearing::default();
+    let (first, second) = (
+        bring(&["mem_base", "mem_top1"]),
+        bring(&["mem_base", "mem_top2"]),
+    );
+    heard.ordered(&first);
+    heard.ordered(&second);
+    let sent = [(first, None), (second.clone(), None)];
+    here(&cluster, &heard, "mem_top1").await;
+    assert_eq!(
+        given_again(&heard, &sent),
+        [bring(&["mem_base"]), second],
+        "the first wake's rest, and the second's whole"
+    );
+    // One bring of the base, then one of the base and a top: nothing here.
+    let heard = Hearing::default();
+    let (base, more) = (bring(&["mem_base"]), bring(&["mem_base", "mem_top"]));
+    heard.ordered(&base);
+    heard.ordered(&more);
+    let sent = [(base.clone(), None), (more.clone(), None)];
+    assert_eq!(given_again(&heard, &sent), [base, more], "both, as sent");
+}
