@@ -1013,11 +1013,12 @@ fn a_disk_whose_link_was_left_empty_opens_with_every_flushed_write() {
 }
 
 /// A write flushed on worker-0 while the pool does not answer; the record
-/// then has the disk open nowhere (an unplug, or its machine removed), and
-/// worker-0 lets it go for `dropping`, its storage server started again in
-/// between with `restarted`. The pool answers again before the let-go.
-/// Every flushed write reads back on worker-1.
-fn a_disk_open_nowhere_let_go(restarted: bool, dropping: DropFor) {
+/// then answers the disk open on `answered` (none: an unplug or a removal
+/// as the cluster has it), and worker-0 lets it go for `dropping`, its
+/// storage server started again in between with `restarted`. The pool
+/// answers again before the let-go. Every flushed write reads back on
+/// worker-1.
+fn a_disk_let_go(answered: Option<&str>, restarted: bool, dropping: DropFor) {
     let place = Place::small();
     let volume = VolumeName::from("v");
     place
@@ -1039,7 +1040,7 @@ fn a_disk_open_nowhere_let_go(restarted: bool, dropping: DropFor) {
     } else {
         gated.let_go();
     }
-    place.record.put("v", SIZE, &[], Some("v-0"), None);
+    place.record.put("v", SIZE, &[], Some("v-0"), answered);
     let before = place.record.told().len();
     server
         .drop_volume_for(&volume, dropping)
@@ -1068,7 +1069,16 @@ fn a_disk_open_nowhere_let_go(restarted: bool, dropping: DropFor) {
 
 #[test]
 fn an_unplugged_disk_let_go_by_the_storage_server_that_wrote_it_reads_back_elsewhere() {
-    a_disk_open_nowhere_let_go(false, DropFor::Stop);
+    a_disk_let_go(None, false, DropFor::Stop);
+}
+
+/// An unplugged disk its worker still holds, answered open on that worker
+/// as the worker answers a disk it holds: a storage server started again
+/// before the write is in the pool opens it, puts the write in the pool,
+/// and only then lets it go.
+#[test]
+fn a_held_disk_is_put_in_the_pool_by_a_storage_server_started_again_before_it_is_let_go() {
+    a_disk_let_go(Some("worker-0"), true, DropFor::Stop);
 }
 
 /// The live layer written last by another worker, which took the disk
