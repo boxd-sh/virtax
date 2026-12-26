@@ -361,7 +361,40 @@ unsafe fn mounts_of_its_own() {
     }
 }
 
-pub fn join(plan: &Plan, world: Option<BorrowedFd<'_>>) -> io::Result<Joined> {
+/// A command forked and on its way to its program: its pid is known, and whether its program could be started is
+/// known once [`Starting::started`] returns, which waits for as long as the start takes.
+pub struct Starting {
+    pub pid: i32,
+    report: OwnedFd,
+    failures: OwnedFd,
+}
+
+impl Starting {
+    /// Waits, holding no thread, until the command's program has started (its end of the pipe closes on exec) or
+    /// failed to (it says why, then ends). Dropped before then, it lets go of both pipes and leaves the command to
+    /// init's reaper, whenever it ends.
+    pub async fn started(self) -> io::Result<Joined> {
+        let failures = crate::channel::own(self.failures)?;
+        let mut bytes = [0u8; 4];
+        let mut got = 0;
+        while let Some(rest) = bytes.get_mut(got..).filter(|rest| !rest.is_empty()) {
+            match crate::channel::read(&failures, rest).await? {
+                0 => break,
+                read => got += read,
+            }
+        }
+        match got {
+            0 => Ok(Joined {
+                pid: self.pid,
+                report: self.report,
+            }),
+            4 => Err(io::Error::from_raw_os_error(i32::from_le_bytes(bytes))),
+            _ => Err(io::Error::other("cannot start the command")),
+        }
+    }
+}
+
+pub fn join(plan: &Plan, world: Option<BorrowedFd<'_>>) -> io::Result<Starting> {
     let prepared = prepare(plan, None);
     let (failures, failing) = pipe()?;
     let (report, reporting) = pipe()?;
@@ -417,8 +450,11 @@ pub fn join(plan: &Plan, world: Option<BorrowedFd<'_>>) -> io::Result<Joined> {
             let pid = read_number(&report)?
                 .filter(|pid| *pid > 0)
                 .ok_or_else(|| io::Error::other("cannot start the command"))?;
-            exec_failed(read_number(&failures)?)?;
-            Ok(Joined { pid, report })
+            Ok(Starting {
+                pid,
+                report,
+                failures,
+            })
         }
         _ => Err(io::Error::last_os_error()),
     }
