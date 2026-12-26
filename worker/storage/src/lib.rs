@@ -247,22 +247,68 @@ const DISK_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 const WAITING_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
 const WAITING_LONG: std::time::Duration = std::time::Duration::from_secs(1);
 
-async fn tell_waiting(engine: Arc<engine::Engine>, link: Arc<link::Link>, stop: CancellationToken) {
-    let mut told: Vec<engine::VolumeName> = Vec::new();
+async fn tell_waiting(
+    engine: Arc<engine::Engine>,
+    watcher: Arc<vhost::Watcher>,
+    link: Arc<link::Link>,
+    stop: CancellationToken,
+) {
+    // What was told, the free room in tenths of a GiB: a figure that moves
+    // less is not told again. So for the pool's room while a disk waits for
+    // it: told again as its free or kept moves by a tenth of a GiB, so that
+    // the machine's words say the pool as it is now, not as its wait began.
+    let mut told = (Vec::new(), None, None);
     loop {
         tokio::select! {
             () = stop.cancelled() => return,
             () = tokio::time::sleep(WAITING_EVERY) => {}
         }
         let looked = engine.clone();
-        let Ok(waiting) =
+        let Ok(pool) =
             tokio::task::spawn_blocking(move || looked.waiting_volumes(WAITING_LONG)).await
         else {
             return;
         };
-        if waiting != told {
-            link.tell(engine::Told::Waiting(waiting.clone()));
-            told = waiting;
+        let here = watcher.short_here(WAITING_LONG);
+        let segment = engine.segment_size();
+        let pool_room = (!pool.is_empty())
+            .then(|| engine.last_room())
+            .flatten()
+            .map(|(free, kept, _, _)| {
+                (
+                    free.saturating_mul(segment).saturating_mul(10) >> 30,
+                    kept.saturating_mul(segment).saturating_mul(10) >> 30,
+                )
+            });
+        let seen = (
+            pool,
+            here.as_ref().map(|here| {
+                (
+                    here.volumes.clone(),
+                    here.free.saturating_mul(10) >> 30,
+                    here.reserve,
+                )
+            }),
+            pool_room,
+        );
+        if seen != told {
+            let (disk, free, reserve) = here.map_or((Vec::new(), 0, 0), |here| {
+                (
+                    here.volumes
+                        .into_iter()
+                        .map(engine::VolumeName::from)
+                        .collect(),
+                    here.free,
+                    here.reserve,
+                )
+            });
+            link.tell(engine::Told::Waiting {
+                pool: seen.0.clone(),
+                disk,
+                free,
+                reserve,
+            });
+            told = seen;
         }
     }
 }
@@ -413,7 +459,12 @@ pub async fn serve(
     };
     let orders = orders::Orders::new(engine.clone(), link.clone(), module, blocks.clone());
     tokio::spawn(tell_disk(engine.clone(), link.clone(), stop.clone()));
-    tokio::spawn(tell_waiting(engine.clone(), link.clone(), stop.clone()));
+    tokio::spawn(tell_waiting(
+        engine.clone(),
+        watcher.clone(),
+        link.clone(),
+        stop.clone(),
+    ));
     let push_before_stop = config.push_before_stop;
     // When the stop was signalled: both pushes of a stop share its time.
     let signalled = Arc::new(std::sync::OnceLock::<Instant>::new());

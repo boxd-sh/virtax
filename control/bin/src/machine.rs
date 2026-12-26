@@ -289,6 +289,22 @@ pub(crate) async fn moved(agrees: &impl Agrees, request: MoveRequest) -> Result<
         .await
 }
 
+/// A start as the cluster decides it, refused before anything is proposed
+/// while a secret or a store the machine's environment names is gone in this
+/// node's copy ([`virtax_cluster::apply::start_secrets_refused`]): below the
+/// rules that judge it at the change too, applying a start does not refuse it.
+pub(crate) async fn started(agrees: &impl Agrees, machine: String) -> Result<Wanted, Status> {
+    if let Some(refusal) = virtax_cluster::apply::start_secrets_refused(&agrees.state(), &machine) {
+        return Err(failure::of_refusal(refusal));
+    }
+    agrees
+        .propose(Change::StartMachine(StartMachine {
+            machine,
+            on: String::new(),
+        }))
+        .await
+}
+
 /// A resize as the cluster decides it, refused before anything is proposed
 /// while this node's copy has the machine arriving, as a move is.
 pub(crate) async fn resized(
@@ -313,7 +329,10 @@ pub(crate) async fn unplugged(
     agrees: &impl Agrees,
     request: UnplugRequest,
 ) -> Result<Placed, Status> {
-    if let Some(refusal) = arriving(&agrees.state(), &request.machine) {
+    let state = agrees.state();
+    if let Some(refusal) = arriving(&state, &request.machine)
+        .or_else(|| paused_block(&state, &request.machine, &request.name))
+    {
         return Err(refusal);
     }
     agrees
@@ -332,6 +351,25 @@ fn arriving(state: &virtax_cluster::state::State, machine: &str) -> Option<Statu
         .table::<virtax_cluster::state::Machines>()
         .get(&String::from(machine))
         .filter(|placed| placed.arriving.is_some())?;
+    Some(crate::failure::of_refusal(
+        virtax_machine::proto::WrongPhase {
+            phase: placed.phase,
+            toward: Some(placed.wanted),
+        }
+        .into(),
+    ))
+}
+
+/// The refusal of an unplug of block `name` from `machine` while it is
+/// paused: its guest cannot let the disk go, nor write what it still holds
+/// for it, until it runs. A net is taken from a paused machine; none for a
+/// machine that is not paused, or is not known.
+fn paused_block(state: &virtax_cluster::state::State, machine: &str, name: &str) -> Option<Status> {
+    let placed = state
+        .table::<virtax_cluster::state::Machines>()
+        .get(&String::from(machine))
+        .filter(|placed| placed.phase() == virtax_machine::proto::Phase::Paused)
+        .filter(|placed| block_names(placed).iter().any(|block| block == name))?;
     Some(crate::failure::of_refusal(
         virtax_machine::proto::WrongPhase {
             phase: placed.phase,
@@ -485,7 +523,9 @@ impl Service for Api {
             self.known_services(oci.inside.iter().flat_map(|inside| &inside.services))?;
         }
         stops_by_a_signal(&state, request.start.as_ref())?;
+        not_held_for_another(&state, request.start.as_ref(), &kinds)?;
         own_disks(&state, request.start.as_ref(), &kinds)?;
+        point_secrets(&state, request.start.as_ref())?;
         if let Some(start::From::Efi(efi)) =
             request.start.as_ref().and_then(|start| start.from.as_ref())
             && efi.architecture.is_some_and(|architecture| {
@@ -563,13 +603,9 @@ impl Service for Api {
 
     async fn start(&self, request: Request<StartRequest>) -> Result<Response<Wanted>, Status> {
         crate::given::Given::given(request.get_ref())?;
-        let machine = request.into_inner().machine;
-        self.propose(Change::StartMachine(StartMachine {
-            machine,
-            on: String::new(),
-        }))
-        .await
-        .map(Response::new)
+        started(self, request.into_inner().machine)
+            .await
+            .map(Response::new)
     }
 
     async fn stop(&self, request: Request<StopRequest>) -> Result<Response<Wanted>, Status> {
@@ -714,6 +750,7 @@ impl Service for Api {
         let kinds = kinds(request.device.as_slice());
         crate::limits::devices(&request.device)?;
         let state = self.state();
+        not_held_for_another(&state, None, &kinds)?;
         if let Some(refusal) = arriving(&state, &request.machine) {
             return Err(refusal);
         }
@@ -883,6 +920,8 @@ mod arriving_tests;
 mod back_tests;
 #[cfg(test)]
 mod not_arriving_tests;
+#[cfg(test)]
+mod paused_tests;
 
 #[cfg(test)]
 mod left_tests;
@@ -917,6 +956,47 @@ fn stops_by_a_signal(
 #[cfg(test)]
 mod stop_signal_tests;
 
+/// The disks a machine to be made, or a device to be plugged, is given: the
+/// one it starts from and each block's.
+fn disks_given<'a>(
+    start: Option<&'a virtax_machine::proto::Start>,
+    kinds: &'a [device::Kind],
+) -> impl Iterator<Item = &'a str> {
+    let from = start
+        .and_then(|start| start.from.as_ref())
+        .map(|from| match from {
+            start::From::Oci(oci) => oci.disk.as_str(),
+            start::From::Efi(efi) => efi.disk.as_str(),
+            start::From::Point(point) => point.disk.as_str(),
+        });
+    from.into_iter()
+        .chain(kinds.iter().filter_map(|kind| match kind {
+            device::Kind::Block(block) => Some(block.disk.as_str()),
+            device::Kind::Net(_) => None,
+        }))
+}
+
+/// A machine made, or a block plugged, over a disk a worker still holds for
+/// the machine it was taken from, refused as the request comes in
+/// ([`virtax_cluster::apply::held_for_another`]): below the rules that judge
+/// it at the change too, apply gives such a disk as every build before did,
+/// so the refusal is this node's own.
+fn not_held_for_another(
+    state: &virtax_cluster::state::State,
+    start: Option<&virtax_machine::proto::Start>,
+    kinds: &[device::Kind],
+) -> Result<(), Status> {
+    match disks_given(start, kinds)
+        .find_map(|disk| virtax_cluster::apply::held_for_another(state, disk))
+    {
+        Some(refusal) => Err(crate::failure::refused(&refusal)),
+        None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod held_for_another_tests;
+
 /// A machine to be made from a point over a disk that is not the point's own
 /// for its block, refused as the request comes in
 /// ([`virtax_cluster::apply::point_disks_refused`]): below the rules that
@@ -943,3 +1023,26 @@ fn own_disks(
 
 #[cfg(test)]
 mod own_disks_tests;
+
+/// A machine to be made from a point whose environment names a secret or a
+/// store that is gone, refused as the request comes in, as one that names
+/// it itself is ([`virtax_cluster::apply::point_secrets_refused`]): below
+/// the rules that judge it at the change too, apply makes such a machine as
+/// every build before did, so the refusal is this node's own.
+fn point_secrets(
+    state: &virtax_cluster::state::State,
+    start: Option<&virtax_machine::proto::Start>,
+) -> Result<(), Status> {
+    let Some(start::From::Point(from)) = start.and_then(|start| start.from.as_ref()) else {
+        return Ok(());
+    };
+    match virtax_cluster::apply::point_secrets_refused(state, &from.point) {
+        Some(refusal) => Err(crate::failure::of_refusal(refusal)),
+        None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod point_secrets_tests;
+#[cfg(test)]
+mod start_secrets_tests;

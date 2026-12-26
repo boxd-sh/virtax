@@ -596,6 +596,9 @@ fn bracketed(host: &str) -> String {
 
 pub mod allocated;
 pub mod checked;
+pub mod kept_free;
+#[cfg(feature = "pair")]
+pub mod pair;
 pub mod passed;
 #[cfg(any(feature = "config", feature = "otel-vmm"))]
 pub mod telemetry;

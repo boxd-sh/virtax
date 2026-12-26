@@ -692,7 +692,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     }
     if (device["block"]) {
       const d = disk(device["block"]["disk"]);
-      if (d["frozen"]) throw new Failed("conflict", "a frozen disk can be copied, and no machine can have it as a block", { disk: d["id"] });
+      if (d["frozen"]) throw new Failed("conflict", "a frozen disk can be copied, and no machine can have it as a block: copy it and give the copy", { disk: d["id"] });
       const user = usedBy(d["id"]);
       if (user) throw new Failed("conflict", "a machine has the disk as a block", { disk: d["id"], machine: user["id"] });
       m["shape"]["devices"].push({ block: { name: device["block"]["name"], disk: d["id"], ...(device["block"]["mount_at"] ? { mount_at: device["block"]["mount_at"] } : {}) } });
@@ -881,7 +881,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
 
   const listOf = (map: Map<string, W>, request: W, extra: (thing: W) => boolean = () => true) => [...map.values()].filter((thing) => matches(thing, request) && extra(thing));
 
-  const shell = (call: any, command: string[], terminal: boolean) => {
+  const shell = (call: any, command: string[], terminal: boolean, read: { bytes: number } = { bytes: 0 }) => {
     if (!terminal) {
       call.write({ output: encoder.encode(command.join(" ") === "uname -a" ? "Linux fake 6.18.0 x86_64 GNU/Linux\n" : `${command.join(" ")}\n`) });
       call.write({ exited: { code: 0 } });
@@ -893,6 +893,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       if (request["start"]) return;
       const t: W = request["typed"] ?? {};
       if (t["bytes"]) {
+        read.bytes += t["bytes"].length;
         const text = decoder.decode(t["bytes"]);
         typed += text;
         if (terminal) {
@@ -917,7 +918,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
   };
 
   /** Commands kept under a name, by machine and name, as init keeps them: the call that has each now, and how to run it again for a caller that joins. */
-  const kept = new Map<string, { call: any; command: string[]; terminal: boolean }>();
+  const kept = new Map<string, { call: any; command: string[]; terminal: boolean; read: { bytes: number } }>();
 
   const bytesOf = (said: string | Uint8Array) => (typeof said === "string" ? encoder.encode(said) : said);
 
@@ -1561,13 +1562,13 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
             if (kept.has(named)) {
               return reject(new Failed("conflict", "a command of that name runs in the machine already", { exec: exec["as"] }, "virtax.init.ExecNameTaken"));
             }
-            kept.set(named, { call, command: exec["command"], terminal: Boolean(exec["terminal"]) });
+            kept.set(named, { call, command: exec["command"], terminal: Boolean(exec["terminal"]), read: { bytes: 0 } });
             call.on("finish", () => {
               if (kept.get(named)?.call === call) kept.delete(named);
             });
           }
           if (scripted) run(call, request["start"]["machine"], exec);
-          else shell(call, exec["command"], Boolean(exec["terminal"]));
+          else shell(call, exec["command"], Boolean(exec["terminal"]), named !== undefined ? kept.get(named)!.read : undefined);
           call.on("finish", () => resolve());
           call.on("cancelled", () => resolve());
         });
@@ -1593,20 +1594,33 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
           call.on("finish", () => {
             if (kept.get(named)?.call === call) kept.delete(named);
           });
-          shell(call, had.command, true);
+          // As init: first how much of what was typed the command has read; not for a command whose name begins
+          // "older", as an init before joins said it; and that 5 bytes are gone for one whose name begins "lossy".
+          if (!String(start["exec"]).startsWith("older")) call.write({ joined: { read: had.read.bytes } });
+          if (String(start["exec"]).startsWith("lossy")) call.write({ missed: 5 });
+          shell(call, had.command, true, had.read);
           call.on("finish", () => resolve());
           call.on("cancelled", () => resolve());
         });
       }),
+    // An echo: what is sent comes back. To a caller with halves it ends its own sending where the caller ends
+    // its, and the tunnel is over then.
     "Inside.Tunnel": (call) =>
       new Promise<void>((resolve, reject) => {
         call.sendMetadata(new grpc.Metadata());
+        let halves = false;
         call.on("data", (request: W) => {
           if (request["start"]) {
+            halves = request["start"]["halves"] === true;
             try {
               oci(machine(request["start"]["machine"]));
             } catch (error) {
               reject(error);
+            }
+          } else if (request["chunk"]?.["ended"] === true) {
+            if (halves) {
+              call.write({ ended: true });
+              call.end();
             }
           } else if (request["chunk"]) call.write({ bytes: request["chunk"]["bytes"] });
         });

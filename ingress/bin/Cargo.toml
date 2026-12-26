@@ -18,6 +18,7 @@ hyper-util = { workspace = true, features = ["client-legacy", "http1", "http2", 
 libc.workspace = true
 nix = { workspace = true, features = ["net"] }
 prost.workspace = true
+prost-types.workspace = true
 pty-process.workspace = true
 russh-sftp.workspace = true
 russh.workspace = true
@@ -40,14 +41,14 @@ virtax-init-proto.workspace = true
 virtax-machine.workspace = true
 virtax-network.workspace = true
 opentelemetry.workspace = true
-virtax-program = { workspace = true, features = ["otel"] }
+virtax-program = { workspace = true, features = ["otel", "pair"] }
+x509-parser.workspace = true
 
 [build-dependencies]
 protox.workspace = true
 tonic-prost-build.workspace = true
 
 [dev-dependencies]
-prost-types.workspace = true
 rcgen.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

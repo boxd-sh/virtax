@@ -6,6 +6,7 @@ mod mapped;
 mod queue;
 mod request;
 mod room;
+pub use room::reserve;
 #[cfg(feature = "testing")]
 pub use room::reserve_for_tests;
 #[cfg(test)]
@@ -40,7 +41,7 @@ use workers::Workers;
 pub use channel::Channel;
 pub use mapped::{Landing, Mapped};
 use room::Gate;
-pub use room::{BUDGET, FileSystem, Free, Room, Watcher};
+pub use room::{BUDGET, FileSystem, Free, Room, ShortHere, Watcher};
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -103,6 +104,9 @@ impl Block for Disk {
 const QUEUE_SIZE: u16 = 1024;
 const IO_THREADS: usize = 16;
 const SEG_MAX: u32 = (QUEUE_SIZE - 2) as u32;
+/// The most descriptors a request may have, by what the device says it
+/// takes: its data's segments, its header and its status.
+pub(crate) const CHAIN_MOST: usize = SEG_MAX as usize + 2;
 const MAX_DISCARD_SECTORS: u32 = (LARGEST / SECTOR) as u32;
 const DISCARD_ALIGNMENT: u32 = (4096 / SECTOR) as u32;
 

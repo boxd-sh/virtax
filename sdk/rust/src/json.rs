@@ -516,11 +516,13 @@ impl Serialize for Error {
                 out.maybe("vni", vni.as_ref())?;
                 out.field("targets", targets)?
             }
-            Self::Exhausted(Exhausted::PoolFull | Exhausted::Other { .. })
+            Self::Exhausted(
+                Exhausted::PoolFull | Exhausted::TooManyWaiting | Exhausted::Other { .. },
+            )
             | Self::Forbidden(
                 Forbidden::Unproven | Forbidden::NeedsPerson | Forbidden::Other { .. },
             )
-            | Self::Unavailable(Unavailable::NoProvider)
+            | Self::Unavailable(Unavailable::NoProvider | Unavailable::IssuerNotHttps)
             | Self::Unavailable(
                 Unavailable::NoLeader | Unavailable::NotInApi | Unavailable::Other { .. },
             )

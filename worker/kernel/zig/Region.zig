@@ -18,6 +18,15 @@ words: u64,
 table: *kernel.Buckets,
 memory: ?*Memory,
 pins: u32,
+/// 1 while a written() call tells the region's pages: one at a time, since
+/// one call clears a page's writable bit only for marks no other call took
+/// meanwhile, and a second call taking them in between left a writable PTE
+/// unmarked, for a freeze to pass over.
+listing: u32,
+/// The write() calls laying into the region now: counted under the module's
+/// lock, so that a map, under that lock too, never makes the region part of a
+/// memory while one of them lays.
+writing: u32,
 at: u64,
 next: ?*Region,
 sibling: ?*Region,
@@ -67,6 +76,8 @@ pub fn create(under: []const *Layer, name: abi.Name, pages: u64) error{OutOfMemo
         .table = table,
         .memory = null,
         .pins = 0,
+        .listing = 0,
+        .writing = 0,
         .at = 0,
         .next = all,
         .sibling = null,
@@ -108,6 +119,10 @@ pub fn describe(region: *const Region, into: *abi.Region) void {
     }
 }
 
+/// Unmaps pages of the region everywhere. Called with the bucket of every
+/// page it unmaps held: a fault that copies a page up asks, under that bucket,
+/// whether the page below is still mapped, and the kernel counts a page
+/// unmapped before the processors are told to let go of it.
 pub fn zap(region: *const Region, first: u64, count: u64) void {
     if (region.memory) |memory| kernel.inode.zap(memory.inode, region.firstPage() + first, count);
 }
@@ -122,12 +137,47 @@ pub fn unpin(region: *Region) void {
     _ = @atomicRmw(u32, &region.pins, .Sub, 1, .acq_rel);
 }
 
+/// Waits until no other written() call tells the region's pages, with no
+/// lock held: a fault never waits for it.
+pub fn beginListing(region: *Region) void {
+    while (@cmpxchgWeak(u32, &region.listing, 0, 1, .acquire, .monotonic) != null) kernel.nap();
+}
+
+pub fn endListing(region: *Region) void {
+    @atomicStore(u32, &region.listing, 0, .release);
+}
+
+pub fn beginWriting(region: *Region) void {
+    _ = @atomicRmw(u32, &region.writing, .Add, 1, .acq_rel);
+}
+
+pub fn endWriting(region: *Region) void {
+    _ = @atomicRmw(u32, &region.writing, .Sub, 1, .acq_rel);
+}
+
+pub fn isWritten(region: *Region) bool {
+    return @atomicLoad(u32, &region.writing, .acquire) != 0;
+}
+
 pub fn isPinned(region: *Region) bool {
     return @atomicLoad(u32, &region.pins, .acquire) != 0;
 }
 
+/// Write-protects and cleans pages of the region, with no bucket held.
+/// Without memory to clean them with, it unmaps them instead, a group of 64
+/// at a time under its bucket, as every unmap is.
 pub fn protect(region: *const Region, first: u64, count: u64) void {
-    if (region.memory) |memory| kernel.inode.protect(memory.inode, region.firstPage() + first, count);
+    const memory = region.memory orelse return;
+    if (kernel.inode.protect(memory.inode, region.firstPage() + first, count)) return;
+    var at = first;
+    while (at < first + count) {
+        const end = @min(first + count, (at | 63) + 1);
+        const bucket = bucketOf(at);
+        kernel.lock.holdBucket(region.table, bucket);
+        region.zap(at, end - at);
+        kernel.lock.releaseBucket(region.table, bucket);
+        at = end;
+    }
 }
 
 /// Marks a page given back as written, so that `written` tells it: what the

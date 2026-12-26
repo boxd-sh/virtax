@@ -45,10 +45,12 @@ enum Method {
     Stat,
     List,
     Mkdir,
+    Set,
     Remove,
     Rename,
     Realpath,
     Open,
+    Browse,
 }
 
 impl Method {
@@ -64,10 +66,12 @@ impl Method {
             Self::Stat => "/virtax.files.Files/Stat",
             Self::List => "/virtax.files.Files/List",
             Self::Mkdir => "/virtax.files.Files/Mkdir",
+            Self::Set => "/virtax.files.Files/Set",
             Self::Remove => "/virtax.files.Files/Remove",
             Self::Rename => "/virtax.files.Files/Rename",
             Self::Realpath => "/virtax.files.Files/Realpath",
             Self::Open => "/virtax.files.Files/Open",
+            Self::Browse => "/virtax.files.Files/Browse",
         }
     }
 }
@@ -145,6 +149,7 @@ fn wire_typed(said: Typed) -> wire::Typed {
     let typed = match said {
         Typed::Chunk(bytes) => wire::typed::Typed::Chunk(wire::Chunk {
             bytes: bytes.to_vec(),
+            ended: false,
         }),
         Typed::Resize(size) => wire::typed::Typed::Resize(wire::Resize {
             columns: size.columns,
@@ -201,6 +206,8 @@ fn relayed(
                     })
                 }
                 Some(wire::written::Written::Taken(_)) => Written::Taken,
+                Some(wire::written::Written::Joined(joined)) => Written::Joined(joined.read),
+                Some(wire::written::Written::Missed(missed)) => Written::Missed(missed),
                 None => continue,
             };
             let last = matches!(said, Written::Exited(_) | Written::Taken);
@@ -351,12 +358,14 @@ impl Reach {
     pub async fn join(
         &self,
         name: &str,
+        had: u64,
         mut typed: mpsc::Receiver<Typed>,
     ) -> Result<mpsc::Receiver<Written>, JoinFailed> {
         let (send, said) = mpsc::channel(SAID_WAITING);
         let first = wire::JoinRequest {
             exec: name.to_owned(),
             typed: None,
+            had: Some(had),
         };
         let _ = send.send(Bytes::from(first.encode_to_vec())).await;
         tokio::spawn(async move {
@@ -364,6 +373,7 @@ impl Reach {
                 let request = wire::JoinRequest {
                     exec: String::new(),
                     typed: Some(wire_typed(said)),
+                    had: None,
                 };
                 if send
                     .send(Bytes::from(request.encode_to_vec()))
@@ -390,6 +400,7 @@ impl Reach {
         method: Method,
         first: M,
         then: fn(Vec<u8>) -> M,
+        ended: Option<M>,
     ) -> Result<Connection, Status> {
         let (send, said) = mpsc::channel(SAID_WAITING);
         let _ = send.send(Bytes::from(first.encode_to_vec())).await;
@@ -402,7 +413,13 @@ impl Reach {
             let mut buffer = vec![0; PIPE];
             loop {
                 match reading.read(&mut buffer).await {
-                    Ok(0) | Err(_) => return,
+                    Ok(0) => {
+                        if let Some(ended) = ended {
+                            let _ = send.send(Bytes::from(ended.encode_to_vec())).await;
+                        }
+                        return;
+                    }
+                    Err(_) => return,
                     Ok(read) => {
                         let sent = then(buffer.get(..read).unwrap_or_default().to_vec());
                         if send.send(Bytes::from(sent.encode_to_vec())).await.is_err() {
@@ -425,12 +442,31 @@ impl Reach {
             to: Some(place(to)),
             sent: None,
             r#as: user,
+            halves: Some(true),
         };
-        self.piped(Method::Tunnel, first, |bytes| wire::TunnelRequest {
+        let ended = wire::TunnelRequest {
             to: None,
-            sent: Some(wire::Chunk { bytes }),
+            sent: Some(wire::Chunk {
+                bytes: Vec::new(),
+                ended: true,
+            }),
             r#as: None,
-        })
+            halves: None,
+        };
+        self.piped(
+            Method::Tunnel,
+            first,
+            |bytes| wire::TunnelRequest {
+                to: None,
+                sent: Some(wire::Chunk {
+                    bytes,
+                    ended: false,
+                }),
+                r#as: None,
+                halves: None,
+            },
+            Some(ended),
+        )
         .await
         .map_err(|status| match (status.code(), no_such_user(&status)) {
             (Code::NotFound, _) => TunnelFailed::NothingListens,
@@ -527,12 +563,30 @@ impl Reach {
         let first = wire::AcceptRequest {
             connection: connection.0.clone(),
             sent: None,
+            halves: Some(true),
+        };
+        let ended = wire::AcceptRequest {
+            connection: String::new(),
+            sent: Some(wire::Chunk {
+                bytes: Vec::new(),
+                ended: true,
+            }),
+            halves: None,
         };
         let id = connection.0.clone();
-        self.piped(Method::Accept, first, |bytes| wire::AcceptRequest {
-            connection: String::new(),
-            sent: Some(wire::Chunk { bytes }),
-        })
+        self.piped(
+            Method::Accept,
+            first,
+            |bytes| wire::AcceptRequest {
+                connection: String::new(),
+                sent: Some(wire::Chunk {
+                    bytes,
+                    ended: false,
+                }),
+                halves: None,
+            },
+            Some(ended),
+        )
         .await
         .map_err(|status| match status.code() {
             Code::NotFound => AcceptFailed::NoSuchConnection(ConnectionId(id)),
@@ -565,7 +619,15 @@ impl Reach {
                 .map_err(|error| FileFailed::Unreachable(error.to_string()))?;
             match said.read {
                 Some(wire_files::read::Read::Entry(said)) => entry = Some(said),
-                Some(wire_files::read::Read::Chunk(chunk)) => bytes.extend_from_slice(&chunk.bytes),
+                Some(wire_files::read::Read::Chunk(chunk)) => {
+                    // No more is taken than was asked: what comes past it is
+                    // refused before it is kept.
+                    let arrived = (bytes.len() as u64).saturating_add(chunk.bytes.len() as u64);
+                    if length.is_some_and(|asked| arrived > asked) {
+                        return Err(more_than_asked());
+                    }
+                    bytes.extend_from_slice(&chunk.bytes);
+                }
                 Some(wire_files::read::Read::End(end)) => {
                     let arrived = bytes.len() as u64;
                     if end.sent != arrived {
@@ -768,7 +830,66 @@ impl Reach {
             .map_err(|status| file_failure(&path, user, &status))
     }
 
-    pub async fn list(&self, user: Option<&str>, path: FilePath) -> Result<Vec<Entry>, FileFailed> {
+    /// The directory at `path` browsed by init (`Browse`), a page at a time
+    /// as each is asked; from an init of a build before it, its List read
+    /// whole at once, as before.
+    pub async fn listing(
+        &self,
+        user: Option<&str>,
+        path: FilePath,
+    ) -> Result<super::Listed, FileFailed> {
+        let (ask, said) = mpsc::channel(4);
+        let start = wire_files::BrowseRequest {
+            request: Some(wire_files::browse_request::Request::Start(
+                wire_files::BrowseStart {
+                    path: path.clone(),
+                    user: user.map(str::to_owned),
+                },
+            )),
+        };
+        let _ = ask.send(Bytes::from(start.encode_to_vec())).await;
+        let before = |status: Status| status.code() == Code::Unimplemented;
+        let refused = |status: Status| match status.code() {
+            Code::ResourceExhausted => FileFailed::TooManyOpen,
+            _ => file_failure(&path, user, &status),
+        };
+        let mut answers = match self.call(Method::Browse, said).await {
+            Ok(answers) => answers,
+            Err(status) if before(status.clone()) => return self.listed_whole(user, path).await,
+            Err(status) => return Err(refused(status)),
+        };
+        let first = match answers.message().await {
+            Ok(Some(first)) => first,
+            Ok(None) => return Err(cut_short()),
+            Err(status) if before(status.clone()) => return self.listed_whole(user, path).await,
+            Err(status) => return Err(refused(status)),
+        };
+        if first.bytes.len() > MOST_ENTRY {
+            return Err(more_than_asked());
+        }
+        let browsed = wire_files::Browsed::decode(first.bytes.as_slice())
+            .map_err(|error| FileFailed::Unreachable(error.to_string()))?;
+        let Some(wire_files::browsed::Browsed::Directory(_)) = browsed.browsed else {
+            return Err(FileFailed::Unreachable(
+                "init browsed the directory without saying what it is".to_owned(),
+            ));
+        };
+        Ok(super::Listed(super::Listing::Reach(Box::new(Browsing {
+            ask,
+            answers,
+            path,
+            user: user.map(str::to_owned),
+            ahead: None,
+        }))))
+    }
+
+    /// An init's List from before Browse, read whole at once, as before; no
+    /// entry larger than any a directory can have is kept.
+    async fn listed_whole(
+        &self,
+        user: Option<&str>,
+        path: FilePath,
+    ) -> Result<super::Listed, FileFailed> {
         let (send, said) = mpsc::channel(1);
         let request = wire_files::ListRequest {
             path: path.clone(),
@@ -778,13 +899,16 @@ impl Reach {
         drop(send);
         let failed = |status: Status| file_failure(&path, user, &status);
         let mut answers = self.call(Method::List, said).await.map_err(failed)?;
-        let mut entries = Vec::new();
+        let mut entries = std::collections::VecDeque::new();
         while let Some(chunk) = answers.message().await.map_err(failed)? {
+            if chunk.bytes.len() > MOST_ENTRY {
+                return Err(more_than_asked());
+            }
             let entry = wire_files::Entry::decode(chunk.bytes.as_slice())
                 .map_err(|error| FileFailed::Unreachable(error.to_string()))?;
-            entries.push(from_wire(entry));
+            entries.push_back(from_wire(entry));
         }
-        Ok(entries)
+        Ok(super::Listed(super::Listing::Whole(entries)))
     }
 
     pub async fn mkdir(
@@ -802,6 +926,41 @@ impl Reach {
             .await
             .map(from_wire)
             .map_err(|status| file_failure(&path, user, &status))
+    }
+
+    /// `set` in init; an init of a build before it is Unsupported.
+    pub async fn set(
+        &self,
+        user: Option<&str>,
+        path: FilePath,
+        settings: super::Settings,
+    ) -> Result<Entry, FileFailed> {
+        let time = |at: Option<std::time::SystemTime>| {
+            at.map(|at| {
+                let since = at.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+                prost_types::Timestamp {
+                    seconds: i64::try_from(since.as_secs()).unwrap_or(i64::MAX),
+                    nanos: i32::try_from(since.subsec_nanos()).unwrap_or(0),
+                }
+            })
+        };
+        let request = wire_files::SetRequest {
+            path: path.clone(),
+            mode: settings.mode,
+            size: settings.size,
+            accessed: time(settings.accessed),
+            modified: time(settings.modified),
+            uid: settings.uid,
+            gid: settings.gid,
+            user: user.map(str::to_owned),
+        };
+        self.once::<wire_files::Entry>(Method::Set, request)
+            .await
+            .map(from_wire)
+            .map_err(|status| match status.code() {
+                Code::Unimplemented => FileFailed::Unsupported,
+                _ => file_failure(&path, user, &status),
+            })
     }
 
     pub async fn remove(
@@ -948,6 +1107,81 @@ impl Opened {
             )),
         }
     }
+}
+
+/// The most one entry of a listing is on the wire: a name (255 bytes), a
+/// path and a symlink's target (4,096 each) and its status, with room over.
+const MOST_ENTRY: usize = 16 << 10;
+
+/// A directory init browses for a gateway: a page asked each time one is
+/// wanted, and nothing sent but what is asked.
+pub struct Browsing {
+    ask: mpsc::Sender<Bytes>,
+    answers: Streaming<Chunk>,
+    path: FilePath,
+    user: Option<String>,
+    /// How many the page asked for and not yet taken may hold: one page is
+    /// asked ahead, so that it is on its way when the next is wanted.
+    ahead: Option<usize>,
+}
+
+impl Browsing {
+    async fn asked(&mut self, most: usize) -> bool {
+        let asked = wire_files::BrowseRequest {
+            request: Some(wire_files::browse_request::Request::Page(
+                wire_files::PageAsk {
+                    most: u32::try_from(most).unwrap_or(u32::MAX),
+                },
+            )),
+        };
+        let sent = self.ask.send(Bytes::from(asked.encode_to_vec())).await;
+        self.ahead = Some(most);
+        sent.is_ok()
+    }
+
+    /// The next page, of at most `most` entries (at most as many as the page
+    /// asked ahead may hold): one that has more, or a larger message than so
+    /// many entries can make, is refused before it is kept. The page after it
+    /// is asked for at once: at most one page waits on the way.
+    pub async fn page(&mut self, most: usize) -> Result<Vec<Entry>, FileFailed> {
+        if self.ahead.is_none() && !self.asked(most).await {
+            return Err(cut_short());
+        }
+        let most = self.ahead.take().unwrap_or(most);
+        let chunk = match self.answers.message().await {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => return Err(cut_short()),
+            Err(status) => return Err(file_failure(&self.path, self.user.as_deref(), &status)),
+        };
+        if chunk.bytes.len() > most.saturating_mul(MOST_ENTRY).max(MOST_ENTRY) {
+            return Err(more_than_asked());
+        }
+        let browsed = wire_files::Browsed::decode(chunk.bytes.as_slice())
+            .map_err(|error| FileFailed::Unreachable(error.to_string()))?;
+        let Some(wire_files::browsed::Browsed::Page(page)) = browsed.browsed else {
+            return Err(FileFailed::Unreachable("init sent no page".to_owned()));
+        };
+        if page.entries.len() > most
+            || page
+                .entries
+                .iter()
+                .any(|entry| entry.encoded_len() > MOST_ENTRY)
+        {
+            return Err(more_than_asked());
+        }
+        if !page.entries.is_empty() {
+            let _ = self.asked(most).await;
+        }
+        Ok(page.entries.into_iter().map(from_wire).collect())
+    }
+}
+
+fn cut_short() -> FileFailed {
+    FileFailed::Unreachable("the listing was cut short".to_owned())
+}
+
+fn more_than_asked() -> FileFailed {
+    FileFailed::Unreachable("init sent more than was asked".to_owned())
 }
 
 fn file_failure(path: &[u8], user: Option<&str>, status: &Status) -> FileFailed {
@@ -1172,6 +1406,10 @@ async fn from_the_machine<S>(
             let _ = writing.shutdown().await;
             return;
         };
+        if said.ended {
+            let _ = writing.shutdown().await;
+            continue;
+        }
         if writing.write_all(&said.bytes).await.is_err() {
             return;
         }
@@ -1241,6 +1479,7 @@ mod forwarded_tests {
         Ok(Chunk {
             bytes: wire::Chunk {
                 bytes: bytes.to_vec(),
+                ended: false,
             }
             .encode_to_vec(),
         })
@@ -1274,6 +1513,38 @@ mod forwarded_tests {
         let (got, ended) = read(vec![chunk(b"all "), chunk(b"of it")]).await;
         assert_eq!(got, b"all of it");
         assert_eq!(ended.unwrap(), 0);
+    }
+
+    /// A tunnel with halves whose far end ended what it sends reads its end
+    /// there, while its call is still open for what the client sends on.
+    #[tokio::test]
+    async fn a_forwarded_connection_reads_its_end_where_the_machine_s_end_ended_its_own() {
+        let ended = Ok(Chunk {
+            bytes: wire::Chunk {
+                bytes: Vec::new(),
+                ended: true,
+            }
+            .encode_to_vec(),
+        });
+        let (ours, theirs) = tokio::io::duplex(64);
+        let cut = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (_reading, writing) = tokio::io::split(ours);
+        let answers = tokio_stream::iter(vec![chunk(b"hi"), ended]).chain(tokio_stream::pending());
+        tokio::spawn(from_the_machine(
+            Box::pin(answers),
+            writing,
+            std::sync::Arc::clone(&cut),
+        ));
+        let mut connection = Cuttable { pipe: theirs, cut };
+        let mut got = Vec::new();
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            connection.read_to_end(&mut got),
+        )
+        .await
+        .expect("the end is read while the call is open");
+        assert_eq!(read.unwrap(), 2);
+        assert_eq!(got, b"hi");
     }
 
     /// One whose call broke reads what came, then a reset, never an end, so

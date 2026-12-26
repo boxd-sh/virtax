@@ -16,7 +16,7 @@ use super::forward::{self, Forwarding, Upstream};
 use super::hello::{self, Hello, NoHello};
 use super::machine::{self, Preface, Unanswered};
 use super::preface::Ends;
-use super::standing::{Holds, Lost, Standing};
+use super::standing::{Holds, Lost, OwnStanding, Standing};
 use super::wake::Wakes;
 use crate::addresses;
 use crate::state::{
@@ -112,8 +112,9 @@ async fn handle(
         Served::Own(own) => {
             let own = own.clone();
             let config = server_config(
-                view.certificate(&own.certificate),
+                &view,
                 &own.certificate,
+                own.hostname.as_str(),
                 match own.program {
                     Program::Api => Inside::Grpc,
                     Program::Console => Inside::Http,
@@ -150,18 +151,32 @@ async fn own_name(
                 .await
                 .map_err(Refused::Handshake)?;
             let mut control = controls.dial(control::API).await?;
-            copy(&mut tls, &mut control).await
+            let holding = OwnStanding::new(learned, own.hostname, Program::Api, ends.caller.ip());
+            tokio::select! {
+                biased;
+                lost = holding.lost() => {
+                    tracing::info!(reason = %lost, "ending a connection to the control API");
+                    Ok(())
+                }
+                copied = copy(&mut tls, &mut control) => copied,
+            }
         }
         Program::Console => {
             let tls = StartHandshake::from_parts(accepted, stream)
                 .into_stream(config)
                 .await
                 .map_err(Refused::Handshake)?;
+            let holding = OwnStanding::new(
+                learned.clone(),
+                own.hostname.clone(),
+                Program::Console,
+                ends.caller.ip(),
+            );
             forward::serve(
                 tls,
                 Forwarding::new(
                     learned,
-                    Upstream::Console(controls),
+                    Upstream::Console(controls, holding),
                     Preface::Nothing,
                     ends.caller.ip(),
                     own.hostname,
@@ -208,7 +223,12 @@ async fn hosted(
             held(&mut stream, &mut machine, &standing, holds, &host).await?;
         }
         Mode::Tls { certificate } => {
-            let config = server_config(view.certificate(certificate), certificate, Inside::Bytes)?;
+            let config = server_config(
+                &view,
+                certificate,
+                &host.hostname.to_string(),
+                Inside::Bytes,
+            )?;
             drop(view);
             let standing = Standing::new(learned.clone(), name, ends.caller.ip(), &host);
             let holds = Holds::Target(host.to.clone());
@@ -229,7 +249,8 @@ async fn hosted(
             held(&mut tls, &mut machine, &standing, holds, &host).await?;
         }
         Mode::Http { certificate } => {
-            let config = server_config(view.certificate(certificate), certificate, Inside::Http)?;
+            let config =
+                server_config(&view, certificate, &host.hostname.to_string(), Inside::Http)?;
             drop(view);
             let tls = StartHandshake::from_parts(accepted, stream)
                 .into_stream(config)
@@ -301,12 +322,28 @@ where
         .map_err(Refused::Broken)
 }
 
+/// The TLS a host is answered with: the pair of its certificate that covers
+/// it. A certificate whose pairs (its own and those before) cover the host
+/// no longer gives it none, and says so, naming the host.
 fn server_config(
-    certificate: Option<&Certificate>,
+    view: &View,
     id: &CertificateId,
+    host: &str,
     inside: Inside,
 ) -> Result<Arc<ServerConfig>, Refused> {
-    let certificate = certificate.ok_or_else(|| Refused::NoCertificate(id.clone()))?;
+    let certificate = match view.certificate_for(id, host) {
+        Some(certificate) => certificate,
+        None => {
+            if view.certificate(id).is_some() {
+                tracing::warn!(
+                    certificate = %id,
+                    host,
+                    "no pair of the certificate covers the host: it has none until one does"
+                );
+            }
+            return Err(Refused::NoCertificate(id.clone()));
+        }
+    };
     build(certificate, inside).map_err(|why| Refused::Unusable {
         id: id.clone(),
         why,

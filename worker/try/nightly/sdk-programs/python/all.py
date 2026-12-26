@@ -150,6 +150,19 @@ def step(
     return answer
 
 
+def let_go(work: Callable[[], T], seconds: float = 110) -> T:
+    """WORK asked again, once a second for at most SECONDS, while it is refused because a worker has not let a disk go
+    yet: an unplugged disk is held by its worker until it says it let it go, and the same call then goes through."""
+    until = time.monotonic() + seconds
+    while True:
+        try:
+            return work()
+        except virtax.VirtaxError as error:
+            if not isinstance(error.failure, virtax.DiskNotLetGo) or time.monotonic() > until:
+                raise
+        time.sleep(1)
+
+
 def refused(name: str, work: Callable[[], object], wanted: tuple[type, ...] = (), seconds: float = 60) -> None:
     """A call that must be refused: WANTED are the failures that are right (any refusal of the API when empty)."""
     start = time.monotonic()
@@ -239,6 +252,9 @@ def heard(command: virtax.Command, seconds: float, enough: Callable[[bytes], boo
                     output.extend(written.bytes)
                 elif isinstance(written, virtax.Errors):
                     errors.extend(written.bytes)
+                elif isinstance(written, (virtax.Joined, virtax.Missed)):
+                    # Said first to a join, before what the command writes: not how it ended.
+                    continue
                 else:
                     last.append(written)
                     return
@@ -1088,11 +1104,13 @@ def a_machine() -> None:
             bname = block
             step("machine.unplug", lambda: c.machine.unplug(mid, bname),
                  lambda m: "still plugged" if plugged(m) else None, 120)
-        step("machine.add_device", lambda: c.machine.add_device(mid, virtax.BlockDevice(disk=sp, name="spare")),
+        step("machine.add_device",
+             lambda: let_go(lambda: c.machine.add_device(mid, virtax.BlockDevice(disk=sp, name="spare"))),
              lambda m: None if plugged(m, "spare") else "not plugged", 120)
         step("machine.unplug (spare)", lambda: c.machine.unplug(mid, "spare"),
              lambda m: "still plugged" if plugged(m) else None, 120)
-        step("machine.plug", lambda: c.machine.plug(mid, virtax.BlockDevice(disk=sp, name="spare-plugged")),
+        step("machine.plug",
+             lambda: let_go(lambda: c.machine.plug(mid, virtax.BlockDevice(disk=sp, name="spare-plugged"))),
              lambda m: None if plugged(m, "spare-plugged") else "not plugged", 120)
         step("machine.unplug (plugged)", lambda: c.machine.unplug(mid, "spare-plugged"),
              lambda m: "still plugged" if plugged(m) else None, 120)

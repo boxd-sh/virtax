@@ -137,7 +137,11 @@ message Refused {}
 
 message NoProvider {}
 
+message IssuerNotHttps {}
+
 message NoSuchAttempt {}
+
+message TooManyWaiting {}
 
 message NotAdmitted {
   string email = 1;

@@ -14,9 +14,9 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::codegen::BoxStream;
 use tonic::{Request, Response, Status, Streaming};
 use virtax_init_proto::files::{
-    Entry, ListRequest, MkdirRequest, OpenRequest, Opened, PieceRead, Read, ReadRequest,
-    RealpathAnswer, RealpathRequest, RemoveAnswer, RemoveRequest, RenameRequest, StatRequest,
-    WriteRequest, open_request, opened,
+    BrowseRequest, Browsed, Entry, ListRequest, MkdirRequest, OpenRequest, Opened, PieceRead, Read,
+    ReadRequest, RealpathAnswer, RealpathRequest, RemoveAnswer, RemoveRequest, RenameRequest,
+    SetRequest, StatRequest, WriteRequest, browse_request, open_request, opened,
 };
 
 use failure::Failure;
@@ -91,6 +91,69 @@ impl Holding {
 impl Drop for Holding {
     fn drop(&mut self) {
         self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// What a stream holds in the machine, held only while its caller takes
+/// from it: counted by `holding` until it ends, and let go once nothing has
+/// been taken for IDLE. One let go so ends in a failure, never as if it had
+/// come to its end.
+fn taken_while_asked<T: Send + 'static>(
+    mut stream: BoxStream<T>,
+    holding: Holding,
+) -> BoxStream<T> {
+    let (answers, answered) = mpsc::channel(1);
+    let (fail, failed) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let _holding = holding;
+        while let Some(item) = stream.next().await {
+            match tokio::time::timeout(IDLE, answers.send(item)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => return,
+                Err(_) => {
+                    tracing::debug!("a listing whose caller took nothing for so long is let go");
+                    let _ = fail.send(Status::aborted(
+                        "the listing was let go: nothing was taken from it for so long",
+                    ));
+                    return;
+                }
+            }
+        }
+    });
+    Box::pin(EndedOrFailed {
+        answered: ReceiverStream::new(answered),
+        failed: Some(failed),
+    })
+}
+
+/// The answers of a stream, then the failure it was let go with, if any.
+struct EndedOrFailed<T> {
+    answered: ReceiverStream<Result<T, Status>>,
+    failed: Option<tokio::sync::oneshot::Receiver<Status>>,
+}
+
+impl<T> tokio_stream::Stream for EndedOrFailed<T> {
+    type Item = Result<T, Status>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        use std::task::Poll;
+        match std::pin::Pin::new(&mut self.answered).poll_next(cx) {
+            Poll::Ready(None) => {}
+            other => return other,
+        }
+        let Some(failed) = self.failed.as_mut() else {
+            return Poll::Ready(None);
+        };
+        match std::future::Future::poll(std::pin::Pin::new(failed), cx) {
+            Poll::Ready(said) => {
+                self.failed = None;
+                Poll::Ready(said.ok().map(Err))
+            }
+            Poll::Pending => Poll::Pending,
+        }
     }
 }
 
@@ -222,6 +285,134 @@ impl virtax_init_proto::files::files_server::Files for Files {
         Ok(Response::new(Box::pin(ReceiverStream::new(answered))))
     }
 
+    async fn browse(
+        &self,
+        request: Request<Streaming<BrowseRequest>>,
+    ) -> Result<Response<BoxStream<Browsed>>, Status> {
+        let mut asked = request.into_inner();
+        let Some(BrowseRequest {
+            request: Some(browse_request::Request::Start(start)),
+        }) = asked.message().await?
+        else {
+            return Err(Status::invalid_argument(
+                "a browse begins with the path of the directory it lists",
+            ));
+        };
+        let given = Given::parse(start.path)?;
+        let holding = Holding::take(&self.held).ok_or_else(|| {
+            Status::resource_exhausted("too many files are held open in the machine")
+        })?;
+        // The directory is read on a thread of the user's own, a page each
+        // time one is asked, and held between: counted, and let go when the
+        // caller ends what it asks, no one reads the answers any more, or
+        // nothing is asked or taken for so long.
+        let (ask, asks) = mpsc::channel(1);
+        let (paging, mut paged) = mpsc::channel(2);
+        // Only the thread holds a sender while the first answer is awaited: a
+        // thread whose work never ran (a user the machine lacks) closes the
+        // pages, and its refusal is said.
+        let done = as_user(self.place()?, start.user, move |place| {
+            let mut asks = asks;
+            if let Err(refused) = ops::browse(place, &given, &mut asks, &paging) {
+                let _ = paging.blocking_send(Err(refused.into()));
+            }
+            Ok(())
+        });
+        let first = match paged.recv().await {
+            Some(first) => first?,
+            None => {
+                answer(done).await?;
+                return Err(Status::internal(
+                    "the directory's browse ended before it began",
+                ));
+            }
+        };
+        let (fail, failed) = tokio::sync::oneshot::channel();
+        let fail = std::sync::Arc::new(std::sync::Mutex::new(Some(fail)));
+        // The failure the listing ends with: the first said, of the asking's
+        // and the answering's.
+        let failing = move |status: Status| {
+            let taken = fail
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(fail) = taken {
+                let _ = fail.send(status);
+            }
+        };
+        let let_go = || {
+            tracing::debug!("a directory whose caller asked or took nothing for so long is let go");
+            Status::aborted("the listing was let go: nothing was taken from it for so long")
+        };
+        // The pages, to the caller: one it takes nothing of for so long is let
+        // go, and the thread, whose next page then has nowhere to go, ends.
+        let (answers, answered) = mpsc::channel(1);
+        let answering = {
+            let failing = failing.clone();
+            async move {
+                while let Some(page) = paged.recv().await {
+                    match tokio::time::timeout(IDLE, answers.send(page)).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(_)) => return,
+                        Err(_) => {
+                            failing(let_go());
+                            return;
+                        }
+                    }
+                }
+            }
+        };
+        let relaying = async move {
+            loop {
+                let next = tokio::select! {
+                    next = asked.message() => next,
+                    () = ask.closed() => return,
+                    () = tokio::time::sleep(IDLE) => {
+                        failing(let_go());
+                        return;
+                    }
+                };
+                let most = match next {
+                    Ok(Some(BrowseRequest {
+                        request: Some(browse_request::Request::Page(page)),
+                    })) => page.most,
+                    Ok(Some(_)) => {
+                        failing(Status::invalid_argument(
+                            "after its start, a browse asks for pages only",
+                        ));
+                        return;
+                    }
+                    Ok(None) | Err(_) => return,
+                };
+                // A caller that asks ahead of what it reads waits here, and
+                // is let go as one that asks nothing.
+                tokio::select! {
+                    sent = ask.send(most) => if sent.is_err() {
+                        return;
+                    },
+                    () = tokio::time::sleep(IDLE) => {
+                        failing(let_go());
+                        return;
+                    }
+                }
+            }
+        };
+        tokio::spawn(async move {
+            let _holding = holding;
+            tokio::join!(relaying, answering);
+            // The thread ends once nothing more is asked of it, or what it
+            // gives has nowhere to go.
+            let _ = done.await;
+        });
+        let rest = EndedOrFailed {
+            answered: ReceiverStream::new(answered),
+            failed: Some(failed),
+        };
+        Ok(Response::new(Box::pin(
+            tokio_stream::once(Ok(first)).chain(rest),
+        )))
+    }
+
     async fn read(
         &self,
         request: Request<ReadRequest>,
@@ -301,10 +492,19 @@ impl virtax_init_proto::files::files_server::Files for Files {
     ) -> Result<Response<BoxStream<Entry>>, Status> {
         let ListRequest { path, user } = request.into_inner();
         let given = Given::parse(path)?;
-        streamed(self.place()?, user, move |place, items| {
+        // A directory being listed is held open in the machine as an opened
+        // file is: counted with them, and let go when no one takes from it.
+        let holding = Holding::take(&self.held).ok_or_else(|| {
+            Status::resource_exhausted("too many files are held open in the machine")
+        })?;
+        let listed = streamed(self.place()?, user, move |place, items| {
             ops::list(place, &given, items)
         })
-        .await
+        .await?;
+        Ok(Response::new(taken_while_asked(
+            listed.into_inner(),
+            holding,
+        )))
     }
 
     async fn mkdir(&self, request: Request<MkdirRequest>) -> Result<Response<Entry>, Status> {
@@ -312,6 +512,47 @@ impl virtax_init_proto::files::files_server::Files for Files {
         let given = Given::parse(path)?;
         once(self.place()?, user, move |place| {
             ops::mkdir(place, &given, mode)
+        })
+        .await
+    }
+
+    async fn set(&self, request: Request<SetRequest>) -> Result<Response<Entry>, Status> {
+        let SetRequest {
+            path,
+            mode,
+            size,
+            accessed,
+            modified,
+            uid,
+            gid,
+            user,
+        } = request.into_inner();
+        let given = Given::parse(path)?;
+        let time = |at: Option<prost_types::Timestamp>| -> Result<Option<libc::timespec>, Status> {
+            at.map(|at| {
+                let nanos = libc::c_long::from(at.nanos);
+                if !(0..1_000_000_000).contains(&nanos) {
+                    return Err(Status::invalid_argument(
+                        "a time's nanoseconds are out of range",
+                    ));
+                }
+                Ok(libc::timespec {
+                    tv_sec: at.seconds,
+                    tv_nsec: nanos,
+                })
+            })
+            .transpose()
+        };
+        let settings = ops::Settings {
+            mode,
+            size,
+            accessed: time(accessed)?,
+            modified: time(modified)?,
+            uid,
+            gid,
+        };
+        once(self.place()?, user, move |place| {
+            ops::set(place, &given, settings)
         })
         .await
     }

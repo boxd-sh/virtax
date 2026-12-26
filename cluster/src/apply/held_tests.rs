@@ -347,3 +347,9 @@ fn a_move_hands_the_disk_to_the_worker_it_moves_to_and_a_late_drop_by_the_old_on
     dropped(&mut state, "w1", "d1");
     assert_eq!(held(&state, "d1").as_deref(), Some("w2"));
 }
+
+#[cfg(test)]
+mod let_go_first_tests;
+
+#[cfg(test)]
+mod eleventh_tests;

@@ -40,13 +40,68 @@ pub enum Ending {
     Crash(String),
 }
 
+/// How a machine's vmm ended by a fault, in words a person can act on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fault<'a> {
+    /// The host had no memory for it.
+    NoMemory,
+    /// The host's kernel refused what is named.
+    Refused(&'a str),
+    /// A processor of the machine faulted.
+    Faulted,
+}
+
+impl Fault<'_> {
+    /// The plain words, then what the vmm itself said, which finds the cause.
+    pub fn said(self, vmm: &str) -> String {
+        let plain = match self {
+            Self::NoMemory => String::from("the host had no memory for the machine"),
+            Self::Refused(what) => format!("the host's kernel refused {what}"),
+            Self::Faulted => String::from("a processor of the machine faulted"),
+        };
+        format!("{plain}: {vmm}")
+    }
+
+    /// The fault of a processor's run that the host's kernel refused, by
+    /// its error.
+    pub fn of_run(error: &std::io::Error) -> Self {
+        match error.raw_os_error() {
+            Some(libc::ENOMEM) => Self::NoMemory,
+            _ => Self::Refused("to run a processor of the machine"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod fault_tests {
+    use super::Fault;
+
+    #[test]
+    fn each_fault_is_said_in_plain_words_with_what_the_vmm_said_after_them() {
+        let enosys = std::io::Error::from_raw_os_error(libc::ENOSYS);
+        assert_eq!(
+            Fault::of_run(&enosys).said(&format!("cannot run a processor: {enosys}")),
+            "the host's kernel refused to run a processor of the machine: cannot run a processor: Function not implemented (os error 38)"
+        );
+        let enomem = std::io::Error::from_raw_os_error(libc::ENOMEM);
+        assert_eq!(
+            Fault::of_run(&enomem).said(&format!("cannot run a processor: {enomem}")),
+            "the host had no memory for the machine: cannot run a processor: Cannot allocate memory (os error 12)"
+        );
+        assert_eq!(
+            Fault::Faulted.said("system event 7"),
+            "a processor of the machine faulted: system event 7"
+        );
+    }
+}
+
 pub struct Setup<'a> {
     pub machine: &'a Machine,
     pub fittings: &'a Fittings,
     pub memory: &'a Backing,
     pub storage: &'a Storage,
     pub assets: Option<Arc<Mapping>>,
-    pub out: UnboundedSender<Vec<u8>>,
+    pub out: serial::Output,
     pub endings: UnboundedSender<Ending>,
 }
 
@@ -224,7 +279,7 @@ fn mend(
             };
             let root = lock(&root);
             match root.slot_of(label.kind, &label.name) {
-                Some(slot) if root.lost_at(slot) => {}
+                Some(slot) if root.waiting_at(slot) => {}
                 _ => return,
             }
         }
@@ -262,7 +317,7 @@ fn mend(
                     tracing::warn!(device = %label.name, error = format!("{error:#}"), "a device whose link broke cannot be joined again yet: it is lost, and tried again until it can be had, its requests waiting meanwhile");
                 }
                 root.lose(slot);
-                root.lost_at(slot)
+                root.waiting_at(slot)
             }
         };
         drop(root);
@@ -549,6 +604,101 @@ impl Steps {
     }
 }
 
+/// How a state's blocks and nets differ from its machine's, as a state kept
+/// by a build before while a change of the machine's devices was under way:
+/// those the state lacks are left out, for the worker to give after, and
+/// each one only the state has is stood in for by a device that does nothing.
+#[derive(Debug, Default)]
+pub struct Differing {
+    lacking: Vec<(saved::Kind, String)>,
+    standing_in: Vec<saved::Device>,
+}
+
+impl Differing {
+    pub fn of(machine: &Machine, state: &saved::State) -> Self {
+        let has = |kind: saved::Kind, name: &str| {
+            state
+                .devices
+                .iter()
+                .any(|device| device.kind() == kind && device.name == name)
+        };
+        let named: Vec<(saved::Kind, &str)> = machine
+            .blocks
+            .rest
+            .iter()
+            .map(|block| (saved::Kind::Block, block.name.as_str()))
+            .chain(
+                machine
+                    .nets
+                    .iter()
+                    .map(|net| (saved::Kind::Net, net.name.as_str())),
+            )
+            .collect();
+        // A state of a build that kept no slots is restored in order: it is
+        // taken as it is, as before.
+        if state.devices.iter().all(|device| device.slot == 0) {
+            return Self::default();
+        }
+        Self {
+            lacking: named
+                .iter()
+                .filter(|(kind, name)| !has(*kind, name))
+                .map(|(kind, name)| (*kind, (*name).to_owned()))
+                .collect(),
+            standing_in: state
+                .devices
+                .iter()
+                .filter(|device| {
+                    matches!(device.kind(), saved::Kind::Block | saved::Kind::Net)
+                        && device.name != machine.blocks.first.name.as_str()
+                        && !named
+                            .iter()
+                            .any(|(kind, name)| *kind == device.kind() && *name == device.name)
+                })
+                .cloned()
+                .collect(),
+        }
+    }
+
+    /// The machine built for the state: without what the state lacks.
+    pub fn kept(&self, machine: &Machine) -> Machine {
+        let lacks = |kind: saved::Kind, name: &str| {
+            self.lacking
+                .iter()
+                .any(|(lacking, named)| *lacking == kind && named == name)
+        };
+        let mut kept = machine.clone();
+        kept.blocks
+            .rest
+            .retain(|block| !lacks(saved::Kind::Block, block.name.as_str()));
+        kept.nets
+            .retain(|net| !lacks(saved::Kind::Net, net.name.as_str()));
+        kept
+    }
+
+    /// The machine as it is carried on: what it was built with, and each
+    /// device stood in for, with no volume or address of its own.
+    pub fn carried(&self, machine: &Machine) -> Machine {
+        let mut carried = self.kept(machine);
+        for device in &self.standing_in {
+            match device.kind() {
+                saved::Kind::Block => carried.blocks.rest.push(Block {
+                    name: device.name.as_str().into(),
+                    volume: "".into(),
+                }),
+                _ => carried.nets.push(Net {
+                    name: device.name.as_str().into(),
+                    address: "".into(),
+                }),
+            }
+        }
+        carried
+    }
+}
+
+#[cfg(test)]
+mod differing_tests;
+
 /// What a vmm builds a machine as, from the machine or from a state: a state
 /// is restored only into a machine built the same.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -661,7 +811,7 @@ struct Built {
     assets: Option<memory::Shown>,
     serial: Arc<Mutex<serial::Port>>,
     interrupt: EventFd,
-    out: UnboundedSender<Vec<u8>>,
+    out: serial::Output,
     root: Arc<Mutex<pci::Root>>,
     maker: Arc<Maker>,
     connector: virtio::vsock::Connector,
@@ -727,11 +877,6 @@ impl Built {
                 "this host's KVM gives no aborts without a syndrome: cache maintenance on the assets ends the machine"
             );
         }
-        let irqchip = arch::create(&vm, fittings.interrupt_controller, room.cpus)?;
-        let early = match arch::PROCESSORS_FIRST {
-            true => Some(processors(&vm, &irqchip, room.cpus)?),
-            false => None,
-        };
         let memory::Made {
             guest,
             growth,
@@ -745,9 +890,10 @@ impl Built {
             assets.as_ref().map_or(0, |mapping| mapping.bytes()),
         )?;
         steps.mark("vm");
+        // The slots are given before the interrupt controller: a slot given
+        // just after it waits two or three ticks for a grace period its
+        // creation leaves under way.
         memory::register(&vm, &guest)?;
-        steps.mark("memory");
-        let routes = Arc::new(Routes::new(vm.clone(), irqchip.messages())?);
         let mut readonly = Vec::new();
         let assets = match assets {
             Some(mapping) => {
@@ -760,6 +906,14 @@ impl Built {
             }
             None => None,
         };
+        steps.mark("memory");
+        let irqchip = arch::create(&vm, fittings.interrupt_controller, room.cpus)?;
+        let early = match arch::PROCESSORS_FIRST {
+            true => Some(processors(&vm, &irqchip, room.cpus)?),
+            false => None,
+        };
+        steps.mark("chip");
+        let routes = Arc::new(Routes::new(vm.clone(), irqchip.messages())?);
 
         let interrupt = EventFd::new(EFD_NONBLOCK)?;
         vm.register_irqfd(&interrupt, arch::SERIAL_INTERRUPT)?;
@@ -782,6 +936,7 @@ impl Built {
         let add = |label: Label, device: Box<dyn Backend>| -> anyhow::Result<()> {
             maker.add(label, device).map(drop)
         };
+        lock(&root).boots_from(machine.boot.block.as_str());
         let mut blocks: Vec<_> = machine.blocks.iter().collect();
         blocks.sort_by_key(|block| block.name != machine.boot.block);
         for block in blocks {
@@ -1229,7 +1384,23 @@ impl Vm {
             Beginning::Carry(state) => {
                 let shape = Shape::of_state(state)?;
                 fits(state, shape.room.cpus, setup.memory)?;
+                let differing = Differing::of(setup.machine, state);
+                let kept = differing.kept(setup.machine);
+                let setup = Setup {
+                    machine: &kept,
+                    ..setup
+                };
                 let mut built = Built::make(setup, shape, false)?;
+                for device in &differing.standing_in {
+                    tracing::warn!(kind = ?device.kind(), name = %device.name, "the state has a device the machine no longer has, as a state kept while its unplug was under way: a device that does nothing stands in for it until it is taken away");
+                    built.maker.add(
+                        Label {
+                            kind: device.kind(),
+                            name: device.name.clone(),
+                        },
+                        Box::new(virtio::stand_in::StandIn::of(device)?),
+                    )?;
+                }
                 comeback::carried(&built.guest)?;
                 built.set(state)?;
                 built.finish(wanted, How::Carried)
@@ -1396,14 +1567,15 @@ impl Vm {
             .eject(slot, hotplug::patience(EJECT_PATIENCE))?)
     }
 
-    pub fn pause(&self) {
+    pub fn pause(&self) -> vcpu::Paused {
         let started = std::time::Instant::now();
         self.maker.joins.hold();
-        self.processors.pause();
+        let paused = self.processors.pause();
         self.paused_us.store(
             u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
             std::sync::atomic::Ordering::Relaxed,
         );
+        paused
     }
 
     /// Lets the machine's processors run only `share` of the time; 1 lets

@@ -67,8 +67,81 @@ const UNSEEN_PATIENCE: Duration = Duration::from_secs(2);
 /// cluster does not have.
 const UNSEEN_AT_ONCE: usize = 64;
 
+/// How long, in bytes, what a pairing says it is for may be: vx says "vx on"
+/// and its computer's name, which a host name keeps under 260.
+const WHAT_LONGEST: usize = 512;
+
+/// How many sign-ins begun and pairings asked for may wait at once, each of
+/// them: each waits at most ten minutes, so this lets a hundred a minute
+/// begin; past it, a new one is refused until some are done or have lasted
+/// their time. The cluster holds the same bound at the change from the
+/// eleventh rules, so it is the cluster's one number.
+const WAITING_AT_MOST: usize = virtax_cluster::apply::WAITING_AT_MOST;
+
+/// Why a new sign-in or pairing is refused as the request comes in: as
+/// many of its kind as may are waiting already, not yet lasted their time
+/// at `now`.
+fn too_many_waiting<T: virtax_cluster::state::Held>(
+    state: &virtax_cluster::state::State,
+    until: impl Fn(&T::Row) -> Option<&prost_types::Timestamp>,
+    now: SystemTime,
+) -> Result<(), Status> {
+    let waiting = state
+        .table::<T>()
+        .in_order()
+        .filter(|row| {
+            until(row)
+                .and_then(|until| SystemTime::try_from(*until).ok())
+                .is_some_and(|until| until > now)
+        })
+        .take(WAITING_AT_MOST)
+        .count();
+    match waiting < WAITING_AT_MOST {
+        true => Ok(()),
+        false => Err(too_many_waiting_now()),
+    }
+}
+
+/// How many calls that need no proof and propose a change (a sign-in's
+/// begin, a pairing) are worked on at once on this node, as `Paired`'s
+/// waits are bounded: the rest wait their turn, and nothing of theirs is
+/// read or proposed until they have it.
+const UNPROVEN_AT_ONCE: usize = 64;
+
+/// The turns of [`UNPROVEN_AT_ONCE`], one held for the whole of each such
+/// call and let go however it ends, a dropped one included.
+static UNPROVEN: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(UNPROVEN_AT_ONCE);
+
+/// A turn of [`UNPROVEN`]; the semaphore is never closed.
+async fn unproven_turn() -> tokio::sync::SemaphorePermit<'static> {
+    UNPROVEN
+        .acquire()
+        .await
+        .expect("the turns of calls with no proof are never closed")
+}
+
+/// The sign-ins' begins that ask the provider at once on this node, as
+/// [`UNPROVEN_AT_ONCE`]: one more is refused as too many waiting, and
+/// none waits for a turn, so a provider that is slow holds no more.
+static DISCOVERING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(UNPROVEN_AT_ONCE);
+
+/// The refusal of a sign-in or a pairing beyond [`WAITING_AT_MOST`].
+fn too_many_waiting_now() -> Status {
+    failure::failure(
+        Code::ResourceExhausted,
+        "too many sign-ins or pairings are waiting; ask again later",
+        "virtax.control.access.TooManyWaiting",
+        &virtax_control_api::access::TooManyWaiting {},
+    )
+}
+
 /// The waits for unseen pairings in flight on this node.
 static UNSEEN_WAITING: AtomicUsize = AtomicUsize::new(0);
+
+/// The waits for unseen sign-ins in flight on this node, bounded by
+/// [`UNSEEN_AT_ONCE`] apart from the pairings' so that neither crowds out
+/// the other.
+static UNSEEN_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
 
 /// One wait for an unseen pairing, counted in `waiting` for as long as it is
 /// held: let go however the call ends, a dropped one included.
@@ -189,6 +262,42 @@ impl Api {
     }
 }
 
+impl Api {
+    /// Whether this node has the sign-in `attempt` under way: at once if
+    /// its copy has it, else once it comes within [`UNSEEN_PATIENCE`], as
+    /// one begun on another node a moment ago does, among at most
+    /// [`UNSEEN_AT_ONCE`] such waits of its own ([`UNSEEN_ATTEMPTS`]), apart
+    /// from the pairings'. Nothing is proposed for an attempt
+    /// it does not have.
+    async fn attempt_seen(&self, attempt: &str) -> bool {
+        let id = attempt.to_owned();
+        if self
+            .state()
+            .table::<virtax_cluster::state::Attempts>()
+            .get(&id)
+            .is_some()
+        {
+            return true;
+        }
+        let Some(_held) = Unseen::take(&UNSEEN_ATTEMPTS) else {
+            return false;
+        };
+        let repository = Arc::clone(self.cluster.repository());
+        tokio::time::timeout(
+            UNSEEN_PATIENCE,
+            repository.until(move |state| {
+                state
+                    .table::<virtax_cluster::state::Attempts>()
+                    .get(&id)
+                    .is_some()
+                    .then_some(())
+            }),
+        )
+        .await
+        .is_ok_and(|seen| seen.is_some())
+    }
+}
+
 #[tonic::async_trait]
 impl Service for Api {
     async fn provider(
@@ -217,7 +326,21 @@ impl Service for Api {
             .sign_in
             .clone()
             .ok_or_else(no_provider)?;
+        let waiting = |state: &virtax_cluster::state::State| {
+            too_many_waiting::<virtax_cluster::state::Attempts>(
+                state,
+                |attempt| attempt.until.as_ref(),
+                SystemTime::now(),
+            )
+        };
+        waiting(&self.state())?;
+        let asking = DISCOVERING
+            .try_acquire()
+            .map_err(|_| too_many_waiting_now())?;
         let (attempt, at, nonce) = self.signing.begin(&provider).await?;
+        drop(asking);
+        let _turn = unproven_turn().await;
+        waiting(&self.state())?;
         let _: SignInAttempt = self
             .propose(Change::BeginSignIn(BeginSignIn {
                 attempt: Some(SignInAttempt {
@@ -242,16 +365,21 @@ impl Service for Api {
             .clone()
             .ok_or_else(no_provider)?;
         let request = request.into_inner();
-        let taken: SignInAttempt = self
-            .propose(Change::TakeSignIn(TakeSignIn {
+        if !self.attempt_seen(&request.attempt).await {
+            return Err(crate::signing::no_such_attempt());
+        }
+        let taken: SignInAttempt = {
+            let _turn = unproven_turn().await;
+            self.propose(Change::TakeSignIn(TakeSignIn {
                 attempt: request.attempt.clone(),
                 made: Some(now()),
             }))
             .await
-            .map_err(|status| match status.code() {
-                Code::NotFound => crate::signing::no_such_attempt(),
-                _ => status,
-            })?;
+        }
+        .map_err(|status| match status.code() {
+            Code::NotFound => crate::signing::no_such_attempt(),
+            _ => status,
+        })?;
         let person = self
             .signing
             .finish(&provider, &request.attempt, &taken.nonce, &request.answer)
@@ -263,6 +391,17 @@ impl Service for Api {
         let provider = self.cluster.common().sign_in.clone();
         let console = provider.ok_or_else(no_provider)?.console;
         let what = request.into_inner().what;
+        if what.as_ref().is_some_and(|what| what.len() > WHAT_LONGEST) {
+            return Err(failure::refused(&virtax_machine::proto::OverLimit {
+                what: virtax_machine::proto::over_limit::What::What as i32,
+            }));
+        }
+        let _turn = unproven_turn().await;
+        too_many_waiting::<Pairings>(
+            &self.state(),
+            |pairing| pairing.until.as_ref(),
+            SystemTime::now(),
+        )?;
         let since = SystemTime::now();
         let mut tries = 0;
         loop {
@@ -525,3 +664,9 @@ impl Service for Api {
 
 #[cfg(test)]
 mod paired_tests;
+
+#[cfg(test)]
+mod what_bounded_tests;
+
+#[cfg(test)]
+mod unproven_tests;

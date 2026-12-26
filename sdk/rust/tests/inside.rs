@@ -155,6 +155,7 @@ async fn a_tunnel_a_call_and_the_logs_send_what_they_are_given_and_give_back_wha
         "Inside.Tunnel",
         &[api::Chunk {
             bytes: b"HTTP/1.1 200".to_vec(),
+            ended: false,
         }],
     );
     let back: Vec<Vec<u8>> = machine
@@ -193,18 +194,35 @@ async fn a_tunnel_a_call_and_the_logs_send_what_they_are_given_and_give_back_wha
                     port: 8080,
                     address: Some("127.0.0.1".into())
                 })),
+                halves: Some(true),
             })),
             Some(Tunnel::Chunk(api::Chunk {
-                bytes: b"GET /".to_vec()
+                bytes: b"GET /".to_vec(),
+                ended: false,
+            })),
+            Some(Tunnel::Chunk(api::Chunk {
+                bytes: Vec::new(),
+                ended: true,
             })),
             Some(Tunnel::Start(api::TunnelStart {
                 machine: "mch_1".into(),
                 to: Some(api::tunnel_start::To::Socket("/run/app.sock".into())),
+                halves: Some(true),
+            })),
+            Some(Tunnel::Chunk(api::Chunk {
+                bytes: Vec::new(),
+                ended: true,
             })),
         ]
     );
 
-    fake.stream("Inside.Call", &[api::Chunk { bytes: vec![1, 2] }]);
+    fake.stream(
+        "Inside.Call",
+        &[api::Chunk {
+            bytes: vec![1, 2],
+            ended: false,
+        }],
+    );
     let answered: Vec<Vec<u8>> = machine
         .call(
             "metrics",
@@ -231,7 +249,10 @@ async fn a_tunnel_a_call_and_the_logs_send_what_they_are_given_and_give_back_wha
                 service: "metrics".into(),
                 method: "/metrics.Metrics/Get".into(),
             })),
-            Some(Call::Chunk(api::Chunk { bytes: vec![9] })),
+            Some(Call::Chunk(api::Chunk {
+                bytes: vec![9],
+                ended: false
+            })),
         ]
     );
 
@@ -275,6 +296,65 @@ async fn a_tunnel_a_call_and_the_logs_send_what_they_are_given_and_give_back_wha
         .unwrap();
     assert_eq!((follow.follow, follow.tail), (Some(true), Some(10)));
     assert_eq!((once.follow, once.tail), (Some(false), None));
+}
+
+/// A tunnel says halves: its answer ends where the machine's end ends what it sends, and what is still sent after
+/// that reaches the machine's end, all of 1 MiB of it, until what is sent ends, which is said as its end.
+#[tokio::test]
+async fn a_tunnel_sends_on_after_the_machine_s_end_ended_its_own() {
+    const AFTER: usize = 1 << 20;
+    let (fake, client) = Fake::start().await;
+    let machine = client.machine("mch_1");
+    let (send, sent) = tokio::sync::mpsc::channel(4);
+    let back: Vec<Vec<u8>> = machine
+        .tunnel(
+            TunnelTo::Port {
+                port: 9000,
+                address: None,
+            },
+            tokio_stream::wrappers::ReceiverStream::new(sent),
+        )
+        .await
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+        .await;
+    assert_eq!(
+        back,
+        [b"hi".to_vec()],
+        "the answer ends at the machine's end"
+    );
+    for piece in vec![7u8; AFTER].chunks(64 * 1024) {
+        send.send(piece.to_vec())
+            .await
+            .expect("the tunnel goes on taking what is sent");
+    }
+    drop(send);
+    use api::tunnel_request::Request as Tunnel;
+    let started = std::time::Instant::now();
+    loop {
+        let pieces: Vec<api::Chunk> = fake
+            .asked::<api::TunnelRequest>("Inside.Tunnel")
+            .into_iter()
+            .filter_map(|message| match message.request {
+                Some(Tunnel::Chunk(piece)) => Some(piece),
+                _ => None,
+            })
+            .collect();
+        if pieces.last().is_some_and(|piece| piece.ended) {
+            let heard: usize = pieces.iter().map(|piece| piece.bytes.len()).sum();
+            assert_eq!(
+                heard, AFTER,
+                "all that was sent after reached the machine's end"
+            );
+            break;
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "the end of what is sent is said"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
 }
 
 #[tokio::test]
@@ -403,6 +483,7 @@ async fn a_kept_command_is_joined_by_its_name_and_the_caller_that_had_it_is_told
             Some(Request::Start(api::JoinStart {
                 machine: "mch_1".into(),
                 exec: "shell".into(),
+                had: None,
             })),
             Some(Request::Typed(api::Typed {
                 typed: Some(api::typed::Typed::Bytes(b"ls\n".to_vec())),
@@ -673,4 +754,103 @@ async fn a_commands_input_larger_than_a_message_arrives_whole() {
             .all(|piece| !piece.is_empty() && piece.len() <= MIB)
     );
     assert!(typed.concat() == whole);
+}
+
+#[tokio::test]
+async fn join_again_goes_on_after_what_was_had_and_types_again_what_the_command_had_not_read() {
+    use virtax::KeptInput;
+    let (fake, client) = Fake::start().await;
+    let machine = client.machine("mch_1");
+    let kept = KeptInput::new();
+    fake.stream(
+        "Inside.Exec",
+        &[api::Written {
+            written: Some(api::written::Written::Output(b"kept:one\n".to_vec())),
+        }],
+    );
+    let had: u64 = machine
+        .exec(
+            Exec::new(["sh"]).name("again").keep(),
+            kept.keep(tokio_stream::iter([
+                Typed::Chunk(b"one\n".to_vec()),
+                Typed::Chunk(b"two\n".to_vec()),
+            ])),
+        )
+        .await
+        .unwrap()
+        .map(Result::unwrap)
+        .filter_map(|written| match written {
+            Written::Output(bytes) => Some(bytes.len() as u64),
+            _ => None,
+        })
+        .fold(0, |all, one| all + one)
+        .await;
+    fake.stream(
+        "Inside.Join",
+        &[
+            api::Written {
+                written: Some(api::written::Written::Joined(api::Joined { read: 4 })),
+            },
+            api::Written {
+                written: Some(api::written::Written::Missed(3)),
+            },
+            api::Written {
+                written: Some(api::written::Written::Output(b"kept:two\n".to_vec())),
+            },
+        ],
+    );
+    // As control: the join's answer opens at once, before anything is typed.
+    fake.hold_open("Inside.Join");
+    let joined: Vec<Written> = machine
+        .join_again(
+            "again",
+            had,
+            &kept,
+            tokio_stream::iter([Typed::Chunk(b"three\n".to_vec())]),
+        )
+        .await
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+        .await;
+    assert_eq!(
+        joined,
+        [
+            Written::Joined { read: 4 },
+            Written::Missed(3),
+            Written::Output(b"kept:two\n".to_vec()),
+        ]
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    use api::join_request::Request;
+    let asked: Vec<Option<Request>> = fake
+        .asked::<api::JoinRequest>("Inside.Join")
+        .into_iter()
+        .map(|message| message.request)
+        .collect();
+    assert_eq!(
+        asked.first(),
+        Some(&Some(Request::Start(api::JoinStart {
+            machine: "mch_1".into(),
+            exec: "again".into(),
+            had: Some(had),
+        }))),
+        "{asked:?}"
+    );
+    let typed: Vec<u8> = asked
+        .iter()
+        .skip(1)
+        .filter_map(|request| match request {
+            Some(Request::Typed(api::Typed {
+                typed: Some(api::typed::Typed::Bytes(bytes)),
+            })) => Some(bytes.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(
+        String::from_utf8_lossy(&typed),
+        "two\nthree\n",
+        "what the command had not read, then what is typed now"
+    );
 }

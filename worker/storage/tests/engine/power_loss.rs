@@ -3,7 +3,9 @@
 //! `virtax_storage::durable`). The pool loses nothing.
 
 use super::*;
-use virtax_storage::durable::{PowerLoss, fail_syncs, slow_starts, slow_syncs, watch};
+use virtax_storage::durable::{
+    PowerLoss, copy_syncs, fail_records, fail_syncs, slow_copies, slow_starts, slow_syncs, watch,
+};
 
 const SIZE: u64 = 32 * MIB;
 
@@ -1189,4 +1191,366 @@ fn a_new_layers_push_makes_its_link_safe_itself_when_the_sync_thread_is_late() {
         "v-0\nv-1\n",
         "the link was made safe before the push went on"
     );
+}
+
+/// Whether any layer's dir under `root` holds a `follows` naming `frozen`.
+fn a_link_to(root: &std::path::Path, frozen: &str) -> bool {
+    std::fs::read_dir(root.join("layers"))
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter_map(|entry| std::fs::read_to_string(entry.path().join("follows")).ok())
+        .any(|link| link.lines().next() == Some(frozen))
+}
+
+/// A refused freeze removes its new layer's link for good: after a power
+/// loss no dir says it follows the layer, and the disk reads as written.
+#[test]
+fn a_refused_freeze_leaves_no_link_across_a_power_loss() {
+    let place = Place::small();
+    let root = watched(&place, "worker-0");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let gated = Arc::new(WritesHeld::new(place.base()));
+    let engine = place.worker_on("worker-0", Arc::clone(&gated) as Arc<dyn PoolIo>);
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    let mut model = Model::new(SIZE);
+    scribble(&mut model, &disk, 94, 12);
+    // Only the frozen layer's own record fails: the new layer's removal is
+    // made safe as it would be.
+    let frozen = root.join("layers").join("v-0");
+    fail_syncs(&frozen, true);
+    let refused = engine.freeze(&VolumeName::from("v"), LayerName::from("v-1"));
+    fail_syncs(&frozen, false);
+    assert!(refused.is_err(), "the freeze is refused: {refused:?}");
+    assert!(!a_link_to(&root, "v-0"), "no dir says it follows v-0");
+    disk.flush().expect("a flush");
+    drop(disk);
+    // The syncs that failed made nothing of the copy safe again: what the
+    // disk holds is read from the pool after the power loss.
+    gated.let_go();
+    settle(&engine);
+    power_lost(&root, engine);
+    assert!(!a_link_to(&root, "v-0"), "nor after the power loss");
+    let before = place.record.told().len();
+    let again = place.worker("worker-0");
+    let disk = again.warm(&VolumeName::from("v")).expect("warm again");
+    model.check(&disk);
+    drop(disk);
+    let _ = again.stop();
+    assert!(
+        !place.record.told()[before..].iter().any(|told| matches!(
+            told,
+            Told::Frozen { live, .. } if live.as_str() == "v-1"
+        )),
+        "no freeze into v-1 is told: none was made"
+    );
+}
+
+/// A freeze whose new layer's record cannot be written fails, and removes
+/// the link it had written for good: no dir says it follows the layer, and
+/// after a power loss the disk reads as written.
+#[test]
+fn a_freeze_that_cannot_make_its_new_layer_leaves_no_link() {
+    let place = Place::small();
+    let root = watched(&place, "worker-0");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    let mut model = Model::new(SIZE);
+    scribble(&mut model, &disk, 95, 12);
+    let new = root.join("layers").join("v-1");
+    fail_records(&new, true);
+    let failed = engine.freeze(&VolumeName::from("v"), LayerName::from("v-1"));
+    fail_records(&new, false);
+    assert!(failed.is_err(), "the freeze fails: {failed:?}");
+    assert!(!a_link_to(&root, "v-0"), "no dir says it follows v-0");
+    scribble(&mut model, &disk, 96, 12);
+    disk.flush().expect("a flush");
+    drop(disk);
+    power_lost(&root, engine);
+    assert!(!a_link_to(&root, "v-0"), "nor after the power loss");
+    let before = place.record.told().len();
+    let again = place.worker("worker-0");
+    let disk = again.warm(&VolumeName::from("v")).expect("warm again");
+    model.check(&disk);
+    drop(disk);
+    let _ = again.stop();
+    assert!(
+        !place.record.told()[before..].iter().any(|told| matches!(
+            told,
+            Told::Frozen { live, .. } if live.as_str() == "v-1"
+        )),
+        "no freeze into v-1 is told: none was made"
+    );
+}
+
+/// A disk written, pushed and frozen into v-1, the copy of v-0 slow to sync
+/// (`slow` for each of its segments' syncs): the record has v-1 live, and the place,
+/// its worker, the copy's dir and the model are given back.
+fn frozen_with_a_slow_copy(slow: Duration) -> (Place, std::path::PathBuf, Arc<Engine>, Model) {
+    let place = Place::small();
+    let root = watched(&place, "worker-0");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    let mut model = Model::new(SIZE);
+    scribble(&mut model, &disk, 81, 12);
+    drop(disk);
+    // The push at the end: the hold makes nothing of the copy safe, and its
+    // sync is all behind its Whole.
+    settle(&engine);
+    let copy = root.join("layers").join("v-0");
+    slow_copies(&copy, slow);
+    engine
+        .freeze(&VolumeName::from("v"), LayerName::from("v-1"))
+        .expect("a freeze");
+    place
+        .record
+        .put("v", SIZE, &["v-0"], Some("v-1"), Some("worker-0"));
+    (place, copy, engine, model)
+}
+
+/// Whole does not wait for the frozen layer's copy to be made safe: it is
+/// told while the copy's sync is still under way, and the copy is recorded
+/// safe only after that sync answered.
+#[test]
+fn a_layer_is_told_whole_before_its_copy_is_made_safe_and_recorded_safe_only_after() {
+    let slow = Duration::from_secs(3);
+    let began = Instant::now();
+    let (place, copy, engine, _) = frozen_with_a_slow_copy(slow);
+    until_whole(&place, "v-0");
+    let whole = began.elapsed();
+    assert!(
+        !copy.join("safe").exists(),
+        "told whole before the copy is recorded safe"
+    );
+    assert!(
+        whole < slow,
+        "Whole does not wait for the copy's sync: {whole:?}"
+    );
+    while !copy.join("safe").exists() {
+        assert!(
+            began.elapsed() < Duration::from_secs(30),
+            "the copy is recorded safe"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        began.elapsed() >= slow,
+        "recorded safe only after its sync: {:?}",
+        began.elapsed()
+    );
+    slow_copies(&copy, Duration::ZERO);
+    let _ = engine.stop();
+}
+
+/// A sync of the copy that fails after Whole: the copy is never recorded
+/// safe, and the layer reads as written, here and after a restart.
+#[test]
+fn a_copy_whose_sync_fails_after_whole_is_never_recorded_safe() {
+    let (place, copy, engine, model) = frozen_with_a_slow_copy(Duration::from_millis(500));
+    fail_syncs(&copy, true);
+    until_whole(&place, "v-0");
+    thread::sleep(Duration::from_secs(2));
+    fail_syncs(&copy, false);
+    slow_copies(&copy, Duration::ZERO);
+    assert!(!copy.join("safe").exists(), "never recorded safe");
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    model.check(&disk);
+    drop(disk);
+    let _ = engine.stop();
+    drop(engine);
+    let again = place.worker("worker-0");
+    let disk = again.warm(&VolumeName::from("v")).expect("warm again");
+    model.check(&disk);
+    drop(disk);
+    let _ = again.stop();
+}
+
+/// A stop between Whole and the copy's sync waits for the sync, and the
+/// copy synced well is recorded safe: the restart reads the layer as
+/// written.
+#[test]
+fn a_stop_before_a_whole_layers_copy_is_safe_waits_for_its_sync_and_records_it() {
+    let (place, copy, engine, model) = frozen_with_a_slow_copy(Duration::from_secs(2));
+    until_whole(&place, "v-0");
+    assert!(
+        !copy.join("safe").exists(),
+        "told whole before the copy is safe"
+    );
+    let _ = engine.stop();
+    drop(engine);
+    slow_copies(&copy, Duration::ZERO);
+    assert!(
+        copy.join("safe").exists(),
+        "recorded safe once its sync answered"
+    );
+    let again = place.worker("worker-0");
+    let disk = again.warm(&VolumeName::from("v")).expect("warm again");
+    model.check(&disk);
+    drop(disk);
+    let _ = again.stop();
+}
+
+/// A power loss after Whole and before the copy's sync: the copy is not
+/// recorded safe, and every write reads back, from the pool.
+#[test]
+fn a_power_loss_after_whole_before_the_copy_is_safe_loses_nothing() {
+    let (place, copy, engine, model) = frozen_with_a_slow_copy(Duration::from_secs(3));
+    until_whole(&place, "v-0");
+    let root = place.dir.path().join("worker-0");
+    power_lost(&root, engine);
+    slow_copies(&copy, Duration::ZERO);
+    // A record written after the power went comes back with none of its
+    // bytes, which is no record.
+    let safe = std::fs::read(copy.join("safe")).unwrap_or_default();
+    assert!(
+        safe.iter().all(|byte| *byte == 0),
+        "not recorded safe before the power went: {safe:?}"
+    );
+    let again = place.worker("worker-0");
+    let disk = again.warm(&VolumeName::from("v")).expect("warm again");
+    model.check(&disk);
+    drop(disk);
+    let _ = again.stop();
+}
+
+/// A freeze with the push behind (its pool's writes held): where the frozen
+/// layer ends is recorded on the hold, and the layer's last writes are on
+/// this worker's disk only. A power loss half a second after the freeze,
+/// the push still held: after it, the layer still reaches where its freeze
+/// recorded it ends, is told whole once the pool takes writes again, and
+/// every write reads back.
+#[test]
+fn a_power_loss_while_the_push_is_behind_a_freeze_leaves_the_layer_to_be_whole() {
+    let place = Place::small();
+    let root = watched(&place, "worker-0");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let gated = Arc::new(WritesHeld::new(place.base()));
+    let engine = place.worker_on("worker-0", Arc::clone(&gated) as Arc<dyn PoolIo>);
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    let mut model = Model::new(SIZE);
+    scribble(&mut model, &disk, 61, 12);
+    drop(disk);
+    engine
+        .freeze(&VolumeName::from("v"), LayerName::from("v-1"))
+        .expect("a freeze, its end recorded on this worker's disk");
+    place
+        .record
+        .put("v", SIZE, &["v-0"], Some("v-1"), Some("worker-0"));
+    thread::sleep(Duration::from_millis(500));
+    let loss = PowerLoss::cut(&root);
+    let _ = engine.stop_within(Duration::ZERO);
+    gated.fail();
+    assert!(engine.stop(), "the halted engine's threads have ended");
+    drop(engine);
+    comes_back(loss);
+    let again = place.worker("worker-0");
+    let disk = again.warm(&VolumeName::from("v")).expect("warm again");
+    until_whole(&place, "v-0");
+    model.check(&disk);
+    drop(disk);
+    let _ = again.stop();
+}
+
+/// Nothing between a freeze and its Whole syncs the frozen layer's copy, the
+/// push having it all at the freeze: with the pool's writes held, Whole
+/// waits, and no sync of the copy begins; once the pool takes writes, Whole
+/// is told, and then the copy is synced and recorded safe.
+#[test]
+fn a_frozen_layers_copy_is_synced_only_after_its_whole() {
+    let place = Place::small();
+    let root = watched(&place, "worker-0");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let gated = Arc::new(WritesHeld::new(place.base()));
+    gated.let_go();
+    let engine = place.worker_on("worker-0", Arc::clone(&gated) as Arc<dyn PoolIo>);
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    let mut model = Model::new(SIZE);
+    scribble(&mut model, &disk, 62, 12);
+    drop(disk);
+    settle(&engine);
+    let copy = root.join("layers").join("v-0");
+    let before = copy_syncs(&copy);
+    gated.hold();
+    engine
+        .freeze(&VolumeName::from("v"), LayerName::from("v-1"))
+        .expect("a freeze");
+    place
+        .record
+        .put("v", SIZE, &["v-0"], Some("v-1"), Some("worker-0"));
+    thread::sleep(Duration::from_secs(2));
+    assert!(
+        !place.record.whole(&AnyLayer::Disk(LayerName::from("v-0"))),
+        "Whole waits for the pool"
+    );
+    assert_eq!(
+        copy_syncs(&copy),
+        before,
+        "no sync of the copy before Whole"
+    );
+    gated.let_go();
+    until_whole(&place, "v-0");
+    let since = Instant::now();
+    while !copy.join("safe").exists() {
+        assert!(
+            since.elapsed() < Duration::from_secs(30),
+            "the copy is recorded safe"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(copy_syncs(&copy) > before, "the copy is synced after Whole");
+    let _ = engine.stop();
+}
+
+/// A freeze with the push behind: what the pool does not have of the layer
+/// is made safe in the copy before its end is recorded, on the hold. The
+/// copy's syncs slow (1.5 s each) and the power cut 500 ms after the freeze
+/// answered: the copy still reaches the end recorded, the layer becomes
+/// whole once the pool takes writes again, and every write reads back.
+#[test]
+fn what_the_pool_lacks_at_a_freeze_is_safe_before_its_end_is_recorded() {
+    let place = Place::small();
+    let root = watched(&place, "worker-0");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let gated = Arc::new(WritesHeld::new(place.base()));
+    let engine = place.worker_on("worker-0", Arc::clone(&gated) as Arc<dyn PoolIo>);
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    let mut model = Model::new(SIZE);
+    scribble(&mut model, &disk, 63, 12);
+    drop(disk);
+    let copy = root.join("layers").join("v-0");
+    slow_copies(&copy, Duration::from_millis(1500));
+    engine
+        .freeze(&VolumeName::from("v"), LayerName::from("v-1"))
+        .expect("a freeze, its end recorded on this worker's disk");
+    place
+        .record
+        .put("v", SIZE, &["v-0"], Some("v-1"), Some("worker-0"));
+    thread::sleep(Duration::from_millis(500));
+    let loss = PowerLoss::cut(&root);
+    let _ = engine.stop_within(Duration::ZERO);
+    gated.fail();
+    assert!(engine.stop(), "the halted engine's threads have ended");
+    drop(engine);
+    slow_copies(&copy, Duration::ZERO);
+    comes_back(loss);
+    let again = place.worker("worker-0");
+    let disk = again.warm(&VolumeName::from("v")).expect("warm again");
+    until_whole(&place, "v-0");
+    model.check(&disk);
+    drop(disk);
+    let _ = again.stop();
 }

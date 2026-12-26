@@ -9,6 +9,9 @@ use crate::names::MachineId;
 pub enum Source {
     /// The worker cannot make the machine as the state wants it.
     Worker,
+    /// The machine's environment names a secret or a store that is gone: it
+    /// is not started.
+    Gone,
     /// A hibernation waits for a change of the machine's devices to be made:
     /// nothing is saved that the machine's record could not build.
     Hibernation,
@@ -33,6 +36,9 @@ pub enum Source {
     Resize,
     /// Init could not set some of the variables of the machine's command.
     Variables,
+    /// A disk's writes wait for room on this worker's own disk, which keeps
+    /// a reserve: said before Begin, which it holds up.
+    DiskRoom,
     /// Init has not begun what the machine runs, though the worker keeps asking.
     Begin,
     /// The cluster refused a place in the pool the worker had granted for one

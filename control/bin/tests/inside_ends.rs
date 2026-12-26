@@ -147,6 +147,7 @@ impl Reach for FarEnd {
                 Box::pin(tokio_stream::iter([said(
                     &init::Chunk {
                         bytes: b"SSH-2.0-far\r\n".to_vec(),
+                        ended: false,
                     }
                     .encode_to_vec(),
                 )]))
@@ -352,6 +353,12 @@ fn kinds(answers: &[Result<inside::Written, Status>]) -> Vec<String> {
             Ok(inside::Written {
                 written: Some(inside::written::Written::Taken(_)),
             }) => "taken".to_owned(),
+            Ok(inside::Written {
+                written: Some(inside::written::Written::Joined(joined)),
+            }) => format!("joined {}", joined.read),
+            Ok(inside::Written {
+                written: Some(inside::written::Written::Missed(gone)),
+            }) => format!("missed {gone}"),
             Ok(inside::Written { written: None }) => "nothing".to_owned(),
             Err(status) => format!("refused {:?}: {}", status.code(), status.message()),
         })
@@ -383,6 +390,7 @@ async fn a_join_ends_after_taken_though_its_caller_never_closes_its_side() {
         request: Some(inside::join_request::Request::Start(inside::JoinStart {
             machine: reached.machine.clone(),
             exec: "shell".to_owned(),
+            had: None,
         })),
     }]);
     let answers = inside.join(said).await.unwrap().into_inner();
@@ -406,6 +414,7 @@ async fn a_tunnel_a_call_and_the_console_end_when_the_far_end_closes_first() {
                     port: 22,
                     address: None,
                 })),
+                halves: None,
             },
         )),
     }]);

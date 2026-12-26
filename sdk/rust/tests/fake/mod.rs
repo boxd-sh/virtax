@@ -13,7 +13,7 @@ use prost::Message;
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 use tokio_stream::StreamExt;
-use tokio_stream::wrappers::{BroadcastStream, TcpListenerStream};
+use tokio_stream::wrappers::TcpListenerStream;
 use tonic::codegen::BoxStream;
 use tonic::{Code, Request, Response, Status, async_trait};
 use virtax::{Api, ApiKey, Client};
@@ -65,6 +65,11 @@ pub struct State {
     pub closed: Mutex<Vec<String>>,
     at: AtomicU64,
     events: Mutex<Option<broadcast::Sender<c::Event>>>,
+    /// Every event told, as a control node keeps them: a stream asked for after a position gives those past it first.
+    log: Mutex<Vec<c::Event>>,
+    /// The first stream of events to give this many events at this position breaks just after them, as a connection
+    /// that breaks between the events of one change; once.
+    pub cut: Mutex<Option<(u64, usize)>>,
 }
 
 pub fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -93,11 +98,49 @@ impl State {
 
     pub fn emit(&self, what: c::event::What) {
         let at = self.at.fetch_add(1, Ordering::SeqCst) + 1;
-        let _ = self.sender().send(c::Event {
+        self.tell(c::Event {
             at,
             time: None,
             what: Some(what),
         });
+    }
+
+    /// The position the next change's events will have.
+    pub fn next_at(&self) -> u64 {
+        self.at.load(Ordering::SeqCst) + 1
+    }
+
+    /// Tells the events of one change, all at one position.
+    pub fn emit_together(&self, whats: Vec<c::event::What>) {
+        let at = self.at.fetch_add(1, Ordering::SeqCst) + 1;
+        for what in whats {
+            self.tell(c::Event {
+                at,
+                time: None,
+                what: Some(what),
+            });
+        }
+    }
+
+    fn tell(&self, event: c::Event) {
+        let mut log = lock(&self.log);
+        log.push(event.clone());
+        let _ = self.sender().send(event);
+    }
+
+    /// The events kept past `after` (all of them after 0, as control gives them), and those told from now on.
+    fn followed(&self, after: Option<u64>) -> (Vec<c::Event>, broadcast::Receiver<c::Event>) {
+        let log = lock(&self.log);
+        let live = self.sender().subscribe();
+        let kept = match after {
+            None => Vec::new(),
+            Some(after) => log
+                .iter()
+                .filter(|event| after == 0 || event.at > after)
+                .cloned()
+                .collect(),
+        };
+        (kept, live)
     }
 
     pub fn machine(&self, id: &str) -> Option<cluster::Placed> {
@@ -387,6 +430,7 @@ impl Fake {
                         cluster::Doing::Move => c::machine_called_off::Doing::Move,
                         cluster::Doing::Hibernation => c::machine_called_off::Doing::Hibernation,
                         cluster::Doing::Start => c::machine_called_off::Doing::Start,
+                        cluster::Doing::Run => c::machine_called_off::Doing::Run,
                     }
                     .into(),
                     why,
@@ -509,24 +553,61 @@ impl c::cluster_server::Cluster for Fake {
         if let Some(late) = late {
             tokio::time::sleep(late).await;
         }
-        let machine = request.into_inner().machine;
-        let events =
-            BroadcastStream::new(self.state.sender().subscribe()).filter_map(move |event| {
-                let event = event.ok()?;
-                let about = match &event.what {
-                    Some(c::event::What::MachinePhase(one)) => Some(one.machine.clone()),
-                    Some(c::event::What::MachineCalledOff(one)) => Some(one.machine.clone()),
-                    Some(c::event::What::MachineMoved(one)) => Some(one.machine.clone()),
-                    Some(c::event::What::MachineRemoved(one)) => Some(one.machine.clone()),
-                    Some(c::event::What::MachineCreated(one)) => Some(one.machine.clone()),
-                    Some(c::event::What::Changed(one)) => Some(one.id.clone()),
-                    _ => None,
+        let request = request.into_inner();
+        let machine = request.machine;
+        let (kept, mut live) = self.state.followed(request.after);
+        let state = Arc::clone(&self.state);
+        let (send, sent) = tokio::sync::mpsc::channel(64);
+        tokio::spawn(async move {
+            let mut given = 0usize;
+            let mut kept = kept.into_iter();
+            loop {
+                let event = match kept.next() {
+                    Some(event) => event,
+                    None => match live.recv().await {
+                        Ok(event) => event,
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => return,
+                    },
                 };
-                match (&machine, about) {
-                    (Some(wanted), Some(about)) if *wanted != about => None,
-                    _ => Some(Ok(event)),
+                let at = event.at;
+                if send.send(Ok(event)).await.is_err() {
+                    return;
                 }
-            });
+                let cut = *lock(&state.cut);
+                if let Some((cut_at, many)) = cut
+                    && at == cut_at
+                {
+                    given += 1;
+                    if given == many {
+                        *lock(&state.cut) = None;
+                        let _ = send
+                            .send(Err(Status::unavailable("the connection broke")))
+                            .await;
+                        return;
+                    }
+                }
+            }
+        });
+        let events = tokio_stream::wrappers::ReceiverStream::new(sent).filter_map(move |told| {
+            let event = match told {
+                Ok(event) => event,
+                Err(status) => return Some(Err(status)),
+            };
+            let about = match &event.what {
+                Some(c::event::What::MachinePhase(one)) => Some(one.machine.clone()),
+                Some(c::event::What::MachineCalledOff(one)) => Some(one.machine.clone()),
+                Some(c::event::What::MachineMoved(one)) => Some(one.machine.clone()),
+                Some(c::event::What::MachineRemoved(one)) => Some(one.machine.clone()),
+                Some(c::event::What::MachineCreated(one)) => Some(one.machine.clone()),
+                Some(c::event::What::Changed(one)) => Some(one.id.clone()),
+                _ => None,
+            };
+            match (&machine, about) {
+                (Some(wanted), Some(about)) if *wanted != about => None,
+                _ => Some(Ok(event)),
+            }
+        });
         Ok(Response::new(Box::pin(events)))
     }
 }
@@ -904,6 +985,19 @@ impl i::inside_server::Inside for Fake {
         request: Request<tonic::Streaming<i::TunnelRequest>>,
     ) -> Result<Response<BoxStream<i::Chunk>>, Status> {
         let mut incoming = request.into_inner();
+        let Some(first) = incoming.message().await? else {
+            return Ok(Response::new(self.streamed("Inside.Tunnel")));
+        };
+        self.state.asked("Inside.Tunnel", &first)?;
+        if let Some(i::tunnel_request::Request::Start(start)) = &first.request
+            && start.halves == Some(true)
+            && matches!(&start.to, Some(i::tunnel_start::To::Port(port)) if port.port == ANSWERS_THEN_READS)
+        {
+            return Ok(Response::new(answers_then_reads(
+                Arc::clone(&self.state),
+                incoming,
+            )));
+        }
         while let Some(message) = incoming.message().await? {
             self.state.asked("Inside.Tunnel", &message)?;
         }
@@ -1628,4 +1722,39 @@ impl api::fs::fs_server::Fs for Fake {
     ) -> Result<Response<api::fs::RealpathAnswer>, Status> {
         self.answered("Fs.Realpath", &request)
     }
+}
+
+/// The port of a service the fake's tunnel with halves reaches: it says "hi" and its end at once, then reads what
+/// the caller still sends, recording each piece, until the caller ends it; only then is the tunnel over.
+pub const ANSWERS_THEN_READS: u32 = 9000;
+
+fn answers_then_reads(
+    state: Arc<State>,
+    mut incoming: tonic::Streaming<i::TunnelRequest>,
+) -> BoxStream<i::Chunk> {
+    let (send, receive) = tokio::sync::mpsc::channel(4);
+    tokio::spawn(async move {
+        let said = [
+            i::Chunk {
+                bytes: b"hi".to_vec(),
+                ended: false,
+            },
+            i::Chunk {
+                bytes: Vec::new(),
+                ended: true,
+            },
+        ];
+        for piece in said {
+            let _ = send.send(Ok(piece)).await;
+        }
+        while let Ok(Some(message)) = incoming.message().await {
+            let _ = state.asked("Inside.Tunnel", &message);
+            if let Some(i::tunnel_request::Request::Chunk(piece)) = &message.request
+                && piece.ended
+            {
+                break;
+            }
+        }
+    });
+    Box::pin(tokio_stream::wrappers::ReceiverStream::new(receive))
 }

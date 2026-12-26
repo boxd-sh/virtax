@@ -880,6 +880,7 @@ impl Staged {
                     spare: 1,
                     sockets: Sockets::default(),
                     maker: Some(Arc::new(crate::maker::Images {
+                        room: Arc::new(crate::maker::Plenty),
                         node: "worker-0".into(),
                         pools: virtax_images::open_pools(&pools)?,
                         scratch: directory.join("scratch"),
@@ -1633,7 +1634,18 @@ async fn a_point_captured_while_its_machine_was_hibernated_starts_a_machine_with
             },
         ))
         .await;
-    staged.disk("dsk-carry-new", SMALL).await;
+    // A machine is made from a point only over the point's own disks: here
+    // a copy of its boot disk, as a caller makes it.
+    staged
+        .propose(cluster::change::Change::CopyDisk(cluster::CopyDisk {
+            id: "dsk-carry-new".into(),
+            made: None,
+            disk: "dsk-carry-copy".into(),
+            described: None,
+            live: "lyr-carry-new".into(),
+            source_live: String::new(),
+        }))
+        .await;
     staged
         .propose(cluster::change::Change::CreateMachine(
             cluster::CreateMachine {

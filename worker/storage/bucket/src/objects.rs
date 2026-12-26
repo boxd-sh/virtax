@@ -212,8 +212,10 @@ pub trait Objects: Send + Sync + 'static {
         done(Ok(None));
     }
 
-    /// The first page of the keys under `prefix`, by `by`: asked once, at a
-    /// pool's open, for its layout; never on the way of a read or a write.
+    /// Every key under `prefix`, page after page, by `by`: answered `Late`
+    /// when `by` passes before the last page, never with part of them. Asked
+    /// once, at a pool's open, for its layout; never on the way of a read or
+    /// a write.
     fn list(&self, prefix: &str, by: Instant, done: ListAnswer) {
         let _ = (prefix, by);
         done(Err(Failure::Denied(String::from(

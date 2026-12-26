@@ -361,7 +361,41 @@ unsafe fn mounts_of_its_own() {
     }
 }
 
-pub fn join(plan: &Plan, world: Option<BorrowedFd<'_>>) -> io::Result<Joined> {
+/// A command forked and on its way to its program: its pid is known, and whether its program could be started is
+/// known once [`Starting::started`] returns, which waits for as long as the start takes.
+pub struct Starting {
+    pub pid: i32,
+    pub pidfd: Option<OwnedFd>,
+    report: OwnedFd,
+    failures: OwnedFd,
+}
+
+impl Starting {
+    /// Waits, holding no thread, until the command's program has started (its end of the pipe closes on exec) or
+    /// failed to (it says why, then ends). Dropped before then, it lets go of both pipes and leaves the command to
+    /// init's reaper, whenever it ends.
+    pub async fn started(self) -> io::Result<Joined> {
+        let failures = crate::channel::own(self.failures)?;
+        let mut bytes = [0u8; 4];
+        let mut got = 0;
+        while let Some(rest) = bytes.get_mut(got..).filter(|rest| !rest.is_empty()) {
+            match crate::channel::read(&failures, rest).await? {
+                0 => break,
+                read => got += read,
+            }
+        }
+        match got {
+            0 => Ok(Joined {
+                pid: self.pid,
+                report: self.report,
+            }),
+            4 => Err(io::Error::from_raw_os_error(i32::from_le_bytes(bytes))),
+            _ => Err(io::Error::other("cannot start the command")),
+        }
+    }
+}
+
+pub fn join(plan: &Plan, world: Option<BorrowedFd<'_>>) -> io::Result<Starting> {
     let prepared = prepare(plan, None);
     let (failures, failing) = pipe()?;
     let (report, reporting) = pipe()?;
@@ -399,7 +433,12 @@ pub fn join(plan: &Plan, world: Option<BorrowedFd<'_>>) -> io::Result<Joined> {
                     }
                     become_it(&prepared, failing.as_raw_fd());
                 }
-                libc::close(failing.as_raw_fd());
+                // It waits for the command's whole life, writing only how it
+                // ended: holding nothing else, init's own standard streams
+                // too, so that the command's ends are its own (a closed input
+                // refuses what is written, a closed output is read to its
+                // end) and it is told ended once they are.
+                close_others(&[reporting.as_raw_fd()]);
                 tell(reporting.as_raw_fd(), pid);
                 if pid < 0 {
                     libc::_exit(1);
@@ -417,8 +456,19 @@ pub fn join(plan: &Plan, world: Option<BorrowedFd<'_>>) -> io::Result<Joined> {
             let pid = read_number(&report)?
                 .filter(|pid| *pid > 0)
                 .ok_or_else(|| io::Error::other("cannot start the command"))?;
-            exec_failed(read_number(&failures)?)?;
-            Ok(Joined { pid, report })
+            // SAFETY: pidfd_open takes plain numbers and returns a new descriptor or -1.
+            let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+            let pidfd = RawFd::try_from(pidfd)
+                .ok()
+                .filter(|pidfd| *pidfd >= 0)
+                // SAFETY: a descriptor pidfd_open just made, which nothing else owns.
+                .map(|pidfd| unsafe { OwnedFd::from_raw_fd(pidfd) });
+            Ok(Starting {
+                pid,
+                pidfd,
+                report,
+                failures,
+            })
         }
         _ => Err(io::Error::last_os_error()),
     }
@@ -449,5 +499,126 @@ mod tests {
         ] {
             assert_eq!(Ending::of(ending.status()), ending);
         }
+    }
+
+    /// A plan of `sh -c script` as this test's own user, with `stdio`.
+    fn shell(script: &str, stdio: Stdio) -> Plan {
+        Plan {
+            program: CString::from(c"/bin/sh"),
+            argv: ["sh", "-c", script]
+                .iter()
+                .map(|word| CString::new(*word).unwrap())
+                .collect(),
+            envp: vec![CString::from(c"PATH=/usr/bin:/bin")],
+            cwd: CString::from(c"/"),
+            identity: Identity {
+                // SAFETY: getuid and getgid cannot fail.
+                uid: unsafe { libc::getuid() },
+                // SAFETY: as above.
+                gid: unsafe { libc::getgid() },
+                groups: Vec::new(),
+            },
+            stdio,
+        }
+    }
+
+    /// Our ends of a command's pipes, and the plan that gives it theirs.
+    fn piped(script: &str) -> (Plan, OwnedFd, OwnedFd, OwnedFd) {
+        let (input, typing) = pipe().unwrap();
+        let (reading, output) = pipe().unwrap();
+        let (errors_read, errors) = pipe().unwrap();
+        let plan = shell(
+            script,
+            Stdio::Pipes {
+                input,
+                output,
+                errors,
+            },
+        );
+        (plan, typing, reading, errors_read)
+    }
+
+    /// Joins `plan` as exec does: its ends are let go once it is forked, and
+    /// the command has started.
+    async fn joined(plan: Plan) -> Joined {
+        let starting = join(&plan, None).unwrap();
+        drop(plan);
+        starting.started().await.unwrap()
+    }
+
+    /// Whether `fd` is readable (or at its end) within `within`.
+    fn ready(fd: &OwnedFd, within: std::time::Duration) -> bool {
+        let mut polled = libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let millis = libc::c_int::try_from(within.as_millis()).unwrap();
+        // SAFETY: polling one descriptor this test owns.
+        unsafe { libc::poll(&raw mut polled, 1, millis) == 1 }
+    }
+
+    /// A command that closes its standard input is not written to again: what
+    /// init writes after fails at once (EPIPE), however much it writes.
+    #[tokio::test]
+    async fn a_command_that_closes_its_input_is_no_longer_written_to() {
+        let (plan, typing, _reading, _errors) = piped("exec 0<&-; sleep 5");
+        let _joined = joined(plan).await;
+        // SAFETY: setting O_NONBLOCK on a pipe end this test owns.
+        unsafe { libc::fcntl(typing.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+        let piece = vec![b'x'; 64 << 10];
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let failed = loop {
+            // SAFETY: writing a local buffer to a pipe end this test owns.
+            let wrote =
+                unsafe { libc::write(typing.as_raw_fd(), piece.as_ptr().cast(), piece.len()) };
+            if wrote < 0 {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::EAGAIN) || std::time::Instant::now() > until {
+                    break error;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+        assert_eq!(failed.raw_os_error(), Some(libc::EPIPE), "{failed}");
+    }
+
+    /// A command that closes its output and errors while it runs is read to
+    /// their end then, not once it has exited.
+    #[tokio::test]
+    async fn a_command_that_closes_its_output_is_read_to_its_end_while_it_runs() {
+        let (plan, _typing, reading, errors) = piped("exec 1>&- 2>&-; sleep 5");
+        let _joined = joined(plan).await;
+        for end in [&reading, &errors] {
+            assert!(
+                ready(end, std::time::Duration::from_secs(3)),
+                "no end while it runs"
+            );
+            let mut byte = [0u8; 1];
+            // SAFETY: reading into a local buffer from a pipe end this test owns.
+            let read = unsafe { libc::read(end.as_raw_fd(), byte.as_mut_ptr().cast(), 1) };
+            assert_eq!(read, 0);
+        }
+    }
+
+    /// A command on a terminal that closes it while it runs hangs it up then:
+    /// the master reads its end (EIO).
+    #[tokio::test]
+    async fn a_command_that_closes_its_terminal_hangs_it_up_while_it_runs() {
+        let pty = nix::pty::openpty(None, None).unwrap();
+        let plan = shell("exec 0<&- 1>&- 2>&-; sleep 5", Stdio::Terminal(pty.slave));
+        let _joined = joined(plan).await;
+        assert!(
+            ready(&pty.master, std::time::Duration::from_secs(3)),
+            "no hangup while it runs"
+        );
+        let mut byte = [0u8; 1];
+        // SAFETY: reading into a local buffer from the master this test owns.
+        let read = unsafe { libc::read(pty.master.as_raw_fd(), byte.as_mut_ptr().cast(), 1) };
+        let error = io::Error::last_os_error();
+        assert!(
+            read == 0 || error.raw_os_error() == Some(libc::EIO),
+            "{read} {error}"
+        );
     }
 }

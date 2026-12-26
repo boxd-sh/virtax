@@ -58,6 +58,10 @@ use crate::state::{Boot, Disk, Image, Net, Phase, Shape, State, Stretch, Wanted}
 const VMMS: &str = "/run/virtax/vmm";
 const COMMAND_LINE: &str = "console=ttyS0 root=/dev/vda rw panic=-1";
 const HELD: &str = "/var/lib/virtax/worker/held.json";
+/// Where the worker keeps the table that keeps the host from answering for
+/// its machines' connections, which the host loads as it boots
+/// (virtax-unanswered.service).
+const UNANSWERED: &str = "/var/lib/virtax/worker/unanswered.nft";
 const TAPS: &str = "vx";
 const MIB: u64 = 1 << 20;
 
@@ -747,10 +751,13 @@ fn maker(
         return Ok(None);
     };
     let config = virtax_storage::Config::load(pools)?;
+    let scratch = scratch.unwrap_or_else(|| own.keep.join("worker").join("scratch"));
+    maker::scratch_emptied(&scratch)?;
     Ok(Some(Arc::new(maker::Images {
         node: node.clone(),
         pools: virtax_images::open_pools(&config.pools)?,
-        scratch: scratch.unwrap_or_else(|| own.keep.join("worker").join("scratch")),
+        room: Arc::new(virtax_storage::vhost::FileSystem(scratch.clone())),
+        scratch,
         reach,
     })))
 }
@@ -760,6 +767,7 @@ fn network(
     own: &virtax_cluster::Own,
     addresses: &str,
     answered_from: &[String],
+    public: &[String],
     endpoint: Option<&virtax_cluster::configuration::Endpoint>,
 ) -> anyhow::Result<virtax_network::Network> {
     let underlay: std::net::Ipv4Addr = own.at.as_str().parse().with_context(|| {
@@ -787,6 +795,9 @@ fn network(
         Some(card) => Some(virtax_network::Outside {
             card: card.parse()?,
             source_ports,
+            public: answered_from_worker(public)?,
+            public_ports: public_ports.clone(),
+            kept_for_boot: PathBuf::from(UNANSWERED),
         }),
         None => None,
     };
@@ -826,8 +837,7 @@ fn fabric_endpoint(
     })
 }
 
-/// The IPv4 blocks among `blocks`, the blocks of the ranges whose answers
-/// leave from the worker.
+/// The IPv4 blocks among `blocks`, blocks of the cluster's ranges.
 fn answered_from_worker(
     blocks: &[String],
 ) -> Result<Vec<virtax_network::Block>, virtax_network::Error> {
@@ -924,6 +934,12 @@ async fn run_loaded(
         .answered_from_worker()
         .map(|block| block.as_str().to_owned())
         .collect();
+    let public: Vec<String> = common
+        .ranges
+        .iter()
+        .flat_map(|range| &range.blocks)
+        .map(|block| block.as_str().to_owned())
+        .collect();
     let kek = common.kek.clone();
     let node = Node::Learner(Learner::Worker(Worker {
         name: own.name.clone(),
@@ -978,6 +994,7 @@ async fn run_loaded(
                         &own,
                         addresses.as_str(),
                         &answered_from,
+                        &public,
                         endpoint.as_ref(),
                     )?)),
                 }),

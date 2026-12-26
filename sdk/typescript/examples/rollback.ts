@@ -11,7 +11,8 @@ export async function rollback(client: Client, current: OciMachine, point: OciPo
     if (existing.kind === "block") {
       devices.push(device.block({ ...existing, disk: await client.disk.copy(to.disks[existing.name]!) }));
     } else {
-      devices.push(device.net({ name: existing.name, network: existing.network }));
+      // A net's egress is not taken over from the point: everything, unless it is given again.
+      devices.push(device.net({ name: existing.name, network: existing.network, ...(existing.egress !== undefined ? { egress: existing.egress } : {}) }));
     }
   }
 

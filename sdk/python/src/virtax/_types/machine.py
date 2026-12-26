@@ -325,7 +325,7 @@ class LastCalledOff:
     in text ("7"); the wire's first value, where the wire names it so, as "unspecified".
     """
 
-    doing: Literal["move", "hibernation", "start"] | str
+    doing: Literal["move", "hibernation", "start", "run"] | str
     why: str
     at: datetime
 

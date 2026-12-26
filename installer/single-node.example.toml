@@ -16,8 +16,10 @@
 # Debian 13, or of Fedora's and RHEL's, on x86_64 or aarch64, with KVM
 # (/dev/kvm), a generic kernel of 6.17 or later (some cloud flavours lack what
 # the host module needs), 2 GiB of memory at the least (4 GiB or more is
-# recommended, as machines have what the host's own programs leave), and an ssh
-# user with passwordless sudo (`ssh <host> 'sudo -n true'`).
+# recommended, as machines have what the host's own programs leave), 20 GiB
+# free on its disk besides the pool file below (the worker keeps that much
+# free, and machines' writes wait while it has less), and an ssh user with
+# passwordless sudo (`ssh <host> 'sudo -n true'`).
 #
 # Then, from your own computer:
 #   virtax-install up cluster.toml --dry-run   (checks this file and reaches no host)

@@ -339,7 +339,11 @@ func said(img v1.Image) ([]byte, error) {
 }
 
 //export virtax_images_resolve
-func virtax_images_resolve(image, username, password, reachText, architecture *C.char, stallMillis C.uint64_t, digest, reason **C.char) C.int {
+func virtax_images_resolve(image, username, password, reachText, architecture *C.char, stallMillis C.uint64_t, digest, reason **C.char) (code C.int) {
+	defer caught(func(why string) {
+		*reason = C.CString(why)
+		code = unusable
+	})
 	reference, err := name.ParseReference(C.GoString(image))
 	if err != nil {
 		*reason = C.CString(err.Error())
@@ -369,7 +373,11 @@ func virtax_images_resolve(image, username, password, reachText, architecture *C
 }
 
 //export virtax_images_from_image
-func virtax_images_from_image(image, digest, username, password, reachText, architecture *C.char, stallMillis C.uint64_t, write C.virtax_images_write, context unsafe.Pointer, size *C.uint64_t, saysJSON, reason **C.char) C.int {
+func virtax_images_from_image(image, digest, username, password, reachText, architecture *C.char, stallMillis C.uint64_t, write C.virtax_images_write, context unsafe.Pointer, size *C.uint64_t, saysJSON, reason **C.char) (code C.int) {
+	defer caught(func(why string) {
+		*reason = C.CString(why)
+		code = unusable
+	})
 	into := &sink{write: write, context: context}
 	reference, err := pinned(C.GoString(image), C.GoString(digest))
 	if err != nil {
@@ -410,7 +418,11 @@ func virtax_images_from_image(image, digest, username, password, reachText, arch
 }
 
 //export virtax_images_files
-func virtax_images_files(image, digest, username, password, reachText, architecture *C.char, stallMillis C.uint64_t, write C.virtax_images_write, context unsafe.Pointer, size *C.uint64_t, saysJSON, reason **C.char) C.int {
+func virtax_images_files(image, digest, username, password, reachText, architecture *C.char, stallMillis C.uint64_t, write C.virtax_images_write, context unsafe.Pointer, size *C.uint64_t, saysJSON, reason **C.char) (code C.int) {
+	defer caught(func(why string) {
+		*reason = C.CString(why)
+		code = unusable
+	})
 	into := &sink{write: write, context: context}
 	reference, err := pinned(C.GoString(image), C.GoString(digest))
 	if err != nil {
@@ -451,7 +463,11 @@ func virtax_images_files(image, digest, username, password, reachText, architect
 }
 
 //export virtax_images_empty
-func virtax_images_empty(write C.virtax_images_write, context unsafe.Pointer, size *C.uint64_t, reason **C.char) C.int {
+func virtax_images_empty(write C.virtax_images_write, context unsafe.Pointer, size *C.uint64_t, reason **C.char) (code C.int) {
+	defer caught(func(why string) {
+		*reason = C.CString(why)
+		code = unusable
+	})
 	into := &sink{write: write, context: context}
 	var nothing bytes.Buffer
 	if err := tar.NewWriter(&nothing).Close(); err != nil {
@@ -465,7 +481,11 @@ func virtax_images_empty(write C.virtax_images_write, context unsafe.Pointer, si
 }
 
 //export virtax_images_from_url
-func virtax_images_from_url(url, reachText *C.char, stallMillis C.uint64_t, write C.virtax_images_write, context unsafe.Pointer, size *C.uint64_t, reason **C.char) C.int {
+func virtax_images_from_url(url, reachText *C.char, stallMillis C.uint64_t, write C.virtax_images_write, context unsafe.Pointer, size *C.uint64_t, reason **C.char) (code C.int) {
+	defer caught(func(why string) {
+		*reason = C.CString(why)
+		code = unusable
+	})
 	into := &sink{write: write, context: context}
 	r, err := urlReach(C.GoString(reachText))
 	if err != nil {

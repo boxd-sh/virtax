@@ -20,6 +20,8 @@ const BLK_SIZE: u64 = 1 << 6;
 const FLUSH: u64 = 1 << 9;
 const MQ: u64 = 1 << 12;
 const ID_BYTES: usize = 20;
+/// The bytes of a request's header: its kind, a reserved word, its sector.
+const HEADER: u32 = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Request {
@@ -275,9 +277,25 @@ fn handle(
     let Some((status, data)) = rest.split_last() else {
         return 0;
     };
+    // A request is answered only through a header the device reads, of a
+    // whole kind and sector, and a status byte it writes: any other chain is
+    // left unanswered, and nothing is written into the machine.
+    if header.len() < HEADER
+        || header.is_write_only()
+        || status.len() == 0
+        || !status.is_write_only()
+    {
+        return 0;
+    }
+    let (Some(sector_at), Some(status_at)) = (
+        header.addr().checked_add(8),
+        status.addr().checked_add(u64::from(status.len() - 1)),
+    ) else {
+        return 0;
+    };
     let (Ok(kind), Ok(sector)) = (
         memory.read_obj::<u32>(header.addr()),
-        memory.read_obj::<u64>(header.addr().unchecked_add(8)),
+        memory.read_obj::<u64>(sector_at),
     ) else {
         return 0;
     };
@@ -288,7 +306,7 @@ fn handle(
         Request::Out => transfer(memory, file, sectors, sector, data, Direction::Out).map(|_| 0),
         Request::Flush => file.sync_data().map(|()| 0).map_err(|_| Status::Failed),
         Request::Id => match data.first() {
-            Some(descriptor) => {
+            Some(descriptor) if descriptor.is_write_only() => {
                 let length = (descriptor.len() as usize).min(ID_BYTES);
                 memory
                     .write_slice(&id[..length], descriptor.addr())
@@ -298,7 +316,7 @@ fn handle(
                     })
                     .map_err(|_| Status::Failed)
             }
-            None => Err(Status::Failed),
+            _ => Err(Status::Failed),
         },
         Request::Other => Err(Status::Unsupported),
     };
@@ -306,11 +324,8 @@ fn handle(
         Ok(_) => Status::Done,
         Err(status) => status,
     };
-    let at = status
-        .addr()
-        .unchecked_add(u64::from(status.len().saturating_sub(1)));
-    let _ = memory.write_obj(code as u8, at);
-    written + 1
+    let _ = memory.write_obj(code as u8, status_at);
+    written.saturating_add(1)
 }
 
 #[derive(Clone, Copy)]
@@ -327,6 +342,15 @@ fn transfer(
     data: &[virtio_queue::desc::split::Descriptor],
     direction: Direction,
 ) -> Result<u32, Status> {
+    // Into the machine only through descriptors it writes, out of it only
+    // through those it does not.
+    let writes = matches!(direction, Direction::In);
+    if data
+        .iter()
+        .any(|descriptor| descriptor.is_write_only() != writes)
+    {
+        return Err(Status::Failed);
+    }
     let total: u64 = data
         .iter()
         .map(|descriptor| u64::from(descriptor.len()))
@@ -343,7 +367,10 @@ fn transfer(
         let length = descriptor.len() as usize;
         let mut done = 0;
         while done < length {
-            let address: GuestAddress = descriptor.addr().unchecked_add(done as u64);
+            let address: GuestAddress = descriptor
+                .addr()
+                .checked_add(done as u64)
+                .ok_or(Status::Failed)?;
             let slice = memory
                 .get_slice(address, length - done)
                 .map_err(|_| Status::Failed)?;
@@ -370,3 +397,7 @@ fn transfer(
     }
     u32::try_from(total).map_err(|_| Status::Failed)
 }
+
+#[cfg(test)]
+#[path = "block_tests.rs"]
+mod tests;

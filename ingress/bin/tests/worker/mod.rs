@@ -39,6 +39,25 @@ pub const ALL_HELD: &str = ".all-held";
 /// opened file as if it were the piece after: its offset is not the one asked.
 pub const OTHER_OFFSET: &str = ".other-offset";
 
+/// A file in the fake init's root that makes a listing break after its
+/// first names, as one does when the machine's worker stops answering.
+pub const CUT_LISTING: &str = ".cut-listing";
+
+/// A file in the fake init's root that makes a listing give, after its
+/// names, one entry larger than any a directory can have.
+pub const HUGE_ENTRY: &str = ".huge-entry";
+
+/// A file in the fake init's root that makes it a build from before
+/// `Browse` (UNIMPLEMENTED), whose directories are listed whole with List.
+pub const BEFORE_BROWSE: &str = ".before-browse";
+
+/// How many names a listing gives before it breaks, under CUT_LISTING.
+pub const LISTED_BEFORE_THE_CUT: usize = 150;
+
+/// A file in the fake init's root that makes it answer a read with a byte
+/// more than was asked, as an init that is not one might.
+pub const MORE_THAN_ASKED: &str = ".more-than-asked";
+
 pub async fn start(address: IpAddr, root: PathBuf) -> SocketAddr {
     let before_open = root.join(BEFORE_OPEN);
     let init = Backend::fake(root).init(&MachineId::from("m1"));
@@ -215,6 +234,7 @@ fn pipe<M: Send + 'static>(
                 Ok(read) => {
                     let chunk = wire::Chunk {
                         bytes: buffer[..read].to_vec(),
+                        ended: false,
                     };
                     if answer.send(Ok(chunk)).await.is_err() {
                         return;
@@ -304,6 +324,8 @@ impl wire::init_server::Init for FakeInit {
                         }),
                     }),
                     Written::Taken => wire::written::Written::Taken(wire::Taken {}),
+                    Written::Joined(read) => wire::written::Written::Joined(wire::Joined { read }),
+                    Written::Missed(gone) => wire::written::Written::Missed(gone),
                     Written::Unavailable => {
                         return Err(Status::unavailable(
                             virtax_ingress::gateway::inside::WORKER_DOES_NOT_ANSWER,
@@ -422,6 +444,7 @@ fn file_status(failed: FileFailed) -> Status {
         | FileFailed::NoSuchUser(_) => Status::invalid_argument(reason),
         FileFailed::NoSpace(_) | FileFailed::TooManyOpen => Status::resource_exhausted(reason),
         FileFailed::IoError(_) | FileFailed::Unreachable(_) => Status::unavailable(reason),
+        FileFailed::Unsupported => Status::unimplemented(reason),
     }
 }
 
@@ -518,11 +541,18 @@ impl wire_files::files_server::Files for FakeFiles {
         request: Request<wire_files::ReadRequest>,
     ) -> Result<Response<Answers<wire_files::Read>>, Status> {
         let request = request.into_inner();
-        let contents = self
+        let more = self.1.with_file_name(MORE_THAN_ASKED).exists();
+        let mut contents = self
             .0
             .read(request.path, request.offset, request.length)
             .await
             .map_err(file_status)?;
+        if more {
+            let mut bytes = contents.bytes.to_vec();
+            let past = usize::try_from(request.length.unwrap_or(0)).unwrap() + 1;
+            bytes.resize(past.max(bytes.len() + 1), b'+');
+            contents.bytes = bytes.into();
+        }
         let sent = contents.bytes.len() as u64;
         let mut said = vec![Ok(wire_files::Read {
             read: Some(wire_files::read::Read::Entry(entry(contents.entry))),
@@ -584,13 +614,104 @@ impl wire_files::files_server::Files for FakeFiles {
         &self,
         request: Request<wire_files::ListRequest>,
     ) -> Result<Response<Answers<wire_files::Entry>>, Status> {
-        let entries = self
+        let mut listed = self
             .0
-            .list(request.into_inner().path)
+            .listing(request.into_inner().path)
             .await
             .map_err(file_status)?;
-        let entries: Vec<_> = entries.into_iter().map(|found| Ok(entry(found))).collect();
+        let mut entries = Vec::new();
+        loop {
+            let page = listed.page(100).await.map_err(file_status)?;
+            if page.is_empty() {
+                break;
+            }
+            entries.extend(page.into_iter().map(|found| Ok(entry(found))));
+        }
+        if self.1.with_file_name(HUGE_ENTRY).exists() {
+            entries.push(Ok(wire_files::Entry {
+                name: vec![b'n'; 64 << 10],
+                ..wire_files::Entry::default()
+            }));
+        }
+        if self.1.with_file_name(CUT_LISTING).exists() {
+            entries.truncate(LISTED_BEFORE_THE_CUT);
+            entries.push(Err(Status::unavailable(
+                "the machine's vmm cannot be reached",
+            )));
+        }
         Ok(Response::new(Box::pin(tokio_stream::iter(entries))))
+    }
+
+    async fn browse(
+        &self,
+        request: Request<Streaming<wire_files::BrowseRequest>>,
+    ) -> Result<Response<Answers<wire_files::Browsed>>, Status> {
+        if self.1.exists() || self.1.with_file_name(BEFORE_BROWSE).exists() {
+            return Err(Status::unimplemented("unknown method Browse"));
+        }
+        let mut asked = request.into_inner();
+        let Some(wire_files::BrowseRequest {
+            request: Some(wire_files::browse_request::Request::Start(start)),
+        }) = asked.message().await?
+        else {
+            return Err(Status::invalid_argument("a browse begins with its path"));
+        };
+        let itself = self.0.stat(start.path.clone()).await.map_err(file_status)?;
+        let mut listed = self.0.listing(start.path).await.map_err(file_status)?;
+        let (answers, answered) = mpsc::channel(4);
+        let _ = answers
+            .send(Ok(wire_files::Browsed {
+                browsed: Some(wire_files::browsed::Browsed::Directory(entry(itself))),
+            }))
+            .await;
+        let cut = self.1.with_file_name(CUT_LISTING).exists();
+        let huge = self.1.with_file_name(HUGE_ENTRY).exists();
+        let more = self.1.with_file_name(MORE_THAN_ASKED).exists();
+        tokio::spawn(async move {
+            let mut given = 0usize;
+            while let Ok(Some(wire_files::BrowseRequest {
+                request: Some(wire_files::browse_request::Request::Page(page)),
+            })) = asked.message().await
+            {
+                let most = usize::try_from(page.most).unwrap_or(usize::MAX);
+                let answer = match listed.page(most).await {
+                    _ if cut && given >= LISTED_BEFORE_THE_CUT => {
+                        Err(Status::unavailable("the machine's vmm cannot be reached"))
+                    }
+                    Ok(found) => {
+                        let mut entries: Vec<_> = found.into_iter().map(entry).collect();
+                        if cut {
+                            entries.truncate(LISTED_BEFORE_THE_CUT - given);
+                        }
+                        if huge && given == 0 {
+                            entries.insert(
+                                0,
+                                wire_files::Entry {
+                                    name: vec![b'n'; 64 << 10],
+                                    ..wire_files::Entry::default()
+                                },
+                            );
+                            entries.truncate(most);
+                        }
+                        if more && let Some(last) = entries.last().cloned() {
+                            entries.push(last);
+                        }
+                        given += entries.len();
+                        Ok(wire_files::Browsed {
+                            browsed: Some(wire_files::browsed::Browsed::Page(wire_files::Page {
+                                entries,
+                            })),
+                        })
+                    }
+                    Err(failed) => Err(file_status(failed)),
+                };
+                let failed = answer.is_err();
+                if answers.send(answer).await.is_err() || failed {
+                    return;
+                }
+            }
+        });
+        Ok(Response::new(Box::pin(ReceiverStream::new(answered))))
     }
 
     async fn mkdir(
@@ -602,6 +723,35 @@ impl wire_files::files_server::Files for FakeFiles {
             .mkdir(request.path, request.mode)
             .await
             .map(|made| Response::new(entry(made)))
+            .map_err(file_status)
+    }
+
+    async fn set(
+        &self,
+        request: Request<wire_files::SetRequest>,
+    ) -> Result<Response<wire_files::Entry>, Status> {
+        let request = request.into_inner();
+        let time = |at: Option<prost_types::Timestamp>| {
+            at.map(|at| {
+                UNIX_EPOCH
+                    + std::time::Duration::new(
+                        u64::try_from(at.seconds).unwrap_or(0),
+                        u32::try_from(at.nanos).unwrap_or(0),
+                    )
+            })
+        };
+        let settings = virtax_ingress::gateway::inside::Settings {
+            mode: request.mode,
+            size: request.size,
+            accessed: time(request.accessed),
+            modified: time(request.modified),
+            uid: request.uid,
+            gid: request.gid,
+        };
+        self.0
+            .set(request.path, settings)
+            .await
+            .map(|set| Response::new(entry(set)))
             .map_err(file_status)
     }
 

@@ -14,6 +14,12 @@ var reader: ?*kernel.File = null;
 var path: abi.Path = std.mem.zeroes(abi.Path);
 var slots: u64 = 0;
 var states: ?[*]u64 = null;
+/// The reads of the file and its slots' states on their way with the
+/// module's lock not held (readAway, a bring, virtax_away_read): `close` lets go of the files
+/// and the states only once none is left. A reader counts itself before it
+/// looks at them, and `close` clears them before it looks at the count, both
+/// in one order every processor sees, so that one of them sees the other.
+var reading: u64 = 0;
 var used: u64 = 0;
 var flushing: u64 = 0;
 /// A slot of a batch not yet written back: the store and index its page
@@ -66,6 +72,37 @@ var run: [run_pages]*kernel.Page = undefined;
 const bound = 2048;
 const batch = bound / 2;
 
+/// A page put away is an entry of its store (kernel.store.entry): its slot
+/// plus one in the low bits, and above them the writing it was put away in,
+/// one more for each page put away, so that an entry seen before a read and
+/// seen again after it says whether what was read is that very writing.
+const slot_bits = 32;
+const slot_mask: u64 = (@as(u64, 1) << slot_bits) - 1;
+/// The writing takes every bit an entry has left: an xarray value holds 63.
+const writing_mask: u64 = (@as(u64, 1) << (63 - slot_bits)) - 1;
+/// The most slots a file has: a slot plus one must fit its bits (16 TiB of
+/// pages); a larger file has its first so many used.
+const most_slots: u64 = slot_mask;
+
+/// The slot plus one an entry is put away in.
+pub fn slotOf(entry: u64) u64 {
+    return entry & slot_mask;
+}
+
+fn beginReading() void {
+    _ = @atomicRmw(u64, &reading, .Add, 1, .seq_cst);
+}
+
+fn endReading() void {
+    _ = @atomicRmw(u64, &reading, .Sub, 1, .seq_cst);
+}
+
+/// The file to read written-back slots from: its O_DIRECT opening when it
+/// has one. Read only between beginReading and endReading.
+fn readingFrom() ?*kernel.File {
+    return @atomicLoad(?*kernel.File, &reader, .seq_cst) orelse @atomicLoad(?*kernel.File, &file, .seq_cst);
+}
+
 fn keeping() u64 {
     return @atomicLoad(u64, &keep, .acquire);
 }
@@ -112,24 +149,35 @@ fn shiftOf(slot: u64) u6 {
     return @intCast((slot % per_word) * 2);
 }
 
-/// Reads the pages of `store` at `indices`, put away in `from_slots` (as the
-/// store says them: slot + 1), each run of consecutive slots in one read
-/// into `into`, where every slot of the run is written back; `done[i]` says
-/// which pages were read so. A slot not yet written back is left for the
-/// caller (its page may be kept, or in the page cache), as is a page whose
-/// slot changed while it was read (brought back through another region) and
-/// a run of one.
-pub fn readAway(store: *kernel.Store, indices: []const u64, from_slots: []const u64, into: []*kernel.Page, done: []bool) void {
-    const from = reader orelse file orelse return;
+/// Reads the pages of `store` at `indices`, put away as `from_entries` say
+/// (the store's entries for them, kernel.store.entry), each run of
+/// consecutive slots in one read into `into`, where every slot of the run is
+/// written back; `done[i]` says which pages were read so. A slot not yet
+/// written back is left for the caller (its page may be kept, or in the page
+/// cache), as is a run of one, and a page whose entry is not the same
+/// writing after the read: brought back meanwhile, or put away again, maybe
+/// in the same slot, whose bytes the read may then not have.
+pub fn readAway(store: *kernel.Store, indices: []const u64, from_entries: []const u64, into: []*kernel.Page, done: []bool) void {
+    beginReading();
+    defer endReading();
+    const from = readingFrom() orelse return;
     var at: usize = 0;
     while (at < indices.len) {
+        const first = slotOf(from_entries[at]);
         var length: usize = 1;
-        while (at + length < indices.len and length < run_pages and from_slots[at + length] == from_slots[at] + length) length += 1;
-        if (length >= 2 and writtenBack(from_slots[at] - 1, length) and kernel.file.readRun(from, from_slots[at] - 1, into[at..].ptr, @intCast(length)) == 0) {
-            for (at..at + length) |k| done[k] = kernel.store.slot(store, indices[k]) == from_slots[k];
+        while (at + length < indices.len and length < run_pages and slotOf(from_entries[at + length]) == first + length) length += 1;
+        if (length >= 2 and writtenBack(first - 1, length) and slowed() and kernel.file.readRun(from, first - 1, into[at..].ptr, @intCast(length)) == 0) {
+            kernel.away.holdJudged();
+            for (at..at + length) |k| done[k] = kernel.store.entry(store, indices[k]) == from_entries[k];
         }
         at += length;
     }
+}
+
+/// The module's tests' hold of an unlocked read (hold_reads); true.
+fn slowed() bool {
+    kernel.away.holdRead();
+    return true;
 }
 
 fn writtenBack(first: u64, count: usize) bool {
@@ -139,13 +187,20 @@ fn writtenBack(first: u64, count: usize) bool {
     return true;
 }
 
+/// The state of `slot`, free past the file's slots. A read that loaded its
+/// entry before `order` put another file in place may ask with the old
+/// file's slot, past the end of the new, smaller map: `order` stores the
+/// new count before the new map, and this loads the map before the count,
+/// so a read that finds the new map bounds by the new count.
 fn stateOf(slot: u64) State {
-    const map = states orelse return .free;
+    const map = @atomicLoad(?[*]u64, &states, .seq_cst) orelse return .free;
+    if (slot >= @atomicLoad(u64, &slots, .seq_cst)) return .free;
     return @fromBackingInt(@intCast(@as(u2, @truncate(@atomicLoad(u64, &map[slot / per_word], .acquire) >> shiftOf(slot)))));
 }
 
 fn change(slot: u64, from: State, to: State) bool {
-    const map = states orelse return false;
+    const map = @atomicLoad(?[*]u64, &states, .seq_cst) orelse return false;
+    if (slot >= @atomicLoad(u64, &slots, .seq_cst)) return false;
     const shift = shiftOf(slot);
     const field = @as(u64, 3) << shift;
     var word = @atomicLoad(u64, &map[slot / per_word], .acquire);
@@ -160,6 +215,11 @@ fn takeSlot() ?u64 {
     const words = (slots + per_word - 1) / per_word;
     const map = states orelse return null;
     if (words == 0) return null;
+    const steered: u64 = kernel.away.steered();
+    if (steered != 0 and steered - 1 < slots and change(steered - 1, .free, .unflushed)) {
+        _ = @atomicRmw(u64, &flushing, .Add, 1, .acq_rel);
+        return steered - 1;
+    }
     var visited: u64 = 0;
     var word = @atomicLoad(u64, &hint, .monotonic) % words;
     while (visited < words) : (visited += 1) {
@@ -219,8 +279,13 @@ fn lessSlot(_: void, a: u64, b: u64) bool {
 }
 
 fn launch() void {
-    const target = file orelse return;
     kernel.lock.hold();
+    // Under the lock: `order` changes the file only under it, and only once
+    // no batch is on its way, as this one is from here (drain_active).
+    const target = file orelse {
+        kernel.lock.release();
+        return;
+    };
     const count = pending_len;
     @memcpy(draining[0..count], pending[0..count]);
     for (draining[0..count], sorted[0..count]) |entry, *slot| slot.* = entry.slot;
@@ -346,23 +411,32 @@ export fn virtax_away_listed() callconv(.c) bool {
 
 export fn virtax_away_read(slot: u64, into: *kernel.Page) callconv(.c) c_int {
     if (kernel.away.keptCopy(slot, into)) return 0;
+    beginReading();
+    defer endReading();
     const cached = switch (stateOf(slot)) {
         .unflushed, .abandoned => true,
         .free, .used => false,
     };
-    const from = (if (cached) file else reader orelse file) orelse return -E.IO;
+    const from = (if (cached) @atomicLoad(?*kernel.File, &file, .seq_cst) else readingFrom()) orelse return -E.IO;
+    kernel.away.holdRead();
     return kernel.file.readAt(from, slot, into);
 }
 
-fn bringOne(layer: *Layer, index: u64, slot: u64) Layer.Error!?*kernel.Page {
+/// Brings back one page put away as `entry` says. Null when the entry is
+/// no longer that writing (brought back or put away again meanwhile), for
+/// the caller to look again.
+fn bringOne(layer: *Layer, index: u64, entry: u64) Layer.Error!?*kernel.Page {
+    const slot = slotOf(entry) - 1;
     const page = kernel.page.new() orelse return error.OutOfMemory;
     if (virtax_away_read(slot, page) != 0) {
         kernel.page.put(page);
+        if (kernel.store.entry(layer.store, index) != entry) return null;
         return error.Unreadable;
     }
+    kernel.away.holdJudged();
     var brought = false;
     beginBringing();
-    const found = kernel.store.bring(layer.store, index, slot, page, &brought);
+    const found = kernel.store.bring(layer.store, index, entry, page, &brought);
     if (brought) virtax_away_free_slot(slot);
     endBringing();
     if (found != page) kernel.page.put(page);
@@ -383,21 +457,49 @@ fn slotFor(slot: u64, index: u64, at: u64) ?u64 {
     return slot - (index - at);
 }
 
-fn inRun(layer: *Layer, index: u64, slot: u64, at: u64) bool {
-    const wanted = slotFor(slot, index, at) orelse return false;
-    if (wanted >= slots) return false;
-    return kernel.store.slot(layer.store, at) == wanted + 1 and stateOf(wanted) == .used;
+/// The entry page `at` has if it was put away in the same run as page
+/// `index`, put away as `entry`: one run is put away under the module's
+/// lock, page after page, each the next slot and the next writing.
+fn entryFor(entry: u64, index: u64, at: u64) ?u64 {
+    const wanted = slotFor(slotOf(entry) - 1, index, at) orelse return null;
+    if (wanted >= @atomicLoad(u64, &slots, .seq_cst)) return null;
+    const writing = ((entry >> slot_bits) +% at -% index) & writing_mask;
+    return (writing << slot_bits) | (wanted + 1);
 }
 
-pub fn bring(layer: *Layer, index: u64, slot: u64) Layer.Error!?*kernel.Page {
-    if (stateOf(slot) != .used) return bringOne(layer, index, slot);
+fn inRun(layer: *Layer, index: u64, entry: u64, at: u64) bool {
+    const wanted = entryFor(entry, index, at) orelse return false;
+    return kernel.store.entry(layer.store, at) == wanted and stateOf(slotOf(wanted) - 1) == .used;
+}
+
+/// Brings back page `index`, put away as `entry` says (kernel.store.entry),
+/// with the neighbours put away in the same run as it where they are written
+/// back and there is room. Null when the entry is no longer that writing,
+/// for the caller to look again (Layer.storePage).
+pub fn bring(layer: *Layer, index: u64, entry: u64) Layer.Error!?*kernel.Page {
+    return bringUpTo(layer, index, entry, @min(run_pages, 1 + headroom()), 0, std.math.maxInt(u64));
+}
+
+/// As `bring`, whatever room keep leaves, with only the neighbours from
+/// `index` up to `index + span - 1`: for a merge, which holds every page it
+/// brings back whatever keep is, and wants no page it would not take.
+pub fn bringRun(layer: *Layer, index: u64, entry: u64, span: u64) Layer.Error!?*kernel.Page {
+    return bringUpTo(layer, index, entry, run_pages, index, index + span - 1);
+}
+
+fn bringUpTo(layer: *Layer, index: u64, entry: u64, most: u64, low: u64, high: u64) Layer.Error!?*kernel.Page {
+    // The slots' states are looked at, and slots freed, all with no lock
+    // held: the whole bring is a read `close` waits for.
+    beginReading();
+    defer endReading();
+    const slot = slotOf(entry) - 1;
+    if (stateOf(slot) != .used) return bringOne(layer, index, entry);
     const group = index & ~@as(u64, run_pages - 1);
-    const most = @min(run_pages, 1 + headroom());
     var first = index;
     var last = index;
-    while (last + 1 < group + run_pages and last - first + 1 < most and inRun(layer, index, slot, last + 1)) last += 1;
-    while (first > group and last - first + 1 < most and inRun(layer, index, slot, first - 1)) first -= 1;
-    if (first == last) return bringOne(layer, index, slot);
+    while (last + 1 < group + run_pages and last + 1 <= high and last - first + 1 < most and inRun(layer, index, entry, last + 1)) last += 1;
+    while (first > group and first > low and last - first + 1 < most and inRun(layer, index, entry, first - 1)) first -= 1;
+    if (first == last) return bringOne(layer, index, entry);
     const count: u32 = @intCast(last - first + 1);
     var pages: [run_pages]*kernel.Page = undefined;
     var made: u32 = 0;
@@ -406,23 +508,22 @@ pub fn bring(layer: *Layer, index: u64, slot: u64) Layer.Error!?*kernel.Page {
     }
     if (made < count) {
         for (pages[0..made]) |page| kernel.page.put(page);
-        return bringOne(layer, index, slot);
+        return bringOne(layer, index, entry);
     }
-    const from = reader orelse file orelse {
+    kernel.away.holdRead();
+    const read = if (readingFrom()) |from| kernel.file.readRun(from, slotFor(slot, index, first).?, &pages, count) == 0 else false;
+    if (!read) {
         for (pages[0..count]) |page| kernel.page.put(page);
-        return error.Unreadable;
-    };
-    if (kernel.file.readRun(from, slotFor(slot, index, first).?, &pages, count) != 0) {
-        for (pages[0..count]) |page| kernel.page.put(page);
-        return error.Unreadable;
+        return bringOne(layer, index, entry);
     }
+    kernel.away.holdJudged();
     var result: ?*kernel.Page = null;
     for (pages[0..count], 0..) |page, offset| {
         const at = first + offset;
         const at_slot = slotFor(slot, index, at).?;
         var brought = false;
         beginBringing();
-        const found = kernel.store.bring(layer.store, at, at_slot, page, &brought);
+        const found = kernel.store.bring(layer.store, at, entryFor(entry, index, at).?, page, &brought);
         if (brought) virtax_away_free_slot(at_slot);
         endBringing();
         if (at == index) result = found;
@@ -591,7 +692,7 @@ fn evictOne(patient: bool, want: u64) Evicted {
             break :blk advance() orelse return .none;
         };
         var index = hand;
-        if (@atomicLoad(bool, &layer.filling, .acquire) or !kernel.store.nextPage(layer.store, &index)) {
+        if (@atomicLoad(bool, &layer.filling, .acquire) or @atomicLoad(u32, &layer.merging, .acquire) != 0 or !kernel.store.nextPage(layer.store, &index)) {
             if (advance() == null) {
                 wrapped += 1;
                 if (wrapped > 2) return .none;
@@ -652,8 +753,17 @@ fn sharing(layer: *Layer, into: *[most_sharing]*Region) u32 {
     return count;
 }
 
+/// Unmaps pages of one group of a layer in every region over it, holding the
+/// group's bucket in each, as `evict` does: a fault that copies one of them
+/// up looks whether it is mapped anywhere only under that bucket, so it sees
+/// it unmapped only once every processor has let go of it. A layer under more
+/// regions than can be held is never put away, so its pages are not unmapped.
 fn unmap(layer: *Layer, index: u64, pages: u64) void {
-    const count = @min(sharing(layer, &shared_by), most_sharing);
+    const count = sharing(layer, &shared_by);
+    if (count > most_sharing) return;
+    const bucket = Region.bucketOf(index);
+    for (shared_by[0..count]) |region| kernel.lock.holdBucket(region.table, bucket);
+    defer for (shared_by[0..count]) |region| kernel.lock.releaseBucket(region.table, bucket);
     for (shared_by[0..count]) |region| region.zap(index, pages);
 }
 
@@ -733,7 +843,7 @@ pub fn order(argument: *abi.PutAway) c_int {
         if (!empty) {
             var size: u64 = 0;
             const opened = kernel.file.openAway(@ptrCast(&argument.into), &size) orelse return -E.NOENT;
-            const count = size / page_size;
+            const count = @min(size / page_size, most_slots);
             const map = kernel.heap.words(stateWords(count)) orelse {
                 kernel.file.close(opened);
                 return -E.NOMEM;
@@ -742,13 +852,24 @@ pub fn order(argument: *abi.PutAway) c_int {
             while (beyond < stateWords(count) * per_word) : (beyond += 1) {
                 map[beyond / per_word] |= @as(u64, @backingInt(State.used)) << shiftOf(beyond);
             }
+            // No machine is held to a keep while close waits for the reads on
+            // their way, under the module's lock: no fault then waits on that
+            // lock to make room (makeRoom takes it only over keep). The keep
+            // asked is stored below.
+            @atomicStore(u64, &keep, no_limit, .release);
             close();
-            file = opened;
-            reader = kernel.file.openDirect(@ptrCast(&argument.into));
-            states = map;
-            slots = count;
+            // The count before the map: see stateOf.
+            @atomicStore(u64, &slots, count, .seq_cst);
+            @atomicStore(?*kernel.File, &file, opened, .seq_cst);
+            @atomicStore(?*kernel.File, &reader, kernel.file.openDirect(@ptrCast(&argument.into)), .seq_cst);
+            @atomicStore(?[*]u64, &states, map, .seq_cst);
             @memcpy(&path, &argument.into);
         } else {
+            // No machine is held to a keep while close waits for the reads on
+            // their way, under the module's lock: no fault then waits on that
+            // lock to make room (makeRoom takes it only over keep). The keep
+            // asked is stored below.
+            @atomicStore(u64, &keep, no_limit, .release);
             close();
         }
     }
@@ -797,17 +918,23 @@ pub fn close() void {
     if (cursor) |layer| layer.put();
     cursor = null;
     hand = 0;
-    if (reader) |opened| kernel.file.close(opened);
-    reader = null;
-    if (file) |opened| kernel.file.close(opened);
-    file = null;
-    if (states) |map| kernel.heap.free(map);
-    states = null;
+    // Cleared first, then let go of once no read that may have seen them is
+    // on its way: a read begun after finds them gone.
+    const was_reader = reader;
+    const was_file = file;
+    const was_states = states;
+    @atomicStore(?*kernel.File, &reader, null, .seq_cst);
+    @atomicStore(?*kernel.File, &file, null, .seq_cst);
+    @atomicStore(?[*]u64, &states, null, .seq_cst);
+    while (@atomicLoad(u64, &reading, .seq_cst) != 0) kernel.away.rest();
+    if (was_reader) |opened| kernel.file.close(opened);
+    if (was_file) |opened| kernel.file.close(opened);
+    if (was_states) |map| kernel.heap.free(map);
     for (pending[0..pending_len]) |entry| release(entry);
     for (draining[0..draining_len]) |entry| release(entry);
     pending_len = 0;
     draining_len = 0;
-    slots = 0;
+    @atomicStore(u64, &slots, 0, .seq_cst);
     @atomicStore(u64, &used, 0, .release);
     @atomicStore(u64, &flushing, 0, .release);
     @memset(&path, 0);

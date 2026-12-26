@@ -1018,3 +1018,85 @@ fn a_driver_s_start_over_a_running_device_leaves_no_thread_on_its_ring() {
     std::thread::sleep(std::time::Duration::from_millis(20));
     assert_eq!(used(), CHAINS, "each request is served once");
 }
+
+/// A device whose link broke while it ran, and that its driver then reset,
+/// is not lost: a pause leaves it resumable while it stays reset, and its
+/// driver starts it again afresh.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_device_its_driver_reset_after_its_link_broke_is_resumable_and_starts_again() {
+    let activated = Arc::new(AtomicUsize::new(0));
+    let mut device = transport(&activated);
+    started(&mut device, 0x1000);
+    Function::lose(&mut device);
+    assert!(device.lost(), "its link broke while it ran");
+    device.write_common(0x14, 0);
+    assert!(!device.lost(), "reset by its driver, nothing of it is owed");
+    device.quiesce().expect("paused");
+    device.thaw();
+    device.repair();
+    assert!(!device.lost(), "and a resume finds nothing lost");
+    started(&mut device, 0x1000);
+    assert!(device.running() && !device.lost());
+    assert_eq!(
+        activated.load(Ordering::SeqCst),
+        2,
+        "its driver started it again"
+    );
+}
+
+/// A driver that writes a queue's addresses eight bytes at once sets each
+/// whole, as one that writes them four bytes at a time does.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_queue_address_written_eight_bytes_at_once_is_set_whole() {
+    let activated = Arc::new(AtomicUsize::new(0));
+    let mut device = transport(&activated);
+    device.write_common(0x14, u64::from(ACKNOWLEDGE | DRIVER));
+    device.write_common(0x16, 0);
+    for (offset, address) in [
+        (0x20, 0x1_2345_6000u64),
+        (0x28, 0x2_0000_1000),
+        (0x30, 0x3_0000_2000),
+    ] {
+        Function::bar_write(&mut device, offset, &address.to_le_bytes());
+        let mut read = [0u8; 8];
+        Function::bar_read(&mut device, offset, &mut read);
+        assert_eq!(u64::from_le_bytes(read), address, "at {offset:#x}");
+    }
+}
+
+/// A block whose driver's start found its storage server out of reach waits
+/// for it, without holding a resume up, and is started as its driver asked
+/// once the server is back: its driver resets no device on its own.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_block_its_driver_could_not_start_for_want_of_its_link_starts_once_the_link_is_back() {
+    let activated = Arc::new(AtomicUsize::new(0));
+    let failing = Arc::new(AtomicBool::new(true));
+    let mut device = transport_of(
+        Label {
+            kind: saved::Kind::Block,
+            name: String::from("data"),
+        },
+        &activated,
+        &failing,
+        memory(),
+    );
+    started(&mut device, 0x1000);
+    assert!(!device.running(), "its start was refused");
+    assert!(
+        Function::unjoined(&device) && !device.lost(),
+        "it waits, holding no resume up"
+    );
+    device.repair();
+    assert!(
+        !device.running() && Function::unjoined(&device),
+        "still out of reach, it waits on"
+    );
+    failing.store(false, Ordering::SeqCst);
+    device.repair();
+    assert!(device.running(), "the link back, it runs");
+    assert!(!Function::unjoined(&device) && !device.lost());
+    assert_eq!(activated.load(Ordering::SeqCst), 3);
+}

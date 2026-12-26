@@ -288,21 +288,31 @@ impl Objects for Remote {
     fn list(&self, prefix: &str, by: Instant, done: crate::objects::ListAnswer) {
         let (client, prefix) = (self.fetcher.client().clone(), prefix.to_owned());
         self.handle.spawn(async move {
-            let listed = match tokio::time::timeout_at(
-                tokio::time::Instant::from_std(by),
-                client.list(&prefix, None),
-            )
-            .await
-            {
-                Err(_) => Err(Failure::Late),
-                Ok(Err(error)) if error.retryable() => Err(Failure::Gone(error.to_string())),
-                Ok(Err(error)) => Err(Failure::Denied(error.to_string())),
-                Ok(Ok(page)) => Ok(page
-                    .objects
-                    .into_iter()
-                    .map(|listed| listed.key.as_str().to_owned())
-                    .collect()),
+            // Every page, up to the last: a list cut short at `by` is
+            // answered late, never as all there is.
+            let every = async {
+                let mut keys = Vec::new();
+                let mut after: Option<String> = None;
+                loop {
+                    let page = client.list(&prefix, after.as_deref()).await?;
+                    keys.extend(
+                        page.objects
+                            .into_iter()
+                            .map(|listed| listed.key.as_str().to_owned()),
+                    );
+                    match page.next {
+                        Some(next) => after = Some(next),
+                        None => return Ok::<_, Error>(keys),
+                    }
+                }
             };
+            let listed =
+                match tokio::time::timeout_at(tokio::time::Instant::from_std(by), every).await {
+                    Err(_) => Err(Failure::Late),
+                    Ok(Err(error)) if error.retryable() => Err(Failure::Gone(error.to_string())),
+                    Ok(Err(error)) => Err(Failure::Denied(error.to_string())),
+                    Ok(Ok(keys)) => Ok(keys),
+                };
             done(listed);
         });
     }

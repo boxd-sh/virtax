@@ -244,6 +244,8 @@ words! {
         Hibernation => "hibernation",
         /// Starting.
         Start => "start",
+        /// Running: its vmm ended by a fault.
+        Run => "run",
     }
 }
 
@@ -253,6 +255,7 @@ impl Doing {
             cluster::Doing::Move => Self::Move,
             cluster::Doing::Hibernation => Self::Hibernation,
             cluster::Doing::Start => Self::Start,
+            cluster::Doing::Run => Self::Run,
         }
     }
 }
@@ -617,10 +620,18 @@ pub struct Net {
     pub network: NetworkId,
     /// Its address; one is picked when a net is asked for without.
     pub address: Option<String>,
-    /// What the machine may send to the outside through it.
+    /// What the machine may send to the outside through it: everything,
+    /// unless said; for a machine made from a point, what the net of its name
+    /// let out at the point, unless said.
     pub egress: Egress,
     /// The names it is found by on its network.
     pub names: Vec<String>,
+    /// Whether its egress was said: by `egress`, or by the cluster of a net it
+    /// tells of. A net whose egress is everything and was not said is sent
+    /// with none, which the cluster takes as everything, or, for a machine
+    /// made from a point, as the net of its name at the point; any other is
+    /// sent as it is, however it was set, so none is ever more than asked.
+    egress_said: bool,
 }
 
 impl Net {
@@ -632,6 +643,7 @@ impl Net {
             network: network.into(),
             address: None,
             egress: Egress::Everything,
+            egress_said: false,
             names: Vec::new(),
         }
     }
@@ -647,6 +659,7 @@ impl Net {
     #[must_use]
     pub fn egress(mut self, egress: Egress) -> Self {
         self.egress = egress;
+        self.egress_said = true;
         self
     }
 
@@ -692,6 +705,7 @@ impl Device {
                 network: net.network.into(),
                 address: net.address,
                 egress: Egress::from_wire(net.egress)?,
+                egress_said: true,
                 names: net.names,
             }),
         }))
@@ -709,7 +723,8 @@ impl Device {
                     name: net.name,
                     network: net.network.into(),
                     address: net.address,
-                    egress: Some(net.egress.wire()),
+                    egress: (net.egress_said || net.egress != Egress::Everything)
+                        .then(|| net.egress.wire()),
                     names: net.names,
                     scope: None,
                 }),

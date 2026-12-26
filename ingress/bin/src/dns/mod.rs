@@ -114,7 +114,13 @@ async fn datagrams(socket: UdpSocket, current: Current, stop: CancellationToken)
 }
 
 async fn streams(listener: TcpListener, current: Current, stop: CancellationToken) {
-    let room = Arc::new(Semaphore::new(TCP_CONVERSATIONS));
+    streams_of(listener, current, stop, TCP_CONVERSATIONS).await;
+}
+
+/// The conversations over TCP, `most` of them at once: a new connection
+/// past them is closed.
+async fn streams_of(listener: TcpListener, current: Current, stop: CancellationToken, most: usize) {
+    let room = Arc::new(Semaphore::new(most));
     loop {
         let accepted = tokio::select! {
             () = stop.cancelled() => return,
@@ -162,9 +168,11 @@ async fn conversation(mut stream: TcpStream, current: Current) {
         let mut framed = Vec::with_capacity(reply.len() + 2);
         framed.extend_from_slice(&length.to_be_bytes());
         framed.extend_from_slice(&reply);
-        if stream.write_all(&framed).await.is_err() {
+        // A peer that does not read its answers keeps its place no longer
+        // than one that does not ask: each wait of a conversation is bounded.
+        let Ok(Ok(())) = tokio::time::timeout(TCP_IDLE, stream.write_all(&framed)).await else {
             return;
-        }
+        };
     }
 }
 
@@ -335,6 +343,65 @@ mod tests {
         let mut edns = Edns::new();
         edns.set_max_payload(size).set_version(version);
         edns
+    }
+
+    /// What a peer gets back over TCP for `asked`, on a connection of its
+    /// own to `at`; None if it is closed first.
+    async fn asked_over_tcp(at: SocketAddr, asked: &[u8]) -> Option<Message> {
+        let mut stream = TcpStream::connect(at).await.ok()?;
+        let mut framed = u16::try_from(asked.len()).unwrap().to_be_bytes().to_vec();
+        framed.extend_from_slice(asked);
+        stream.write_all(&framed).await.ok()?;
+        let length = stream.read_u16().await.ok()?;
+        let mut answer = vec![0; usize::from(length)];
+        stream.read_exact(&mut answer).await.ok()?;
+        Message::from_vec(&answer).ok()
+    }
+
+    /// A conversation whose peer asks and never reads its answers gives its
+    /// place back once an answer cannot be written for TCP_IDLE: with one
+    /// place, a second peer is answered within that bound.
+    #[tokio::test]
+    async fn a_peer_that_never_reads_gives_its_place_back_within_the_idle_bound() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let (_keep, current) = watch::channel(Arc::new(authority()));
+        let stop = CancellationToken::new();
+        tokio::spawn(streams_of(listener, current, stop.clone(), 1));
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        let (_unread, mut asking) = socket.connect(at).await.unwrap().into_split();
+        let asked = question("many.example.test.", RecordType::A, None);
+        let mut framed = u16::try_from(asked.len()).unwrap().to_be_bytes().to_vec();
+        framed.extend_from_slice(&asked);
+        let writer = tokio::spawn(async move { while asking.write_all(&framed).await.is_ok() {} });
+        // The peer holds the one place, its answers unread.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let began = tokio::time::Instant::now();
+        let answered = loop {
+            if let Ok(Some(answer)) =
+                tokio::time::timeout(Duration::from_secs(1), asked_over_tcp(at, &asked)).await
+            {
+                break Some(answer);
+            }
+            if began.elapsed() > TCP_IDLE * 3 {
+                break None;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        let answered =
+            answered.expect("a second peer is answered once the first gives its place back");
+        assert_eq!(answered.answers.len(), 60);
+        assert!(
+            began.elapsed() < TCP_IDLE * 2,
+            "within the bound: {:?}",
+            began.elapsed()
+        );
+        tokio::time::timeout(Duration::from_secs(5), writer)
+            .await
+            .expect("the first peer's writes fail once its connection is closed")
+            .unwrap();
+        stop.cancel();
     }
 
     #[test]

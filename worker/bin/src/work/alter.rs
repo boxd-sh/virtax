@@ -11,7 +11,7 @@ use super::{Hand, STILL_AFTER, durable, lock, phase, refused};
 use crate::cluster::Cluster;
 use crate::link::Order;
 use crate::names::*;
-use crate::state::{Disk, Machine, Net, Phase, Point, State};
+use crate::state::{Change, Disk, Machine, Net, Phase, Point, State};
 use crate::vmm::Processes;
 use crate::waiting::{self, Source};
 
@@ -27,6 +27,9 @@ pub struct Has {
 pub struct Altered {
     sizes: BTreeMap<VolumeName, u64>,
     asked: Option<(u32, u64)>,
+    /// The memory the machine reached for the memory asked, as this worker
+    /// told the cluster, so that it is told once for each.
+    reached: Option<(u64, u64)>,
     /// The conversation with the storage server the sizes were given on: a
     /// storage server started again since may not have taken them.
     conversation: u64,
@@ -298,7 +301,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         if running.altered.asked == Some(size)
             || (running.altered.asked.is_none() && (running.has.cpus, running.has.memory) == size)
         {
-            return Ok(kept(running.has.memory, size.1));
+            let kept = kept(running.has.memory, size.1);
+            self.tell_reached(id, wanted);
+            return Ok(kept);
         }
         let request = vmm::ResizeRequest {
             cpus: (running.has.cpus != size.0).then_some(size.0),
@@ -320,7 +325,45 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         running.phase = phase(busy.phase)?;
         running.has = busy.holding.as_ref().map(Has::from).unwrap_or_default();
         running.altered.asked = Some(size);
-        Ok(kept(running.has.memory, size.1))
+        let kept = kept(running.has.memory, size.1);
+        self.tell_reached(id, wanted);
+        Ok(kept)
+    }
+
+    /// From the eleventh rules, tells the cluster the memory the machine has
+    /// when it is not what it was resized to, as when its guest could not
+    /// give up all that was asked: the vmm answers a resize once it has
+    /// waited for the guest, with what the machine then has. Told once for
+    /// each, and only while the record still has what was asked and the
+    /// machine does not move; below the eleventh rules the record keeps what
+    /// was asked, as before.
+    fn tell_reached(&mut self, id: &MachineId, wanted: &Machine) {
+        if !virtax_cluster::rules::eleventh_number(self.parts.cluster.rules()) {
+            return;
+        }
+        let Some(running) = self.running.as_mut() else {
+            return;
+        };
+        let Some((_, asked)) = running.altered.asked else {
+            return;
+        };
+        let memory = running.has.memory;
+        if running.phase != Phase::Running
+            || wanted.moving.is_some()
+            || wanted.shape.memory != asked
+            || memory == asked
+            || memory == 0
+            || running.altered.reached == Some((asked, memory))
+        {
+            return;
+        }
+        running.altered.reached = Some((asked, memory));
+        tracing::info!(%id, asked, memory, "the machine's guest did not give up all the memory asked: the cluster is told what it has");
+        self.parts.cluster.register(Change::Reached {
+            machine: id.clone(),
+            asked,
+            memory,
+        });
     }
 
     fn telling_for(&self) -> Duration {
@@ -529,8 +572,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     fn remember_volumes(&mut self, id: &MachineId, wanted: &Machine) {
         let has = self.has();
         let mut volumes: Vec<VolumeName> = Vec::new();
+        // A block that stands in for one a woken state had and its record
+        // no longer has has no volume of its own: nothing is kept for it.
         for disk in wanted.disks.iter().chain(&has.blocks) {
-            if !volumes.contains(&disk.volume) {
+            if !disk.volume.0.is_empty() && !volumes.contains(&disk.volume) {
                 volumes.push(disk.volume.clone());
             }
         }
@@ -759,6 +804,22 @@ pub(super) fn change_under_way(has: &Has, phase: Phase, record: &Machine) -> Opt
         (None, Some(odd)) => format!("its {} has not been given to it yet", odd.said()),
     };
     Some(why)
+}
+
+/// A disk the vmm still holds that the record no longer has, in the words a
+/// hibernation waits with: the guest lets go of it, and writes out what it
+/// held for it, only when it runs. Even a paused machine's hibernation waits
+/// for it; none when there is no such disk.
+pub(super) fn disk_leaving(has: &Has, phase: Phase, record: &Machine) -> Option<String> {
+    if !said(has) {
+        return None;
+    }
+    let named = Named::record(record);
+    has.blocks
+        .iter()
+        .any(|disk| disk.name != *named.boot && !named.names_disk(disk))
+        .then(|| change_under_way(has, phase, record))
+        .flatten()
 }
 
 /// Why a capture of a machine whose vmm holds `has` is not taken now, when

@@ -431,7 +431,7 @@ fn table() -> Vec<Sent> {
         },
         Sent {
             code: Code::FailedPrecondition,
-            sentence: "a frozen disk can be copied, and no machine can have it as a block",
+            sentence: "a frozen disk can be copied, and no machine can have it as a block: copy it and give the copy",
             name: "virtax.machine.DiskFrozen",
             detail: model::DiskFrozen {
                 disk: "dsk_1".into(),
@@ -456,7 +456,7 @@ fn table() -> Vec<Sent> {
         },
         Sent {
             code: Code::FailedPrecondition,
-            sentence: "another worker has not let the disk go yet",
+            sentence: "a worker has not let the disk go yet",
             name: "virtax.machine.DiskNotLetGo",
             detail: model::DiskNotLetGo {
                 disk: "dsk_1".into(),

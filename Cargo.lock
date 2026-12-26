@@ -5876,6 +5876,7 @@ dependencies = [
  "virtax-machine",
  "virtax-network",
  "virtax-program",
+ "x509-parser",
 ]
 
 [[package]]
@@ -6072,6 +6073,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "virtax-guest-program",
+ "x509-parser",
 ]
 
 [[package]]

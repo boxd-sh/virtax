@@ -1,6 +1,6 @@
 module github.com/boxd-sh/virtax/worker/images
 
-go 1.22
+go 1.25
 
 require (
 	github.com/boxd-sh/tar2ext4 v0.0.0-20261201004813-391a7dd0333a
@@ -13,7 +13,7 @@ require (
 	github.com/docker/cli v27.1.1+incompatible // indirect
 	github.com/docker/distribution v2.8.2+incompatible // indirect
 	github.com/docker/docker-credential-helpers v0.7.0 // indirect
-	github.com/klauspost/compress v1.16.5 // indirect
+	github.com/klauspost/compress v1.21.0 // indirect
 	github.com/mitchellh/go-homedir v1.1.0 // indirect
 	github.com/opencontainers/go-digest v1.0.0 // indirect
 	github.com/opencontainers/image-spec v1.1.0-rc3 // indirect

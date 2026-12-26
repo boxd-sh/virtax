@@ -68,6 +68,21 @@ const MAPS: [&str; 35] = [
     names::FROM_WORKER,
     names::SEGMENTS,
 ];
+/// Every map of the worker's programs that keeps a machine's connections,
+/// by the machine's address in its key: a machine that goes leaves no
+/// connection of its own behind in any of them.
+const CONNECTIONS: [&str; 6] = [
+    names::FLOWS,
+    names::ANSWERS,
+    names::OPENED,
+    names::LEFT,
+    names::DIRECTLY,
+    names::BY_NODES,
+];
+/// Those of the edge's programs, on a host with an edge: the connections
+/// that came in through a public port. Its flows are the worker's own map.
+const EDGE_CONNECTIONS: [&str; 1] = [names::ENTERED];
+
 /// A single node's maps, which the worker's programs read: pinned where
 /// `single-node up` pinned them, or the worker's own elsewhere.
 const SINGLE_NODE_MAPS: [&str; 2] = [names::SINGLE_NODE_CONFIG, names::SINGLE_NODE_PORTS];
@@ -230,6 +245,10 @@ pub struct Network {
     /// them, so a move's applies write nothing; none until the first write,
     /// and none again after a write that failed.
     translated: Option<BTreeSet<Ipv4Addr>>,
+    /// Whether the host took the table that keeps it from answering its
+    /// machines' connections at its last write: a kernel without nft_socket
+    /// does not, and is then never asked for it.
+    unanswered: bool,
     /// How many times the translation was written, for the tests.
     pub(crate) translations: u64,
     _watch: Watch,
@@ -337,12 +356,18 @@ impl Network {
         let held = hold_the_pins(&settings.pins)?;
         let mut netlink = Netlink::open()?;
         system::look_at_the_host();
-        let tunnel = device(&mut netlink, TUNNEL, Kind::Tunnel { port: GENEVE_PORT })?;
+        let tunnel = device(
+            &mut netlink,
+            TUNNEL,
+            Kind::Tunnel { port: GENEVE_PORT },
+            None,
+        )?;
         system::unchecked(TUNNEL);
-        let device = device(&mut netlink, DEVICE, Kind::Dummy)?;
-        netlink.set(
-            device,
-            Change::Hardware(maps::hardware(settings.gateway.octets())),
+        let device = device(
+            &mut netlink,
+            DEVICE,
+            Kind::Dummy,
+            Some(maps::hardware(settings.gateway.octets())),
         )?;
         netlink.add_address(device, settings.gateway)?;
 
@@ -414,6 +439,7 @@ impl Network {
             dropped: Vec::new(),
             nodes,
             translated: None,
+            unanswered: false,
             translations: 0,
             _watch: watch,
             #[cfg(test)]
@@ -434,7 +460,7 @@ impl Network {
         )?;
         network.fabric = network.open_fabric()?;
         if let Some(outside) = &network.settings.outside {
-            outside::keep(outside)?;
+            network.unanswered = outside::keep(outside)?;
         }
         network.edge = match network.settings.edges.as_slice() {
             [] => {
@@ -687,7 +713,7 @@ impl Network {
             );
             self.netlink.remove(index)?;
         }
-        self.netlink.make(FABRIC_TUNNEL, kind)?;
+        self.netlink.make(FABRIC_TUNNEL, kind, None)?;
         let index = system::index(FABRIC_TUNNEL).ok_or(Error::FabricPort)?;
         quiet(&mut self.netlink, index);
         attach(
@@ -772,11 +798,56 @@ impl Network {
         Ok(None)
     }
 
+    /// The devices of the worker's that are to have the gateway's hardware
+    /// address: the worker's own device, every tap set up here and every
+    /// device for names. Taken under the network's lock, so that
+    /// [`keep_the_hardware`] asks the host with none held.
+    pub fn hardware_wanted(&self) -> HardwareWanted {
+        HardwareWanted {
+            gateway: maps::hardware(self.settings.gateway.octets()),
+            devices: iter::once((DEVICE.to_owned(), self.device))
+                .chain(
+                    self.tapped
+                        .iter()
+                        .map(|(name, tapped)| (name.as_str().to_owned(), tapped.index)),
+                )
+                .chain(
+                    self.names_made
+                        .iter()
+                        .map(|(vni, index)| (naming::device(*vni), *index)),
+                )
+                .collect(),
+        }
+    }
+
     /// Has the next pass apply everything, the connected networks' part
     /// too, whatever the routes: after drifted() found something.
     pub fn redo(&mut self) {
         self.connected_applied = None;
         self.again.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Has the device `name` of `index`, just set up, looked at again soon,
+    /// as [`HARDWARE_SOON`] has it: a tap takes no hardware address at its
+    /// making, so udev may write its own over the one given after, and
+    /// these looks put it right long before the worker's own look would.
+    /// Nothing waits for them.
+    fn look_soon(&self, name: &str, index: u32) {
+        let wanted = HardwareWanted {
+            gateway: maps::hardware(self.settings.gateway.octets()),
+            devices: vec![(name.to_owned(), index)],
+        };
+        let spawned = std::thread::Builder::new()
+            .name(String::from("hardware-soon"))
+            .spawn(move || {
+                for wait in HARDWARE_SOON {
+                    std::thread::sleep(wait);
+                    keep_the_hardware(&wanted);
+                }
+            });
+        if let Err(error) = spawned {
+            warn!(device = name, %error, "the device's hardware address is not looked at soon, only at the worker's next look");
+        }
     }
 
     fn share_taps(&self) {
@@ -908,6 +979,7 @@ impl Network {
         self.netlink.set(index, Change::Mtu(self.settings.mtu))?;
         quiet(&mut self.netlink, index);
         self.netlink.set(index, Change::Up)?;
+        self.look_soon(name.as_str(), index);
         let set = started.elapsed();
         let pin = self.settings.pins.join(TAPS).join(name.as_str());
         attach(
@@ -1105,6 +1177,7 @@ impl Network {
         match made {
             Ok(naming::Made::Ready(index)) => {
                 self.names_made.insert(vni, index);
+                self.look_soon(&naming::device(vni), index);
             }
             Ok(naming::Made::NotOurs) => {}
             Err(error) => {
@@ -1258,12 +1331,18 @@ impl Network {
         Ok(())
     }
 
-    /// The outside card and the nets its translation was last written for:
-    /// what a look at the host, outside the network's lock, compares the
-    /// host's table with. None without an outside card or a write yet.
-    pub fn outside_written(&self) -> Option<(CardName, BTreeSet<Ipv4Addr>)> {
+    /// The outside card, the nets its translation was last written for, and
+    /// whether the host took the table that keeps it from answering its
+    /// machines' connections: what a look at the host, outside the network's
+    /// lock, compares the host's tables with. None without an outside card or
+    /// a write yet.
+    pub fn outside_written(&self) -> Option<(CardName, BTreeSet<Ipv4Addr>, bool)> {
         let outside = self.settings.outside.as_ref()?;
-        Some((outside.card.clone(), self.translated.clone()?))
+        Some((
+            outside.card.clone(),
+            self.translated.clone()?,
+            self.unanswered,
+        ))
     }
 
     /// Writes the outside card's table and its translation again, for the
@@ -1272,7 +1351,7 @@ impl Network {
         let (Some(outside), Some(nets)) = (&self.settings.outside, &self.translated) else {
             return Ok(());
         };
-        outside::keep(outside)?;
+        self.unanswered = outside::keep(outside)?;
         self.translations += 1;
         outside::translate(nets.iter().copied())
     }
@@ -1685,6 +1764,11 @@ impl Network {
             names::OPENED => forget_one::<u64>(&mut self.ebpf, names::OPENED, &key)?,
             names::LEFT => forget_one::<maps::Left>(&mut self.ebpf, names::LEFT, &key)?,
             names::DIRECTLY => forget_one::<u8>(&mut self.ebpf, names::DIRECTLY, &key)?,
+            names::BY_NODES => forget_one::<u64>(&mut self.ebpf, names::BY_NODES, &key)?,
+            names::ENTERED => match self.edge.as_mut() {
+                Some(edge) => forget_one::<maps::Back>(edge, names::ENTERED, &key)?,
+                None => false,
+            },
             _ => false,
         };
         Ok(removed)
@@ -1700,38 +1784,41 @@ impl Network {
     /// Forgets every connection of a machine whose address is not one of
     /// `kept`.
     fn forget_connections_but(&mut self, kept: &BTreeSet<Ipv4Addr>) -> Result<usize, Error> {
-        let machines: Vec<Address> = [
-            names::FLOWS,
-            names::ANSWERS,
-            names::OPENED,
-            names::LEFT,
-            names::DIRECTLY,
-        ]
-        .into_iter()
-        .map(|name| machines_in(&mut self.ebpf, name))
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .flatten()
-        .filter(|machine| !kept.contains(&Ipv4Addr::from(*machine)))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-        if machines.is_empty() {
+        let mut machines = BTreeSet::new();
+        for name in CONNECTIONS {
+            machines.extend(machines_in(&mut self.ebpf, name)?);
+        }
+        if let Some(edge) = self.edge.as_mut() {
+            for name in EDGE_CONNECTIONS {
+                machines.extend(machines_in(edge, name)?);
+            }
+        }
+        let addresses: Vec<Ipv4Addr> = machines
+            .into_iter()
+            .map(Ipv4Addr::from)
+            .filter(|machine| !kept.contains(machine))
+            .collect();
+        if addresses.is_empty() {
             return Ok(0);
         }
-        let addresses: Vec<Ipv4Addr> = machines.into_iter().map(Ipv4Addr::from).collect();
         self.forget_connections_of(&addresses)
     }
 
+    /// Forgets every connection of the machines at `addresses`, in every map
+    /// the programs keep a machine's connections in ([`CONNECTIONS`], and
+    /// the edge's [`EDGE_CONNECTIONS`] on a host with an edge).
     pub fn forget_connections_of(&mut self, addresses: &[Ipv4Addr]) -> Result<usize, Error> {
         let machines: Vec<Address> = addresses.iter().map(Ipv4Addr::octets).collect();
-        Ok(
-            forget_in::<maps::Through>(&mut self.ebpf, names::FLOWS, &machines)?
-                + forget_in::<maps::Back>(&mut self.ebpf, names::ANSWERS, &machines)?
-                + forget_in::<u64>(&mut self.ebpf, names::OPENED, &machines)?
-                + forget_in::<maps::Left>(&mut self.ebpf, names::LEFT, &machines)?
-                + forget_in::<u8>(&mut self.ebpf, names::DIRECTLY, &machines)?,
-        )
+        let mut forgotten = forget_in::<maps::Through>(&mut self.ebpf, names::FLOWS, &machines)?
+            + forget_in::<maps::Back>(&mut self.ebpf, names::ANSWERS, &machines)?
+            + forget_in::<u64>(&mut self.ebpf, names::OPENED, &machines)?
+            + forget_in::<maps::Left>(&mut self.ebpf, names::LEFT, &machines)?
+            + forget_in::<u8>(&mut self.ebpf, names::DIRECTLY, &machines)?
+            + forget_in::<u64>(&mut self.ebpf, names::BY_NODES, &machines)?;
+        if let Some(edge) = self.edge.as_mut() {
+            forgotten += forget_in::<maps::Back>(edge, names::ENTERED, &machines)?;
+        }
+        Ok(forgotten)
     }
 
     /// What the packet programs counted since this was last asked: what
@@ -2052,8 +2139,8 @@ impl Network {
                 _ => unpin(&entry.path())?,
             }
         }
-        if self.settings.outside.is_some() {
-            outside::remove()?;
+        if let Some(outside) = &self.settings.outside {
+            outside::remove(outside)?;
         }
         self.netlink.remove(self.tunnel)?;
         if let Some(fabric) = self.fabric {
@@ -2484,9 +2571,101 @@ fn quiet(netlink: &mut Netlink, index: u32) {
     }
 }
 
-fn device(netlink: &mut Netlink, name: &str, kind: Kind) -> Result<u32, Error> {
-    let made = netlink.make(name, kind)?;
+/// How long after a tap is set up its hardware address is looked at, each
+/// after the one before: once udev has seen it, and once more a few seconds
+/// later.
+pub(crate) const HARDWARE_SOON: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(4)];
+
+/// The devices that are to have the gateway's hardware address, as
+/// [`Network::hardware_wanted`] has them.
+#[derive(Debug, Clone)]
+pub struct HardwareWanted {
+    pub(crate) gateway: maps::Hardware,
+    pub(crate) devices: Vec<(String, u32)>,
+}
+
+/// What a look at the devices' hardware addresses came to: the devices put
+/// right, each with the address it had, and those that could not be looked
+/// at or put right, each with why.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct HardwareLooked {
+    pub put_right: Vec<(String, String)>,
+    pub failed: Vec<(String, String)>,
+}
+
+/// Gives each device of `wanted` that has another hardware address than the
+/// gateway's the gateway's again, and says so: under another address
+/// nothing a machine sends through it is answered. Asks the host on a
+/// socket of its own, with no lock of the network's held. A device that
+/// cannot be looked at or put right is said and passed over, and the others
+/// are looked at still; one gone since is passed over in silence.
+pub fn keep_the_hardware(wanted: &HardwareWanted) -> HardwareLooked {
+    let mut looked = HardwareLooked::default();
+    let mut netlink = match Netlink::open() {
+        Ok(netlink) => netlink,
+        Err(error) => {
+            warn!(%error, "the hardware addresses of the worker's devices cannot be looked at");
+            looked.failed = wanted
+                .devices
+                .iter()
+                .map(|(name, _)| (name.clone(), error.to_string()))
+                .collect();
+            return looked;
+        }
+    };
+    let there = |name: &str, index: u32| system::index(name) == Some(index);
+    for (name, index) in &wanted.devices {
+        if !there(name, *index) {
+            continue;
+        }
+        let had = match netlink.hardware(*index) {
+            Ok(Some(had)) => had,
+            Ok(None) => continue,
+            Err(_) if !there(name, *index) => continue,
+            Err(error) => {
+                warn!(device = %name, index, %error, "the device's hardware address cannot be read: it is looked at again at the next look");
+                looked.failed.push((name.clone(), error.to_string()));
+                continue;
+            }
+        };
+        if had == wanted.gateway {
+            continue;
+        }
+        let had = had
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<Vec<_>>()
+            .join(":");
+        match netlink.set(*index, Change::Hardware(wanted.gateway)) {
+            Ok(()) => {
+                warn!(device = %name, index, had = %had, "the device had another hardware address than the gateway's, under which nothing a machine sends through it is answered: it has the gateway's again");
+                looked.put_right.push((name.clone(), had));
+            }
+            Err(_) if !there(name, *index) => {}
+            Err(error) => {
+                error!(device = %name, index, had = %had, %error, "the device has another hardware address than the gateway's and cannot be given the gateway's: nothing a machine sends through it is answered until a look can");
+                looked.failed.push((name.clone(), error.to_string()));
+            }
+        }
+    }
+    looked
+}
+
+/// Device `name` of `kind`, made when it is not there, with `hardware` from
+/// its making; one kept from an earlier run is given `hardware` again.
+fn device(
+    netlink: &mut Netlink,
+    name: &str,
+    kind: Kind,
+    hardware: Option<maps::Hardware>,
+) -> Result<u32, Error> {
+    let made = netlink.make(name, kind, hardware)?;
     let index = system::index(name).ok_or_else(|| Error::NoDevice(name.to_owned()))?;
+    if let Some(hardware) = hardware
+        && !made
+    {
+        netlink.set(index, Change::Hardware(hardware))?;
+    }
     quiet(netlink, index);
     netlink.set(index, Change::Up)?;
     match made {
@@ -2629,16 +2808,15 @@ fn nanos(at: Duration) -> u64 {
     u64::try_from(at.as_nanos()).unwrap_or(u64::MAX)
 }
 
-/// Removes every entry of map `name` whose machine is one of `machines`;
-/// says how many.
 /// The addresses of the machines map `name` keeps connections of.
 fn machines_in(ebpf: &mut Ebpf, name: &'static str) -> Result<BTreeSet<Address>, Error> {
     let found = match name {
         names::FLOWS => keys_of::<maps::Through>(ebpf, name)?,
-        names::ANSWERS => keys_of::<maps::Back>(ebpf, name)?,
-        names::OPENED => keys_of::<u64>(ebpf, name)?,
+        names::ANSWERS | names::ENTERED => keys_of::<maps::Back>(ebpf, name)?,
+        names::OPENED | names::BY_NODES => keys_of::<u64>(ebpf, name)?,
         names::DIRECTLY => keys_of::<u8>(ebpf, name)?,
-        _ => keys_of::<maps::Left>(ebpf, name)?,
+        names::LEFT => keys_of::<maps::Left>(ebpf, name)?,
+        _ => Vec::new(),
     };
     Ok(found.into_iter().map(|key| key.machine).collect())
 }
@@ -2683,6 +2861,10 @@ pub fn connections_of(
     keys_in::<u64>(pins, names::OPENED, &machines, &mut found)?;
     keys_in::<maps::Left>(pins, names::LEFT, &machines, &mut found)?;
     keys_in::<u8>(pins, names::DIRECTLY, &machines, &mut found)?;
+    keys_in::<u64>(pins, names::BY_NODES, &machines, &mut found)?;
+    if pins.join(names::ENTERED).exists() {
+        keys_in::<maps::Back>(pins, names::ENTERED, &machines, &mut found)?;
+    }
     Ok(found)
 }
 
@@ -2706,6 +2888,8 @@ fn keys_in<V: Pod>(
     Ok(())
 }
 
+/// Removes every entry of map `name` whose machine is one of `machines`;
+/// says how many.
 fn forget_in<V: Pod>(
     ebpf: &mut Ebpf,
     name: &'static str,

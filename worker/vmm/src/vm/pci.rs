@@ -53,6 +53,11 @@ pub trait Function: Send {
     }
     /// What serves the function is lost until it can be had back.
     fn lose(&mut self) {}
+    /// Whether its driver's start found what serves it out of reach, and it
+    /// waits to be started once it is back: it does not hold a resume up.
+    fn unjoined(&self) -> bool {
+        false
+    }
     /// What the function is, by its kind and name, when the machine left it
     /// needing a reset: it cannot run until the machine resets it.
     fn reset(&self) -> Option<String> {
@@ -187,6 +192,9 @@ pub struct Root {
     /// its eject comes late. No device goes there until it does, and that
     /// eject takes nothing away.
     owed: u32,
+    /// The block the machine boots from: with its vsock, assets, memory and
+    /// balloon, a device the machine never lets go of.
+    boot: Option<String>,
 }
 
 impl Default for Root {
@@ -202,6 +210,7 @@ impl Root {
             host: None,
             address: 0,
             owed: 0,
+            boot: None,
         }
     }
 
@@ -228,14 +237,16 @@ impl Root {
 
     /// Takes away the device in `slot` though the machine has not let go of
     /// it: the slot stays empty until the machine ejects it.
+    /// A slot already empty is left as it is: owed only for a device taken.
     pub fn take_away(&mut self, slot: usize) -> Option<Box<dyn Function>> {
+        let taken = self.remove(slot)?;
         self.owed |= slot_bit(slot);
         tracing::warn!(
             slot,
             owed = self.owed.count_ones(),
             "a device is taken away before the machine let go of it: its slot takes no device until the machine ejects it"
         );
-        self.remove(slot)
+        Some(taken)
     }
 
     /// The slots whose eject the machine owes, for its saved state.
@@ -260,9 +271,40 @@ impl Root {
         }
     }
 
+    /// Names `block` as the one the machine boots from.
+    pub fn boots_from(&mut self, block: &str) {
+        self.boot = Some(block.to_owned());
+    }
+
+    /// Whether the device in `slot` is one the machine never lets go of: its
+    /// boot block, vsock, assets, memory or balloon. Only its other blocks
+    /// and its nets come and go.
+    fn kept(&self, slot: usize) -> bool {
+        let Some(Some(function)) = self.functions.get(slot) else {
+            return false;
+        };
+        let label = function.label();
+        match label.kind {
+            saved::Kind::Block => self.boot.as_deref() == Some(label.name.as_str()),
+            saved::Kind::Net => false,
+            saved::Kind::Vsock
+            | saved::Kind::Assets
+            | saved::Kind::Memory
+            | saved::Kind::Balloon => true,
+        }
+    }
+
     /// The machine ejected the device in `slot`: it is taken away, unless it
-    /// was taken away already, when only the slot is free again.
+    /// was taken away already, when only the slot is free again, or it is
+    /// one the machine never lets go of, when it stays.
     pub fn ejected(&mut self, slot: usize) -> Option<Box<dyn Function>> {
+        if self.kept(slot) {
+            tracing::warn!(
+                slot,
+                "the machine ejected a device it is never without: it stays"
+            );
+            return None;
+        }
         match self.owed & slot_bit(slot) {
             0 => self.remove(slot),
             _ => {
@@ -383,7 +425,10 @@ impl Root {
 
     /// Tries again each function whose backend was lost.
     pub fn repair_lost(&mut self) {
-        for function in self.functions().filter(|function| function.lost()) {
+        for function in self
+            .functions()
+            .filter(|function| function.lost() || function.unjoined())
+        {
             function.repair();
         }
     }
@@ -401,13 +446,19 @@ impl Root {
         matches!(self.functions.get(slot), Some(Some(function)) if function.lost())
     }
 
+    /// Whether the function in `slot` waits for what serves it: lost, or
+    /// never started by its driver for want of it.
+    pub fn waiting_at(&self, slot: usize) -> bool {
+        matches!(self.functions.get(slot), Some(Some(function)) if function.lost() || function.unjoined())
+    }
+
     /// Sets the function in `slot` going again after its link broke, and
     /// answers whether it is lost still.
     pub fn repair(&mut self, slot: usize) -> bool {
         match self.functions.get_mut(slot) {
             Some(Some(function)) => {
                 function.repair();
-                function.lost()
+                function.lost() || function.unjoined()
             }
             _ => false,
         }

@@ -319,3 +319,132 @@ fn on_aarch64_the_worker_boots_the_guest_s_image_with_no_firmware() {
         "AVIC and APICv are set up on x86_64 alone"
     );
 }
+
+const UNANSWERED_UNIT: &str = include_str!("../node/systemd/virtax-unanswered.service");
+const WORKER_PROGRAM: &str = include_str!("../../worker/bin/src/main.rs");
+const INGRESS_PROGRAM: &str = include_str!("../../ingress/bin/src/lib.rs");
+
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
+#[test]
+fn the_host_loads_what_the_worker_and_the_ingress_node_kept_for_its_boot_before_its_network_is_up()
+{
+    let worker = "/var/lib/virtax/worker/unanswered.nft";
+    let ingress = "/var/lib/virtax/ingress/unanswered.nft";
+    assert!(
+        WORKER_PROGRAM.contains(&format!("const UNANSWERED: &str = \"{worker}\";")),
+        "the worker keeps it where the unit reads it"
+    );
+    assert!(
+        INGRESS_PROGRAM.contains(&format!("pub const UNANSWERED: &str = \"{ingress}\";")),
+        "the ingress node keeps its own where the unit reads it"
+    );
+    for line in [
+        "DefaultDependencies=no".to_owned(),
+        "After=local-fs.target systemd-modules-load.service".to_owned(),
+        "Before=network-pre.target shutdown.target".to_owned(),
+        "Wants=network-pre.target".to_owned(),
+        format!("ConditionPathExists=|{worker}"),
+        format!("ConditionPathExists=|{ingress}"),
+        "Type=oneshot".to_owned(),
+        "WantedBy=sysinit.target".to_owned(),
+    ] {
+        assert!(
+            UNANSWERED_UNIT.lines().any(|seen| seen == line),
+            "{line}: {UNANSWERED_UNIT}"
+        );
+    }
+    assert!(
+        !UNANSWERED_UNIT.contains("network-online"),
+        "{UNANSWERED_UNIT}"
+    );
+    let script = UNANSWERED_UNIT
+        .lines()
+        .find_map(|line| line.strip_prefix("ExecStart=/bin/sh -c "))
+        .expect("the unit runs nft for each table")
+        .trim_matches('\'');
+    let made = TempDir::new().expect("a directory");
+    let at = |name: &str| made.path().join(name).display().to_string();
+    let asked = at("asked");
+    let nft = at("nft");
+    std::fs::write(
+        &nft,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> {asked}\n[ \"$2\" != {} ]\n",
+            at("worker")
+        ),
+    )
+    .expect("an nft that refuses the worker's");
+    sh(&format!("chmod 0755 {nft}"));
+    let run = |tables: &[&str]| {
+        for table in ["worker", "ingress", "asked"] {
+            let _ = std::fs::remove_file(at(table));
+        }
+        for table in tables {
+            std::fs::write(at(table), "").expect("a table");
+        }
+        let here = script
+            .replace("/usr/sbin/nft", &nft)
+            .replace(worker, &at("worker"))
+            .replace(ingress, &at("ingress"));
+        let status = Command::new("sh")
+            .arg("-c")
+            .arg(&here)
+            .status()
+            .expect("sh runs");
+        (
+            status.success(),
+            std::fs::read_to_string(at("asked")).unwrap_or_default(),
+        )
+    };
+    assert_eq!(
+        run(&["ingress"]),
+        (true, format!("-f {}\n", at("ingress"))),
+        "an ingress node's host alone"
+    );
+    assert_eq!(
+        run(&["worker", "ingress"]),
+        (
+            false,
+            format!("-f {}\n-f {}\n", at("worker"), at("ingress"))
+        ),
+        "a host that is both: the one refused does not keep the other from loading"
+    );
+}
+
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
+#[test]
+fn a_worker_s_host_and_an_ingress_node_s_are_given_the_unit_by_their_release_and_have_it_enabled() {
+    let script = include_str!("../node/install-node.sh");
+    assert!(script.contains(
+        "install_unit \"$unpack/systemd/virtax-unanswered.service\" virtax-unanswered.service"
+    ));
+    assert!(script.contains("systemctl enable virtax-unanswered.service >/dev/null"));
+    let marked = sh(&format!(
+        "{}\nmark_restart virtax-unanswered.service && echo marked",
+        crate::up::install_node_function("mark_restart").expect("mark_restart")
+    ));
+    assert_eq!(
+        marked.trim(),
+        "marked",
+        "the unit is known and restarts nothing"
+    );
+    assert_eq!(
+        script
+            .matches("install_unit \"$unpack/systemd/virtax-unanswered.service\" virtax-unanswered.service")
+            .count(),
+        2,
+        "the worker's role and the ingress node's"
+    );
+    assert_eq!(
+        script
+            .matches("systemctl enable virtax-unanswered.service >/dev/null")
+            .count(),
+        2
+    );
+}

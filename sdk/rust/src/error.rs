@@ -228,6 +228,8 @@ words! {
         Names => "names",
         /// The route targets a connected network imports, or those it exports.
         Targets => "targets",
+        /// What a pairing says it is for.
+        What => "what",
     }
 }
 
@@ -977,7 +979,7 @@ pub enum Conflict {
         /// The machine that has it.
         machine: MachineId,
     },
-    /// A frozen disk can be copied, and no machine can have it as a block: copy it and use the copy.
+    /// A frozen disk can be copied, and no machine can have it as a block: copy it and give the copy.
     DiskFrozen {
         /// The disk.
         disk: DiskId,
@@ -1264,10 +1266,10 @@ impl Conflict {
             Self::NameInUse { .. } => "the machine has a block or a net of this name already",
             Self::DiskInUse { .. } => "a machine has the disk as a block",
             Self::DiskFrozen { .. } => {
-                "a frozen disk can be copied, and no machine can have it as a block"
+                "a frozen disk can be copied, and no machine can have it as a block: copy it and give the copy"
             }
             Self::DiskHeld { .. } => "a point still has the disk",
-            Self::DiskNotLetGo { .. } => "another worker has not let the disk go yet",
+            Self::DiskNotLetGo { .. } => "a worker has not let the disk go yet",
             Self::DiskInDoubt { .. } => {
                 "what the disk holds cannot be vouched for: a layer it shares names a place in the pool that another layer holds"
             }
@@ -1507,6 +1509,9 @@ pub enum Exhausted {
         /// The path, as bytes.
         path: Vec<u8>,
     },
+    /// As many sign-ins or pairings as may wait at once are waiting: one more is refused until some are done or
+    /// have lasted their ten minutes.
+    TooManyWaiting,
     /// A failure of this class that this SDK does not know by name, with the API's own words.
     Other {
         /// The API's name for the failure; empty when it sent none.
@@ -1527,6 +1532,7 @@ impl Exhausted {
             Self::PoolFull { .. } => "the pool has no room left to hand out",
             Self::NoFreePort { .. } => "no port is free",
             Self::NoSpace { .. } => "the file system is full",
+            Self::TooManyWaiting => "too many sign-ins or pairings are waiting; ask again later",
             Self::Other { reason, .. } => reason,
         }
     }
@@ -1554,6 +1560,7 @@ impl fmt::Display for Exhausted {
             Self::NoSpace { path } => {
                 Said::new(self.reason()).field("path", String::from_utf8_lossy(path))
             }
+            Self::TooManyWaiting => Said::new(self.reason()),
             Self::Other { .. } => Said::new(self.reason()),
         }
         .fmt(f)
@@ -1693,6 +1700,8 @@ pub enum Unavailable {
     },
     /// The configuration names no provider to sign in with.
     NoProvider,
+    /// The configured issuer is not reached over https: sign-in through it is refused.
+    IssuerNotHttps,
     /// Efi machines of this architecture are not there yet: the firmware for them is not part of virtax. Nothing was
     /// made.
     NoFirmwareThere {
@@ -1733,6 +1742,9 @@ impl Unavailable {
             }
             Self::IoError { .. } => "the disk under the file system failed",
             Self::NoProvider { .. } => "the configuration names no provider to sign in with",
+            Self::IssuerNotHttps { .. } => {
+                "the configured issuer is not reached over https: sign-in through it is refused"
+            }
             Self::NoFirmwareThere { .. } => {
                 "efi machines of arm64 are not there yet: the firmware for them is not part of virtax"
             }
@@ -1772,6 +1784,7 @@ impl fmt::Display for Unavailable {
                 Said::new(self.reason()).field("path", String::from_utf8_lossy(path))
             }
             Self::NoProvider => Said::new(self.reason()),
+            Self::IssuerNotHttps => Said::new(self.reason()),
             Self::NoFirmwareThere { architecture } => {
                 Said::new(self.reason()).field("architecture", architecture)
             }
@@ -1900,6 +1913,7 @@ fn limited(value: i32) -> Option<Limited> {
         model::over_limit::What::From => Limited::From,
         model::over_limit::What::Names => Limited::Names,
         model::over_limit::What::Targets => Limited::Targets,
+        model::over_limit::What::What => Limited::What,
     })
 }
 
@@ -1917,6 +1931,10 @@ fn known(name: &str, bytes: &[u8], sentence: &str) -> Option<Error> {
             let _: api::access::NoSuchPairing = decoded(bytes)?;
             Error::Missing(Missing::NoSuchPairing)
         }
+        "virtax.control.access.TooManyWaiting" => {
+            let _: api::access::TooManyWaiting = decoded(bytes)?;
+            Error::Exhausted(Exhausted::TooManyWaiting)
+        }
         "virtax.control.access.NoSuchAttempt" => {
             let _: api::access::NoSuchAttempt = decoded(bytes)?;
             Error::Missing(Missing::NoSuchAttempt)
@@ -1924,6 +1942,10 @@ fn known(name: &str, bytes: &[u8], sentence: &str) -> Option<Error> {
         "virtax.control.access.NoProvider" => {
             let _: api::access::NoProvider = decoded(bytes)?;
             Error::Unavailable(Unavailable::NoProvider)
+        }
+        "virtax.control.access.IssuerNotHttps" => {
+            let _: api::access::IssuerNotHttps = decoded(bytes)?;
+            Error::Unavailable(Unavailable::IssuerNotHttps)
         }
         "virtax.control.access.Refused" => {
             let _: api::access::Refused = decoded(bytes)?;

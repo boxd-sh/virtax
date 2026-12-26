@@ -162,6 +162,17 @@ pub struct Processor {
     thread: JoinHandle<()>,
 }
 
+/// What a pause found of the machine's processors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum Paused {
+    /// Each is held still where it was.
+    Whole,
+    /// One's thread had ended (the machine powered off or reset, or KVM
+    /// failed it): the machine is ending, and its state is not to be taken.
+    Ended,
+}
+
 pub type Vcpu = Arc<Mutex<VcpuFd>>;
 
 pub struct Processors {
@@ -274,22 +285,39 @@ impl Processors {
         }
     }
 
-    pub fn pause(&self) {
+    /// Holds the machine's processors still: returns once each processor
+    /// whose thread still runs has parked. A processor whose thread ended (the
+    /// machine powered off, reset, or KVM failed it) never parks, and is not
+    /// waited on: the pause says so. A parked processor runs nothing, so none
+    /// ends while the machine is held.
+    pub fn pause(&self) -> Paused {
         self.gate.set(Wanted::Pause);
         self.kick();
         while !self
             .gate
-            .all_parked(self.running.len(), Duration::from_millis(20))
+            .all_parked(self.still_running(), Duration::from_millis(20))
         {
             if self.gate.wanted() != Wanted::Pause {
-                return;
+                break;
             }
             self.kick();
+        }
+        match self.still_running() < self.running.len() {
+            true => Paused::Ended,
+            false => Paused::Whole,
         }
     }
 
     pub fn resume(&self) {
         self.gate.set(Wanted::Run);
+    }
+
+    /// How many of the processors' threads have not ended.
+    fn still_running(&self) -> usize {
+        self.running
+            .iter()
+            .filter(|processor| !processor.thread.is_finished())
+            .count()
     }
 }
 
@@ -350,15 +378,25 @@ fn run(id: usize, cell: Vcpu, gate: &Gate, buses: &Buses, endings: &UnboundedSen
             Ok(VcpuExit::SystemEvent(kind, _)) => match kind {
                 kvm_bindings::KVM_SYSTEM_EVENT_SHUTDOWN => break Some(Ending::PowerOff),
                 kvm_bindings::KVM_SYSTEM_EVENT_RESET => break Some(Ending::Reset),
-                other => break Some(Ending::Crash(format!("system event {other}"))),
+                other => {
+                    break Some(Ending::Crash(
+                        super::Fault::Faulted.said(&format!("system event {other}")),
+                    ));
+                }
             },
             Ok(VcpuExit::Hlt) => std::thread::yield_now(),
             Ok(VcpuExit::FailEntry(reason, cpu)) => {
-                break Some(Ending::Crash(format!(
-                    "entry failed on cpu {cpu}: {reason:#x}"
-                )));
+                break Some(Ending::Crash(
+                    super::Fault::Refused("to enter a processor of the machine")
+                        .said(&format!("entry failed on cpu {cpu}: {reason:#x}")),
+                ));
             }
-            Ok(VcpuExit::InternalError) => break Some(Ending::Crash("KVM internal error".into())),
+            Ok(VcpuExit::InternalError) => {
+                break Some(Ending::Crash(
+                    super::Fault::Refused("to go on running a processor of the machine")
+                        .said("KVM internal error"),
+                ));
+            }
             Ok(VcpuExit::Hypercall(call)) => {
                 let function = call.nr;
                 buses.psci.call(id, &vcpu, function, kick_thread);
@@ -366,14 +404,19 @@ fn run(id: usize, cell: Vcpu, gate: &Gate, buses: &Buses, endings: &UnboundedSen
             #[cfg(target_arch = "aarch64")]
             Ok(VcpuExit::Unsupported(kvm_bindings::KVM_EXIT_ARM_NISV)) => {
                 if let Err(words) = super::arch::without_syndrome(&mut vcpu, &buses.readonly) {
-                    break Some(Ending::Crash(words));
+                    break Some(Ending::Crash(super::Fault::Faulted.said(&words)));
                 }
             }
             Ok(other) => tracing::debug!(exit = ?other, "unhandled exit"),
             Err(error) if matches!(error.errno(), libc::EINTR | libc::EAGAIN) => {
                 vcpu.set_kvm_immediate_exit(0);
             }
-            Err(error) => break Some(Ending::Crash(format!("cannot run a processor: {error}"))),
+            Err(error) => {
+                let fault = super::Fault::of_run(&std::io::Error::from_raw_os_error(error.errno()));
+                break Some(Ending::Crash(
+                    fault.said(&format!("cannot run a processor: {error}")),
+                ));
+            }
         }
     };
     RUN.with(|run| run.set(null_mut()));
@@ -382,3 +425,7 @@ fn run(id: usize, cell: Vcpu, gate: &Gate, buses: &Buses, endings: &UnboundedSen
         let _ = endings.send(ending);
     }
 }
+
+#[cfg(test)]
+#[path = "vcpu_pause_tests.rs"]
+mod pause_tests;

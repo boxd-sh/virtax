@@ -356,6 +356,10 @@ pub struct State {
     /// cluster's state, whether the cluster stores the layer or not.
     #[serde(default)]
     pub memory_placed: BTreeSet<MemoryLayerName>,
+    /// Why a machine is not started here: its environment names a secret or
+    /// a store that is gone. Only machines that name one are here.
+    #[serde(default)]
+    pub unfilled: BTreeMap<MachineId, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -529,6 +533,10 @@ pub enum Refused {
 pub enum Doing {
     Move,
     Hibernation,
+    /// A start given up after its vmm ended as it started again and again.
+    Start,
+    /// A machine that ran, whose vmm ended by a fault.
+    Run,
 }
 
 /// One disk of a moving machine as the worker it leaves let it go at the
@@ -691,6 +699,14 @@ pub enum Change {
         machine: MachineId,
         why: Option<String>,
     },
+    /// From the eleventh rules: the memory a running machine has after a
+    /// resize to `asked` its guest could not give up all of. The record
+    /// takes it as the machine's memory while it still has what was asked.
+    Reached {
+        machine: MachineId,
+        asked: u64,
+        memory: u64,
+    },
 }
 
 impl State {
@@ -760,6 +776,7 @@ impl State {
             sizes: BTreeMap::new(),
             stated: BTreeSet::new(),
             memory_placed: BTreeSet::new(),
+            unfilled: BTreeMap::new(),
         }
     }
 
@@ -1033,12 +1050,12 @@ impl State {
 
     /// How many segments are kept for what is new, over what `node` has been
     /// handed and what the cluster has still to hand out: 5% of them, and at
-    /// least 64 GiB of them, but never more than half of them.
+    /// least 64 GiB of them, but never more than a quarter of them.
     pub fn kept(&self, node: &NodeName) -> u64 {
         let segments = self.handed_segments(node) + self.unhanded();
         (segments / 20)
             .max(RESERVE.div_ceil(self.segment))
-            .min(segments / 2)
+            .min(segments / 4)
     }
 
     fn free_in_pieces(&self, also: &BTreeSet<(PoolVolumeName, u64)>, node: &NodeName) -> u64 {
@@ -1737,11 +1754,40 @@ impl State {
                 }
                 Ok(())
             }
+            Change::Stayed {
+                machine,
+                doing: Doing::Start | Doing::Run,
+                ..
+            } => {
+                let found = self
+                    .machines
+                    .get_mut(machine)
+                    .ok_or_else(|| Refused::NoSuchMachine(machine.clone()))?;
+                if found.phase == Phase::Stopped {
+                    found.wanted = Phase::Stopped;
+                    found.on = None;
+                }
+                Ok(())
+            }
             Change::Waiting { machine, .. } => self
                 .machines
                 .get(machine)
                 .map(|_| ())
                 .ok_or_else(|| Refused::NoSuchMachine(machine.clone())),
+            Change::Reached {
+                machine,
+                asked,
+                memory,
+            } => {
+                let found = self
+                    .machines
+                    .get_mut(machine)
+                    .ok_or_else(|| Refused::NoSuchMachine(machine.clone()))?;
+                if found.shape.memory == *asked && found.moving.is_none() {
+                    found.shape.memory = *memory;
+                }
+                Ok(())
+            }
         }
     }
 
@@ -2028,7 +2074,7 @@ mod tests {
             vec![Stretch {
                 on: "pool".into(),
                 from: 0,
-                to: 200 * GIB,
+                to: 300 * GIB,
             }],
         );
         let live = LayerName::from("lyr_live");
@@ -2091,10 +2137,14 @@ mod tests {
             vec![Stretch {
                 on: "pool".into(),
                 from: 0,
-                to: 200 * GIB,
+                to: 300 * GIB,
             }],
         );
-        assert_eq!(state.kept(&node()), 64, "64 GiB, more than 5% of 200 GiB");
+        assert_eq!(
+            state.kept(&node()),
+            64,
+            "64 GiB, more than 5% of 300 GiB and under a quarter of it"
+        );
         let live = LayerName::from("lyr_live");
         state.volumes.insert(
             VolumeName::from("dsk_old"),
@@ -2122,7 +2172,7 @@ mod tests {
                 Err(refused) => break refused,
             }
         };
-        assert_eq!(granted, 136);
+        assert_eq!(granted, 236);
         assert_eq!(refused, Refused::Reserved { free: 64, kept: 64 });
 
         let made = LayerName::from("lyr_made");
@@ -2294,7 +2344,7 @@ mod tests {
     }
 
     #[test]
-    fn a_small_pool_keeps_no_more_than_half_of_itself() {
+    fn a_small_pool_keeps_no_more_than_a_quarter_of_itself() {
         let state = State::new(
             GIB,
             vec![Stretch {
@@ -2303,7 +2353,7 @@ mod tests {
                 to: 20 * GIB,
             }],
         );
-        assert_eq!(state.kept(&node()), 10);
+        assert_eq!(state.kept(&node()), 5);
     }
 
     fn state() -> State {

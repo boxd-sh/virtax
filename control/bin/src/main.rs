@@ -31,6 +31,7 @@ mod identity;
 mod inside;
 mod issue;
 mod issuer;
+mod judged;
 mod license;
 mod limits;
 mod machine;
@@ -224,6 +225,15 @@ async fn run(Configuration { common, own }: Configuration) -> anyhow::Result<()>
         name: own.name,
         at: own.at,
     });
+    if let Some(provider) = &common.sign_in
+        && !signing::issuer_reached_safely(provider)
+    {
+        tracing::error!(
+            issuer = provider.issuer,
+            "{}; API keys work as before",
+            signing::ISSUER_NOT_HTTPS
+        );
+    }
     let cluster = Cluster::start(node, common, &own.keep.join("control")).await?;
     let replica = cluster.replica();
     let nodes = cluster.nodes();
@@ -275,6 +285,7 @@ async fn run(Configuration { common, own }: Configuration) -> anyhow::Result<()>
     ));
     build::answer_raise_due(&api.cluster, &api.raise);
     tokio::spawn(build::raise(api.clone(), stop.clone()));
+    tokio::spawn(judged::judge_again(api.clone(), stop.clone()));
     let held: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
     if let Some(mut watching) = api.cluster.repository().watch_held() {
         let (held, stop) = (Arc::clone(&held), stop.clone());

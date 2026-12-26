@@ -283,6 +283,17 @@ pub enum Written {
     Exited(Ended),
     /// Another caller joined the command, which runs on: the last thing said to the caller that had it.
     Taken,
+    /// The first thing said to a join: how many bytes of what was typed the command has read, so that the caller
+    /// types again from there and nothing typed is lost or given twice ([`KeptInput`] does it).
+    Joined {
+        /// The bytes of what was typed that the command has read.
+        read: u64,
+    },
+    /// Said to a join right after [`Written::Joined`], only when what the caller had not yet had of what the command
+    /// wrote is no longer all kept: so many bytes of it are gone, and what follows is not whole. They count in what
+    /// the caller has had, the `had` of a [`MachineHandle::join_again`](crate::MachineHandle::join_again) after it:
+    /// it goes on after them, and is not given them again.
+    Missed(u64),
 }
 
 impl Written {
@@ -295,7 +306,64 @@ impl Written {
                 api::exited::Exited::Signal(signal) => Ended::Signal(signal),
             }),
             api::written::Written::Taken(_) => Self::Taken,
+            api::written::Written::Joined(joined) => Self::Joined { read: joined.read },
+            api::written::Written::Missed(missed) => Self::Missed(missed),
         })
+    }
+}
+
+/// What was typed into a kept command, the last 4 MiB of it, so that a join after its call broke types again what
+/// the command had not read ([`MachineHandle::join_again`](crate::MachineHandle::join_again)). One keeper goes with
+/// one command, from its exec on: everything typed into it passes through [`KeptInput::keep`].
+#[derive(Clone, Default)]
+pub struct KeptInput(std::sync::Arc<std::sync::Mutex<Kept>>);
+
+#[derive(Default)]
+struct Kept {
+    bytes: std::collections::VecDeque<u8>,
+    /// Where in all that was typed the bytes kept begin.
+    from: u64,
+}
+
+impl KeptInput {
+    /// The most of what was typed that is kept.
+    pub const KEPT: usize = 4 << 20;
+
+    /// A keeper with nothing typed yet.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn kept(&self) -> std::sync::MutexGuard<'_, Kept> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// `typed`, its bytes kept as they go by.
+    pub fn keep<S>(&self, typed: S) -> impl Stream<Item = Typed> + Send + 'static
+    where
+        S: Stream<Item = Typed> + Send + 'static,
+    {
+        let keeper = self.clone();
+        typed.map(move |typed| {
+            if let Typed::Chunk(bytes) = &typed {
+                let mut kept = keeper.kept();
+                kept.bytes.extend(bytes);
+                let over = kept.bytes.len().max(Self::KEPT) - Self::KEPT;
+                kept.bytes.drain(..over);
+                kept.from += u64::try_from(over).unwrap_or(u64::MAX);
+            }
+            typed
+        })
+    }
+
+    /// What was typed from byte `read` on, of what is kept.
+    pub(crate) fn from(&self, read: u64) -> Vec<u8> {
+        let kept = self.kept();
+        let skip = usize::try_from(read.max(kept.from) - kept.from).unwrap_or(usize::MAX);
+        kept.bytes.iter().skip(skip).copied().collect()
     }
 }
 
@@ -363,12 +431,14 @@ impl Client {
         &self,
         machine: MachineId,
         name: String,
+        had: Option<u64>,
         typed: impl Stream<Item = Typed> + Send + 'static,
     ) -> Result<Answers<Written>, Error> {
         let start = api::JoinRequest {
             request: Some(api::join_request::Request::Start(api::JoinStart {
                 machine: machine.into(),
                 exec: name,
+                had,
             })),
         };
         let typed = crate::pieces::pieces(through(Box::pin(typed), last_typed), typed_pieces).map(
@@ -407,22 +477,28 @@ impl Client {
                     }),
                     TunnelTo::Socket(socket) => api::tunnel_start::To::Socket(socket),
                 }),
+                halves: Some(true),
             })),
         };
-        let sent = crate::pieces::pieces(Box::pin(sent), crate::pieces::cut).map(|bytes| {
-            api::TunnelRequest {
-                request: Some(api::tunnel_request::Request::Chunk(api::Chunk { bytes })),
-            }
-        });
+        let sent = crate::pieces::pieces(Box::pin(sent), crate::pieces::cut)
+            .map(|bytes| api::Chunk {
+                bytes,
+                ended: false,
+            })
+            .chain(tokio_stream::once(api::Chunk {
+                bytes: Vec::new(),
+                ended: true,
+            }))
+            .map(|piece| api::TunnelRequest {
+                request: Some(api::tunnel_request::Request::Chunk(piece)),
+            });
         let back = self
             .services
             .inside
             .clone()
             .tunnel(tokio_stream::once(start).chain(sent))
             .await?;
-        Ok(Box::pin(back.into_inner().map(|chunk| {
-            chunk.map(|chunk| chunk.bytes).map_err(Error::from)
-        })))
+        Ok(halves(back.into_inner()))
     }
 
     pub(crate) async fn logs(
@@ -465,7 +541,10 @@ impl Client {
             })),
         };
         let said = said.map(|bytes| api::CallRequest {
-            request: Some(api::call_request::Request::Chunk(api::Chunk { bytes })),
+            request: Some(api::call_request::Request::Chunk(api::Chunk {
+                bytes,
+                ended: false,
+            })),
         });
         let back = self
             .services
@@ -477,4 +556,36 @@ impl Client {
             chunk.map(|chunk| chunk.bytes).map_err(Error::from)
         })))
     }
+}
+
+/// What a tunnel with halves gives back: its bytes, ending where the far end ends what it sends (ended) or, from a
+/// control or an init that has no halves, where the call ends. The call itself is held on after the far end's end,
+/// so that what the caller still sends reaches it, until the caller ends its own; before that end, dropping the
+/// answers ends the tunnel as before.
+fn halves(mut back: tonic::Streaming<api::Chunk>) -> Answers<Vec<u8>> {
+    let (send, receive) = tokio::sync::mpsc::channel(16);
+    tokio::spawn(async move {
+        loop {
+            let piece = tokio::select! {
+                piece = back.message() => piece,
+                () = send.closed() => return,
+            };
+            match piece {
+                Ok(Some(piece)) if piece.ended => break,
+                Ok(Some(piece)) => {
+                    if send.send(Ok(piece.bytes)).await.is_err() {
+                        return;
+                    }
+                }
+                Ok(None) => return,
+                Err(status) => {
+                    let _ = send.send(Err(Error::from(status))).await;
+                    return;
+                }
+            }
+        }
+        drop(send);
+        while let Ok(Some(_)) = back.message().await {}
+    });
+    Box::pin(tokio_stream::wrappers::ReceiverStream::new(receive))
 }

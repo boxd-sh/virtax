@@ -897,17 +897,28 @@ impl Inner {
                 {
                     return Err(Status::data_loss("a range's bytes and its crc32c differ"));
                 }
-                let at = range
-                    .read_range
-                    .map_or(from, |read| u64::try_from(read.read_offset).unwrap_or(from));
-                let within = usize::try_from(at.saturating_sub(from)).unwrap_or(usize::MAX);
-                let end = within.saturating_add(data.content.len());
-                let Some(place) = into.get_mut(within..end) else {
+                // Each range goes on from where the one before ended, the
+                // first from where the read asked: bytes said to begin
+                // anywhere else, or a range left out between two, would
+                // land at another place than theirs. A range with no bytes
+                // places none, wherever it says it is.
+                let next = from.saturating_add(got as u64);
+                if let Some(read) = range.read_range
+                    && !data.content.is_empty()
+                    && u64::try_from(read.read_offset).ok() != Some(next)
+                {
+                    return Err(Status::data_loss(format!(
+                        "a range at {} where the read was at {next}",
+                        read.read_offset
+                    )));
+                }
+                let end = got.saturating_add(data.content.len());
+                let Some(place) = into.get_mut(got..end) else {
                     return Err(Status::data_loss("a range's bytes past what was asked"));
                 };
                 place.copy_from_slice(&data.content);
                 Counted::add(&self.counted.received, data.content.len() as u64);
-                got = got.max(end);
+                got = end;
                 ended |= range.range_end;
             }
         }
@@ -1388,38 +1399,42 @@ impl Objects for Zonal {
         let prefix = prefix.to_owned();
         self.spawn(move |inner| async move {
             let listed = async {
-                let mut tries = Tries::new(&inner, by);
+                let mut keys = Vec::new();
+                let mut page = String::new();
                 loop {
-                    let token = tries.token()?;
-                    if let Some(answer) = tries
-                        .ask(async {
-                            let request = inner.sendable(
-                                storage::ListObjectsRequest {
-                                    parent: inner.bucket.clone(),
-                                    prefix: prefix.clone(),
-                                    page_size: 1000,
-                                    ..storage::ListObjectsRequest::default()
-                                },
-                                token.as_deref(),
-                            )?;
-                            inner.reads.take().0.list_objects(request).await
-                        })
-                        .await
-                    {
-                        return answer;
+                    let mut tries = Tries::new(&inner, by);
+                    let asked = loop {
+                        let token = tries.token()?;
+                        if let Some(answer) = tries
+                            .ask(async {
+                                let request = inner.sendable(
+                                    storage::ListObjectsRequest {
+                                        parent: inner.bucket.clone(),
+                                        prefix: prefix.clone(),
+                                        page_size: 1000,
+                                        page_token: page.clone(),
+                                        ..storage::ListObjectsRequest::default()
+                                    },
+                                    token.as_deref(),
+                                )?;
+                                inner.reads.take().0.list_objects(request).await
+                            })
+                            .await
+                        {
+                            break answer?.into_inner();
+                        }
+                    };
+                    keys.extend(asked.objects.into_iter().map(|object| object.name));
+                    // Every page, up to the last: a list cut short at `by` is
+                    // answered late, never as all there is.
+                    if asked.next_page_token.is_empty() {
+                        return Ok(keys);
                     }
+                    page = asked.next_page_token;
                 }
             }
             .await;
-            done(match listed {
-                Ok(page) => Ok(page
-                    .into_inner()
-                    .objects
-                    .into_iter()
-                    .map(|object| object.name)
-                    .collect()),
-                Err(ended) => Err(ended.failure()),
-            });
+            done(listed.map_err(Ended::failure));
         });
     }
 }

@@ -500,6 +500,14 @@ async fn a_machine_whose_guest_keeps_more_memory_than_asked_says_how_much_until_
         })
         .count();
     assert_eq!(asked, 1, "the size is asked once");
+    assert!(
+        !trial
+            .local
+            .registered()
+            .iter()
+            .any(|change| matches!(change, Change::Reached { .. })),
+        "below the eleventh rules the record keeps what was asked"
+    );
     change_named(&trial.local, "m-kept", &|m| m.shape.memory = 192 * MIB);
     tokio::time::timeout(Duration::from_secs(10), async {
         while crate::waiting::holds(&id, crate::waiting::Source::Resize) {
@@ -508,6 +516,78 @@ async fn a_machine_whose_guest_keeps_more_memory_than_asked_says_how_much_until_
     })
     .await
     .expect("asked for a size it reaches, it says nothing of it");
+    trial.end().await;
+}
+
+/// From the eleventh rules, a machine whose guest could not give up all the
+/// memory a shrink asked has the cluster told what it reached, once: the
+/// record takes it as the machine's memory, and the machine no longer waits
+/// to be resized. A shrink the guest gives up whole is told nothing.
+#[tokio::test]
+async fn from_the_eleventh_rules_a_shrink_given_up_only_partly_tells_the_record_what_was_reached() {
+    let most = crate::state::Most {
+        cpus: 1,
+        memory: 256 * MIB,
+    };
+    let trial = running_named("m-reached", Some(most)).await;
+    trial.local.at_the_eleventh_rules();
+    let id = MachineId::from("m-reached");
+    change_named(&trial.local, "m-reached", &|m| m.shape.memory = 256 * MIB);
+    until_did(&trial.processes, "m-reached", |did| {
+        did.contains(&Did::Resized {
+            cpus: 1,
+            memory: 256 * MIB,
+        })
+    })
+    .await;
+    let reached = |local: &crate::cluster::Local| -> Vec<(u64, u64)> {
+        local
+            .registered()
+            .into_iter()
+            .filter_map(|change| match change {
+                Change::Reached { asked, memory, .. } => Some((asked, memory)),
+                _ => None,
+            })
+            .collect()
+    };
+    assert!(
+        reached(&trial.local).is_empty(),
+        "a size reached whole is told nothing"
+    );
+    trial
+        .processes
+        .running
+        .lock()
+        .unwrap()
+        .values()
+        .for_each(|(_, vmm)| vmm.0.lock().unwrap().keeps_memory = Some(192 * MIB));
+    change_named(&trial.local, "m-reached", &|m| m.shape.memory = 128 * MIB);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while trial.local.state().machines[&id].shape.memory != 192 * MIB {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the record has what the machine reached");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while crate::waiting::holds(&id, crate::waiting::Source::Resize) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the machine no longer waits to be resized");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(reached(&trial.local), [(128 * MIB, 192 * MIB)], "told once");
+    let shrunk = did_of(&trial.processes, "m-reached")
+        .into_iter()
+        .filter(|did| {
+            *did == Did::Resized {
+                cpus: 1,
+                memory: 128 * MIB,
+            }
+        })
+        .count();
+    assert_eq!(shrunk, 1, "the shrink is asked once");
     trial.end().await;
 }
 
@@ -1027,67 +1107,6 @@ async fn a_hibernation_while_a_disk_in_use_leaves_waits_for_it_and_then_goes_on(
     trial.end().await;
 }
 
-/// A net given to a paused machine is not in its vmm until it runs: a
-/// hibernation asked before it is resumed waits, saying so, and the machine
-/// stays paused, never saved without the net its record has.
-#[tokio::test]
-async fn a_hibernation_of_a_machine_given_a_net_while_paused_waits_and_saves_nothing() {
-    let name = "hibernated-net-while-paused";
-    let trial = running_named(name, None).await;
-    wanted_in(&trial, name, Phase::Paused).await;
-    want(&trial.local, phase_of(name, Phase::Paused)).await;
-    change_named(&trial.local, name, &|m| {
-        m.shape.nets.push(Net {
-            name: "eth2".into(),
-            address: "10.64.2.3".into(),
-            scope: None,
-            routes: Vec::new(),
-        });
-    });
-    wanted_in(&trial, name, Phase::Hibernated).await;
-    assert_eq!(
-        hibernation_waits(name).await,
-        "its hibernation waits: a change made while it was paused has not taken effect: resume it first"
-    );
-    let state = trial.local.state();
-    assert_eq!(state.machines[&MachineId::from(name)].phase, Phase::Paused);
-    assert!(
-        !did_of(&trial.processes, name)
-            .iter()
-            .any(|did| matches!(did, Did::Saved(_)))
-    );
-    trial.end().await;
-}
-
-/// A disk given to a paused machine, which is then hibernated: the
-/// hibernation says at once that it waits, before anything waits on the
-/// disk, and saves nothing.
-#[tokio::test]
-async fn a_hibernation_of_a_machine_given_a_disk_while_paused_says_at_once_that_it_waits() {
-    let name = "hibernated-disk-while-paused";
-    let trial = running_named(name, None).await;
-    wanted_in(&trial, name, Phase::Paused).await;
-    want(&trial.local, phase_of(name, Phase::Paused)).await;
-    data_plugged(&trial, name);
-    let asked = Instant::now();
-    wanted_in(&trial, name, Phase::Hibernated).await;
-    assert_eq!(
-        hibernation_waits(name).await,
-        "its hibernation waits: a change made while it was paused has not taken effect: resume it first"
-    );
-    assert!(
-        asked.elapsed() < Duration::from_secs(5),
-        "said after {:?}, not at once",
-        asked.elapsed()
-    );
-    assert!(
-        !did_of(&trial.processes, name)
-            .iter()
-            .any(|did| matches!(did, Did::Saved(_)))
-    );
-    trial.end().await;
-}
-
 /// A capture asked right after a disk in use is taken from the machine in
 /// the record is not taken while the disk is still the machine's: the
 /// machine runs on, and the capture says why it waits.
@@ -1526,6 +1545,31 @@ async fn stopped_gently(trial: &Trial, name: &str) {
     want(&trial.local, phase_of(name, Phase::Stopped)).await;
 }
 
+/// A stop that is not forced lets a paused machine shut down: its init is
+/// asked to, with the stop's grace, as for a running machine.
+#[tokio::test]
+async fn a_paused_machine_stopped_without_force_is_let_shut_down() {
+    let name = "stopped-while-paused";
+    let trial = running_named(name, None).await;
+    want(
+        &trial.local,
+        Want::Want {
+            machine: name.into(),
+            phase: Phase::Paused,
+        },
+    )
+    .await;
+    want(&trial.local, phase_of(name, Phase::Paused)).await;
+    let before = trial.processes.stops.lock().unwrap().len();
+    stopped_gently(&trial, name).await;
+    assert_eq!(
+        &trial.processes.stops.lock().unwrap()[before..],
+        [7.0],
+        "init is asked to shut the paused machine down, with the stop's grace"
+    );
+    trial.end().await;
+}
+
 /// A stop that is not forced, met by a hibernation under way, lets the
 /// machine shut down where it runs: its init is asked to, with the stop's
 /// grace.
@@ -1819,5 +1863,210 @@ async fn a_capture_of_a_running_machine_waits_for_a_plug_not_made_yet_and_is_the
         taken.disks
     );
     assert!(did_of(&trial.processes, name).contains(&Did::Plugged("data".into())));
+    trial.end().await;
+}
+
+/// `name` paused, hibernated, and woken: the blocks and nets its vmm held
+/// when it saved the machine, and what the vmm that woke it did.
+async fn hibernated_and_woken(trial: &Trial, name: &str) -> (Vec<String>, Vec<Did>) {
+    wanted_in(trial, name, Phase::Hibernated).await;
+    tokio::time::timeout(Duration::from_secs(9), async {
+        while trial.local.state().machines[&MachineId::from(name)].phase != Phase::Hibernated {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "{name} is never hibernated: {:?}",
+            waiting::reason(&MachineId::from(name), waiting::Source::Hibernation)
+        )
+    });
+    let (blocks, nets) = super::SAVED_DEVICES
+        .lock()
+        .unwrap()
+        .get(name)
+        .cloned()
+        .expect("its vmm saved it");
+    wanted_in(trial, name, Phase::Running).await;
+    want(&trial.local, phase_of(name, Phase::Running)).await;
+    (
+        blocks.into_iter().chain(nets).collect(),
+        did_of(&trial.processes, name),
+    )
+}
+
+/// A paused machine given a disk, then hibernated, is saved as its vmm holds
+/// it, without the disk; woken, it is given the disk and init mounts it
+/// where it was asked, as a resume would have given it.
+#[tokio::test]
+async fn a_paused_machine_given_a_disk_is_hibernated_as_held_and_given_it_at_its_wake() {
+    let name = "hibernated-as-held-disk-given";
+    let trial = running_named(name, None).await;
+    until_did(&trial.processes, name, |did| {
+        did.contains(&began(&["eth0"], &[]))
+    })
+    .await;
+    wanted_in(&trial, name, Phase::Paused).await;
+    want(&trial.local, phase_of(name, Phase::Paused)).await;
+    data_plugged(&trial, name);
+    let (saved, _) = hibernated_and_woken(&trial, name).await;
+    assert_eq!(
+        saved,
+        ["root", "eth0"],
+        "saved without the disk given while paused"
+    );
+    let plugged = Did::Plugged("data".into());
+    until_did(&trial.processes, name, |did| {
+        after(did, &plugged, &began(&["eth0"], &["data"]))
+    })
+    .await;
+    trial.end().await;
+}
+
+/// A paused machine whose disk is taken from it, then hibernated: the
+/// hibernation waits, saying so, since only a guest that runs lets go of the
+/// disk and writes out what it held for it. The disk is not let go, nothing
+/// is saved; once the machine is resumed the disk leaves, and the
+/// hibernation goes through without it.
+#[tokio::test]
+async fn a_paused_machine_whose_disk_is_taken_waits_to_hibernate_until_the_disk_has_left() {
+    let name = "hibernated-as-held-disk-taken";
+    let trial = running_named(name, None).await;
+    data_plugged(&trial, name);
+    let mounted = began(&["eth0"], &["data"]);
+    until_did(&trial.processes, name, |did| did.contains(&mounted)).await;
+    wanted_in(&trial, name, Phase::Paused).await;
+    want(&trial.local, phase_of(name, Phase::Paused)).await;
+    change_named(&trial.local, name, &|m| {
+        m.disks.retain(|disk| disk.name != BlockName::from("data"));
+        m.begin = Some(begin_mounting(name, &[]));
+    });
+    wanted_in(&trial, name, Phase::Hibernated).await;
+    assert_eq!(
+        hibernation_waits(name).await,
+        "its hibernation waits: a change made while it was paused has not taken effect: resume it first"
+    );
+    let data = format!("{name}.data");
+    assert!(
+        !trial.here.lock().unwrap().dropped.contains(&data),
+        "the disk is not let go while its guest may still hold it"
+    );
+    assert!(
+        super::SAVED_DEVICES.lock().unwrap().get(name).is_none(),
+        "nothing is saved"
+    );
+    wanted_in(&trial, name, Phase::Running).await;
+    want(&trial.local, phase_of(name, Phase::Running)).await;
+    until_did(&trial.processes, name, |did| {
+        did.contains(&Did::Unplugged("data".into()))
+    })
+    .await;
+    wanted_in(&trial, name, Phase::Hibernated).await;
+    want(&trial.local, phase_of(name, Phase::Hibernated)).await;
+    let (blocks, _) = super::SAVED_DEVICES.lock().unwrap()[name].clone();
+    assert_eq!(blocks, ["root"], "saved once the disk has left");
+    trial.end().await;
+}
+
+/// A disk taken from a running machine that its guest has not let go of yet
+/// (a file open on it), the machine then paused and hibernated: the
+/// hibernation waits for the disk, as for any disk taken, and the disk is not
+/// let go mid-release.
+#[tokio::test]
+async fn a_disk_taken_before_a_pause_and_still_held_holds_the_paused_machine_s_hibernation() {
+    let name = "hibernated-as-held-disk-in-use";
+    let trial = running_named(name, None).await;
+    data_in_use_unplugged(&trial, name).await;
+    wanted_in(&trial, name, Phase::Paused).await;
+    want(&trial.local, phase_of(name, Phase::Paused)).await;
+    wanted_in(&trial, name, Phase::Hibernated).await;
+    assert_eq!(
+        hibernation_waits(name).await,
+        "its hibernation waits: a change made while it was paused has not taken effect: resume it first"
+    );
+    assert!(
+        !trial
+            .here
+            .lock()
+            .unwrap()
+            .dropped
+            .contains(&format!("{name}.data")),
+        "the disk is not let go mid-release"
+    );
+    assert!(
+        super::SAVED_DEVICES.lock().unwrap().get(name).is_none(),
+        "nothing is saved"
+    );
+    trial.end().await;
+}
+
+/// A paused machine given a net, then hibernated, is saved without it;
+/// woken, it is given the net and init is told of it.
+#[tokio::test]
+async fn a_paused_machine_given_a_net_is_hibernated_as_held_and_given_it_at_its_wake() {
+    let name = "hibernated-as-held-net-given";
+    let trial = running_named(name, None).await;
+    until_did(&trial.processes, name, |did| {
+        did.contains(&began(&["eth0"], &[]))
+    })
+    .await;
+    wanted_in(&trial, name, Phase::Paused).await;
+    want(&trial.local, phase_of(name, Phase::Paused)).await;
+    change_named(&trial.local, name, &|m| {
+        m.shape.nets.push(Net {
+            name: "eth2".into(),
+            address: "10.64.2.3".into(),
+            scope: None,
+            routes: Vec::new(),
+        });
+    });
+    let (saved, _) = hibernated_and_woken(&trial, name).await;
+    assert_eq!(
+        saved,
+        ["root", "eth0"],
+        "saved without the net given while paused"
+    );
+    let plugged = Did::Plugged("eth2".into());
+    until_did(&trial.processes, name, |did| {
+        after(did, &plugged, &began(&["eth0", "eth2"], &[]))
+    })
+    .await;
+    trial.end().await;
+}
+
+/// A paused machine whose net is taken from it, then hibernated, is saved
+/// with the net; woken, what stands in for the net is taken away.
+#[tokio::test]
+async fn a_paused_machine_whose_net_is_taken_is_hibernated_as_held_and_loses_it_at_its_wake() {
+    let name = "hibernated-as-held-net-taken";
+    let trial = running_named(name, None).await;
+    change_named(&trial.local, name, &|m| {
+        m.shape.nets.push(Net {
+            name: "eth2".into(),
+            address: "10.64.2.3".into(),
+            scope: None,
+            routes: Vec::new(),
+        });
+    });
+    until_did(&trial.processes, name, |did| {
+        did.contains(&Did::Plugged("eth2".into()))
+    })
+    .await;
+    wanted_in(&trial, name, Phase::Paused).await;
+    want(&trial.local, phase_of(name, Phase::Paused)).await;
+    change_named(&trial.local, name, &|m| {
+        m.shape.nets.retain(|net| net.name != NetName::from("eth2"));
+    });
+    let (saved, _) = hibernated_and_woken(&trial, name).await;
+    assert_eq!(
+        saved,
+        ["root", "eth0", "eth2"],
+        "saved with the net its vmm held"
+    );
+    until_did(&trial.processes, name, |did| {
+        did.contains(&Did::Unplugged("eth2".into()))
+    })
+    .await;
     trial.end().await;
 }

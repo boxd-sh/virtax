@@ -45,7 +45,10 @@ fn raised(index: u64, to: u32) -> EntryOf<Types> {
     entry(
         index,
         proto::Change {
-            change: Some(Kind::RaiseRules(proto::RaiseRules { to })),
+            change: Some(Kind::RaiseRules(proto::RaiseRules {
+                to,
+                judged: Vec::new(),
+            })),
         }
         .encode_to_vec(),
     )

@@ -626,6 +626,10 @@ pub struct Hearing {
     /// The storage server's volume questions not answered yet, and since
     /// when: each waits for this worker's view to catch up.
     volume_questions: Mutex<BTreeMap<u64, Instant>>,
+    /// The volumes a sweep ordered let go because no machine used them:
+    /// their storage server's answer is told the record only while no
+    /// machine has been given them since.
+    unused_drops: Mutex<BTreeSet<VolumeName>>,
     /// What the storage server told whole or kept of layers and points'
     /// states the cluster has no record of any more, for it to forget, so
     /// that it never tells them again.
@@ -676,6 +680,7 @@ impl Default for Hearing {
             unanswered: Mutex::default(),
             last_heard: Mutex::new(Instant::now()),
             volume_questions: Mutex::default(),
+            unused_drops: Mutex::default(),
             disk: Mutex::new(None),
             left: Mutex::default(),
             forgets: Mutex::default(),
@@ -779,6 +784,21 @@ impl Order {
         match (self, other) {
             (Order::Keep { point, .. }, Order::Keep { point: other, .. }) => point == other,
             _ => self == other,
+        }
+    }
+
+    /// What is left of this order, as it was sent, in `waiting`, an order
+    /// that still waits for its answer: the same order, or a bring of the
+    /// layers of it that are not here yet (one answered in part as each
+    /// layer comes). None when `waiting` is nothing of it.
+    fn left_in(&self, waiting: &Order) -> Option<Order> {
+        match (self, waiting) {
+            (Order::Bring(sent), Order::Bring(left))
+                if !left.is_empty() && left.iter().all(|layer| sent.contains(layer)) =>
+            {
+                Some(waiting.clone())
+            }
+            _ => waiting.same(self).then(|| self.clone()),
         }
     }
 }
@@ -1166,6 +1186,24 @@ impl Hearing {
     /// How many conversations with the storage server have begun: what a
     /// worker gave it that is not followed by an answer, such as a disk's
     /// size, is given again once this grows.
+    /// Notes that `volume` is ordered let go because no machine uses it.
+    pub fn unused_drop(&self, volume: &VolumeName) {
+        self.unused_drops
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(volume.clone());
+    }
+
+    /// Whether `volume` was ordered let go as unused, forgetting it: a mark
+    /// answers its own Drop only, and goes when that Drop is answered,
+    /// fails, or another letting-go of the volume is ordered.
+    pub fn was_unused_drop(&self, volume: &VolumeName) -> bool {
+        self.unused_drops
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(volume)
+    }
+
     pub fn conversations(&self) -> u64 {
         self.conversations
             .load(std::sync::atomic::Ordering::Acquire)
@@ -1185,6 +1223,11 @@ impl Hearing {
             return;
         }
         tracing::warn!(orders = ?cut, "{STARTED_AGAIN}");
+        for order in &cut {
+            if let Order::Drop { volume, .. } = order {
+                self.was_unused_drop(volume);
+            }
+        }
         self.change(|heard| {
             for order in &cut {
                 heard.failed.push((order.clone(), STARTED_AGAIN.to_owned()));
@@ -1193,7 +1236,9 @@ impl Hearing {
         self.answered(|waiting| cut.iter().any(|order| waiting.same(order)));
     }
 
-    /// The orders of `sent` that are not answered yet.
+    /// What is left of the orders of `sent` that are not answered yet: of a
+    /// bring answered in part, the layers not here yet. Each waiting order is
+    /// the rest of one sent order at most.
     fn still_unanswered(
         &self,
         sent: &[(Order, Option<virtax_program::TraceContext>)],
@@ -1202,9 +1247,37 @@ impl Hearing {
             .unanswered
             .lock()
             .expect("the unanswered orders are not poisoned");
+        // Each waiting order is given once, as the rest of one order sent:
+        // first every order still waiting as it was sent, then a bring
+        // answered in part for each sent bring that has none yet.
+        let mut used = vec![false; unanswered.len()];
+        let mut rest: Vec<Option<Order>> = sent
+            .iter()
+            .map(|(order, _)| {
+                let at = unanswered
+                    .iter()
+                    .enumerate()
+                    .position(|(at, waiting)| !used[at] && waiting.same(order))?;
+                used[at] = true;
+                Some(order.clone())
+            })
+            .collect();
+        for ((order, _), found) in sent.iter().zip(rest.iter_mut()) {
+            if found.is_some() {
+                continue;
+            }
+            let at = unanswered
+                .iter()
+                .enumerate()
+                .position(|(at, waiting)| !used[at] && order.left_in(waiting).is_some());
+            if let Some(at) = at {
+                used[at] = true;
+                *found = order.left_in(&unanswered[at]);
+            }
+        }
         sent.iter()
-            .filter(|(order, _)| unanswered.iter().any(|waiting| waiting.same(order)))
-            .cloned()
+            .zip(rest)
+            .filter_map(|((_, trace), rest)| rest.map(|rest| (rest, trace.clone())))
             .collect()
     }
 
@@ -1518,6 +1591,73 @@ pub async fn heard_for_test<C: Cluster>(cluster: &C, heard: &Hearing, told: wire
     let _ = hear(cluster, heard, said).await;
 }
 
+/// Says, for each machine on this worker, whether one of its disks waits
+/// for room in the pool or on this worker's own disk, as the storage server
+/// told; a storage server of a build before the latter tells no disk of it.
+async fn told_waiting<C: Cluster>(cluster: &C, waiting: wire::TellWaiting) {
+    use crate::waiting::{Source, over, says};
+    let pool: BTreeSet<String> = waiting.volumes.into_iter().collect();
+    let here: BTreeSet<String> = waiting.disk.into_iter().collect();
+    let state = cluster.state();
+    let pool_why = match cluster.no_piece() {
+        Some(why) => why,
+        None => match pool.is_empty() {
+            true => String::new(),
+            false => pool_waits(cluster, state.segment).await,
+        },
+    };
+    let here_why = format!(
+        "its disk waits for room on the worker {}'s own disk, which has {} free, under the {} it keeps for itself",
+        cluster.node(),
+        in_gib(waiting.free),
+        in_gib(waiting.reserve)
+    );
+    for (id, machine) in &state.machines {
+        if machine.on.as_ref() != Some(cluster.node()) {
+            continue;
+        }
+        let waits = |volumes: &BTreeSet<String>| {
+            machine
+                .disks
+                .iter()
+                .any(|disk| volumes.contains(&disk.volume.0))
+        };
+        for (source, volumes, why) in [
+            (Source::PoolRoom, &pool, &pool_why),
+            (Source::DiskRoom, &here, &here_why),
+        ] {
+            match waits(volumes) {
+                true => says(id, source, why),
+                false => over(id, source),
+            }
+        }
+    }
+}
+
+/// What a disk waiting for room in the pool says: what the pool has free for
+/// this worker, and what it keeps for new disks, points and memory, as the
+/// worker's own disk's words have them; as before when the cluster cannot say.
+async fn pool_waits<C: Cluster>(cluster: &C, segment: u64) -> String {
+    match cluster.pool_room().await {
+        Some((free, kept)) => format!(
+            "its disk waits for room in the pool, which has {} free for the worker {}, under the {} it keeps for new disks, points and memory",
+            in_gib(free.saturating_mul(segment)),
+            cluster.node(),
+            in_gib(kept.saturating_mul(segment))
+        ),
+        None => String::from("its disk waits for room in the pool to be freed"),
+    }
+}
+
+/// Bytes in GiB to a tenth, the tenth cut down, as the pool's words have them.
+fn in_gib(bytes: u64) -> String {
+    const GIB: u64 = 1 << 30;
+    match bytes % GIB {
+        0 => format!("{} GiB", bytes / GIB),
+        rest => format!("{}.{} GiB", bytes / GIB, rest * 10 / GIB),
+    }
+}
+
 async fn hear<C: Cluster>(
     cluster: &C,
     heard: &Hearing,
@@ -1558,6 +1698,9 @@ async fn hear<C: Cluster>(
                         "the storage server says an order failed"
                     );
                     let answered = order.clone();
+                    if let Order::Drop { volume, .. } = &answered {
+                        heard.was_unused_drop(volume);
+                    }
                     heard.change(|heard| {
                         // A KnownStore that failed is ordered again after a
                         // pause that grows with each failure in a row: until
@@ -1677,6 +1820,7 @@ async fn hear<C: Cluster>(
                     if heard.keeps_held(&VolumeName::from(dropped.volume.clone())) =>
                 {
                     let volume = VolumeName::from(dropped.volume);
+                    heard.was_unused_drop(&volume);
                     tracing::error!(%volume, "{DROPPED_NOT_SERVED}");
                     let cut = heard.unanswered(&|order| {
                         matches!(order, Order::Drop { volume: of, .. } | Order::GiveUp(of) if *of == volume)
@@ -1728,10 +1872,36 @@ async fn hear<C: Cluster>(
                         heard.behind.remove(&volume);
                         heard.dropped.insert(volume);
                     });
-                    cluster.register(Change::Dropped {
-                        volumes: vec![dropped.volume.into()],
-                        by: cluster.node().clone(),
-                    });
+                    // A volume let go because no machine used it, and given
+                    // to one since (a plug that landed before this answer):
+                    // the record keeps it held here, where it is about to be
+                    // served, and nothing tells it let go.
+                    let volume = VolumeName::from(dropped.volume.clone());
+                    // Only a machine of this worker's is served here: one on
+                    // it, arriving or moving to it. A plug onto another
+                    // worker's machine is refused while this one holds it.
+                    let given = heard.was_unused_drop(&volume) && {
+                        let state = cluster.state();
+                        let node = Some(cluster.node().clone());
+                        state
+                            .volumes
+                            .get(&volume)
+                            .is_some_and(|found| found.open == node)
+                            || state.machines.values().any(|machine| {
+                                (machine.on == node
+                                    || machine.arriving == node
+                                    || machine.moving == node)
+                                    && machine.disks.iter().any(|disk| disk.volume == volume)
+                            })
+                    };
+                    if given {
+                        tracing::info!(%volume, "a volume let go because no machine used it was given to one meanwhile: it is not told let go");
+                    } else {
+                        cluster.register(Change::Dropped {
+                            volumes: vec![dropped.volume.into()],
+                            by: cluster.node().clone(),
+                        });
+                    }
                 }
                 T::Released(released) => {
                     tracing::info!(
@@ -1818,29 +1988,7 @@ async fn hear<C: Cluster>(
                             .collect(),
                     );
                 }
-                T::Waiting(waiting) => {
-                    let volumes: std::collections::BTreeSet<String> =
-                        waiting.volumes.into_iter().collect();
-                    let state = cluster.state();
-                    let why = cluster.no_piece().unwrap_or_else(|| {
-                        String::from("its disk waits for room in the pool to be freed")
-                    });
-                    for (id, machine) in &state.machines {
-                        if machine.on.as_ref() != Some(cluster.node()) {
-                            continue;
-                        }
-                        match machine
-                            .disks
-                            .iter()
-                            .any(|disk| volumes.contains(&disk.volume.0))
-                        {
-                            true => {
-                                crate::waiting::says(id, crate::waiting::Source::PoolRoom, &why)
-                            }
-                            false => crate::waiting::over(id, crate::waiting::Source::PoolRoom),
-                        }
-                    }
-                }
+                T::Waiting(waiting) => told_waiting(cluster, waiting).await,
                 T::Saving(saving) => heard.change(|heard| {
                     heard.saving.insert(
                         MemoryLayerName::from(saving.layer),
@@ -2664,6 +2812,8 @@ pub async fn answer<C: Cluster>(cluster: &C, asked: wire::Asked) -> wire::Answer
 #[cfg(test)]
 mod answer_tests;
 #[cfg(test)]
+mod bring_again_tests;
+#[cfg(test)]
 mod dropped_tests;
 #[cfg(test)]
 mod given_back_tests;
@@ -2677,6 +2827,8 @@ mod known_tests;
 mod own_left_tests;
 #[cfg(test)]
 mod pins_tests;
+#[cfg(test)]
+mod waiting_tests;
 
 #[cfg(test)]
 mod tests {

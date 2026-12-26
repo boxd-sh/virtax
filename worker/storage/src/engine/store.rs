@@ -178,7 +178,7 @@ fn chunk_writer_with(
                 while let Some(batch) = queue.batch(KEEP_BATCH) {
                     if tight.load(Ordering::Acquire) {
                         for stored in &batch {
-                            stored.store.fetch_ended(stored.fetch.chunk);
+                            stored.store.fetch_ended(&stored.fetch);
                         }
                     } else if keep_all(&batch) {
                         super::shared::said_droppable(&said);
@@ -362,7 +362,7 @@ impl KeepQueue {
         }
         for stored in taken {
             self.went(stored.store.chunk);
-            store.fetch_ended(stored.fetch.chunk);
+            store.fetch_ended(&stored.fetch);
         }
     }
 
@@ -568,15 +568,40 @@ pub fn link_of(dir: &Path) -> io::Result<Option<(String, String)>> {
         .and_then(|state| Some((state.follows?, state.layer))))
 }
 
-/// Takes away the link of the layer whose dir is `dir`: its `follows` file,
-/// and the link in its record if the record carries one, the record written
-/// again without it and made safe.
-pub fn forget_link(dir: &Path) -> std::io::Result<()> {
-    match fs::remove_file(dir.join(FOLLOWS)) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
+/// Takes away the link of the layer whose dir is `dir`, for good: its
+/// `follows` file, its removal made safe, and the link in its record if the
+/// record carries one, the record written again without it and made safe.
+/// Removes the `follows` file of the layer whose dir is `dir`, for good: the
+/// dir is synced after, so that a power loss never puts the file back. Every
+/// removal of a link goes through here: a file put back, whole or torn,
+/// beside the layer's record would be taken as a link again.
+pub fn remove_link(dir: &Path) -> std::io::Result<()> {
+    let link = dir.join(FOLLOWS);
+    match fs::remove_file(&link) {
+        Ok(()) => {
+            crate::durable::removed(&link);
+            sync_dir(dir)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
     }
+}
+
+/// Syncs layer dir `dir`: what was removed from it is removed for good.
+pub fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    if crate::durable::sync_fails(dir) {
+        return Err(io::Error::other("the sync of the layer's dir failed"));
+    }
+    fs::File::open(dir)?.sync_all()?;
+    crate::durable::dir_synced(dir);
+    Ok(())
+}
+
+pub fn forget_link(dir: &Path) -> std::io::Result<()> {
+    // For good before the layer it named is written again: a power loss that
+    // put the link back would have the next start go on in the layer the
+    // freeze made, over what was written since.
+    remove_link(dir)?;
     let path = dir.join("layer");
     let Some(state) = fs::read(&path)
         .ok()
@@ -747,6 +772,11 @@ impl LayerStore {
         // and xfs have already committed the dir's making, so this one most
         // often finds nothing left to write.
         if made && record == Record::Synced {
+            if crate::durable::record_fails(store.dir()) {
+                return Err(io(format!("syncing {}", root.display()))(io::Error::other(
+                    "the sync of the layers' root failed",
+                )));
+            }
             fs::File::open(root)
                 .and_then(|parent| parent.sync_all())
                 .map_err(io(format!("syncing {}", root.display())))?;
@@ -929,14 +959,15 @@ impl LayerStore {
     /// set aside, which the caller deletes. Chunks still waiting to be kept
     /// are let go of, not kept: it waits only for those a keeper has in hand.
     pub fn drop_below(&self, to: u64) -> Result<Vec<PathBuf>, StoreError> {
+        // Set until the drop ends: a fetch that ends while it forgets what
+        // was kept and sets the files aside is handed to its reader and not
+        // kept, so nothing is recorded kept in a file set aside.
         self.dropping.store(true, Ordering::Release);
-        {
-            let _dropping = std::mem::DropGuard::new(&self.dropping, |dropping| {
-                dropping.store(false, Ordering::Release);
-            });
-            self.writer.handle.queue.withdraw(self);
-            self.fetches_ended();
-        }
+        let _dropping = std::mem::DropGuard::new(&self.dropping, |dropping| {
+            dropping.store(false, Ordering::Release);
+        });
+        self.writer.handle.queue.withdraw(self);
+        self.fetches_ended();
         let from = self.local_from();
         let local_from = if from == u64::MAX { from } else { from.max(to) };
         if local_from != from {
@@ -973,6 +1004,8 @@ impl LayerStore {
             have.extend((0..words).map(|_| AtomicU64::new(0)));
         }
         self.local_from.store(local_from, Ordering::Release);
+        #[cfg(test)]
+        tests::between_forgetting_and_setting_aside();
         let doomed: Vec<u32> = self
             .ordinal_files()
             .into_iter()
@@ -1096,7 +1129,7 @@ impl LayerStore {
 
     /// The local file of segment `ordinal` as it is, for a read: one that is
     /// not there is a failure, never an empty file.
-    fn existing(&self, ordinal: u32) -> Result<Arc<File>, StoreError> {
+    pub(super) fn existing(&self, ordinal: u32) -> Result<Arc<File>, StoreError> {
         if let Some(file) = self
             .files
             .read()
@@ -1163,6 +1196,7 @@ impl LayerStore {
     }
 
     pub fn sync(&self, ordinal: u32) -> Result<(), StoreError> {
+        crate::durable::copy_waits(&self.dir.join(ordinal.to_string()));
         let synced = match crate::durable::sync_fails(&self.dir.join(ordinal.to_string())) {
             true => Err(io::Error::other("the disk failed to write the copy out")),
             false => self.file(ordinal)?.sync_data(),
@@ -1503,16 +1537,20 @@ impl LayerStore {
             place.pool.read_into_then(
                 start + from,
                 BUFFERS.take((to - from) as usize),
-                Box::new(move |read| store.arrived(&fetch_then, from, read)),
+                Box::new(move |read| store.arrived(&fetch_then, from, to, read)),
             );
         }
         Ok(Some((fetch, true)))
     }
 
+    /// Takes what the pool answered for the chunk's bytes `from..to`: each
+    /// grain of it here, or each failed, so that every reader waiting on any
+    /// of them is answered.
     fn arrived(
         self: &Arc<Self>,
         fetch: &Arc<Fetch>,
         from: u64,
+        to: u64,
         read: Result<Vec<u8>, PoolFailure>,
     ) {
         let Ok(mut state) = fetch.state.lock() else {
@@ -1557,8 +1595,11 @@ impl LayerStore {
                 {
                     fetched = Some(crate::metered::Moved::Failed);
                 }
-                state.pieces[first] = PieceState::Failed(failure);
-                self.fetch_ended(fetch.chunk);
+                let last = to.div_ceil(GRAIN) as usize;
+                for grain in &mut state.pieces[first..last] {
+                    *grain = PieceState::Failed(failure.clone());
+                }
+                self.fetch_ended(fetch);
                 false
             }
         };
@@ -1573,7 +1614,7 @@ impl LayerStore {
                 fetch: Arc::clone(fetch),
             };
             if self.dropping.load(Ordering::Acquire) || self.writer.offer(stored).is_err() {
-                self.fetch_ended(fetch.chunk);
+                self.fetch_ended(fetch);
             }
         }
     }
@@ -1618,14 +1659,20 @@ impl LayerStore {
             })
             .collect();
         for fetch in fetches {
-            self.fetch_ended(fetch.chunk);
+            self.fetch_ended(fetch);
         }
         kept
     }
 
-    pub(super) fn fetch_ended(&self, chunk: u64) {
-        if let Ok(mut fetching) = self.fetching.lock() {
-            fetching.remove(&chunk);
+    /// Ends `fetch`: its chunk is no longer being fetched, unless a later
+    /// fetch of it has begun since, which stays until it ends itself.
+    pub(super) fn fetch_ended(&self, fetch: &Fetch) {
+        if let Ok(mut fetching) = self.fetching.lock()
+            && fetching
+                .get(&fetch.chunk)
+                .is_some_and(|current| std::ptr::eq(Arc::as_ptr(current), fetch))
+        {
+            fetching.remove(&fetch.chunk);
         }
         self.fetched.notify_all();
     }
@@ -1692,6 +1739,44 @@ impl LayerStore {
 mod tests {
     use super::*;
 
+    /// A link removed by `remove_link` stays removed across a power loss:
+    /// its dir is synced after the file goes. Removed without that sync,
+    /// the power loss puts it back.
+    #[cfg(feature = "testing")]
+    #[test]
+    fn a_link_removed_stays_removed_across_a_power_loss() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        crate::durable::watch(root.path());
+        for synced in [true, false] {
+            let dir = root.path().join(format!("v-{synced}"));
+            fs::create_dir_all(&dir).expect("a layer's dir");
+            let link = dir.join(FOLLOWS);
+            fs::write(&link, "v-0\nv-1\n").expect("a link");
+            fs::File::open(&link)
+                .and_then(|file| file.sync_all())
+                .expect("made safe");
+            crate::durable::synced(&link);
+            match synced {
+                true => remove_link(&dir).expect("removed"),
+                false => {
+                    fs::remove_file(&link).expect("removed");
+                    crate::durable::removed(&link);
+                }
+            }
+        }
+        crate::durable::PowerLoss::cut(root.path())
+            .come_back()
+            .expect("the disk comes back");
+        assert!(
+            !root.path().join("v-true").join(FOLLOWS).exists(),
+            "a link remove_link removed stays removed"
+        );
+        assert!(
+            root.path().join("v-false").join(FOLLOWS).exists(),
+            "a removal its dir's sync never made safe is put back (the model's control)"
+        );
+    }
+
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum Event {
         Synced,
@@ -1714,6 +1799,56 @@ mod tests {
 
     pub(super) fn recorded(chunk: u64) {
         EVENTS.with(|events| events.borrow_mut().push(Event::Recorded(chunk)));
+    }
+
+    thread_local! {
+        static BETWEEN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// Runs, once, what a test set to run in a drop between its forgetting
+    /// what was kept and its setting the files aside.
+    pub(super) fn between_forgetting_and_setting_aside() {
+        if let Some(hook) = BETWEEN.with(|between| between.borrow_mut().take()) {
+            hook();
+        }
+    }
+
+    /// A chunk whose fetch begins while a drop forgets what was kept, and
+    /// ends before it sets the files aside, is never recorded kept in a file
+    /// set aside: the next read has the pool's bytes.
+    #[test]
+    fn a_chunk_fetched_while_a_drop_sets_its_files_aside_is_read_from_the_pool_after_it() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let bytes: Vec<u8> = (0..1u32 << 20).map(|at| (at % 251) as u8 + 1).collect();
+        let (kept, _queue) = Keeping::new(u64::MAX);
+        let (store, _pool) = pooled_store(root.path(), kept.clone(), &bytes);
+        let mut read = vec![0; 4096];
+        store.read(0, &mut read).expect("a read from the pool");
+        let stored = kept
+            .next(Duration::from_secs(5))
+            .expect("the fetched chunk waits to be kept");
+        assert!(stored.store.keep(&stored.fetch), "the first chunk is kept");
+        let fetched = Arc::clone(&store);
+        let keeping = kept.clone();
+        BETWEEN.with(|between| {
+            *between.borrow_mut() = Some(Box::new(move || {
+                let chunk = 1;
+                let _ = fetched.fetching(chunk, 0, fetched.chunk).expect("a fetch");
+                if let Some(stored) = keeping.next(Duration::from_millis(500)) {
+                    let _ = stored.store.keep(&stored.fetch);
+                }
+            }));
+        });
+        let doomed = store.drop_below(0).expect("the drop");
+        for path in &doomed {
+            fs::remove_file(path).expect("the files set aside are deleted");
+        }
+        let at = usize::try_from(store.chunk).expect("a chunk");
+        let mut again = vec![0; 4096];
+        store
+            .read(store.chunk, &mut again)
+            .expect("a read after the drop has the pool's bytes");
+        assert_eq!(again, bytes[at..at + 4096]);
     }
 
     pub(super) fn cached() {
@@ -2262,6 +2397,172 @@ mod tests {
             bytes[8192..8192 + 4096],
             "the pool's bytes, never zeros"
         );
+    }
+
+    /// A file pool whose reads, once `armed`, are held until the test
+    /// answers each of them.
+    struct HeldReads {
+        inner: super::super::pool::FilePool,
+        armed: std::sync::atomic::AtomicBool,
+        held: Mutex<Vec<(u64, usize, super::super::pool::ReadDone)>>,
+    }
+
+    impl super::super::pool::PoolIo for HeldReads {
+        fn size(&self) -> u64 {
+            self.inner.size()
+        }
+        fn block(&self) -> u32 {
+            self.inner.block()
+        }
+        fn read(&self, at: u64, into: &mut [u8]) -> Result<(), PoolFailure> {
+            self.inner.read(at, into)
+        }
+        fn write(&self, at: u64, data: &[u8]) -> Result<(), PoolFailure> {
+            self.inner.write(at, data)
+        }
+        fn write_zeroes(&self, at: u64, len: u64) -> Result<(), PoolFailure> {
+            self.inner.write_zeroes(at, len)
+        }
+        fn flush(&self) -> Result<(), PoolFailure> {
+            self.inner.flush()
+        }
+        fn read_then(&self, at: u64, len: usize, done: super::super::pool::ReadDone) {
+            match self.armed.load(Ordering::SeqCst) {
+                true => self.held.lock().expect("held").push((at, len, done)),
+                false => self.inner.read_then(at, len, done),
+            }
+        }
+        fn write_then(&self, at: u64, data: Arc<[u8]>, done: super::super::pool::WriteDone) {
+            self.inner.write_then(at, data, done);
+        }
+    }
+
+    impl HeldReads {
+        fn holding(&self) -> usize {
+            self.held.lock().expect("held").len()
+        }
+
+        /// Answers the held read that began at `at`: failed, or read.
+        fn answer(&self, at: u64, fail: bool) {
+            use super::super::pool::PoolIo as _;
+            let taken = {
+                let mut held = self.held.lock().expect("held");
+                let index = held
+                    .iter()
+                    .position(|(from, _, _)| *from == at)
+                    .expect("a read held there");
+                held.remove(index)
+            };
+            let (at, len, done) = taken;
+            match fail {
+                true => done(Err(PoolFailure(
+                    "a read the pool did not answer".to_owned(),
+                ))),
+                false => self.inner.read_then(at, len, done),
+            }
+        }
+    }
+
+    /// A chunk fetched in two commands, both failing, the second only once a
+    /// later fetch of the chunk has begun: that later fetch stays the chunk's
+    /// fetch until it ends itself, and a drop's wait for fetches waits for it.
+    #[test]
+    fn a_fetch_that_fails_twice_ends_itself_and_no_later_fetch_of_its_chunk() {
+        use super::super::cluster::{NodeName, PoolName, Segment, Use};
+        use super::super::place::Pools;
+        use super::super::pool::{FilePool, PoolIo};
+        const SEGMENT: u64 = 1 << 20;
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let pooled = tempfile::tempdir().expect("a temporary directory");
+        let bytes = layer_bytes();
+        let held = Arc::new(HeldReads {
+            inner: FilePool::create(&pooled.path().join("pool"), 4 * SEGMENT, 512)
+                .expect("a file pool"),
+            armed: std::sync::atomic::AtomicBool::new(false),
+            held: Mutex::new(Vec::new()),
+        });
+        held.write(0, &bytes)
+            .expect("the pool takes the layer's bytes");
+        let pool: Arc<dyn PoolIo> = Arc::clone(&held) as Arc<dyn PoolIo>;
+        let pools = Pools::new(
+            NodeName::from("worker-0"),
+            SEGMENT,
+            HashMap::from([(PoolName::from("pool-a"), pool)]),
+        )
+        .expect("the pools");
+        let place = pools
+            .place(&Segment {
+                on: PoolName::from("pool-a"),
+                at: 0,
+                usage: Use::Free,
+            })
+            .expect("a place");
+        // Nothing waits to be kept: a fetch ends as its chunk is handed over.
+        let (kept, _queue) = Keeping::new(0);
+        let store = LayerStore::open(
+            root.path(),
+            "v-0",
+            SEGMENT,
+            SEGMENT / 4,
+            Opening::Pooled { end: SEGMENT },
+            kept,
+        )
+        .expect("the store opens")
+        .expect("the store is there");
+        store.set_place(0, place);
+        held.armed.store(true, Ordering::SeqCst);
+        let read = |at: u64| {
+            let store = Arc::clone(&store);
+            std::thread::spawn(move || {
+                let mut into = vec![0; 4096];
+                store.read(at, &mut into)
+            })
+        };
+        let wait_holding = |count: usize| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while held.holding() < count {
+                assert!(Instant::now() < deadline, "{count} reads held");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        // The chunk of 256 KiB in two commands: the asked 64 KiB, then the rest.
+        let first = read(0);
+        wait_holding(2);
+        held.answer(0, true);
+        assert!(
+            first.join().expect("a reader").is_err(),
+            "the first read fails"
+        );
+        let later = read(0);
+        wait_holding(3);
+        // The first fetch's other command fails too, after the later began.
+        held.answer(64 << 10, true);
+        assert!(
+            store.fetching.lock().expect("the fetches").contains_key(&0),
+            "the later fetch is still the chunk's fetch"
+        );
+        let waiting = {
+            let store = Arc::clone(&store);
+            std::thread::spawn(move || store.fetches_ended())
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            !waiting.is_finished(),
+            "a wait for fetches waits for the later one"
+        );
+        held.armed.store(false, Ordering::SeqCst);
+        while held.holding() > 0 {
+            let at = held.held.lock().expect("held")[0].0;
+            held.answer(at, false);
+        }
+        let read_later = later.join().expect("a reader");
+        assert!(
+            read_later.is_ok(),
+            "the later read is answered: {read_later:?}"
+        );
+        waiting
+            .join()
+            .expect("the wait ends once the later fetch has");
     }
 
     fn layer_bytes() -> Vec<u8> {
