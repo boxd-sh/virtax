@@ -1810,9 +1810,22 @@ fn a_layer_that_only_grows_is_lent_nothing_and_says_what_it_waits_for() {
     assert_eq!(still.borrowed, 0, "{still:?}");
     assert!(still.pushed < still.end, "it waits: {still:?}");
     hand_back(&place, usize::MAX);
-    settle(&source);
-    let done = stats(&source, "v-0");
-    assert_eq!(done.pushed, done.end, "{done:?}");
+    // Room from outside: the push goes on, and the cleaner, which the pool's
+    // room lets copy again, may append to the log after a settle has seen
+    // its end; what is asked is that the pool comes to have all of it.
+    let since = Instant::now();
+    let done = loop {
+        settle(&source);
+        let now = stats(&source, "v-0");
+        if now.pushed == now.end {
+            break now;
+        }
+        assert!(
+            since.elapsed() < Duration::from_secs(60),
+            "the pool comes to have all of the log: {now:?}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
     assert_eq!(done.borrowed, 0, "{done:?}");
     model.check(&disk);
 }

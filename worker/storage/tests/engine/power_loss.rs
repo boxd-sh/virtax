@@ -1271,6 +1271,9 @@ fn a_freeze_that_cannot_make_its_new_layer_leaves_no_link() {
     scribble(&mut model, &disk, 96, 12);
     disk.flush().expect("a flush");
     drop(disk);
+    // What the power loss may take is what is not pushed yet: in the pool
+    // first, the disk reads as written after it.
+    settle(&engine);
     power_lost(&root, engine);
     assert!(!a_link_to(&root, "v-0"), "nor after the power loss");
     let before = place.record.told().len();
