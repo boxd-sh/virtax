@@ -695,6 +695,14 @@ pub enum Change {
         machine: MachineId,
         why: Option<String>,
     },
+    /// From the eleventh rules: the memory a running machine has after a
+    /// resize to `asked` its guest could not give up all of. The record
+    /// takes it as the machine's memory while it still has what was asked.
+    Reached {
+        machine: MachineId,
+        asked: u64,
+        memory: u64,
+    },
 }
 
 impl State {
@@ -1747,6 +1755,20 @@ impl State {
                 .get(machine)
                 .map(|_| ())
                 .ok_or_else(|| Refused::NoSuchMachine(machine.clone())),
+            Change::Reached {
+                machine,
+                asked,
+                memory,
+            } => {
+                let found = self
+                    .machines
+                    .get_mut(machine)
+                    .ok_or_else(|| Refused::NoSuchMachine(machine.clone()))?;
+                if found.shape.memory == *asked && found.moving.is_none() {
+                    found.shape.memory = *memory;
+                }
+                Ok(())
+            }
         }
     }
 

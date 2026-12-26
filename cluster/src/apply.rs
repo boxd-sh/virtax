@@ -5068,7 +5068,12 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
         Some(Reported::HoldsNothing(layer)) if crate::rules::tenth(state) => {
             holds_nothing::said(state, &layer)
         }
-        Some(Reported::HoldsNothing(_)) | None => Err(malformed("what was reported")),
+        Some(Reported::Reached(reached)) if crate::rules::eleventh(state) => {
+            reached::said(state, reached, &by)
+        }
+        Some(Reported::HoldsNothing(_) | Reported::Reached(_)) | None => {
+            Err(malformed("what was reported"))
+        }
     }
 }
 
@@ -5907,6 +5912,9 @@ pub(crate) mod eleventh;
 mod granted_set_tests;
 
 mod holds_nothing;
+mod reached;
+#[cfg(test)]
+mod reached_tests;
 
 pub(crate) mod images;
 pub mod made_empty;
