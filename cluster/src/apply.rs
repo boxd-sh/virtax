@@ -4983,6 +4983,10 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
                 fail_point(state, &taken.point, String::from(TAKEN_FROM_THE_MACHINE));
                 return noted();
             }
+            if tops.swapped {
+                fail_point(state, &taken.point, String::from(PUT_IN_ITS_PLACE));
+                return noted();
+            }
             let tops = tops.named;
             let mut of = of;
             for disk in &mut of.disks {
@@ -5250,6 +5254,12 @@ fn read_through<'a>(capture: &'a proto::HeldCapture, layer: &'a str) -> &'a str 
 const TAKEN_FROM_THE_MACHINE: &str =
     "a disk of its machine was taken from the machine before the point was taken";
 
+/// From the eleventh rules, why a point fails whose disk the worker's word
+/// names over another disk than its machine's: one was put in its place
+/// before the point was taken.
+const PUT_IN_ITS_PLACE: &str =
+    "another disk was put in the place of a disk of its machine before the point was taken";
+
 /// What the worker's word names of a held point's disks: the chain each one
 /// it names takes, and whether a disk whose capture is noted is one the word
 /// names nothing for, its machine's disk unplugged before the worker took
@@ -5258,6 +5268,10 @@ const TAKEN_FROM_THE_MACHINE: &str =
 struct HeldChains {
     named: Vec<HeldChain>,
     missing: bool,
+    /// From the eleventh rules: a block whose capture is noted that the word
+    /// names over another disk than the machine's at the capture, one put in
+    /// its place before the worker took the point.
+    swapped: bool,
 }
 
 /// The chain a point's disk takes from the worker's word, with the disk of
@@ -5293,6 +5307,7 @@ fn held_capture_chains(
     };
     let mut named = Vec::new();
     let mut missing = false;
+    let mut swapped = false;
     for disk in &point.disks {
         let Some(machine_disk) = blocks(point.shape.as_ref())
             .find(|block| block.name == disk.name)
@@ -5311,6 +5326,13 @@ fn held_capture_chains(
             missing = true;
             continue;
         };
+        if crate::rules::eleventh(state)
+            && !taken.volume.is_empty()
+            && taken.volume != machine_disk.name
+        {
+            swapped = true;
+            continue;
+        }
         let frozen: Vec<&proto::ChainLayer> = machine_disk
             .chain
             .iter()
@@ -5350,7 +5372,11 @@ fn held_capture_chains(
             }),
         });
     }
-    Ok(HeldChains { named, missing })
+    Ok(HeldChains {
+        named,
+        missing,
+        swapped,
+    })
 }
 
 /// Why a worker's word that it took `point` changes nothing: the cluster has
