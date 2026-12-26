@@ -105,7 +105,7 @@ async fn start(
     );
     let mapping = shown.mapping();
     tokio::task::spawn_blocking(move || {
-        let (out, mut written) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (out, mut written) = virtax_vmm::vm::serial::output();
         std::thread::spawn(move || {
             while let Some(bytes) = written.blocking_recv() {
                 print!("{}", String::from_utf8_lossy(&bytes));
@@ -438,7 +438,7 @@ async fn a_machine_carried_on_keeps_its_plugged_disk() {
 
     plug(&vm, &late).await;
     seen(&channel, "late", true, "plugged").await;
-    vm.pause();
+    let _ = vm.pause();
     let state = virtax_vmm::saved::decode(&virtax_vmm::saved::encode(
         &vm.save().expect("the machine is saved"),
     ))

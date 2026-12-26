@@ -101,7 +101,7 @@ pub struct Setup<'a> {
     pub memory: &'a Backing,
     pub storage: &'a Storage,
     pub assets: Option<Arc<Mapping>>,
-    pub out: UnboundedSender<Vec<u8>>,
+    pub out: serial::Output,
     pub endings: UnboundedSender<Ending>,
 }
 
@@ -811,7 +811,7 @@ struct Built {
     assets: Option<memory::Shown>,
     serial: Arc<Mutex<serial::Port>>,
     interrupt: EventFd,
-    out: UnboundedSender<Vec<u8>>,
+    out: serial::Output,
     root: Arc<Mutex<pci::Root>>,
     maker: Arc<Maker>,
     connector: virtio::vsock::Connector,
@@ -936,6 +936,7 @@ impl Built {
         let add = |label: Label, device: Box<dyn Backend>| -> anyhow::Result<()> {
             maker.add(label, device).map(drop)
         };
+        lock(&root).boots_from(machine.boot.block.as_str());
         let mut blocks: Vec<_> = machine.blocks.iter().collect();
         blocks.sort_by_key(|block| block.name != machine.boot.block);
         for block in blocks {
@@ -1566,14 +1567,15 @@ impl Vm {
             .eject(slot, hotplug::patience(EJECT_PATIENCE))?)
     }
 
-    pub fn pause(&self) {
+    pub fn pause(&self) -> vcpu::Paused {
         let started = std::time::Instant::now();
         self.maker.joins.hold();
-        self.processors.pause();
+        let paused = self.processors.pause();
         self.paused_us.store(
             u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
             std::sync::atomic::Ordering::Relaxed,
         );
+        paused
     }
 
     /// Lets the machine's processors run only `share` of the time; 1 lets

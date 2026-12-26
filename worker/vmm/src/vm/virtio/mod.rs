@@ -723,10 +723,14 @@ impl Transport {
         self.config_changed();
     }
 
+    /// The device as its driver resets it: nothing of it goes on, so a link
+    /// that broke while it ran leaves nothing to carry out again, and its
+    /// next start joins the backend afresh.
     fn reset(&mut self) {
         let ended = self.backend.reset();
         self.ending = std::mem::take(&mut self.ending).and(ended);
         self.held = None;
+        self.lost = false;
         self.unusable = false;
         self.status = 0;
         self.begun = false;
@@ -1122,6 +1126,10 @@ impl Function for Transport {
     fn bar_write(&mut self, offset: u64, data: &[u8]) {
         let value = read_le(data);
         match offset {
+            0x20 | 0x28 | 0x30 if data.len() == 8 => {
+                self.write_common(offset, value & 0xffff_ffff);
+                self.write_common(offset + 4, value >> 32);
+            }
             COMMON..0x38 => self.write_common(offset, value),
             NOTIFY..TABLE => {
                 if let Some(event) = self

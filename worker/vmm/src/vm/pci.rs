@@ -187,6 +187,9 @@ pub struct Root {
     /// its eject comes late. No device goes there until it does, and that
     /// eject takes nothing away.
     owed: u32,
+    /// The block the machine boots from: with its vsock, assets, memory and
+    /// balloon, a device the machine never lets go of.
+    boot: Option<String>,
 }
 
 impl Default for Root {
@@ -202,6 +205,7 @@ impl Root {
             host: None,
             address: 0,
             owed: 0,
+            boot: None,
         }
     }
 
@@ -262,9 +266,40 @@ impl Root {
         }
     }
 
+    /// Names `block` as the one the machine boots from.
+    pub fn boots_from(&mut self, block: &str) {
+        self.boot = Some(block.to_owned());
+    }
+
+    /// Whether the device in `slot` is one the machine never lets go of: its
+    /// boot block, vsock, assets, memory or balloon. Only its other blocks
+    /// and its nets come and go.
+    fn kept(&self, slot: usize) -> bool {
+        let Some(Some(function)) = self.functions.get(slot) else {
+            return false;
+        };
+        let label = function.label();
+        match label.kind {
+            saved::Kind::Block => self.boot.as_deref() == Some(label.name.as_str()),
+            saved::Kind::Net => false,
+            saved::Kind::Vsock
+            | saved::Kind::Assets
+            | saved::Kind::Memory
+            | saved::Kind::Balloon => true,
+        }
+    }
+
     /// The machine ejected the device in `slot`: it is taken away, unless it
-    /// was taken away already, when only the slot is free again.
+    /// was taken away already, when only the slot is free again, or it is
+    /// one the machine never lets go of, when it stays.
     pub fn ejected(&mut self, slot: usize) -> Option<Box<dyn Function>> {
+        if self.kept(slot) {
+            tracing::warn!(
+                slot,
+                "the machine ejected a device it is never without: it stays"
+            );
+            return None;
+        }
         match self.owed & slot_bit(slot) {
             0 => self.remove(slot),
             _ => {

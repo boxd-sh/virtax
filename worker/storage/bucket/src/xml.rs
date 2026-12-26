@@ -85,19 +85,45 @@ pub enum XmlError {
     Number(&'static str),
 }
 
+/// An element's text, with the path of the elements it is in and which
+/// element each of them is (the count of elements opened before it).
+struct Text {
+    path: Vec<String>,
+    opened: Vec<u64>,
+    text: String,
+}
+
+impl Text {
+    /// Which element holds this one `up` elements above it.
+    fn within(&self, up: usize) -> Option<u64> {
+        self.opened
+            .len()
+            .checked_sub(up + 1)
+            .map(|at| self.opened[at])
+    }
+}
+
 /// Every element's text with the path of the elements it is in, in order; the
 /// replies S3 sends are flat enough that this is all their reading needs.
-fn texts(body: &[u8]) -> Result<Vec<(Vec<String>, String)>, XmlError> {
+fn texts(body: &[u8]) -> Result<Vec<Text>, XmlError> {
     let mut reader = Reader::from_reader(body);
     reader.config_mut().trim_text(true);
     let mut path: Vec<String> = Vec::new();
-    let mut out: Vec<(Vec<String>, String)> = Vec::new();
+    let mut opened: Vec<u64> = Vec::new();
+    let mut count = 0u64;
+    let mut out: Vec<Text> = Vec::new();
     let mut joining = false;
     let push =
-        |out: &mut Vec<(Vec<String>, String)>, joining: &mut bool, path: &[String], text: &str| {
+        |out: &mut Vec<Text>, joining: &mut bool, path: &[String], opened: &[u64], text: &str| {
             match out.last_mut() {
-                Some((at, last)) if *joining && at == path => last.push_str(text),
-                _ => out.push((path.to_vec(), text.to_owned())),
+                Some(last) if *joining && last.path == path && last.opened == opened => {
+                    last.text.push_str(text);
+                }
+                _ => out.push(Text {
+                    path: path.to_vec(),
+                    opened: opened.to_vec(),
+                    text: text.to_owned(),
+                }),
             }
             *joining = true;
         };
@@ -109,17 +135,33 @@ fn texts(body: &[u8]) -> Result<Vec<(Vec<String>, String)>, XmlError> {
         match event {
             Event::Start(start) => {
                 path.push(start.local_name().as_ref().to_owned());
+                opened.push(count);
+                count += 1;
             }
             Event::End(_) => {
                 path.pop();
+                opened.pop();
             }
             Event::Empty(empty) => {
                 let mut at = path.clone();
                 at.push(empty.local_name().as_ref().to_owned());
-                out.push((at, String::new()));
+                let mut which = opened.clone();
+                which.push(count);
+                count += 1;
+                out.push(Text {
+                    path: at,
+                    opened: which,
+                    text: String::new(),
+                });
             }
             Event::Text(text) => {
-                push(&mut out, &mut joining, &path, &text.xml10_content());
+                push(
+                    &mut out,
+                    &mut joining,
+                    &path,
+                    &opened,
+                    &text.xml10_content(),
+                );
             }
             Event::GeneralRef(reference) => {
                 let mut char = [0; 4];
@@ -134,7 +176,7 @@ fn texts(body: &[u8]) -> Result<Vec<(Vec<String>, String)>, XmlError> {
                         _ => "",
                     },
                 };
-                push(&mut out, &mut joining, &path, text);
+                push(&mut out, &mut joining, &path, &opened, text);
             }
             Event::Eof => return Ok(out),
             _ => {}
@@ -155,7 +197,7 @@ fn ends(path: &[String], tail: &[&str]) -> bool {
 /// When the body is not XML; a body with no `Code` gives an empty problem.
 pub fn problem(body: &[u8]) -> Result<Problem, XmlError> {
     let mut problem = Problem::default();
-    for (path, text) in texts(body)? {
+    for Text { path, text, .. } in texts(body)? {
         if ends(&path, &["Error", "Code"]) {
             problem.code = Some(Code::parse(&text));
         } else if ends(&path, &["Error", "Message"]) {
@@ -169,38 +211,50 @@ pub fn problem(body: &[u8]) -> Result<Problem, XmlError> {
 ///
 /// When the body is not a ListObjectsV2 reply.
 pub fn listing(body: &[u8]) -> Result<Listing, XmlError> {
+    #[derive(Default)]
+    struct Entry {
+        key: Option<String>,
+        size: Option<u64>,
+        etag: Option<String>,
+    }
     let mut listing = Listing::default();
     let mut truncated = false;
-    let mut key: Option<String> = None;
-    let mut size: Option<u64> = None;
-    let mut etag: Option<String> = None;
-    let flush = |key: &mut Option<String>,
-                 size: &mut Option<u64>,
-                 etag: &mut Option<String>,
-                 objects: &mut Vec<Listed>| {
-        if let Some(key) = key.take() {
-            objects.push(Listed {
-                key,
-                size: size.take().unwrap_or(0),
-                etag: etag.take(),
-            });
-        }
-    };
-    for (path, text) in texts(body)? {
-        if ends(&path, &["Contents", "Key"]) {
-            flush(&mut key, &mut size, &mut etag, &mut listing.objects);
-            key = Some(text);
-        } else if ends(&path, &["Contents", "Size"]) {
-            size = Some(text.parse().map_err(|_| XmlError::Number("Size"))?);
-        } else if ends(&path, &["Contents", "ETag"]) {
-            etag = Some(text);
-        } else if ends(&path, &["ListBucketResult", "IsTruncated"]) {
-            truncated = text == "true";
-        } else if ends(&path, &["ListBucketResult", "NextContinuationToken"]) {
-            listing.next = Some(text);
+    // Each `Contents` is one object, its children in any order.
+    let mut entries: Vec<(u64, Entry)> = Vec::new();
+    for text in texts(body)? {
+        let field = ["Key", "Size", "ETag"]
+            .into_iter()
+            .find(|field| ends(&text.path, &["Contents", field]));
+        if let (Some(field), Some(contents)) = (field, text.within(1)) {
+            if entries.last().is_none_or(|(at, _)| *at != contents) {
+                entries.push((contents, Entry::default()));
+            }
+            let Some((_, entry)) = entries.last_mut() else {
+                continue;
+            };
+            match field {
+                "Key" => entry.key = Some(text.text),
+                "Size" => {
+                    entry.size = Some(text.text.parse().map_err(|_| XmlError::Number("Size"))?)
+                }
+                _ => entry.etag = Some(text.text),
+            }
+        } else if ends(&text.path, &["ListBucketResult", "IsTruncated"]) {
+            truncated = text.text == "true";
+        } else if ends(&text.path, &["ListBucketResult", "NextContinuationToken"]) {
+            listing.next = Some(text.text);
         }
     }
-    flush(&mut key, &mut size, &mut etag, &mut listing.objects);
+    listing.objects = entries
+        .into_iter()
+        .filter_map(|(_, entry)| {
+            Some(Listed {
+                key: entry.key?,
+                size: entry.size.unwrap_or(0),
+                etag: entry.etag,
+            })
+        })
+        .collect();
     if !truncated {
         listing.next = None;
     }
@@ -213,30 +267,43 @@ pub fn listing(body: &[u8]) -> Result<Listing, XmlError> {
 ///
 /// When the body is not XML.
 pub fn not_deleted(body: &[u8]) -> Result<Vec<NotDeleted>, XmlError> {
-    let mut out = Vec::new();
-    let mut current: Option<NotDeleted> = None;
-    for (path, text) in texts(body)? {
-        if ends(&path, &["DeleteResult", "Error", "Key"]) {
-            if let Some(done) = current.take() {
-                out.push(done);
-            }
-            current = Some(NotDeleted {
-                key: text,
-                code: None,
-                message: None,
-            });
-        } else if ends(&path, &["DeleteResult", "Error", "Code"]) {
-            if let Some(current) = current.as_mut() {
-                current.code = Some(Code::parse(&text));
-            }
-        } else if ends(&path, &["DeleteResult", "Error", "Message"])
-            && let Some(current) = current.as_mut()
-        {
-            current.message = Some(text);
+    #[derive(Default)]
+    struct Entry {
+        key: Option<String>,
+        code: Option<Code>,
+        message: Option<String>,
+    }
+    // Each `Error` is one key's, its children in any order.
+    let mut entries: Vec<(u64, Entry)> = Vec::new();
+    for text in texts(body)? {
+        let field = ["Key", "Code", "Message"]
+            .into_iter()
+            .find(|field| ends(&text.path, &["DeleteResult", "Error", field]));
+        let (Some(field), Some(error)) = (field, text.within(1)) else {
+            continue;
+        };
+        if entries.last().is_none_or(|(at, _)| *at != error) {
+            entries.push((error, Entry::default()));
+        }
+        let Some((_, entry)) = entries.last_mut() else {
+            continue;
+        };
+        match field {
+            "Key" => entry.key = Some(text.text),
+            "Code" => entry.code = Some(Code::parse(&text.text)),
+            _ => entry.message = Some(text.text),
         }
     }
-    out.extend(current);
-    Ok(out)
+    Ok(entries
+        .into_iter()
+        .filter_map(|(_, entry)| {
+            Some(NotDeleted {
+                key: entry.key?,
+                code: entry.code,
+                message: entry.message,
+            })
+        })
+        .collect())
 }
 
 /// # Errors
@@ -244,7 +311,7 @@ pub fn not_deleted(body: &[u8]) -> Result<Vec<NotDeleted>, XmlError> {
 /// When the body is not a CreateSession reply with its credentials.
 pub fn session(body: &[u8]) -> Result<Session, XmlError> {
     let (mut access, mut secret, mut token, mut expiration) = (None, None, None, None);
-    for (path, text) in texts(body)? {
+    for Text { path, text, .. } in texts(body)? {
         if ends(&path, &["Credentials", "AccessKeyId"]) {
             access = Some(text);
         } else if ends(&path, &["Credentials", "SecretAccessKey"]) {

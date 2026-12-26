@@ -77,7 +77,7 @@ fn decide(ctx: &TcContext, config: &Config, traced: [u32; 5]) -> Outcome {
         .into();
     }
     if wrapping.wrapped == wrapped::LEFT {
-        return left_here(frame, &packet, config, wrapping.source).into();
+        return left_here(ctx, frame, &packet, config, wrapping.source).into();
     }
     let Some(net) = maps::net(destination) else {
         return if !maps::is_this_host(destination) {
@@ -224,16 +224,37 @@ fn sent_on(
     }
 }
 
-fn left_here(frame: Frame, packet: &Packet, config: &Config, wrapper: Address) -> Decision {
+/// What a machine that moved still sends from here, wrapped back by the
+/// worker it is on: it leaves as from the machine, judged as at the machine
+/// (`machine::decide`), so it reaches nothing of this host's own nor any
+/// node, net or host of the cluster, only the outside.
+fn left_here(
+    ctx: &TcContext,
+    frame: Frame,
+    packet: &Packet,
+    config: &Config,
+    wrapper: Address,
+) -> Decision {
     let source = packet.ip.source;
     let destination = packet.ip.destination;
     let moved_there = maps::net(source)
         .is_some_and(|net| net.kind == place::THERE && net.place == u32::from_ne_bytes(wrapper));
     let outside = maps::net(destination).is_none()
         && maps::host(destination).is_none()
-        && !maps::is_this_host(destination);
+        && !maps::is_this_host(destination)
+        && !same(&destination, &config.gateway)
+        && !maps::is_service(destination)
+        && maps::node_kind(destination) == 0
+        && !nodes::never_outside(destination)
+        && !maps::in_a_wide_range_here(destination);
     if !moved_there || !outside {
         return Decision::Drop(Reason::NotLeftHere);
+    }
+    match nodes::destination(ctx, config, packet) {
+        nodes::Destination::Elsewhere => {}
+        nodes::Destination::ThisHost | nodes::Destination::Unknown => {
+            return Decision::Drop(Reason::NotLeftHere);
+        }
     }
     let leaving = Leaving::of(packet);
 
