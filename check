@@ -122,6 +122,7 @@ release/open-all-the-way-test
 release/open-all-the-way
 
 guest/init/try/source --crates
+guest/linux/carries-test
 
 cargo fmt --all --check
 zig fmt --check worker/kernel guest/kernel
