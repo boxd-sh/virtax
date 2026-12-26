@@ -328,7 +328,7 @@ async fn a_running_machine_grows_and_shrinks_and_carries_on_at_its_size() {
     println!("virtax-try: growing to 3 and 3 GiB took {took:?}");
     show(&mut console, &vm, &held, "grown again", 3, 3 * GIB).await;
 
-    vm.pause();
+    let _ = vm.pause();
     let state = virtax_vmm::saved::decode(&virtax_vmm::saved::encode(
         &vm.save().expect("the machine is saved"),
     ))
@@ -484,7 +484,7 @@ async fn a_shrink_its_guest_cannot_follow_takes_nothing_after_the_answer_nor_onc
     tokio::time::sleep(Duration::from_secs(3)).await;
     // Saved while the shrink is still asked and the guest's driver still
     // works at it, as any build saves a machine hibernated or captured then.
-    vm.pause();
+    let _ = vm.pause();
     let state = virtax_vmm::saved::decode(&virtax_vmm::saved::encode(
         &vm.save().expect("the machine is saved"),
     ))
@@ -640,7 +640,7 @@ async fn a_machine_carried_on_with_a_plugged_disk_still_grows() {
         tokio::task::block_in_place(|| vm.plug_block(&block, Some(&late.into()), &storage))
             .expect("the disk is plugged");
     }
-    vm.pause();
+    let _ = vm.pause();
     let state = virtax_vmm::saved::decode(&virtax_vmm::saved::encode(
         &vm.save().expect("the machine is saved"),
     ))

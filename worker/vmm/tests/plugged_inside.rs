@@ -438,7 +438,7 @@ async fn a_machine_carried_on_keeps_its_plugged_disk() {
 
     plug(&vm, &late).await;
     seen(&channel, "late", true, "plugged").await;
-    vm.pause();
+    let _ = vm.pause();
     let state = virtax_vmm::saved::decode(&virtax_vmm::saved::encode(
         &vm.save().expect("the machine is saved"),
     ))

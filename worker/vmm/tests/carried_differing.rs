@@ -231,7 +231,7 @@ impl Bench {
                 .expect("the task ends")
         };
         console.wait(UP).await;
-        vm.pause();
+        let _ = vm.pause();
         let state = virtax_vmm::saved::decode(&virtax_vmm::saved::encode(
             &vm.save().expect("the machine is saved"),
         ))

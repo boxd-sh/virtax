@@ -703,7 +703,7 @@ async fn a_machine_carried_on_with_a_plugged_disk_still_grows_its_memory_and_pro
         .expect("the plug ends")
         .expect("the disk is plugged");
     }
-    vm.pause();
+    let _ = vm.pause();
     let state = virtax_vmm::saved::decode(&virtax_vmm::saved::encode(
         &vm.save().expect("the machine is saved"),
     ))

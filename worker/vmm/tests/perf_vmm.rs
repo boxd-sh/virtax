@@ -233,7 +233,7 @@ async fn perf_vmm() {
             .expect("unplugged");
         println!("perf: unplug_us={}", unplugged.elapsed().as_micros());
         let saved = Instant::now();
-        vm.pause();
+        let _ = vm.pause();
         let state =
             virtax_vmm::saved::decode(&virtax_vmm::saved::encode(&vm.save().expect("saved")))
                 .expect("read");

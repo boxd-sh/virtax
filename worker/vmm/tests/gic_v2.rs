@@ -406,7 +406,7 @@ async fn a_machine_with_a_gic_v2_boots_carries_on_and_resizes() {
     }
 
     let paused = Instant::now();
-    vm.pause();
+    let _ = vm.pause();
     let pausing = paused.elapsed();
     let saved = Instant::now();
     let state = vm.save().expect("the machine is saved");
@@ -431,7 +431,7 @@ async fn a_machine_with_a_gic_v2_boots_carries_on_and_resizes() {
     )
     .await;
     tokio::time::sleep(Duration::from_millis(1500)).await;
-    vm.pause();
+    let _ = vm.pause();
     let state = virtax_vmm::saved::decode(&virtax_vmm::saved::encode(
         &vm.save().expect("the machine is saved again"),
     ))
