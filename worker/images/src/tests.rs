@@ -1173,3 +1173,20 @@ fn an_image_s_stop_signal_is_said_in_the_api_s_form_when_its_config_names_one() 
     let before = said(r#"{"command":[],"args":[],"env":{},"workdir":"","user":""}"#);
     assert_eq!(before.stop_signal, None);
 }
+
+/// The module that reads an image's compressed layers is at v1.21.0 or later,
+/// which the archive this crate links is built with.
+#[test]
+fn compressed_layers_are_read_by_klauspost_compress_v1_21_or_later() {
+    let modules = include_str!("../go.mod");
+    let version = modules
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("github.com/klauspost/compress v"))
+        .and_then(|rest| rest.split_whitespace().next())
+        .expect("go.mod names klauspost/compress");
+    let numbers: Vec<u64> = version
+        .split('.')
+        .map(|number| number.parse().expect("a version of numbers"))
+        .collect();
+    assert!(numbers >= vec![1, 21, 0], "klauspost/compress v{version}");
+}

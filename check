@@ -126,6 +126,7 @@ guest/init/try/source --crates
 cargo fmt --all --check
 zig fmt --check worker/kernel guest/kernel
 test -z "$(gofmt -l worker/images)"
+(cd worker/images && GOTOOLCHAIN=local GOFLAGS=-mod=readonly go test ./...)
 worker/try/rollout-module-test
 worker/try/leftover-layers-test
 worker/try/rollout-record-test

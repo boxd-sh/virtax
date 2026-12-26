@@ -10,6 +10,8 @@ bun_version=1.4.4
 node_version=24.22.2
 pebble_version=2.10.3
 uv_version=0.13.10
+# The Go that builds worker/images, from go.dev: the archive is built with it alone (GOTOOLCHAIN=local).
+go_version=1.27.5
 # The oldest Python the Python SDK takes, which check runs its tests on beside the system's own; uv knows its bytes.
 uv_python=3.10.22
 
@@ -25,6 +27,7 @@ x86_64)
     node_arch=x64
     node_sha256=48cc0e21e048790e54c0cf5749c2725005313d652651c40b7a21feb9697aaf75
     go_arch=amd64
+    go_sha256=174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
     pebble_sha256=7e33cf3e426b67e9e647c44e8cc91683caa8ab331f7a99e5e27fcee291c4c7e2
     uv_arch=x86_64-unknown-linux-gnu
     uv_sha256=bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c
@@ -44,6 +47,7 @@ aarch64)
     node_arch=arm64
     node_sha256=eb187837a2230d4047161ac0be008584e16b46f726e9c9490ee35dc6b17d9ba8
     go_arch=arm64
+    go_sha256=6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb
     pebble_sha256=1dc8fa9b1dd68529eb62fe685d3a40d5929cea8a17fefbff0940aed0901a1a47
     uv_arch=aarch64-unknown-linux-gnu
     uv_sha256=14590f644805a6234ffe071154340669e38137f38e60aa9629690119704107d2
@@ -138,7 +142,7 @@ apt_install() {
 
 say "packages from Ubuntu$([ "$release" = no ] || echo ", what a release's build needs")"
 as_root apt-get update -qq
-packages=(bc bison build-essential ca-certificates cpio curl e2fsprogs erofs-utils flex git gnupg golang-go libelf-dev
+packages=(bc bison build-essential ca-certificates cpio curl e2fsprogs erofs-utils flex git gnupg libelf-dev
     libssl-dev rpm unzip xz-utils zstd iproute2 util-linux busybox-static file "${other[@]}")
 [ "$release" = yes ] || packages+=(linux-headers-generic "$qemu" nftables python3-venv)
 apt_install "${packages[@]}"
@@ -169,6 +173,16 @@ zig_clang=$(zig cc --version | sed -n 's/.*clang version \([0-9]*\)\..*/\1/p' | 
 if [ "$zig_clang" != "$llvm_major" ]; then
     say "zig $zig_version builds with LLVM $zig_clang, but llvm $llvm_major is installed; change llvm_major"
     exit 1
+fi
+
+say "go $go_version"
+if [ "$(/usr/local/bin/go env GOVERSION 2>/dev/null || true)" != "go$go_version" ]; then
+    verified_download "https://go.dev/dl/go$go_version.linux-$go_arch.tar.gz" "$scratch/go.tar.gz" "$go_sha256"
+    as_root rm -rf "/usr/local/lib/go-$go_version"
+    as_root mkdir -p "/usr/local/lib/go-$go_version"
+    as_root tar -xzf "$scratch/go.tar.gz" -C "/usr/local/lib/go-$go_version" --strip-components=1
+    as_root ln -sfn "/usr/local/lib/go-$go_version/bin/go" /usr/local/bin/go
+    as_root ln -sfn "/usr/local/lib/go-$go_version/bin/gofmt" /usr/local/bin/gofmt
 fi
 
 say "bun $bun_version"
