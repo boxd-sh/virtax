@@ -1545,6 +1545,31 @@ async fn stopped_gently(trial: &Trial, name: &str) {
     want(&trial.local, phase_of(name, Phase::Stopped)).await;
 }
 
+/// A stop that is not forced lets a paused machine shut down: its init is
+/// asked to, with the stop's grace, as for a running machine.
+#[tokio::test]
+async fn a_paused_machine_stopped_without_force_is_let_shut_down() {
+    let name = "stopped-while-paused";
+    let trial = running_named(name, None).await;
+    want(
+        &trial.local,
+        Want::Want {
+            machine: name.into(),
+            phase: Phase::Paused,
+        },
+    )
+    .await;
+    want(&trial.local, phase_of(name, Phase::Paused)).await;
+    let before = trial.processes.stops.lock().unwrap().len();
+    stopped_gently(&trial, name).await;
+    assert_eq!(
+        &trial.processes.stops.lock().unwrap()[before..],
+        [7.0],
+        "init is asked to shut the paused machine down, with the stop's grace"
+    );
+    trial.end().await;
+}
+
 /// A stop that is not forced, met by a hibernation under way, lets the
 /// machine shut down where it runs: its init is asked to, with the stop's
 /// grace.

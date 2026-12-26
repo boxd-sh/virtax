@@ -178,7 +178,7 @@ failures! {
     model::NoInterruptControllerThere => "virtax.machine.NoInterruptControllerThere", Invalid, "only an arm64 machine has an interrupt controller to choose";
     model::NetworkInUse => "virtax.machine.NetworkInUse", Conflict, "machines still have nets on the network";
     model::DiskInUse => "virtax.machine.DiskInUse", Conflict, "a machine has the disk as a block";
-    model::DiskFrozen => "virtax.machine.DiskFrozen", Conflict, "a frozen disk can be copied, and no machine can have it as a block";
+    model::DiskFrozen => "virtax.machine.DiskFrozen", Conflict, "a frozen disk can be copied, and no machine can have it as a block: copy it and give the copy";
     model::DiskHeld => "virtax.machine.DiskHeld", Conflict, "a point still has the disk";
     model::DiskNotLetGo => "virtax.machine.DiskNotLetGo", Conflict, "a worker has not let the disk go yet";
     model::DiskNotWhole => "virtax.machine.DiskNotWhole", Conflict, "the disk was let go by a move that did not finish, and its newest writes were never made whole in the pool";
@@ -424,12 +424,27 @@ pub struct Noted {
 /// The words DiskNotLetGo had below the eleventh rules.
 const NOT_LET_GO_BEFORE: &str = "another worker has not let the disk go yet";
 
+/// The words DiskFrozen had below the eleventh rules.
+const FROZEN_BEFORE: &str = "a frozen disk can be copied, and no machine can have it as a block";
+
+/// The failures whose words changed with the eleventh rules, each with the
+/// words it had below them.
+const WORDS_BEFORE: [(&str, &str); 2] = [
+    ("virtax.machine.DiskNotLetGo", NOT_LET_GO_BEFORE),
+    ("virtax.machine.DiskFrozen", FROZEN_BEFORE),
+];
+
 /// `refusal` in the words it has at the rules `state` applies: below the
-/// eleventh, DiskNotLetGo keeps the words it had, so that a build before
-/// them, beside this one, leaves the same outcome for every change.
+/// eleventh, a failure whose words changed with them keeps the words it
+/// had ([`WORDS_BEFORE`]), so that a build before them, beside this one,
+/// leaves the same outcome for every change.
 fn in_its_words(state: &State, mut refusal: Refusal) -> Refusal {
-    if !crate::rules::eleventh(state) && refusal.detail_type == "virtax.machine.DiskNotLetGo" {
-        NOT_LET_GO_BEFORE.clone_into(&mut refusal.reason);
+    if !crate::rules::eleventh(state)
+        && let Some((_, before)) = WORDS_BEFORE
+            .iter()
+            .find(|(name, _)| *name == refusal.detail_type)
+    {
+        (*before).clone_into(&mut refusal.reason);
     }
     refusal
 }

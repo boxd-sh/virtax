@@ -606,3 +606,26 @@ fn a_device_for_names_removed_behind_the_network_is_found_and_made_again_by_the_
         assert_eq!(network.drifted().expect("compared"), None);
     });
 }
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_device_for_names_given_another_hardware_address_has_the_gateway_s_again_at_the_look() {
+    isolated("hardware-names", |settings| {
+        let (mut network, _own, _connected) = two_scopes_at_one_address(settings);
+        let name = crate::names_device(vni(VNI));
+        let gateway = maps::hardware(GATEWAY.octets()).to_vec();
+        let mut netlink = Netlink::open().expect("a netlink socket");
+        let index = system::index(&name).expect("the device for names");
+        assert_eq!(
+            netlink.hardware(index).expect("read"),
+            Some(gateway.clone())
+        );
+        sh(&format!("ip link set {name} address 12:c0:8f:85:e5:1b"));
+        let put_right = network.keep_the_hardware().expect("looked");
+        assert!(
+            put_right.iter().any(|(device, _)| *device == name),
+            "{put_right:?}"
+        );
+        assert_eq!(netlink.hardware(index).expect("read"), Some(gateway));
+    });
+}

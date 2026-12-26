@@ -150,7 +150,7 @@ pub struct Making {
         long,
         value_parser = words::egress_word,
         value_name = "NET=RULE",
-        help = "what one of its nets may send out, NET=all, NET=none or NET=RULE; give it once for each rule, in the order they are tried; a net it names nowhere lets everything out"
+        help = "what one of its nets may send out, NET=all, NET=none or NET=RULE; give it once for each rule, in the order they are tried; a net it names nowhere lets everything out, or, for a machine made from a point, what its net let out at the point"
     )]
     pub egress: Vec<(String, EgressWord)>,
     #[arg(
@@ -184,7 +184,7 @@ fn egress_not_of_a_net(net: &str) -> Failure {
 
 fn not_from_point(flag: String) -> Failure {
     Failure::invalid(
-        "a machine made from a point takes its kind, its size and what it runs from the point",
+        "a machine made from a point takes its kind, its size and what it runs from the point: leave the flag out",
     )
     .detail("flag", flag)
 }
