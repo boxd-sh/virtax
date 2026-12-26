@@ -95,6 +95,7 @@ impl Service for Api {
         let first = init::JoinRequest {
             exec: start.exec,
             typed: None,
+            had: start.had,
         };
         let (rest, refusals) = crate::given::after_opening(incoming, |message: JoinRequest| {
             let typed = match crate::given::more(message.request)? {
@@ -115,6 +116,7 @@ impl Service for Api {
             Ok(Some(prost::Message::encode_to_vec(&init::JoinRequest {
                 exec: String::new(),
                 typed: Some(init::Typed { typed: Some(typed) }),
+                had: None,
             })))
         });
         let said: Pieces =

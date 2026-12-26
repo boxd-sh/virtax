@@ -600,6 +600,7 @@ async fn files_and_the_console_reach_a_machine_through_its_worker() {
             request: Some(inside::join_request::Request::Start(inside::JoinStart {
                 machine: placed.id.clone(),
                 exec: exec.to_owned(),
+                had: None,
             })),
         };
         let joined: Vec<inside::Written> = inside
@@ -633,6 +634,7 @@ async fn files_and_the_console_reach_a_machine_through_its_worker() {
                 request: Some(inside::join_request::Request::Start(inside::JoinStart {
                     machine: placed.id.clone(),
                     exec: String::new(),
+                    had: None,
                 })),
             }]))
             .await;

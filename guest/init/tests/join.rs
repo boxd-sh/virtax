@@ -17,6 +17,12 @@ const WAIT: Duration = Duration::from_secs(10);
 #[derive(Debug, Default)]
 struct Seen {
     output: String,
+    /// How many bytes of output and errors were said.
+    had: u64,
+    /// What a join was first told the command had read of what was typed.
+    read: Option<u64>,
+    /// How many bytes a join was told are gone.
+    missed: u64,
     exited: Option<exited::Exited>,
     taken: bool,
     ended: bool,
@@ -67,10 +73,21 @@ async fn join(
     channel: &Channel,
     name: &str,
 ) -> Result<(mpsc::Sender<JoinRequest>, Streaming<Written>), tonic::Status> {
+    join_having(channel, name, None).await
+}
+
+/// A join that says how many bytes of what the command wrote its caller has
+/// had.
+async fn join_having(
+    channel: &Channel,
+    name: &str,
+    had: Option<u64>,
+) -> Result<(mpsc::Sender<JoinRequest>, Streaming<Written>), tonic::Status> {
     let (send, receive) = mpsc::channel(16);
     send.send(JoinRequest {
         exec: name.to_owned(),
         typed: None,
+        had,
     })
     .await
     .expect("the join takes its request");
@@ -90,10 +107,13 @@ async fn until(answers: &mut Streaming<Written>, seen: &mut Seen, wanted: &str) 
                     written: Some(said),
                 })) => match said {
                     written::Written::Output(bytes) | written::Written::Errors(bytes) => {
+                        seen.had += bytes.len() as u64;
                         seen.output += &String::from_utf8_lossy(&bytes);
                     }
                     written::Written::Exited(exited) => seen.exited = exited.exited,
                     written::Written::Taken(_) => seen.taken = true,
+                    written::Written::Joined(joined) => seen.read = Some(joined.read),
+                    written::Written::Missed(missed) => seen.missed += missed,
                 },
                 Ok(Some(Written { written: None })) => {}
                 Ok(None) | Err(_) => seen.ended = true,
@@ -135,6 +155,7 @@ async fn a_kept_named_command_whose_caller_went_away_is_joined_with_what_it_wrot
         .send(JoinRequest {
             exec: String::new(),
             typed: Some(typed_in(b"hello\n")),
+            had: None,
         })
         .await
         .expect("the join takes what is typed");
@@ -166,6 +187,7 @@ async fn a_join_takes_the_command_from_the_caller_that_had_it_and_tells_that_cal
         .send(JoinRequest {
             exec: String::new(),
             typed: Some(typed_in(b"echoed\n")),
+            had: None,
         })
         .await
         .expect("the join takes what is typed");
@@ -176,6 +198,7 @@ async fn a_join_takes_the_command_from_the_caller_that_had_it_and_tells_that_cal
             typed: Some(Typed {
                 typed: Some(typed::Typed::Signal(Signal::Kill.into())),
             }),
+            had: None,
         })
         .await
         .expect("the join takes a signal");
@@ -315,6 +338,7 @@ async fn a_kept_named_command_runs_on_when_every_connection_to_init_breaks_and_i
         .send(JoinRequest {
             exec: String::new(),
             typed: Some(typed_in(b"again\n")),
+            had: None,
         })
         .await
         .expect("the join takes what is typed");
@@ -382,9 +406,9 @@ fn whole_count(said: &str, count: usize, what: &str) {
 }
 
 /// A command writing steadily while its call breaks, as a move
-/// breaks it, and joined again: what the caller read and what the joiner
-/// reads are what the command wrote, nothing gone between them (well within
-/// the megabyte init keeps).
+/// breaks it, and joined again saying what the caller had: what the caller
+/// read and what the joiner reads are what the command wrote, nothing gone
+/// and nothing twice between them (well within the 4 MiB init keeps).
 #[tokio::test]
 async fn what_a_kept_command_wrote_reaches_the_caller_or_its_join_whole_when_its_call_breaks() {
     const LINES: usize = 50_000;
@@ -410,7 +434,10 @@ async fn what_a_kept_command_wrote_reaches_the_caller_or_its_join_whole_when_its
         "the call broke before the command ended"
     );
 
-    let (_typing, mut answers) = join(&channel, "steady").await.expect("the command is kept");
+    // The joiner says how much its caller had, as a gateway does.
+    let (_typing, mut answers) = join_having(&channel, "steady", Some(first.had))
+        .await
+        .expect("the command is kept");
     let mut joined = Seen::default();
     to_the_end(&mut answers, &mut joined).await;
     assert_eq!(joined.exited, Some(exited::Exited::Code(0)), "{joined:?}");
@@ -423,8 +450,9 @@ async fn what_a_kept_command_wrote_reaches_the_caller_or_its_join_whole_when_its
 }
 
 /// The other way: what a caller gave a kept command's input,
-/// its call broken as a move breaks it, and the rest given by a join: the
-/// command read all of it, nothing gone between the two.
+/// its call broken as a move breaks it, and the rest given by a join from
+/// what the join is told was read: the command read all of it, nothing gone
+/// and nothing twice between the two.
 #[tokio::test]
 async fn what_a_caller_gave_a_kept_commands_input_reaches_it_whole_when_its_call_breaks() {
     const LINES: usize = 200_000;
@@ -487,18 +515,32 @@ async fn what_a_caller_gave_a_kept_commands_input_reaches_it_whole_when_its_call
     to_the_end(&mut answers, &mut Seen::default()).await;
     drop(answers);
     feeding.abort();
-    // What the call took from its caller counts as given: the rest is
-    // given by the join, as a gateway goes on with what comes after it.
-    let taken = given.load(std::sync::atomic::Ordering::SeqCst);
-
     let (typing, mut answers) = join(&channel, "reading")
         .await
         .expect("the command is kept");
-    for piece in &pieces[taken..] {
+    // The join is first told how much the command has read of what was
+    // typed; the joiner types again from there, as a gateway does.
+    let mut told = Seen::default();
+    while told.read.is_none() && !told.ended {
+        let said = answers.message().await;
+        match said {
+            Ok(Some(Written {
+                written: Some(written::Written::Joined(joined)),
+            })) => told.read = Some(joined.read),
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => told.ended = true,
+        }
+    }
+    let read = usize::try_from(told.read.expect("a join is first told what was read"))
+        .expect("a size in memory");
+    let all: Vec<u8> = pieces.concat();
+    assert!(read <= all.len(), "read {read} of {}", all.len());
+    for piece in all[read..].chunks(PIECE * 7) {
         typing
             .send(JoinRequest {
                 exec: String::new(),
                 typed: Some(typed_in(piece)),
+                had: None,
             })
             .await
             .expect("the join takes what is typed");
@@ -509,6 +551,7 @@ async fn what_a_caller_gave_a_kept_commands_input_reaches_it_whole_when_its_call
             typed: Some(Typed {
                 typed: Some(typed::Typed::End(Default::default())),
             }),
+            had: None,
         })
         .await
         .expect("the join takes the input's end");
@@ -519,6 +562,111 @@ async fn what_a_caller_gave_a_kept_commands_input_reaches_it_whole_when_its_call
         &std::fs::read_to_string(&file).expect("the command wrote what it read"),
         LINES,
         "what the command read",
+    );
+    assert!(running.stop().await.success());
+}
+
+/// A join that says what its caller had, when more than init keeps came
+/// after it: told how many bytes are gone, then given the last 4 MiB whole.
+#[tokio::test]
+async fn a_join_past_what_init_keeps_is_told_how_much_is_gone() {
+    const WROTE: u64 = 6 << 20;
+    const KEPT: u64 = 4 << 20;
+    let assets = assets();
+    let (running, channel) = start(&assets).await;
+    let script = format!("echo start; head -c {WROTE} /dev/zero | tr '\\0' a; sleep 30");
+    let (send, mut answers) = exec(&channel, kept("much", &script, false))
+        .await
+        .expect("the command starts");
+    let mut first = Seen::default();
+    until(&mut answers, &mut first, "start").await;
+    let had = first.had;
+    drop(answers);
+    drop(send);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let (_typing, mut answers) = join_having(&channel, "much", Some(had))
+        .await
+        .expect("the command is kept");
+    let (mut read, mut missed, mut given, mut whole) = (None, 0, 0u64, true);
+    let reading = async {
+        while given < KEPT {
+            match answers.message().await {
+                Ok(Some(Written {
+                    written: Some(said),
+                })) => match said {
+                    written::Written::Joined(joined) => read = Some(joined.read),
+                    written::Written::Missed(gone) => missed += gone,
+                    written::Written::Output(bytes) => {
+                        whole &= bytes.iter().all(|byte| *byte == b'a');
+                        given += bytes.len() as u64;
+                    }
+                    _ => {}
+                },
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    };
+    tokio::time::timeout(WAIT, reading)
+        .await
+        .expect("the last 4 MiB come in time");
+    assert_eq!(read, Some(0));
+    // The command wrote "start\n" and then WROTE bytes; the join is owed
+    // what came after what its caller had, of which init keeps the last
+    // KEPT.
+    let all = "start\n".len() as u64 + WROTE;
+    assert_eq!(missed, all - KEPT - had, "the bytes that are gone");
+    assert_eq!(given, KEPT, "the last 4 MiB");
+    assert!(whole, "of what the command wrote");
+    assert!(running.stop().await.success());
+}
+
+/// How a kept command ended, handed to a call that broke as it ended, is
+/// kept: a join that says what its caller had is told it, and once a join
+/// that had everything was told, the command is forgotten.
+#[tokio::test]
+async fn an_end_handed_to_a_call_that_broke_is_told_to_the_join_after_it() {
+    let assets = assets();
+    let (running, channel) = start(&assets).await;
+    let way = cuttable(
+        assets.directory.path().join("channel"),
+        assets.directory.path().join("cuttable"),
+    );
+    let (_send, mut answers) = exec(
+        &virtax_guest_program::unix_channel(&way.at),
+        kept("ending", "echo start; sleep 1; echo last; exit 4", false),
+    )
+    .await
+    .expect("the command starts");
+    let mut first = Seen::default();
+    until(&mut answers, &mut first, "start").await;
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    way.cut.cancel();
+    to_the_end(&mut answers, &mut first).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (_typing, mut answers) = join_having(&channel, "ending", Some(first.had))
+        .await
+        .expect("the ended command is kept");
+    let mut seen = Seen::default();
+    to_the_end(&mut answers, &mut seen).await;
+    assert_eq!(seen.exited, Some(exited::Exited::Code(4)), "{seen:?}");
+    assert_eq!(
+        first.output + &seen.output,
+        "start\nlast\n",
+        "nothing gone, nothing twice"
+    );
+    let (_typing, mut answers) = join_having(&channel, "ending", Some(first.had + seen.had))
+        .await
+        .expect("still kept: the join before had not had everything");
+    let mut last = Seen::default();
+    to_the_end(&mut answers, &mut last).await;
+    assert_eq!(last.exited, Some(exited::Exited::Code(4)), "{last:?}");
+    assert_eq!(last.had, 0, "nothing twice");
+    let again = join(&channel, "ending").await;
+    assert_eq!(
+        again.map(|_| ()).map_err(|status| status.code()),
+        Err(Code::NotFound),
+        "told to a join that had everything, it is forgotten"
     );
     assert!(running.stop().await.success());
 }

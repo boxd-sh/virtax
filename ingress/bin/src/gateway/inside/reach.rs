@@ -201,6 +201,8 @@ fn relayed(
                     })
                 }
                 Some(wire::written::Written::Taken(_)) => Written::Taken,
+                Some(wire::written::Written::Joined(joined)) => Written::Joined(joined.read),
+                Some(wire::written::Written::Missed(missed)) => Written::Missed(missed),
                 None => continue,
             };
             let last = matches!(said, Written::Exited(_) | Written::Taken);
@@ -351,12 +353,14 @@ impl Reach {
     pub async fn join(
         &self,
         name: &str,
+        had: u64,
         mut typed: mpsc::Receiver<Typed>,
     ) -> Result<mpsc::Receiver<Written>, JoinFailed> {
         let (send, said) = mpsc::channel(SAID_WAITING);
         let first = wire::JoinRequest {
             exec: name.to_owned(),
             typed: None,
+            had: Some(had),
         };
         let _ = send.send(Bytes::from(first.encode_to_vec())).await;
         tokio::spawn(async move {
@@ -364,6 +368,7 @@ impl Reach {
                 let request = wire::JoinRequest {
                     exec: String::new(),
                     typed: Some(wire_typed(said)),
+                    had: None,
                 };
                 if send
                     .send(Bytes::from(request.encode_to_vec()))

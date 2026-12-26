@@ -21,9 +21,9 @@ async fn said(written: &mut mpsc::Receiver<Written>) -> Written {
         .expect("the call is open")
 }
 
-/// A join takes a kept command from whoever had it, who is told so last;
-/// what is typed reaches the command through the join; and a name nobody
-/// keeps is no command.
+/// A join takes a kept command from whoever had it, who is told so last; the
+/// join is first told what the command read; what is typed reaches the
+/// command through the join; and a name nobody keeps is no command.
 #[tokio::test]
 async fn a_join_takes_a_kept_command_and_the_one_who_had_it_is_told() {
     let directory = tempfile::tempdir().unwrap();
@@ -38,6 +38,11 @@ async fn a_join_takes_a_kept_command_and_the_one_who_had_it_is_told() {
     let mut joined = fake.join(&machine, "k1", typed).await.unwrap();
     assert_eq!(said(&mut first).await, Written::Taken);
     assert!(first.recv().await.is_none(), "nothing after taken");
+    assert_eq!(
+        said(&mut joined).await,
+        Written::Joined(0),
+        "a join is first told what the command read, as init tells it"
+    );
     typing
         .send(Typed::Chunk(bytes::Bytes::from_static(b"hi\n")))
         .await

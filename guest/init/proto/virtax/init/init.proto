@@ -125,6 +125,9 @@ message ExecRequest {
 message JoinRequest {
   string exec = 1;
   Typed typed = 2;
+  // How many bytes of what the command wrote the caller has had so far,
+  // output and errors together: with it the join goes on exactly after them.
+  optional uint64 had = 3;
 }
 
 message ExecNameTaken {
@@ -139,6 +142,12 @@ message NoSuchExec {
 // takes it: the command runs on.
 message Taken {}
 
+// The first thing said to a join: how many bytes of what was typed the
+// command has read, so that the caller types again from there.
+message Joined {
+  uint64 read = 1;
+}
+
 message Exited {
   oneof exited {
     int32 code = 1;
@@ -152,6 +161,12 @@ message Written {
     bytes errors = 2;
     Exited exited = 3;
     Taken taken = 4;
+    // The first thing said to a join.
+    Joined joined = 5;
+    // Said to a join right after joined, only when what the caller had not
+    // yet had of what the command wrote is no longer all kept: so many bytes
+    // of it are gone, and what follows is not whole.
+    uint64 missed = 6;
   }
 }
 

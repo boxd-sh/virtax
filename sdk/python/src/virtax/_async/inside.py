@@ -22,7 +22,9 @@ from virtax._types.inside import (
     End,
     Errors,
     Exited,
+    Joined,
     Line,
+    Missed,
     Output,
     Resize,
     Signal,
@@ -89,6 +91,10 @@ def _written(message: inside_pb2.Written) -> Written:
         return Errors(bytes=message.errors)
     if which == "taken":
         return Taken()
+    if which == "joined":
+        return Joined(read=message.joined.read)
+    if which == "missed":
+        return Missed(gone=message.missed)
     if message.exited.WhichOneof("exited") == "signal":
         return Signalled(signal=message.exited.signal)
     return Exited(code=message.exited.code)
@@ -114,22 +120,95 @@ def _uses_service(at: str, used: UsesService) -> model_pb2.UsesService:
     return message
 
 
+_KEPT = 4 << 20
+"""The most of what was typed into a kept command that its command keeps, to type it again into a join."""
+
+
+class _Kept:
+    """What was typed into a command, the last `_KEPT` bytes of it."""
+
+    def __init__(self) -> None:
+        self._bytes = bytearray()
+        self._begins = 0
+
+    def keep(self, typed: bytes) -> None:
+        self._bytes += typed
+        over = len(self._bytes) - _KEPT
+        if over > 0:
+            del self._bytes[:over]
+            self._begins += over
+
+    def since(self, read: int) -> bytes:
+        """What was typed from byte READ on, of what is kept."""
+        return bytes(self._bytes[max(0, read - self._begins) :])
+
+
 class AsyncCommand:
     """A command running inside a machine, as exec started it or join took it up: `send` what is typed to it, `end`
     when nothing more will be, and read what it writes as it writes it. What it writes ends with how it ended
     (Exited or Signalled), or with Taken when another caller joined it, and nothing is waited for after that.
-    Leaving a `with` block over it, or closing it, ends the call."""
+    `had` is how many bytes of what it wrote this caller has read, and one started with `keep` and `as_` is joined
+    again by `join_again` once its call broke. Leaving a `with` block over it, or closing it, ends the call."""
 
-    def __init__(self, call: AsyncDuplex[Any, Written], typed: Callable[[inside_pb2.Typed], Message]) -> None:
+    def __init__(
+        self,
+        call: AsyncDuplex[Any, Written],
+        typed: Callable[[inside_pb2.Typed], Message],
+        again: tuple[AsyncInside, MachineRef, str] | None = None,
+        kept: _Kept | None = None,
+        had: int = 0,
+    ) -> None:
         self._call = call
         self._typed = typed
         self._said_last = False
+        self._again = again
+        self._kept = kept if kept is not None else _Kept()
+        self._had = had
+        # A command joined again by join_again holds what is sent to it until its first answer: Joined says from
+        # where to type again what was kept, and an init before joins said it says nothing of it.
+        self._joining = False
+        self._held: list[Typed] = []
+
+    @property
+    def had(self) -> int:
+        """How many bytes of what the command wrote, output and errors together, this caller has read so far, those of
+        the calls before a join_again too."""
+        return self._had
+
+    async def join_again(self) -> AsyncCommand:
+        """Joins again a command started with `keep` and `as_` whose call broke, going on exactly after what this
+        caller has had, and typing again what was typed into it that the command had not read, the last 4 MiB of it,
+        before anything typed into the command it gives: nothing it wrote and nothing typed is lost or given twice,
+        unless more than is kept came meanwhile, which Missed says. What is sent to the command it gives goes once it
+        has given its first answer, after what is typed again: read it for what is sent to go."""
+        if self._again is None:
+            raise TypeError("only a command started with keep and as_ is joined again by join_again")
+        inside, machine, name = self._again
+        joined = await inside.join(machine, name, had=self._had)
+        joined._again, joined._kept, joined._had = self._again, self._kept, self._had
+        joined._joining = True
+        return joined
+
+    async def _joined(self, written: Written) -> None:
+        """The first answer to a join_again: what was kept is typed again from what the command read, then what was
+        held, in the order it was sent."""
+        self._joining = False
+        if isinstance(written, Joined):
+            for piece in pieces(self._kept.since(written.read)):
+                await self._call.send(self._typed(inside_pb2.Typed(bytes=piece)))
+        held, self._held = self._held, []
+        for typed in held:
+            await self.send(typed)
 
     async def send(self, typed: Typed) -> None:
         """Sends TYPED to the command; End also ends what is sent. A Chunk goes in pieces the API takes."""
+        if self._joining:
+            self._held.append(typed)
+            return
         if isinstance(typed, Chunk):
             if not isinstance(typed.bytes, (bytes, bytearray, memoryview)):
                 raise TypeError(f"bytes must be bytes, not {typed.bytes!r}")
+            self._kept.keep(bytes(typed.bytes))
             for piece in pieces(typed.bytes):
                 await self._call.send(self._typed(inside_pb2.Typed(bytes=piece)))
             return
@@ -148,6 +227,12 @@ class AsyncCommand:
         if self._said_last:
             raise StopAsyncIteration
         written = await self._call.__anext__()
+        if self._joining:
+            await self._joined(written)
+            if isinstance(written, Joined):
+                written = await self._call.__anext__()
+        if isinstance(written, (Output, Errors)):
+            self._had += len(written.bytes)
         if isinstance(written, (Exited, Signalled, Taken)):
             self._said_last = True
             await self._call.aclose()
@@ -251,13 +336,18 @@ class AsyncInside:
             exec_.keep = _given.flag("keep", keep)
         start = inside_pb2.ExecStart(machine=ref(machine, "machine"), exec=exec_)
         call = await self._wire.duplex(EXEC, inside_pb2.ExecRequest(start=start), _written)
-        return AsyncCommand(call, lambda t: inside_pb2.ExecRequest(typed=t))
+        again = (self, machine, as_) if keep and as_ is not None else None
+        return AsyncCommand(call, lambda t: inside_pb2.ExecRequest(typed=t), again)
 
-    async def join(self, machine: MachineRef, exec: str) -> AsyncCommand:
+    async def join(self, machine: MachineRef, exec: str, *, had: int | None = None) -> AsyncCommand:
         """Takes up again, wherever the machine now runs, a command started in it with `keep` and the name EXEC, as
         init's join does: a caller whose exec broke, because the machine moved or for any other reason, gets back
-        what the command wrote meanwhile and goes on with it. The caller that had it is told Taken."""
+        what the command wrote meanwhile and goes on with it. The caller that had it is told Taken. With `had`, how
+        many bytes of what the command wrote the caller has had, it goes on exactly after them. It is first told
+        Joined, how much of what was typed the command has read."""
         start = inside_pb2.JoinStart(machine=ref(machine, "machine"), exec=_given.text("exec", exec))
+        if had is not None:
+            start.had = _given.uint64("had", had)
         call = await self._wire.duplex(JOIN, inside_pb2.JoinRequest(start=start), _written)
         return AsyncCommand(call, lambda t: inside_pb2.JoinRequest(typed=t))
 

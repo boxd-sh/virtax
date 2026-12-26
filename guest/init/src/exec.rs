@@ -12,7 +12,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::codegen::BoxStream;
 use tonic::{Code, Status, Streaming};
 use virtax_init_proto::init::{
-    ExecNameTaken, ExecRequest, Exited, JoinRequest, NoSuchExec, NoSuchUser, Signal, Taken,
+    ExecNameTaken, ExecRequest, Exited, JoinRequest, Joined, NoSuchExec, NoSuchUser, Signal, Taken,
     Terminal, Typed, Written, exited, typed, written,
 };
 
@@ -24,8 +24,12 @@ use crate::users;
 const DRAIN: Duration = Duration::from_millis(20);
 const END_OF_TEXT: u8 = 0x04;
 const CHUNK: usize = 128 * 1024;
-/// The most a kept command's output is kept while nobody has it.
-const KEPT_MOST: usize = 1 << 20;
+/// The most of what a kept command wrote that is kept, also while somebody
+/// has it, so that a call that breaks loses nothing a join can ask again.
+const KEPT_MOST: usize = 4 << 20;
+/// The most a join that does not say what it had is given of what nobody
+/// had.
+const UNSAID_MOST: u64 = 1 << 20;
 /// How long a kept command that ended while nobody had it is remembered.
 const FORGOTTEN_AFTER: Duration = Duration::from_secs(60 * 60);
 
@@ -39,19 +43,32 @@ enum Input {
     Gone,
 }
 
-/// The caller that has a command now: where what it writes goes, and the
-/// task that passes on what it types.
+/// The caller that has a command now: where what it writes goes, from
+/// which byte of it on, and the task that passes on what it types.
 struct Holder {
     id: u64,
     send: Answers,
+    from: u64,
+    /// The end of what was handed to it so far.
+    sent: u64,
     typing: tokio::task::JoinHandle<()>,
 }
 
 #[derive(Default)]
 struct Held {
     holder: Option<Holder>,
-    aside: VecDeque<Written>,
-    aside_bytes: usize,
+    /// The last [`KEPT_MOST`] of what a kept command wrote, output and
+    /// errors as they came, beginning at byte `tail_from` of all of it.
+    tail: VecDeque<Written>,
+    tail_bytes: usize,
+    tail_from: u64,
+    /// How many bytes of output and errors the command wrote.
+    wrote: u64,
+    /// From which byte on nobody had what the command wrote, while nobody
+    /// has it.
+    unheld_from: Option<u64>,
+    /// How many bytes of what was typed went to the command's input.
+    read: u64,
     ended: Option<Written>,
     next: u64,
 }
@@ -84,17 +101,20 @@ impl Command {
         self.held.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Keeps what the command wrote while nobody had it, the last
-    /// [`KEPT_MOST`] of it; a command without a name keeps nothing.
-    fn set_aside(&self, held: &mut Held, said: Written) {
+    /// Counts what the command wrote and, for a kept command with a name,
+    /// keeps the last [`KEPT_MOST`] of it: the bytes `start..end` of all it
+    /// wrote.
+    fn keep(&self, held: &mut Held, said: &Written) -> (u64, u64) {
+        let start = held.wrote;
+        held.wrote += size_of(said) as u64;
         if self.name.is_none() {
-            return;
+            return (start, held.wrote);
         }
-        held.aside_bytes += size_of(&said);
-        held.aside.push_back(said);
-        while held.aside_bytes > KEPT_MOST {
-            let over = held.aside_bytes - KEPT_MOST;
-            let Some(front) = held.aside.front_mut() else {
+        held.tail_bytes += size_of(said);
+        held.tail.push_back(said.clone());
+        while held.tail_bytes > KEPT_MOST {
+            let over = held.tail_bytes - KEPT_MOST;
+            let Some(front) = held.tail.front_mut() else {
                 break;
             };
             match &mut front.written {
@@ -102,14 +122,43 @@ impl Command {
                     if bytes.len() > over =>
                 {
                     bytes.drain(..over);
-                    held.aside_bytes -= over;
+                    held.tail_bytes -= over;
+                    held.tail_from += over as u64;
                 }
                 _ => {
-                    held.aside_bytes -= size_of(front);
-                    held.aside.pop_front();
+                    let size = size_of(front);
+                    held.tail_bytes -= size;
+                    held.tail_from += size as u64;
+                    held.tail.pop_front();
                 }
             }
         }
+        (start, held.wrote)
+    }
+
+    /// What a join is given of what the command wrote: from byte `from` on
+    /// of all it wrote, of what is kept; how many bytes from `from` on are no
+    /// longer kept.
+    fn kept_from(held: &Held, from: u64) -> (Vec<Written>, u64) {
+        let missed = held.tail_from.saturating_sub(from);
+        let mut at = held.tail_from;
+        let mut given = Vec::new();
+        for said in &held.tail {
+            let size = size_of(said) as u64;
+            let end = at + size;
+            if end > from {
+                let mut said = said.clone();
+                if at < from
+                    && let Some(written::Written::Output(bytes) | written::Written::Errors(bytes)) =
+                        &mut said.written
+                {
+                    bytes.drain(..usize::try_from(from - at).unwrap_or(usize::MAX));
+                }
+                given.push(said);
+            }
+            at = end;
+        }
+        (given, missed)
     }
 
     /// The caller `id` went away: nobody has the command until a join.
@@ -118,6 +167,7 @@ impl Command {
         if held.holder.as_ref().is_some_and(|holder| holder.id == id) {
             if let Some(holder) = held.holder.take() {
                 holder.typing.abort();
+                held.unheld_from = Some(holder.sent.max(held.unheld_from.unwrap_or(0)));
             }
             drop(held);
             self.changed.notify_waiters();
@@ -131,22 +181,24 @@ impl Command {
         self: &Arc<Self>,
         held: &mut Held,
         send: Answers,
+        from: u64,
         first: Option<Typed>,
         typing: Typing,
     ) {
         held.next += 1;
         let id = held.next;
+        held.unheld_from = None;
         let command = Arc::clone(self);
         let typing = tokio::spawn(async move {
             let mut typing = typing;
             if let Some(first) = first
-                && command.input.send(Input::Typed(first)).await.is_err()
+                && !command.type_in(id, first).await
             {
                 return;
             }
             while let Some(typed) = typing.next().await {
                 if let Some(typed) = typed
-                    && command.input.send(Input::Typed(typed)).await.is_err()
+                    && !command.type_in(id, typed).await
                 {
                     return;
                 }
@@ -160,7 +212,13 @@ impl Command {
                 let _ = command.input.send(Input::Gone).await;
             }
         });
-        if let Some(earlier) = held.holder.replace(Holder { id, send, typing }) {
+        if let Some(earlier) = held.holder.replace(Holder {
+            id,
+            send,
+            from,
+            sent: from,
+            typing,
+        }) {
             earlier.typing.abort();
             tokio::spawn(async move {
                 let taken = written::Written::Taken(Taken {});
@@ -170,9 +228,29 @@ impl Command {
         self.changed.notify_waiters();
     }
 
-    /// Passes on what the command wrote to whoever has it, or keeps it aside
-    /// while nobody does; false when nobody had it.
+    /// Puts what caller `id` typed on the command's input, counting its bytes
+    /// as read, only while that caller has the command: what a join is told
+    /// was read is all that reaches the input from the callers before it.
+    /// False once the input or the caller is gone.
+    async fn type_in(&self, id: u64, typed: Typed) -> bool {
+        let Ok(permit) = self.input.reserve().await else {
+            return false;
+        };
+        let mut held = self.held();
+        if held.holder.as_ref().is_none_or(|holder| holder.id != id) {
+            return false;
+        }
+        if let Some(typed::Typed::Chunk(chunk)) = &typed.typed {
+            held.read += chunk.bytes.len() as u64;
+        }
+        permit.send(Input::Typed(typed));
+        true
+    }
+
+    /// Passes on what the command wrote to whoever has it, keeping it as
+    /// [`Command::keep`] does; false when nobody had it.
     async fn deliver(&self, said: Written) -> bool {
+        let (_, end) = self.keep(&mut self.held(), &said);
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
@@ -180,9 +258,12 @@ impl Command {
             let target = {
                 let mut held = self.held();
                 match held.holder.as_ref() {
+                    Some(holder) if end <= holder.from => return true,
                     Some(holder) => (holder.id, holder.send.clone()),
                     None => {
-                        self.set_aside(&mut held, said);
+                        if held.unheld_from.is_none() {
+                            held.unheld_from = Some(end - size_of(&said) as u64);
+                        }
                         return false;
                     }
                 }
@@ -190,7 +271,12 @@ impl Command {
             let (id, send) = target;
             tokio::select! {
                 sent = send.send(Ok(said.clone())) => match sent {
-                    Ok(()) => return true,
+                    Ok(()) => {
+                        if let Some(holder) = self.held().holder.as_mut().filter(|holder| holder.id == id) {
+                            holder.sent = holder.sent.max(end);
+                        }
+                        return true;
+                    }
                     Err(_) => self.lost(id),
                 },
                 () = &mut changed => {}
@@ -250,11 +336,22 @@ impl Command {
             tokio::select! {
                 sent = send.send(Ok(ending.clone())) => match sent {
                     Ok(()) => {
-                        let holder = self.held().holder.take();
-                        if let Some(holder) = holder {
+                        let mut held = self.held();
+                        if let Some(holder) = held.holder.take() {
                             holder.typing.abort();
                         }
-                        self.forget();
+                        // An end handed to a call that may have broken is
+                        // not yet told: a kept command keeps it for a join
+                        // that has had everything, or for an hour.
+                        if self.name.is_some() {
+                            held.ended = Some(ending);
+                            drop(held);
+                            let command = Arc::clone(self);
+                            tokio::spawn(async move {
+                                tokio::time::sleep(FORGOTTEN_AFTER).await;
+                                command.forget();
+                            });
+                        }
                         return;
                     }
                     Err(_) => self.lost(id),
@@ -473,6 +570,7 @@ pub async fn exec(
             command.hold(
                 &mut command.held(),
                 send,
+                0,
                 first.typed,
                 typing_of_exec(requests),
             );
@@ -496,9 +594,13 @@ pub async fn exec(
     Ok(Box::pin(ReceiverStream::new(receive)))
 }
 
-/// Takes up a kept command by its name: first what it wrote while nobody had
-/// it, then what it writes; what arrives in `requests` is its input from now
-/// on.
+/// Takes up a kept command by its name: first how much of what was typed it
+/// has read, then what it wrote that the caller has not had (from `had` on
+/// when the caller says it, how many bytes of that are gone when they are no
+/// longer kept; what nobody had, the last megabyte at most, when it does
+/// not), then what it writes; what arrives in `requests` is its input from
+/// now on. A command that ended says how; it is forgotten once a join that
+/// had everything is told.
 pub async fn join(mut requests: Streaming<JoinRequest>) -> Result<BoxStream<Written>, Status> {
     let first = requests
         .message()
@@ -508,20 +610,44 @@ pub async fn join(mut requests: Streaming<JoinRequest>) -> Result<BoxStream<Writ
         return Err(no_such_exec(first.exec));
     };
     let mut held = command.held();
-    let aside: Vec<Written> = held.aside.drain(..).collect();
-    held.aside_bytes = 0;
-    let (send, receive) = mpsc::channel(aside.len() + 64);
-    for said in aside {
+    let from = match first.had {
+        Some(had) => had.min(held.wrote),
+        None => held
+            .unheld_from
+            .unwrap_or(held.wrote)
+            .max(held.wrote.saturating_sub(UNSAID_MOST)),
+    };
+    let (given, missed) = Command::kept_from(&held, from);
+    let (send, receive) = mpsc::channel(given.len() + 66);
+    let _ = send.try_send(Ok(written(written::Written::Joined(Joined {
+        read: held.read,
+    }))));
+    if missed > 0 {
+        let _ = send.try_send(Ok(written(written::Written::Missed(missed))));
+    }
+    for said in given {
         let _ = send.try_send(Ok(said));
     }
-    match held.ended.take() {
+    match held.ended.clone() {
         Some(ending) => {
             let _ = send.try_send(Ok(ending));
+            // Told to a join that had everything, or that does not say what
+            // it had and so is given all it will ask for, the end is told.
+            let told = first.had.is_none_or(|had| had >= held.wrote);
             drop(held);
-            command.forget();
+            if told {
+                command.forget();
+            }
         }
         None => {
-            command.hold(&mut held, send, first.typed, typing_of_join(requests));
+            let wrote = held.wrote;
+            command.hold(
+                &mut held,
+                send,
+                wrote,
+                first.typed,
+                typing_of_join(requests),
+            );
         }
     }
     Ok(Box::pin(ReceiverStream::new(receive)))

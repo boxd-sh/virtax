@@ -224,8 +224,65 @@ impl MachineHandle {
         S: tokio_stream::Stream<Item = crate::Typed> + Send + 'static,
     {
         self.client
-            .join_exec(self.id.clone(), name.into(), typed)
+            .join_exec(self.id.clone(), name.into(), None, typed)
             .await
+    }
+
+    /// Joins again a kept command whose call broke, going on exactly after the `had` bytes of what it wrote
+    /// (output and errors together) the caller has had, and typing again what `kept` has that the command had not
+    /// read, before what `typed` gives: nothing it wrote and nothing typed is lost or given twice, unless more than
+    /// is kept came meanwhile, which [`Written::Missed`](crate::Written::Missed) says. The answer begins with
+    /// [`Written::Joined`](crate::Written::Joined). What `typed` gives is kept too, for the join after.
+    ///
+    /// # Errors
+    ///
+    /// As [`MachineHandle::join`].
+    pub async fn join_again<S>(
+        &self,
+        name: impl Into<String>,
+        had: u64,
+        kept: &crate::KeptInput,
+        typed: S,
+    ) -> Result<
+        std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<crate::Written, Error>> + Send>>,
+        Error,
+    >
+    where
+        S: tokio_stream::Stream<Item = crate::Typed> + Send + 'static,
+    {
+        use tokio_stream::StreamExt as _;
+        let (send, receive) = tokio::sync::mpsc::channel::<crate::Typed>(16);
+        let mut answers = self
+            .client
+            .join_exec(
+                self.id.clone(),
+                name.into(),
+                Some(had),
+                tokio_stream::wrappers::ReceiverStream::new(receive),
+            )
+            .await?;
+        // Init says it first and at once; one before joins said it never does, and the join goes on with nothing
+        // typed again.
+        let first = tokio::time::timeout(std::time::Duration::from_secs(5), answers.next())
+            .await
+            .unwrap_or(None);
+        let again = match &first {
+            Some(Ok(crate::Written::Joined { read })) => kept.from(*read),
+            _ => Vec::new(),
+        };
+        let typed = kept.keep(typed);
+        tokio::spawn(async move {
+            if !again.is_empty() && send.send(crate::Typed::Chunk(again)).await.is_err() {
+                return;
+            }
+            let mut typed = std::pin::pin!(typed);
+            while let Some(said) = typed.next().await {
+                if send.send(said).await.is_err() {
+                    return;
+                }
+            }
+        });
+        Ok(Box::pin(tokio_stream::iter(first).chain(answers)))
     }
 
     /// A connection to a port or a socket inside the machine that travels over the machine's own channel: it works

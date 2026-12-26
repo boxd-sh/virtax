@@ -308,6 +308,8 @@ impl wire::init_server::Init for FakeInit {
                         }),
                     }),
                     Written::Taken => wire::written::Written::Taken(wire::Taken {}),
+                    Written::Joined(read) => wire::written::Written::Joined(wire::Joined { read }),
+                    Written::Missed(gone) => wire::written::Written::Missed(gone),
                     Written::Unavailable => {
                         return Err(Status::unavailable(
                             virtax_ingress::gateway::inside::WORKER_DOES_NOT_ANSWER,

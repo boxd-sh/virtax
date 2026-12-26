@@ -83,3 +83,65 @@ test("a join of a name nothing keeps is refused by the join itself", async () =>
   expect(refused).toBeInstanceOf(VirtaxError);
   expect((refused as VirtaxError).message).toContain("no command of that name is kept");
 });
+
+test("joinAgain goes on after what the caller had and writes again, once, what the command had not read", async () => {
+  let exec: grpc.ServerDuplexStream<any, any> | undefined;
+  let askedHad: number | undefined;
+  const typedToJoin: string[] = [];
+  cluster = await control({
+    handlers: {
+      "Inside.Exec": (call: grpc.ServerDuplexStream<any, any>) =>
+        new Promise<void>((resolve) => {
+          exec = call;
+          let lines = 0;
+          call.once("data", () => {
+            call.sendMetadata(new grpc.Metadata());
+            // The command reads the first line and no more before its call breaks.
+            call.on("data", (request: any) => {
+              const bytes = request["typed"]?.["bytes"];
+              if (bytes && lines++ === 0) call.write({ output: encoder.encode(`kept:${decoder.decode(bytes).trim()}\n`) });
+            });
+          });
+          call.on("cancelled", () => resolve());
+          call.on("finish", () => resolve());
+        }),
+      "Inside.Join": (call: grpc.ServerDuplexStream<any, any>) =>
+        new Promise<void>((resolve) => {
+          call.once("data", (request: any) => {
+            askedHad = Number(request["start"]["had"]);
+            exec?.write({ taken: {} });
+            exec?.end();
+            call.sendMetadata(new grpc.Metadata());
+            call.write({ joined: { read: "one\n".length } });
+            call.write({ missed: 3 });
+            call.on("data", (more: any) => {
+              const bytes = more["typed"]?.["bytes"];
+              if (!bytes) return;
+              typedToJoin.push(decoder.decode(bytes));
+              call.write({ output: encoder.encode(`kept:${decoder.decode(bytes).trim()}\n`) });
+            });
+          });
+          call.on("cancelled", () => resolve());
+          call.on("finish", () => resolve());
+        }),
+    },
+  });
+  client = await connect({ endpoint: "api.virtax.example", apiKey: "key-1" });
+  const first = await client.machine.spawn("mch_m1", ["sh"], { keep: true, as: "again" });
+  await first.write("one\n");
+  for await (const chunk of first.output) if (decoder.decode(chunk).includes("kept:one")) break;
+  await first.write("two\n");
+  const had = first.had();
+  expect(had).toBe("kept:one\n".length);
+  const joined = await within(first.joinAgain(), 3_000);
+  expect(askedHad).toBe(had);
+  const said: string[] = [];
+  for await (const chunk of joined.output) {
+    said.push(decoder.decode(chunk));
+    if (said.join("").includes("kept:two")) break;
+  }
+  expect(typedToJoin.join("")).toBe("two\n");
+  expect(joined.had()).toBe(had + "kept:two\n".length);
+  expect(joined.missed()).toBe(3);
+  await joined.close();
+});

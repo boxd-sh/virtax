@@ -403,6 +403,7 @@ async fn a_kept_command_is_joined_by_its_name_and_the_caller_that_had_it_is_told
             Some(Request::Start(api::JoinStart {
                 machine: "mch_1".into(),
                 exec: "shell".into(),
+                had: None,
             })),
             Some(Request::Typed(api::Typed {
                 typed: Some(api::typed::Typed::Bytes(b"ls\n".to_vec())),
@@ -673,4 +674,103 @@ async fn a_commands_input_larger_than_a_message_arrives_whole() {
             .all(|piece| !piece.is_empty() && piece.len() <= MIB)
     );
     assert!(typed.concat() == whole);
+}
+
+#[tokio::test]
+async fn join_again_goes_on_after_what_was_had_and_types_again_what_the_command_had_not_read() {
+    use virtax::KeptInput;
+    let (fake, client) = Fake::start().await;
+    let machine = client.machine("mch_1");
+    let kept = KeptInput::new();
+    fake.stream(
+        "Inside.Exec",
+        &[api::Written {
+            written: Some(api::written::Written::Output(b"kept:one\n".to_vec())),
+        }],
+    );
+    let had: u64 = machine
+        .exec(
+            Exec::new(["sh"]).name("again").keep(),
+            kept.keep(tokio_stream::iter([
+                Typed::Chunk(b"one\n".to_vec()),
+                Typed::Chunk(b"two\n".to_vec()),
+            ])),
+        )
+        .await
+        .unwrap()
+        .map(Result::unwrap)
+        .filter_map(|written| match written {
+            Written::Output(bytes) => Some(bytes.len() as u64),
+            _ => None,
+        })
+        .fold(0, |all, one| all + one)
+        .await;
+    fake.stream(
+        "Inside.Join",
+        &[
+            api::Written {
+                written: Some(api::written::Written::Joined(api::Joined { read: 4 })),
+            },
+            api::Written {
+                written: Some(api::written::Written::Missed(3)),
+            },
+            api::Written {
+                written: Some(api::written::Written::Output(b"kept:two\n".to_vec())),
+            },
+        ],
+    );
+    // As control: the join's answer opens at once, before anything is typed.
+    fake.hold_open("Inside.Join");
+    let joined: Vec<Written> = machine
+        .join_again(
+            "again",
+            had,
+            &kept,
+            tokio_stream::iter([Typed::Chunk(b"three\n".to_vec())]),
+        )
+        .await
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+        .await;
+    assert_eq!(
+        joined,
+        [
+            Written::Joined { read: 4 },
+            Written::Missed(3),
+            Written::Output(b"kept:two\n".to_vec()),
+        ]
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    use api::join_request::Request;
+    let asked: Vec<Option<Request>> = fake
+        .asked::<api::JoinRequest>("Inside.Join")
+        .into_iter()
+        .map(|message| message.request)
+        .collect();
+    assert_eq!(
+        asked.first(),
+        Some(&Some(Request::Start(api::JoinStart {
+            machine: "mch_1".into(),
+            exec: "again".into(),
+            had: Some(had),
+        }))),
+        "{asked:?}"
+    );
+    let typed: Vec<u8> = asked
+        .iter()
+        .skip(1)
+        .filter_map(|request| match request {
+            Some(Request::Typed(api::Typed {
+                typed: Some(api::typed::Typed::Bytes(bytes)),
+            })) => Some(bytes.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(
+        String::from_utf8_lossy(&typed),
+        "two\nthree\n",
+        "what the command had not read, then what is typed now"
+    );
 }

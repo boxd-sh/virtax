@@ -352,6 +352,12 @@ fn kinds(answers: &[Result<inside::Written, Status>]) -> Vec<String> {
             Ok(inside::Written {
                 written: Some(inside::written::Written::Taken(_)),
             }) => "taken".to_owned(),
+            Ok(inside::Written {
+                written: Some(inside::written::Written::Joined(joined)),
+            }) => format!("joined {}", joined.read),
+            Ok(inside::Written {
+                written: Some(inside::written::Written::Missed(gone)),
+            }) => format!("missed {gone}"),
             Ok(inside::Written { written: None }) => "nothing".to_owned(),
             Err(status) => format!("refused {:?}: {}", status.code(), status.message()),
         })
@@ -383,6 +389,7 @@ async fn a_join_ends_after_taken_though_its_caller_never_closes_its_side() {
         request: Some(inside::join_request::Request::Start(inside::JoinStart {
             machine: reached.machine.clone(),
             exec: "shell".to_owned(),
+            had: None,
         })),
     }]);
     let answers = inside.join(said).await.unwrap().into_inner();

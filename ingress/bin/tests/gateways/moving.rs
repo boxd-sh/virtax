@@ -92,6 +92,47 @@ async fn a_command_goes_on_through_a_move_and_the_connection_stays() {
     gateways.stop().await;
 }
 
+/// What a client types while its command's machine moves reaches the
+/// command once, when the gateway has joined it again: the join says what the
+/// command had read, and the gateway types again from there.
+#[tokio::test]
+async fn what_is_typed_while_a_machine_moves_reaches_its_command_once() {
+    let gateways = Gateways::start().await;
+    let (handle, _told) = gateways
+        .sign_in(gateways.open, "anyone", &gateways.known)
+        .await
+        .unwrap();
+    let mut channel = handle.channel_open_session().await.unwrap();
+    channel
+        .exec(
+            true,
+            "echo one; read typed; echo typed:$typed; read more; echo more:$more; exit 3",
+        )
+        .await
+        .unwrap();
+    let mut output = Vec::new();
+    heard(&mut channel, "one\n", &mut output).await;
+    gateways.m1("worker-1", "stopped");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    channel.data(&b"hello\n"[..]).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    gateways.m1("worker-1", "running");
+    heard(&mut channel, "typed:hello\n", &mut output).await;
+    channel.data(&b"again\n"[..]).await.unwrap();
+    let mut status = heard(&mut channel, "more:again\n", &mut output).await;
+    if status.is_none() {
+        status = heard(&mut channel, "\u{0}never", &mut output).await;
+    }
+    assert_eq!(
+        String::from_utf8_lossy(&output),
+        "one\ntyped:hello\nmore:again\n",
+        "what was typed reached the command once, nothing lost and nothing twice"
+    );
+    assert_eq!(status, Some(3));
+    drop(handle);
+    gateways.stop().await;
+}
+
 /// A command that ends while its machine moves tells how it ended once the
 /// gateway has joined it again.
 #[tokio::test]

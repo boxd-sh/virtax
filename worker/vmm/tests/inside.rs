@@ -153,7 +153,12 @@ async fn exec(
                 ran.exited = exited.exited;
                 break;
             }
-            Some(init::written::Written::Taken(_)) | None => {}
+            Some(
+                init::written::Written::Taken(_)
+                | init::written::Written::Joined(_)
+                | init::written::Written::Missed(_),
+            )
+            | None => {}
         }
     }
     ran

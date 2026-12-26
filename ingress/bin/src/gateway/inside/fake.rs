@@ -58,6 +58,8 @@ pub struct Fake {
 struct Kept {
     machine: MachineId,
     input: mpsc::Sender<Typed>,
+    /// How many bytes of what was typed went to the command's input.
+    read: std::sync::Arc<std::sync::atomic::AtomicU64>,
     held: Vec<Written>,
     holder: Option<Holder>,
     ended: Option<Exited>,
@@ -88,19 +90,28 @@ impl Kept {
 fn written_len(said: &Written) -> usize {
     match said {
         Written::Output(bytes) | Written::Errors(bytes) => bytes.len(),
-        Written::Exited(_) | Written::Taken | Written::Unavailable => 0,
+        Written::Exited(_)
+        | Written::Taken
+        | Written::Unavailable
+        | Written::Joined(_)
+        | Written::Missed(_) => 0,
     }
 }
 
 fn typing_into(
     mut typed: mpsc::Receiver<Typed>,
     input: mpsc::Sender<Typed>,
+    read: std::sync::Arc<std::sync::atomic::AtomicU64>,
 ) -> tokio::task::AbortHandle {
     tokio::spawn(async move {
         while let Some(said) = typed.recv().await {
-            if input.send(said).await.is_err() {
+            let Ok(permit) = input.reserve().await else {
                 return;
+            };
+            if let Typed::Chunk(bytes) = &said {
+                read.fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::SeqCst);
             }
+            permit.send(said);
         }
     })
     .abort_handle()
@@ -262,6 +273,8 @@ impl Fake {
             before.typing.abort();
             let _ = before.written.try_send(Written::Taken);
         }
+        let read = command.read.load(std::sync::atomic::Ordering::SeqCst);
+        let _ = written.try_send(Written::Joined(read));
         for said in command.held.drain(..) {
             let _ = written.try_send(said);
         }
@@ -272,7 +285,7 @@ impl Fake {
         }
         command.holder = Some(Holder {
             written,
-            typing: typing_into(typed, command.input.clone()),
+            typing: typing_into(typed, command.input.clone(), command.read.clone()),
         });
         Ok(out)
     }
@@ -333,6 +346,7 @@ impl Fake {
         let (input, inside) = mpsc::channel(64);
         let said = self.run(exec, inside)?;
         let (written, out) = mpsc::channel(4096);
+        let read = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         self.kept
             .lock()
             .expect("the kept commands are not poisoned")
@@ -341,10 +355,11 @@ impl Fake {
                 Kept {
                     machine: machine.clone(),
                     input: input.clone(),
+                    read: read.clone(),
                     held: Vec::new(),
                     holder: Some(Holder {
                         written,
-                        typing: typing_into(typed, input),
+                        typing: typing_into(typed, input, read),
                     }),
                     ended: None,
                 },

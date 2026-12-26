@@ -71,6 +71,12 @@ pub enum Written {
     Exited(Exited),
     Taken,
     Unavailable,
+    /// The first thing said to a join: how many bytes of what was typed the
+    /// command has read.
+    Joined(u64),
+    /// So many bytes of what the command wrote, after what the joiner had,
+    /// are no longer kept.
+    Missed(u64),
 }
 
 /// What a caller is told when the worker its machine is on stops answering,
@@ -332,14 +338,17 @@ impl Init {
         }
     }
 
+    /// Takes up again a kept command, its caller having had `had` bytes of
+    /// what it wrote.
     pub async fn join(
         &self,
         name: &str,
+        had: u64,
         typed: mpsc::Receiver<Typed>,
     ) -> Result<mpsc::Receiver<Written>, JoinFailed> {
         match self {
             Self::Fake(fake, machine) => fake.join(machine, name, typed).await,
-            Self::Reach(reach) => reach.join(name, typed).await,
+            Self::Reach(reach) => reach.join(name, had, typed).await,
         }
     }
 

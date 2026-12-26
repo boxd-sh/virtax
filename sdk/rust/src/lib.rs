@@ -68,7 +68,7 @@ pub use ids::{
     KeyId, LicenseId, MachineId, NetworkId, NodeName, PairingId, PersonId, PointId, PortId,
     RangeName, SshKeyId, StoreId, ZoneId,
 };
-pub use inside::{Exec, Line, LineStream, Signal, Terminal, TunnelTo, Typed, Written};
+pub use inside::{Exec, KeptInput, Line, LineStream, Signal, Terminal, TunnelTo, Typed, Written};
 pub use license::{Feature, License, LicenseSeen, Licensed, Licenses, Rejection, Standing, Terms};
 pub use machine::{
     Action, Architecture, Block, CalledOff, Device, Doing, Egress, Ended, EnvValue, Environment,

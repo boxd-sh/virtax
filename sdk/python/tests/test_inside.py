@@ -74,6 +74,7 @@ def test_a_kept_command_is_there_for_a_join_the_moment_after(control: str) -> No
         )
         joined = client.inside.join(machine, "kept")
         assert ran(first) == [virtax.Taken()]
+        assert next(joined) == virtax.Joined(read=0), "a join is first told what the command has read"
         joined.send(virtax.Resize(columns=100, rows=30))
         joined.send(virtax.Chunk(bytes=b"echo hi\n"))
         assert next(joined) == virtax.Output(bytes=b"hi\n")
@@ -189,8 +190,55 @@ def test_asyncio_exec_and_join(control: str) -> None:
             joined = await client.inside.join(machine, "a")
             assert [one async for one in first] == [virtax.Taken()]
             await joined.send(virtax.Chunk(bytes=b"exit\n"))
-            assert [one async for one in joined] == [virtax.Exited(code=0)]
+            assert [one async for one in joined] == [virtax.Joined(read=0), virtax.Exited(code=0)]
             lines = [one.line async for one in await client.inside.logs(machine, tail=2)]
             assert lines == ["listening on :8080", "ready"]
 
     asyncio.run(run())
+
+
+def test_a_kept_command_joined_again_by_itself_goes_on_after_what_it_had(control: str) -> None:
+    with virtax.Client(control) as client:
+        machine = running(client)
+        first = client.inside.exec(
+            machine, ["sh"], as_="again", keep=True, terminal=virtax.Terminal(columns=80, rows=24)
+        )
+        joined = first.join_again()
+        assert ran(first) == [virtax.Taken()]
+        joined.send(virtax.Chunk(bytes=b"echo again\n"))
+        assert next(joined) == virtax.Output(bytes=b"again\n"), (
+            "Joined taken by join_again, what was sent sent after it"
+        )
+        assert joined.had == len(b"again\n")
+        again = joined.join_again()
+        assert ran(joined) == [virtax.Taken()]
+        again.send(virtax.Chunk(bytes=b"echo more\n"))
+        assert next(again) == virtax.Output(bytes=b"more\n"), "the command read all that was typed: nothing twice"
+        assert again.had == len(b"again\nmore\n"), "it goes on counting after what the caller had"
+
+
+def test_what_a_command_had_not_read_is_kept_and_typed_again_from_there() -> None:
+    from virtax._async.inside import _KEPT, _Kept
+
+    kept = _Kept()
+    kept.keep(b"one\n")
+    kept.keep(b"two\n")
+    assert kept.since(0) == b"one\ntwo\n"
+    assert kept.since(4) == b"two\n", "from what the command read on"
+    assert kept.since(8) == b""
+    kept.keep(b"x" * _KEPT)
+    assert kept.since(0) == b"x" * _KEPT, "the last of it only"
+    assert kept.since(8 + _KEPT - 1) == b"x"
+
+
+def test_only_a_kept_named_command_is_joined_again_by_itself(control: str) -> None:
+    with virtax.Client(control) as client:
+        machine = running(client)
+        plain = client.inside.exec(machine, ["true"])
+        try:
+            plain.join_again()
+        except TypeError:
+            pass
+        else:
+            raise AssertionError("joined again")
+        plain.close()
