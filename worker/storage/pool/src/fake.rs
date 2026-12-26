@@ -4,6 +4,7 @@ use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use crate::command::lock;
 use crate::pdu::{self, AnaState, COMMON_HEADER, Header, IC_LEN, PduKind};
@@ -109,6 +110,10 @@ pub(crate) struct State {
     pub largest_seen: AtomicUsize,
     pub too_large: AtomicU64,
     pub flushes: AtomicU64,
+    /// Flushes come in but are not answered while this is set.
+    pub hold_flushes: AtomicBool,
+    /// How long each Flush takes to be answered, in microseconds.
+    pub flush_micros: AtomicU64,
     pub zeroes: AtomicU64,
     pub admins: AtomicU64,
     pub queues: AtomicU64,
@@ -151,6 +156,8 @@ impl Fake {
             largest_seen: AtomicUsize::new(0),
             too_large: AtomicU64::new(0),
             flushes: AtomicU64::new(0),
+            hold_flushes: AtomicBool::new(false),
+            flush_micros: AtomicU64::new(0),
             zeroes: AtomicU64::new(0),
             admins: AtomicU64::new(0),
             queues: AtomicU64::new(0),
@@ -773,6 +780,13 @@ fn io_command(
         }
         0x00 => {
             state.flushes.fetch_add(1, Ordering::SeqCst);
+            let micros = state.flush_micros.load(Ordering::SeqCst);
+            if micros > 0 {
+                thread::sleep(Duration::from_micros(micros));
+            }
+            while state.hold_flushes.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(5));
+            }
             respond(s, cid, 0, 0)?;
         }
         _ => respond(s, cid, 0, 0x01 | (1 << 14))?,

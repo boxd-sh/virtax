@@ -78,7 +78,8 @@ async fn the_host_s_credentials_are_taken_with_imdsv2_and_renewed_before_they_en
         .expect("connected with the host's credentials");
     let started = std::time::Instant::now();
     let mut n = 0;
-    while started.elapsed() < Duration::from_secs(4) {
+    // Asked again at most once each ten seconds: three reads in 21.
+    while started.elapsed() < Duration::from_secs(21) {
         client
             .put(
                 &key(&format!("k/{n}")),
@@ -88,7 +89,7 @@ async fn the_host_s_credentials_are_taken_with_imdsv2_and_renewed_before_they_en
             .await
             .expect("written with the host's key");
         n += 1;
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
     let (read, refused) = metadata.counts();
     assert!(read >= 3, "the credentials read {read} times");
@@ -220,4 +221,110 @@ async fn an_append_cut_after_the_store_took_it_is_ours() {
         ),
         "{again:?}"
     );
+}
+
+/// A host's key a store refuses as ended is asked for again then, within
+/// the pause between two asks, not at its end by this host's clock.
+#[tokio::test]
+async fn a_host_key_a_store_refuses_as_ended_is_asked_for_again_then() {
+    let metadata = Metadata::start(Duration::from_secs(3600))
+        .await
+        .expect("metadata");
+    metadata.rotate(true);
+    let store = Store::new();
+    taking_host_keys(&store);
+    let (at, task) = store.serve().await.expect("served");
+    std::mem::forget(task);
+    let client = client(at, Service::S3, Provider::host(metadata.at()))
+        .await
+        .expect("connected with the host's credentials");
+    let put = async |n: u32| {
+        client
+            .put(
+                &key(&format!("k/{n}")),
+                Bytes::from_static(b"x"),
+                &Condition::Always,
+            )
+            .await
+    };
+    put(0).await.expect("written with the host's first key");
+    let first = store.keys_seen();
+    let [first] = first.as_slice() else {
+        panic!("one key: {first:?}");
+    };
+    store.end_key(first);
+    let ended = Instant::now();
+    assert!(
+        matches!(put(1).await, Err(Error::NoSession(_))),
+        "refused as ended"
+    );
+    let mut n = 2;
+    while put(n).await.is_err() {
+        assert!(
+            ended.elapsed() < Duration::from_secs(15),
+            "still refused after {:?}",
+            ended.elapsed()
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        n += 1;
+    }
+    assert!(
+        store.keys_seen().iter().any(|access| access != first),
+        "a new key"
+    );
+}
+
+/// A host's credentials whose end is already past by this host's clock are
+/// asked for again at most once each ten seconds: twelve seconds ask the
+/// metadata service twice (at the connect, and once since).
+#[tokio::test]
+async fn credentials_ended_by_the_host_s_clock_are_asked_for_once_each_ten_seconds() {
+    let metadata = Metadata::start(Duration::ZERO).await.expect("metadata");
+    metadata.rotate(true);
+    let store = Store::new();
+    taking_host_keys(&store);
+    let (at, task) = store.serve().await.expect("served");
+    std::mem::forget(task);
+    let _client = client(at, Service::S3, Provider::host(metadata.at()))
+        .await
+        .expect("connected with the host's credentials");
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    let (read, _) = metadata.counts();
+    assert_eq!(read, 2, "asked {read} times in twelve seconds");
+}
+
+/// Every key a store refuses as ended, without end: twelve seconds of
+/// writes, each refused, ask the metadata service twice.
+#[tokio::test]
+async fn a_host_key_refused_without_end_is_asked_for_once_each_ten_seconds() {
+    let metadata = Metadata::start(Duration::from_secs(3600))
+        .await
+        .expect("metadata");
+    metadata.rotate(true);
+    let store = Store::new();
+    taking_host_keys(&store);
+    for generation in 0..64 {
+        store.end_key(&key_of(generation).0);
+    }
+    let (at, task) = store.serve().await.expect("served");
+    std::mem::forget(task);
+    let client = client(at, Service::S3, Provider::host(metadata.at()))
+        .await
+        .expect("connected with the host's credentials");
+    let started = Instant::now();
+    let mut n = 0;
+    while started.elapsed() < Duration::from_secs(12) {
+        let refused = client
+            .put(
+                &key(&format!("k/{n}")),
+                Bytes::from_static(b"x"),
+                &Condition::Always,
+            )
+            .await;
+        assert!(matches!(refused, Err(Error::NoSession(_))), "{refused:?}");
+        n += 1;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (read, _) = metadata.counts();
+    assert_eq!(read, 2, "asked {read} times in twelve seconds");
 }

@@ -1525,3 +1525,110 @@ fn a_layer_taken_over_makes_no_file_of_its_copy_its_reads_do_not() {
     drop(disk);
     let _ = other.stop();
 }
+
+/// A live layer taken over here follows nothing that a freeze here made of
+/// an older life of it: a start after the take-over goes on in the layer
+/// taken over, with every write made since, never in the layer the freeze
+/// made.
+#[test]
+fn a_live_layer_taken_over_here_is_followed_by_nothing_an_older_freeze_here_made() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let first = place.worker("worker-0");
+    let disk = first.warm(&volume).expect("warm");
+    let mut model = Model::new(SIZE);
+    scribble(&mut model, &disk, 71, 50);
+    disk.flush().expect("a flush");
+    settle(&first);
+    drop(disk);
+    away(&first, Away::Killed);
+    // What a freeze of v-0 into v-1 here leaves when the power goes after
+    // its link is safe and before the pool or the cluster has anything of
+    // it: v-1's record, which follows v-0. Made by such a freeze elsewhere,
+    // as its record names nothing of a pool.
+    {
+        let elsewhere = Place::small();
+        let _ = a_missed_freeze_killed(&elsewhere);
+        let made = elsewhere
+            .dir
+            .path()
+            .join("worker-0")
+            .join("layers")
+            .join("v-1");
+        let here = place.dir.path().join("worker-0").join("layers").join("v-1");
+        std::fs::create_dir_all(&here).expect("a dir");
+        for file in ["layer", "follows"] {
+            if made.join(file).exists() {
+                std::fs::copy(made.join(file), here.join(file)).expect("copied");
+            }
+        }
+        assert!(
+            here.join("layer").exists(),
+            "the record of the layer the freeze made"
+        );
+    }
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-1"));
+    let source = place.worker("worker-1");
+    let disk = source.warm(&volume).expect("v-0 goes on on worker-1");
+    model.check(&disk);
+    scribble(&mut model, &disk, 72, 50);
+    disk.flush().expect("a flush");
+    settle(&source);
+    let destination = place.worker("worker-0");
+    destination.follow(&volume, None).expect("a follow");
+    let released = source
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release");
+    {
+        let mut state = place.record.state.lock().expect("record");
+        let layer = AnyLayer::Disk(LayerName::from("v-0"));
+        for segment in &mut state.segments {
+            if let Use::Held { by, layer: held } = &mut segment.usage
+                && by.as_str() == "worker-1"
+                && *held == layer
+            {
+                *by = NodeName::from("worker-0");
+            }
+        }
+        if let Some(volume) = state.volumes.get_mut(&volume) {
+            volume.open = Some(NodeName::from("worker-0"));
+        }
+    }
+    let taken = destination
+        .take_over(&volume, &released.tail, false)
+        .expect("a take over");
+    source.give_up_volume(&volume).expect("given up");
+    drop(disk);
+    model.check(&taken);
+    scribble(&mut model, &taken, 73, 50);
+    taken.flush().expect("a flush");
+    settle(&destination);
+    drop(taken);
+    away(&destination, Away::Stopped);
+    let _ = source.stop();
+    let again = place.worker("worker-0");
+    let disk = again
+        .warm(&volume)
+        .expect("the disk is had again after a start");
+    let gone_on_in: Vec<LayerName> = place
+        .record
+        .told()
+        .into_iter()
+        .filter_map(|told| match told {
+            Told::Frozen { live, .. } if live.as_str() == "v-1" => Some(live),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        gone_on_in.is_empty(),
+        "the start goes on in the layer taken over, not in the one the freeze made"
+    );
+    model.check(&disk);
+    drop(disk);
+    let _ = again.stop();
+}

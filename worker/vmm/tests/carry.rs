@@ -118,8 +118,8 @@ struct Console {
 }
 
 impl Console {
-    fn open() -> (Self, mpsc::UnboundedSender<Vec<u8>>) {
-        let (out, mut written) = mpsc::unbounded_channel::<Vec<u8>>();
+    fn open() -> (Self, virtax_vmm::vm::serial::Output) {
+        let (out, mut written) = virtax_vmm::vm::serial::output();
         let seen = Arc::new(Mutex::new(String::new()));
         let filling = seen.clone();
         tokio::spawn(async move {
@@ -235,7 +235,7 @@ fn start(
     fittings: &Fittings,
     backing: &Backing,
     storage: &Storage,
-    out: mpsc::UnboundedSender<Vec<u8>>,
+    out: virtax_vmm::vm::serial::Output,
     state: Option<&virtax_vmm::proto::saved::State>,
 ) -> (Vm, mpsc::UnboundedReceiver<Ending>) {
     let (endings, ended) = mpsc::unbounded_channel();
@@ -380,7 +380,7 @@ async fn a_machine_saved_while_paused_carries_on_from_its_state() {
     }
 
     let paused = Instant::now();
-    vm.pause();
+    let _ = vm.pause();
     let pausing = paused.elapsed();
     let saved = Instant::now();
     let state = vm.save().expect("the machine is saved");
@@ -405,7 +405,7 @@ async fn a_machine_saved_while_paused_carries_on_from_its_state() {
     )
     .await;
     tokio::time::sleep(Duration::from_millis(1500)).await;
-    vm.pause();
+    let _ = vm.pause();
     let state = virtax_vmm::saved::decode(&virtax_vmm::saved::encode(
         &vm.save().expect("the machine is saved again"),
     ))

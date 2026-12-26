@@ -103,6 +103,8 @@ struct State {
     read_bytes: AtomicU64,
     keys: Mutex<BTreeMap<String, String>>,
     seen: Mutex<std::collections::BTreeSet<String>>,
+    /// Keys whose token has ended, by their access key.
+    ended: Mutex<std::collections::BTreeSet<String>>,
     versions: AtomicU64,
     refuse_batch: AtomicBool,
     refuse_append: AtomicBool,
@@ -186,6 +188,12 @@ impl Store {
         locked(&self.state.keys).insert(access.to_owned(), secret.to_owned());
     }
 
+    /// Answers a request signed with `access` ExpiredToken from now on, as
+    /// AWS answers a role's key past its end.
+    pub fn end_key(&self, access: &str) {
+        locked(&self.state.ended).insert(access.to_owned());
+    }
+
     /// Every access key a request was signed with.
     #[must_use]
     pub fn keys_seen(&self) -> Vec<String> {
@@ -222,6 +230,9 @@ impl Store {
     fn allowed<T>(&self, request: &S3Request<T>) -> S3Result<()> {
         if let Some(credentials) = &request.credentials {
             locked(&self.state.seen).insert(credentials.access_key.clone());
+            if locked(&self.state.ended).contains(&credentials.access_key) {
+                return Err(s3_error!(ExpiredToken, "The provided token has expired."));
+            }
         }
         let service = request.service.as_deref();
         match self.state.kind {
@@ -784,6 +795,9 @@ impl S3 for Store {
             .is_some_and(|credentials| self.own_key(&credentials.access_key));
         if let Some(credentials) = &req.credentials {
             locked(&self.state.seen).insert(credentials.access_key.clone());
+            if locked(&self.state.ended).contains(&credentials.access_key) {
+                return Err(s3_error!(ExpiredToken, "The provided token has expired."));
+            }
         }
         if req.service.as_deref() != Some("s3express") || !own {
             return Err(s3_error!(

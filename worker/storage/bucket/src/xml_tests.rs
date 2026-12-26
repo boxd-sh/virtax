@@ -89,3 +89,58 @@ fn a_delete_request_escapes_its_keys_and_asks_quietly() {
     assert!(body.contains("<Key>p/a&amp;b</Key><"));
     assert!(body.contains("<Key>p/&lt;c&gt;</Key>"));
 }
+
+/// A listing's object and a delete's failure are each their element's
+/// children, in whatever order they come.
+#[test]
+fn an_object_listed_and_a_key_not_deleted_are_read_whatever_their_children_s_order() {
+    let listed = listing(
+        br#"<ListBucketResult><Contents><Size>5</Size><ETag>"a"</ETag><Key>p/a</Key></Contents><Contents><Key>p/b</Key><Size>9</Size></Contents><Contents><ETag>"c"</ETag><Key>p/c</Key><Size>7</Size></Contents><Contents><Size>3</Size></Contents><IsTruncated>false</IsTruncated></ListBucketResult>"#,
+    )
+    .expect("read");
+    assert_eq!(
+        listed.objects,
+        vec![
+            Listed {
+                key: "p/a".to_owned(),
+                size: 5,
+                etag: Some("\"a\"".to_owned()),
+            },
+            Listed {
+                key: "p/b".to_owned(),
+                size: 9,
+                etag: None,
+            },
+            Listed {
+                key: "p/c".to_owned(),
+                size: 7,
+                etag: Some("\"c\"".to_owned()),
+            },
+        ],
+        "one with no key is no object"
+    );
+    let not = not_deleted(
+        b"<DeleteResult><Error><Code>AccessDenied</Code><Message>m1</Message><Key>p/a</Key></Error><Error><Key>p/b</Key><Code>SlowDown</Code></Error><Error><Message>m3</Message><Key>p/c</Key></Error></DeleteResult>",
+    )
+    .expect("read");
+    assert_eq!(
+        not,
+        vec![
+            NotDeleted {
+                key: "p/a".to_owned(),
+                code: Some(Code::Other("AccessDenied".to_owned())),
+                message: Some("m1".to_owned()),
+            },
+            NotDeleted {
+                key: "p/b".to_owned(),
+                code: Some(Code::SlowDown),
+                message: None,
+            },
+            NotDeleted {
+                key: "p/c".to_owned(),
+                code: None,
+                message: Some("m3".to_owned()),
+            },
+        ]
+    );
+}

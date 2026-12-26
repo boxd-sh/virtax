@@ -619,6 +619,10 @@ pub(super) async fn hand_over_shaped(
         true => worker.with_move_connections(virtax_cluster::configuration::MoveConnections::Each),
         false => worker,
     };
+    let worker = match name.starts_with("pool-way") {
+        true => worker.with_move_way(virtax_cluster::configuration::MoveWay::Pool),
+        false => worker,
+    };
     let mut working = tokio::spawn(worker.work(working_stop.clone()));
     want(&local, phase_of(name, Phase::Running)).await;
     let run_held = name.starts_with("prepared-stopped").then(|| {
@@ -1138,4 +1142,29 @@ async fn a_hand_over_called_off_ends_its_window() {
         hand_over_ending("net-bring-refused-window", None, "worker-0").await;
     let windows = steps.windows_hold(&held, &allowed_in_a_window(&held));
     assert!(!windows.is_empty(), "the machine was held still");
+}
+
+/// A worker told to move machines through the pool hands a machine over
+/// there even to a worker it reaches straight: nothing of its memory is sent
+/// to that worker, and its state and memory are in the pool before the
+/// switch.
+#[tokio::test]
+async fn under_the_pool_way_a_machine_is_handed_over_through_the_pool_to_a_peer_too() {
+    let name = "pool-way-peered";
+    let Handed { state, chunks, .. } = hand_over_named(name, None).await;
+    let lasts = super::LASTS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(machine, _, _)| machine == name)
+        .count();
+    assert_eq!(lasts, 0, "no last was sent to worker-1");
+    assert!(chunks.is_empty(), "nor any page: {}", chunks.len());
+    let m = &state.machines[&MachineId::from(name)];
+    assert_eq!(m.on, Some("worker-1".into()));
+    let point = m.from.clone().expect("carried on from its own point");
+    assert!(
+        state.points[&point].kept_in_pool,
+        "its state is in the pool"
+    );
 }

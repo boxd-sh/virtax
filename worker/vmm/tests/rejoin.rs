@@ -291,8 +291,8 @@ struct Console {
 }
 
 impl Console {
-    fn open() -> (Self, mpsc::UnboundedSender<Vec<u8>>) {
-        let (out, mut written) = mpsc::unbounded_channel::<Vec<u8>>();
+    fn open() -> (Self, virtax_vmm::vm::serial::Output) {
+        let (out, mut written) = virtax_vmm::vm::serial::output();
         let seen = Arc::new(Mutex::new(String::new()));
         let filling = seen.clone();
         tokio::spawn(async move {
@@ -568,13 +568,13 @@ fn rings(state: &saved::State) -> Vec<Ring> {
 /// its interrupt leaves it: the machine waits on them. A ring that took no
 /// answer meanwhile is left asking as the machine asked.
 async fn answered_untold(machine: &Try, vm: &Vm) -> Vec<Ring> {
-    vm.pause();
+    let _ = vm.pause();
     let mut rings = rings(&saved(vm));
     vm.resume().expect("the machine resumes");
     tokio::time::sleep(Duration::from_millis(300)).await;
     machine.stand_in.hold(true);
     tokio::time::sleep(Duration::from_secs(1)).await;
-    vm.pause();
+    let _ = vm.pause();
     let before: Vec<u16> = rings.iter().map(|ring| ring.answered(machine)).collect();
     let wanted: Vec<u16> = rings
         .iter()
@@ -743,7 +743,7 @@ async fn a_block_let_go_while_its_machine_is_paused_is_joined_again_on_resume() 
     let machine = Try::new().await;
     let (vm, mut console) = machine.booted_and_writing().await;
     let before = written(&vm, &mut console, "before").await;
-    vm.pause();
+    let _ = vm.pause();
     machine.stand_in.let_go();
     tokio::time::sleep(Duration::from_millis(500)).await;
     vm.resume()
@@ -772,7 +772,7 @@ async fn a_block_let_go_while_its_machine_is_held_is_asked_for_only_at_the_resum
             .lock()
             .expect("the lock is not poisoned")
     };
-    vm.pause();
+    let _ = vm.pause();
     let held = attached();
     machine.stand_in.let_go();
     tokio::time::sleep(Duration::from_secs(5)).await;
@@ -810,7 +810,7 @@ async fn a_pause_never_waits_on_a_wedged_attach_and_what_it_answers_late_is_let_
     machine.stand_in.let_go();
     tokio::time::sleep(Duration::from_millis(500)).await;
     let asked = Instant::now();
-    vm.pause();
+    let _ = vm.pause();
     let took = asked.elapsed();
     assert!(
         took < Duration::from_millis(100),
@@ -844,7 +844,7 @@ async fn a_block_let_go_before_its_machine_is_saved_goes_on_where_it_is_carried_
     let machine = Try::new().await;
     let (vm, mut console) = machine.booted_and_writing().await;
     let before = written(&vm, &mut console, "before").await;
-    vm.pause();
+    let _ = vm.pause();
     machine.stand_in.let_go();
     let state = saved(&vm);
     drop_vm(vm).await;
@@ -931,7 +931,7 @@ async fn a_block_that_cannot_be_had_back_is_named_and_its_machine_does_not_run_o
     let machine = Try::new().await;
     let (vm, mut console) = machine.booted_and_writing().await;
     let before = written(&vm, &mut console, "before").await;
-    vm.pause();
+    let _ = vm.pause();
     machine.stand_in.refusing.store(true, Ordering::SeqCst);
     machine.stand_in.let_go();
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -999,7 +999,7 @@ async fn a_machine_built_ahead_is_restored_with_its_disk_joined_in_milliseconds(
     let machine = Try::new().await;
     let (vm, mut console) = machine.booted_and_writing().await;
     let before = written(&vm, &mut console, "before").await;
-    vm.pause();
+    let _ = vm.pause();
     machine.stand_in.let_go();
     let state = saved(&vm);
     let shape = vm.shape();
@@ -1016,7 +1016,7 @@ async fn a_machine_built_ahead_is_restored_with_its_disk_joined_in_milliseconds(
         between > before,
         "the writes did not go on after the carry-on"
     );
-    vm.pause();
+    let _ = vm.pause();
     machine.stand_in.let_go();
     let state = saved(&vm);
     drop_vm(vm).await;

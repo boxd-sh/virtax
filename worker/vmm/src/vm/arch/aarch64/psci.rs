@@ -169,14 +169,11 @@ impl Psci {
                 self.start(mpidr, entry, context, &kick)
             }
             Ok(CPU_OFF) => {
-                if let Some(on) = self.on.get(id) {
-                    on.store(false, Ordering::SeqCst);
-                }
                 let _ = vcpu.set_mp_state(kvm_mp_state {
                     mp_state: KVM_MP_STATE_STOPPED,
                 });
-                if self.presence.removing(id) {
-                    self.presence.given_up(id);
+                if let Some(on) = self.on.get(id) {
+                    self.presence.turned_off(id, on);
                 }
                 return;
             }
