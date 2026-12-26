@@ -24,6 +24,7 @@ from ._async.image import AsyncImages as AsyncImages
 from ._async.inside import AsyncChunks as AsyncChunks
 from ._async.inside import AsyncCommand as AsyncCommand
 from ._async.inside import AsyncInside as AsyncInside
+from ._async.inside import AsyncTunnel as AsyncTunnel
 from ._async.issuer import AsyncIssuers as AsyncIssuers
 from ._async.license import AsyncLicenses as AsyncLicenses
 from ._async.machine import AsyncMachines as AsyncMachines
@@ -56,6 +57,7 @@ from ._sync.image import Images as Images
 from ._sync.inside import Chunks as Chunks
 from ._sync.inside import Command as Command
 from ._sync.inside import Inside as Inside
+from ._sync.inside import Tunnel as Tunnel
 from ._sync.issuer import Issuers as Issuers
 from ._sync.license import Licenses as Licenses
 from ._sync.machine import Machines as Machines

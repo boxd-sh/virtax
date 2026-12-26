@@ -470,19 +470,207 @@ pub enum Connection {
     Unix(UnixStream),
 }
 
+/// Whether a tunnel's caller ends each direction by itself (it said halves),
+/// or takes the end of what the far end sends for the tunnel's end, as
+/// before halves were said.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Halves {
+    Each,
+    Whole,
+}
+
+impl Halves {
+    pub fn asked(halves: Option<bool>) -> Self {
+        match halves {
+            Some(true) => Self::Each,
+            Some(false) | None => Self::Whole,
+        }
+    }
+}
+
 pub fn carry<R: Send + 'static>(
     connection: Connection,
+    halves: Halves,
     first: Option<Chunk>,
     requests: Streaming<R>,
     sent: fn(R) -> Option<Chunk>,
 ) -> BoxStream<Chunk> {
-    match connection {
-        Connection::Tcp(stream) => both_ways(stream, first, requests, sent),
-        Connection::Unix(stream) => both_ways(stream, first, requests, sent),
+    match (connection, halves) {
+        (Connection::Tcp(stream), Halves::Whole) => whole(stream, first, requests, sent),
+        (Connection::Unix(stream), Halves::Whole) => whole(stream, first, requests, sent),
+        (Connection::Tcp(stream), Halves::Each) => {
+            let reset = Reset::of_tcp(&stream);
+            in_halves(stream, reset, first, requests, sent)
+        }
+        (Connection::Unix(stream), Halves::Each) => {
+            in_halves(stream, Reset::Unix, first, requests, sent)
+        }
     }
 }
 
-fn both_ways<C, R>(
+/// How a connection whose caller's side was cut is ended, so that the peer
+/// in the machine sees a failure and never a clean end: a TCP connection is
+/// reset (closed with SO_LINGER at 0); a unix socket has no reset, and is
+/// closed.
+enum Reset {
+    Tcp(Option<OwnedFd>),
+    Unix,
+}
+
+impl Reset {
+    fn of_tcp(stream: &TcpStream) -> Self {
+        use std::os::fd::AsFd;
+        Self::Tcp(stream.as_fd().try_clone_to_owned().ok())
+    }
+
+    /// Makes the connection's close a reset: it is sent once every handle of
+    /// it is dropped.
+    fn now(self) {
+        if let Self::Tcp(Some(socket)) = self {
+            let reset = nix::libc::linger {
+                l_onoff: 1,
+                l_linger: 0,
+            };
+            if let Err(errno) =
+                nix::sys::socket::setsockopt(&socket, nix::sys::socket::sockopt::Linger, &reset)
+            {
+                tracing::debug!(%errno, "a tunnel's connection cannot be reset; it is closed");
+            }
+        }
+    }
+}
+
+/// How what the caller sends ended.
+enum Sent {
+    /// The caller ended it: the service is told so (its reading side ends).
+    Ended,
+    /// The service stopped reading: a write to it failed.
+    Stopped,
+    /// The caller's stream failed or was cut: not an end.
+    Cut(Status),
+}
+
+/// Carries a connection both ways for a caller that said halves, each
+/// direction until it is closed itself, as on a TCP connection: the end of
+/// what the service sends ends that direction alone and is said to the caller
+/// (a chunk that says ended), and what the caller still sends reaches the
+/// service until the caller ends it (its own ended, or the end of what it
+/// sends) or the service stops reading; the answers end, whole, once both
+/// directions have. A caller's side cut short resets the connection and fails
+/// the answers.
+fn in_halves<C, R>(
+    connection: C,
+    reset: Reset,
+    first: Option<Chunk>,
+    mut requests: Streaming<R>,
+    sent: fn(R) -> Option<Chunk>,
+) -> BoxStream<Chunk>
+where
+    C: AsyncRead + AsyncWrite + Send + 'static,
+    R: Send + 'static,
+{
+    let (mut reading, mut writing) = tokio::io::split(connection);
+    let mut writer = tokio::spawn(async move {
+        if let Some(chunk) = first
+            && writing.write_all(&chunk.bytes).await.is_err()
+        {
+            return Sent::Stopped;
+        }
+        loop {
+            match requests.message().await {
+                Ok(Some(request)) => match sent(request) {
+                    Some(chunk) if chunk.ended => {
+                        let _ = writing.shutdown().await;
+                        return Sent::Ended;
+                    }
+                    Some(chunk) if writing.write_all(&chunk.bytes).await.is_err() => {
+                        return Sent::Stopped;
+                    }
+                    Some(_) | None => {}
+                },
+                Ok(None) => {
+                    let _ = writing.shutdown().await;
+                    return Sent::Ended;
+                }
+                Err(status) => return Sent::Cut(status),
+            }
+        }
+    });
+    let (send, receive) = mpsc::channel(16);
+    tokio::spawn(async move {
+        let mut buffer = vec![0; CHUNK];
+        let mut theirs_ended = false;
+        let mut ours: Option<Sent> = None;
+        loop {
+            tokio::select! {
+                read = reading.read(&mut buffer), if !theirs_ended => match read {
+                    Ok(0) => {
+                        // The service ended what it sends: that direction
+                        // alone, said to the caller. The answers stay open
+                        // until what the caller sends ends too.
+                        theirs_ended = true;
+                        let ended = Chunk {
+                            bytes: Vec::new(),
+                            ended: true,
+                        };
+                        if send.send(Ok(ended)).await.is_err() {
+                            writer.abort();
+                            reset.now();
+                            return;
+                        }
+                        if ours.is_some() {
+                            return;
+                        }
+                    }
+                    Ok(read) => {
+                        let chunk = Chunk {
+                            bytes: buffer[..read].to_vec(),
+                            ended: false,
+                        };
+                        if send.send(Ok(chunk)).await.is_err() {
+                            writer.abort();
+                            reset.now();
+                            return;
+                        }
+                    }
+                    Err(error) => {
+                        writer.abort();
+                        let _ = send
+                            .send(Err(Status::unavailable(format!(
+                                "the connection broke: {error}"
+                            ))))
+                            .await;
+                        return;
+                    }
+                },
+                done = &mut writer, if ours.is_none() => match done.unwrap_or(Sent::Stopped) {
+                    Sent::Cut(status) => {
+                        reset.now();
+                        let _ = send.send(Err(status)).await;
+                        return;
+                    }
+                    other => {
+                        if theirs_ended {
+                            return;
+                        }
+                        ours = Some(other);
+                    }
+                },
+                () = send.closed() => {
+                    writer.abort();
+                    reset.now();
+                    return;
+                }
+            }
+        }
+    });
+    Box::pin(ReceiverStream::new(receive))
+}
+
+/// Carries a connection both ways for a caller that did not say halves, as
+/// tunnels always did: the end of what the service sends ends the tunnel, and
+/// what the caller sends after it is not carried.
+fn whole<C, R>(
     connection: C,
     first: Option<Chunk>,
     mut requests: Streaming<R>,
@@ -529,6 +717,7 @@ where
                 Ok(read) => {
                     let chunk = Chunk {
                         bytes: buffer[..read].to_vec(),
+                        ended: false,
                     };
                     if send.send(Ok(chunk)).await.is_err() {
                         break;
@@ -566,9 +755,13 @@ pub async fn tunnel(
             connect_as(machine.pid(), user.identity, spot).await?
         }
     };
-    Ok(carry(connection, first.sent, requests, |request| {
-        request.sent
-    }))
+    Ok(carry(
+        connection,
+        Halves::asked(first.halves),
+        first.sent,
+        requests,
+        |request| request.sent,
+    ))
 }
 
 pub struct Waiting {
@@ -870,9 +1063,13 @@ pub async fn accept(
             },
         )
     })?;
-    Ok(carry(connection, first.sent, requests, |request| {
-        request.sent
-    }))
+    Ok(carry(
+        connection,
+        Halves::asked(first.halves),
+        first.sent,
+        requests,
+        |request| request.sent,
+    ))
 }
 
 #[cfg(test)]
