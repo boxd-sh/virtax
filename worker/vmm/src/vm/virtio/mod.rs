@@ -1126,6 +1126,10 @@ impl Function for Transport {
     fn bar_write(&mut self, offset: u64, data: &[u8]) {
         let value = read_le(data);
         match offset {
+            0x20 | 0x28 | 0x30 if data.len() == 8 => {
+                self.write_common(offset, value & 0xffff_ffff);
+                self.write_common(offset + 4, value >> 32);
+            }
             COMMON..0x38 => self.write_common(offset, value),
             NOTIFY..TABLE => {
                 if let Some(event) = self
