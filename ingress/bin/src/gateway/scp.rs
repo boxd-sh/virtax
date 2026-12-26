@@ -1,12 +1,10 @@
-use std::future::Future;
-use std::pin::Pin;
 use std::time::UNIX_EPOCH;
 
 use bytes::Bytes;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
-use super::inside::{Entry, EntryType, FileFailed, FilePath, Files, MOST_PAGE};
+use super::inside::{Entry, EntryType, FileFailed, FilePath, Files, Listed, MOST_PAGE};
 
 const PIECE: u64 = 1 << 20;
 const RECEIVED_AT_ONCE: usize = 64 * 1024;
@@ -219,6 +217,18 @@ struct Run<'a, R, W> {
     from: BufReader<R>,
     to: W,
     failed: u32,
+}
+
+/// How many directories below a path the client named are sent, at most:
+/// one listing is held at each.
+const MOST_DEPTH: usize = 64;
+
+/// A directory being sent: its listing, and what is left of its page to send
+/// (last first).
+struct Level {
+    path: FilePath,
+    listed: Listed,
+    waiting: Vec<FilePath>,
 }
 
 fn join(directory: &[u8], name: &[u8]) -> FilePath {
@@ -481,30 +491,26 @@ where
         Ok(())
     }
 
-    fn send_path(
+    async fn send_path(
         &mut self,
         path: FilePath,
         recursive: Recursive,
         times: Times,
-    ) -> Pin<Box<dyn Future<Output = Result<(), Broken>> + Send + '_>> {
-        Box::pin(async move {
-            let entry = match self.init.stat(path.clone()).await {
-                Ok(entry) => entry,
-                Err(failed) => return self.complain(&path, &failed.to_string()).await,
-            };
-            match (entry.target, recursive) {
-                (Some(EntryType::File), _) => self.send_file(&path, &entry, times).await,
-                (Some(EntryType::Directory), Recursive::Yes) => {
-                    self.send_directory(&path, &entry, times).await
-                }
-                (Some(EntryType::Directory), Recursive::No) => {
-                    self.complain(&path, "not a regular file").await
-                }
-                (Some(EntryType::Symlink | EntryType::Other) | None, _) => {
-                    self.complain(&path, "not a regular file").await
-                }
+    ) -> Result<(), Broken> {
+        let entry = match self.init.stat(path.clone()).await {
+            Ok(entry) => entry,
+            Err(failed) => return self.complain(&path, &failed.to_string()).await,
+        };
+        match (entry.target, recursive) {
+            (Some(EntryType::File), _) => self.send_file(&path, &entry, times).await,
+            (Some(EntryType::Directory), Recursive::Yes) => {
+                self.send_directory(path, &entry, times).await
             }
-        })
+            (Some(EntryType::Directory), Recursive::No)
+            | (Some(EntryType::Symlink | EntryType::Other) | None, _) => {
+                self.complain(&path, "not a regular file").await
+            }
+        }
     }
 
     async fn send_times(&mut self, entry: &Entry, times: Times) -> Result<bool, Broken> {
@@ -518,46 +524,97 @@ where
         }
     }
 
+    /// Sends the directory at `path` and all below it, each taken from as it
+    /// is sent, a page at a time. What is held is a listing and the rest of
+    /// its page at each depth being sent, and at most MOST_DEPTH below the
+    /// one named: one deeper is refused, whatever paths init gives as a
+    /// directory's children (its own, or ever deeper ones). The depths are
+    /// kept here, not on the stack, so that no depth can exhaust it.
     async fn send_directory(
         &mut self,
-        path: &FilePath,
+        path: FilePath,
         entry: &Entry,
         times: Times,
     ) -> Result<(), Broken> {
-        // The directory is taken from as it is sent, a page at a time: what
-        // is held of it is that page, at each depth being sent.
-        let mut listed = match self.init.listing(path.clone()).await {
+        let mut levels = Vec::new();
+        levels.extend(self.opened_directory(path, entry, times).await?);
+        loop {
+            let depth = levels.len();
+            let Some(level) = levels.last_mut() else {
+                break;
+            };
+            if let Some(child) = level.waiting.pop() {
+                let entry = match self.init.stat(child.clone()).await {
+                    Ok(entry) => entry,
+                    Err(failed) => {
+                        self.complain(&child, &failed.to_string()).await?;
+                        continue;
+                    }
+                };
+                match entry.target {
+                    Some(EntryType::File) => self.send_file(&child, &entry, times).await?,
+                    Some(EntryType::Directory) if depth > MOST_DEPTH => {
+                        self.complain(&child, "too many levels of directories")
+                            .await?;
+                    }
+                    Some(EntryType::Directory) => {
+                        levels.extend(self.opened_directory(child, &entry, times).await?);
+                    }
+                    Some(EntryType::Symlink | EntryType::Other) | None => {
+                        self.complain(&child, "not a regular file").await?;
+                    }
+                }
+                continue;
+            }
+            match level.listed.page(MOST_PAGE).await {
+                Ok(page) if !page.is_empty() => {
+                    level.waiting = page.into_iter().rev().map(|child| child.path).collect();
+                    continue;
+                }
+                Ok(_) => {}
+                // Told as a failure, never as the directory's end.
+                Err(failed) => {
+                    let path = level.path.clone();
+                    self.complain(&path, &failed.to_string()).await?;
+                }
+            }
+            levels.pop();
+            self.say(b"E\n").await?;
+            self.proceed().await?;
+        }
+        Ok(())
+    }
+
+    /// The directory at `path` listed and its record sent; None where it is
+    /// refused, by init or by the client.
+    async fn opened_directory(
+        &mut self,
+        path: FilePath,
+        entry: &Entry,
+        times: Times,
+    ) -> Result<Option<Level>, Broken> {
+        let listed = match self.init.listing(path.clone()).await {
             Ok(listed) => listed,
-            Err(failed) => return self.complain(path, &failed.to_string()).await,
+            Err(failed) => {
+                self.complain(&path, &failed.to_string()).await?;
+                return Ok(None);
+            }
         };
         if !self.send_times(entry, times).await? {
-            return Ok(());
+            return Ok(None);
         }
         let mut record = format!("D{:04o} 0 ", entry.mode & PERMISSION_BITS).into_bytes();
         record.extend_from_slice(&entry.name);
         record.push(b'\n');
         self.say(&record).await?;
         if !self.proceed().await? {
-            return Ok(());
+            return Ok(None);
         }
-        loop {
-            let page = match listed.page(MOST_PAGE).await {
-                Ok(page) => page,
-                // Told as a failure, never as the directory's end.
-                Err(failed) => {
-                    self.complain(path, &failed.to_string()).await?;
-                    break;
-                }
-            };
-            if page.is_empty() {
-                break;
-            }
-            for child in page {
-                self.send_path(child.path, Recursive::Yes, times).await?;
-            }
-        }
-        self.say(b"E\n").await?;
-        self.proceed().await.map(|_| ())
+        Ok(Some(Level {
+            path,
+            listed,
+            waiting: Vec::new(),
+        }))
     }
 
     /// Sends the file at `path`, read once from its start to its end: every
@@ -789,6 +846,58 @@ mod tests {
         reads.read_until(b'\n', &mut line).await.unwrap();
         assert!(line.starts_with(b"\x01scp: /missing: "));
 
+        assert_eq!(serving.await.unwrap(), 1);
+    }
+
+    /// A directory more than MOST_DEPTH below the one named is refused as scp
+    /// refuses (a warning, and one more failed), and what is above it is
+    /// still sent whole: whatever init gives as children, no more than so
+    /// many listings are held at once.
+    #[tokio::test]
+    async fn directories_deeper_than_the_most_are_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let mut deepest = root.path().join("out");
+        for _ in 0..MOST_DEPTH + 2 {
+            deepest.push("d");
+        }
+        std::fs::create_dir_all(&deepest).unwrap();
+        let init = init(root.path());
+        let (client, server) = tokio::io::duplex(1 << 16);
+        let (server_reads, server_writes) = tokio::io::split(server);
+        let scp = parse("scp -r -f /out").unwrap();
+        let serving =
+            tokio::spawn(async move { serve(&init, scp, server_reads, server_writes).await });
+
+        let (mut reads, mut writes) = tokio::io::split(client);
+        writes.write_all(&[0]).await.unwrap();
+        let mut reads = BufReader::new(&mut reads);
+        let (mut opened, mut ended, mut refused) = (0, 0, Vec::new());
+        loop {
+            let mut line = Vec::new();
+            if reads.read_until(b'\n', &mut line).await.unwrap() == 0 {
+                break;
+            }
+            match line.first() {
+                Some(b'D') => opened += 1,
+                Some(b'E') => ended += 1,
+                Some(1) => refused.push(String::from_utf8_lossy(&line).into_owned()),
+                other => panic!("unexpected {other:?}: {line:?}"),
+            }
+            if line.first() != Some(&1) {
+                writes.write_all(&[0]).await.unwrap();
+            }
+        }
+        assert_eq!(
+            opened,
+            MOST_DEPTH + 1,
+            "the named one and MOST_DEPTH below it"
+        );
+        assert_eq!(ended, opened, "each sent whole");
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert!(
+            refused[0].ends_with(": too many levels of directories\n"),
+            "{refused:?}"
+        );
         assert_eq!(serving.await.unwrap(), 1);
     }
 }
