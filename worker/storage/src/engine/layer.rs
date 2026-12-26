@@ -1273,9 +1273,6 @@ impl Layer {
         returns + emptied > needed + self.checkpoint_room_lacking()
     }
 
-    /// How many places the layer's next checkpoint lacks in its slot, which a
-    /// loan of the tail must leave a return for: one while that slot holds
-    /// none (its first is taken only while the pool has room), else none.
     /// How many of the layer's two checkpoint slots hold no place for their
     /// first segment yet: the room it takes before its log grows (see
     /// `log_place`), kept for it by the look at the worker's room.
@@ -1286,6 +1283,9 @@ impl Layer {
             .count() as u64
     }
 
+    /// How many places the layer's next checkpoint lacks in its slot, which a
+    /// loan of the tail must leave a return for: one while that slot holds
+    /// none (its first is taken only while the pool has room), else none.
     pub(super) fn checkpoint_room_lacking(&self) -> u32 {
         let held = self.checkpoints();
         u32::from(!held.places[usize::from(held.next_slot)].contains_key(&0))
@@ -3528,7 +3528,7 @@ fn write_checkpoint(
             SegmentKind::Checkpoint,
             index * 2 + u32::from(slot),
         )?;
-        layer.checkpoints().places[usize::from(slot)].insert(index, place);
+        hold_slot_place(shared, layer, slot, index, place);
     }
     // The other slot's first place is taken now, while the pool has room,
     // without waiting: a checkpoint at a short pool then needs a place it
@@ -3544,7 +3544,7 @@ fn write_checkpoint(
             u32::from(other),
         )
     {
-        layer.checkpoints().places[usize::from(other)].insert(0, place);
+        hold_slot_place(shared, layer, other, 0, place);
     }
     let places = layer.checkpoints().places[usize::from(slot)].clone();
     layout.write(&places, 0, &stream, SegmentKind::Checkpoint)?;
@@ -4456,8 +4456,9 @@ fn log_place(
                             SegmentKind::Checkpoint,
                             u32::from(slot),
                         )?;
-                        layer.checkpoints().places[usize::from(slot)].insert(0, place);
-                        layer.trace(|| format!("checkpoint slot {slot} takes its place before segment {ordinal} of the log"));
+                        if hold_slot_place(shared, layer, slot, 0, place) {
+                            layer.trace(|| format!("checkpoint slot {slot} takes its place before segment {ordinal} of the log"));
+                        }
                         continue;
                     }
                     None => break segment,
@@ -4551,6 +4552,28 @@ fn log_place(
     layer.store.set_place(ordinal, place.clone());
     layer.changed.notify_all();
     Ok(place)
+}
+
+/// Holds `place` as segment `index` of `layer`'s checkpoint slot `slot`, only
+/// if the slot has none there yet, under one look at the checkpoints: the
+/// push and the checkpoint's writer each take a grant for a slot without
+/// holding them, and the later of two would else put the other's place out
+/// of the slot, held and known to no one. One that comes second is given
+/// back. Whether it was held.
+fn hold_slot_place(shared: &Shared, layer: &Layer, slot: u8, index: u32, place: PoolPlace) -> bool {
+    let mut held = layer.checkpoints();
+    let places = &mut held.places[usize::from(slot)];
+    if places.contains_key(&index) {
+        drop(held);
+        tracing::info!(layer = %layer.name, slot, index, on = %place.name, at = place.at, "a checkpoint slot was given a place twice: the second is given back");
+        shared.tell(Told::GivenBack {
+            layer: AnyLayer::Disk(layer.name.clone()),
+            segments: vec![(place.name.clone(), place.at)],
+        });
+        return false;
+    }
+    places.insert(index, place);
+    true
 }
 
 /// The checkpoint slot of `layer` that holds no place for its first segment,
