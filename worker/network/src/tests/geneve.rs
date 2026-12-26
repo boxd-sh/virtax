@@ -850,7 +850,10 @@ fn a_machine_moved_away_and_back_within_one_pass_is_reached_with_no_apply() {
 #[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
 fn what_a_moved_machine_sends_from_the_worker_it_left_reaches_none_of_its_hosts_own() {
     isolated("geneve-left", |settings| {
-        sh("ip link add vx-lft0 type veth peer name vx-lft1
+        // The host forwards, as a worker's does: without it the routes take
+        // nothing for elsewhere, and nothing leaves.
+        sh("echo 1 > /proc/sys/net/ipv4/ip_forward
+            ip link add vx-lft0 type veth peer name vx-lft1
             ip link set vx-lft0 up
             ip link set vx-lft1 up
             ip address add 192.0.2.1/24 dev vx-lft0
