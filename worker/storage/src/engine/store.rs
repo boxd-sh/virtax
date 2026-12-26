@@ -959,14 +959,15 @@ impl LayerStore {
     /// set aside, which the caller deletes. Chunks still waiting to be kept
     /// are let go of, not kept: it waits only for those a keeper has in hand.
     pub fn drop_below(&self, to: u64) -> Result<Vec<PathBuf>, StoreError> {
+        // Set until the drop ends: a fetch that ends while it forgets what
+        // was kept and sets the files aside is handed to its reader and not
+        // kept, so nothing is recorded kept in a file set aside.
         self.dropping.store(true, Ordering::Release);
-        {
-            let _dropping = std::mem::DropGuard::new(&self.dropping, |dropping| {
-                dropping.store(false, Ordering::Release);
-            });
-            self.writer.handle.queue.withdraw(self);
-            self.fetches_ended();
-        }
+        let _dropping = std::mem::DropGuard::new(&self.dropping, |dropping| {
+            dropping.store(false, Ordering::Release);
+        });
+        self.writer.handle.queue.withdraw(self);
+        self.fetches_ended();
         let from = self.local_from();
         let local_from = if from == u64::MAX { from } else { from.max(to) };
         if local_from != from {
@@ -1003,6 +1004,8 @@ impl LayerStore {
             have.extend((0..words).map(|_| AtomicU64::new(0)));
         }
         self.local_from.store(local_from, Ordering::Release);
+        #[cfg(test)]
+        tests::between_forgetting_and_setting_aside();
         let doomed: Vec<u32> = self
             .ordinal_files()
             .into_iter()
@@ -1796,6 +1799,56 @@ mod tests {
 
     pub(super) fn recorded(chunk: u64) {
         EVENTS.with(|events| events.borrow_mut().push(Event::Recorded(chunk)));
+    }
+
+    thread_local! {
+        static BETWEEN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// Runs, once, what a test set to run in a drop between its forgetting
+    /// what was kept and its setting the files aside.
+    pub(super) fn between_forgetting_and_setting_aside() {
+        if let Some(hook) = BETWEEN.with(|between| between.borrow_mut().take()) {
+            hook();
+        }
+    }
+
+    /// A chunk whose fetch begins while a drop forgets what was kept, and
+    /// ends before it sets the files aside, is never recorded kept in a file
+    /// set aside: the next read has the pool's bytes.
+    #[test]
+    fn a_chunk_fetched_while_a_drop_sets_its_files_aside_is_read_from_the_pool_after_it() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let bytes: Vec<u8> = (0..1u32 << 20).map(|at| (at % 251) as u8 + 1).collect();
+        let (kept, _queue) = Keeping::new(u64::MAX);
+        let (store, _pool) = pooled_store(root.path(), kept.clone(), &bytes);
+        let mut read = vec![0; 4096];
+        store.read(0, &mut read).expect("a read from the pool");
+        let stored = kept
+            .next(Duration::from_secs(5))
+            .expect("the fetched chunk waits to be kept");
+        assert!(stored.store.keep(&stored.fetch), "the first chunk is kept");
+        let fetched = Arc::clone(&store);
+        let keeping = kept.clone();
+        BETWEEN.with(|between| {
+            *between.borrow_mut() = Some(Box::new(move || {
+                let chunk = 1;
+                let _ = fetched.fetching(chunk, 0, fetched.chunk).expect("a fetch");
+                if let Some(stored) = keeping.next(Duration::from_millis(500)) {
+                    let _ = stored.store.keep(&stored.fetch);
+                }
+            }));
+        });
+        let doomed = store.drop_below(0).expect("the drop");
+        for path in &doomed {
+            fs::remove_file(path).expect("the files set aside are deleted");
+        }
+        let at = usize::try_from(store.chunk).expect("a chunk");
+        let mut again = vec![0; 4096];
+        store
+            .read(store.chunk, &mut again)
+            .expect("a read after the drop has the pool's bytes");
+        assert_eq!(again, bytes[at..at + 4096]);
     }
 
     pub(super) fn cached() {
