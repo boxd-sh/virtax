@@ -62,6 +62,8 @@ bool virtax_refuse_runs_buffer(void);
 void virtax_hold_written_taken(void);
 void virtax_hold_written_protected(void);
 void virtax_hold_write(void);
+void virtax_hold_freeze_protect(void);
+void virtax_hold_copied(void);
 void virtax_fault_release(struct vm_fault *vmf);
 u32 virtax_fault_retry(void);
 u32 virtax_fault_nopage(void);

@@ -21,6 +21,7 @@ pub fn region(frozen: *Region, name: abi.Name) Error!void {
     @atomicStore(*Chain, &frozen.chain, chain, .release);
     waitForFaults(frozen);
     retire(old);
+    kernel.hooks.holdFreezeProtect();
     protectAll(frozen);
 }
 
