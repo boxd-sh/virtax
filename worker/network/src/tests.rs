@@ -2,6 +2,7 @@ mod boundary;
 mod edge;
 mod flows_cost;
 mod geneve;
+mod hardware;
 mod naming;
 
 use std::collections::BTreeSet;
@@ -70,7 +71,7 @@ fn mount_bpf() {
 
 fn dummies() -> bool {
     let mut netlink = Netlink::open().expect("a netlink socket");
-    let made = netlink.make("vx-probe", crate::netlink::Kind::Dummy);
+    let made = netlink.make("vx-probe", crate::netlink::Kind::Dummy, None);
     if let Some(index) = system::index("vx-probe") {
         netlink.remove(index).expect("the probe removed");
     }

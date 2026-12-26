@@ -178,7 +178,7 @@ failures! {
     model::NoInterruptControllerThere => "virtax.machine.NoInterruptControllerThere", Invalid, "only an arm64 machine has an interrupt controller to choose";
     model::NetworkInUse => "virtax.machine.NetworkInUse", Conflict, "machines still have nets on the network";
     model::DiskInUse => "virtax.machine.DiskInUse", Conflict, "a machine has the disk as a block";
-    model::DiskFrozen => "virtax.machine.DiskFrozen", Conflict, "a frozen disk can be copied, and no machine can have it as a block";
+    model::DiskFrozen => "virtax.machine.DiskFrozen", Conflict, "a frozen disk can be copied, and no machine can have it as a block: copy it and give the copy";
     model::DiskHeld => "virtax.machine.DiskHeld", Conflict, "a point still has the disk";
     model::DiskNotLetGo => "virtax.machine.DiskNotLetGo", Conflict, "a worker has not let the disk go yet";
     model::DiskNotWhole => "virtax.machine.DiskNotWhole", Conflict, "the disk was let go by a move that did not finish, and its newest writes were never made whole in the pool";

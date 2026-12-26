@@ -521,6 +521,7 @@ for f in said.get("dns", []):
     tolerance = float(d["forwarded"]) if "forwarded" in d else floor
     parts.append(f"dns {who} {d.get('rate', '-')}/s wrong {d.get('wrong', '-')} unanswered {d.get('failed', '-')}"
                  + (f" of {asked}, at most {tolerance * 100:g}%" if "forwarded" in d else "")
+                 + (f" (asked again: {d['asked_again']})" if 'asked_again' in d else "")
                  + (f" (no address: {d['without_address']})" if 'without_address' in d else "")
                  + (f" (answered as: {d['answered_as']})" if 'answered_as' in d else ""))
     if d.get("wrong", "1") != "0":
@@ -862,7 +863,9 @@ for home in "${homes[@]}"; do
         r=$(inside "$p-$m" awk '/^nameserver/ { print $2; exit }' /etc/resolv.conf)
         echo "dns $m-for-np-a $(T=$((seconds + 30))s probe_in "$p-$m" dns "$r" np-a.netpaths.test "$addr_a" "$seconds")" >>"$notes"
     done
-    for name in $dns_names; do echo "dns outside-asks:$name $(probe_here dns "$dns_server" "$name" any 5)" >>"$notes"; done
+    # Asked over the internet, where a datagram may be lost on the way: an unanswered question is asked once more, and
+    # is unanswered only when that one is too (a name server that drops questions leaves both unanswered).
+    for name in $dns_names; do echo "dns outside-asks:$name $(probe_here dns "$dns_server" "$name" any 5 0 1)" >>"$notes"; done
     window dns "$home" "$start"
     judge dns "$notes" dns "$home"; tail -n 1 "$state/results"
 
