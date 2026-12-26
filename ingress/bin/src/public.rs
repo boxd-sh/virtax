@@ -194,7 +194,10 @@ pub fn routes(view: &View, node: &NodeName, dns: Option<IpAddr>) -> Routes {
             Some(machine.nets.iter().filter_map(move |net| {
                 Some(NetRoute {
                     scope: Scope::Cluster,
-                    owner: String::new(),
+                    // Whose the address is: once another machine has it, or
+                    // none does, what the programs here keep of the one before
+                    // is forgotten.
+                    owner: machine.id.to_string(),
                     name: String::new(),
                     address: v4(net.address?)?,
                     network: NetworkId::new(net.network.clone()),
@@ -320,6 +323,11 @@ pub fn serve(
             // the set the host keeps from an earlier run is left as it is,
             // not emptied and filled again.
             let mut set = single_node.as_mut().filter(|_| view.at > 0);
+            // Once the view is the cluster's, what the maps kept from before
+            // this program of machines it does not name is forgotten, once.
+            if view.at > 0 {
+                network.may_sweep();
+            }
             let given = set.is_some().then(|| handed(&view, &node, dns, &routes));
             if let (Some(set), Some(given)) = (set.as_mut(), given.as_deref()) {
                 set.change(Change::TakeOut, given);
@@ -339,6 +347,12 @@ pub fn serve(
                     false
                 }
             };
+            // An address that left its machine has its connections forgotten
+            // here at once: no walk outside a lock is needed on this node,
+            // whose network nothing else holds.
+            if applied {
+                forget_the_left(&mut network);
+            }
             if let (true, Some(set), Some(given)) = (applied, set, given.as_deref()) {
                 set.change(Change::PutIn, given);
             }
@@ -367,6 +381,32 @@ pub fn serve(
             }
         }
     }))
+}
+
+/// Forgets every connection the programs keep of the addresses the last
+/// apply found had left their machine, and says how many.
+fn forget_the_left(network: &mut virtax_network::Network) {
+    let left: Vec<Ipv4Addr> = {
+        let marks = network.to_forget();
+        let mut marks = marks.lock().expect("the marks are not poisoned");
+        std::mem::take(&mut marks.pending).into_iter().collect()
+    };
+    if left.is_empty() {
+        return;
+    }
+    match network.forget_connections_of(&left) {
+        Ok(forgotten) => tracing::info!(
+            addresses = ?left,
+            forgotten,
+            "the connections of addresses that left their machine are forgotten"
+        ),
+        Err(error) => {
+            tracing::warn!(addresses = ?left, %error, "the connections of addresses that left their machine are not forgotten: tried again at the next apply");
+            if let Ok(mut marks) = network.to_forget().lock() {
+                marks.pending.extend(left);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -559,7 +599,7 @@ mod tests {
             routes.nets,
             vec![NetRoute {
                 scope: Scope::Cluster,
-                owner: String::new(),
+                owner: String::from("mch_1"),
                 name: String::new(),
                 address: Ipv4Addr::new(10, 0, 0, 2),
                 network: NetworkId::new("net_1"),

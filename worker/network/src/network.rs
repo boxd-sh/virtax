@@ -68,6 +68,21 @@ const MAPS: [&str; 35] = [
     names::FROM_WORKER,
     names::SEGMENTS,
 ];
+/// Every map of the worker's programs that keeps a machine's connections,
+/// by the machine's address in its key: a machine that goes leaves no
+/// connection of its own behind in any of them.
+const CONNECTIONS: [&str; 6] = [
+    names::FLOWS,
+    names::ANSWERS,
+    names::OPENED,
+    names::LEFT,
+    names::DIRECTLY,
+    names::BY_NODES,
+];
+/// Those of the edge's programs, on a host with an edge: the connections
+/// that came in through a public port. Its flows are the worker's own map.
+const EDGE_CONNECTIONS: [&str; 1] = [names::ENTERED];
+
 /// A single node's maps, which the worker's programs read: pinned where
 /// `single-node up` pinned them, or the worker's own elsewhere.
 const SINGLE_NODE_MAPS: [&str; 2] = [names::SINGLE_NODE_CONFIG, names::SINGLE_NODE_PORTS];
@@ -1749,6 +1764,11 @@ impl Network {
             names::OPENED => forget_one::<u64>(&mut self.ebpf, names::OPENED, &key)?,
             names::LEFT => forget_one::<maps::Left>(&mut self.ebpf, names::LEFT, &key)?,
             names::DIRECTLY => forget_one::<u8>(&mut self.ebpf, names::DIRECTLY, &key)?,
+            names::BY_NODES => forget_one::<u64>(&mut self.ebpf, names::BY_NODES, &key)?,
+            names::ENTERED => match self.edge.as_mut() {
+                Some(edge) => forget_one::<maps::Back>(edge, names::ENTERED, &key)?,
+                None => false,
+            },
             _ => false,
         };
         Ok(removed)
@@ -1764,38 +1784,41 @@ impl Network {
     /// Forgets every connection of a machine whose address is not one of
     /// `kept`.
     fn forget_connections_but(&mut self, kept: &BTreeSet<Ipv4Addr>) -> Result<usize, Error> {
-        let machines: Vec<Address> = [
-            names::FLOWS,
-            names::ANSWERS,
-            names::OPENED,
-            names::LEFT,
-            names::DIRECTLY,
-        ]
-        .into_iter()
-        .map(|name| machines_in(&mut self.ebpf, name))
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .flatten()
-        .filter(|machine| !kept.contains(&Ipv4Addr::from(*machine)))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-        if machines.is_empty() {
+        let mut machines = BTreeSet::new();
+        for name in CONNECTIONS {
+            machines.extend(machines_in(&mut self.ebpf, name)?);
+        }
+        if let Some(edge) = self.edge.as_mut() {
+            for name in EDGE_CONNECTIONS {
+                machines.extend(machines_in(edge, name)?);
+            }
+        }
+        let addresses: Vec<Ipv4Addr> = machines
+            .into_iter()
+            .map(Ipv4Addr::from)
+            .filter(|machine| !kept.contains(machine))
+            .collect();
+        if addresses.is_empty() {
             return Ok(0);
         }
-        let addresses: Vec<Ipv4Addr> = machines.into_iter().map(Ipv4Addr::from).collect();
         self.forget_connections_of(&addresses)
     }
 
+    /// Forgets every connection of the machines at `addresses`, in every map
+    /// the programs keep a machine's connections in ([`CONNECTIONS`], and
+    /// the edge's [`EDGE_CONNECTIONS`] on a host with an edge).
     pub fn forget_connections_of(&mut self, addresses: &[Ipv4Addr]) -> Result<usize, Error> {
         let machines: Vec<Address> = addresses.iter().map(Ipv4Addr::octets).collect();
-        Ok(
-            forget_in::<maps::Through>(&mut self.ebpf, names::FLOWS, &machines)?
-                + forget_in::<maps::Back>(&mut self.ebpf, names::ANSWERS, &machines)?
-                + forget_in::<u64>(&mut self.ebpf, names::OPENED, &machines)?
-                + forget_in::<maps::Left>(&mut self.ebpf, names::LEFT, &machines)?
-                + forget_in::<u8>(&mut self.ebpf, names::DIRECTLY, &machines)?,
-        )
+        let mut forgotten = forget_in::<maps::Through>(&mut self.ebpf, names::FLOWS, &machines)?
+            + forget_in::<maps::Back>(&mut self.ebpf, names::ANSWERS, &machines)?
+            + forget_in::<u64>(&mut self.ebpf, names::OPENED, &machines)?
+            + forget_in::<maps::Left>(&mut self.ebpf, names::LEFT, &machines)?
+            + forget_in::<u8>(&mut self.ebpf, names::DIRECTLY, &machines)?
+            + forget_in::<u64>(&mut self.ebpf, names::BY_NODES, &machines)?;
+        if let Some(edge) = self.edge.as_mut() {
+            forgotten += forget_in::<maps::Back>(edge, names::ENTERED, &machines)?;
+        }
+        Ok(forgotten)
     }
 
     /// What the packet programs counted since this was last asked: what
@@ -2785,16 +2808,15 @@ fn nanos(at: Duration) -> u64 {
     u64::try_from(at.as_nanos()).unwrap_or(u64::MAX)
 }
 
-/// Removes every entry of map `name` whose machine is one of `machines`;
-/// says how many.
 /// The addresses of the machines map `name` keeps connections of.
 fn machines_in(ebpf: &mut Ebpf, name: &'static str) -> Result<BTreeSet<Address>, Error> {
     let found = match name {
         names::FLOWS => keys_of::<maps::Through>(ebpf, name)?,
-        names::ANSWERS => keys_of::<maps::Back>(ebpf, name)?,
-        names::OPENED => keys_of::<u64>(ebpf, name)?,
+        names::ANSWERS | names::ENTERED => keys_of::<maps::Back>(ebpf, name)?,
+        names::OPENED | names::BY_NODES => keys_of::<u64>(ebpf, name)?,
         names::DIRECTLY => keys_of::<u8>(ebpf, name)?,
-        _ => keys_of::<maps::Left>(ebpf, name)?,
+        names::LEFT => keys_of::<maps::Left>(ebpf, name)?,
+        _ => Vec::new(),
     };
     Ok(found.into_iter().map(|key| key.machine).collect())
 }
@@ -2839,6 +2861,10 @@ pub fn connections_of(
     keys_in::<u64>(pins, names::OPENED, &machines, &mut found)?;
     keys_in::<maps::Left>(pins, names::LEFT, &machines, &mut found)?;
     keys_in::<u8>(pins, names::DIRECTLY, &machines, &mut found)?;
+    keys_in::<u64>(pins, names::BY_NODES, &machines, &mut found)?;
+    if pins.join(names::ENTERED).exists() {
+        keys_in::<maps::Back>(pins, names::ENTERED, &machines, &mut found)?;
+    }
     Ok(found)
 }
 
@@ -2862,6 +2888,8 @@ fn keys_in<V: Pod>(
     Ok(())
 }
 
+/// Removes every entry of map `name` whose machine is one of `machines`;
+/// says how many.
 fn forget_in<V: Pod>(
     ebpf: &mut Ebpf,
     name: &'static str,
