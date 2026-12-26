@@ -3225,3 +3225,178 @@ async fn a_disk_left_held_by_none_is_held_again_by_the_worker_that_finds_its_mac
     );
     bench.down().await;
 }
+
+/// Plugs `disk` into `machine` as its block `name`.
+fn plugging(machine: &str, name: &str, disk: &str) -> cluster::change::Change {
+    cluster::change::Change::PlugDevice(cluster::PlugDevice {
+        machine: machine.into(),
+        device: Some(cluster::NewDevice {
+            kind: Some(cluster::new_device::Kind::Block(model::BlockDevice {
+                name: name.into(),
+                disk: disk.into(),
+                mount_at: None,
+            })),
+        }),
+    })
+}
+
+fn unplugging(machine: &str, name: &str) -> cluster::change::Change {
+    cluster::change::Change::UnplugDevice(cluster::UnplugDevice {
+        machine: machine.into(),
+        name: name.into(),
+    })
+}
+
+/// Waits until `disk` is open on `worker`.
+async fn until_open_on(bench: &Bench, disk: &str, worker: &str) {
+    let open = tokio::time::timeout(PATIENCE, async {
+        while holder_of(bench, disk).1.as_deref() != Some(worker) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        open.is_ok(),
+        "{disk} is open on {worker}: {:?}",
+        holder_of(bench, disk)
+    );
+}
+
+/// Waits until worker `side`'s storage server serves `disk`: its worker
+/// has taken up the plug, not only the record.
+async fn until_served_on(bench: &Bench, side: usize, disk: &str) {
+    let volume = VolumeName::from(disk);
+    let served = tokio::time::timeout(PATIENCE, async {
+        loop {
+            let shared = bench.sides[side].shared.lock().unwrap().clone();
+            if shared.is_some_and(|shared| {
+                shared
+                    .parts
+                    .link
+                    .heard
+                    .read(|heard| heard.warm.contains(&volume))
+            }) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(served.is_ok(), "{disk} is served on worker-{side}");
+}
+
+/// Waits until control's own look lets `disk` go to another machine or be
+/// removed: no worker holds it any more.
+async fn until_let_go(bench: &Bench, disk: &str, after: &str) {
+    let let_go = tokio::time::timeout(PATIENCE, async {
+        while virtax_cluster::apply::held_for_another(&bench.agreed(), disk).is_some() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        let_go.is_ok(),
+        "{disk} is let go after {after}: control's look still finds it held: {:?}",
+        virtax_cluster::apply::held_for_another(&bench.agreed(), disk)
+    );
+}
+
+/// A disk unplugged from a running machine and plugged straight back into
+/// it waits for its worker's let-go, and is held there again; unplugged a
+/// second time, it is let go again, so that a machine on the other worker
+/// is given it and, unplugged from that one, it is removed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disk_unplugged_again_after_it_was_plugged_back_is_let_go_again() {
+    let bench = Bench::up(11, None).await;
+    bench.machine("mch-a", "worker-0").await;
+    bench.machine("mch-c", "worker-1").await;
+    bench.disk("dsk-x", DISK).await;
+    bench.propose(plugging("mch-a", "data", "dsk-x")).await;
+    until_open_on(&bench, "dsk-x", "worker-0").await;
+    until_served_on(&bench, 0, "dsk-x").await;
+    bench.propose(unplugging("mch-a", "data")).await;
+    // Straight back: refused DiskNotLetGo, and tried again, until the
+    // worker's let-go is applied.
+    bench.propose(plugging("mch-a", "data", "dsk-x")).await;
+    until_open_on(&bench, "dsk-x", "worker-0").await;
+    until_served_on(&bench, 0, "dsk-x").await;
+    assert_eq!(
+        holder_of(&bench, "dsk-x").0.as_deref(),
+        Some("worker-0"),
+        "plugged back, worker-0 holds it again"
+    );
+    bench.propose(unplugging("mch-a", "data")).await;
+    until_let_go(&bench, "dsk-x", "its second unplug").await;
+    bench.propose(plugging("mch-c", "data", "dsk-x")).await;
+    until_open_on(&bench, "dsk-x", "worker-1").await;
+    until_served_on(&bench, 1, "dsk-x").await;
+    bench.propose(unplugging("mch-c", "data")).await;
+    until_let_go(&bench, "dsk-x", "its unplug from mch-c").await;
+    bench
+        .propose(cluster::change::Change::RemoveDisk(cluster::RemoveDisk {
+            disk: "dsk-x".into(),
+        }))
+        .await;
+    assert!(
+        bench
+            .agreed()
+            .table::<virtax_cluster::state::Disks>()
+            .get(&String::from("dsk-x"))
+            .is_none(),
+        "the disk is removed"
+    );
+    bench.down().await;
+}
+
+/// A disk plugged into a running machine and unplugged before its worker took
+/// the plug up was never served there: its worker lets it go all the same,
+/// so that a machine on the other worker is given it, and another such disk
+/// is removed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disk_unplugged_before_its_worker_served_it_is_let_go() {
+    let bench = Bench::up(12, None).await;
+    bench.machine("mch-q", "worker-0").await;
+    bench.machine("mch-r", "worker-1").await;
+    bench.disk("dsk-q", DISK).await;
+    bench.disk("dsk-s", DISK).await;
+    bench.propose(plugging("mch-q", "data", "dsk-q")).await;
+    bench.propose(unplugging("mch-q", "data")).await;
+    until_let_go(&bench, "dsk-q", "a plug and an unplug at once").await;
+    bench.propose(plugging("mch-r", "data", "dsk-q")).await;
+    until_open_on(&bench, "dsk-q", "worker-1").await;
+    until_served_on(&bench, 1, "dsk-q").await;
+    bench.propose(plugging("mch-q", "more", "dsk-s")).await;
+    bench.propose(unplugging("mch-q", "more")).await;
+    until_let_go(&bench, "dsk-s", "a plug and an unplug at once").await;
+    bench
+        .propose(cluster::change::Change::RemoveDisk(cluster::RemoveDisk {
+            disk: "dsk-s".into(),
+        }))
+        .await;
+    assert!(
+        bench
+            .agreed()
+            .table::<virtax_cluster::state::Disks>()
+            .get(&String::from("dsk-s"))
+            .is_none(),
+        "the other disk is removed"
+    );
+    bench.down().await;
+}
+
+/// A disk plugged while its worker's storage server is away, so that no
+/// warm of it is answered, and unplugged before that server is back: once
+/// it is back and has said it has nothing of the disk, the disk is let go.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disk_whose_warm_was_never_answered_is_let_go_once_unplugged() {
+    let mut bench = Bench::up(2, None).await;
+    bench.machine("mch-w", "worker-0").await;
+    bench.disk("dsk-w", DISK).await;
+    bench.stop_storage(0).await;
+    bench.propose(plugging("mch-w", "data", "dsk-w")).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    bench.propose(unplugging("mch-w", "data")).await;
+    bench.start_storage(0);
+    until_let_go(&bench, "dsk-w", "an unplug of a disk never warmed").await;
+    bench.down().await;
+}
