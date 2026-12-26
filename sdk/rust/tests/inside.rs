@@ -155,6 +155,7 @@ async fn a_tunnel_a_call_and_the_logs_send_what_they_are_given_and_give_back_wha
         "Inside.Tunnel",
         &[api::Chunk {
             bytes: b"HTTP/1.1 200".to_vec(),
+            ended: false,
         }],
     );
     let back: Vec<Vec<u8>> = machine
@@ -193,18 +194,21 @@ async fn a_tunnel_a_call_and_the_logs_send_what_they_are_given_and_give_back_wha
                     port: 8080,
                     address: Some("127.0.0.1".into())
                 })),
+                halves: None,
             })),
             Some(Tunnel::Chunk(api::Chunk {
-                bytes: b"GET /".to_vec()
+                bytes: b"GET /".to_vec(),
+                ended: false,
             })),
             Some(Tunnel::Start(api::TunnelStart {
                 machine: "mch_1".into(),
                 to: Some(api::tunnel_start::To::Socket("/run/app.sock".into())),
+                halves: None,
             })),
         ]
     );
 
-    fake.stream("Inside.Call", &[api::Chunk { bytes: vec![1, 2] }]);
+    fake.stream("Inside.Call", &[api::Chunk { bytes: vec![1, 2], ended: false }]);
     let answered: Vec<Vec<u8>> = machine
         .call(
             "metrics",
@@ -231,7 +235,7 @@ async fn a_tunnel_a_call_and_the_logs_send_what_they_are_given_and_give_back_wha
                 service: "metrics".into(),
                 method: "/metrics.Metrics/Get".into(),
             })),
-            Some(Call::Chunk(api::Chunk { bytes: vec![9] })),
+            Some(Call::Chunk(api::Chunk { bytes: vec![9], ended: false })),
         ]
     );
 

@@ -626,6 +626,7 @@ impl i::inside_server::Inside for Fake {
         Ok(Response::new(Box::pin(tokio_stream::iter([Ok(
             i::Chunk {
                 bytes: answer.into_bytes(),
+                ended: false,
             },
         )]))))
     }
@@ -710,7 +711,7 @@ impl i::inside_server::Inside for Fake {
             while let Ok(Some(message)) = sent.message().await {
                 if let Some(i::tunnel_request::Request::Chunk(chunk)) = message.request {
                     let bytes = chunk.bytes.to_ascii_uppercase();
-                    let _ = sender.send(Ok(i::Chunk { bytes })).await;
+                    let _ = sender.send(Ok(i::Chunk { bytes, ended: false })).await;
                 }
             }
         });

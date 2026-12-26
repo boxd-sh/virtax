@@ -312,6 +312,7 @@ impl Services {
             answers.map(|answer| {
                 answer.map(|bytes| Chunk {
                     bytes: bytes.to_vec(),
+                    ended: false,
                 })
             }),
             failed,
@@ -846,6 +847,7 @@ mod tests {
             method: "/virtax.init.Root/Which".to_owned(),
             said: Some(Chunk {
                 bytes: WhichRequest {}.encode_to_vec(),
+                ended: false,
             }),
         };
         let mut answers = services
@@ -927,6 +929,7 @@ mod tests {
                 method: "/virtax.init.Root/Which".to_owned(),
                 said: Some(Chunk {
                     bytes: WhichRequest {}.encode_to_vec(),
+                    ended: false,
                 }),
             })]))
             .await
@@ -967,7 +970,10 @@ mod tests {
             .call(tokio_stream::iter([Ok(CallRequest {
                 service: "fake".to_owned(),
                 method: "/virtax.init.Root/Nothing".to_owned(),
-                said: Some(Chunk { bytes: Vec::new() }),
+                said: Some(Chunk {
+                    bytes: Vec::new(),
+                    ended: false,
+                }),
             })]))
             .await;
         let unimplemented = match wrong {

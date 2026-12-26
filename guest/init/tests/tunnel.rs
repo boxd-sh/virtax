@@ -42,6 +42,24 @@ fn sent(bytes: &[u8]) -> TunnelRequest {
     }
 }
 
+/// What a caller that said halves sends to end what it sends.
+fn ended() -> TunnelRequest {
+    TunnelRequest {
+        to: None,
+        sent: Some(Chunk {
+            bytes: Vec::new(),
+            ended: true,
+        }),
+        r#as: None,
+        halves: None,
+    }
+}
+
+/// Whether `chunk` says that what the far end sends has ended.
+fn is_ended(chunk: &Chunk) -> bool {
+    chunk.ended && chunk.bytes.is_empty()
+}
+
 async fn tunnel(channel: Channel, to: Place, then: &[&[u8]]) -> Result<Vec<u8>, tonic::Status> {
     let (send, receive) = mpsc::channel(16);
     send.send(TunnelRequest {
@@ -132,7 +150,7 @@ async fn what_the_caller_sends_after_the_service_closed_its_sending_side_reaches
         to: Some(to_port(port)),
         sent: None,
         r#as: None,
-        halves: None,
+        halves: Some(true),
     })
     .await
     .expect("the tunnel takes its request");
@@ -147,13 +165,21 @@ async fn what_the_caller_sends_after_the_service_closed_its_sending_side_reaches
         .expect("an answer")
         .expect("not the end");
     assert_eq!(first.bytes, b"hi");
+    let told = answers
+        .message()
+        .await
+        .expect("an answer")
+        .expect("not the end");
+    assert!(is_ended(&told), "told that the service ended: {told:?}");
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     for piece in vec![0u8; AFTER].chunks(64 * 1024) {
         if send.send(sent(piece)).await.is_err() {
             break;
         }
     }
-    drop(send);
+    send.send(ended())
+        .await
+        .expect("the caller ends what it sends");
     let mut rest = Vec::new();
     while let Ok(Some(chunk)) = answers.message().await {
         rest.extend_from_slice(&chunk.bytes);
@@ -1139,7 +1165,7 @@ async fn what_the_caller_sends_after_an_accepted_peer_closed_its_sending_side_re
     send.send(AcceptRequest {
         connection: arrived.connection,
         sent: None,
-        halves: None,
+        halves: Some(true),
     })
     .await
     .expect("the accept takes its request");
@@ -1154,6 +1180,12 @@ async fn what_the_caller_sends_after_an_accepted_peer_closed_its_sending_side_re
         .expect("an answer")
         .expect("not the end");
     assert_eq!(first.bytes, b"hi");
+    let told = answers
+        .message()
+        .await
+        .expect("an answer")
+        .expect("not the end");
+    assert!(is_ended(&told), "told that the peer ended: {told:?}");
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     for piece in vec![0u8; AFTER].chunks(64 * 1024) {
         if send
@@ -1181,6 +1213,68 @@ async fn what_the_caller_sends_after_an_accepted_peer_closed_its_sending_side_re
     drop(running);
 }
 
+/// A caller that did not say halves has the tunnel as it always was: it is
+/// over, its answers ended whole and nothing said of halves, as soon as the
+/// service has ended what it sends.
+#[tokio::test]
+async fn without_halves_a_tunnel_is_over_once_the_service_ends_what_it_sends() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port to listen on");
+    let port = listener.local_addr().expect("a bound port").port();
+    let service = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("a connection");
+        stream.write_all(b"hi").await.expect("the service answers");
+        stream
+            .shutdown()
+            .await
+            .expect("the service closes its sending side");
+        let mut heard = Vec::new();
+        let _ = stream.read_to_end(&mut heard).await;
+        heard.len()
+    });
+    let assets = assets();
+    let (running, channel) = start(&assets).await;
+    let (send, receive) = mpsc::channel(16);
+    send.send(TunnelRequest {
+        to: Some(to_port(port)),
+        sent: None,
+        r#as: None,
+        halves: None,
+    })
+    .await
+    .expect("the tunnel takes its request");
+    let mut answers = InitClient::new(channel)
+        .tunnel(ReceiverStream::new(receive))
+        .await
+        .expect("the tunnel is made")
+        .into_inner();
+    let first = answers
+        .message()
+        .await
+        .expect("an answer")
+        .expect("not the end");
+    assert_eq!(first.bytes, b"hi");
+    assert!(!first.ended);
+    let after = tokio::time::timeout(std::time::Duration::from_secs(5), answers.message())
+        .await
+        .expect("the tunnel ends at once");
+    assert!(
+        matches!(after, Ok(None)),
+        "over, whole, saying nothing of halves: {after:?}"
+    );
+    for piece in [b"late".as_slice(); 4] {
+        let _ = send.send(sent(piece)).await;
+    }
+    drop(send);
+    let heard = tokio::time::timeout(std::time::Duration::from_secs(10), service)
+        .await
+        .expect("the service ends")
+        .expect("the service ends");
+    assert_eq!(heard, 0, "nothing sent after the service's end reached it");
+    drop(running);
+}
+
 /// A caller's side cut short is a failure, never an end: the service sees its
 /// connection reset, not closed cleanly.
 #[tokio::test]
@@ -1204,7 +1298,7 @@ async fn a_tunnel_whose_caller_is_cut_resets_the_service_s_connection() {
             ended: false,
         }),
         r#as: None,
-        halves: None,
+        halves: Some(true),
     };
     let _answers = InitClient::new(channel)
         .tunnel(tokio_stream::iter([start_tunnel]).chain(tokio_stream::pending()))
@@ -1245,7 +1339,7 @@ async fn a_tunnel_to_a_service_that_closed_whole_ends_once_the_caller_sends_agai
         to: Some(to_port(port)),
         sent: None,
         r#as: None,
-        halves: None,
+        halves: Some(true),
     })
     .await
     .expect("the tunnel takes its request");
@@ -1263,6 +1357,12 @@ async fn a_tunnel_to_a_service_that_closed_whole_ends_once_the_caller_sends_agai
             .bytes,
         b"bye"
     );
+    let told = answers
+        .message()
+        .await
+        .expect("an answer")
+        .expect("not the end");
+    assert!(is_ended(&told), "told that the service ended: {told:?}");
     service.await.expect("the service closed");
     let waited =
         tokio::time::timeout(std::time::Duration::from_millis(500), answers.message()).await;

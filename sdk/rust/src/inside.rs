@@ -407,11 +407,12 @@ impl Client {
                     }),
                     TunnelTo::Socket(socket) => api::tunnel_start::To::Socket(socket),
                 }),
+                halves: None,
             })),
         };
         let sent = crate::pieces::pieces(Box::pin(sent), crate::pieces::cut).map(|bytes| {
             api::TunnelRequest {
-                request: Some(api::tunnel_request::Request::Chunk(api::Chunk { bytes })),
+                request: Some(api::tunnel_request::Request::Chunk(api::Chunk { bytes, ended: false })),
             }
         });
         let back = self
@@ -465,7 +466,7 @@ impl Client {
             })),
         };
         let said = said.map(|bytes| api::CallRequest {
-            request: Some(api::call_request::Request::Chunk(api::Chunk { bytes })),
+            request: Some(api::call_request::Request::Chunk(api::Chunk { bytes, ended: false })),
         });
         let back = self
             .services
