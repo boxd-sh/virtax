@@ -3737,7 +3737,9 @@ fn dropped(state: &mut State, report: &proto::reported::Dropped) -> Applied {
     for name in &report.volumes {
         let held_by_it = volume(state, name).is_some_and(|volume| {
             volume.held.as_deref() == Some(report.node.as_str())
-                && !(eleventh && volume.open.as_deref() == Some(report.node.as_str()))
+                && !(eleventh
+                    && volume.open.as_deref() == Some(report.node.as_str())
+                    && eleventh::in_use_on(state, name, &report.node))
         });
         if held_by_it {
             state.update::<Volumes, _>(&String::from(name), |volume| volume.held = None);

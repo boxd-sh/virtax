@@ -39,26 +39,32 @@ pub(crate) fn at_the_raise(state: &mut State, raise: &crate::proto::RaiseRules) 
 /// record has on that worker, running or paused and wanted so, neither
 /// moving nor arriving. A disk let go for a hibernation, a stop or a move is
 /// left as it is: the machine's next transition settles it.
-fn held_where_open(state: &mut State) {
+/// Whether `disk` is in use on `worker`: a machine there has it, running
+/// or paused and wanted so, neither moving nor arriving. Nothing asked of
+/// such a machine lets the disk go, so neither the raise nor a worker's
+/// word that it let the disk go leaves it held by none.
+pub(crate) fn in_use_on(state: &State, disk: &str, worker: &str) -> bool {
     use super::{MachineDisk, Machines, Phase};
-    let in_use = |disk: &String, open: &String| {
-        state
-            .table::<Machines>()
-            .by_in_order::<MachineDisk>(disk.clone()..=disk.clone())
-            .any(|machine| {
-                machine.on.as_ref() == Some(open)
-                    && matches!(machine.phase(), Phase::Running | Phase::Paused)
-                    && matches!(machine.wanted(), Phase::Running | Phase::Paused)
-                    && machine.moving.is_none()
-                    && machine.arriving.is_none()
-            })
-    };
+    let disk = String::from(disk);
+    state
+        .table::<Machines>()
+        .by_in_order::<MachineDisk>(disk.clone()..=disk)
+        .any(|machine| {
+            machine.on.as_deref() == Some(worker)
+                && matches!(machine.phase(), Phase::Running | Phase::Paused)
+                && matches!(machine.wanted(), Phase::Running | Phase::Paused)
+                && machine.moving.is_none()
+                && machine.arriving.is_none()
+        })
+}
+
+fn held_where_open(state: &mut State) {
     let unheld: Vec<(String, String)> = state
         .table::<Volumes>()
         .in_order()
         .filter(|volume| volume.held.is_none())
         .filter_map(|volume| Some((volume.name.clone(), volume.open.clone()?)))
-        .filter(|(name, open)| in_use(name, open))
+        .filter(|(name, open)| in_use_on(state, name, open))
         .collect();
     for (name, open) in unheld {
         state.update::<Volumes, _>(&name, |volume| volume.held = Some(open));
