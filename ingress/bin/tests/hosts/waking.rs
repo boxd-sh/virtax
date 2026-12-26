@@ -346,3 +346,128 @@ async fn a_wake_the_cluster_refuses_is_answered_502_at_once() {
     assert_eq!(woken(&asked).len(), 1);
     ingress.stop().await;
 }
+
+/// A host that wakes whose machine is hibernated, and wanted running, so
+/// that its wake goes on for as long as a test needs it.
+fn waking_long(at: Ipv4Addr, made: &Made, mode: Mode, port: u16) -> String {
+    waking_state(at, made, mode, port, "hibernated").replace(
+        r#"phase = "hibernated""#,
+        "phase = \"hibernated\"\n        wanted = \"running\"",
+    )
+}
+
+/// The ClientHello a caller sends for the name, as bytes.
+fn client_hello(name: &str) -> Vec<u8> {
+    let config = ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(Anything))
+        .with_no_client_auth();
+    let mut connection = rustls::ClientConnection::new(
+        Arc::new(config),
+        ServerName::try_from(name.to_owned()).unwrap(),
+    )
+    .unwrap();
+    let mut hello = Vec::new();
+    while connection.wants_write() {
+        connection.write_tls(&mut hello).unwrap();
+    }
+    hello
+}
+
+/// As many callers as a host holds send their hello, are held, and leave.
+async fn as_many_as_are_held_leave(at: Ipv4Addr) {
+    let hello = client_hello("a.example.test");
+    let mut callers = Vec::new();
+    for _ in 0..256 {
+        let mut caller = TcpStream::connect((at, 443)).await.unwrap();
+        caller.write_all(&hello).await.unwrap();
+        callers.push(caller);
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    drop(callers);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+}
+
+/// A caller of a pass host that leaves while it is held gives its place
+/// back: once as many as are held have left, the next is held still.
+#[tokio::test]
+async fn pass_callers_that_leave_while_held_give_their_places_back() {
+    let at = address(95);
+    let made = certificate(&["a.example.test"]);
+    let echo = echo_tls(at, &made).await;
+    let ingress = Ingress::start(at, &waking_long(at, &made, Mode::Pass, echo)).await;
+    as_many_as_are_held_leave(at).await;
+    let connecting = tokio::spawn(async move { tls(at, "a.example.test", &[]).await });
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        !connecting.is_finished(),
+        "the next caller is held while the machine wakes"
+    );
+    ingress.change(&waking_state(at, &made, Mode::Pass, echo, "running"));
+    let stream = tokio::time::timeout(PATIENCE, connecting)
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("the machine answers the held connection");
+    assert_eq!(shown(&stream), made.der, "the machine's own certificate");
+    ingress.stop().await;
+}
+
+/// A caller of a tls host that leaves while it is held gives its place
+/// back: once as many as are held have left, the next is held still.
+#[tokio::test]
+async fn tls_callers_that_leave_while_held_give_their_places_back() {
+    let at = address(96);
+    let made = certificate(&["a.example.test"]);
+    let echo = echo_raw(at).await;
+    let ingress = Ingress::start(at, &waking_long(at, &made, Mode::Tls, echo)).await;
+    as_many_as_are_held_leave(at).await;
+    let connecting = tokio::spawn(async move { tls(at, "a.example.test", &[]).await });
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        !connecting.is_finished(),
+        "the next caller is held while the machine wakes"
+    );
+    ingress.change(&waking_state(at, &made, Mode::Tls, echo, "running"));
+    let mut stream = tokio::time::timeout(PATIENCE, connecting)
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("the held connection is answered");
+    stream.write_all(b"ping").await.unwrap();
+    let mut ping = [0u8; 4];
+    stream.read_exact(&mut ping).await.unwrap();
+    assert_eq!(&ping, b"ping");
+    ingress.stop().await;
+}
+
+/// A caller of a pass host that sends more after its hello is still held,
+/// and the machine gets all it sent once it runs.
+#[tokio::test]
+async fn a_held_pass_caller_that_sends_more_after_its_hello_reaches_the_machine_with_all_of_it() {
+    let at = address(97);
+    let made = certificate(&["a.example.test"]);
+    let echo = echo_raw(at).await;
+    let ingress = Ingress::start(at, &waking_long(at, &made, Mode::Pass, echo)).await;
+    let mut sent = client_hello("a.example.test");
+    sent.extend_from_slice(b"and more after the hello");
+    let mut caller = TcpStream::connect((at, 443)).await.unwrap();
+    caller.write_all(&sent).await.unwrap();
+    let mut back = vec![0u8; sent.len()];
+    let mut early = [0u8; 1];
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), caller.read(&mut early))
+            .await
+            .is_err(),
+        "the caller is held while the machine wakes"
+    );
+    ingress.change(&waking_state(at, &made, Mode::Pass, echo, "running"));
+    tokio::time::timeout(PATIENCE, caller.read_exact(&mut back))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(back, sent, "the machine got the hello and what came after");
+    ingress.stop().await;
+}

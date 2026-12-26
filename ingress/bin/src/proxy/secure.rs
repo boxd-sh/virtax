@@ -1,6 +1,6 @@
 use std::future::Future;
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use rustls::ServerConfig;
@@ -52,6 +52,8 @@ enum Refused {
     Handshake(#[source] io::Error),
     #[error("the connection broke")]
     Broken(#[source] io::Error),
+    #[error("the caller left while its host held it")]
+    Left,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -211,10 +213,7 @@ async fn hosted(
             let standing = Standing::new(learned.clone(), name, ends.caller.ip(), &host);
             let holds = Holds::Target(host.to.clone());
             let mut machine = unless_lost(&standing, &holds, async {
-                let at = wakes
-                    .reach(&learned, &host)
-                    .await
-                    .map_err(Unanswered::from)?;
+                let at = reached(&wakes, &learned, &host, &stream).await?;
                 Ok(machine::dial(at, preface).await?)
             })
             .await?;
@@ -233,10 +232,7 @@ async fn hosted(
             let standing = Standing::new(learned.clone(), name, ends.caller.ip(), &host);
             let holds = Holds::Target(host.to.clone());
             let (mut tls, mut machine) = unless_lost(&standing, &holds, async {
-                let at = wakes
-                    .reach(&learned, &host)
-                    .await
-                    .map_err(Unanswered::from)?;
+                let at = reached(&wakes, &learned, &host, &stream).await?;
                 let machine = machine::dial(at, preface).await?;
                 let tls = StartHandshake::from_parts(accepted, stream)
                     .into_stream(config)
@@ -285,6 +281,31 @@ async fn unless_lost<T>(
         biased;
         lost = standing.lost(holds.clone()) => Err(Refused::Lost(lost)),
         done = work => done,
+    }
+}
+
+/// Where the host's machine is reached, unless the caller leaves while it is
+/// held: a caller that is gone gives its place among those held back at once.
+async fn reached(
+    wakes: &Wakes,
+    learned: &Learned,
+    host: &Host,
+    stream: &TcpStream,
+) -> Result<SocketAddr, Refused> {
+    tokio::select! {
+        at = wakes.reach(learned, host) => Ok(at.map_err(Unanswered::from)?),
+        left = gone(stream) => Err(left),
+    }
+}
+
+/// Ends once the caller has gone: its end, or an error. Bytes it sends are no
+/// sign either way, so after any it is no longer watched and never ends.
+async fn gone(stream: &TcpStream) -> Refused {
+    let mut one = [0; 1];
+    match stream.peek(&mut one).await {
+        Ok(0) => Refused::Left,
+        Err(broke) => Refused::Broken(broke),
+        Ok(_) => std::future::pending().await,
     }
 }
 
