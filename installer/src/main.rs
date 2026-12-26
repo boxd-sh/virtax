@@ -33,6 +33,7 @@ mod follows_tests;
 mod forward_tests;
 #[cfg(test)]
 mod ingress_answers_tests;
+mod issuer;
 #[cfg(test)]
 mod join_tests;
 #[cfg(test)]

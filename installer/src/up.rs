@@ -437,6 +437,11 @@ pub async fn run(
     if dry_run {
         preflight_refusal(ingress_beside_worker(&spec, &hosts_by_target(&spec)))?;
         preflight_refusal(ingress_outside_ranges(&spec))?;
+        if let crate::issuer::Judged::Refused(why) = crate::issuer::judged(&spec, &[]) {
+            println!(
+                "virtax-install: {why} (a dry run does not look at the control nodes: the run refuses it, unless a control node runs with this issuer already, where it warns)"
+            );
+        }
         for (node, name) in crate::spec::named_nodes(&spec) {
             println!(
                 "virtax-install: node '{node}' is at a name, {name}: a dry run does not resolve it, so whether the machines' block {} holds its address is the run's to find",
@@ -801,9 +806,13 @@ async fn preflight(
         let asked = ask(&name)?;
         checks.spawn(async move {
             let host = preflight_host(&name, &target, None, &check).await?;
-            looked_at(name, &target, asked.telling_release("control"))
-                .await
-                .map(|looked| (looked, host))
+            looked_at(
+                name,
+                &target,
+                asked.telling_release("control").telling_issuer(),
+            )
+            .await
+            .map(|looked| (looked, host))
         });
     }
     let mut endpoints = BTreeMap::new();
@@ -888,9 +897,11 @@ async fn preflight(
     let mut hosts = BTreeMap::new();
     let mut memory = BTreeMap::new();
     let mut disks = BTreeMap::new();
+    let mut issuers = Vec::new();
     while let Some(joined) = checks.join_next().await {
         match joined.context("preflight task panicked")? {
             Ok(((name, said, asked), host)) => {
+                issuers.push(crate::issuer::installed(&said));
                 installed.push((
                     name.clone(),
                     targets.get(&name).cloned().unwrap_or_default(),
@@ -928,6 +939,11 @@ async fn preflight(
     failed.extend(ingress_beside_worker(spec, &hosts));
     let (short, mut below) = memory_by_host(spec, &hosts, &memory);
     failed.extend(short);
+    match crate::issuer::judged(spec, &issuers) {
+        crate::issuer::Judged::Fine => {}
+        crate::issuer::Judged::Warned(said) => below.push(said),
+        crate::issuer::Judged::Refused(why) => failed.push(why),
+    }
     for node in &spec.worker {
         let Some(look) = disks.get(&node.name) else {
             continue;
@@ -1280,6 +1296,13 @@ pub(crate) struct Asked {
 }
 
 impl Asked {
+    /// The same look, which also says the sign-in issuer the control node's
+    /// installed configuration names ([`crate::issuer::INSTALLED_LOOK`]).
+    fn telling_issuer(mut self) -> Self {
+        self.script.push_str(crate::issuer::INSTALLED_LOOK);
+        self
+    }
+
     /// The same look, which also says the server release the host runs as
     /// `role`, in one line `installed-release VERSION` (empty when none).
     fn telling_release(mut self, role: &str) -> Self {

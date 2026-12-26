@@ -5944,6 +5944,7 @@ dependencies = [
  "toml",
  "tonic",
  "tracing",
+ "url",
  "virtax-cluster",
  "virtax-control-api",
  "virtax-fabric-endpoint",
