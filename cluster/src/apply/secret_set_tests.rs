@@ -74,6 +74,7 @@ fn a_secret_says_when_its_value_was_last_set() {
             secret: Some(secret("b")),
             sealed: vec![4],
             made: at(200),
+            judged: Vec::new(),
         })),
     ));
     assert_eq!(
@@ -86,6 +87,7 @@ fn a_secret_says_when_its_value_was_last_set() {
             store: String::from("sto_1"),
             sealed: [(String::from("a"), vec![5])].into_iter().collect(),
             made: at(300),
+            judged: Vec::new(),
         })),
     ));
     assert_eq!(set_times(&state), [(String::from("a"), 300)]);
@@ -135,6 +137,7 @@ fn a_secret_a_certificate_names_cannot_be_removed() {
                     store: String::from("sto_1"),
                     sealed: [(String::from("other"), vec![5])].into_iter().collect(),
                     made: at(300),
+                    judged: Vec::new(),
                 })),
             )),
             "virtax.machine.SecretInUse"

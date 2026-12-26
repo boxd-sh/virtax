@@ -706,6 +706,7 @@ pub fn differences_since(
                 virtax_cluster::proto::Doing::Move => machine_called_off::Doing::Move,
                 virtax_cluster::proto::Doing::Hibernation => machine_called_off::Doing::Hibernation,
                 virtax_cluster::proto::Doing::Start => machine_called_off::Doing::Start,
+                virtax_cluster::proto::Doing::Run => machine_called_off::Doing::Run,
             };
             events.push(What::MachineCalledOff(MachineCalledOff {
                 machine: machine.clone(),

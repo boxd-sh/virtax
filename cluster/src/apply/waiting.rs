@@ -40,6 +40,31 @@ fn not_waiting() -> Applied {
     Err(proto::NotWaiting {}.into())
 }
 
+/// How many sign-ins begun, and how many pairings asked for, are in
+/// progress at once, each of them: control refuses one more before it
+/// proposes, and from the eleventh rules the change does too.
+pub const WAITING_AT_MOST: usize = 1000;
+
+/// From the eleventh rules, one more of `T` than [`WAITING_AT_MOST`] is
+/// refused at the change, whichever control node took it, so that calls on
+/// several at once never take more; `id`, which the change replaces, is not
+/// counted. Those already in progress beyond it are left to end as they
+/// would. Below them the change takes it, as every build before did.
+fn room_to_wait<T: crate::state::Held<Key = String>>(
+    state: &State,
+    id: &String,
+) -> Result<(), super::Refusal> {
+    if !crate::rules::eleventh(state) {
+        return Ok(());
+    }
+    let table = state.table::<T>();
+    let waiting = table.len() - usize::from(table.get(id).is_some());
+    match waiting < WAITING_AT_MOST {
+        true => Ok(()),
+        false => Err(proto::TooManyWaiting {}.into()),
+    }
+}
+
 pub fn begin_sign_in(state: &mut State, change: proto::BeginSignIn) -> Applied {
     prune(state, change.made.as_ref());
     let attempt = change
@@ -50,6 +75,7 @@ pub fn begin_sign_in(state: &mut State, change: proto::BeginSignIn) -> Applied {
     if attempt.until.is_none() {
         return Err(malformed("when the sign-in is forgotten"));
     }
+    room_to_wait::<Attempts>(state, &attempt.id)?;
     state.delete::<Attempts>(&attempt.id);
     let Ok(_) = state.put::<Attempts>(attempt.clone());
     Ok(Answer::of(&attempt))
@@ -77,6 +103,7 @@ pub fn pair(state: &mut State, change: proto::Pair) -> Applied {
     {
         return Err(taken_pairing());
     }
+    room_to_wait::<Pairings>(state, &pairing.id)?;
     state
         .put::<Pairings>(pairing.clone())
         .map_err(|_| taken_pairing())?;

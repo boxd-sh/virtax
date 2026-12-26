@@ -155,6 +155,8 @@ pub fn reporting(change: &Change) -> Reporting {
             doing: match doing {
                 crate::state::Doing::Move => cluster::Doing::Move,
                 crate::state::Doing::Hibernation => cluster::Doing::Hibernation,
+                crate::state::Doing::Start => cluster::Doing::Start,
+                crate::state::Doing::Run => cluster::Doing::Run,
             }
             .into(),
             at: None,
@@ -166,6 +168,15 @@ pub fn reporting(change: &Change) -> Reporting {
         Change::Waiting { machine, why } => R::Waiting(cluster::reported::Waiting {
             machine: machine.0.clone(),
             why: why.clone(),
+        }),
+        Change::Reached {
+            machine,
+            asked,
+            memory,
+        } => R::Reached(cluster::reported::Reached {
+            machine: machine.0.clone(),
+            asked: *asked,
+            memory: *memory,
         }),
         Change::Taken {
             point,

@@ -464,10 +464,8 @@ fn the_door_and_the_change_answer_a_capture_of_an_arriving_machine_alike() {
     let refusal = capture_refused(&state, "m1").expect("refused");
     assert_eq!(
         (refusal.code, refusal.reason.as_str()),
-        (
-            tonic::Code::FailedPrecondition as i32,
-            <model::DiskNotLetGo as Failure>::REASON
-        )
+        (tonic::Code::FailedPrecondition as i32, NOT_LET_GO_BEFORE,),
+        "below the eleventh rules, in the words it had"
     );
     assert_eq!(capture_refused(&state, "no-such-machine"), None);
 }

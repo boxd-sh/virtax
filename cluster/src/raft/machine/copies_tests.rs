@@ -584,7 +584,13 @@ async fn a_raise_of_the_rules_is_in_both_copies() {
                 size: None,
             }),
         ),
-        entry(3, Kind::RaiseRules(proto::RaiseRules { to: 6 })),
+        entry(
+            3,
+            Kind::RaiseRules(proto::RaiseRules {
+                to: 6,
+                judged: Vec::new(),
+            }),
+        ),
     ];
     for one in entries.clone() {
         reference.apply(one);

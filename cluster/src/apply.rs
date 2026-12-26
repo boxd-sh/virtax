@@ -180,7 +180,7 @@ failures! {
     model::DiskInUse => "virtax.machine.DiskInUse", Conflict, "a machine has the disk as a block";
     model::DiskFrozen => "virtax.machine.DiskFrozen", Conflict, "a frozen disk can be copied, and no machine can have it as a block: copy it and give the copy";
     model::DiskHeld => "virtax.machine.DiskHeld", Conflict, "a point still has the disk";
-    model::DiskNotLetGo => "virtax.machine.DiskNotLetGo", Conflict, "another worker has not let the disk go yet";
+    model::DiskNotLetGo => "virtax.machine.DiskNotLetGo", Conflict, "a worker has not let the disk go yet";
     model::DiskNotWhole => "virtax.machine.DiskNotWhole", Conflict, "the disk was let go by a move that did not finish, and its newest writes were never made whole in the pool";
     model::NotReady => "virtax.machine.NotReady", Conflict, "it is still being made";
     model::NeverReady => "virtax.machine.NeverReady", Conflict, "the disk could not be made, and never becomes ready";
@@ -222,6 +222,7 @@ failures! {
     proto::NoSuchKey => "virtax.cluster.NoSuchKey", Missing, "no such API key";
     proto::Malformed => "virtax.cluster.Malformed", Invalid, "the change does not carry what applying it needs";
     proto::NotWaiting => "virtax.cluster.NotWaiting", Missing, "nothing of that is waiting; it may have taken too long";
+    proto::TooManyWaiting => "virtax.control.access.TooManyWaiting", Exhausted, "too many sign-ins or pairings are waiting; ask again later";
     proto::NoAddressFree => "virtax.cluster.NoAddressFree", Exhausted, "no address of the machines' block is free";
     proto::NoSuchRange => "virtax.cluster.NoSuchRange", Missing, "no such range";
     proto::NoSuchPort => "virtax.cluster.NoSuchPort", Missing, "no such public port";
@@ -420,6 +421,34 @@ pub struct Noted {
     pub touched: crate::state::Touched,
 }
 
+/// The words DiskNotLetGo had below the eleventh rules.
+const NOT_LET_GO_BEFORE: &str = "another worker has not let the disk go yet";
+
+/// The words DiskFrozen had below the eleventh rules.
+const FROZEN_BEFORE: &str = "a frozen disk can be copied, and no machine can have it as a block";
+
+/// The failures whose words changed with the eleventh rules, each with the
+/// words it had below them.
+const WORDS_BEFORE: [(&str, &str); 2] = [
+    ("virtax.machine.DiskNotLetGo", NOT_LET_GO_BEFORE),
+    ("virtax.machine.DiskFrozen", FROZEN_BEFORE),
+];
+
+/// `refusal` in the words it has at the rules `state` applies: below the
+/// eleventh, a failure whose words changed with them keeps the words it
+/// had ([`WORDS_BEFORE`]), so that a build before them, beside this one,
+/// leaves the same outcome for every change.
+fn in_its_words(state: &State, mut refusal: Refusal) -> Refusal {
+    if !crate::rules::eleventh(state)
+        && let Some((_, before)) = WORDS_BEFORE
+            .iter()
+            .find(|(name, _)| *name == refusal.detail_type)
+    {
+        (*before).clone_into(&mut refusal.reason);
+    }
+    refusal
+}
+
 /// Applies `change` as [`apply_to`] does, and says what it came to: see [`Noted`].
 pub fn apply_noting(state: &mut State, change: proto::Change) -> Noted {
     let before = keys_looked_at(state, &change).then(|| state.copy_noting());
@@ -485,7 +514,10 @@ pub(crate) fn applied_noting(state: &mut State, change: proto::Change) -> Noted 
     };
     let (outcome, collected) = match applied {
         Ok(answer) => (Outcome::Done(answer), settle(state)),
-        Err(refusal) => (Outcome::Refused(refusal), Collected::Nothing),
+        Err(refusal) => (
+            Outcome::Refused(in_its_words(state, refusal)),
+            Collected::Nothing,
+        ),
     };
     #[cfg(debug_assertions)]
     images::SETTLED_BEFORE.set(false);
@@ -542,7 +574,7 @@ pub(crate) fn apply_own_noting(
             settle(state);
             Outcome::Done(answer)
         }
-        Err(refusal) => Outcome::Refused(refusal),
+        Err(refusal) => Outcome::Refused(in_its_words(state, refusal)),
     };
     (outcome, state.take_touched())
 }
@@ -575,7 +607,7 @@ pub fn apply_again(state: &mut State, change: proto::Change, collected: Collecte
             }
             Outcome::Done(answer)
         }
-        Err(refusal) => Outcome::Refused(refusal),
+        Err(refusal) => Outcome::Refused(in_its_words(state, refusal)),
     };
     drop(state.take_touched());
     outcome
@@ -763,6 +795,13 @@ fn applied(state: &mut State, change: Change) -> Applied {
         Change::BringBack(back) => bring_back(state, &back),
         Change::Identify(identify) => self::identify(state, &identify),
         Change::SetLicense(set) => set_license(state, set),
+        Change::JudgeCertificates(judge) => match crate::rules::eleventh(state) {
+            true => {
+                public::take_judged(state, &judge.judged);
+                noted()
+            }
+            false => Err(malformed("the change is empty")),
+        },
         Change::EndpointSaid(said) => match crate::rules::seventh(state) {
             true => fabric::endpoint_said(state, said),
             false => Err(unknown_below_seventh()),
@@ -1815,6 +1854,17 @@ pub fn not_whole(state: &State, disk: &str) -> Option<model::DiskNotWhole> {
 /// worker has let it go, the same call goes through. A disk a machine still
 /// has is left to the refusal of a disk in use. Control asks it before it
 /// proposes a plug, a machine or a removal of a disk.
+/// From the eleventh rules, the change itself refuses what control refuses
+/// before proposing ([`held_for_another`]): a disk a worker still holds for
+/// the machine it was taken from goes to no other machine and is not
+/// removed. Below them the change takes it, as every build before did.
+fn not_held_for_another(state: &State, disk: &str) -> Result<(), Refusal> {
+    match held_for_another(state, disk).filter(|_| crate::rules::eleventh(state)) {
+        Some(refusal) => Err(refusal.into()),
+        None => Ok(()),
+    }
+}
+
 pub fn held_for_another(state: &State, disk: &str) -> Option<model::DiskNotLetGo> {
     if using(state, disk).is_some() {
         return None;
@@ -1890,6 +1940,10 @@ pub fn not_let_go(state: &State, disk: &str) -> Option<model::DiskNotLetGo> {
 /// before it proposes a copy, and from the fourth rules on the copy's own
 /// change asks it again of the state it lands on.
 pub fn copy_refused(state: &State, disk: &str) -> Option<Refusal> {
+    copy_refused_in_any_words(state, disk).map(|refusal| in_its_words(state, refusal))
+}
+
+fn copy_refused_in_any_words(state: &State, disk: &str) -> Option<Refusal> {
     in_doubt(state, [disk])
         .map(Refusal::from)
         .or_else(|| not_let_go(state, disk).map(Refusal::from))
@@ -1919,6 +1973,10 @@ fn between_phases(state: &State, machine: &proto::Placed) -> Option<Refusal> {
 /// still being let go, or one holds a layer let go without being made whole;
 /// none for a machine `state` does not have. Asked as [`copy_refused`] is.
 pub fn capture_refused(state: &State, machine: &str) -> Option<Refusal> {
+    capture_refused_in_any_words(state, machine).map(|refusal| in_its_words(state, refusal))
+}
+
+fn capture_refused_in_any_words(state: &State, machine: &str) -> Option<Refusal> {
     let machine = machine_of(state, machine)?;
     let disks: Vec<&str> = blocks(machine.shape.as_ref())
         .map(|block| block.disk.as_str())
@@ -2040,6 +2098,9 @@ fn waiting(state: &mut State, report: proto::reported::Waiting) -> Applied {
 
 #[cfg(test)]
 mod waiting_tests;
+
+#[cfg(test)]
+mod waiting_bounded_tests;
 
 #[cfg(test)]
 mod where_tests;
@@ -2205,9 +2266,13 @@ fn raise_rules(state: &mut State, raise: &proto::RaiseRules) -> Applied {
         ));
     }
     let below_the_tenth = !crate::rules::tenth(state);
+    let below_the_eleventh = !crate::rules::eleventh(state);
     crate::rules::fifth::raised_to(state, raise.to);
     if below_the_tenth && crate::rules::tenth(state) {
         holds_nothing::at_the_raise(state);
+    }
+    if below_the_eleventh && crate::rules::eleventh(state) {
+        eleventh::at_the_raise(state, raise);
     }
     noted()
 }
@@ -2558,6 +2623,7 @@ fn remove_disk(state: &mut State, change: proto::RemoveDisk) -> Applied {
         }
         .into());
     }
+    not_held_for_another(state, &change.disk)?;
     if let Some(point) = state
         .in_taken_order::<Points>(
             state
@@ -3251,6 +3317,26 @@ mod placement_tests;
 #[cfg(test)]
 mod fifth_tests;
 
+/// From the eleventh rules: a net of a machine made from `point` that leaves
+/// its egress out lets out what the point's net of the same name let out when
+/// the point was taken (every net of such a machine is one of the point's:
+/// [`lines_up`]); one whose net said none is left as it was given, everything.
+/// Below them every net is as given.
+fn egress_from_the_point(mut device: proto::NewDevice, point: &model::Point) -> proto::NewDevice {
+    if let Some(proto::new_device::Kind::Net(net)) = &mut device.kind
+        && net.egress.is_none()
+    {
+        net.egress = devices(point.shape.as_ref()).find_map(|kind| match kind {
+            model::device::Kind::Net(theirs) if theirs.name == net.name => theirs.egress.clone(),
+            _ => None,
+        });
+    }
+    device
+}
+
+#[cfg(test)]
+mod point_egress_tests;
+
 fn create_machine(state: &mut State, change: proto::CreateMachine) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
@@ -3267,11 +3353,43 @@ fn create_machine(state: &mut State, change: proto::CreateMachine) -> Applied {
             return Err(model::NameTwice { name: name.clone() }.into());
         }
     }
+    not_held_for_another(state, &start.disk)?;
+    if crate::rules::eleventh(state)
+        && let Some(point) = &start.from
+    {
+        let blocks = change
+            .devices
+            .iter()
+            .filter_map(|device| match &device.kind {
+                Some(proto::new_device::Kind::Block(block)) => {
+                    Some((block.name.as_str(), block.disk.as_str()))
+                }
+                _ => None,
+            });
+        if let Some(refusal) = point_disks_refused(state, &point.id, &start.disk, blocks) {
+            return Err(refusal);
+        }
+        if let Some(refusal) = point_secrets_refused(state, &point.id) {
+            return Err(refusal);
+        }
+    }
+    for device in &change.devices {
+        if let Some(proto::new_device::Kind::Block(block)) = &device.kind {
+            not_held_for_another(state, &block.disk)?;
+        }
+    }
     let mut disks = HashSet::new();
     let mut addresses = HashSet::new();
     usable_disk(state, &start.disk, &change.id, &mut disks)?;
-    let devices = change
-        .devices
+    let given = match (crate::rules::eleventh(state), &start.from) {
+        (true, Some(point)) => change
+            .devices
+            .into_iter()
+            .map(|device| egress_from_the_point(device, point))
+            .collect(),
+        _ => change.devices,
+    };
+    let devices = given
         .into_iter()
         .map(|device| placed_device(state, device, &change.id, &mut disks, &mut addresses))
         .collect::<Result<Vec<_>, _>>()?;
@@ -3551,6 +3669,12 @@ fn start(state: &mut State, change: proto::StartMachine) -> Applied {
     if let Some(doubted) = in_doubt(state, disks_of(machine).iter().map(String::as_str)) {
         return Err(doubted.into());
     }
+    if crate::rules::eleventh(state)
+        && let Some(refusal) = start_secrets_refused(state, &change.machine)
+    {
+        return Err(refusal);
+    }
+    let machine = machine_at(state, &change.machine)?;
     let need = place::Need::of_machine(state, machine);
     let placing = match (&machine.on, change.on.is_empty()) {
         (Some(on), true) => place::Placing::On(on.clone()),
@@ -3609,9 +3733,12 @@ fn placed(machine: &mut proto::Placed, placing: place::Placing) {
 fn dropped(state: &mut State, report: &proto::reported::Dropped) -> Applied {
     given(&report.node, "the worker that let the volumes go")?;
     let mut let_go = Vec::new();
+    let eleventh = crate::rules::eleventh(state);
     for name in &report.volumes {
-        let held_by_it = volume(state, name)
-            .is_some_and(|volume| volume.held.as_deref() == Some(report.node.as_str()));
+        let held_by_it = volume(state, name).is_some_and(|volume| {
+            volume.held.as_deref() == Some(report.node.as_str())
+                && !(eleventh && volume.open.as_deref() == Some(report.node.as_str()))
+        });
         if held_by_it {
             state.update::<Volumes, _>(&String::from(name), |volume| volume.held = None);
             let_go.push(name.as_str());
@@ -3861,6 +3988,11 @@ fn stayed(state: &mut State, stayed: proto::reported::Stayed, by: &str) -> Appli
     let id = stayed.machine.clone();
     let doing = stayed.doing();
     let machine = machine_at(state, &id)?;
+    let eleventh = crate::rules::eleventh(state);
+    // From the eleventh rules a worker calls off a start that keeps failing,
+    // while the machine is still wanted up and has not run; and says that a
+    // machine it ran ended by a fault, once it is stopped. Below them a
+    // worker says neither, and either is nothing.
     let told = match doing {
         proto::Doing::Move => true,
         proto::Doing::Hibernation => {
@@ -3868,11 +4000,17 @@ fn stayed(state: &mut State, stayed: proto::reported::Stayed, by: &str) -> Appli
                 && !stayed.point.is_empty()
                 && machine.from.as_deref() == Some(stayed.point.as_str())
         }
-        proto::Doing::Start => false,
+        proto::Doing::Start => {
+            eleventh
+                && machine.phase() == Phase::Stopped
+                && matches!(machine.wanted(), Phase::Running | Phase::Paused)
+        }
+        proto::Doing::Run => eleventh && machine.phase() == Phase::Stopped,
     };
     if !told {
         return Ok(Answer::of(machine));
     }
+    let given_up = matches!(doing, proto::Doing::Start | proto::Doing::Run);
     let hibernating = doing == proto::Doing::Hibernation && machine.wanted() == Phase::Hibernated;
     if doing == proto::Doing::Move && !stayed.point.is_empty() {
         let point = stayed.point.clone();
@@ -3903,6 +4041,12 @@ fn stayed(state: &mut State, stayed: proto::reported::Stayed, by: &str) -> Appli
             let phase = machine.phase();
             machine.set_wanted(phase);
             forget_dropped_from(machine, &dropped);
+        }
+        if given_up {
+            machine.set_wanted(Phase::Stopped);
+            machine.on = None;
+            machine.waiting = None;
+            machine.gently = None;
         }
         machine.called_off = Some(proto::LastCalledOff {
             doing: doing.into(),
@@ -3990,6 +4134,9 @@ fn plug(state: &mut State, change: proto::PlugDevice) -> Applied {
     };
     if devices(machine.shape.as_ref()).any(|kind| device_name(kind) == name) {
         return Err(model::NameInUse { name }.into());
+    }
+    if let Some(proto::new_device::Kind::Block(block)) = &device.kind {
+        not_held_for_another(state, &block.disk)?;
     }
     let kind = placed_device(
         state,
@@ -4109,6 +4256,7 @@ fn open_on(machine: &proto::Placed) -> Option<String> {
 
 fn unplug(state: &mut State, change: proto::UnplugDevice) -> Applied {
     let ninth = crate::rules::ninth(state);
+    let eleventh = crate::rules::eleventh(state);
     if let Ok(machine) = machine_at(state, &change.machine) {
         not_arriving(machine, ninth)?;
         let after = nets(machine.shape.as_ref()).find(|net| net.name != change.name);
@@ -4125,6 +4273,8 @@ fn unplug(state: &mut State, change: proto::UnplugDevice) -> Applied {
             if change.name == BOOT_BLOCK {
                 return Err(model::BootBlockStays { block: change.name }.into());
             }
+            let paused = machine.phase() == model::Phase::Paused;
+            let (phase, toward) = (machine.phase, machine.wanted);
             let shape = machine.shape.get_or_insert_with(Default::default);
             let Some(position) = shape.devices.iter().position(|device| {
                 device
@@ -4134,6 +4284,22 @@ fn unplug(state: &mut State, change: proto::UnplugDevice) -> Applied {
             }) else {
                 return Err(model::NoSuchDevice { name: change.name }.into());
             };
+            // From the eleventh rules a block is not taken from a paused
+            // machine: its guest cannot let the disk go, nor write what it
+            // still holds for it, until it runs. A net is.
+            if eleventh
+                && paused
+                && matches!(
+                    shape.devices[position].kind,
+                    Some(model::device::Kind::Block(_))
+                )
+            {
+                return Err(model::WrongPhase {
+                    phase,
+                    toward: Some(toward),
+                }
+                .into());
+            }
             let removed = shape.devices.remove(position);
             Ok((removed, Answer::of(&*machine)))
         })??;
@@ -4552,6 +4718,16 @@ pub fn point_secrets_refused(state: &State, point: &str) -> Option<Refusal> {
     environment_refers(state, point_environment(point)?).err()
 }
 
+/// Why a start of `machine` is refused for its secrets: a secret or a store
+/// its own environment names is gone. A machine there is none of is left to
+/// the change. Control asks it before it proposes the start; the change asks
+/// it from the eleventh rules.
+pub fn start_secrets_refused(state: &State, machine: &str) -> Option<Refusal> {
+    let machine = state.table::<Machines>().get(&String::from(machine))?;
+    let environment = machine.inside.as_ref()?.environment.as_ref()?;
+    environment_refers(state, environment).err()
+}
+
 fn refers_to_store(state: &State, store: &model::SecretStore) -> bool {
     let named = |name: &String| model::SecretRef {
         store: store.id.clone(),
@@ -4616,12 +4792,13 @@ fn create_store(state: &mut State, change: proto::CreateStore) -> Applied {
 }
 
 fn set_secret(state: &mut State, change: proto::SetSecret) -> Applied {
+    let judged = change.judged;
     let Some(secret) = change.secret else {
         return Err(malformed("the secret"));
     };
     given(&secret.name, "the secret's name")?;
     store_at(state, &secret.store)?;
-    change_store(state, &secret.store, |kept| {
+    let answer = change_store(state, &secret.store, |kept| {
         kept.sealed.insert(secret.name.clone(), change.sealed);
         match change.made {
             Some(made) => kept.set.insert(secret.name.clone(), made),
@@ -4633,11 +4810,21 @@ fn set_secret(state: &mut State, change: proto::SetSecret) -> Applied {
             store.secrets.sort();
         }
         Answer::of(store)
-    })
+    })?;
+    if crate::rules::eleventh(state) {
+        public::take_judged(state, &judged);
+    }
+    Ok(answer)
 }
 
 fn set_all_secrets(state: &mut State, change: proto::SetAllSecrets) -> Applied {
     let kept = names(&change.sealed);
+    if crate::rules::eleventh(state)
+        && let Some(refusal) =
+            secrets_dropped_refused(state, &change.store, kept.iter().map(String::as_str))
+    {
+        return Err(refusal);
+    }
     let before = store_of(store_at(state, &change.store)?);
     if let Some(name) = before
         .secrets
@@ -4671,12 +4858,16 @@ fn set_all_secrets(state: &mut State, change: proto::SetAllSecrets) -> Applied {
                 .collect()
         })
         .unwrap_or_default();
-    change_store(state, &change.store, |store| {
+    let answer = change_store(state, &change.store, |store| {
         store.set = set;
         store.sealed = change.sealed;
         store_mut(store).secrets = kept;
         Answer::of(store_mut(store))
-    })
+    })?;
+    if crate::rules::eleventh(state) {
+        public::take_judged(state, &change.judged);
+    }
+    Ok(answer)
 }
 
 fn remove_secret(state: &mut State, change: proto::RemoveSecret) -> Applied {
@@ -4689,6 +4880,11 @@ fn remove_secret(state: &mut State, change: proto::RemoveSecret) -> Applied {
             secret: Some(secret),
         }
         .into());
+    }
+    if crate::rules::eleventh(state)
+        && let Some(refusal) = secret_removal_refused(state, &secret)
+    {
+        return Err(refusal);
     }
     store_at(state, &secret.store)?;
     change_store(state, &secret.store, |kept| {
@@ -4707,6 +4903,11 @@ fn remove_store(state: &mut State, change: proto::RemoveStore) -> Applied {
             store: change.store,
         }
         .into());
+    }
+    if crate::rules::eleventh(state)
+        && let Some(refusal) = store_removal_refused(state, &change.store)
+    {
+        return Err(refusal);
     }
     state.delete::<Stores>(&change.store);
     Ok(removed(change.store))
@@ -4928,6 +5129,10 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
                 fail_point(state, &taken.point, String::from(TAKEN_FROM_THE_MACHINE));
                 return noted();
             }
+            if tops.swapped {
+                fail_point(state, &taken.point, String::from(PUT_IN_ITS_PLACE));
+                return noted();
+            }
             let tops = tops.named;
             let mut of = of;
             for disk in &mut of.disks {
@@ -5037,7 +5242,12 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
         Some(Reported::HoldsNothing(layer)) if crate::rules::tenth(state) => {
             holds_nothing::said(state, &layer)
         }
-        Some(Reported::HoldsNothing(_)) | None => Err(malformed("what was reported")),
+        Some(Reported::Reached(reached)) if crate::rules::eleventh(state) => {
+            reached::said(state, reached, &by)
+        }
+        Some(Reported::HoldsNothing(_) | Reported::Reached(_)) | None => {
+            Err(malformed("what was reported"))
+        }
     }
 }
 
@@ -5190,6 +5400,12 @@ fn read_through<'a>(capture: &'a proto::HeldCapture, layer: &'a str) -> &'a str 
 const TAKEN_FROM_THE_MACHINE: &str =
     "a disk of its machine was taken from the machine before the point was taken";
 
+/// From the eleventh rules, why a point fails whose disk the worker's word
+/// names over another disk than its machine's: one was put in its place
+/// before the point was taken.
+const PUT_IN_ITS_PLACE: &str =
+    "another disk was put in the place of a disk of its machine before the point was taken";
+
 /// What the worker's word names of a held point's disks: the chain each one
 /// it names takes, and whether a disk whose capture is noted is one the word
 /// names nothing for, its machine's disk unplugged before the worker took
@@ -5198,6 +5414,10 @@ const TAKEN_FROM_THE_MACHINE: &str =
 struct HeldChains {
     named: Vec<HeldChain>,
     missing: bool,
+    /// From the eleventh rules: a block whose capture is noted that the word
+    /// names over another disk than the machine's at the capture, one put in
+    /// its place before the worker took the point.
+    swapped: bool,
 }
 
 /// The chain a point's disk takes from the worker's word, with the disk of
@@ -5233,6 +5453,7 @@ fn held_capture_chains(
     };
     let mut named = Vec::new();
     let mut missing = false;
+    let mut swapped = false;
     for disk in &point.disks {
         let Some(machine_disk) = blocks(point.shape.as_ref())
             .find(|block| block.name == disk.name)
@@ -5251,6 +5472,13 @@ fn held_capture_chains(
             missing = true;
             continue;
         };
+        if crate::rules::eleventh(state)
+            && !taken.volume.is_empty()
+            && taken.volume != machine_disk.name
+        {
+            swapped = true;
+            continue;
+        }
         let frozen: Vec<&proto::ChainLayer> = machine_disk
             .chain
             .iter()
@@ -5290,7 +5518,11 @@ fn held_capture_chains(
             }),
         });
     }
-    Ok(HeldChains { named, missing })
+    Ok(HeldChains {
+        named,
+        missing,
+        swapped,
+    })
 }
 
 /// Why a worker's word that it took `point` changes nothing: the cluster has
@@ -5664,6 +5896,12 @@ fn stop_hibernated(state: &mut State, machine: String) -> Applied {
 mod hibernated_stop_tests;
 
 #[cfg(test)]
+mod given_up_tests;
+
+#[cfg(test)]
+mod stopped_in_hibernation_tests;
+
+#[cfg(test)]
 mod hibernation_called_off_tests;
 
 /// Takes out what was taken of the points tied to `machine`, but for the
@@ -5738,8 +5976,31 @@ fn forget_dropped_from(machine: &mut proto::Placed, dropped: &HashSet<String>) {
 
 const STOPPED_FIRST: &str = "the machine was stopped before it could be hibernated";
 
+/// Whether `from` names neither a point of the record nor a kept
+/// hibernation: what a machine stopped in its own hibernation was to carry
+/// on from, half made.
+pub(crate) fn unkept_from(state: &State, from: &str) -> bool {
+    let from = String::from(from);
+    state.table::<Points>().get(&from).is_none()
+        && !state
+            .table::<Taken>()
+            .get(&from)
+            .is_some_and(|taken| taken.kept)
+}
+
 fn transitioned(state: &mut State, transition: proto::Transition) -> Applied {
     let to = transition.to();
+    // From the eleventh rules a machine stopped while its own hibernation
+    // was under way keeps no point to carry on from: the one its `from`
+    // names is the hibernation's, half made: no point of the record and no
+    // kept hibernation. A machine made from a point keeps it, to start from
+    // it, and so does one made from a point that carries a kept hibernation.
+    let from_unkept = to == Phase::Stopped
+        && crate::rules::eleventh(state)
+        && machine_at(state, &transition.machine)
+            .ok()
+            .and_then(|machine| machine.from.as_ref())
+            .is_some_and(|from| unkept_from(state, from));
     let (woke, stopped_first, arrived, carried, through, open, disks, answer) =
         change_machine(state, &transition.machine, |machine| {
             let woke = machine.phase() == Phase::Hibernated
@@ -5787,6 +6048,9 @@ fn transitioned(state: &mut State, transition: proto::Transition) -> Applied {
                 && machine.moving.is_some()
                 && machine.moving == machine.on;
             let carried = machine.from.clone();
+            if from_unkept {
+                machine.from = None;
+            }
             if arrived {
                 machine.moving = None;
             }
@@ -5871,9 +6135,14 @@ fn transitioned(state: &mut State, transition: proto::Transition) -> Applied {
 
 #[cfg(test)]
 mod collect_tests;
+pub(crate) mod eleventh;
 #[cfg(test)]
 mod granted_set_tests;
+
 mod holds_nothing;
+mod reached;
+#[cfg(test)]
+mod reached_tests;
 
 pub(crate) mod images;
 pub mod made_empty;
@@ -5891,6 +6160,8 @@ pub mod pin;
 
 #[cfg(test)]
 mod fabric_tests;
+#[cfg(test)]
+mod paused_unplug_tests;
 mod registries;
 mod room;
 /// The size of the pieces the cluster hands a pool volume out in, one to a worker at a time.
@@ -5976,6 +6247,7 @@ pub(crate) mod unchanged;
 #[cfg(test)]
 mod unchanged_tests;
 mod waiting;
+pub use waiting::WAITING_AT_MOST;
 mod whole;
 #[cfg(test)]
 mod whole_tests;

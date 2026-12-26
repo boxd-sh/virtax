@@ -98,7 +98,10 @@ fn change(change: Kind) -> Change {
 /// Rules 4, disk d1, and a place granted to its base layer.
 fn before() -> Vec<Kind> {
     vec![
-        Kind::RaiseRules(proto::RaiseRules { to: 4 }),
+        Kind::RaiseRules(proto::RaiseRules {
+            to: 4,
+            judged: Vec::new(),
+        }),
         Kind::CreateDisk(proto::CreateDisk {
             id: String::from("d1"),
             made: None,

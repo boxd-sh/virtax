@@ -66,7 +66,10 @@ async fn a_state_whose_sender_goes_halfway_is_given_up_and_a_later_send_goes_thr
         crate::proto::change::Change::SetLicense(crate::proto::SetLicense {
             text: Some(String::from("virtax-lic1_rows")),
         }),
-        crate::proto::change::Change::RaiseRules(crate::proto::RaiseRules { to: 5 }),
+        crate::proto::change::Change::RaiseRules(crate::proto::RaiseRules {
+            to: 5,
+            judged: Vec::new(),
+        }),
     ] {
         let change = crate::proto::Change {
             change: Some(change),
