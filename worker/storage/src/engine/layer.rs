@@ -5439,6 +5439,13 @@ fn finish(shared: &Arc<Shared>, layer: &Arc<Layer>) -> Result<(), EngineError> {
     // its next look.
     shared.kept_gone_before(&any, "whole")?;
     tracing::info!(layer = %layer.name, extents, end, places = of.as_ref().map(Vec::len), "a frozen layer is whole in the pool");
+    // The copy's sync behind the Whole is begun before the Whole is told: a
+    // stop takes the engine's threads, this one with them, so that a copy
+    // synced well is recorded safe at a stop too.
+    let syncing = Arc::clone(layer);
+    let _ = shared.spawn(format!("virtax-safe-{}", layer.name), move || {
+        made_safe_behind(&syncing, end);
+    });
     shared.tell(Told::Whole { layer: any, of });
     layer.log().phase = Phase::Whole;
     // Made whole holding nothing: said so, for the record to take it out of
@@ -5448,12 +5455,6 @@ fn finish(shared: &Arc<Shared>, layer: &Arc<Layer>) -> Result<(), EngineError> {
     }
     layer.changed.notify_all();
     shared.may_drop();
-    let syncing = Arc::clone(layer);
-    // Not begun once a stop is under way: the copy is then never recorded
-    // safe, and is read from the pool after a restart.
-    let _ = shared.spawn(format!("virtax-safe-{}", layer.name), move || {
-        made_safe_behind(&syncing, end);
-    });
     Ok(())
 }
 

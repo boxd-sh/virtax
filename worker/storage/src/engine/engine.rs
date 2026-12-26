@@ -4142,7 +4142,7 @@ fn found_places(found: &Found) -> Vec<(PoolName, u64)> {
 /// since, and syncs the log segments they filled: so that a freeze finds at
 /// most the segment a log ends in to sync, and little of it dirty.
 fn sync_filled(engine: &std::sync::Weak<Engine>) {
-    const FILLED_EVERY: Duration = Duration::from_millis(20);
+    const FILLED_EVERY: Duration = Duration::from_millis(5);
     loop {
         let Some(running) = engine.upgrade() else {
             return;
