@@ -1611,6 +1611,11 @@ impl Engine {
         self.shared.pools.delete(segments, &unclaimed);
     }
 
+    /// The size of the pool's segments, in bytes.
+    pub fn segment_size(&self) -> u64 {
+        self.shared.segment
+    }
+
     /// The worker's room as last answered: free, kept, the band then, and
     /// how long ago.
     pub fn last_room(&self) -> Option<(u64, u64, u64, Duration)> {
