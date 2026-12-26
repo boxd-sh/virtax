@@ -386,6 +386,70 @@ mod tests {
         assert!(kept.lacks(&Shown::of_host(&host)).is_empty());
     }
 
+    /// A machine started on this vmm, as KVM lists leaf 0xb (its first
+    /// level alone), and carried to a worker of the build before (the mixed
+    /// window of a roll): there it is restored from its saved entries and
+    /// a processor it is given is placed from processor 0's, by the same
+    /// `placed_as` and `place` the build before has. It keeps its levels:
+    /// one package of as many cores as processors, a thread each.
+    #[test]
+    fn a_machine_started_here_and_carried_to_the_build_before_keeps_its_levels_and_gives_a_processor_them()
+     {
+        let supported = [
+            entry(1, 0, 0),
+            kvm_cpuid_entry2 {
+                function: 0xb,
+                flags: 1,
+                ..Default::default()
+            },
+        ];
+        let first = saved::Processor {
+            cpuid: cpu::shown(&supported, 0, 4).iter().map(bytes).collect(),
+            ..Default::default()
+        };
+        let restored = entries(&first).expect("its CPUID reads");
+        let levels = |entries: &[kvm_cpuid_entry2]| {
+            let mut levels: Vec<_> = entries
+                .iter()
+                .filter(|entry| entry.function == 0xb)
+                .map(|entry| {
+                    (
+                        entry.index,
+                        entry.eax,
+                        entry.ebx,
+                        entry.ecx >> 8 & 0xff,
+                        entry.edx,
+                    )
+                })
+                .collect();
+            levels.sort_unstable();
+            levels
+        };
+        assert_eq!(
+            levels(&restored),
+            vec![(0, 0, 1, 1, 0), (1, 2, 4, 2, 0), (2, 0, 0, 0, 0)],
+            "processor 0 is restored with its three levels"
+        );
+        for (id, count) in [(3, 4), (7, 8)] {
+            let given = placed_as(&first, id, count).expect("its CPUID reads");
+            assert_eq!(
+                levels(given.as_slice()),
+                vec![
+                    (0, 0, 1, 1, u32::from(id)),
+                    (
+                        1,
+                        cpu::width(u32::from(count)),
+                        u32::from(count),
+                        2,
+                        u32::from(id)
+                    ),
+                    (2, 0, 0, 0, u32::from(id)),
+                ],
+                "processor {id} of {count}, given after the move, is a core of the one package"
+            );
+        }
+    }
+
     #[test]
     fn a_processor_given_after_a_restore_shows_what_processor_0_was_shown_not_what_this_host_shows()
     {

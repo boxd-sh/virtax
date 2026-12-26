@@ -84,7 +84,8 @@ pub const FEATURES: &[Feature] = &[
     },
 ];
 
-fn width(count: u32) -> u32 {
+/// How many bits of an APIC id `count` processors take.
+pub(super) fn width(count: u32) -> u32 {
     32 - count.saturating_sub(1).leading_zeros()
 }
 
@@ -97,7 +98,9 @@ pub fn cpuid(kvm: &Kvm, id: u32, count: u32) -> anyhow::Result<CpuId> {
         .map_err(|error| anyhow::anyhow!("{error:?}"))
 }
 
-fn shown(supported: &[kvm_cpuid_entry2], id: u32, count: u32) -> Vec<kvm_cpuid_entry2> {
+/// What processor `id` of `count` is shown of a host whose KVM supports
+/// `supported`, as [`cpuid`] gives it.
+pub(super) fn shown(supported: &[kvm_cpuid_entry2], id: u32, count: u32) -> Vec<kvm_cpuid_entry2> {
     let mut entries = with_every_level(supported);
     place(&mut entries, id, count);
     entries
