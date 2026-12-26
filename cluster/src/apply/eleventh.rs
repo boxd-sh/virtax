@@ -23,5 +23,5 @@ use crate::state::State;
 /// rules, what each piece says of what a cluster at the tenth holds: one
 /// line a piece, in the order the pieces came.
 pub(crate) fn at_the_raise(state: &mut State) {
-    let _ = state;
+    super::public::aliases_beside_the_clusters_go(state);
 }
