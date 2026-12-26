@@ -791,12 +791,18 @@ impl<K: Kind> Clone for Table<K> {
 }
 
 /// Two tables are the same when they hold the same rows in the same order,
-/// whatever numbers they gave them.
+/// whatever numbers they gave them. A row both hold as the very same row (two
+/// copies of a state share every row neither changed) is the same without
+/// being compared, so comparing two copies costs the rows that differ.
 impl<K: Kind> PartialEq for Table<K> {
     fn eq(&self, other: &Self) -> bool {
         self.tallied(0, 0, 1);
         other.tallied(0, 0, 1);
-        self.rows.size() == other.rows.size() && self.ordered().eq(other.ordered())
+        self.rows.size() == other.rows.size()
+            && self
+                .ordered_shared()
+                .zip(other.ordered_shared())
+                .all(|(mine, theirs)| Arc::ptr_eq(mine, theirs) || **mine == **theirs)
     }
 }
 
@@ -902,6 +908,19 @@ impl<K: Kind> Table<K> {
     /// walk of the whole kind (in_order, the encoder, equality, Debug) goes
     /// through: by place, or by key for a kind whose rows stand in key order
     /// and for every kind from the fifth rules.
+    /// The rows as [`Self::ordered`] gives them, each as the row it holds.
+    fn ordered_shared(&self) -> impl Iterator<Item = &Arc<K::Row>> {
+        let (by_key, by_place) = match self.by_key() {
+            true => (Some(self.rows.values()), None),
+            false => (None, Some(self.order.values())),
+        };
+        by_key
+            .into_iter()
+            .flatten()
+            .map(|(_, row)| row)
+            .chain(by_place.into_iter().flatten())
+    }
+
     fn ordered(&self) -> impl DoubleEndedIterator<Item = &K::Row> {
         let (by_key, by_place) = match self.by_key() {
             true => (Some(self.rows.values()), None),

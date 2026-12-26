@@ -139,6 +139,8 @@ message NoProvider {}
 
 message NoSuchAttempt {}
 
+message TooManyWaiting {}
+
 message NotAdmitted {
   string email = 1;
 }

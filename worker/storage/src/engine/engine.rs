@@ -385,15 +385,22 @@ impl Engine {
         let mut band = 0u64;
         let (mut writing, mut idle) = (0u64, 0u64);
         let mut writes: Vec<(&Arc<Layer>, bool)> = Vec::new();
-        for layer in layers.iter().filter(|layer| layer.is_live()) {
+        // Looked at without waiting for a layer's log: a writer that holds it
+        // as fast as it can would else keep the look out, and its layer begin
+        // more than the pool has room for, so that what gives room back (a
+        // checkpoint the push can reach) would have no place.
+        for layer in layers.iter().filter(|layer| layer.is_live_seen()) {
             let begun = layer
                 .begun_since_look
                 .swap(0, std::sync::atomic::Ordering::AcqRel);
-            let tail = layer.unplaced_tail();
+            let tail = layer.unplaced_tail_seen();
             let writes_now = begun > 0 || tail > 0 || layer.wants_room();
             match writes_now {
+                // What a writing layer needs to give room back, its two
+                // checkpoint slots' places, is kept for it before its log's
+                // new segments.
                 true => {
-                    band += tail + 1;
+                    band += tail + 1 + layer.checkpoint_places_lacking();
                     writing += 1;
                 }
                 false => {

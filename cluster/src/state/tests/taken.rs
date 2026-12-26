@@ -220,7 +220,7 @@ const ORDER_FREE: &[(&str, &str, &str)] = &[
     ),
     (
         "control/bin/src/issue.rs",
-        "obtain",
+        "pass",
         "the leader's renewals of certificates, each on its own",
     ),
 ];

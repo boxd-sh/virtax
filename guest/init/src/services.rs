@@ -346,7 +346,11 @@ impl Services {
                 )
                 .await;
                 match told {
-                    Ok(Ok(_)) => Some(name),
+                    Ok(Ok(answer)) if answer.get_ref().done => Some(name),
+                    Ok(Ok(_)) => {
+                        tracing::warn!(service = %name, ?moment, "a guest service could not do what a hook asks");
+                        None
+                    }
                     Ok(Err(status)) => {
                         tracing::warn!(service = %name, ?moment, %status, "a guest service failed a hook");
                         None
@@ -566,8 +570,14 @@ async fn configure(places: &Places, name: &str, machine: &str, config: &str, why
             why: why.into(),
         };
         match client.configure(request).await {
-            Ok(_) => {
+            Ok(answer) if answer.get_ref().configured => {
                 tracing::info!(service = %name, ?why, "a guest service is configured");
+                return;
+            }
+            // As a config refused: given again when the config changes or
+            // the service starts again, and never said to be taken.
+            Ok(_) => {
+                tracing::warn!(service = %name, ?why, "a guest service could not take its config");
                 return;
             }
             Err(status) if status.code() == Code::Unavailable => {
@@ -743,8 +753,14 @@ mod tests {
 
     use super::*;
 
+    /// The stand-in guest service: what it was told, and whether it can do
+    /// what it is asked (one named `unable` answers each configure and each
+    /// hook that it could not).
     #[derive(Clone, Default)]
-    struct Fake(Arc<Mutex<Vec<String>>>);
+    struct Fake(Arc<Mutex<Vec<String>>>, Unable);
+
+    #[derive(Clone, Copy, Default)]
+    struct Unable(bool);
 
     #[tonic::async_trait]
     impl Guest for Fake {
@@ -759,7 +775,9 @@ mod tests {
                 request.why().as_str_name(),
                 request.config
             ));
-            Ok(Response::new(ConfigureAnswer { configured: true }))
+            Ok(Response::new(ConfigureAnswer {
+                configured: !self.1.0,
+            }))
         }
 
         async fn hook(
@@ -768,7 +786,7 @@ mod tests {
         ) -> Result<Response<HookAnswer>, Status> {
             let moment = request.into_inner().moment().as_str_name();
             self.0.lock().unwrap().push(moment.to_owned());
-            Ok(Response::new(HookAnswer { done: true }))
+            Ok(Response::new(HookAnswer { done: !self.1.0 }))
         }
     }
 
@@ -803,8 +821,9 @@ mod tests {
             return;
         };
         let runtime = tokio::runtime::Runtime::new().unwrap();
+        let unable = Path::new(&at).file_stem() == Some(std::ffi::OsStr::new("unable"));
         runtime.block_on(async {
-            let fake = Fake::default();
+            let fake = Fake(Arc::default(), Unable(unable));
             let router = tonic::transport::Server::builder()
                 .add_service(GuestServer::new(fake.clone()))
                 .add_service(RootServer::new(fake));
@@ -876,6 +895,76 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    /// What init logs, from every thread of this test process: kept by one
+    /// subscriber set once for the whole process.
+    fn logged() -> Arc<Mutex<Vec<u8>>> {
+        static KEPT: std::sync::OnceLock<Arc<Mutex<Vec<u8>>>> = std::sync::OnceLock::new();
+        #[derive(Clone)]
+        struct Into(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Into {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        Arc::clone(KEPT.get_or_init(|| {
+            let kept = Arc::new(Mutex::new(Vec::new()));
+            let writer = Into(Arc::clone(&kept));
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .with_ansi(false)
+                .finish();
+            let _ = tracing::subscriber::set_global_default(subscriber);
+            kept
+        }))
+    }
+
+    /// Issue 2198: a guest service that answers that it could not do what a
+    /// moment asks is not among those that answered; one that answers that
+    /// it could not take its config is never said to be configured.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_guest_service_that_could_not_is_neither_answered_nor_configured() {
+        let logs = logged();
+        let place = tempfile::tempdir().unwrap();
+        let files = place.path().join("services");
+        let sockets = place.path().join("sockets");
+        give(&files, "unable", &["before-capture"]);
+        give(&files, "able", &["before-capture"]);
+        let services = Services::new(&files, &sockets, Children::start([]));
+        services.keep(
+            &[
+                uses("unable", Some(r#"{"a":1}"#)),
+                uses("able", Some(r#"{"a":1}"#)),
+            ],
+            "mac-1",
+        );
+        until(&services, "unable", r#"mac-1 WHY_STARTED {"a":1}"#).await;
+        until(&services, "able", r#"mac-1 WHY_STARTED {"a":1}"#).await;
+        let told = services.told(Hook::BeforeCapture).await;
+        assert_eq!(
+            told.answered,
+            ["able"],
+            "only the service that did it answered"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let logs = String::from_utf8_lossy(&logs.lock().unwrap()).into_owned();
+        let configured = |service: &str| {
+            logs.lines().any(|line| {
+                line.contains("a guest service is configured")
+                    && line.contains(&format!("service={service}"))
+            })
+        };
+        assert!(configured("able"), "{logs}");
+        assert!(
+            !configured("unable"),
+            "said configured though it could not: {logs}"
+        );
+        services.keep(&[], "mac-1");
     }
 
     #[tokio::test(flavor = "multi_thread")]

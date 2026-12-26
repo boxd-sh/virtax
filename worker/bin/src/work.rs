@@ -1890,6 +1890,15 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         // What a pass that applied everything mended by the way: a map
         // emptied behind the worker, a link's card remade, a device for
         // names gone. Passes apply only what changes, so this look does.
+        // A device of the worker's with another hardware address than the
+        // gateway's is given it again, and each put right or failing says so
+        // itself: which devices is taken under the lock, the host is asked
+        // with none held.
+        let wanted = network
+            .lock()
+            .expect("the network is not poisoned")
+            .hardware_wanted();
+        virtax_network::keep_the_hardware(&wanted);
         let drifted = {
             let mut network = network.lock().expect("the network is not poisoned");
             match network.drifted() {
@@ -8455,22 +8464,23 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 let started = Instant::now();
                 let res = async {
                     // A stop that is not forced lets the guest shut down. A
-                    // machine its vmm holds paused while the record has it
-                    // running was held still for its own hibernation, a move
-                    // or a capture, a hold the stop cut short: it is not a
-                    // paused machine, and runs again to shut down as a running
-                    // one does. One a caller paused is ended at once.
+                    // paused machine, one a caller paused or one held still
+                    // for its own hibernation, a move or a capture that the
+                    // stop cut short, runs again for its shutdown and no
+                    // longer: it is asked as a running one is, and ended when
+                    // the grace has passed. It never goes on running: the
+                    // record wants it stopped, and it is ended after.
                     let stopped = match (wanted.gently, phase) {
                         (Some(grace), Phase::Running) => {
                             self.stop_gently(id, grace, wanted.begin.is_some()).await
                         }
-                        (Some(grace), Phase::Paused) if wanted.phase == Phase::Running => match self.order(id, Steer::Resume).await {
+                        (Some(grace), Phase::Paused) => match self.order(id, Steer::Resume).await {
                             Ok(()) => {
-                                tracing::info!(%id, "the machine held still for a hold the stop cut short runs again to shut down");
+                                tracing::info!(%id, "the paused machine runs again to shut down");
                                 self.stop_gently(id, grace, wanted.begin.is_some()).await
                             }
                             Err(error) => {
-                                tracing::warn!(%id, "the machine held still for a hold cannot run again to shut down, so it is ended at once: {error:#}");
+                                tracing::warn!(%id, "the paused machine cannot run again to shut down, so it is ended at once: {error:#}");
                                 false
                             }
                         },

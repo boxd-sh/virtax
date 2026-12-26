@@ -190,6 +190,7 @@ __all__ = [
     "StoreInUse",
     "TimedOut",
     "TooLong",
+    "TooManyWaiting",
     "Unavailable",
     "UnavailableFailure",
     "Unneeded",
@@ -203,7 +204,7 @@ __all__ = [
     "ZoneTaken",
 ]
 
-OverLimitWhat = Literal["name", "labels", "key", "value", "tags", "tag", "rules", "from", "names", "targets"]
+OverLimitWhat = Literal["name", "labels", "key", "value", "tags", "tag", "rules", "from", "names", "targets", "what"]
 RuleNotReadWhat = Literal["action", "to", "protocol", "ports"]
 NoTargetsMissing = Literal["unspecified", "import", "export"]
 
@@ -302,7 +303,7 @@ class CrossDevice(ConflictFailure):
 
 @dataclass(frozen=True, slots=True)
 class DiskFrozen(ConflictFailure):
-    """A frozen disk can be copied, and no machine can have it as a block."""
+    """A frozen disk can be copied, and no machine can have it as a block: copy it and give the copy."""
 
     names: ClassVar[tuple[str, ...]] = ("virtax.machine.DiskFrozen",)
     disk: DiskId
@@ -652,6 +653,13 @@ class NoAddressFree(ExhaustedFailure):
 
     names: ClassVar[tuple[str, ...]] = ("virtax.cluster.NoAddressFree",)
     block: str
+
+
+@dataclass(frozen=True, slots=True)
+class TooManyWaiting(ExhaustedFailure):
+    """Too many sign-ins or pairings are waiting; ask again later."""
+
+    names: ClassVar[tuple[str, ...]] = ("virtax.control.access.TooManyWaiting",)
 
 
 @dataclass(frozen=True, slots=True)
