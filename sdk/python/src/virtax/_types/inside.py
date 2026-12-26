@@ -12,7 +12,9 @@ __all__ = [
     "End",
     "Errors",
     "Exited",
+    "Joined",
     "Line",
+    "Missed",
     "Output",
     "Resize",
     "Signal",
@@ -110,8 +112,25 @@ class Taken:
     can tell being taken over from a call that broke."""
 
 
-Written = Output | Errors | Exited | Signalled | Taken
-"""What a command says as it runs, ending with how it ended (Exited or Signalled) or that another caller took it."""
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Joined:
+    """The first thing said to a join: how many bytes of what was typed the command has read, so that the caller types
+    again from there and nothing typed is lost or given twice (AsyncCommand.join_again does it)."""
+
+    read: int
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Missed:
+    """Said to a join right after Joined, only when what the caller had not yet had of what the command wrote is no
+    longer all kept: so many bytes of it are gone, and what follows is not whole."""
+
+    gone: int
+
+
+Written = Output | Errors | Exited | Signalled | Taken | Joined | Missed
+"""What a command says as it runs, ending with how it ended (Exited or Signalled) or that another caller took it; a
+join is first told Joined, and Missed when what it had not had is no longer all kept."""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

@@ -76,12 +76,25 @@ message Written {
     bytes errors = 2;
     Exited exited = 3;
     Taken taken = 4;
+    // The first thing said to a join.
+    Joined joined = 5;
+    // Said to a join right after joined, only when what the caller had not
+    // yet had of what the command wrote is no longer all kept: so many bytes
+    // of it are gone, and what follows is not whole.
+    uint64 missed = 6;
   }
 }
 
 // The last thing said to the caller that had a kept command, when another
 // caller joins it: the command runs on.
 message Taken {}
+
+// The first thing said to a join: how many bytes of what was typed the
+// command has read, so that the caller types again from there and nothing
+// typed is lost or given twice.
+message Joined {
+  uint64 read = 1;
+}
 
 message Line {
   enum Stream {
@@ -109,6 +122,9 @@ message JoinStart {
   string machine = 1;
   // The name the kept command was given with as.
   string exec = 2;
+  // How many bytes of what the command wrote the caller has had so far,
+  // output and errors together: with it the join goes on exactly after them.
+  optional uint64 had = 3;
 }
 
 message JoinRequest {

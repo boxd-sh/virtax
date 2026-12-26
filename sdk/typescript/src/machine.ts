@@ -215,6 +215,17 @@ export interface Process extends Duplex {
   signal(signal: "INT" | "TERM" | "KILL" | "HUP"): Promise<void>;
   /** How the command ended, or `{ taken: true }` when another caller joined it (`join`): it runs on, for them. */
   readonly exit: Promise<{ code: number } | { signal: string } | { taken: true }>;
+  /** How many bytes of what the command wrote, output and errors together, this caller has had so far, those of the calls before a `joinAgain` too, and those a join was told are gone ({@link Process.missed}). */
+  had(): number;
+  /** How many bytes of what the command wrote a join was told are gone: more came while its call was broken than init keeps. */
+  missed(): number;
+  /**
+   * Joins again a command started with `keep` and `as` whose call broke, going on exactly after what this caller has
+   * had, and writing again what was written to it that the command had not read, the last 4 MiB of it, before it
+   * answers: nothing it wrote and nothing written to it is lost or given twice, unless more than is kept came
+   * meanwhile ({@link Process.missed}).
+   */
+  joinAgain(options?: Cancel): Promise<Process>;
 }
 
 export interface ExecOptions extends Cancel {
@@ -384,7 +395,7 @@ export interface Machines {
   ): Promise<{ code: number; output: Uint8Array; errors: Uint8Array }>;
   spawn(machine: Inside, command: readonly string[], options?: ExecOptions): Promise<Process>;
   /** Joins again a kept command by the name it was given (`as`): what is written to it from now on is its input, and what it writes comes here. The caller that had it is told `{ taken: true }`. */
-  join(machine: Inside, as: string, options?: Cancel): Promise<Process>;
+  join(machine: Inside, as: string, options?: { had?: number } & Cancel): Promise<Process>;
   connect(machine: Inside, options?: { shell?: string; user?: string; terminal?: { columns: number; rows: number } } & Cancel): Promise<Process>;
   /** A connection to a port inside an oci machine. Each direction ends by itself: `end` ends what is written, and `output` ends where the machine's end ends what it sends, while what is written after still reaches it. */
   tunnel(machine: Inside, port: number, options?: Cancel): Promise<Duplex>;

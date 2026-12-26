@@ -92,6 +92,47 @@ async fn a_command_goes_on_through_a_move_and_the_connection_stays() {
     gateways.stop().await;
 }
 
+/// What a client types while its command's machine moves reaches the
+/// command once, when the gateway has joined it again: the join says what the
+/// command had read, and the gateway types again from there.
+#[tokio::test]
+async fn what_is_typed_while_a_machine_moves_reaches_its_command_once() {
+    let gateways = Gateways::start().await;
+    let (handle, _told) = gateways
+        .sign_in(gateways.open, "anyone", &gateways.known)
+        .await
+        .unwrap();
+    let mut channel = handle.channel_open_session().await.unwrap();
+    channel
+        .exec(
+            true,
+            "echo one; read typed; echo typed:$typed; read more; echo more:$more; exit 3",
+        )
+        .await
+        .unwrap();
+    let mut output = Vec::new();
+    heard(&mut channel, "one\n", &mut output).await;
+    gateways.m1("worker-1", "stopped");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    channel.data(&b"hello\n"[..]).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    gateways.m1("worker-1", "running");
+    heard(&mut channel, "typed:hello\n", &mut output).await;
+    channel.data(&b"again\n"[..]).await.unwrap();
+    let mut status = heard(&mut channel, "more:again\n", &mut output).await;
+    if status.is_none() {
+        status = heard(&mut channel, "\u{0}never", &mut output).await;
+    }
+    assert_eq!(
+        String::from_utf8_lossy(&output),
+        "one\ntyped:hello\nmore:again\n",
+        "what was typed reached the command once, nothing lost and nothing twice"
+    );
+    assert_eq!(status, Some(3));
+    drop(handle);
+    gateways.stop().await;
+}
+
 /// A command that ends while its machine moves tells how it ended once the
 /// gateway has joined it again.
 #[tokio::test]
@@ -157,6 +198,138 @@ async fn a_sign_in_while_the_machine_moves_waits_for_it_to_land() {
     assert_eq!(output, b"landed\n");
     assert_eq!(status, Some(0));
     assert!(told.disconnected.try_recv().is_err(), "not turned away");
+    drop(handle);
+    gateways.stop().await;
+}
+
+/// What a client gives while its command's machine moves, its end of input
+/// too, is given to the command once the gateway has joined it again.
+#[tokio::test]
+async fn the_end_of_what_is_typed_while_a_machine_moves_reaches_its_command() {
+    let gateways = Gateways::start().await;
+    let (handle, _told) = gateways
+        .sign_in(gateways.open, "anyone", &gateways.known)
+        .await
+        .unwrap();
+    let mut channel = handle.channel_open_session().await.unwrap();
+    channel
+        .exec(true, "echo ready; cat; echo ended")
+        .await
+        .unwrap();
+    let mut output = Vec::new();
+    heard(&mut channel, "ready\n", &mut output).await;
+    gateways.m1("worker-1", "stopped");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    channel.data(&b"typed\n"[..]).await.unwrap();
+    channel.eof().await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    gateways.m1("worker-1", "running");
+    let mut status = heard(&mut channel, "ended\n", &mut output).await;
+    if status.is_none() {
+        status = heard(&mut channel, "\u{0}never", &mut output).await;
+    }
+    assert_eq!(String::from_utf8_lossy(&output), "ready\ntyped\nended\n");
+    assert_eq!(status, Some(0));
+    drop(handle);
+    gateways.stop().await;
+}
+
+/// A command that writes as it reads, a line at a time, is typed again the
+/// 4 MiB it had not read when its machine moved, while the gateway reads on
+/// what it writes: all of it comes back, once.
+#[tokio::test]
+async fn a_command_that_writes_as_it_reads_is_typed_again_four_mebibytes() {
+    const AGAIN: usize = 4 << 20;
+    let gateways = Gateways::start().await;
+    let (handle, _told) = gateways
+        .sign_in(gateways.open, "anyone", &gateways.known)
+        .await
+        .unwrap();
+    let mut channel = handle.channel_open_session().await.unwrap();
+    channel
+        .exec(
+            true,
+            "echo ready; while IFS= read -r line; do printf '%s\\n' \"$line\"; done",
+        )
+        .await
+        .unwrap();
+    let mut output = Vec::new();
+    heard(&mut channel, "ready\n", &mut output).await;
+    gateways.m1("worker-1", "stopped");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let typed: Vec<u8> = (0..AGAIN)
+        .map(|at| match at % 64 {
+            63 => b'\n',
+            at => b'a' + (at % 26) as u8,
+        })
+        .collect();
+    let writer = channel.make_writer();
+    let sending = {
+        let typed = typed.clone();
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let mut writer = writer;
+            writer.write_all(&typed).await.unwrap();
+            writer.flush().await.unwrap();
+        })
+    };
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    gateways.m1("worker-1", "running");
+    let until = tokio::time::Instant::now() + Duration::from_secs(60);
+    while output.len() < "ready\n".len() + AGAIN {
+        match tokio::time::timeout_at(until, channel.wait())
+            .await
+            .expect("all that was typed again comes back within a minute")
+        {
+            Some(ChannelMsg::Data { data }) => output.extend_from_slice(&data),
+            Some(ChannelMsg::ExtendedData { data, .. }) => output.extend_from_slice(&data),
+            Some(_) => {}
+            None => break,
+        }
+    }
+    sending.await.unwrap();
+    assert_eq!(output.len(), "ready\n".len() + AGAIN);
+    assert!(
+        output[..6] == *b"ready\n" && output[6..] == typed[..],
+        "what was typed came back whole and once"
+    );
+    drop(handle);
+    gateways.stop().await;
+}
+
+/// What a join was told is gone counts in what the client had: a second move
+/// after it does not say again that anything is gone.
+#[tokio::test]
+async fn what_a_join_said_is_gone_is_said_once() {
+    let gateways = Gateways::start().await;
+    let (handle, _told) = gateways
+        .sign_in(gateways.open, "anyone", &gateways.known)
+        .await
+        .unwrap();
+    let mut channel = handle.channel_open_session().await.unwrap();
+    channel
+        .exec(
+            true,
+            "echo one; sleep 3; head -c 1200000 /dev/zero | tr '\\0' a; echo; echo mid; sleep 4; echo end",
+        )
+        .await
+        .unwrap();
+    let mut output = Vec::new();
+    heard(&mut channel, "one\n", &mut output).await;
+    gateways.m1("worker-1", "stopped");
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    gateways.m1("worker-1", "running");
+    heard(&mut channel, "mid\n", &mut output).await;
+    gateways.m1("worker-2", "stopped");
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    gateways.m1("worker-2", "running");
+    heard(&mut channel, "end\n", &mut output).await;
+    let said = String::from_utf8_lossy(&output);
+    assert_eq!(
+        said.matches("are gone").count(),
+        1,
+        "only the first join lost anything"
+    );
     drop(handle);
     gateways.stop().await;
 }
