@@ -870,6 +870,9 @@ impl Inner {
             (_, Some(Code::TooManyParts)) => Error::TooManyParts,
             (_, Some(Code::ExpiredToken)) => {
                 self.renew.notify_one();
+                if let Provider::Host(host) = &self.config.credentials {
+                    host.ended();
+                }
                 Error::NoSession("the session has ended".to_owned())
             }
             (StatusCode::NOT_IMPLEMENTED, _) => Error::Unsupported("this request"),
