@@ -221,3 +221,54 @@ async fn an_append_cut_after_the_store_took_it_is_ours() {
         "{again:?}"
     );
 }
+
+/// A host's key a store refuses as ended is asked for again then, within
+/// the pause between two asks, not at its end by this host's clock.
+#[tokio::test]
+async fn a_host_key_a_store_refuses_as_ended_is_asked_for_again_then() {
+    let metadata = Metadata::start(Duration::from_secs(3600))
+        .await
+        .expect("metadata");
+    metadata.rotate(true);
+    let store = Store::new();
+    taking_host_keys(&store);
+    let (at, task) = store.serve().await.expect("served");
+    std::mem::forget(task);
+    let client = client(at, Service::S3, Provider::host(metadata.at()))
+        .await
+        .expect("connected with the host's credentials");
+    let put = async |n: u32| {
+        client
+            .put(
+                &key(&format!("k/{n}")),
+                Bytes::from_static(b"x"),
+                &Condition::Always,
+            )
+            .await
+    };
+    put(0).await.expect("written with the host's first key");
+    let first = store.keys_seen();
+    let [first] = first.as_slice() else {
+        panic!("one key: {first:?}");
+    };
+    store.end_key(first);
+    let ended = Instant::now();
+    assert!(
+        matches!(put(1).await, Err(Error::NoSession(_))),
+        "refused as ended"
+    );
+    let mut n = 2;
+    while put(n).await.is_err() {
+        assert!(
+            ended.elapsed() < Duration::from_secs(15),
+            "still refused after {:?}",
+            ended.elapsed()
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        n += 1;
+    }
+    assert!(
+        store.keys_seen().iter().any(|access| access != first),
+        "a new key"
+    );
+}
