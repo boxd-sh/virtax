@@ -495,7 +495,8 @@ impl Client {
                 request: Some(api::tunnel_request::Request::Chunk(piece)),
             });
         // An answer dropped before its end cuts the tunnel: the machine's end
-        // is reset, never told an end, and nothing more is sent after.
+        // is reset, never told an end (a unix socket, which has no reset, is
+        // closed), and nothing more is sent after.
         let (cuts, mut cut) = tokio::sync::oneshot::channel::<()>();
         let (send, said) = tokio::sync::mpsc::channel(16);
         tokio::spawn(async move {
@@ -606,6 +607,18 @@ fn cut_piece() -> api::TunnelRequest {
     }
 }
 
+/// A tunnel whose answer was given up before its end: the cut is said while
+/// the answer is still held, since what is sent after it is let go never
+/// arrives, and the answer is read on until the machine's end has failed it,
+/// for a while at most.
+async fn given_up(cuts: tokio::sync::oneshot::Sender<()>, mut back: tonic::Streaming<api::Chunk>) {
+    let _ = cuts.send(());
+    let _ = tokio::time::timeout(CUT_HEARD, async {
+        while let Ok(Some(_)) = back.message().await {}
+    })
+    .await;
+}
+
 fn halves(
     mut back: tonic::Streaming<api::Chunk>,
     cuts: tokio::sync::oneshot::Sender<()>,
@@ -615,24 +628,14 @@ fn halves(
         loop {
             let piece = tokio::select! {
                 piece = back.message() => piece,
-                // Given up before its end: the cut is said while the answer
-                // is still held, since what is sent after it is let go never
-                // arrives, and the answer is read on until the machine's end
-                // has failed it, for a while at most.
-                () = send.closed() => {
-                    let _ = cuts.send(());
-                    let _ = tokio::time::timeout(CUT_HEARD, async {
-                        while let Ok(Some(_)) = back.message().await {}
-                    })
-                    .await;
-                    return;
-                }
+                () = send.closed() => return given_up(cuts, back).await,
             };
             match piece {
                 Ok(Some(piece)) if piece.ended => break,
+                // Given up while a piece waited to be taken: a cut as well.
                 Ok(Some(piece)) => {
                     if send.send(Ok(piece.bytes)).await.is_err() {
-                        return;
+                        return given_up(cuts, back).await;
                     }
                 }
                 Ok(None) => return,

@@ -1001,7 +1001,20 @@ impl i::inside_server::Inside for Fake {
         if let Some(i::tunnel_request::Request::Start(start)) = &first.request
             && matches!(&start.to, Some(i::tunnel_start::To::Port(port)) if port.port == HOLDS_OPEN)
         {
-            return Ok(Response::new(holds_open(Arc::clone(&self.state), incoming)));
+            return Ok(Response::new(holds_open(
+                Arc::clone(&self.state),
+                incoming,
+                0,
+            )));
+        }
+        if let Some(i::tunnel_request::Request::Start(start)) = &first.request
+            && matches!(&start.to, Some(i::tunnel_start::To::Port(port)) if port.port == FLOODS)
+        {
+            return Ok(Response::new(holds_open(
+                Arc::clone(&self.state),
+                incoming,
+                64,
+            )));
         }
         while let Some(message) = incoming.message().await? {
             self.state.asked("Inside.Tunnel", &message)?;
@@ -1737,11 +1750,23 @@ pub const ANSWERS_THEN_READS: u32 = 9000;
 /// all it is sent.
 pub const HOLDS_OPEN: u32 = 9001;
 
+/// A tunnel to this port answers with 64 pieces at once, more than a caller
+/// takes in unread, then holds its answer open as [`HOLDS_OPEN`] does.
+pub const FLOODS: u32 = 9002;
+
 fn holds_open(
     state: Arc<State>,
     mut incoming: tonic::Streaming<i::TunnelRequest>,
+    pieces: usize,
 ) -> BoxStream<i::Chunk> {
-    let (keep, receive) = tokio::sync::mpsc::channel(1);
+    let (keep, receive) = tokio::sync::mpsc::channel(pieces.max(1));
+    for _ in 0..pieces {
+        let _ = keep.try_send(Ok(i::Chunk {
+            bytes: b"piece".to_vec(),
+            ended: false,
+            cut: false,
+        }));
+    }
     tokio::spawn(async move {
         let _keep = keep;
         while let Ok(Some(message)) = incoming.message().await {

@@ -372,7 +372,8 @@ fn tunnel_ended() -> api::TunnelRequest {
 }
 
 /// What vx sends when a read of a connection's own side fails: a cut, which
-/// resets the machine's end, never an end.
+/// resets the machine's end, never an end; a unix socket has no reset, and
+/// is closed, which its peer reads as an end.
 fn tunnel_cut() -> api::TunnelRequest {
     api::TunnelRequest {
         request: Some(api::tunnel_request::Request::Chunk(api::Chunk {

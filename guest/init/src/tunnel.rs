@@ -580,7 +580,8 @@ where
             match requests.message().await {
                 Ok(Some(request)) => match sent(request) {
                     // The caller's side was cut short: the service is reset,
-                    // never told an end.
+                    // never told an end (a unix socket is closed: it has no
+                    // reset).
                     Some(chunk) if chunk.cut => {
                         return Sent::Cut(Status::cancelled("what the caller sends was cut short"));
                     }

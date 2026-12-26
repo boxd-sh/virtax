@@ -911,3 +911,52 @@ async fn a_tunnel_given_up_before_its_end_says_a_cut() {
     );
     drop(send);
 }
+
+/// A tunnel whose answer is dropped while pieces wait unread to be taken is
+/// cut as well: the machine's end is told a cut, never an end.
+#[tokio::test]
+async fn a_tunnel_given_up_with_pieces_unread_says_a_cut() {
+    let (fake, client) = Fake::start().await;
+    let machine = client.machine("mch_1");
+    let (send, sent) = tokio::sync::mpsc::channel(4);
+    let back = machine
+        .tunnel(
+            TunnelTo::Port {
+                port: 9002,
+                address: None,
+            },
+            tokio_stream::wrappers::ReceiverStream::new(sent),
+        )
+        .await
+        .unwrap();
+    send.send(b"some".to_vec()).await.unwrap();
+    use api::tunnel_request::Request as Tunnel;
+    let pieces = |fake: &Fake| -> Vec<api::Chunk> {
+        fake.asked::<api::TunnelRequest>("Inside.Tunnel")
+            .into_iter()
+            .filter_map(|message| match message.request {
+                Some(Tunnel::Chunk(piece)) => Some(piece),
+                _ => None,
+            })
+            .collect()
+    };
+    fake.seen(|fake| !pieces(fake).is_empty()).await;
+    // The answer's 64 pieces are more than are taken in unread: the SDK's
+    // task waits to hand over the next when the answer is dropped.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    drop(back);
+    let started = std::time::Instant::now();
+    while !pieces(&fake).iter().any(|piece| piece.cut) {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "a cut is said: {:?}",
+            pieces(&fake)
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        !pieces(&fake).iter().any(|piece| piece.ended),
+        "no end is said"
+    );
+    drop(send);
+}
