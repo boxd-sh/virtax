@@ -185,9 +185,22 @@ impl Netlink {
             && vxlan.contains(&&InfoVxlan::Learning(false)))
     }
 
-    pub(crate) fn make(&mut self, name: &str, kind: Kind) -> Result<bool, Error> {
+    /// Makes device `name` of `kind`, with `hardware` for its hardware
+    /// address from the moment it exists: given later, udev's
+    /// MACAddressPolicy=persistent may write its own over it in between.
+    /// Whether it was made: one of that name already there is left as it is.
+    pub(crate) fn make(
+        &mut self,
+        name: &str,
+        kind: Kind,
+        hardware: Option<virtax_network_maps::Hardware>,
+    ) -> Result<bool, Error> {
         let mut link = LinkMessage::default();
         link.attributes.push(LinkAttribute::IfName(name.to_owned()));
+        if let Some(hardware) = hardware {
+            link.attributes
+                .push(LinkAttribute::Address(hardware.to_vec()));
+        }
         let info = match kind {
             Kind::Tunnel { port } => vec![
                 LinkInfo::Kind(InfoKind::Geneve),
@@ -313,6 +326,18 @@ impl Netlink {
                 _ => None,
             })
             .ok_or_else(|| Error::NoDevice(index.to_string()))
+    }
+
+    /// The hardware address device `index` has now, if it has one.
+    pub(crate) fn hardware(&mut self, index: u32) -> Result<Option<Vec<u8>>, Error> {
+        Ok(self
+            .link(index)?
+            .attributes
+            .into_iter()
+            .find_map(|attribute| match attribute {
+                LinkAttribute::Address(hardware) => Some(hardware),
+                _ => None,
+            }))
     }
 
     pub(crate) fn set(&mut self, index: u32, change: Change) -> Result<(), Error> {
