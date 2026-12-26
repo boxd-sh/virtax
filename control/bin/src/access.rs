@@ -120,6 +120,11 @@ async fn unproven_turn() -> tokio::sync::SemaphorePermit<'static> {
         .expect("the turns of calls with no proof are never closed")
 }
 
+/// The sign-ins' begins that ask the provider at once on this node, as
+/// [`UNPROVEN_AT_ONCE`]: one more is refused as too many waiting, and
+/// none waits for a turn, so a provider that is slow holds no more.
+static DISCOVERING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(UNPROVEN_AT_ONCE);
+
 /// The refusal of a sign-in or a pairing beyond [`WAITING_AT_MOST`].
 fn too_many_waiting_now() -> Status {
     failure::failure(
@@ -321,13 +326,21 @@ impl Service for Api {
             .sign_in
             .clone()
             .ok_or_else(no_provider)?;
-        too_many_waiting::<virtax_cluster::state::Attempts>(
-            &self.state(),
-            |attempt| attempt.until.as_ref(),
-            SystemTime::now(),
-        )?;
+        let waiting = |state: &virtax_cluster::state::State| {
+            too_many_waiting::<virtax_cluster::state::Attempts>(
+                state,
+                |attempt| attempt.until.as_ref(),
+                SystemTime::now(),
+            )
+        };
+        waiting(&self.state())?;
+        let asking = DISCOVERING
+            .try_acquire()
+            .map_err(|_| too_many_waiting_now())?;
         let (attempt, at, nonce) = self.signing.begin(&provider).await?;
+        drop(asking);
         let _turn = unproven_turn().await;
+        waiting(&self.state())?;
         let _: SignInAttempt = self
             .propose(Change::BeginSignIn(BeginSignIn {
                 attempt: Some(SignInAttempt {
