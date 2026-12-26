@@ -161,3 +161,72 @@ fn a_page_given_back_after_it_was_read_is_told_written_again_and_reads_as_what_t
     removed(&control, vec![(region, mapping)]);
     base.forgotten(&control);
 }
+
+/// A release whose first page and count overflow is refused, and one of a
+/// range far wider than the memory gives back what the memory's regions
+/// hold there, at once: it walks the regions, not the range.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_release_is_walked_within_the_memorys_regions_and_one_that_overflows_is_refused() {
+    let run = std::process::id();
+    let control = crate::common::open().unwrap();
+    let (region, mapping) = mapped(&control, 256, &[], &format!("release-wide-{run}"));
+    for page in 0..200 {
+        mapping.write(page, 0x11);
+    }
+    let refused = mapping.memory.release(u64::MAX - 1, 10);
+    assert_eq!(
+        refused.as_ref().map_err(std::io::Error::raw_os_error),
+        Err(Some(libc::EINVAL)),
+        "a release whose sum overflows is refused: {refused:?}"
+    );
+    let began = std::time::Instant::now();
+    assert_eq!(
+        release(&mapping, 256, 1 << 32),
+        0,
+        "nothing past the memory's regions is given back"
+    );
+    let beyond = began.elapsed();
+    assert!(
+        beyond < std::time::Duration::from_millis(100),
+        "a release of 2^32 pages past the memory's regions ends at once: {beyond:?}"
+    );
+    let began = std::time::Instant::now();
+    assert_eq!(
+        release(&mapping, 100, u64::MAX - 100),
+        100,
+        "a release to the end of every page gives back what the region holds from its first page on"
+    );
+    let wide = began.elapsed();
+    assert!(wide < std::time::Duration::from_millis(100), "{wide:?}");
+    assert_eq!(
+        pages(&control.holds(&region.chain.own).unwrap().unwrap()),
+        vec![(0, 100)]
+    );
+    println!(
+        "virtax-try: a release past the memory's regions ended in {beyond:?}, one to the end of every page in {wide:?}; one that overflows is refused"
+    );
+    removed(&control, vec![(region, mapping)]);
+}
+
+/// What a release of a whole large memory costs, as an unplug of all of a
+/// machine's memory asks: its pages written, then given back in one call.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_release_of_a_whole_gib_written_is_timed() {
+    const PAGES: u64 = (1 << 30) / PAGE;
+    let run = std::process::id();
+    let control = crate::common::open().unwrap();
+    let (region, mapping) = mapped(&control, PAGES, &[], &format!("release-gib-{run}"));
+    for page in 0..PAGES {
+        mapping.write(page, 0x11);
+    }
+    let began = std::time::Instant::now();
+    assert_eq!(release(&mapping, 0, PAGES), PAGES);
+    let took = began.elapsed();
+    println!(
+        "virtax-try: a release of 1 GiB written, mapped, took {took:?}: {:.0} ns a page",
+        took.as_nanos() as f64 / PAGES as f64
+    );
+    removed(&control, vec![(region, mapping)]);
+}

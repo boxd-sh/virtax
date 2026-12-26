@@ -31,6 +31,8 @@ static long virtax_memory_release_pages(struct file *file, unsigned long argumen
 		return -EFAULT;
 	if (!virtax_taken_memory(file))
 		return -EINVAL;
+	if (release.first + release.count < release.first)
+		return -EINVAL;
 	release.released = virtax_release(virtax_taken_memory(file), release.first, release.count);
 	return copy_to_user((void __user *)argument, &release, sizeof(release)) ? -EFAULT : 0;
 }
