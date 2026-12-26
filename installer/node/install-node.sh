@@ -299,6 +299,9 @@ holds_nothing() {
 }
 
 scratch=$(mktemp -d)
+# The directory under /var/lib/virtax the worker's program reads its configurations from, while it does: a run
+# stopped in the middle leaves none behind.
+reading=""
 
 # A swap of the host module under way: armed from the stop of the worker's programs until they are installed again.
 swap_armed=0
@@ -394,6 +397,7 @@ swap_put_back() {
 on_exit() {
     swap_put_back
     rm -rf "$scratch"
+    [ -z "$reading" ] || rm -rf "$reading"
 }
 trap on_exit EXIT
 
@@ -720,6 +724,7 @@ programs_read_their_configurations() {
     local program help said etc=${virtax_etc:-/etc/virtax} place left
     # Run from a directory of the run's own under /var/lib/virtax, not from /tmp, which a hardened host mounts noexec.
     place=$(mktemp -d -p "${virtax_lib:-/var/lib/virtax}" .reading.XXXXXX)
+    reading=$place
     program="$place/virtax-worker"
     cp "$1" "$program"
     chmod 0755 "$program"
