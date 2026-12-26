@@ -752,6 +752,7 @@ fn maker(
     };
     let config = virtax_storage::Config::load(pools)?;
     let scratch = scratch.unwrap_or_else(|| own.keep.join("worker").join("scratch"));
+    maker::scratch_emptied(&scratch)?;
     Ok(Some(Arc::new(maker::Images {
         node: node.clone(),
         pools: virtax_images::open_pools(&config.pools)?,

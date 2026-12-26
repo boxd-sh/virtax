@@ -225,10 +225,43 @@ pub struct Images {
     pub room: Arc<dyn virtax_storage::vhost::Room>,
 }
 
+/// Takes away what makes left in `scratch`, each in a directory of its own
+/// (`virtax-layer-*`): a make that ended with its process, by a kill, a power
+/// loss or a stop, leaves its bytes there, which nothing else removes, and a
+/// make waits for that room. Run once before the maker is made, while no make
+/// runs and only this process uses `scratch`; what else is there is left.
+pub fn scratch_emptied(scratch: &std::path::Path) -> std::io::Result<()> {
+    let entries = match std::fs::read_dir(scratch) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if !entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(virtax_images::SCRATCH_PREFIX)
+        {
+            continue;
+        }
+        let path = entry.path();
+        match entry.file_type()?.is_dir() {
+            true => std::fs::remove_dir_all(&path)?,
+            false => std::fs::remove_file(&path)?,
+        }
+        tracing::info!(path = %path.display(), "what a make left in scratch was taken away");
+    }
+    Ok(())
+}
+
 /// A scratch file system with room for anything: for tests, whose scratch is
 /// on a file system smaller than what a worker keeps for itself.
 #[cfg(test)]
 pub struct Plenty;
+
+#[cfg(test)]
+mod scratch_tests;
 
 #[cfg(test)]
 impl virtax_storage::vhost::Room for Plenty {

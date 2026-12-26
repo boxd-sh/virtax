@@ -164,6 +164,9 @@ pub enum MakeError {
     Unsettled(Box<MakeError>),
 }
 
+/// What the name of each make's directory in scratch begins with.
+pub const SCRATCH_PREFIX: &str = "virtax-layer-";
+
 const SECTOR: u64 = 512;
 const FILE_BLOCK: u32 = 4096;
 
@@ -179,7 +182,7 @@ pub fn make(
 ) -> Result<Made, MakeError> {
     let started = std::time::Instant::now();
     let scratch = tempfile::Builder::new()
-        .prefix("virtax-layer-")
+        .prefix(SCRATCH_PREFIX)
         .tempdir_in(making.scratch)
         .map_err(MakeError::Scratch)?;
     let path = scratch.path().join("disk");
@@ -346,8 +349,10 @@ pub struct Short {
 const LOOK_EVERY: u64 = 64 << 20;
 
 /// A scratch file that stops growing before its file system would have less
-/// free than the worker keeps for itself: what an image or a URL holds is
-/// not bounded by its disk's size, which follows from it.
+/// free than the worker keeps for itself, keeping room for it twice: once
+/// here and once in the engine's local log as the make imports it. What an
+/// image or a URL holds is not bounded by its disk's size, which follows
+/// from it.
 struct Kept<'a> {
     file: File,
     room: &'a dyn Room,
@@ -374,7 +379,11 @@ impl Sink for Kept<'_> {
         if end > self.may_reach {
             let free = self.room.free()?;
             let keep = virtax_storage::vhost::reserve(free.total);
-            let grows = end.saturating_sub(self.reached);
+            // What is written here is written once more, all of it, as the
+            // engine imports it to its local log on the same file system:
+            // the room needed is what the file grows by now and the whole of
+            // it again, since what it holds already is out of `free`.
+            let grows = end.saturating_sub(self.reached).saturating_add(end);
             let spare = free.free.saturating_sub(keep);
             if spare < grows {
                 return Err(io::Error::new(
@@ -385,7 +394,7 @@ impl Sink for Kept<'_> {
                     },
                 ));
             }
-            self.may_reach = end + (spare - grows).min(LOOK_EVERY);
+            self.may_reach = end + ((spare - grows) / 2).min(LOOK_EVERY);
         }
         self.file.write_all_at(bytes, offset)?;
         self.reached = self.reached.max(end);

@@ -1029,6 +1029,85 @@ mod made {
         }
     }
 
+    /// A scratch file system of 100 GiB that has free what the worker keeps
+    /// (20 GiB) and `over` more, less what is in `scratch` now.
+    struct Measured {
+        scratch: std::path::PathBuf,
+        over: u64,
+    }
+
+    fn used(path: &Path) -> u64 {
+        std::fs::read_dir(path).map_or(0, |entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|entry| match entry.file_type() {
+                    Ok(kind) if kind.is_dir() => used(&entry.path()),
+                    _ => entry.metadata().map_or(0, |metadata| metadata.len()),
+                })
+                .sum()
+        })
+    }
+
+    impl virtax_storage::vhost::Room for Measured {
+        fn free(&self) -> io::Result<virtax_storage::vhost::Free> {
+            Ok(virtax_storage::vhost::Free {
+                free: (20 * GIB + self.over).saturating_sub(used(&self.scratch)),
+                total: 100 * GIB,
+            })
+        }
+    }
+
+    /// A make keeps room for what it writes twice, once in scratch and once in
+    /// the engine's log as it imports it: what fits once and not twice waits,
+    /// and what fits twice is made.
+    #[test]
+    fn a_make_whose_bytes_fit_once_and_not_twice_over_what_is_kept_waits() {
+        let body = vec![7u8; 8 * MIB as usize];
+        for (over, waits) in [(12 * MIB, true), (40 * MIB, false)] {
+            let directory = tempfile::tempdir().expect("a temporary directory");
+            let scratch = directory.path().join("scratch");
+            std::fs::create_dir(&scratch).expect("a scratch directory");
+            let pools = file_pool(directory.path());
+            let room = Measured {
+                scratch: scratch.clone(),
+                over,
+            };
+            let source = Source::Url {
+                url: serve("200 OK", body.clone()),
+            };
+            let making = Making {
+                node: NodeName::from(NODE),
+                pools: &pools,
+                scratch: &scratch,
+                public: &here(),
+                room: &room,
+            };
+            match waits {
+                true => {
+                    let cluster = Arc::new(RemovedWhileWaiting::default());
+                    let ended = make(&source, &LayerName::from("base"), &making, cluster.clone());
+                    assert!(
+                        matches!(ended, Err(MakeError::NotWanted { settled: true })),
+                        "{ended:?}"
+                    );
+                    let waits = cluster.waits.lock().expect("not poisoned").clone();
+                    assert!(
+                        matches!(&waits[..], [Some(why), None] if why.starts_with(
+                            "its disk waits for room on the worker worker-1's own disk, which has 20.0 GiB free, under the 20 GiB it keeps for itself; asked "
+                        )),
+                        "{waits:?}"
+                    );
+                }
+                false => {
+                    let cluster = Arc::new(Cluster::default());
+                    let made = make(&source, &LayerName::from("base"), &making, cluster.clone())
+                        .expect("made, with room for it twice");
+                    assert_eq!(made.size, 8 * MIB);
+                }
+            }
+        }
+    }
+
     const SHORT_SAID: &str = "its disk waits for room on the worker worker-1's own disk, which has 1 GiB free, under the 20 GiB it keeps for itself; asked ";
 
     fn file_pool(directory: &Path) -> Pools {

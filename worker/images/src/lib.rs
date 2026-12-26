@@ -12,8 +12,8 @@ use std::os::unix::fs::FileExt;
 use serde::Deserialize;
 
 pub use disk::{
-    ClusterHooks, Granted, Made, MakeError, Making, NotGranted, Pools, PoolsError, Source, make,
-    open_pools,
+    ClusterHooks, Granted, Made, MakeError, Making, NotGranted, Pools, PoolsError, SCRATCH_PREFIX,
+    Source, make, open_pools,
 };
 pub use e2fsprogs::{FinishError, Tool, finish};
 pub use files::{UnpackError, Unpacked, unpack, unpack_for, unpack_tar};
