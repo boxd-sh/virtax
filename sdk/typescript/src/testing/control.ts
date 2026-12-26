@@ -1594,8 +1594,10 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
           call.on("finish", () => {
             if (kept.get(named)?.call === call) kept.delete(named);
           });
-          // As init: first how much of what was typed the command has read.
-          call.write({ joined: { read: had.read.bytes } });
+          // As init: first how much of what was typed the command has read; not for a command whose name begins
+          // "older", as an init before joins said it; and that 5 bytes are gone for one whose name begins "lossy".
+          if (!String(start["exec"]).startsWith("older")) call.write({ joined: { read: had.read.bytes } });
+          if (String(start["exec"]).startsWith("lossy")) call.write({ missed: 5 });
           shell(call, had.command, true, had.read);
           call.on("finish", () => resolve());
           call.on("cancelled", () => resolve());

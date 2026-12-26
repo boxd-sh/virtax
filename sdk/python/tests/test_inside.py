@@ -242,3 +242,85 @@ def test_only_a_kept_named_command_is_joined_again_by_itself(control: str) -> No
         else:
             raise AssertionError("joined again")
         plain.close()
+
+
+async def _async_machine(client: virtax.AsyncClient) -> str:
+    disk = await client.disk.create(virtax.GiB, wait=True)
+    wire: AsyncWire = client._wire
+    create = AsyncMethod(CREATE.service, CREATE.name, CREATE.request, CREATE.answer)
+    return (await wire.unary(create, _request(disk.id))).id
+
+
+def test_a_command_joined_again_through_an_init_that_never_says_joined_goes_on(control: str) -> None:
+    """An init before joins said Joined says nothing at a join: join_again waits for it 5 s at most, and what is sent
+    to a command that writes nothing until it reads reaches it."""
+
+    async def run() -> None:
+        async with virtax.AsyncClient(control) as client:
+            machine = await _async_machine(client)
+            first = await client.inside.exec(
+                machine, ["sh"], as_="older-quiet", keep=True, terminal=virtax.Terminal(columns=80, rows=24)
+            )
+            joined = await asyncio.wait_for(first.join_again(), 15)
+            assert [one async for one in first] == [virtax.Taken()]
+            await asyncio.wait_for(joined.send(virtax.Chunk(bytes=b"echo here\n")), 15)
+            assert await asyncio.wait_for(joined.__anext__(), 15) == virtax.Output(bytes=b"here\n")
+
+    asyncio.run(run())
+
+
+def test_what_a_join_is_told_is_gone_counts_in_what_was_had(control: str) -> None:
+    with virtax.Client(control) as client:
+        machine = running(client)
+        first = client.inside.exec(
+            machine, ["sh"], as_="lossy-had", keep=True, terminal=virtax.Terminal(columns=80, rows=24)
+        )
+        joined = first.join_again()
+        assert ran(first) == [virtax.Taken()]
+        assert next(joined) == virtax.Missed(gone=5)
+        assert joined.had == 5, "the next join goes on after what is gone, and is not given it again"
+        joined.close()
+
+
+def test_an_asyncio_send_waits_on_flow_control_and_a_blocking_one_does_not() -> None:
+    """What makes join_again type again on its own in the asyncio client: a send there waits while the other end
+    reads nothing; the blocking client's send puts what it sends in a queue and never waits."""
+    import grpc
+    import grpc.aio
+
+    from virtax._io import aio, blocking
+
+    async def run() -> None:
+        stalled = asyncio.Event()
+
+        async def never_reads(requests: object, context: object) -> None:
+            await stalled.wait()
+
+        server = grpc.aio.server()
+        handler: grpc.RpcMethodHandler[bytes, bytes] = grpc.stream_stream_rpc_method_handler(never_reads)
+        server.add_generic_rpc_handlers((grpc.method_handlers_generic_handler("t.T", {"S": handler}),))
+        port = server.add_insecure_port("127.0.0.1:0")
+        await server.start()
+        try:
+            async with grpc.aio.insecure_channel(f"127.0.0.1:{port}") as channel:
+                method = channel.stream_stream("/t.T/S", request_serializer=bytes, response_deserializer=bytes)
+                duplex = aio.Duplex(method())
+
+                async def flood() -> None:
+                    for _ in range(256):
+                        await duplex.send(b"x" * virtax.MiB)
+
+                with pytest.raises(asyncio.TimeoutError):
+                    await asyncio.wait_for(flood(), 5)
+                duplex.cancel()
+        finally:
+            stalled.set()
+            await server.stop(None)
+
+    asyncio.run(run())
+
+    sent: list[object] = []
+    queued: blocking.Duplex[bytes, bytes] = blocking.Duplex(lambda requests: sent.append(requests))
+    for _ in range(256):
+        queued.send(b"x" * virtax.MiB)
+    queued.end()

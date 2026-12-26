@@ -338,6 +338,24 @@ class Pending(Generic[Item]):
             self._reading = None
 
 
+T = TypeVar("T")
+
+
+def spawn(work: Coroutine[Any, Any, T]) -> asyncio.Task[T]:
+    """WORK on its own, while the caller goes on."""
+    return asyncio.ensure_future(work)
+
+
+async def finished(task: asyncio.Task[T]) -> T:
+    """What TASK did, once it has done it; what failed it fails here."""
+    return await task
+
+
+def stop(task: asyncio.Task[T]) -> None:
+    """TASK called off, if it has not done its work."""
+    task.cancel()
+
+
 def _running() -> asyncio.AbstractEventLoop | None:
     try:
         return asyncio.get_running_loop()
