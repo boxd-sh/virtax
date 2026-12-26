@@ -897,17 +897,26 @@ impl Inner {
                 {
                     return Err(Status::data_loss("a range's bytes and its crc32c differ"));
                 }
-                let at = range
-                    .read_range
-                    .map_or(from, |read| u64::try_from(read.read_offset).unwrap_or(from));
-                let within = usize::try_from(at.saturating_sub(from)).unwrap_or(usize::MAX);
-                let end = within.saturating_add(data.content.len());
-                let Some(place) = into.get_mut(within..end) else {
+                // Each range goes on from where the one before ended, the
+                // first from where the read asked: bytes said to begin
+                // anywhere else, or a range left out between two, would
+                // land at another place than theirs.
+                let next = from.saturating_add(got as u64);
+                if let Some(read) = range.read_range
+                    && u64::try_from(read.read_offset).ok() != Some(next)
+                {
+                    return Err(Status::data_loss(format!(
+                        "a range at {} where the read was at {next}",
+                        read.read_offset
+                    )));
+                }
+                let end = got.saturating_add(data.content.len());
+                let Some(place) = into.get_mut(got..end) else {
                     return Err(Status::data_loss("a range's bytes past what was asked"));
                 };
                 place.copy_from_slice(&data.content);
                 Counted::add(&self.counted.received, data.content.len() as u64);
-                got = got.max(end);
+                got = end;
                 ended |= range.range_end;
             }
         }

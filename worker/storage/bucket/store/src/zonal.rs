@@ -128,6 +128,9 @@ pub struct Switches {
     /// (in order, each from when it was made). Read as each answer is made,
     /// so it may be set while a test runs.
     pub latency: Option<Duration>,
+    /// The next read streams, so many, answer their first ranges or their
+    /// description as [`Misread`] says: as no trial has seen the store do.
+    pub misreads: Option<(u32, Misread)>,
 }
 
 impl Default for Switches {
@@ -153,8 +156,86 @@ impl Default for Switches {
             slow_reads: None,
             read_ends_after: None,
             latency: None,
+            misreads: None,
         }
     }
+}
+
+/// How a read stream's first answer is wrong.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Misread {
+    /// Each range's bytes begin this much before the offset asked, and say
+    /// so (a negative offset where it would begin before the object).
+    Before(u64),
+    /// Each range's bytes come as two ranges, a middle third left out.
+    Hole,
+    /// The description says the object holds this many bytes more than it
+    /// does, its bytes as they are.
+    Overstated(u64),
+}
+
+/// `ranges` answered as `misread` says, the stand-in's `data` behind them.
+fn misanswered(
+    misread: Misread,
+    data: &[u8],
+    ranges: Vec<storage::ObjectRangeData>,
+) -> Vec<storage::ObjectRangeData> {
+    let range_of =
+        |offset: i64, content: Vec<u8>, range_end: bool, read_id: i64| storage::ObjectRangeData {
+            read_range: Some(storage::ReadRange {
+                read_offset: offset,
+                read_length: content.len() as i64,
+                read_id,
+            }),
+            checksummed_data: Some(storage::ChecksummedData {
+                crc32c: Some(crc32c::crc32c(&content)),
+                content,
+            }),
+            range_end,
+        };
+    ranges
+        .into_iter()
+        .flat_map(|range| {
+            let asked = range.read_range.unwrap_or_default();
+            let content = range.checksummed_data.unwrap_or_default().content;
+            match misread {
+                Misread::Before(by) => {
+                    let offset = asked.read_offset - by as i64;
+                    let start = offset.max(0) as usize;
+                    let end = (start + content.len()).min(data.len());
+                    vec![range_of(
+                        offset,
+                        data[start..end].to_vec(),
+                        range.range_end,
+                        asked.read_id,
+                    )]
+                }
+                Misread::Hole => {
+                    let (third, len) = (content.len() / 3, content.len());
+                    vec![
+                        range_of(
+                            asked.read_offset,
+                            content[..third].to_vec(),
+                            false,
+                            asked.read_id,
+                        ),
+                        range_of(
+                            asked.read_offset + (2 * third) as i64,
+                            content[2 * third..len].to_vec(),
+                            range.range_end,
+                            asked.read_id,
+                        ),
+                    ]
+                }
+                Misread::Overstated(_) => vec![range_of(
+                    asked.read_offset,
+                    content,
+                    range.range_end,
+                    asked.read_id,
+                )],
+            }
+        })
+        .collect()
 }
 
 /// A write stream cut after `after` messages: the last one's flush lands
@@ -1291,12 +1372,19 @@ impl Storage for Zonal {
             }
             kept
         };
-        let ranges = self.ranges(&key, kept.generation, &first.read_ranges)?;
+        let mut ranges = self.ranges(&key, kept.generation, &first.read_ranges)?;
         let mut described = resource(&key, &kept);
         let late = {
             let mut state = locked(&self.state);
             if state.switches.bare_descriptions {
                 described.checksums = None;
+            }
+            if let Some((left, misread)) = state.switches.misreads.filter(|(left, _)| *left > 0) {
+                state.switches.misreads = Some((left - 1, misread));
+                match misread {
+                    Misread::Overstated(by) => described.size += by as i64,
+                    _ => ranges = misanswered(misread, &kept.data, ranges),
+                }
             }
             match state.switches.slow_reads {
                 Some((left, by)) if left > 0 => {
