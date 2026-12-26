@@ -324,6 +324,10 @@ const UNANSWERED_UNIT: &str = include_str!("../node/systemd/virtax-unanswered.se
 const WORKER_PROGRAM: &str = include_str!("../../worker/bin/src/main.rs");
 const INGRESS_PROGRAM: &str = include_str!("../../ingress/bin/src/lib.rs");
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn the_host_loads_what_the_worker_and_the_ingress_node_kept_for_its_boot_before_its_network_is_up()
 {
@@ -410,6 +414,10 @@ fn the_host_loads_what_the_worker_and_the_ingress_node_kept_for_its_boot_before_
     );
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_worker_s_host_and_an_ingress_node_s_are_given_the_unit_by_their_release_and_have_it_enabled() {
     let script = include_str!("../node/install-node.sh");
