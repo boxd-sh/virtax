@@ -274,12 +274,16 @@ impl Processors {
         }
     }
 
+    /// Holds the machine's processors still: returns once each processor
+    /// whose thread still runs has parked. A processor whose thread ended (the
+    /// machine powered off, reset, or KVM failed it) never parks, and is not
+    /// waited on.
     pub fn pause(&self) {
         self.gate.set(Wanted::Pause);
         self.kick();
         while !self
             .gate
-            .all_parked(self.running.len(), Duration::from_millis(20))
+            .all_parked(self.still_running(), Duration::from_millis(20))
         {
             if self.gate.wanted() != Wanted::Pause {
                 return;
@@ -290,6 +294,14 @@ impl Processors {
 
     pub fn resume(&self) {
         self.gate.set(Wanted::Run);
+    }
+
+    /// How many of the processors' threads have not ended.
+    fn still_running(&self) -> usize {
+        self.running
+            .iter()
+            .filter(|processor| !processor.thread.is_finished())
+            .count()
     }
 }
 
@@ -397,3 +409,7 @@ fn run(id: usize, cell: Vcpu, gate: &Gate, buses: &Buses, endings: &UnboundedSen
         let _ = endings.send(ending);
     }
 }
+
+#[cfg(test)]
+#[path = "vcpu_pause_tests.rs"]
+mod pause_tests;

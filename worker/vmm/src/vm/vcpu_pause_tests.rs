@@ -1,0 +1,83 @@
+//! A pause waits for each processor whose thread still runs, and for no
+//! other: one whose thread ended never parks.
+
+use super::*;
+
+/// A thread that takes processor `id` through the gate as a processor's
+/// does, parking while it is held.
+fn parking(gate: &Arc<Gate>, id: usize) -> JoinHandle<()> {
+    let gate = gate.clone();
+    std::thread::spawn(move || {
+        loop {
+            match gate.wanted_by(id) {
+                Wanted::Pause => {
+                    if gate.park(id) == Wanted::Stop {
+                        return;
+                    }
+                }
+                Wanted::Stop => return,
+                Wanted::Run => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+    })
+}
+
+fn processors(gate: &Arc<Gate>, threads: Vec<JoinHandle<()>>) -> Arc<Processors> {
+    install();
+    Arc::new(Processors {
+        gate: gate.clone(),
+        running: threads
+            .into_iter()
+            .map(|thread| Processor { thread })
+            .collect(),
+        vcpus: Vec::new(),
+        share: Arc::new(std::sync::atomic::AtomicU64::new(1.0f64.to_bits())),
+        throttler: Mutex::new(None),
+    })
+}
+
+/// Whether `processors` pause within `within`.
+fn paused_within(processors: &Arc<Processors>, within: Duration) -> bool {
+    let (done, paused) = std::sync::mpsc::channel();
+    let pausing = processors.clone();
+    std::thread::spawn(move || {
+        pausing.pause();
+        let _ = done.send(());
+    });
+    paused.recv_timeout(within).is_ok()
+}
+
+#[test]
+fn a_pause_waits_only_for_the_processors_whose_threads_still_run() {
+    let gate = Arc::new(Gate::new(Wanted::Run, vec![true, true, true]));
+    let ended = std::thread::spawn(|| {});
+    while !ended.is_finished() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let processors = processors(&gate, vec![parking(&gate, 0), ended, parking(&gate, 2)]);
+    assert!(
+        paused_within(&processors, Duration::from_secs(5)),
+        "the two processors still running parked"
+    );
+    processors.resume();
+}
+
+#[test]
+fn a_pause_still_waits_for_a_processor_that_runs_and_has_not_parked() {
+    let gate = Arc::new(Gate::new(Wanted::Run, vec![true, true]));
+    let (go, held) = std::sync::mpsc::channel::<()>();
+    let busy = std::thread::spawn(move || {
+        let _ = held.recv();
+    });
+    let processors = processors(&gate, vec![parking(&gate, 0), busy]);
+    assert!(
+        !paused_within(&processors, Duration::from_millis(300)),
+        "a running processor that has not parked is waited on"
+    );
+    drop(go);
+    assert!(
+        paused_within(&processors, Duration::from_secs(5)),
+        "and not once its thread ended"
+    );
+    processors.resume();
+}
