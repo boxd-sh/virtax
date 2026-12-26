@@ -303,6 +303,30 @@ async fn unanswered(raft: &Raft, since: tokio::time::Instant, counted: Counted) 
     }
 }
 
+/// How long after a majority of the control nodes last answered this
+/// leader it answers a report from its own state, as one that changes
+/// nothing: half as long as the others wait before they choose another
+/// leader, so that none can have been chosen yet.
+const LEASED_FOR: std::time::Duration =
+    std::time::Duration::from_millis(crate::raft::ELECTION_TIMEOUT_MAX / 2);
+
+/// Whether the leader `metrics` are of has been answered by a majority of
+/// the control nodes within [`LEASED_FOR`], or is the only one: what its
+/// state says of a report that changes nothing is what the cluster's says.
+/// A leader cut off from the others proposes the report instead, which
+/// openraft refuses once its lease is over.
+fn leased(metrics: &openraft::RaftMetrics<crate::raft::Types>) -> bool {
+    use openraft::Instant as _;
+    metrics.membership_config.membership().voter_ids().count() < 2
+        || metrics
+            .last_quorum_acked
+            .as_ref()
+            .is_some_and(|answered| answered.elapsed() < LEASED_FOR)
+}
+
+#[cfg(test)]
+mod leased_tests;
+
 impl Proposer {
     pub(crate) fn new(
         from: NodeName,
@@ -1228,9 +1252,13 @@ impl nodes_server::Nodes for Nodes {
         if !raft.is_leader() {
             return Err(NotProposed::NoLeader.status());
         }
-        let idle = {
-            let metrics = raft.metrics().borrow_watched().clone();
-            metrics.last_log_index == metrics.last_applied.map(|applied| applied.index)
+        let (idle, leased) = {
+            let metrics = raft.metrics();
+            let metrics = metrics.borrow_watched();
+            (
+                metrics.last_log_index == metrics.last_applied.map(|applied| applied.index),
+                leased(&metrics),
+            )
         };
         let (agreed, state) = self.repository.agreed();
         keys_fit(&state, &change).map_err(|refused| {
@@ -1283,7 +1311,7 @@ impl nodes_server::Nodes for Nodes {
             }));
         };
         let kind = report_kind(&change);
-        let unchanged = (idle && kind.is_some())
+        let unchanged = (idle && leased && kind.is_some())
             .then(|| changes_nothing(&state, &change))
             .flatten();
         let (at, outcome) = match unchanged {
