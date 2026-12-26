@@ -172,6 +172,11 @@ pub struct Layer {
     borrowed: std::sync::atomic::AtomicU64,
     /// Of those, lent to a checkpoint for its place.
     borrowed_for_checkpoints: std::sync::atomic::AtomicU64,
+    /// Segments of the log whose cleaning failed, each passed over by the
+    /// cleaner until its time comes again, with the failure it said.
+    cleaning_set_aside: Mutex<BTreeMap<u32, SetAside>>,
+    /// How many times a failure of cleaning was said.
+    cleaning_said: std::sync::atomic::AtomicU64,
     escapes: std::sync::atomic::AtomicU64,
     /// When each write that waits now began to (ms since the epoch), and how
     /// many began then: the oldest is the age a caller is told (see
@@ -627,6 +632,11 @@ pub struct LogStats {
     pub borrowed: u64,
     /// Of those, lent to a checkpoint for its place.
     pub borrowed_for_checkpoints: u64,
+    /// Segments of the log whose cleaning failed and that are passed over
+    /// for now.
+    pub cleaning_set_aside: u64,
+    /// How many times a failure of cleaning was said.
+    pub cleaning_said: u64,
     /// Segments of the log the layer holds below what is pushed that its map
     /// no longer reaches: room a checkpoint gives back.
     pub unreached: u64,
@@ -791,6 +801,8 @@ impl Layer {
             owed: std::sync::atomic::AtomicU64::new(0),
             borrowed: std::sync::atomic::AtomicU64::new(0),
             borrowed_for_checkpoints: std::sync::atomic::AtomicU64::new(0),
+            cleaning_set_aside: Mutex::new(BTreeMap::new()),
+            cleaning_said: std::sync::atomic::AtomicU64::new(0),
             escapes: std::sync::atomic::AtomicU64::new(0),
             waits_began: Mutex::new(BTreeMap::new()),
             queued: Mutex::new(Vec::new()),
@@ -1649,6 +1661,13 @@ impl Layer {
             borrowed_for_checkpoints: self
                 .borrowed_for_checkpoints
                 .load(std::sync::atomic::Ordering::Acquire),
+            cleaning_set_aside: self
+                .cleaning_set_aside
+                .lock()
+                .map_or(0, |set_aside| set_aside.len() as u64),
+            cleaning_said: self
+                .cleaning_said
+                .load(std::sync::atomic::Ordering::Relaxed),
             unreached,
             room_wanted: self.room_wanted.load(std::sync::atomic::Ordering::Acquire),
             room_needed: self.room_needed.load(std::sync::atomic::Ordering::Acquire),
@@ -3846,6 +3865,19 @@ const THROTTLE: bool = true;
 const THROTTLE_MOST: Duration = Duration::from_secs(10);
 /// The most a cleaning pass copies for each byte written, over the bound.
 const CLEAN_MOST: u64 = 8;
+
+/// How long a segment whose cleaning failed is passed over at first; each
+/// failure again doubles it, up to [`SET_ASIDE_MOST`].
+const SET_ASIDE_FIRST: Duration = Duration::from_secs(1);
+const SET_ASIDE_MOST: Duration = Duration::from_secs(300);
+
+/// A segment of the log whose cleaning failed: passed over until `until`,
+/// and `said`, the failure told, which is told again only when it changes.
+struct SetAside {
+    until: Instant,
+    pause: Duration,
+    said: String,
+}
 /// What a pass may take as written over the bound, as a share of a segment,
 /// when the guest wrote less: a log left over its bound by a restart, or by
 /// writes that stopped, comes back within it.
@@ -4017,7 +4049,18 @@ fn victim(shared: &Shared, layer: &Layer) -> Option<Victim> {
         }
     };
     let room_from = layer.store.ordinal(room_from.min(u64::MAX - 1));
+    let mut set_aside = layer
+        .cleaning_set_aside
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    set_aside.retain(|ordinal, _| live.contains_key(ordinal));
+    let now = Instant::now();
     live.range(..pushed.min(tail).min(room_from))
+        .filter(|(ordinal, _)| {
+            set_aside
+                .get(ordinal)
+                .is_none_or(|aside| aside.until <= now)
+        })
         .min_by_key(|(_, bytes)| **bytes)
         .filter(|(_, bytes)| **bytes < most)
         .map(|(ordinal, bytes)| Victim {
@@ -4187,11 +4230,49 @@ fn clean(shared: &Arc<Shared>, layer: &Arc<Layer>, written: u64) -> bool {
             Ok(Some(moved)) => {
                 cleaned = true;
                 tracing::debug!(layer = %layer.name, ordinal, moved, took = ?started.elapsed(), "a segment of the log is cleaned");
+                let was = layer
+                    .cleaning_set_aside
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&ordinal);
+                if was.is_some() {
+                    tracing::info!(layer = %layer.name, ordinal, "a segment of the log whose cleaning had failed is cleaned");
+                }
             }
             Err(AppendError::Sealed | AppendError::Ended) => return cleaned,
+            // Set aside for a while, the other segments cleaned meanwhile:
+            // said when it first fails and when its failure changes, never at
+            // every try.
             Err(AppendError::Store(error)) => {
-                tracing::warn!(layer = %layer.name, ordinal, %error, "cleaning a segment of the log failed; trying again later");
-                return cleaned;
+                let said = error.to_string();
+                let mut set_aside = layer
+                    .cleaning_set_aside
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let pause = set_aside.get(&ordinal).map_or(SET_ASIDE_FIRST, |aside| {
+                    (aside.pause * 2).min(SET_ASIDE_MOST)
+                });
+                let changed = set_aside
+                    .get(&ordinal)
+                    .is_none_or(|aside| aside.said != said);
+                set_aside.insert(
+                    ordinal,
+                    SetAside {
+                        until: Instant::now() + pause,
+                        pause,
+                        said: said.clone(),
+                    },
+                );
+                drop(set_aside);
+                if changed {
+                    layer
+                        .cleaning_said
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    tracing::warn!(layer = %layer.name, ordinal, error = said, "cleaning a segment of the log failed: it is left as it is and tried again later, the other segments cleaned meanwhile");
+                }
+                layer.trace(|| {
+                    format!("cleaning segment {ordinal} failed: set aside for {pause:?}")
+                });
             }
         }
     }
