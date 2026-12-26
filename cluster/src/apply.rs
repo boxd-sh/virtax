@@ -2204,9 +2204,13 @@ fn raise_rules(state: &mut State, raise: &proto::RaiseRules) -> Applied {
         ));
     }
     let below_the_tenth = !crate::rules::tenth(state);
+    let below_the_eleventh = !crate::rules::eleventh(state);
     crate::rules::fifth::raised_to(state, raise.to);
     if below_the_tenth && crate::rules::tenth(state) {
         holds_nothing::at_the_raise(state);
+    }
+    if below_the_eleventh && crate::rules::eleventh(state) {
+        eleventh::at_the_raise(state);
     }
     noted()
 }
@@ -5870,8 +5874,10 @@ fn transitioned(state: &mut State, transition: proto::Transition) -> Applied {
 
 #[cfg(test)]
 mod collect_tests;
+pub(crate) mod eleventh;
 #[cfg(test)]
 mod granted_set_tests;
+
 mod holds_nothing;
 
 pub(crate) mod images;

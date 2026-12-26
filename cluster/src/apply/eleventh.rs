@@ -1,0 +1,27 @@
+//! The eleventh rules' raise: what it puts right of what a cluster at the
+//! tenth already holds. Each piece of the eleventh rules hooks in in three
+//! places, and nowhere else:
+//!
+//! 1. **At the change:** where the piece's change is applied, it asks
+//!    `crate::rules::eleventh(state)` and keeps the tenth rules' way below
+//!    them, byte for byte (`applied`).
+//! 2. **At the raise:** if the piece puts something right of a cluster that
+//!    rested at the tenth, it adds one function here and one line to
+//!    [`at_the_raise`], said of the thing itself (never stopping, starting
+//!    or changing a machine that runs), and a test of it in its own
+//!    `*_tests.rs`.
+//! 3. **Its golden:** it teaches `cluster/tests/same_state/generator.rs` the
+//!    situation it changes (a change kind or a field it sets), behind the
+//!    generator's own switch for the eleventh rules; the replay of the raise
+//!    (`cluster/tests/eleventh_replay.rs`, with goldens at the tenth from a
+//!    0.1.22 build) is written last over the whole branch, so a piece adds
+//!    no golden of its own.
+
+use crate::state::State;
+
+/// Puts right, once, at the change that raises the cluster to the eleventh
+/// rules, what each piece says of what a cluster at the tenth holds: one
+/// line a piece, in the order the pieces came.
+pub(crate) fn at_the_raise(state: &mut State) {
+    let _ = state;
+}
