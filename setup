@@ -181,8 +181,10 @@ if [ "$(/usr/local/bin/go env GOVERSION 2>/dev/null || true)" != "go$go_version"
     as_root rm -rf "/usr/local/lib/go-$go_version"
     as_root mkdir -p "/usr/local/lib/go-$go_version"
     as_root tar -xzf "$scratch/go.tar.gz" -C "/usr/local/lib/go-$go_version" --strip-components=1
-    as_root ln -sfn "/usr/local/lib/go-$go_version/bin/go" /usr/local/bin/go
-    as_root ln -sfn "/usr/local/lib/go-$go_version/bin/gofmt" /usr/local/bin/gofmt
+    for tool in go gofmt; do
+        as_root ln -sfn "/usr/local/lib/go-$go_version/bin/$tool" "/usr/local/bin/.$tool.new"
+        as_root mv -T "/usr/local/bin/.$tool.new" "/usr/local/bin/$tool"
+    done
 fi
 
 say "bun $bun_version"

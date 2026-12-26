@@ -70,8 +70,13 @@ type checkedReader struct {
 	failed bool
 }
 
-func (r *checkedReader) Read(b []byte) (int, error) {
-	n, err := r.from.Read(b)
+func (r *checkedReader) Read(b []byte) (n int, err error) {
+	defer caught(func(why string) {
+		n, err = 0, errors.New(why)
+		r.failed = true
+		r.layer.checks.found(fmt.Errorf("layer %d is not the tar it claims to be: %s", r.layer.at, why))
+	})
+	n, err = r.from.Read(b)
 	r.hash.Write(b[:n])
 	if err != nil && !errors.Is(err, io.EOF) {
 		r.failed = true
@@ -80,8 +85,12 @@ func (r *checkedReader) Read(b []byte) (int, error) {
 	return n, err
 }
 
-func (r *checkedReader) Close() error {
+func (r *checkedReader) Close() (err error) {
 	defer r.from.Close()
+	defer caught(func(why string) {
+		r.layer.checks.found(fmt.Errorf("layer %d is not the tar it claims to be: %s", r.layer.at, why))
+		err = nil
+	})
 	if r.failed {
 		return nil
 	}

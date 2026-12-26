@@ -11,6 +11,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("cargo::rerun-if-changed={}", path.display());
         }
     }
+    pinned_go()?;
     let out = PathBuf::from(std::env::var("OUT_DIR")?);
     let mut go = Command::new("go");
     go.args(["build", "-buildmode=c-archive", "-trimpath", "-o"])
@@ -31,6 +32,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo::rustc-link-search=native={}", out.display());
     println!("cargo::rustc-link-lib=static=virtax_images");
     Ok(())
+}
+
+/// Refuses a Go other than the one ./setup pins, which the archive is built
+/// with alone: another Go on the PATH would build it with other bytes.
+fn pinned_go() -> Result<(), Box<dyn std::error::Error>> {
+    println!("cargo::rerun-if-changed=../../setup");
+    println!("cargo::rerun-if-env-changed=PATH");
+    let setup = std::fs::read_to_string("../../setup")?;
+    let pinned = setup
+        .lines()
+        .find_map(|line| line.strip_prefix("go_version="))
+        .ok_or("./setup names no go_version")?;
+    let pinned = format!("go{}", pinned.trim());
+    let found = Command::new("go")
+        .args(["env", "GOVERSION"])
+        .env("GOTOOLCHAIN", "local")
+        .output()
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        .unwrap_or_default();
+    match found == pinned {
+        true => Ok(()),
+        false => Err(format!(
+            "worker/images is built with {pinned}, which ./setup pins, and the go on the PATH is {}: run ./setup",
+            match found.is_empty() {
+                true => "none",
+                false => found.as_str(),
+            }
+        )
+        .into()),
+    }
 }
 
 fn cross(go: &mut Command, target: &str) -> Result<(), Box<dyn std::error::Error>> {

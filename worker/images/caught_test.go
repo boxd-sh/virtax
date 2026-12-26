@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/sha256"
 	"strings"
 	"testing"
 )
@@ -27,5 +28,32 @@ func TestACallThatEndsIsLeftAsItIs(t *testing.T) {
 	}()
 	if said != "unsaid" {
 		t.Fatalf("said %q", said)
+	}
+}
+
+// stopping is a layer's stream that stops the Go side as it is read.
+type stopping struct{}
+
+func (stopping) Read([]byte) (int, error) {
+	var table []int
+	return table[3], nil
+}
+
+func (stopping) Close() error { return nil }
+
+// A layer whose stream stops the Go side as mutate's goroutine reads it ends
+// that stream with an error, and the image is told what was wrong.
+func TestALayerThatStopsTheGoSideEndsItsStream(t *testing.T) {
+	found := &checks{}
+	reader := &checkedReader{from: stopping{}, hash: sha256.New(), layer: &checkedLayer{at: 2, checks: found}}
+	n, err := reader.Read(make([]byte, 8))
+	if n != 0 || err == nil || !strings.Contains(err.Error(), "index out of range") {
+		t.Fatalf("read %d, %v", n, err)
+	}
+	if wrong := found.wrong(); wrong == nil || !strings.HasPrefix(wrong.Error(), "layer 2 is not the tar it claims to be: ") {
+		t.Fatalf("found %v", wrong)
+	}
+	if err := reader.Close(); err != nil {
+		t.Fatalf("closed with %v", err)
 	}
 }
