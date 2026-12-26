@@ -4644,6 +4644,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         });
         self.hold_found_again(&state);
         self.drop_idle_volumes(&state);
+        self.drop_never_served(&state);
         self.drop_removed_not_served(&state);
         self.freeze_what_the_state_froze(&state);
         self.unchain_what_the_state_dropped(&state);
@@ -4989,6 +4990,106 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 if_written: false,
             });
         }
+    }
+
+    /// Lets go each volume the record gives this worker that it never came
+    /// to serve, as soon as no machine of its own has it and its storage
+    /// server has nothing of it: open nowhere, a block of no machine of the
+    /// record nor of this worker's own, not warm, followed, taken over,
+    /// given up, coming here or not served here, and, with the storage
+    /// server's store known to it, its live layer not among the layers the
+    /// server said on this conversation that it keeps. A plug and an unplug
+    /// before this worker took the plug up leave such a volume, which nothing
+    /// else lets go. The Drop lets go without opening a volume none of whose
+    /// layers the storage server has, and opens one it has any of and makes
+    /// it whole in the pool first (engine.rs, `drop_volume_for`). The record
+    /// is read again right before each Drop; below the eleventh rules a
+    /// let-go that comes late still clears the hold, so this look is what
+    /// guards a plug agreed meanwhile there.
+    fn drop_never_served(&self, state: &State) {
+        let first = self.never_served(state);
+        if first.is_empty() {
+            return;
+        }
+        let now = self.shared.parts.cluster.state();
+        let again = self.never_served(&now);
+        let heard = &self.shared.parts.link.heard;
+        for volume in first.intersection(&again) {
+            let ordered = !heard
+                .unanswered(
+                    &|order| matches!(order, Order::Drop { volume: of, .. } if of == volume),
+                )
+                .is_empty();
+            if ordered {
+                continue;
+            }
+            if let LettingGo::By(order) = self.shared.letting_go(volume, false) {
+                tracing::info!(%volume, "a volume this worker holds and never came to serve, which no machine of its own has and of which its storage server has nothing, is let go");
+                self.shared.parts.link.order(order);
+            }
+        }
+    }
+
+    /// The volumes [`Self::drop_never_served`] lets go, as `state` and what
+    /// this worker heard and holds say now.
+    fn never_served(&self, state: &State) -> BTreeSet<VolumeName> {
+        let node = self.shared.node();
+        let in_use = self.in_use(state);
+        let coming: BTreeSet<VolumeName> =
+            lock(&self.shared.coming_disks).keys().cloned().collect();
+        let held: BTreeSet<VolumeName> = lock(&self.shared.held)
+            .0
+            .values()
+            .flat_map(|machine| machine.volumes.iter().cloned())
+            .collect();
+        let blocks: BTreeSet<&VolumeName> = state
+            .machines
+            .values()
+            .flat_map(|machine| machine.disks.iter().map(|disk| &disk.volume))
+            .collect();
+        // What the storage server said it keeps, on its present conversation:
+        // none before it has said so on it.
+        let Some(kept) = self.shared.parts.link.heard.kept_disk_layers() else {
+            return BTreeSet::new();
+        };
+        self.shared.parts.link.heard.read(|heard| {
+            let known = heard.sized
+                && heard.server_holds.is_some()
+                && heard
+                    .store
+                    .as_ref()
+                    .is_some_and(|store| !store.fresh && !store.unknown);
+            if !known {
+                return BTreeSet::new();
+            }
+            state
+                .volumes
+                .iter()
+                .filter(|(name, volume)| {
+                    volume.held.as_ref() == Some(&node)
+                        && volume.open.is_none()
+                        && volume.left.is_none()
+                        && volume
+                            .live
+                            .as_ref()
+                            .is_some_and(|live| !kept.contains(live))
+                        && !blocks.contains(name)
+                        && !in_use.contains(*name)
+                        && !held.contains(*name)
+                        && !coming.contains(*name)
+                        && !state.making.contains_key(*name)
+                        && !heard.warm.contains(*name)
+                        && !heard.behind.contains_key(*name)
+                        && !heard.dropped.contains(*name)
+                        && !heard.released.contains_key(*name)
+                        && !heard.held.contains(*name)
+                        && !heard.given_up.contains(*name)
+                        && !heard.giving_up.contains(*name)
+                        && !heard.followed.contains_key(*name)
+                })
+                .map(|(name, _)| name.clone())
+                .collect()
+        })
     }
 
     fn drop_idle_volumes(&self, state: &State) {
