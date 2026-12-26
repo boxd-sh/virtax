@@ -179,7 +179,7 @@ pub const inode = struct {
     extern fn virtax_inode_new() ?*Inode;
     extern fn virtax_inode_free(which: *Inode) void;
     extern fn virtax_zap(of: *Inode, first: u64, count: u64) void;
-    extern fn virtax_protect(of: *Inode, first: u64, count: u64) void;
+    extern fn virtax_protect(of: *Inode, first: u64, count: u64) bool;
     extern fn virtax_inode_mapped(of: *Inode) bool;
     pub const mapped = virtax_inode_mapped;
     pub const new = virtax_inode_new;
@@ -221,6 +221,15 @@ pub const hooks = struct {
     /// let the module's lock go, before it lays anything. A module built
     /// without the hooks has an empty inline function here (c/hooks.h).
     pub const holdWrite = virtax_hold_write;
+    extern fn virtax_hold_freeze_protect() void;
+    extern fn virtax_hold_copied() void;
+    /// For the module's tests only (hold_freeze_protect, hold_copied): hold a
+    /// freeze once its new own layer is on top, before it protects; hold a
+    /// fault once it copied a page up, before it looks at what maps the page
+    /// below. A module built without the hooks has empty inline functions
+    /// here (c/hooks.h).
+    pub const holdFreezeProtect = virtax_hold_freeze_protect;
+    pub const holdCopied = virtax_hold_copied;
 };
 
 pub const away = struct {

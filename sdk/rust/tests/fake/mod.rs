@@ -985,6 +985,19 @@ impl i::inside_server::Inside for Fake {
         request: Request<tonic::Streaming<i::TunnelRequest>>,
     ) -> Result<Response<BoxStream<i::Chunk>>, Status> {
         let mut incoming = request.into_inner();
+        let Some(first) = incoming.message().await? else {
+            return Ok(Response::new(self.streamed("Inside.Tunnel")));
+        };
+        self.state.asked("Inside.Tunnel", &first)?;
+        if let Some(i::tunnel_request::Request::Start(start)) = &first.request
+            && start.halves == Some(true)
+            && matches!(&start.to, Some(i::tunnel_start::To::Port(port)) if port.port == ANSWERS_THEN_READS)
+        {
+            return Ok(Response::new(answers_then_reads(
+                Arc::clone(&self.state),
+                incoming,
+            )));
+        }
         while let Some(message) = incoming.message().await? {
             self.state.asked("Inside.Tunnel", &message)?;
         }
@@ -1709,4 +1722,39 @@ impl api::fs::fs_server::Fs for Fake {
     ) -> Result<Response<api::fs::RealpathAnswer>, Status> {
         self.answered("Fs.Realpath", &request)
     }
+}
+
+/// The port of a service the fake's tunnel with halves reaches: it says "hi" and its end at once, then reads what
+/// the caller still sends, recording each piece, until the caller ends it; only then is the tunnel over.
+pub const ANSWERS_THEN_READS: u32 = 9000;
+
+fn answers_then_reads(
+    state: Arc<State>,
+    mut incoming: tonic::Streaming<i::TunnelRequest>,
+) -> BoxStream<i::Chunk> {
+    let (send, receive) = tokio::sync::mpsc::channel(4);
+    tokio::spawn(async move {
+        let said = [
+            i::Chunk {
+                bytes: b"hi".to_vec(),
+                ended: false,
+            },
+            i::Chunk {
+                bytes: Vec::new(),
+                ended: true,
+            },
+        ];
+        for piece in said {
+            let _ = send.send(Ok(piece)).await;
+        }
+        while let Ok(Some(message)) = incoming.message().await {
+            let _ = state.asked("Inside.Tunnel", &message);
+            if let Some(i::tunnel_request::Request::Chunk(piece)) = &message.request
+                && piece.ended
+            {
+                break;
+            }
+        }
+    });
+    Box::pin(tokio_stream::wrappers::ReceiverStream::new(receive))
 }

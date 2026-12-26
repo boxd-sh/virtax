@@ -1402,7 +1402,14 @@ async fn a_move_called_off_after_a_last_with_no_pages_before_it_ends_its_window(
     let left = coming.left_over();
     let windows = coming.windows();
     assert!(wrote_in_a_window(&windows, &left), "{windows:?}");
-    assert!(synced_after_written(&coming.steps.steps(), &left));
+    // The record as it was last put in place: the background pass that
+    // sweeps what nothing maps any more may be writing it again.
+    until_steps(
+        &coming,
+        "the record of the regions left over is synced",
+        |steps| synced_after_written(steps, &left),
+    )
+    .await;
     coming.end().await;
 }
 
@@ -1440,13 +1447,17 @@ async fn a_start_that_fails_after_the_last_was_taken_ends_its_window() {
     .await;
     let windows = coming.windows();
     assert!(wrote_in_a_window(&windows, &left), "{windows:?}");
-    let steps = coming.steps.steps();
+    // Each as it was last put in place: the background pass that sweeps
+    // what nothing maps any more may be writing the record again.
     for file in [&held, &left] {
-        assert!(
-            !wrote_in_a_window(&windows, file) || synced_after_written(&steps, file),
-            "{} is synced after the failed start: {steps:?}",
-            file.display()
-        );
+        if wrote_in_a_window(&windows, file) {
+            until_steps(
+                &coming,
+                &format!("{} is synced after the failed start", file.display()),
+                |steps| synced_after_written(steps, file),
+            )
+            .await;
+        }
     }
     coming.end().await;
 }

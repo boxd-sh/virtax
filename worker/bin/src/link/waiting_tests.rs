@@ -166,3 +166,37 @@ fn a_worker_of_the_build_before_reads_the_pool_alone_from_the_new_telling() {
         "it hears that nothing waits, as it hears today"
     );
 }
+
+/// A disk that waits for room in the pool says what the pool has free for
+/// its worker (the pieces it was handed and those the cluster has still to
+/// hand out) and what is kept for new disks, points and memory, in GiB to a
+/// tenth; a cluster that cannot say its room says as before.
+#[tokio::test]
+async fn a_disk_that_waits_for_room_in_the_pool_says_what_is_free_for_its_worker_with_pieces_not_handed_yet_and_what_it_keeps()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let id = MachineId::from("mch_short_pool");
+    let cluster = worker(&["mch_short_pool"], &directory);
+    let segment = cluster.state().segment;
+    cluster.say_pool_room(Some(((3 << 30) / segment + 2, (16 << 30) / segment)));
+    let waiting = wire::TellWaiting {
+        volumes: vec!["dsk_mch_short_pool".into()],
+        ..Default::default()
+    };
+    tell(&cluster, waiting.clone()).await;
+    let free = super::in_gib(((3 << 30) / segment + 2) * segment);
+    assert_eq!(
+        reason(&id, Source::PoolRoom),
+        Some(format!(
+            "its disk waits for room in the pool, which has {free} free for the worker w-1, under the 16 GiB it keeps for new disks, points and memory"
+        ))
+    );
+    cluster.say_pool_room(None);
+    tell(&cluster, waiting).await;
+    assert_eq!(
+        reason(&id, Source::PoolRoom).as_deref(),
+        Some("its disk waits for room in the pool to be freed")
+    );
+    tell(&cluster, wire::TellWaiting::default()).await;
+    assert_eq!(reason(&id, Source::PoolRoom), None);
+}

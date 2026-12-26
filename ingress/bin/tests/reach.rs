@@ -286,6 +286,20 @@ async fn reaches_init_through_the_worker_the_machine_is_on() {
         std::fs::read(root.join("notes/hello.txt")).unwrap(),
         b"hello through reach"
     );
+    let mut asked = russh_sftp::protocol::FileAttributes::empty();
+    asked.permissions = Some(0o600);
+    sftp.set_metadata("/notes/hello.txt", asked)
+        .await
+        .expect("init's set through the worker changes the file");
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        std::fs::metadata(root.join("notes/hello.txt"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o600
+    );
     std::fs::write(root.join("inside.txt"), b"made inside").unwrap();
     let mut file = sftp.open("/inside.txt").await.unwrap();
     let mut read = Vec::new();
@@ -363,6 +377,176 @@ async fn reaches_init_through_the_worker_the_machine_is_on() {
     drop(file);
     drop(sftp);
     std::fs::remove_file(root.join(worker::OTHER_OFFSET)).unwrap();
+
+    // A listing cut short is a failure, at the READDIR it is found at and at
+    // every one after: never an end, and no name told twice.
+    let listed = root.join("listed");
+    std::fs::create_dir(&listed).unwrap();
+    for n in 0..300 {
+        std::fs::write(listed.join(format!("f{n}")), b"").unwrap();
+    }
+    std::fs::write(root.join(worker::CUT_LISTING), b"").unwrap();
+    let channel = handle.channel_open_session().await.unwrap();
+    channel.request_subsystem(true, "sftp").await.unwrap();
+    let raw = russh_sftp::client::RawSftpSession::new(channel.into_stream());
+    raw.init().await.unwrap();
+    let listing = raw.opendir("/listed").await.unwrap().handle;
+    let mut names = std::collections::BTreeSet::new();
+    let failed = loop {
+        match raw.readdir(listing.clone()).await {
+            Ok(answer) => {
+                for file in answer.files {
+                    assert!(
+                        names.insert(file.filename.as_bytes().to_vec()),
+                        "told twice"
+                    );
+                }
+            }
+            Err(error) => break error,
+        }
+    };
+    let not_an_end = |error: &russh_sftp::client::error::Error| {
+        !matches!(
+            error,
+            russh_sftp::client::error::Error::Status(status)
+                if status.status_code == russh_sftp::protocol::StatusCode::Eof
+        )
+    };
+    assert!(not_an_end(&failed), "a cut is a failure: {failed}");
+    assert!(
+        names.len() <= worker::LISTED_BEFORE_THE_CUT,
+        "{}",
+        names.len()
+    );
+    let again = raw
+        .readdir(listing.clone())
+        .await
+        .expect_err("still failed");
+    assert!(not_an_end(&again), "and still one after: {again}");
+    drop(raw);
+    std::fs::remove_file(root.join(worker::CUT_LISTING)).unwrap();
+
+    // An entry larger than any a directory can have is refused before it is
+    // kept: the listing fails there, and is never taken for its end.
+    std::fs::write(root.join(worker::HUGE_ENTRY), b"").unwrap();
+    let channel = handle.channel_open_session().await.unwrap();
+    channel.request_subsystem(true, "sftp").await.unwrap();
+    let raw = russh_sftp::client::RawSftpSession::new(channel.into_stream());
+    raw.init().await.unwrap();
+    let listing = raw.opendir("/listed").await.unwrap().handle;
+    let mut listed = 0;
+    let failed = loop {
+        match raw.readdir(listing.clone()).await {
+            Ok(answer) => {
+                assert!(
+                    answer
+                        .files
+                        .iter()
+                        .all(|file| file.filename.len() < 1 << 10),
+                    "the huge entry is never handed on"
+                );
+                listed += answer.files.len();
+            }
+            Err(error) => break error,
+        }
+    };
+    assert!(not_an_end(&failed), "a huge entry is a failure: {failed}");
+    assert!(listed <= 300, "{listed}");
+    drop(raw);
+    std::fs::remove_file(root.join(worker::HUGE_ENTRY)).unwrap();
+
+    // A READDIR's whole listing, by RawSftpSession, names counted and none
+    // twice; how it ended.
+    async fn listed_names(
+        handle: &russh::client::Handle<Client>,
+        path: &str,
+    ) -> (usize, russh_sftp::client::error::Error) {
+        let channel = handle.channel_open_session().await.unwrap();
+        channel.request_subsystem(true, "sftp").await.unwrap();
+        let raw = russh_sftp::client::RawSftpSession::new(channel.into_stream());
+        raw.init().await.unwrap();
+        let listing = raw.opendir(path).await.unwrap().handle;
+        let mut names = std::collections::BTreeSet::new();
+        loop {
+            match raw.readdir(listing.clone()).await {
+                Ok(answer) => {
+                    for file in answer.files {
+                        assert!(
+                            names.insert(file.filename.as_bytes().to_vec()),
+                            "told twice"
+                        );
+                    }
+                }
+                Err(error) => return (names.len(), error),
+            }
+        }
+    }
+
+    // A page with more entries than were asked is refused before it is kept.
+    std::fs::write(root.join(worker::MORE_THAN_ASKED), b"").unwrap();
+    let (_, failed) = listed_names(&handle, "/listed").await;
+    assert!(
+        not_an_end(&failed),
+        "a page past what was asked is a failure: {failed}"
+    );
+    std::fs::remove_file(root.join(worker::MORE_THAN_ASKED)).unwrap();
+
+    // Under an init from before Browse, a directory is listed whole with
+    // List, as before: every name once, then its end.
+    std::fs::write(root.join(worker::BEFORE_BROWSE), b"").unwrap();
+    let (names, ended) = listed_names(&handle, "/listed").await;
+    assert!(!not_an_end(&ended), "{ended}");
+    assert_eq!(names, 300);
+    std::fs::remove_file(root.join(worker::BEFORE_BROWSE)).unwrap();
+    let (names, ended) = listed_names(&handle, "/listed").await;
+    assert!(!not_an_end(&ended), "and browsed whole: {ended}");
+    assert_eq!(names, 300);
+
+    // Listings held open, each read once and then left, keep nothing of
+    // their directories in the ingress but the page each was given: init
+    // sends nothing that was not asked.
+    const HELD: usize = 32;
+    let large = root.join("large");
+    std::fs::create_dir(&large).unwrap();
+    for n in 0..20_000 {
+        std::fs::write(large.join(format!("{n:0>8}")), b"").unwrap();
+    }
+    let ingress = running.id().unwrap();
+    let resident = || {
+        let status = std::fs::read_to_string(format!("/proc/{ingress}/status")).unwrap();
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix("VmRSS:"))
+            .and_then(|rest| {
+                rest.trim()
+                    .trim_end_matches("kB")
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+            })
+            .unwrap()
+            * 1024
+    };
+    let before = resident();
+    let mut held = Vec::new();
+    for _ in 0..HELD {
+        let channel = handle.channel_open_session().await.unwrap();
+        channel.request_subsystem(true, "sftp").await.unwrap();
+        let raw = russh_sftp::client::RawSftpSession::new(channel.into_stream());
+        raw.init().await.unwrap();
+        let listing = raw.opendir("/large").await.unwrap().handle;
+        let page = raw.readdir(listing.clone()).await.unwrap();
+        assert_eq!(page.files.len(), 100);
+        held.push((raw, listing));
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let rose = resident().saturating_sub(before);
+    assert!(
+        rose < (HELD as u64) * (256 << 10),
+        "{HELD} listings held rose the ingress by {} KiB",
+        rose >> 10
+    );
+    drop(held);
 
     // A read answered with more than was asked fails: what comes past the
     // length asked is never kept, nor handed to the client.
@@ -510,5 +694,149 @@ async fn reaches_init_through_the_worker_the_machine_is_on() {
         said,
         "the machine is not on the worker it should be on; try again\r\n"
     );
+    assert!(running.stop().await.success());
+}
+
+/// A directory of so many names listed through sftp on the Reach path (the
+/// gateway's init behind a fake worker): the time to its last name and the
+/// rise of the ingress's peak memory, for each size.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measure, run by hand"]
+async fn bench_a_listing_through_reach() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("inside");
+    std::fs::create_dir(&root).unwrap();
+    let address = IpAddr::V4(loopback());
+    let on_worker = IpAddr::V4(loopback());
+    worker::start(on_worker, root.clone()).await;
+    let port = free(address);
+    let host = key(1);
+    let known = key(2);
+    let config = directory.path().join("ingress.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+            [common]
+            controls = [{{ name = "ctl-0", at = "127.0.0.1" }}]
+            kek = "kek"
+            node_key = "node key"
+
+            [own]
+            name = "ingress-0"
+            at = "{address}"
+            listen = "{address}"
+            addresses = []
+            "#
+        ),
+    )
+    .unwrap();
+    let state = directory.path().join("state.toml");
+    std::fs::write(
+        &state,
+        format!(
+            r#"
+            [[ranges]]
+            name = "ports"
+            use = "ports"
+            blocks = ["{address}/32"]
+            held = [{{ address = "{address}", by = "ingress-0" }}]
+
+            [[workers]]
+            name = "worker-0"
+            at = "{on_worker}"
+
+            [[machines]]
+            id = "m1"
+            on = "worker-0"
+            phase = "running"
+
+            [[gateways]]
+            id = "through-reach"
+            address = "{address}"
+            port = {port}
+            to = "m1"
+            host-key = """{host}"""
+            keys = [{{ id = "known", key = "{known}" }}]
+            "#,
+            host = host.to_openssh(LineEnding::LF).unwrap().as_str(),
+            known = known.public_key().to_openssh().unwrap(),
+        ),
+    )
+    .unwrap();
+    let running = Running::start(
+        env!("CARGO_BIN_EXE_virtax-ingress"),
+        &[
+            "--config",
+            config.to_str().unwrap(),
+            "--state",
+            state.to_str().unwrap(),
+        ],
+    );
+    let at = SocketAddr::new(address, port);
+    for _ in 0..100 {
+        if TcpStream::connect(at).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let mut handle = client::connect(
+        Arc::new(client::Config::default()),
+        at,
+        Client(host.public_key().clone()),
+    )
+    .await
+    .unwrap();
+    let signed = handle
+        .authenticate_publickey(
+            "anyone",
+            PrivateKeyWithHashAlg::new(Arc::new(known.clone()), None),
+        )
+        .await
+        .unwrap();
+    assert!(signed.success());
+    let ingress = running.id().unwrap();
+    let peak = || {
+        let status = std::fs::read_to_string(format!("/proc/{ingress}/status")).unwrap();
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix("VmHWM:"))
+            .and_then(|rest| {
+                rest.trim()
+                    .trim_end_matches("kB")
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+            })
+            .unwrap()
+            / 1024.0
+    };
+    for names in [1_000u32, 100_000, 1_000_000] {
+        let listed = root.join(format!("d{names}"));
+        std::fs::create_dir(&listed).unwrap();
+        for n in 0..names {
+            std::fs::File::create(listed.join(format!("file-{n:07}"))).unwrap();
+        }
+        let channel = handle.channel_open_session().await.unwrap();
+        channel.request_subsystem(true, "sftp").await.unwrap();
+        let sftp = russh_sftp::client::SftpSession::new(channel.into_stream())
+            .await
+            .unwrap();
+        sftp.set_timeout(3600);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        std::fs::write(format!("/proc/{ingress}/clear_refs"), "5").unwrap();
+        let before = peak();
+        let started = std::time::Instant::now();
+        let count = sftp.read_dir(format!("/d{names}")).await.unwrap().count();
+        let took = started.elapsed();
+        assert_eq!(count, names as usize);
+        println!(
+            "BENCH reach sftp-listing names={names} took={took:?} peak-rise={:.0}MiB",
+            peak() - before
+        );
+        drop(sftp);
+        std::fs::remove_dir_all(&listed).unwrap();
+    }
+    drop(handle);
     assert!(running.stop().await.success());
 }

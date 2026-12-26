@@ -1050,12 +1050,12 @@ impl State {
 
     /// How many segments are kept for what is new, over what `node` has been
     /// handed and what the cluster has still to hand out: 5% of them, and at
-    /// least 64 GiB of them, but never more than half of them.
+    /// least 64 GiB of them, but never more than a quarter of them.
     pub fn kept(&self, node: &NodeName) -> u64 {
         let segments = self.handed_segments(node) + self.unhanded();
         (segments / 20)
             .max(RESERVE.div_ceil(self.segment))
-            .min(segments / 2)
+            .min(segments / 4)
     }
 
     fn free_in_pieces(&self, also: &BTreeSet<(PoolVolumeName, u64)>, node: &NodeName) -> u64 {
@@ -2074,7 +2074,7 @@ mod tests {
             vec![Stretch {
                 on: "pool".into(),
                 from: 0,
-                to: 200 * GIB,
+                to: 300 * GIB,
             }],
         );
         let live = LayerName::from("lyr_live");
@@ -2137,10 +2137,14 @@ mod tests {
             vec![Stretch {
                 on: "pool".into(),
                 from: 0,
-                to: 200 * GIB,
+                to: 300 * GIB,
             }],
         );
-        assert_eq!(state.kept(&node()), 64, "64 GiB, more than 5% of 200 GiB");
+        assert_eq!(
+            state.kept(&node()),
+            64,
+            "64 GiB, more than 5% of 300 GiB and under a quarter of it"
+        );
         let live = LayerName::from("lyr_live");
         state.volumes.insert(
             VolumeName::from("dsk_old"),
@@ -2168,7 +2172,7 @@ mod tests {
                 Err(refused) => break refused,
             }
         };
-        assert_eq!(granted, 136);
+        assert_eq!(granted, 236);
         assert_eq!(refused, Refused::Reserved { free: 64, kept: 64 });
 
         let made = LayerName::from("lyr_made");
@@ -2340,7 +2344,7 @@ mod tests {
     }
 
     #[test]
-    fn a_small_pool_keeps_no_more_than_half_of_itself() {
+    fn a_small_pool_keeps_no_more_than_a_quarter_of_itself() {
         let state = State::new(
             GIB,
             vec![Stretch {
@@ -2349,7 +2353,7 @@ mod tests {
                 to: 20 * GIB,
             }],
         );
-        assert_eq!(state.kept(&node()), 10);
+        assert_eq!(state.kept(&node()), 5);
     }
 
     fn state() -> State {

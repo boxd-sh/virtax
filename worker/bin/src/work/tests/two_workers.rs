@@ -176,6 +176,52 @@ async fn start_control(
     (control, serving)
 }
 
+/// Waits until the stores on `keep` are let go: a node stopped in this
+/// process lets its stores go only as the tasks that hold them end, after its
+/// stop returns, and a store still held cannot be opened again. A node of the
+/// product opens its keep once and lets it go as its process ends.
+async fn until_keep_let_go(keep: &Path) {
+    fn locks(at: &Path, found: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(at) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                locks(&path, found);
+            } else if path.file_name().is_some_and(|name| name == "lock") {
+                found.push(path);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    locks(keep, &mut found);
+    let free = || {
+        found
+            .iter()
+            .all(|lock| std::fs::File::open(lock).is_ok_and(|file| file.try_lock().is_ok()))
+    };
+    let began = std::time::Instant::now();
+    if !free() {
+        tracing::info!(keep = %keep.display(), "the stopped control node still holds its stores: waited for");
+    }
+    let let_go = tokio::time::timeout(PATIENCE, async {
+        while !free() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        let_go.is_ok(),
+        "the stopped control node lets its stores on {} go",
+        keep.display()
+    );
+    tracing::info!(
+        waited_ms = began.elapsed().as_millis(),
+        "the stopped control node's stores are let go"
+    );
+}
+
 impl Bench {
     /// The bench at `place`, its control node of a build that applies
     /// `applies` (this build's when none): a new cluster is raised to the
@@ -417,34 +463,39 @@ impl Bench {
         .map(drop)
     }
 
-    /// Waits until `machine` runs on `to`, asking its move again, with
-    /// `hold`, each time it is called off after `before`.
-    async fn until_moved_asking_again(
-        &self,
-        machine: &str,
-        to: &str,
-        mut before: Option<prost_types::Timestamp>,
-        hold: Hold,
-    ) {
+    /// Waits until `machine` runs on `to`, and is neither moving nor
+    /// arriving, asking its move again, with `hold`, each time it is found
+    /// settled on another worker: a move called off ends so, whether its
+    /// worker called it off (said with a time) or it was brought back
+    /// because `to` could not say it ran it (the record's apply has no
+    /// clock: said with none). The record shows the machine on `to` from the
+    /// switch on, while it still arrives there, so that alone is not moved.
+    async fn until_moved_asking_again(&self, machine: &str, to: &str, hold: Hold) {
+        let mut asked = std::time::Instant::now();
         let moved = tokio::time::timeout(PATIENCE * 3, async {
             loop {
-                let placed = self.placed(machine);
-                if placed.as_ref().is_some_and(|placed| {
-                    placed.on.as_deref() == Some(to) && placed.phase() == model::Phase::Running
-                }) {
+                let Some(placed) = self.placed(machine) else {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    continue;
+                };
+                let settled = placed.moving.is_none() && placed.arriving.is_none();
+                if settled
+                    && placed.on.as_deref() == Some(to)
+                    && placed.phase() == model::Phase::Running
+                {
                     return;
                 }
-                let off = placed.and_then(|placed| placed.called_off);
-                if let Some(off) = off
-                    && off.at != before
+                if settled
+                    && placed.on.as_deref() != Some(to)
+                    && asked.elapsed() > Duration::from_secs(1)
                 {
                     tracing::info!(
                         machine,
                         to,
-                        why = off.why,
+                        why = placed.called_off.map(|off| off.why),
                         "a move is called off: it is asked again"
                     );
-                    before = off.at;
+                    asked = std::time::Instant::now();
                     if let Err(why) = self.move_to(machine, to, hold).await {
                         tracing::info!(machine, to, %why, "the move is not asked again yet");
                     }
@@ -475,6 +526,7 @@ impl Bench {
         );
         serving.stop.cancel();
         let _ = serving.served.await;
+        until_keep_let_go(&self.control_keep).await;
         let (control, serving) = start_control(
             &self.common,
             &self.control_keep,
@@ -1184,10 +1236,6 @@ async fn run(scenario: Scenario) {
                 .store(true, std::sync::atomic::Ordering::SeqCst);
         }
         writing.moving(true);
-        let asked_at = bench
-            .placed(&moved)
-            .and_then(|placed| placed.called_off)
-            .and_then(|off| off.at);
         if let Err(why) = bench.move_to(&moved, to, hold).await {
             bench.fail(&format!("move {n} to {to} is refused: {why}"));
         }
@@ -1196,9 +1244,7 @@ async fn run(scenario: Scenario) {
             // A move a loaded host calls off (an expect not said in time,
             // a hold's bound) is asked again: the test is about what the
             // record holds once the machine has moved.
-            bench
-                .until_moved_asking_again(&moved, to, asked_at, hold)
-                .await;
+            bench.until_moved_asking_again(&moved, to, hold).await;
         }
         if undoes {
             // Asked back once worker-1 cannot run it: until then it is on
@@ -1456,15 +1502,11 @@ async fn from_the_tenth_rules_a_move_through_a_point_leaves_an_unwritten_disk_as
     // Written at the rate a move follows, and a move a loaded host calls off
     // asked again: the test is about what each disk's chain holds after it.
     writing.moving(true);
-    let asked_at = bench
-        .placed(moved)
-        .and_then(|placed| placed.called_off)
-        .and_then(|off| off.at);
     if let Err(why) = bench.move_to(moved, "worker-1", Hold::Generous).await {
         bench.fail(&format!("the move is refused: {why}"));
     }
     bench
-        .until_moved_asking_again(moved, "worker-1", asked_at, Hold::Generous)
+        .until_moved_asking_again(moved, "worker-1", Hold::Generous)
         .await;
     writing.moving(false);
     let (boot_after, idle_after) = (frozen_of(&bench, boot), frozen_of(&bench, idle));
@@ -2969,7 +3011,13 @@ async fn a_machine_whose_disk_cannot_be_had_back_is_ended_by_a_stop_by_force_and
             let waits =
                 crate::waiting::reason(&MachineId::from(machine), crate::waiting::Source::Capture)
                     .unwrap_or_default();
-            if waits.contains("is not warm here") {
+            // Its captures do not go through for its disk, the machine running
+            // on: refused by the storage server ("is not warm here") when a
+            // capture's first try still has what the server said before it
+            // went away; else waiting for the server started again to say
+            // what it writes the disk to, which it never does for a disk it
+            // cannot open. Which of the two comes first is a matter of time.
+            if waits.contains("is not warm here") || waits.contains("has not said what it writes") {
                 return waits;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;

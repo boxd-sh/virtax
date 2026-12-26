@@ -20,6 +20,21 @@ service Files {
   // meanwhile; it is let go when the caller ends what it asks or the call
   // ends any other way.
   rpc Open(stream OpenRequest) returns (stream Opened);
+  // A directory opened once and listed a page at a time, as the caller asks
+  // for one: first the directory's entry, then for each page asked at most
+  // as many of its entries as asked (and at most 100), none given twice; an
+  // empty page is its end. Nothing is sent but what is asked, so a caller
+  // that waits holds nothing in the way. The directory is held, and counted
+  // with the files Open holds, until the caller ends what it asks, the call
+  // ends any other way, or no page is asked for so long; a page asked after
+  // that fails.
+  rpc Browse(stream BrowseRequest) returns (stream Browsed);
+  // Changes what is said of what is at the path, a symlink followed, as the
+  // user asking may: each field given is changed and nothing else, in the
+  // order size, mode, owner, times, and the entry is answered as it then is.
+  // What the user may not change is Denied; a size is for a regular file
+  // only (NotRegular, IsDirectory).
+  rpc Set(SetRequest) returns (Entry);
 }
 
 enum EntryType {
@@ -87,6 +102,17 @@ message MkdirRequest {
   bytes path = 1;
   optional uint32 mode = 2;
   optional string user = 3;
+}
+
+message SetRequest {
+  bytes path = 1;
+  optional uint32 mode = 2;
+  optional uint64 size = 3;
+  google.protobuf.Timestamp accessed = 4;
+  google.protobuf.Timestamp modified = 5;
+  optional uint32 uid = 6;
+  optional uint32 gid = 7;
+  optional string user = 8;
 }
 
 message RemoveRequest {
@@ -212,5 +238,33 @@ message Opened {
   oneof opened {
     Entry entry = 1;
     PieceRead piece = 2;
+  }
+}
+
+message BrowseStart {
+  bytes path = 1;
+  optional string user = 2;
+}
+
+// A page of a directory being browsed: at most `most` of its entries.
+message PageAsk {
+  uint32 most = 1;
+}
+
+message BrowseRequest {
+  oneof request {
+    BrowseStart start = 1;
+    PageAsk page = 2;
+  }
+}
+
+message Page {
+  repeated Entry entries = 1;
+}
+
+message Browsed {
+  oneof browsed {
+    Entry directory = 1;
+    Page page = 2;
   }
 }

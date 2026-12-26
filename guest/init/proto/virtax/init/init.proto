@@ -20,6 +20,10 @@ service Init {
 
 message Chunk {
   bytes bytes = 1;
+  // This direction of a tunnel is over: its sender sends nothing more, and
+  // this chunk carries no bytes. Said only to a caller that asked for halves,
+  // and by such a caller.
+  bool ended = 2;
 }
 
 enum WhenItEnds {
@@ -125,6 +129,9 @@ message ExecRequest {
 message JoinRequest {
   string exec = 1;
   Typed typed = 2;
+  // How many bytes of what the command wrote the caller has had so far,
+  // output and errors together: with it the join goes on exactly after them.
+  optional uint64 had = 3;
 }
 
 message ExecNameTaken {
@@ -139,6 +146,12 @@ message NoSuchExec {
 // takes it: the command runs on.
 message Taken {}
 
+// The first thing said to a join: how many bytes of what was typed the
+// command has read, so that the caller types again from there.
+message Joined {
+  uint64 read = 1;
+}
+
 message Exited {
   oneof exited {
     int32 code = 1;
@@ -152,6 +165,12 @@ message Written {
     bytes errors = 2;
     Exited exited = 3;
     Taken taken = 4;
+    // The first thing said to a join.
+    Joined joined = 5;
+    // Said to a join right after joined, only when what the caller had not
+    // yet had of what the command wrote is no longer all kept: so many bytes
+    // of it are gone, and what follows is not whole.
+    uint64 missed = 6;
   }
 }
 
@@ -173,6 +192,11 @@ message TunnelRequest {
   // The user inside the machine the connection is made as, by name or
   // number: a socket that user may not reach answers as if nothing listened.
   optional string as = 3;
+  // The caller ends each direction by itself and reads when the far end has
+  // ended its own: only such a caller is told (a chunk that says ended) and
+  // has what it still sends reach the far end. Without it the tunnel is over
+  // as soon as the far end has ended what it sends, as it was before.
+  optional bool halves = 4;
 }
 
 message ListenRequest {
@@ -193,6 +217,8 @@ message ListenAnswer {
 message AcceptRequest {
   string connection = 1;
   Chunk sent = 2;
+  // As a tunnel's halves.
+  optional bool halves = 3;
 }
 
 message LogsRequest {

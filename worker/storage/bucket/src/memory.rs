@@ -452,7 +452,6 @@ impl Objects for MemoryObjects {
             .keys()
             .into_iter()
             .filter(|key| key.starts_with(prefix))
-            .take(1000)
             .collect();
         self.later(by, move |in_time| {
             done(match in_time {

@@ -16,8 +16,9 @@ use tonic::transport::{Channel, Server};
 use virtax_guest_program::failure_detail;
 use virtax_init_proto::files::files_client::FilesClient;
 use virtax_init_proto::files::{
-    self as proto, Chunk, Entry, EntryType, ListRequest, MkdirRequest, ReadRequest,
-    RealpathRequest, RemoveRequest, RenameRequest, StatRequest, WriteRequest, read,
+    self as proto, BrowseRequest, BrowseStart, Chunk, Entry, EntryType, ListRequest, MkdirRequest,
+    PageAsk, ReadRequest, RealpathRequest, RemoveRequest, RenameRequest, SetRequest, StatRequest,
+    WriteRequest, read,
 };
 
 use super::passwd::from_tables;
@@ -188,6 +189,15 @@ impl Machine {
             entries.push(entry?);
         }
         Ok(entries)
+    }
+
+    async fn set(&self, mut request: SetRequest) -> Result<Entry, tonic::Status> {
+        request.user = self.user.clone();
+        self.client
+            .clone()
+            .set(request)
+            .await
+            .map(tonic::Response::into_inner)
     }
 
     async fn mkdir(&self, path: &[u8], mode: Option<u32>) -> Result<Entry, tonic::Status> {
@@ -705,6 +715,158 @@ async fn a_write_cut_short_leaves_the_file_as_it_was() {
         b"the old contents"
     );
     drop(sending);
+}
+
+fn set_of(path: &[u8]) -> SetRequest {
+    SetRequest {
+        path: path.to_vec(),
+        ..SetRequest::default()
+    }
+}
+
+#[tokio::test]
+async fn set_changes_the_mode_the_size_and_the_times_and_nothing_else() {
+    let machine = Machine::start().await;
+    machine.write(b"/f", b"0123456789").await.unwrap();
+    fs::set_permissions(machine.at("f"), fs::Permissions::from_mode(0o644)).unwrap();
+    let set = machine
+        .set(SetRequest {
+            mode: Some(0o600),
+            ..set_of(b"/f")
+        })
+        .await
+        .unwrap();
+    assert_eq!((set.mode, set.size), (0o600, 10));
+    assert_eq!(
+        fs::metadata(machine.at("f")).unwrap().mode() & 0o7777,
+        0o600
+    );
+
+    let cut = machine
+        .set(SetRequest {
+            size: Some(4),
+            ..set_of(b"/f")
+        })
+        .await
+        .unwrap();
+    assert_eq!(cut.size, 4);
+    assert_eq!(fs::read(machine.at("f")).unwrap(), b"0123");
+    machine
+        .set(SetRequest {
+            size: Some(6),
+            ..set_of(b"/f")
+        })
+        .await
+        .unwrap();
+    assert_eq!(fs::read(machine.at("f")).unwrap(), b"0123\0\0");
+
+    let then = prost_types::Timestamp {
+        seconds: 1_000_000_000,
+        nanos: 0,
+    };
+    let timed = machine
+        .set(SetRequest {
+            modified: Some(then),
+            ..set_of(b"/f")
+        })
+        .await
+        .unwrap();
+    assert_eq!(timed.modified.map(|at| at.seconds), Some(1_000_000_000));
+    let looked = fs::metadata(machine.at("f")).unwrap();
+    assert_eq!(looked.mtime(), 1_000_000_000);
+    assert_ne!(looked.atime(), 1_000_000_000, "the access time is left");
+    assert_eq!(looked.mode() & 0o7777, 0o600, "the mode is left");
+    machine
+        .set(SetRequest {
+            accessed: Some(then),
+            ..set_of(b"/f")
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::metadata(machine.at("f")).unwrap().atime(),
+        1_000_000_000
+    );
+}
+
+/// The size is made before the mode: an owner who asks a mode without its own
+/// write and a size in one set gets both.
+#[tokio::test]
+async fn set_makes_the_size_before_the_mode() {
+    // SAFETY: getuid cannot fail.
+    if unsafe { libc::getuid() } == 0 {
+        return;
+    }
+    let machine = Machine::start().await;
+    machine.write(b"/f", b"0123456789").await.unwrap();
+    fs::set_permissions(machine.at("f"), fs::Permissions::from_mode(0o644)).unwrap();
+    let set = machine
+        .set(SetRequest {
+            mode: Some(0o444),
+            size: Some(2),
+            ..set_of(b"/f")
+        })
+        .await
+        .unwrap();
+    assert_eq!((set.mode, set.size), (0o444, 2));
+    assert_eq!(fs::read(machine.at("f")).unwrap(), b"01");
+}
+
+#[tokio::test]
+async fn set_follows_a_symlink_and_a_size_is_for_a_regular_file_only() {
+    let machine = Machine::start().await;
+    machine.write(b"/target", b"x").await.unwrap();
+    symlink("/target", machine.at("link")).unwrap();
+    machine
+        .set(SetRequest {
+            mode: Some(0o640),
+            ..set_of(b"/link")
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::metadata(machine.at("target")).unwrap().mode() & 0o7777,
+        0o640
+    );
+    machine.mkdir(b"/d", None).await.unwrap();
+    let refused = machine
+        .set(SetRequest {
+            size: Some(0),
+            ..set_of(b"/d")
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), Code::FailedPrecondition);
+    let missing = machine.set(set_of(b"/nothing")).await.unwrap_err();
+    assert_eq!(missing.code(), Code::NotFound);
+}
+
+#[tokio::test]
+async fn set_refuses_an_owner_the_user_may_not_give() {
+    let machine = Machine::start().await;
+    machine.write(b"/f", b"x").await.unwrap();
+    // SAFETY: getuid cannot fail.
+    if unsafe { libc::getuid() } == 0 {
+        return;
+    }
+    let refused = machine
+        .set(SetRequest {
+            uid: Some(0),
+            ..set_of(b"/f")
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), Code::PermissionDenied);
+    let me = fs::metadata(machine.at("f")).unwrap();
+    let kept = machine
+        .set(SetRequest {
+            uid: Some(me.uid()),
+            gid: Some(me.gid()),
+            ..set_of(b"/f")
+        })
+        .await
+        .unwrap();
+    assert_eq!((kept.uid, kept.gid), (me.uid(), me.gid()));
 }
 
 #[tokio::test]
@@ -1309,6 +1471,17 @@ fn held(path: &Path) -> bool {
     })
 }
 
+/// Whether `path` is let go (held open no more) within a few seconds.
+async fn let_go_soon(path: &Path) -> bool {
+    for _ in 0..50 {
+        if !held(path) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
+}
+
 fn piece(offset: u64, length: u64) -> proto::OpenRequest {
     proto::OpenRequest {
         request: Some(proto::open_request::Request::Piece(proto::Piece {
@@ -1639,6 +1812,222 @@ async fn init_holds_so_many_files_open_at_most_and_lets_an_idle_one_go() {
     );
 }
 
+/// A directory being listed is held as an opened file is: counted with
+/// them, so that one more listing, or one more Open, is refused
+/// RESOURCE_EXHAUSTED past the most; and a listing no one takes from for so
+/// long is let go, its directory closed, and fails: never ends as if whole.
+#[tokio::test]
+async fn a_listing_is_held_as_an_opened_file_is_and_let_go_when_no_one_takes_from_it() {
+    const NAMES: usize = 5000;
+    let machine = Machine::start().await;
+    let at = machine.at("/home/me/many");
+    fs::create_dir(&at).unwrap();
+    // Names long enough that each entry's frame is one h2 takes as no
+    // overhead (256 bytes or more): the listings below are held unread, and
+    // small frames held so would have h2 end the whole connection.
+    for n in 0..NAMES {
+        fs::write(at.join(format!("{n:0>200}")), b"").unwrap();
+    }
+    fs::write(machine.at("/home/me/f"), b"contents").unwrap();
+    let listing = || ListRequest {
+        path: b"many".to_vec(),
+        user: machine.user.clone(),
+    };
+    let mut listings = Vec::new();
+    for _ in 0..super::MOST_HELD {
+        let mut answers = machine
+            .client
+            .clone()
+            .list(listing())
+            .await
+            .unwrap()
+            .into_inner();
+        answers.next().await.unwrap().unwrap();
+        listings.push(answers);
+    }
+    let refused = machine
+        .client
+        .clone()
+        .list(listing())
+        .await
+        .map(|_| ())
+        .expect_err("one listing more is refused");
+    assert_eq!(refused.code(), Code::ResourceExhausted, "{refused:?}");
+    let refused = machine
+        .client
+        .clone()
+        .open(tokio_stream::iter([opening(b"f")]).chain(tokio_stream::pending()))
+        .await
+        .map(|_| ())
+        .expect_err("and so is an Open");
+    assert_eq!(refused.code(), Code::ResourceExhausted, "{refused:?}");
+    drop(listings.pop());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    machine
+        .client
+        .clone()
+        .list(listing())
+        .await
+        .expect("one let go, another listed");
+
+    tokio::time::sleep(super::IDLE + Duration::from_millis(300)).await;
+    assert!(
+        let_go_soon(&at).await,
+        "its directory closed after no one took from it for so long"
+    );
+    let mut answers = listings.pop().unwrap();
+    let mut taken = 1;
+    let ended = loop {
+        match answers.next().await {
+            Some(Ok(_)) => taken += 1,
+            Some(Err(status)) => break Some(status),
+            None => break None,
+        }
+    };
+    let failed = ended.expect("a listing let go fails, never ends as if whole");
+    assert_eq!(failed.code(), Code::Aborted, "{failed:?}");
+    assert!(taken < NAMES, "{taken}");
+}
+
+fn browsing(path: &[u8], user: Option<String>) -> BrowseRequest {
+    BrowseRequest {
+        request: Some(proto::browse_request::Request::Start(BrowseStart {
+            path: path.to_vec(),
+            user,
+        })),
+    }
+}
+
+fn page_of(most: u32) -> BrowseRequest {
+    BrowseRequest {
+        request: Some(proto::browse_request::Request::Page(PageAsk { most })),
+    }
+}
+
+/// The entries of the page `answers` gives next; None when it says no page.
+async fn next_page(
+    answers: &mut tonic::Streaming<proto::Browsed>,
+) -> Result<Option<Vec<Entry>>, tonic::Status> {
+    match answers.message().await? {
+        Some(proto::Browsed {
+            browsed: Some(proto::browsed::Browsed::Page(page)),
+        }) => Ok(Some(page.entries)),
+        Some(other) => panic!("not a page: {other:?}"),
+        None => Ok(None),
+    }
+}
+
+/// A directory browsed gives its entry, then a page of at most what is asked
+/// (and at most a hundred) each time one is asked, every name once, and an
+/// empty page once all are given; nothing comes that was not asked.
+#[tokio::test]
+async fn a_directory_browsed_gives_a_page_each_time_one_is_asked() {
+    const NAMES: usize = 250;
+    let machine = Machine::start().await;
+    let at = machine.at("/home/me/many");
+    fs::create_dir(&at).unwrap();
+    for n in 0..NAMES {
+        fs::write(at.join(format!("f{n}")), b"").unwrap();
+    }
+    let (ask, asked) = mpsc::channel(2);
+    ask.send(browsing(b"many", machine.user.clone()))
+        .await
+        .unwrap();
+    let mut answers = machine
+        .client
+        .clone()
+        .browse(ReceiverStream::new(asked))
+        .await
+        .unwrap()
+        .into_inner();
+    let first = answers.message().await.unwrap().unwrap();
+    assert!(
+        matches!(&first.browsed, Some(proto::browsed::Browsed::Directory(entry)) if entry.name == b"many"),
+        "{first:?}"
+    );
+    let mut names = std::collections::BTreeSet::new();
+    let mut sizes = Vec::new();
+    loop {
+        ask.send(page_of(1000)).await.unwrap();
+        let page = next_page(&mut answers).await.unwrap().expect("a page");
+        if page.is_empty() {
+            break;
+        }
+        sizes.push(page.len());
+        for entry in page {
+            assert!(names.insert(entry.name), "told twice");
+        }
+    }
+    assert_eq!(names.len(), NAMES);
+    assert_eq!(sizes, [100, 100, 50], "at most a hundred a page");
+    ask.send(page_of(3)).await.unwrap();
+    assert_eq!(
+        next_page(&mut answers).await.unwrap(),
+        Some(Vec::new()),
+        "and empty after"
+    );
+    drop(ask);
+    assert_eq!(next_page(&mut answers).await.unwrap(), None);
+}
+
+/// A directory browsed is held as an opened file is: counted with them, so
+/// that one more browse, or one more Open, is refused RESOURCE_EXHAUSTED
+/// past the most; one whose caller asks nothing for so long is let go, and
+/// a page asked after fails, never reads as its end.
+#[tokio::test]
+async fn a_directory_browsed_is_held_as_an_opened_file_is_and_let_go_when_idle() {
+    let machine = Machine::start().await;
+    let at = machine.at("/home/me/many");
+    fs::create_dir(&at).unwrap();
+    fs::write(at.join("a"), b"").unwrap();
+    fs::write(machine.at("/home/me/f"), b"contents").unwrap();
+    let open_one = || async {
+        let (ask, asked) = mpsc::channel(2);
+        ask.send(browsing(b"many", machine.user.clone()))
+            .await
+            .unwrap();
+        let answers = machine
+            .client
+            .clone()
+            .browse(ReceiverStream::new(asked))
+            .await;
+        (ask, answers)
+    };
+    let mut browses = Vec::new();
+    for _ in 0..super::MOST_HELD {
+        let (ask, answers) = open_one().await;
+        let mut answers = answers.unwrap().into_inner();
+        answers.message().await.unwrap().expect("its entry");
+        browses.push((ask, answers));
+    }
+    let (_, refused) = open_one().await;
+    let refused = refused.map(|_| ()).expect_err("one browse more is refused");
+    assert_eq!(refused.code(), Code::ResourceExhausted, "{refused:?}");
+    let refused = machine
+        .client
+        .clone()
+        .open(tokio_stream::iter([opening(b"f")]).chain(tokio_stream::pending()))
+        .await
+        .map(|_| ())
+        .expect_err("and so is an Open");
+    assert_eq!(refused.code(), Code::ResourceExhausted, "{refused:?}");
+    drop(browses.pop());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (_still, again) = open_one().await;
+    again.expect("one let go, another browsed");
+
+    tokio::time::sleep(super::IDLE + Duration::from_millis(300)).await;
+    assert!(
+        let_go_soon(&at).await,
+        "its directory closed after nothing was asked for so long"
+    );
+    let (ask, mut answers) = browses.pop().unwrap();
+    let _ = ask.send(page_of(10)).await;
+    let after = next_page(&mut answers).await;
+    let failed = after.expect_err("a page asked of a directory let go fails, never as its end");
+    assert_eq!(failed.code(), Code::Aborted, "{failed:?}");
+}
+
 /// Measurement only: fs write and read through init at 1 MiB and 1 GiB, and
 /// a write of 10,000 small pieces, on the file system TMPDIR is on.
 #[tokio::test(flavor = "multi_thread")]
@@ -1724,5 +2113,76 @@ async fn measure_fs_through_init() {
         median(small.clone()).0,
         median(small.clone()).1,
         median(small).2
+    );
+}
+
+/// A browse as a user the machine lacks is refused at once, as a List is:
+/// its work never runs, and its refusal is said.
+#[tokio::test]
+async fn a_directory_browsed_as_a_user_the_machine_lacks_is_refused() {
+    let machine = Machine::start().await;
+    fs::create_dir(machine.at("/home/me/many")).unwrap();
+    let lacked = Some("no-such-user".to_owned());
+    let mut answers = machine
+        .client
+        .clone()
+        .list(ListRequest {
+            path: b"many".to_vec(),
+            user: lacked.clone(),
+        })
+        .await
+        .map(tonic::Response::into_inner);
+    let listed = match &mut answers {
+        Ok(answers) => answers.next().await.expect("an answer").map(|_| ()),
+        Err(status) => Err(status.clone()),
+    }
+    .expect_err("a List is refused");
+    let (ask, asked) = mpsc::channel(2);
+    ask.send(browsing(b"many", lacked)).await.unwrap();
+    let browsed = tokio::time::timeout(
+        Duration::from_secs(5),
+        machine.client.clone().browse(ReceiverStream::new(asked)),
+    )
+    .await
+    .expect("a browse is answered")
+    .map(|_| ())
+    .expect_err("and so is a browse");
+    assert_eq!(browsed.code(), listed.code(), "{browsed:?} {listed:?}");
+    assert_eq!(
+        browsed.message(),
+        "the machine has no such user",
+        "{browsed:?}"
+    );
+}
+
+/// A page asked of none is a whole page, never an empty one that reads as
+/// the end.
+#[tokio::test]
+async fn a_page_asked_of_none_is_a_whole_page() {
+    let machine = Machine::start().await;
+    let at = machine.at("/home/me/some");
+    fs::create_dir(&at).unwrap();
+    for n in 0..3 {
+        fs::write(at.join(format!("f{n}")), b"").unwrap();
+    }
+    let (ask, asked) = mpsc::channel(2);
+    ask.send(browsing(b"some", machine.user.clone()))
+        .await
+        .unwrap();
+    let mut answers = machine
+        .client
+        .clone()
+        .browse(ReceiverStream::new(asked))
+        .await
+        .unwrap()
+        .into_inner();
+    answers.message().await.unwrap().unwrap();
+    ask.send(page_of(0)).await.unwrap();
+    assert_eq!(
+        next_page(&mut answers)
+            .await
+            .unwrap()
+            .map(|page| page.len()),
+        Some(3)
     );
 }

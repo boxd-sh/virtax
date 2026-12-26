@@ -1912,15 +1912,17 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         // What a pass that applied everything mended by the way: a map
         // emptied behind the worker, a link's card remade, a device for
         // names gone. Passes apply only what changes, so this look does.
+        // A device of the worker's with another hardware address than the
+        // gateway's is given it again, and each put right or failing says so
+        // itself: which devices is taken under the lock, the host is asked
+        // with none held.
+        let wanted = network
+            .lock()
+            .expect("the network is not poisoned")
+            .hardware_wanted();
+        virtax_network::keep_the_hardware(&wanted);
         let drifted = {
             let mut network = network.lock().expect("the network is not poisoned");
-            // A device of the worker's with another hardware address than
-            // the gateway's is given it again here, and says so itself.
-            if let Err(error) = network.keep_the_hardware() {
-                tracing::warn!(
-                    "the hardware addresses of the worker's devices cannot be looked at: {error:#}"
-                );
-            }
             match network.drifted() {
                 Ok(Some(why)) => {
                     network.redo();

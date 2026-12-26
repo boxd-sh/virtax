@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -39,7 +39,7 @@ const CONVERSATIONS: usize = 16;
 const FORWARDED: usize = 16;
 const BIND_AGAIN: Duration = Duration::from_secs(1);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Transport {
     Udp,
     Tcp,
@@ -397,9 +397,23 @@ async fn forward(
             Transport::Tcp => tokio::time::timeout(UPSTREAM, over_tcp(question, id, *server)).await,
         };
         match asked {
-            Ok(Ok(answer)) => return Some(answer),
+            Ok(Ok(answer)) => {
+                let again = failing().remove(&(*server, transport));
+                if again {
+                    tracing::info!(%server, ?transport, "a name server that could not be asked answers again");
+                }
+                return Some(answer);
+            }
             Ok(Err(error)) => {
-                tracing::debug!(%server, error = %error, "a name server did not answer")
+                let first = failing().insert((*server, transport));
+                match first {
+                    true => {
+                        tracing::warn!(%server, ?transport, error = %error, "a name server cannot be asked: machines' questions go to the next, and are answered as failed when none answers; said again once it answers")
+                    }
+                    false => {
+                        tracing::debug!(%server, error = %error, "a name server did not answer")
+                    }
+                }
             }
             Err(_) => tracing::debug!(%server, "a name server did not answer in time"),
         }
@@ -407,8 +421,24 @@ async fn forward(
     unanswered(question)
 }
 
+/// The name servers that could not be asked, by how, since they last
+/// answered: each is said once, when it first fails, not at every question.
+fn failing() -> std::sync::MutexGuard<'static, BTreeSet<(SocketAddr, Transport)>> {
+    static FAILING: Mutex<BTreeSet<(SocketAddr, Transport)>> = Mutex::new(BTreeSet::new());
+    FAILING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Where a question to `server` is sent from: any address of its own family,
+/// so that a server at an IPv6 address is asked as one at an IPv4 address.
+fn from_for(server: SocketAddr) -> SocketAddr {
+    match server {
+        SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+        SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+    }
+}
+
 async fn over_udp(question: &[u8], id: &[u8], server: SocketAddr) -> io::Result<Vec<u8>> {
-    let socket = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)).await?;
+    let socket = UdpSocket::bind(from_for(server)).await?;
     socket.connect(server).await?;
     socket.send(question).await?;
     // The room for an answer is taken only once one is there: a question
@@ -1384,7 +1414,11 @@ mod tests {
     }
 
     async fn fake_upstream() -> (SocketAddr, tokio::task::JoinHandle<()>) {
-        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        fake_upstream_at("127.0.0.1:0").await
+    }
+
+    async fn fake_upstream_at(at: &str) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let socket = UdpSocket::bind(at).await.unwrap();
         let at = socket.local_addr().unwrap();
         let serving = tokio::spawn(async move {
             let mut buffer = vec![0; LARGEST];
@@ -1420,6 +1454,21 @@ mod tests {
         assert_eq!(reply.metadata.id, 4242);
         assert!(reply.metadata.truncation);
         assert_eq!(reply.metadata.response_code, ResponseCode::NXDomain);
+        serving.abort();
+    }
+
+    #[tokio::test]
+    async fn a_name_server_at_an_ipv6_address_is_asked_over_udp() {
+        let (upstream, serving) = fake_upstream_at("[::1]:0").await;
+        let question = question("example.com.", RecordType::A);
+        let reply = forward(&question, &[upstream], Transport::Udp)
+            .await
+            .unwrap();
+        assert_eq!(
+            reply,
+            upstream_answer(&question),
+            "its answer is passed back, not a failure"
+        );
         serving.abort();
     }
 

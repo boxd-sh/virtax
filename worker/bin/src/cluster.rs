@@ -504,6 +504,10 @@ pub struct Local {
     /// more of it, as a worker's view lags a change it has not applied yet.
     #[cfg(test)]
     behind: Mutex<std::collections::BTreeMap<VolumeName, ChainSeen>>,
+    /// The room a test's cluster says for live layers (free, kept), in
+    /// segments; none, as a stand-in that does not say it, by default.
+    #[cfg(test)]
+    pool_room: Mutex<Option<(u64, u64)>>,
 }
 
 impl Local {
@@ -536,6 +540,8 @@ impl Local {
             rules: std::sync::atomic::AtomicU32::new(0),
             #[cfg(test)]
             behind: Mutex::default(),
+            #[cfg(test)]
+            pool_room: Mutex::default(),
         })
     }
 
@@ -655,6 +661,8 @@ impl Local {
             rules: std::sync::atomic::AtomicU32::new(0),
             #[cfg(test)]
             behind: Mutex::default(),
+            #[cfg(test)]
+            pool_room: Mutex::default(),
         }
     }
 
@@ -717,6 +725,12 @@ fn store(
 }
 
 impl Local {
+    /// Says, for a test, the room this cluster answers for live layers.
+    #[cfg(test)]
+    pub fn say_pool_room(&self, room: Option<(u64, u64)>) {
+        *self.pool_room.lock().expect("the room is not poisoned") = room;
+    }
+
     /// Why the cluster takes `change` from no worker but another: a report of
     /// a machine the cluster has on a worker, from a worker it is neither on
     /// nor moving to, as the cluster's own apply refuses it (NotItsWorker).
@@ -745,6 +759,11 @@ impl Local {
 impl Cluster for Local {
     fn node(&self) -> &NodeName {
         &self.node
+    }
+
+    #[cfg(test)]
+    async fn pool_room(&self) -> Option<(u64, u64)> {
+        *self.pool_room.lock().expect("the room is not poisoned")
     }
 
     #[cfg(test)]

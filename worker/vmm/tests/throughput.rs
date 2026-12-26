@@ -102,7 +102,12 @@ async fn shell(vmm: &mut VmmClient<Channel>, script: &str) -> String {
                 output.extend(bytes);
             }
             Some(init::written::Written::Exited(_)) => break,
-            Some(init::written::Written::Taken(_)) | None => {}
+            Some(
+                init::written::Written::Taken(_)
+                | init::written::Written::Joined(_)
+                | init::written::Written::Missed(_),
+            )
+            | None => {}
         }
     }
     String::from_utf8_lossy(&output).into_owned()
@@ -260,7 +265,12 @@ async fn exec_output(vmm: &mut VmmClient<Channel>, script: String) -> (u64, usiz
                 assert_eq!(exited.exited, Some(init::exited::Exited::Code(0)));
                 break;
             }
-            Some(init::written::Written::Taken(_)) | None => {}
+            Some(
+                init::written::Written::Taken(_)
+                | init::written::Written::Joined(_)
+                | init::written::Written::Missed(_),
+            )
+            | None => {}
         }
     }
     (got, messages)

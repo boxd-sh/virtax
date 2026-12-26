@@ -611,7 +611,11 @@ fn a_device_for_names_removed_behind_the_network_is_found_and_made_again_by_the_
 #[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
 fn a_device_for_names_given_another_hardware_address_has_the_gateway_s_again_at_the_look() {
     isolated("hardware-names", |settings| {
-        let (mut network, _own, _connected) = two_scopes_at_one_address(settings);
+        let (network, _own, _connected) = two_scopes_at_one_address(settings);
+        // Past the looks soon after each device's setting up, so that this
+        // look alone finds the address set behind the worker.
+        let soon: Duration = crate::network::HARDWARE_SOON.iter().sum();
+        std::thread::sleep(soon + Duration::from_millis(500));
         let name = crate::names_device(vni(VNI));
         let gateway = maps::hardware(GATEWAY.octets()).to_vec();
         let mut netlink = Netlink::open().expect("a netlink socket");
@@ -621,7 +625,7 @@ fn a_device_for_names_given_another_hardware_address_has_the_gateway_s_again_at_
             Some(gateway.clone())
         );
         sh(&format!("ip link set {name} address 12:c0:8f:85:e5:1b"));
-        let put_right = network.keep_the_hardware().expect("looked");
+        let put_right = crate::keep_the_hardware(&network.hardware_wanted()).put_right;
         assert!(
             put_right.iter().any(|(device, _)| *device == name),
             "{put_right:?}"

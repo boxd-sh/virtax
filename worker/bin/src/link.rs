@@ -781,6 +781,21 @@ impl Order {
             _ => self == other,
         }
     }
+
+    /// What is left of this order, as it was sent, in `waiting`, an order
+    /// that still waits for its answer: the same order, or a bring of the
+    /// layers of it that are not here yet (one answered in part as each
+    /// layer comes). None when `waiting` is nothing of it.
+    fn left_in(&self, waiting: &Order) -> Option<Order> {
+        match (self, waiting) {
+            (Order::Bring(sent), Order::Bring(left))
+                if !left.is_empty() && left.iter().all(|layer| sent.contains(layer)) =>
+            {
+                Some(waiting.clone())
+            }
+            _ => waiting.same(self).then(|| self.clone()),
+        }
+    }
 }
 
 impl Hearing {
@@ -1193,7 +1208,9 @@ impl Hearing {
         self.answered(|waiting| cut.iter().any(|order| waiting.same(order)));
     }
 
-    /// The orders of `sent` that are not answered yet.
+    /// What is left of the orders of `sent` that are not answered yet: of a
+    /// bring answered in part, the layers not here yet. Each waiting order is
+    /// the rest of one sent order at most.
     fn still_unanswered(
         &self,
         sent: &[(Order, Option<virtax_program::TraceContext>)],
@@ -1202,9 +1219,37 @@ impl Hearing {
             .unanswered
             .lock()
             .expect("the unanswered orders are not poisoned");
+        // Each waiting order is given once, as the rest of one order sent:
+        // first every order still waiting as it was sent, then a bring
+        // answered in part for each sent bring that has none yet.
+        let mut used = vec![false; unanswered.len()];
+        let mut rest: Vec<Option<Order>> = sent
+            .iter()
+            .map(|(order, _)| {
+                let at = unanswered
+                    .iter()
+                    .enumerate()
+                    .position(|(at, waiting)| !used[at] && waiting.same(order))?;
+                used[at] = true;
+                Some(order.clone())
+            })
+            .collect();
+        for ((order, _), found) in sent.iter().zip(rest.iter_mut()) {
+            if found.is_some() {
+                continue;
+            }
+            let at = unanswered
+                .iter()
+                .enumerate()
+                .position(|(at, waiting)| !used[at] && order.left_in(waiting).is_some());
+            if let Some(at) = at {
+                used[at] = true;
+                *found = order.left_in(&unanswered[at]);
+            }
+        }
         sent.iter()
-            .filter(|(order, _)| unanswered.iter().any(|waiting| waiting.same(order)))
-            .cloned()
+            .zip(rest)
+            .filter_map(|((_, trace), rest)| rest.map(|rest| (rest, trace.clone())))
             .collect()
     }
 
@@ -1521,14 +1566,18 @@ pub async fn heard_for_test<C: Cluster>(cluster: &C, heard: &Hearing, told: wire
 /// Says, for each machine on this worker, whether one of its disks waits
 /// for room in the pool or on this worker's own disk, as the storage server
 /// told; a storage server of a build before the latter tells no disk of it.
-fn told_waiting<C: Cluster>(cluster: &C, waiting: wire::TellWaiting) {
+async fn told_waiting<C: Cluster>(cluster: &C, waiting: wire::TellWaiting) {
     use crate::waiting::{Source, over, says};
     let pool: BTreeSet<String> = waiting.volumes.into_iter().collect();
     let here: BTreeSet<String> = waiting.disk.into_iter().collect();
     let state = cluster.state();
-    let pool_why = cluster
-        .no_piece()
-        .unwrap_or_else(|| String::from("its disk waits for room in the pool to be freed"));
+    let pool_why = match cluster.no_piece() {
+        Some(why) => why,
+        None => match pool.is_empty() {
+            true => String::new(),
+            false => pool_waits(cluster, state.segment).await,
+        },
+    };
     let here_why = format!(
         "its disk waits for room on the worker {}'s own disk, which has {} free, under the {} it keeps for itself",
         cluster.node(),
@@ -1554,6 +1603,21 @@ fn told_waiting<C: Cluster>(cluster: &C, waiting: wire::TellWaiting) {
                 false => over(id, source),
             }
         }
+    }
+}
+
+/// What a disk waiting for room in the pool says: what the pool has free for
+/// this worker, and what it keeps for new disks, points and memory, as the
+/// worker's own disk's words have them; as before when the cluster cannot say.
+async fn pool_waits<C: Cluster>(cluster: &C, segment: u64) -> String {
+    match cluster.pool_room().await {
+        Some((free, kept)) => format!(
+            "its disk waits for room in the pool, which has {} free for the worker {}, under the {} it keeps for new disks, points and memory",
+            in_gib(free.saturating_mul(segment)),
+            cluster.node(),
+            in_gib(kept.saturating_mul(segment))
+        ),
+        None => String::from("its disk waits for room in the pool to be freed"),
     }
 }
 
@@ -1866,7 +1930,7 @@ async fn hear<C: Cluster>(
                             .collect(),
                     );
                 }
-                T::Waiting(waiting) => told_waiting(cluster, waiting),
+                T::Waiting(waiting) => told_waiting(cluster, waiting).await,
                 T::Saving(saving) => heard.change(|heard| {
                     heard.saving.insert(
                         MemoryLayerName::from(saving.layer),
@@ -2689,6 +2753,8 @@ pub async fn answer<C: Cluster>(cluster: &C, asked: wire::Asked) -> wire::Answer
 
 #[cfg(test)]
 mod answer_tests;
+#[cfg(test)]
+mod bring_again_tests;
 #[cfg(test)]
 mod dropped_tests;
 #[cfg(test)]

@@ -62,7 +62,9 @@ async fn run(
             written::Written::Output(bytes) => seen.output += &String::from_utf8_lossy(&bytes),
             written::Written::Errors(bytes) => seen.errors += &String::from_utf8_lossy(&bytes),
             written::Written::Exited(exited) => seen.exited = exited.exited,
-            written::Written::Taken(_) => {}
+            written::Written::Taken(_)
+            | written::Written::Joined(_)
+            | written::Written::Missed(_) => {}
         }
     }
     drop(send);
@@ -101,6 +103,7 @@ async fn what_is_typed_is_the_commands_input_until_the_end() {
         vec![
             typed(typed::Typed::Chunk(Chunk {
                 bytes: b"typed in\n".to_vec(),
+                ended: false,
             })),
             typed(typed::Typed::End(true)),
         ],

@@ -20,6 +20,15 @@ const LOGIN_SHELL: &str =
 const FAILED: u32 = 1;
 const ERRORS: u32 = 1;
 const TYPED_WAITING: usize = 64;
+/// The most of what a person typed that is kept, to be typed again into a
+/// command joined again from what it had read.
+const TYPED_KEPT: usize = 4 << 20;
+/// The piece what is typed again is sent in.
+const TYPED_AGAIN_PIECE: usize = 32 << 10;
+/// How long a join is given to say what the command read: init says it
+/// first and at once; one before joins said it never does, and the join then
+/// goes on with nothing typed again.
+const JOINED_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 const SFTP_PIPE: usize = 256 * 1024;
 
 /// How soon a join that found nobody inside to answer is tried again.
@@ -295,7 +304,7 @@ async fn exec(
     );
     let (typing, typed) = mpsc::channel(TYPED_WAITING);
     let (first, inside) = mpsc::channel(TYPED_WAITING);
-    let (target, aimed) = tokio::sync::watch::channel(first);
+    let target = std::sync::Arc::new(Target::at(first));
     let mut written = match signed.init.exec(exec, inside).await {
         Ok(written) => written,
         Err(error) => {
@@ -309,20 +318,48 @@ async fn exec(
         }
     };
     let typing = tokio::spawn(type_in(reading, typing));
-    let pumping = tokio::spawn(aim(typed, aimed));
+    let pumping = tokio::spawn(aim(typed, std::sync::Arc::clone(&target)));
     let id = writing.id();
+    // How many bytes of what the command wrote the person has had: a join
+    // goes on exactly after them.
+    let mut had = 0u64;
+    let mut next: Option<Written> = None;
+    let mut replaying: Option<tokio::task::JoinHandle<()>> = None;
     loop {
-        let broke = match written.recv().await {
+        let said = match next.take() {
+            Some(said) => Some(said),
+            None => written.recv().await,
+        };
+        let broke = match said {
             None => false,
             Some(Written::Unavailable) => true,
             Some(Written::Output(bytes)) => {
+                had += bytes.len() as u64;
                 if writing.data_bytes(bytes).await.is_err() {
                     break;
                 }
                 continue;
             }
             Some(Written::Errors(bytes)) => {
+                had += bytes.len() as u64;
                 if writing.extended_data_bytes(ERRORS, bytes).await.is_err() {
+                    break;
+                }
+                continue;
+            }
+            Some(Written::Joined(read)) => {
+                tracing::warn!(machine = %signed.machine, exec = %name, read, "a join said what its command read later than the gateway waits: what the person typed that the command had not read is not typed again");
+                continue;
+            }
+            Some(Written::Missed(gone)) => {
+                had += gone;
+                tracing::warn!(machine = %signed.machine, gone, "what a command wrote while its call was broken is not all kept");
+                let said = format!("{gone} bytes the command wrote meanwhile are gone\r\n");
+                if writing
+                    .extended_data_bytes(ERRORS, Bytes::from(said))
+                    .await
+                    .is_err()
+                {
                     break;
                 }
                 continue;
@@ -349,8 +386,16 @@ async fn exec(
                 break;
             }
         };
-        match rejoin(&signed, &name, &target).await {
-            Ok(again) => written = again,
+        if let Some(replaying) = replaying.take() {
+            replaying.abort();
+        }
+        target.aim_at(None).await;
+        match rejoin(&signed, &name, had, &target).await {
+            Ok((again, first, replay)) => {
+                written = again;
+                next = first;
+                replaying = Some(replay);
+            }
             Err(why) => {
                 let _ = writing
                     .extended_data_bytes(ERRORS, Bytes::from(not_joined(broke, &why)))
@@ -361,6 +406,9 @@ async fn exec(
     }
     typing.abort();
     pumping.abort();
+    if let Some(replaying) = replaying {
+        replaying.abort();
+    }
     end(&writing, None).await;
 }
 
@@ -375,25 +423,154 @@ fn not_joined(broke: bool, why: &str) -> String {
     }
 }
 
-/// Passes what the person types to whichever call has the command now.
-async fn aim(
-    mut typed: mpsc::Receiver<Typed>,
-    aimed: tokio::sync::watch::Receiver<mpsc::Sender<Typed>>,
-) {
+/// The call that has the person's command now, none while it is joined
+/// again; what the person typed, the last [`TYPED_KEPT`] of it, so that a
+/// command joined again is typed again what it had not read; and what the
+/// person gave while there was no call, to be given once there is one.
+struct Aimed {
+    to: Option<mpsc::Sender<Typed>>,
+    /// Whether the call that has it now was typed again what was kept.
+    typed_again: bool,
+    typed: std::collections::VecDeque<u8>,
+    /// Where in all that was typed the bytes kept begin.
+    typed_from: u64,
+    held: std::collections::VecDeque<Typed>,
+    /// The bytes of the chunks held, and how many of what is held are not.
+    held_bytes: usize,
+    held_other: usize,
+}
+
+impl Aimed {
+    fn keep(&mut self, bytes: &[u8]) {
+        self.typed.extend(bytes);
+        let over = self.typed.len().saturating_sub(TYPED_KEPT);
+        self.typed.drain(..over);
+        self.typed_from += over as u64;
+    }
+
+    /// What was typed from byte `read` on, of what is kept.
+    fn from(&self, read: u64) -> Vec<u8> {
+        let skip = usize::try_from(read.saturating_sub(self.typed_from)).unwrap_or(usize::MAX);
+        self.typed.iter().skip(skip).copied().collect()
+    }
+
+    /// Holds `said` while there is no call, when there is room: at most
+    /// [`TYPED_WAITING`] that are not chunks and [`TYPED_KEPT`] bytes of
+    /// chunks; given back when there is not.
+    fn hold(&mut self, said: Typed) -> Result<(), Typed> {
+        match &said {
+            Typed::Chunk(bytes) if self.held_bytes + bytes.len() <= TYPED_KEPT => {
+                self.held_bytes += bytes.len();
+            }
+            Typed::Chunk(_) => return Err(said),
+            _ if self.held_other < TYPED_WAITING => self.held_other += 1,
+            _ => return Err(said),
+        }
+        self.held.push_back(said);
+        Ok(())
+    }
+}
+
+/// Where what the person types goes, and a word each time that changes.
+struct Target {
+    aimed: tokio::sync::Mutex<Aimed>,
+    changed: tokio::sync::watch::Sender<u64>,
+}
+
+impl Target {
+    fn at(to: mpsc::Sender<Typed>) -> Self {
+        Self {
+            aimed: tokio::sync::Mutex::new(Aimed {
+                to: Some(to),
+                typed_again: false,
+                typed: std::collections::VecDeque::new(),
+                typed_from: 0,
+                held: std::collections::VecDeque::new(),
+                held_bytes: 0,
+                held_other: 0,
+            }),
+            changed: tokio::sync::watch::channel(0).0,
+        }
+    }
+
+    /// Aims what is typed at `to`, or holds it while `to` is none.
+    async fn aim_at(&self, to: Option<mpsc::Sender<Typed>>) {
+        let mut aimed = self.aimed.lock().await;
+        aimed.to = to;
+        aimed.typed_again = false;
+        drop(aimed);
+        self.changed.send_modify(|changed| *changed += 1);
+    }
+}
+
+/// Passes what the person types to whichever call has the command now,
+/// keeping it as it goes, and holding it while there is none. What could
+/// not reach a call that broke is given to the next one: a chunk only when
+/// that one was not typed again what was kept, which has it.
+async fn aim(mut typed: mpsc::Receiver<Typed>, target: std::sync::Arc<Target>) {
+    let mut changed = target.changed.subscribe();
     while let Some(said) = typed.recv().await {
-        let to = aimed.borrow().clone();
-        let _ = to.send(said).await;
+        if let Typed::Chunk(bytes) = &said {
+            target.aimed.lock().await.keep(bytes);
+        }
+        let mut said = said;
+        let mut tried = false;
+        loop {
+            changed.mark_unchanged();
+            let to = {
+                let mut aimed = target.aimed.lock().await;
+                match aimed.to.clone() {
+                    Some(_) if tried && aimed.typed_again && matches!(said, Typed::Chunk(_)) => {
+                        break;
+                    }
+                    Some(to) => to,
+                    None => match aimed.hold(said) {
+                        Ok(()) => break,
+                        Err(back) => {
+                            said = back;
+                            drop(aimed);
+                            let _ = changed.changed().await;
+                            continue;
+                        }
+                    },
+                }
+            };
+            tokio::select! {
+                permit = to.reserve() => match permit {
+                    Ok(permit) => {
+                        permit.send(said);
+                        break;
+                    }
+                    Err(_) => {
+                        tried = true;
+                        let _ = changed.changed().await;
+                    }
+                },
+                _ = changed.changed() => tried = true,
+            }
+        }
     }
 }
 
 /// Joins a command whose call broke again where the machine is: once the
 /// machine runs, as often as nobody inside answers yet, for as long as a
-/// session waits for a machine to land.
+/// session waits for a machine to land. The join goes on after the `had`
+/// bytes the person has had, and what the person typed that the command had
+/// not read is typed again before anything typed since: with what the join
+/// said first when it is not that.
 async fn rejoin(
     signed: &Signed,
     name: &str,
-    target: &tokio::sync::watch::Sender<mpsc::Sender<Typed>>,
-) -> Result<mpsc::Receiver<Written>, String> {
+    had: u64,
+    target: &std::sync::Arc<Target>,
+) -> Result<
+    (
+        mpsc::Receiver<Written>,
+        Option<Written>,
+        tokio::task::JoinHandle<()>,
+    ),
+    String,
+> {
     let until = tokio::time::Instant::now() + super::server::LANDING;
     loop {
         let left = until.saturating_duration_since(tokio::time::Instant::now());
@@ -406,11 +583,20 @@ async fn rejoin(
             return Err(format!("the machine {} is not running", signed.machine));
         }
         let (aim, inside) = mpsc::channel(TYPED_WAITING);
-        target.send_replace(aim);
-        match signed.init.join(name, inside).await {
-            Ok(again) => {
+        match signed.init.join(name, had, inside).await {
+            Ok(mut again) => {
+                let first = tokio::time::timeout(JOINED_WAIT, again.recv())
+                    .await
+                    .unwrap_or(None);
+                let (read, first) = match first {
+                    Some(Written::Joined(read)) => (Some(read), None),
+                    // An init before joins said what was read types again
+                    // nothing.
+                    other => (None, other),
+                };
+                let replay = tokio::spawn(type_again(std::sync::Arc::clone(target), aim, read));
                 tracing::info!(machine = %signed.machine, exec = name, "a command whose call broke is joined again");
-                return Ok(again);
+                return Ok((again, first, replay));
             }
             Err(JoinFailed::NoSuchExec(_)) => {
                 return Err(String::from("the command is no longer kept in the machine"));
@@ -426,6 +612,42 @@ async fn rejoin(
             }
         }
     }
+}
+
+/// Types into a command joined again, through `to`, what it had not read of
+/// what was kept, from `read` when its init said it, then what the person
+/// gave meanwhile (only what is not a chunk when what was kept is typed
+/// again, which has the chunks), then aims at `to` what is typed from now
+/// on: all under the lock, so that nothing typed since goes before. A task of
+/// its own, while the session reads on what the command writes.
+async fn type_again(target: std::sync::Arc<Target>, to: mpsc::Sender<Typed>, read: Option<u64>) {
+    let mut aimed = target.aimed.lock().await;
+    if let Some(read) = read {
+        for piece in aimed.from(read).chunks(TYPED_AGAIN_PIECE) {
+            if to
+                .send(Typed::Chunk(Bytes::copy_from_slice(piece)))
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+    }
+    while let Some(said) = aimed.held.front().cloned() {
+        let chunk = matches!(said, Typed::Chunk(_));
+        if (!chunk || read.is_none()) && to.send(said.clone()).await.is_err() {
+            return;
+        }
+        aimed.held.pop_front();
+        match said {
+            Typed::Chunk(bytes) => aimed.held_bytes -= bytes.len(),
+            _ => aimed.held_other -= 1,
+        }
+    }
+    aimed.to = Some(to);
+    aimed.typed_again = read.is_some();
+    drop(aimed);
+    target.changed.send_modify(|changed| *changed += 1);
 }
 
 async fn type_in(mut reading: ChannelReadHalf, typing: mpsc::Sender<Typed>) {

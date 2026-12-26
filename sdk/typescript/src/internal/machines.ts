@@ -822,13 +822,34 @@ export class Machines$ implements Machines {
     if (options.keep !== undefined) exec["keep"] = options.keep;
     const { machine: id, ...rest } = exec;
     await call.send({ start: { machine: id, exec: rest } });
+    const again =
+      options.keep === true && options.as !== undefined ? this.again(machine, options.as) : undefined;
+    return started(call, new Kept(), 0, again);
+  }
+
+  async join(machine: OciMachine | MachineId, as: string, options: { had?: number } & Cancel = {}): Promise<Process> {
+    const call = this.wire.duplex("Inside", "Join", options);
+    const start: W = { machine: inward("machine", ref(machine)), exec: as };
+    if (options.had !== undefined) start["had"] = options.had;
+    await call.send({ start });
     return started(call);
   }
 
-  async join(machine: OciMachine | MachineId, as: string, options: Cancel = {}): Promise<Process> {
-    const call = this.wire.duplex("Inside", "Join", options);
-    await call.send({ start: { machine: inward("machine", ref(machine)), exec: as } });
-    return started(call);
+  /** How a command kept under `as` is joined again by its own process. */
+  private again(machine: OciMachine | MachineId, as: string): Again {
+    const again: Again = async (had, kept, options) => {
+      const call = this.wire.duplex("Inside", "Join", options);
+      await call.send({ start: { machine: inward("machine", ref(machine)), exec: as, had } });
+      const process = await started(call, kept, had, again);
+      // Init says it first and at once; one before joins said it never does, and the join goes on with nothing written again.
+      const read = await Promise.race([process.read, new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 5_000).unref?.())]);
+      if (read !== undefined) {
+        const typed = kept.from(read);
+        await Promise.all([...pieces(typed)].map((part) => call.send({ typed: { bytes: part } })));
+      } else void process.read.then((late) => late !== undefined && console.warn(`virtax: the join of ${as} said what its command read after 5 s: what it had not read is not written again`));
+      return process;
+    };
+    return again;
   }
 
   connect(
@@ -844,8 +865,8 @@ export class Machines$ implements Machines {
 
   async tunnel(machine: OciMachine | MachineId, port: number, options: Cancel = {}): Promise<Duplex> {
     const call = this.wire.duplex("Inside", "Tunnel", options);
-    await call.send({ start: { machine: inward("machine", ref(machine)), port: { port } } });
-    return chunks(call, "chunk");
+    await call.send({ start: { machine: inward("machine", ref(machine)), port: { port }, halves: true } });
+    return halves(call);
   }
 
   async *logs(
@@ -890,14 +911,122 @@ function chunks(call: ReturnType<Wire["duplex"]>, field: "typed" | "chunk"): Dup
   };
 }
 
+/** What was written to a kept command, the last 4 MiB of it, so that a join after its call broke writes again what the command had not read. */
+class Kept {
+  static readonly most = 4 << 20;
+  private chunks: Uint8Array[] = [];
+  private size = 0;
+  /** Where in all that was written the bytes kept begin. */
+  private begins = 0;
+
+  keep(bytes: Uint8Array): void {
+    this.chunks.push(bytes.slice());
+    this.size += bytes.length;
+    while (this.size > Kept.most && this.chunks.length > 0) {
+      const over = this.size - Kept.most;
+      const front = this.chunks[0]!;
+      if (front.length > over) {
+        this.chunks[0] = front.subarray(over);
+        this.size -= over;
+        this.begins += over;
+      } else {
+        this.chunks.shift();
+        this.size -= front.length;
+        this.begins += front.length;
+      }
+    }
+  }
+
+  /** What was written from byte `read` on, of what is kept. */
+  from(read: number): Uint8Array {
+    const all = concat(this.chunks);
+    return all.subarray(Math.min(all.length, Math.max(0, read - this.begins)));
+  }
+}
+
+type Again = (had: number, kept: Kept, options?: Cancel) => Promise<Process>;
+
+/**
+ * A tunnel with halves: each direction ends by itself. `end` says the end of what is written, and `output` ends where
+ * the machine's end ends what it sends, while what is still written goes on reaching it: the call is held open until
+ * both have ended. Leaving `output` before its end closes the tunnel, as it always has. Through a control or a machine
+ * of a build before halves, `output` ends where the call does.
+ */
+function halves(call: ReturnType<Wire["duplex"]>): Duplex {
+  const tunnel = chunks(call, "chunk");
+  let theirs: Promise<void> | undefined;
+  let ours = false;
+  return {
+    ...tunnel,
+    output: (async function* () {
+      const answers = call.answers[Symbol.asyncIterator]();
+      let ended = false;
+      try {
+        for (;;) {
+          const next = await answers.next();
+          if (next.done) {
+            theirs = Promise.resolve();
+            return;
+          }
+          if (next.value["ended"] === true) {
+            ended = true;
+            return;
+          }
+          yield new Uint8Array(next.value["bytes"] ?? []);
+        }
+      } finally {
+        if (ended) theirs = drained(answers);
+        else await answers.return?.(undefined);
+      }
+    })(),
+    end: async () => {
+      ours = true;
+      await call.send({ chunk: { ended: true } });
+      await call.end();
+    },
+    // Once both directions have ended, the tunnel is let finish rather than cut, so that the machine's end reads
+    // all that was sent to it.
+    close: async () => {
+      if (ours && theirs !== undefined) await theirs;
+      else call.cancel();
+    },
+  };
+}
+
+/** What is left of a call's answers read to their end, so that the call stays open until it is over. */
+async function drained(answers: AsyncIterator<unknown>): Promise<void> {
+  try {
+    while (!(await answers.next()).done);
+  } catch {
+    // the call broke after its last answer that mattered
+  }
+}
+
 /** A process once control has answered its call's headers: by then a kept command is kept under its name, so a join that follows finds it; a refusal before that is thrown here. */
-async function started(call: ReturnType<Wire["duplex"]>): Promise<Process> {
-  const process = processOf(call);
+async function started(
+  call: ReturnType<Wire["duplex"]>,
+  kept = new Kept(),
+  had = 0,
+  again?: Again,
+): Promise<Process & { read: Promise<number | undefined> }> {
+  const process = processOf(call, kept, had, again);
   await Promise.race([call.answered, process.exit.then(() => undefined)]);
   return process;
 }
 
-function processOf(call: ReturnType<Wire["duplex"]>): Process {
+function processOf(
+  call: ReturnType<Wire["duplex"]>,
+  kept: Kept,
+  hadBefore: number,
+  again: Again | undefined,
+): Process & { read: Promise<number | undefined> } {
+  let had = hadBefore;
+  let gone = 0;
+  // What a join is told first of what was typed: none for an exec, or from an init before joins said it.
+  let told: (read: number | undefined) => void = () => {};
+  const read = new Promise<number | undefined>((resolve) => {
+    told = resolve;
+  });
   const output = queue<Uint8Array>();
   const errors = queue<Uint8Array>();
   let exited: (value: { code: number } | { signal: string } | { taken: true }) => void = () => {};
@@ -916,8 +1045,19 @@ function processOf(call: ReturnType<Wire["duplex"]>): Process {
   void (async () => {
     try {
       for await (const written of call.answers) {
-        if (written["written"] === "output") output.push(new Uint8Array(written["output"]));
-        else if (written["written"] === "errors") errors.push(new Uint8Array(written["errors"]));
+        if (written["written"] !== "joined") told(undefined);
+        if (written["written"] === "output") {
+          had += written["output"].length;
+          output.push(new Uint8Array(written["output"]));
+        } else if (written["written"] === "errors") {
+          had += written["errors"].length;
+          errors.push(new Uint8Array(written["errors"]));
+        } else if (written["written"] === "joined") told(Number(written["joined"]["read"] ?? 0));
+        else if (written["written"] === "missed") {
+          // What is gone counts in what was had: the next join goes on after it, and is not given it again.
+          gone += Number(written["missed"]);
+          had += Number(written["missed"]);
+        }
         else if (written["written"] === "exited") {
           const how = written["exited"];
           finish(how["exited"] === "signal" ? { signal: how["signal"] } : { code: how["code"] ?? 0 });
@@ -929,6 +1069,7 @@ function processOf(call: ReturnType<Wire["duplex"]>): Process {
       }
       if (!finished) finish({ signal: "lost" });
     } catch (error) {
+      told(undefined);
       if (finished) return;
       broken(error);
       output.fail(error);
@@ -940,8 +1081,17 @@ function processOf(call: ReturnType<Wire["duplex"]>): Process {
     output: output.iterable,
     errors: errors.iterable,
     exit,
+    read,
+    had: () => had,
+    missed: () => gone,
+    joinAgain: (options) =>
+      again !== undefined
+        ? again(had, kept, options)
+        : Promise.reject(new Error("only a command started with keep and as is joined again by its process")),
     write: async (data) => {
-      await Promise.all([...pieces(bytes(data))].map((part) => call.send({ typed: { bytes: part } })));
+      const typed = bytes(data);
+      kept.keep(typed);
+      await Promise.all([...pieces(typed)].map((part) => call.send({ typed: { bytes: part } })));
     },
     end: async () => {
       await call.send({ typed: { end: true } });

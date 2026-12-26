@@ -7,15 +7,33 @@ const Region = @import("Region.zig");
 
 const E = kernel.E;
 
+/// A page copied up is unmapped everywhere before it is copied, not after:
+/// every write to it from then on faults, waits for the bucket, and goes to
+/// the own layer's copy.
+const Copying = struct {
+    region: *Region,
+    index: u64,
+    current: ?*kernel.Page,
+    zapped: bool = false,
+
+    pub fn before(copying: *Copying, original: *kernel.Page) void {
+        if (copying.current == null and !kernel.page.isMapped(original)) return;
+        copying.region.zap(copying.index, 1);
+        copying.zapped = true;
+    }
+};
+
 fn served(region: *Region, index: u64, fault: *kernel.VmFault, write: bool, current: ?*kernel.Page) Layer.Error!u32 {
     const chain = @atomicLoad(*Chain, &region.chain, .acquire);
     if (!write) {
         const page = (try chain.below(index, chain.depth)) orelse kernel.page.zero();
         return kernel.page.insert(fault, page, false);
     }
-    const own = try chain.owned(index);
+    var copying = Copying{ .region = region, .index = index, .current = current };
+    const own = try chain.owned(index, &copying);
+    if (own.displaced != null) kernel.hooks.holdCopied();
     region.markWritten(index);
-    const stale = if (current) |mapped|
+    const stale = !copying.zapped and if (current) |mapped|
         mapped != own.page
     else if (own.displaced) |displaced|
         kernel.page.isMapped(displaced)
@@ -101,7 +119,9 @@ export fn virtax_fault(memory: *Memory, offset: u64, fault: *kernel.VmFault, wri
                 // page is unmapped, so that the access faults again as not
                 // present, through ->fault, which can.
                 if (current != null) {
+                    kernel.lock.holdBucket(region.table, bucket);
                     region.zap(index, 1);
+                    kernel.lock.releaseBucket(region.table, bucket);
                     return @intCast(kernel.fault.nopage());
                 }
                 switch (kernel.fault.waiting(fault)) {

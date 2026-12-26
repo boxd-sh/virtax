@@ -203,6 +203,24 @@ class Pending(Generic[Item]):
         return None
 
 
+T = TypeVar("T")
+
+
+def spawn(work: T) -> T:
+    """The blocking client's work is done as it is called: a send puts what it sends in the call's queue, and never
+    waits on what the other end reads."""
+    return work
+
+
+def finished(task: T) -> T:
+    """What the work did, done already: see spawn."""
+    return task
+
+
+def stop(task: object) -> None:
+    """Nothing is left to call off: see spawn."""
+
+
 def loop() -> object:
     """None: a blocking client's channels serve every call, from any thread."""
     return None

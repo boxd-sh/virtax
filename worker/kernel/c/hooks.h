@@ -40,6 +40,14 @@ static inline void virtax_hold_written_protected(void)
 static inline void virtax_hold_write(void)
 {
 }
+
+static inline void virtax_hold_freeze_protect(void)
+{
+}
+
+static inline void virtax_hold_copied(void)
+{
+}
 #endif
 
 #endif

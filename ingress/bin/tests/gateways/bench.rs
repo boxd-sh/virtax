@@ -151,6 +151,46 @@ async fn bench_an_sftp_put() {
     gateways.stop().await;
 }
 
+/// A directory of so many names listed through sftp: the time to its last
+/// name and the rise of the ingress's peak memory, for each size.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measure, run by hand"]
+async fn bench_an_sftp_listing() {
+    let gateways = Gateways::start().await;
+    let ingress = gateways.running.id().unwrap();
+    let (handle, _heard) = gateways
+        .sign_in(gateways.open, "anyone", &gateways.known)
+        .await
+        .unwrap();
+    for names in [1_000u32, 100_000, 1_000_000] {
+        let directory = gateways.root.join(format!("d{names}"));
+        std::fs::create_dir(&directory).unwrap();
+        for n in 0..names {
+            std::fs::File::create(directory.join(format!("file-{n:07}"))).unwrap();
+        }
+        let channel = handle.channel_open_session().await.unwrap();
+        channel.request_subsystem(true, "sftp").await.unwrap();
+        let sftp = russh_sftp::client::SftpSession::new(channel.into_stream())
+            .await
+            .unwrap();
+        sftp.set_timeout(3600);
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        reset_peak(ingress);
+        let before = peak_resident(ingress);
+        let started = Instant::now();
+        let listing = sftp.read_dir(format!("/d{names}")).await.unwrap();
+        let took = started.elapsed();
+        assert_eq!(listing.count(), names as usize);
+        println!(
+            "BENCH gateway sftp-listing names={names} took={took:?} peak-rise={:.0}MiB",
+            peak_resident(ingress) - before
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+    drop(handle);
+    gateways.stop().await;
+}
+
 /// A keystroke's echo: a line sent to a command through a gateway (`cat`,
 /// which init runs under /bin/sh -c) and read back, one at a time, as the
 /// echo of what a person types comes back to them.

@@ -354,13 +354,28 @@ fn tunnel_start(machine: &str, port: u16) -> api::TunnelRequest {
                 port: port.into(),
                 address: None,
             })),
+            halves: Some(true),
+        })),
+    }
+}
+
+/// What vx sends when what it sends a tunnel has ended (its standard input, or
+/// a connection's reading side).
+fn tunnel_ended() -> api::TunnelRequest {
+    api::TunnelRequest {
+        request: Some(api::tunnel_request::Request::Chunk(api::Chunk {
+            bytes: Vec::new(),
+            ended: true,
         })),
     }
 }
 
 fn tunnel_chunk(bytes: Vec<u8>) -> api::TunnelRequest {
     api::TunnelRequest {
-        request: Some(api::tunnel_request::Request::Chunk(api::Chunk { bytes })),
+        request: Some(api::tunnel_request::Request::Chunk(api::Chunk {
+            bytes,
+            ended: false,
+        })),
     }
 }
 
@@ -384,7 +399,11 @@ async fn carry(
         let mut buffer = vec![0; CHUNK];
         loop {
             match reader.read(&mut buffer).await {
-                Ok(0) | Err(_) => break,
+                Ok(0) => {
+                    let _ = sender.send(tunnel_ended()).await;
+                    break;
+                }
+                Err(_) => break,
                 Ok(read) => {
                     let chunk = buffer.get(..read).unwrap_or_default().to_vec();
                     if sender.send(tunnel_chunk(chunk)).await.is_err() {
@@ -396,6 +415,12 @@ async fn carry(
     };
     let down = async move {
         while let Some(chunk) = answers.message().await? {
+            // The machine's end has ended what it sends: so does this
+            // connection's, and what it still sends goes on.
+            if chunk.ended {
+                let _ = writer.shutdown().await;
+                continue;
+            }
             if writer.write_all(&chunk.bytes).await.is_err() {
                 break;
             }
@@ -438,10 +463,27 @@ impl Tunnel {
                     (Some(bytes), Some(open)) => {
                         let _ = open.send(tunnel_chunk(bytes)).await;
                     }
+                    // Standard input has ended: so does what is sent, and
+                    // what the machine's end sends goes on arriving.
+                    (None, Some(open)) => {
+                        let _ = open.send(tunnel_ended()).await;
+                        sender = None;
+                    }
                     _ => sender = None,
                 },
                 answer = answers.message() => match answer? {
-                    Some(chunk) if cx.out.json => cx.out.item(json::of(&chunk, "virtax.control.inside.Chunk"), View::Nothing),
+                    Some(chunk) if cx.out.json => {
+                        cx.out.item(json::of(&chunk, "virtax.control.inside.Chunk"), View::Nothing);
+                        if chunk.ended {
+                            crate::system::end_stdout();
+                        }
+                    }
+                    // The machine's end has ended what it sends: standard
+                    // output ends, and what is still typed goes on.
+                    Some(chunk) if chunk.ended => {
+                        drop(std::mem::replace(&mut output, Passed::to(Side::Stdout, Terminal::Raw)));
+                        crate::system::end_stdout();
+                    }
                     Some(chunk) => output.write(&chunk.bytes),
                     None => return Ok(0),
                 },
@@ -506,7 +548,10 @@ pub struct Call {
 
 fn said(bytes: Vec<u8>) -> api::CallRequest {
     api::CallRequest {
-        request: Some(api::call_request::Request::Chunk(api::Chunk { bytes })),
+        request: Some(api::call_request::Request::Chunk(api::Chunk {
+            bytes,
+            ended: false,
+        })),
     }
 }
 

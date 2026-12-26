@@ -110,7 +110,10 @@ impl Hosted for Answering {
                     method: String::new(),
                     said: Some(vmm::Characters {
                         bytes: init::CallRequest {
-                            said: Some(init::Chunk { bytes: chunk.bytes }),
+                            said: Some(init::Chunk {
+                                bytes: chunk.bytes,
+                                ended: false,
+                            }),
                             ..Default::default()
                         }
                         .encode_to_vec(),
@@ -236,6 +239,7 @@ mod tests {
                 vmm::Characters {
                     bytes: init::Chunk {
                         bytes: answer.into_bytes(),
+                        ended: false,
                     }
                     .encode_to_vec(),
                 },

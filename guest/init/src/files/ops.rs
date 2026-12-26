@@ -12,7 +12,7 @@ use nix::sys::stat::{FchmodatFlags, FileStat, Mode, fchmod, fchmodat, fstat, fst
 use nix::unistd::{Gid, Uid, UnlinkatFlags, fchown, unlinkat};
 use tokio::sync::mpsc;
 use tonic::Status;
-use virtax_init_proto::files::{Chunk, End, Entry, EntryType, Read, read};
+use virtax_init_proto::files::{Browsed, Chunk, End, Entry, EntryType, Page, Read, browsed, read};
 
 use super::failure::{At, Failure, Kind};
 use super::user::Place;
@@ -261,6 +261,78 @@ pub(crate) fn list(place: &Place, given: &Given, items: &Items<Entry>) -> Result
     Ok(())
 }
 
+/// The most entries one page of a directory being browsed gives.
+pub(crate) const MOST_PAGE: usize = 100;
+
+/// The directory at `given`, browsed: its entry first, then for each page
+/// `asked` gives the most of, at most that many (and MOST_PAGE) of the
+/// entries not yet given, as `list` gives them (a most of 0 is MOST_PAGE); an
+/// empty page once all are.
+/// It ends when nothing more is asked, or no one takes what it says.
+pub(crate) fn browse(
+    place: &Place,
+    given: &Given,
+    asked: &mut mpsc::Receiver<u32>,
+    items: &Items<Browsed>,
+) -> Result<(), Failure> {
+    let absolute = given.absolute(place.home());
+    let path = given.bytes();
+    let opened = open(
+        place.root(),
+        &absolute,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY,
+    )
+    .at(path)?;
+    let seen = fstat(&opened).at(path)?;
+    let link = linked(place.root(), &absolute);
+    let itself = described(&seen, path.to_vec(), given.name(), link);
+    let first = Browsed {
+        browsed: Some(browsed::Browsed::Directory(itself)),
+    };
+    if !said(items, first) {
+        return Ok(());
+    }
+    let mut directory = Dir::from_fd(opened).at(path)?;
+    let mut found = directory.iter();
+    while let Some(most) = asked.blocking_recv() {
+        // A page of none would read as the end: one asked so is a whole page.
+        let most = match usize::try_from(most).unwrap_or(usize::MAX) {
+            0 => MOST_PAGE,
+            most => most.min(MOST_PAGE),
+        };
+        let mut entries = Vec::with_capacity(most);
+        while entries.len() < most {
+            let Some(next) = found.next() else {
+                break;
+            };
+            let next = next.at(path)?;
+            let name = next.file_name().to_bytes();
+            if matches!(name, b"." | b"..") {
+                continue;
+            }
+            let inside = given.child(name);
+            let described = entry(
+                place.root(),
+                &[&absolute[..], b"/", name].concat(),
+                inside.bytes().to_vec(),
+                name.to_vec(),
+            );
+            match described {
+                Ok(described) => entries.push(described),
+                Err(Errno::ENOENT) => {}
+                Err(errno) => return Err(Failure::At(Kind::of(errno), inside.into_bytes())),
+            }
+        }
+        let page = Browsed {
+            browsed: Some(browsed::Browsed::Page(Page { entries })),
+        };
+        if !said(items, page) {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
 fn said<T>(items: &Items<T>, item: T) -> bool {
     items.blocking_send(Ok(item)).is_ok()
 }
@@ -462,6 +534,82 @@ impl Drop for Temporary<'_> {
             tracing::warn!(%errno, name = %self.name.escape_ascii(), "cannot remove a write's temporary file");
         }
     }
+}
+
+/// What [`set`] changes: each thing given, and nothing else.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Settings {
+    pub(crate) mode: Option<u32>,
+    pub(crate) size: Option<u64>,
+    pub(crate) accessed: Option<libc::timespec>,
+    pub(crate) modified: Option<libc::timespec>,
+    pub(crate) uid: Option<u32>,
+    pub(crate) gid: Option<u32>,
+}
+
+/// Changes what is at the path, a symlink followed, as the user this runs as
+/// may: its size (a regular file only), its permission bits, its owner and
+/// its times, in that order (so that a mode taking away the user's own
+/// write does not refuse the size asked with it), each only when given; then its entry as it is.
+/// The file is found once, inside the root, and every change is made to that
+/// one file: what is renamed over the path meanwhile is not touched. The
+/// kernel says what the user may not do (EPERM, EACCES).
+pub(crate) fn set(place: &Place, given: &Given, settings: Settings) -> Result<Entry, Failure> {
+    let path = given.bytes();
+    let absolute = given.absolute(place.home());
+    let file = open(place.root(), &absolute, OFlag::O_PATH).at(path)?;
+    // The file itself, by its descriptor: a path the kernel follows to this
+    // very file, under this thread's own rights.
+    let itself = format!(
+        "/proc/thread-self/fd/{}",
+        std::os::fd::AsRawFd::as_raw_fd(&file)
+    );
+    if let Some(size) = settings.size {
+        let kind = Type::of(&fstat(&file).at(path)?);
+        match kind {
+            Type::File => {}
+            Type::Directory => return Err(Failure::At(Kind::IsDirectory, path.to_vec())),
+            Type::Symlink | Type::Other => {
+                return Err(Failure::At(Kind::NotRegular, path.to_vec()));
+            }
+        }
+        let written = File::options().write(true).open(&itself).at(path)?;
+        written.set_len(size).at(path)?;
+    }
+    if let Some(mode) = settings.mode {
+        std::fs::set_permissions(
+            &itself,
+            std::os::unix::fs::PermissionsExt::from_mode(mode & 0o7777),
+        )
+        .at(path)?;
+    }
+    if settings.uid.is_some() || settings.gid.is_some() {
+        nix::unistd::fchownat(
+            &file,
+            "",
+            settings.uid.map(Uid::from_raw),
+            settings.gid.map(Gid::from_raw),
+            AtFlags::AT_EMPTY_PATH,
+        )
+        .at(path)?;
+    }
+    if settings.accessed.is_some() || settings.modified.is_some() {
+        let omitted = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: libc::UTIME_OMIT,
+        };
+        let times = [
+            settings.accessed.unwrap_or(omitted),
+            settings.modified.unwrap_or(omitted),
+        ];
+        let named = std::ffi::CString::new(itself).map_err(|_| Failure::BadPath)?;
+        // SAFETY: a path and two times that live across the call.
+        let done = unsafe { libc::utimensat(libc::AT_FDCWD, named.as_ptr(), times.as_ptr(), 0) };
+        if done < 0 {
+            return Err(Errno::last()).at(path);
+        }
+    }
+    stat(place, given)
 }
 
 pub(crate) fn remove(place: &Place, given: &Given, recursive: bool) -> Result<Vec<u8>, Failure> {
