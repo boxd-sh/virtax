@@ -436,6 +436,7 @@ pub async fn run(
 
     if dry_run {
         preflight_refusal(ingress_beside_worker(&spec, &hosts_by_target(&spec)))?;
+        preflight_refusal(ingress_outside_ranges(&spec))?;
         for (node, name) in crate::spec::named_nodes(&spec) {
             println!(
                 "virtax-install: node '{node}' is at a name, {name}: a dry run does not resolve it, so whether the machines' block {} holds its address is the run's to find",
@@ -920,8 +921,10 @@ async fn preflight(
     failed.extend(endpoints_by_host(&hosts, &endpoints));
     failed.extend(addresses_by_host(&hosts, &addresses(spec)));
     let listening = listens(spec)?;
-    failed.extend(listens_by_host(&hosts, &listening));
-    failed.extend(reached_by_host(&hosts, &addresses(spec), &listening));
+    let judged = judged_hosts(spec, &hosts);
+    failed.extend(listens_by_host(&judged, &listening));
+    failed.extend(reached_by_host(&judged, &addresses(spec), &listening));
+    failed.extend(ingress_outside_ranges(spec));
     failed.extend(ingress_beside_worker(spec, &hosts));
     let (short, mut below) = memory_by_host(spec, &hosts, &memory);
     failed.extend(short);
@@ -1861,6 +1864,52 @@ pub(crate) fn pool_room(spec: &ClusterSpec, sizes: &BTreeMap<String, u64>) -> Ve
 
 /// Each node's host as a dry run knows it, by the target it is reached at: nodes reached at one target are on one
 /// host.
+/// The hosts the nodes are judged on for what they listen at and are reached at: one host for every node of a file
+/// whose nodes are all reached at one target, a single node from its first run, whatever each host's look said or
+/// whether it came back (each of its nodes takes an address of its own from the single node's network, also before
+/// that network is there); else what the hosts' looks said.
+pub(crate) fn judged_hosts(
+    spec: &ClusterSpec,
+    looked: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let by_target = hosts_by_target(spec);
+    let said: Vec<&str> = by_target.values().map(String::as_str).collect();
+    match crate::one_host::all_on_one(&said) {
+        true => by_target,
+        false => looked.clone(),
+    }
+}
+
+/// Each address an ingress node holds that is in no block of the cluster's ranges, named with the node and the
+/// address, as the ingress node refuses it at its start (and would start again and again): before any host is
+/// changed, for a cluster and a single node alike.
+pub(crate) fn ingress_outside_ranges(spec: &ClusterSpec) -> Vec<String> {
+    let blocks: Vec<crate::one_host::Prefix> = spec
+        .cluster
+        .ranges
+        .iter()
+        .filter_map(|range| range.get("blocks").and_then(toml::Value::as_array))
+        .flatten()
+        .filter_map(toml::Value::as_str)
+        .filter_map(crate::one_host::Prefix::parse)
+        .collect();
+    let mut refusals = Vec::new();
+    for node in &spec.ingress {
+        for address in &node.addresses {
+            let Some(held) = crate::one_host::Prefix::parse(address) else {
+                continue;
+            };
+            if !blocks.iter().any(|block| held.within(*block)) {
+                refusals.push(format!(
+                    "ingress '{}' holds {address}, which is in none of the cluster's ranges (the blocks of [[cluster.ranges]]), and an ingress node starts only with addresses of them: give it an address of a range, or a range that holds this one",
+                    node.name
+                ));
+            }
+        }
+    }
+    refusals
+}
+
 pub(crate) fn hosts_by_target(spec: &ClusterSpec) -> BTreeMap<String, String> {
     spec.control
         .iter()

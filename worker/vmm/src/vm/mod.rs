@@ -40,6 +40,61 @@ pub enum Ending {
     Crash(String),
 }
 
+/// How a machine's vmm ended by a fault, in words a person can act on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fault<'a> {
+    /// The host had no memory for it.
+    NoMemory,
+    /// The host's kernel refused what is named.
+    Refused(&'a str),
+    /// A processor of the machine faulted.
+    Faulted,
+}
+
+impl Fault<'_> {
+    /// The plain words, then what the vmm itself said, which finds the cause.
+    pub fn said(self, vmm: &str) -> String {
+        let plain = match self {
+            Self::NoMemory => String::from("the host had no memory for the machine"),
+            Self::Refused(what) => format!("the host's kernel refused {what}"),
+            Self::Faulted => String::from("a processor of the machine faulted"),
+        };
+        format!("{plain}: {vmm}")
+    }
+
+    /// The fault of a processor's run that the host's kernel refused, by
+    /// its error.
+    pub fn of_run(error: &std::io::Error) -> Self {
+        match error.raw_os_error() {
+            Some(libc::ENOMEM) => Self::NoMemory,
+            _ => Self::Refused("to run a processor of the machine"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod fault_tests {
+    use super::Fault;
+
+    #[test]
+    fn each_fault_is_said_in_plain_words_with_what_the_vmm_said_after_them() {
+        let enosys = std::io::Error::from_raw_os_error(libc::ENOSYS);
+        assert_eq!(
+            Fault::of_run(&enosys).said(&format!("cannot run a processor: {enosys}")),
+            "the host's kernel refused to run a processor of the machine: cannot run a processor: Function not implemented (os error 38)"
+        );
+        let enomem = std::io::Error::from_raw_os_error(libc::ENOMEM);
+        assert_eq!(
+            Fault::of_run(&enomem).said(&format!("cannot run a processor: {enomem}")),
+            "the host had no memory for the machine: cannot run a processor: Cannot allocate memory (os error 12)"
+        );
+        assert_eq!(
+            Fault::Faulted.said("system event 7"),
+            "a processor of the machine faulted: system event 7"
+        );
+    }
+}
+
 pub struct Setup<'a> {
     pub machine: &'a Machine,
     pub fittings: &'a Fittings,

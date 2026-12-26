@@ -250,31 +250,45 @@ def answers(reply):
     return ident, flags & 0xF, found, kinds
 
 
-def dns(server, name, want, seconds, rate="0"):
+def dns(server, name, want, seconds, rate="0", again="0"):
+    """Questions for NAME to SERVER for SECONDS, at RATE a second (as fast as answered when 0), each waited for 1 s.
+    With AGAIN 1 (a question that crosses the internet, where a datagram may be lost on the way), a question left
+    unanswered is asked once more, and is unanswered only when that one is too; how many were asked again is said."""
     rate = float(rate) if rate else 0.0
+    tries = 2 if again == "1" else 1
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.settimeout(1)
     end = time.monotonic() + float(seconds)
     began = time.monotonic()
-    asked = answered = wrong = failed = 0
+    asked = answered = wrong = failed = asked_again = 0
     why = {}
+
+    def reply_to(ident):
+        s.sendto(question(name, ident), (server, 53))
+        while True:
+            reply, _ = s.recvfrom(4096)
+            got, code, found, kinds = answers(reply)
+            if got == ident:
+                return code, found, kinds
+
     while time.monotonic() < end:
         if rate > 0:
             due = began + asked / rate
             if due > time.monotonic():
                 time.sleep(due - time.monotonic())
-        ident = random.randrange(65536)
         asked += 1
-        try:
-            s.sendto(question(name, ident), (server, 53))
-            while True:
-                reply, _ = s.recvfrom(4096)
-                got, code, found, kinds = answers(reply)
-                if got == ident:
-                    break
-        except (OSError, struct.error, IndexError):
+        replied = None
+        for attempt in range(tries):
+            asked_again += attempt
+            try:
+                replied = reply_to(random.randrange(65536))
+                break
+            except (OSError, struct.error, IndexError):
+                continue
+        if replied is None:
             failed += 1
             continue
+        code, found, kinds = replied
         answered += 1
         key = "rcode%d:%s" % (code, ",".join(str(k) for k in kinds) or "empty")
         if want == "nxdomain":
@@ -294,6 +308,7 @@ def dns(server, name, want, seconds, rate="0"):
     said = ";".join(f"{k}={v}" for k, v in sorted(why.items()))
     label = "answered_as" if want == "nxdomain" else "without_address"
     print(f"rate {asked / took:.0f} answered {answered} wrong {wrong} failed {failed}"
+          + (f" asked_again {asked_again}" if tries > 1 else "")
           + (f" {label} {said}" if why else ""))
 
 
