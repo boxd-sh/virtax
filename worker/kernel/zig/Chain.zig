@@ -40,9 +40,42 @@ pub fn owned(chain: *const Chain, index: u64, copying: anytype) Layer.Error!Owne
         return failure;
     };
     if (from) |original| {
+        if (copying.movesUp(chain, index, original)) return moveUp(chain, index, original, page);
         copying.before(original);
         kernel.page.copy(page, original);
     }
     const found = (try top_layer.keep(index, page)) orelse return error.OutOfMemory;
     return .{ .page = found, .displaced = if (found == page) from orelse kernel.page.zero() else null };
 }
+
+/// A page pinned to be written that a fault would copy up from the layer
+/// just under the own one, which only this region is over (a freeze that
+/// looks for pins has not reached it yet): the pinned page itself goes up,
+/// still mapped wherever it is, and `copy`, a copy of it as it is, takes its
+/// place below, as a freeze copies such a page down. A copy taken up would
+/// leave the pin writing the layer below.
+fn moveUp(chain: *const Chain, index: u64, pinned: *kernel.Page, copy: *kernel.Page) Layer.Error!Owned {
+    const top_layer = chain.top();
+    const under = chain.layers[chain.depth - 2];
+    kernel.page.copy(copy, pinned);
+    kernel.page.get(pinned);
+    const found = top_layer.keep(index, pinned) catch |failure| {
+        kernel.page.put(copy);
+        return failure;
+    };
+    const kept = found orelse {
+        kernel.page.put(copy);
+        return error.OutOfMemory;
+    };
+    if (kept != pinned) {
+        kernel.page.put(copy);
+        return .{ .page = kept, .displaced = null };
+    }
+    if (kernel.store.set(under.store, index, copy) != 0) {
+        if (kernel.store.take(top_layer.store, index)) |taken| kernel.page.put(taken);
+        kernel.page.put(copy);
+        return error.OutOfMemory;
+    }
+    return .{ .page = pinned, .displaced = null };
+}
+

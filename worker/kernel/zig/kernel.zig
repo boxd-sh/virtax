@@ -135,6 +135,7 @@ pub const page = struct {
     pub const resched = virtax_resched;
     extern fn virtax_page_get(held: *Page) void;
     extern fn virtax_page_mapped(which: *Page) bool;
+    extern fn virtax_page_pinned(which: *Page) bool;
     extern fn virtax_zero_page() *Page;
     extern fn virtax_insert(fault: *VmFault, inserted: *Page, write: bool) u32;
     extern fn virtax_insert_near(fault: *VmFault, offset: i64, inserted: *Page) bool;
@@ -143,6 +144,9 @@ pub const page = struct {
     pub const put = virtax_page_put;
     pub const get = virtax_page_get;
     pub const isMapped = virtax_page_mapped;
+    /// Whether the kernel may hold the page pinned (FOLL_PIN): one read of
+    /// its count. Never the zero page.
+    pub const isPinned = virtax_page_pinned;
     pub const zero = virtax_zero_page;
     pub const insert = virtax_insert;
     pub const insertNear = virtax_insert_near;
@@ -187,6 +191,11 @@ pub const inode = struct {
     extern fn virtax_protect(of: *Inode, first: u64, count: u64) bool;
     extern fn virtax_inode_mapped(of: *Inode) bool;
     pub const mapped = virtax_inode_mapped;
+    extern fn virtax_memory_pinning(of: *Inode) bool;
+    /// Whether a process that has mapped the memory to be written has ever
+    /// pinned pages (FOLL_PIN), as the kernel marks it at its first pin for
+    /// its life.
+    pub const pinning = virtax_memory_pinning;
     pub const new = virtax_inode_new;
     pub const free = virtax_inode_free;
     pub const zap = virtax_zap;

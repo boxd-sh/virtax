@@ -19,6 +19,7 @@ mod locking;
 mod mapping;
 mod merge;
 mod moving;
+mod pinned;
 mod reading;
 mod release;
 mod removal;

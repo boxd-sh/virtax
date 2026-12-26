@@ -791,6 +791,10 @@ fn evict(layer: *Layer, index: u64, most: u64) error{Unwritten}!u64 {
         if (found != 0 and layer.isTouched(at)) break;
         const page = kernel.store.get(layer.store, at) orelse break;
         if (page == kernel.page.zero()) break;
+        // A page held pinned is written through the pin, never through a
+        // mapping: put away, it would be a page no layer has that the pin
+        // goes on writing.
+        if (kernel.page.isPinned(page)) break;
         pages[found] = page;
     }
     if (found == 0) return 0;

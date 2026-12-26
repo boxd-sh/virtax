@@ -80,6 +80,10 @@ const Streak = struct {
     words: u64 = 0,
     open: bool = false,
     taken: *[streak_words]u64,
+    /// Whether a process that has mapped the region's memory has ever pinned
+    /// pages: then the pages taken that are pinned are had so, once they are
+    /// protected, when every pin taken through a writable mapping is counted.
+    pinning: bool,
 
     fn include(streak: *Streak, region: *Region, word: u64, taken: u64) void {
         const first = word * 64 + @ctz(taken);
@@ -111,6 +115,7 @@ const Streak = struct {
             kernel.lock.holdBucket(region.table, bucket);
             const again = @atomicLoad(u64, &region.written[word], .monotonic);
             _ = @atomicRmw(u64, &region.writable[word], .And, ~(taken & ~again), .monotonic);
+            if (streak.pinning) region.markPinnedOf(word, taken);
             kernel.lock.releaseBucket(region.table, bucket);
         }
         streak.open = false;
@@ -127,14 +132,17 @@ pub fn list(region: *Region, from: u64, to: u64, capacity: u64, count: *u64, nex
     runs.* = .{ .to = to, .capacity = capacity };
     const taken_words = kernel.heap.make([streak_words]u64) orelse return -E.NOMEM;
     defer kernel.heap.free(taken_words);
-    var streak = Streak{ .taken = taken_words };
+    var streak = Streak{ .taken = taken_words, .pinning = region.isPinning() };
     var word: u64 = @min(from / 64, region.words);
     var full = false;
     while (word < region.words and !full) : (word += 1) {
-        if (@atomicLoad(u64, &region.written[word], .monotonic) == 0) continue;
+        if (@atomicLoad(u64, &region.written[word], .monotonic) == 0 and @atomicLoad(u64, &region.pinned[word], .monotonic) == 0) continue;
         const bucket = Region.bucketOfWord(word);
         kernel.lock.holdBucket(region.table, bucket);
-        const bits = @atomicRmw(u64, &region.written[word], .Xchg, 0, .monotonic);
+        // A page held pinned is written through the pin, which no mapping
+        // sees: it is told written in every round while it stays pinned, and
+        // in the round that finds it let go.
+        const bits = @atomicRmw(u64, &region.written[word], .Xchg, 0, .monotonic) | region.wasPinned(word);
         var left = bits;
         while (left != 0) {
             const low: u6 = @intCast(@ctz(left));

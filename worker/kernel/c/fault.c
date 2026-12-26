@@ -185,7 +185,17 @@ static vm_fault_t virtax_memory_map_pages(struct vm_fault *vmf, pgoff_t start, p
 	return 0;
 }
 
+/* A mapping made writable counts its process among those that may pin the memory to be written (memory.c). */
+static int virtax_memory_mprotect(struct vm_area_struct *vma, unsigned long start, unsigned long end,
+				  unsigned long newflags)
+{
+	if (!(newflags & VM_WRITE) || (vma->vm_flags & VM_WRITE) || !vma->vm_file)
+		return 0;
+	return virtax_memory_writable(vma->vm_file, vma->vm_mm);
+}
+
 const struct vm_operations_struct virtax_memory_vm_operations = {
+	.mprotect = virtax_memory_mprotect,
 	.fault = virtax_memory_fault,
 	.map_pages = virtax_memory_map_pages,
 	.page_mkwrite = virtax_memory_mkwrite,

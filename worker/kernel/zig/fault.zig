@@ -16,6 +16,18 @@ const Copying = struct {
     current: ?*kernel.Page,
     zapped: bool = false,
 
+    /// Whether the page below, which a write would copy up, is to move up
+    /// instead: held pinned to be written, and in the layer just under the
+    /// own one, which only this region is over. One read of its count.
+    /// One it moves is had by the region as pinned.
+    pub fn movesUp(copying: *const Copying, chain: *const Chain, index: u64, original: *kernel.Page) bool {
+        if (chain.depth < 2 or !kernel.page.isPinned(original)) return false;
+        const below = chain.layers[chain.depth - 2];
+        if (@atomicLoad(u32, &below.under, .monotonic) != 1 or kernel.store.get(below.store, index) != original) return false;
+        copying.region.markPinned(index / 64, @as(u64, 1) << @intCast(index % 64));
+        return true;
+    }
+
     pub fn before(copying: *Copying, original: *kernel.Page) void {
         if (copying.current == null and !kernel.page.isMapped(original)) return;
         copying.region.zap(copying.index, 1);

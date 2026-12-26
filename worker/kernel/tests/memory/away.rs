@@ -145,7 +145,7 @@ fn held(control: &Control) -> Held {
 
 /// A state the away thread is asked to reach.
 #[derive(Clone, Copy)]
-enum Asked {
+pub(crate) enum Asked {
     /// At least these bytes put away.
     PutAway(u64),
     /// At most these bytes left in memory.
@@ -159,7 +159,7 @@ const SETTLE_WITHIN: Duration = Duration::from_secs(10);
 
 /// What the module holds once the away thread reached `asked`; a test fails
 /// here, saying how far it got, when it does not within [`SETTLE_WITHIN`].
-fn settled(control: &Control, asked: Asked) -> Held {
+pub(crate) fn settled(control: &Control, asked: Asked) -> Held {
     waited(control, asked).unwrap_or_else(|missed| panic!("{missed}"))
 }
 

@@ -11,6 +11,7 @@
 
 #define VIRTAX_CAN_INSERT (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0))
 #define VIRTAX_CAN_ORDER_FOLIOS (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 11, 0))
+#define VIRTAX_HAS_MM_FLAGS (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0))
 
 int virtax_host_ready(void);
 int virtax_control_ioctl(unsigned int command, void *argument);
@@ -47,6 +48,9 @@ void virtax_resched(void);
 bool virtax_insert_near(struct vm_fault *vmf, long offset, struct page *page);
 u32 virtax_fault_waiting(struct vm_fault *vmf);
 bool virtax_inode_mapped(struct inode *inode);
+bool virtax_memory_pinning(struct inode *inode);
+int virtax_memory_writable(struct file *file, struct mm_struct *mm);
+bool virtax_page_pinned(struct page *page);
 void virtax_store_counts(struct xarray *store, u64 *held, u64 *away);
 void virtax_kept_add(u64 slot, struct page *page);
 struct page *virtax_kept_take(u64 slot);

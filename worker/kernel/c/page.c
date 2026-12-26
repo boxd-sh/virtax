@@ -29,6 +29,16 @@ bool virtax_page_mapped(struct page *page)
 	return folio_mapped(page_folio(page));
 }
 
+/*
+ * Whether the kernel may hold the page pinned (FOLL_PIN): a reference count of GUP_PIN_COUNTING_BIAS or more, which
+ * nothing but pins and a page mapped by over a thousand processes reach; one read of the count. The zero page, which
+ * every store and mapping of a run written as zeros holds, is never pinned to be written: it is never mapped so.
+ */
+bool virtax_page_pinned(struct page *page)
+{
+	return page != virtax_zero && folio_maybe_dma_pinned(page_folio(page));
+}
+
 struct page *virtax_zero_page(void)
 {
 	return virtax_zero;
