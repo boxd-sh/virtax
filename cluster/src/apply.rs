@@ -1917,6 +1917,10 @@ pub fn not_let_go(state: &State, disk: &str) -> Option<model::DiskNotLetGo> {
 /// before it proposes a copy, and from the fourth rules on the copy's own
 /// change asks it again of the state it lands on.
 pub fn copy_refused(state: &State, disk: &str) -> Option<Refusal> {
+    copy_refused_in_any_words(state, disk).map(|refusal| in_its_words(state, refusal))
+}
+
+fn copy_refused_in_any_words(state: &State, disk: &str) -> Option<Refusal> {
     in_doubt(state, [disk])
         .map(Refusal::from)
         .or_else(|| not_let_go(state, disk).map(Refusal::from))
@@ -1946,6 +1950,10 @@ fn between_phases(state: &State, machine: &proto::Placed) -> Option<Refusal> {
 /// still being let go, or one holds a layer let go without being made whole;
 /// none for a machine `state` does not have. Asked as [`copy_refused`] is.
 pub fn capture_refused(state: &State, machine: &str) -> Option<Refusal> {
+    capture_refused_in_any_words(state, machine).map(|refusal| in_its_words(state, refusal))
+}
+
+fn capture_refused_in_any_words(state: &State, machine: &str) -> Option<Refusal> {
     let machine = machine_of(state, machine)?;
     let disks: Vec<&str> = blocks(machine.shape.as_ref())
         .map(|block| block.disk.as_str())
