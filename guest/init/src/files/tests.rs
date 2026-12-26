@@ -2163,3 +2163,68 @@ async fn a_page_asked_of_none_is_a_whole_page() {
         Some(3)
     );
 }
+
+/// A directory browsed is said to be a directory, as its stat says.
+#[tokio::test]
+async fn a_directory_browsed_is_said_to_be_a_directory() {
+    let machine = Machine::start().await;
+    fs::create_dir(machine.at("/home/me/d")).unwrap();
+    let (ask, asked) = mpsc::channel(2);
+    ask.send(browsing(b"d", machine.user.clone()))
+        .await
+        .unwrap();
+    let mut answers = machine
+        .client
+        .clone()
+        .browse(ReceiverStream::new(asked))
+        .await
+        .unwrap()
+        .into_inner();
+    let first = answers.message().await.unwrap().unwrap();
+    let Some(proto::browsed::Browsed::Directory(entry)) = first.browsed else {
+        panic!("not its entry: {first:?}");
+    };
+    assert_eq!(entry.r#type(), EntryType::Directory, "{entry:?}");
+    assert_eq!(entry.target(), EntryType::Directory, "{entry:?}");
+    assert_eq!(entry, machine.stat(b"d").await.unwrap(), "as Stat says");
+}
+
+/// A browse whose caller asks for pages and reads none of them is let go
+/// once nothing has been taken for so long, as a List is: its directory is
+/// closed while its caller still holds the call.
+#[tokio::test]
+async fn a_browse_whose_caller_reads_nothing_is_let_go() {
+    let machine = Machine::start().await;
+    let at = machine.at("/home/me/many");
+    fs::create_dir(&at).unwrap();
+    for n in 0..12_000 {
+        fs::write(at.join(format!("{n:0>250}")), b"").unwrap();
+    }
+    let (ask, asked) = mpsc::channel(256);
+    ask.send(browsing(b"many", machine.user.clone()))
+        .await
+        .unwrap();
+    for _ in 0..120 {
+        ask.send(page_of(100)).await.unwrap();
+    }
+    let answers = machine
+        .client
+        .clone()
+        .browse(ReceiverStream::new(asked))
+        .await
+        .unwrap()
+        .into_inner();
+    tokio::time::sleep(super::IDLE * 4).await;
+    assert!(let_go_soon(&at).await, "its directory is let go");
+    let mut answers = answers;
+    let ended = loop {
+        match answers.message().await {
+            Ok(Some(_)) => {}
+            Ok(None) => break None,
+            Err(status) => break Some(status),
+        }
+    };
+    let failed = ended.expect("a browse let go fails, never ends as if whole");
+    assert_eq!(failed.code(), Code::Aborted, "{failed:?}");
+    drop(ask);
+}
