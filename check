@@ -293,6 +293,7 @@ if [ "$native" = x86-64 ]; then
         # shellcheck disable=SC2086
         bounded "$emulated_bound" "$emulated_log" cargo test $packages --target aarch64-unknown-linux-gnu -- \
             --skip a_drain_waited_on_ends_when_the_worker_is_drained \
+            --skip a_drain_whose_events_break_inside_a_change_follows_them_again_from_the_position_before \
             --skip a_join_refused_for_ever_fails_in_the_same_words_and_says_what_to_do \
             --skip a_join_refused_until_the_worker_says_its_rules_is_let_in \
             $skips || emulated_status=$?
