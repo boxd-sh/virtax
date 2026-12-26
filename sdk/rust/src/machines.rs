@@ -364,7 +364,8 @@ impl MachineHandle {
     }
 
     /// Stops it: it loses its memory and keeps its disks. Unless forced, a running machine is first asked to shut
-    /// down, and is ended after its grace.
+    /// down, and is ended after its grace. So is a paused one, which runs again for its shutdown and no longer, and
+    /// one held still for its hibernation or a move, which is let go first.
     pub fn stop(&self) -> Stop {
         Stop {
             client: self.client.clone(),
