@@ -639,6 +639,7 @@ impl i::inside_server::Inside for Fake {
             i::Chunk {
                 bytes: answer.into_bytes(),
                 ended: false,
+                cut: false,
             },
         )]))))
     }
@@ -725,6 +726,7 @@ impl i::inside_server::Inside for Fake {
             let ended = || i::Chunk {
                 bytes: Vec::new(),
                 ended: true,
+                cut: false,
             };
             let mut first_ends = false;
             while let Ok(Some(message)) = sent.message().await {
@@ -741,6 +743,7 @@ impl i::inside_server::Inside for Fake {
                                 .send(Ok(i::Chunk {
                                     bytes: b"bye".to_vec(),
                                     ended: false,
+                                    cut: false,
                                 }))
                                 .await;
                             let _ = sender.send(Ok(ended())).await;
@@ -767,6 +770,7 @@ impl i::inside_server::Inside for Fake {
                             .send(Ok(i::Chunk {
                                 bytes,
                                 ended: false,
+                                cut: false,
                             }))
                             .await;
                     }

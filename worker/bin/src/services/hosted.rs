@@ -113,6 +113,7 @@ impl Hosted for Answering {
                             said: Some(init::Chunk {
                                 bytes: chunk.bytes,
                                 ended: false,
+                                cut: false,
                             }),
                             ..Default::default()
                         }
@@ -240,6 +241,7 @@ mod tests {
                     bytes: init::Chunk {
                         bytes: answer.into_bytes(),
                         ended: false,
+                        cut: false,
                     }
                     .encode_to_vec(),
                 },

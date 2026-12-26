@@ -36,6 +36,7 @@ fn sent(bytes: &[u8]) -> TunnelRequest {
         sent: Some(Chunk {
             bytes: bytes.to_vec(),
             ended: false,
+            cut: false,
         }),
         r#as: None,
         halves: None,
@@ -49,6 +50,7 @@ fn ended() -> TunnelRequest {
         sent: Some(Chunk {
             bytes: Vec::new(),
             ended: true,
+            cut: false,
         }),
         r#as: None,
         halves: None,
@@ -273,6 +275,7 @@ async fn accept(
             sent: Some(Chunk {
                 bytes: bytes.to_vec(),
                 ended: false,
+                cut: false,
             }),
             halves: None,
         })
@@ -1194,6 +1197,7 @@ async fn what_the_caller_sends_after_an_accepted_peer_closed_its_sending_side_re
                 sent: Some(Chunk {
                     bytes: piece.to_vec(),
                     ended: false,
+                    cut: false,
                 }),
                 halves: None,
             })
@@ -1296,6 +1300,7 @@ async fn a_tunnel_whose_caller_is_cut_resets_the_service_s_connection() {
         sent: Some(Chunk {
             bytes: b"some".to_vec(),
             ended: false,
+            cut: false,
         }),
         r#as: None,
         halves: Some(true),
@@ -1313,6 +1318,55 @@ async fn a_tunnel_whose_caller_is_cut_resets_the_service_s_connection() {
         .expect("the service hears of it")
         .expect("the service ends");
     let error = heard.expect_err("a reset, not a clean end");
+    assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset, "{error}");
+    drop(running);
+}
+
+/// A caller that says its side was cut, its stream still open, is a failure
+/// as well: the service sees its connection reset, never an end.
+#[tokio::test]
+async fn a_tunnel_whose_caller_says_a_cut_resets_the_service_s_connection() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port to listen on");
+    let port = listener.local_addr().expect("a bound port").port();
+    let service = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("a connection");
+        let mut heard = Vec::new();
+        let read = stream.read_to_end(&mut heard).await;
+        (heard, read)
+    });
+    let assets = assets();
+    let (running, channel) = start(&assets).await;
+    let start_tunnel = TunnelRequest {
+        to: Some(to_port(port)),
+        sent: Some(Chunk {
+            bytes: b"some".to_vec(),
+            ended: false,
+            cut: false,
+        }),
+        r#as: None,
+        halves: Some(true),
+    };
+    let cut = TunnelRequest {
+        sent: Some(Chunk {
+            bytes: Vec::new(),
+            ended: false,
+            cut: true,
+        }),
+        ..Default::default()
+    };
+    let _answers = InitClient::new(channel)
+        .tunnel(tokio_stream::iter([start_tunnel, cut]).chain(tokio_stream::pending()))
+        .await
+        .expect("the tunnel is made")
+        .into_inner();
+    let (heard, read) = tokio::time::timeout(std::time::Duration::from_secs(10), service)
+        .await
+        .expect("the service hears of it")
+        .expect("the service ends");
+    assert_eq!(heard, b"some");
+    let error = read.expect_err("a reset, not a clean end");
     assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset, "{error}");
     drop(running);
 }
@@ -1417,6 +1471,7 @@ async fn the_last_bytes_sent_with_a_callers_end_reach_the_service() {
         sent: Some(Chunk {
             bytes: b"and the last".to_vec(),
             ended: true,
+            cut: false,
         }),
         r#as: None,
         halves: None,

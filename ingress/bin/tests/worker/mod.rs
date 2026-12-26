@@ -235,6 +235,7 @@ fn pipe<M: Send + 'static>(
                     let chunk = wire::Chunk {
                         bytes: buffer[..read].to_vec(),
                         ended: false,
+                        cut: false,
                     };
                     if answer.send(Ok(chunk)).await.is_err() {
                         return;

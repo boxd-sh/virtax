@@ -156,6 +156,7 @@ async fn a_tunnel_a_call_and_the_logs_send_what_they_are_given_and_give_back_wha
         &[api::Chunk {
             bytes: b"HTTP/1.1 200".to_vec(),
             ended: false,
+            cut: false,
         }],
     );
     let back: Vec<Vec<u8>> = machine
@@ -199,10 +200,12 @@ async fn a_tunnel_a_call_and_the_logs_send_what_they_are_given_and_give_back_wha
             Some(Tunnel::Chunk(api::Chunk {
                 bytes: b"GET /".to_vec(),
                 ended: false,
+                cut: false
             })),
             Some(Tunnel::Chunk(api::Chunk {
                 bytes: Vec::new(),
                 ended: true,
+                cut: false
             })),
             Some(Tunnel::Start(api::TunnelStart {
                 machine: "mch_1".into(),
@@ -212,6 +215,7 @@ async fn a_tunnel_a_call_and_the_logs_send_what_they_are_given_and_give_back_wha
             Some(Tunnel::Chunk(api::Chunk {
                 bytes: Vec::new(),
                 ended: true,
+                cut: false
             })),
         ]
     );
@@ -221,6 +225,7 @@ async fn a_tunnel_a_call_and_the_logs_send_what_they_are_given_and_give_back_wha
         &[api::Chunk {
             bytes: vec![1, 2],
             ended: false,
+            cut: false,
         }],
     );
     let answered: Vec<Vec<u8>> = machine
@@ -251,7 +256,8 @@ async fn a_tunnel_a_call_and_the_logs_send_what_they_are_given_and_give_back_wha
             })),
             Some(Call::Chunk(api::Chunk {
                 bytes: vec![9],
-                ended: false
+                ended: false,
+                cut: false
             })),
         ]
     );
@@ -853,4 +859,55 @@ async fn join_again_goes_on_after_what_was_had_and_types_again_what_the_command_
         "two\nthree\n",
         "what the command had not read, then what is typed now"
     );
+}
+
+/// A tunnel whose answer is dropped before its end is cut: the machine's end
+/// is told a cut, never an end, though what is sent has not ended.
+#[tokio::test]
+async fn a_tunnel_given_up_before_its_end_says_a_cut() {
+    let (fake, client) = Fake::start().await;
+    let machine = client.machine("mch_1");
+    let (send, sent) = tokio::sync::mpsc::channel(4);
+    let back = machine
+        .tunnel(
+            TunnelTo::Port {
+                port: 9001,
+                address: None,
+            },
+            tokio_stream::wrappers::ReceiverStream::new(sent),
+        )
+        .await
+        .unwrap();
+    send.send(b"some".to_vec()).await.unwrap();
+    use api::tunnel_request::Request as Tunnel;
+    let pieces = |fake: &Fake| -> Vec<api::Chunk> {
+        fake.asked::<api::TunnelRequest>("Inside.Tunnel")
+            .into_iter()
+            .filter_map(|message| match message.request {
+                Some(Tunnel::Chunk(piece)) => Some(piece),
+                _ => None,
+            })
+            .collect()
+    };
+    fake.seen(|fake| !pieces(fake).is_empty()).await;
+    drop(back);
+    let started = std::time::Instant::now();
+    while !pieces(&fake).iter().any(|piece| piece.cut) {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "a cut is said: {:?}",
+            pieces(&fake)
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let told = pieces(&fake);
+    assert_eq!(
+        told.first().map(|piece| piece.bytes.as_slice()),
+        Some(b"some".as_slice())
+    );
+    assert!(
+        !told.iter().any(|piece| piece.ended),
+        "no end is said: {told:?}"
+    );
+    drop(send);
 }

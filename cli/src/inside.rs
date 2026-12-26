@@ -366,6 +366,18 @@ fn tunnel_ended() -> api::TunnelRequest {
         request: Some(api::tunnel_request::Request::Chunk(api::Chunk {
             bytes: Vec::new(),
             ended: true,
+            cut: false,
+        })),
+    }
+}
+
+/// What vx sends when a read of a connection's own side fails: a cut, which
+/// resets the machine's end, never an end.
+fn tunnel_cut() -> api::TunnelRequest {
+    api::TunnelRequest {
+        request: Some(api::tunnel_request::Request::Chunk(api::Chunk {
+            cut: true,
+            ..Default::default()
         })),
     }
 }
@@ -375,6 +387,7 @@ fn tunnel_chunk(bytes: Vec<u8>) -> api::TunnelRequest {
         request: Some(api::tunnel_request::Request::Chunk(api::Chunk {
             bytes,
             ended: false,
+            cut: false,
         })),
     }
 }
@@ -403,7 +416,10 @@ async fn carry(
                     let _ = sender.send(tunnel_ended()).await;
                     break;
                 }
-                Err(_) => break,
+                Err(_) => {
+                    let _ = sender.send(tunnel_cut()).await;
+                    break;
+                }
                 Ok(read) => {
                     let chunk = buffer.get(..read).unwrap_or_default().to_vec();
                     if sender.send(tunnel_chunk(chunk)).await.is_err() {
@@ -551,6 +567,7 @@ fn said(bytes: Vec<u8>) -> api::CallRequest {
         request: Some(api::call_request::Request::Chunk(api::Chunk {
             bytes,
             ended: false,
+            cut: false,
         })),
     }
 }

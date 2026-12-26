@@ -998,6 +998,11 @@ impl i::inside_server::Inside for Fake {
                 incoming,
             )));
         }
+        if let Some(i::tunnel_request::Request::Start(start)) = &first.request
+            && matches!(&start.to, Some(i::tunnel_start::To::Port(port)) if port.port == HOLDS_OPEN)
+        {
+            return Ok(Response::new(holds_open(Arc::clone(&self.state), incoming)));
+        }
         while let Some(message) = incoming.message().await? {
             self.state.asked("Inside.Tunnel", &message)?;
         }
@@ -1728,6 +1733,24 @@ impl api::fs::fs_server::Fs for Fake {
 /// the caller still sends, recording each piece, until the caller ends it; only then is the tunnel over.
 pub const ANSWERS_THEN_READS: u32 = 9000;
 
+/// A tunnel to this port answers at once and holds its answer open, noting
+/// all it is sent.
+pub const HOLDS_OPEN: u32 = 9001;
+
+fn holds_open(
+    state: Arc<State>,
+    mut incoming: tonic::Streaming<i::TunnelRequest>,
+) -> BoxStream<i::Chunk> {
+    let (keep, receive) = tokio::sync::mpsc::channel(1);
+    tokio::spawn(async move {
+        let _keep = keep;
+        while let Ok(Some(message)) = incoming.message().await {
+            let _ = state.asked("Inside.Tunnel", &message);
+        }
+    });
+    Box::pin(tokio_stream::wrappers::ReceiverStream::new(receive))
+}
+
 fn answers_then_reads(
     state: Arc<State>,
     mut incoming: tonic::Streaming<i::TunnelRequest>,
@@ -1738,10 +1761,12 @@ fn answers_then_reads(
             i::Chunk {
                 bytes: b"hi".to_vec(),
                 ended: false,
+                cut: false,
             },
             i::Chunk {
                 bytes: Vec::new(),
                 ended: true,
+                cut: false,
             },
         ];
         for piece in said {

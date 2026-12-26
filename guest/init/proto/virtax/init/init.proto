@@ -24,6 +24,11 @@ message Chunk {
   // this chunk carries no bytes. Said only to a caller that asked for halves,
   // and by such a caller.
   bool ended = 2;
+  // What the caller sends was cut short (a read of its own side failed): the
+  // tunnel's failure, never its end. The machine's end is reset, not told an
+  // end, and this chunk carries no bytes. Said only by a caller that asked
+  // for halves; a build before it reads an empty chunk, and the end after.
+  bool cut = 3;
 }
 
 enum WhenItEnds {

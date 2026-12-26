@@ -51,6 +51,7 @@ fn typed_in(bytes: &[u8]) -> Typed {
         typed: Some(typed::Typed::Chunk(Chunk {
             bytes: bytes.to_vec(),
             ended: false,
+            cut: false,
         })),
     }
 }

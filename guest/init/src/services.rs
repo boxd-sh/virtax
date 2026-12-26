@@ -329,6 +329,7 @@ impl Services {
                 answer.map(|bytes| Chunk {
                     bytes: bytes.to_vec(),
                     ended: false,
+                    cut: false,
                 })
             }),
             failed,
@@ -916,6 +917,7 @@ mod tests {
             said: Some(Chunk {
                 bytes: WhichRequest {}.encode_to_vec(),
                 ended: false,
+                cut: false,
             }),
         };
         let mut answers = services
@@ -1102,6 +1104,7 @@ mod tests {
                 said: Some(Chunk {
                     bytes: WhichRequest {}.encode_to_vec(),
                     ended: false,
+                    cut: false,
                 }),
             })]))
             .await
@@ -1145,6 +1148,7 @@ mod tests {
                 said: Some(Chunk {
                     bytes: Vec::new(),
                     ended: false,
+                    cut: false,
                 }),
             })]))
             .await;

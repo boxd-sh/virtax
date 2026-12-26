@@ -150,6 +150,7 @@ fn wire_typed(said: Typed) -> wire::Typed {
         Typed::Chunk(bytes) => wire::typed::Typed::Chunk(wire::Chunk {
             bytes: bytes.to_vec(),
             ended: false,
+            cut: false,
         }),
         Typed::Resize(size) => wire::typed::Typed::Resize(wire::Resize {
             columns: size.columns,
@@ -449,6 +450,7 @@ impl Reach {
             sent: Some(wire::Chunk {
                 bytes: Vec::new(),
                 ended: true,
+                cut: false,
             }),
             r#as: None,
             halves: None,
@@ -461,6 +463,7 @@ impl Reach {
                 sent: Some(wire::Chunk {
                     bytes,
                     ended: false,
+                    cut: false,
                 }),
                 r#as: None,
                 halves: None,
@@ -570,6 +573,7 @@ impl Reach {
             sent: Some(wire::Chunk {
                 bytes: Vec::new(),
                 ended: true,
+                cut: false,
             }),
             halves: None,
         };
@@ -582,6 +586,7 @@ impl Reach {
                 sent: Some(wire::Chunk {
                     bytes,
                     ended: false,
+                    cut: false,
                 }),
                 halves: None,
             },
@@ -1480,6 +1485,7 @@ mod forwarded_tests {
             bytes: wire::Chunk {
                 bytes: bytes.to_vec(),
                 ended: false,
+                cut: false,
             }
             .encode_to_vec(),
         })
@@ -1523,6 +1529,7 @@ mod forwarded_tests {
             bytes: wire::Chunk {
                 bytes: Vec::new(),
                 ended: true,
+                cut: false,
             }
             .encode_to_vec(),
         });

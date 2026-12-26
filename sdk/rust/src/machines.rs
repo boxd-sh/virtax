@@ -290,8 +290,9 @@ impl MachineHandle {
     /// for a machine with no net at all. What `sent` gives arrives there; the answer is what comes back. Each
     /// direction ends by itself, as on a TCP connection: the end of `sent` ends what is sent, and the answer ends
     /// where the machine's end ends what it sends, while what `sent` still gives goes on arriving there until `sent`
-    /// ends. Dropping the answer before its end ends the tunnel at once. Through a control or a machine of a build
-    /// before halves, the tunnel is over when the machine's end ends what it sends.
+    /// ends. Dropping the answer before its end cuts the tunnel: the machine's end is reset, never told an end, even
+    /// while `sent` goes on. Through a control or a machine of a build before halves, the tunnel is over when the
+    /// machine's end ends what it sends, and one before cuts takes a cut for an end.
     ///
     /// # Errors
     ///
