@@ -367,27 +367,99 @@ fn swapped_before_the_word(rules: u32) -> State {
     state
 }
 
+/// The three ways a worker's word names a point's disk: by the point's own
+/// disk, as a worker's view of the point has it; by `{point}.{name}`, as a
+/// worker that does not know the point's disks names it; and not at all, as
+/// a worker of a build before the field did in the mixed window of a roll.
+/// The record judges each the same.
+fn words_naming(point: &str, tops: &[(&str, &str)]) -> Vec<Reported> {
+    let named = |volume: &dyn Fn(&str) -> String| {
+        let disks: Vec<(String, String, String)> = tops
+            .iter()
+            .map(|(name, top)| (String::from(*name), volume(name), String::from(*top)))
+            .collect();
+        let disks: Vec<(&str, &str, &str)> = disks
+            .iter()
+            .map(|(name, volume, top)| (name.as_str(), volume.as_str(), top.as_str()))
+            .collect();
+        word_of(point, &disks)
+    };
+    vec![
+        named(&|name| format!("{point}-{name}")),
+        named(&|name| format!("{point}.{name}")),
+        named(&|_| String::new()),
+    ]
+}
+
 #[test]
 fn from_the_eleventh_rules_a_point_whose_disk_had_another_put_in_its_place_fails() {
-    let word = word_of(
-        "p1",
-        &[("boot", "d1", "d1-base"), ("data", "d4", "d4-base")],
-    );
-    let mut tenth = swapped_before_the_word(10);
-    assert!(
-        matches!(report(&mut tenth, word.clone()), Outcome::Refused(_)),
-        "below the eleventh the word is refused, and the point waits"
-    );
-    assert_eq!(the_point(&tenth, "p1").failed, None);
-    let mut eleventh = swapped_before_the_word(11);
-    done::<proto::Noted>(report(&mut eleventh, word));
-    let p1 = the_point(&eleventh, "p1");
-    assert_eq!(
-        p1.failed.as_deref(),
-        Some(
-            "another disk was put in the place of a disk of its machine before the point was taken"
-        )
-    );
-    assert!(!p1.ready);
-    assert_eq!(captures_of(&eleventh, "d2"), [], "its capture's notes go");
+    for word in words_naming("p1", &[("boot", "d1-base"), ("data", "d4-base")]) {
+        let mut tenth = swapped_before_the_word(10);
+        assert!(
+            matches!(report(&mut tenth, word.clone()), Outcome::Refused(_)),
+            "below the eleventh the word is refused, and the point waits"
+        );
+        assert_eq!(the_point(&tenth, "p1").failed, None);
+        let mut eleventh = swapped_before_the_word(11);
+        done::<proto::Noted>(report(&mut eleventh, word));
+        let p1 = the_point(&eleventh, "p1");
+        assert_eq!(
+            p1.failed.as_deref(),
+            Some(
+                "another disk was put in the place of a disk of its machine before the point was taken"
+            )
+        );
+        assert!(!p1.ready);
+        assert_eq!(captures_of(&eleventh, "d2"), [], "its capture's notes go");
+    }
+}
+
+/// A point whose machine kept its disks is taken at every rules, however
+/// the word names them, and whether or not it names the machine: a word
+/// that names none is of the point's own.
+#[test]
+fn a_point_whose_machine_kept_its_disks_is_taken_however_the_word_names_them() {
+    let words = words_naming("p1", &[("boot", "d1-base"), ("data", "d2-base")]);
+    let unnamed = words.iter().cloned().map(|word| match word {
+        Reported::Taken(taken) => Reported::Taken(proto::TakenHere {
+            machine: String::new(),
+            ..taken
+        }),
+        other => other,
+    });
+    let words: Vec<Reported> = words.iter().cloned().chain(unnamed).collect();
+    for rules in [10, 11] {
+        for word in words.iter().cloned() {
+            let mut state = running(rules);
+            disk(&mut state, "d2");
+            plug(&mut state, "data", "d2");
+            capture_both(&mut state, "p1");
+            done::<proto::Noted>(report(&mut state, word));
+            assert_eq!(the_point(&state, "p1").failed, None, "at rules {rules}");
+            assert_eq!(
+                layers(&state, "p1-data"),
+                [frozen("d2-base")],
+                "at rules {rules}"
+            );
+        }
+    }
+}
+
+/// From the eleventh rules a block gone from the machine before the worker
+/// took the point fails it as taken from the machine, whatever the word
+/// names for it, and not as put in its place.
+#[test]
+fn from_the_eleventh_rules_a_block_gone_before_the_word_fails_its_point_as_taken_from_the_machine()
+{
+    for word in words_naming("p1", &[("boot", "d1-base"), ("data", "d2-base")]) {
+        let mut state = running(11);
+        disk(&mut state, "d2");
+        plug(&mut state, "data", "d2");
+        capture_both(&mut state, "p1");
+        unplug(&mut state, "data");
+        done::<proto::Noted>(report(&mut state, word));
+        let p1 = the_point(&state, "p1");
+        assert_eq!(p1.failed.as_deref(), Some(TAKEN_FROM_THE_MACHINE));
+        assert!(!p1.ready);
+    }
 }

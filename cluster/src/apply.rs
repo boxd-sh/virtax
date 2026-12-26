@@ -3737,7 +3737,9 @@ fn dropped(state: &mut State, report: &proto::reported::Dropped) -> Applied {
     for name in &report.volumes {
         let held_by_it = volume(state, name).is_some_and(|volume| {
             volume.held.as_deref() == Some(report.node.as_str())
-                && !(eleventh && volume.open.as_deref() == Some(report.node.as_str()))
+                && !(eleventh
+                    && volume.open.as_deref() == Some(report.node.as_str())
+                    && eleventh::in_use_on(state, name, &report.node))
         });
         if held_by_it {
             state.update::<Volumes, _>(&String::from(name), |volume| volume.held = None);
@@ -5120,8 +5122,15 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
                 .of
                 .ok_or_else(|| malformed("what the point is made of"))?;
             let hidden = state.table::<Points>().get(&taken.point).is_none();
+            let taken_of = match taken.machine.as_str() {
+                "" => taken
+                    .point
+                    .split_once('.')
+                    .map_or_else(String::new, |(machine, _)| String::from(machine)),
+                machine => String::from(machine),
+            };
             let tops = if crate::rules::tenth(state) && !hidden {
-                held_capture_chains(state, &taken.point, &of)?
+                held_capture_chains(state, &taken.point, &taken_of, &of)?
             } else {
                 HeldChains::default()
             };
@@ -5138,13 +5147,6 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
             for disk in &mut of.disks {
                 disk.top.clear();
             }
-            let taken_of = match taken.machine.as_str() {
-                "" => taken
-                    .point
-                    .split_once('.')
-                    .map_or_else(String::new, |(machine, _)| String::from(machine)),
-                machine => String::from(machine),
-            };
             let owner = machine_of(state, &taken_of)
                 .filter(|machine| machine.wanted() == Phase::Hibernated && machine.from.is_none())
                 .map(|machine| machine.id.clone());
@@ -5400,23 +5402,24 @@ fn read_through<'a>(capture: &'a proto::HeldCapture, layer: &'a str) -> &'a str 
 const TAKEN_FROM_THE_MACHINE: &str =
     "a disk of its machine was taken from the machine before the point was taken";
 
-/// From the eleventh rules, why a point fails whose disk the worker's word
-/// names over another disk than its machine's: one was put in its place
-/// before the point was taken.
+/// From the eleventh rules, why a point fails whose machine has another
+/// disk under one of its blocks than it had at the ask: one was put in its
+/// place before the point was taken.
 const PUT_IN_ITS_PLACE: &str =
     "another disk was put in the place of a disk of its machine before the point was taken";
 
 /// What the worker's word names of a held point's disks: the chain each one
 /// it names takes, and whether a disk whose capture is noted is one the word
 /// names nothing for, its machine's disk unplugged before the worker took
-/// the point.
+/// the point; from the eleventh rules also one whose machine, or whose
+/// block in it, is gone, whatever the word names.
 #[derive(Default)]
 struct HeldChains {
     named: Vec<HeldChain>,
     missing: bool,
-    /// From the eleventh rules: a block whose capture is noted that the word
-    /// names over another disk than the machine's at the capture, one put in
-    /// its place before the worker took the point.
+    /// From the eleventh rules: a block whose capture is noted under which
+    /// the machine now has another disk than the one it had at the ask: one
+    /// put in its place before the worker took the point.
     swapped: bool,
 }
 
@@ -5446,6 +5449,7 @@ struct HeldChain {
 fn held_capture_chains(
     state: &State,
     point: &str,
+    taken_of: &str,
     of: &proto::Taken,
 ) -> Result<HeldChains, Refusal> {
     let Some(point) = state.table::<Points>().get(&String::from(point)) else {
@@ -5454,11 +5458,17 @@ fn held_capture_chains(
     let mut named = Vec::new();
     let mut missing = false;
     let mut swapped = false;
+    let eleventh = crate::rules::eleventh(state);
+    let now = match taken_of {
+        "" => machine_of(state, &point.of),
+        named => machine_of(state, named),
+    };
     for disk in &point.disks {
-        let Some(machine_disk) = blocks(point.shape.as_ref())
-            .find(|block| block.name == disk.name)
-            .and_then(|block| volume(state, &block.disk))
+        let Some(at_the_ask) = blocks(point.shape.as_ref()).find(|block| block.name == disk.name)
         else {
+            continue;
+        };
+        let Some(machine_disk) = volume(state, &at_the_ask.disk) else {
             continue;
         };
         let Some(capture) = machine_disk
@@ -5472,12 +5482,21 @@ fn held_capture_chains(
             missing = true;
             continue;
         };
-        if crate::rules::eleventh(state)
-            && !taken.volume.is_empty()
-            && taken.volume != machine_disk.name
-        {
-            swapped = true;
-            continue;
+        if eleventh {
+            let under_its_block = now.and_then(|machine| {
+                blocks(machine.shape.as_ref()).find(|block| block.name == disk.name)
+            });
+            match under_its_block {
+                None => {
+                    missing = true;
+                    continue;
+                }
+                Some(block) if block.disk != at_the_ask.disk => {
+                    swapped = true;
+                    continue;
+                }
+                Some(_) => {}
+            }
         }
         let frozen: Vec<&proto::ChainLayer> = machine_disk
             .chain

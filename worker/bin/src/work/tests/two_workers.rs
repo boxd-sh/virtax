@@ -3178,7 +3178,10 @@ fn holder_of(bench: &Bench, disk: &str) -> (Option<String>, Option<String>) {
 /// by reporting the phase the machine is in.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_disk_left_held_by_none_is_held_again_by_the_worker_that_finds_its_machine() {
-    let mut bench = Bench::up(1, None).await;
+    // A cluster of the tenth rules, whose worker's word that it let a disk go
+    // clears the hold of one it still has open, as a build before left it;
+    // from the eleventh such a word is not taken while the machine runs there.
+    let mut bench = Bench::up(1, Some(cluster::Applies { from: 5, to: 10 })).await;
     let (machine, disk) = ("mch-rh", "dsk-mch-rh");
     bench.machine(machine, "worker-0").await;
     assert_eq!(
