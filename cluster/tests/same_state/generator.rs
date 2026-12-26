@@ -3069,7 +3069,7 @@ fn seeded_beside(state: &mut proto::State) -> Beside {
 pub const NOT_MADE: &[(&str, &str)] = &[
     (
         "Reported::Reached",
-        "of the eleventh rules, and the fixtures are logs at rules 5: below them it is refused as a report of nothing, as by every build before; apply's reached_tests apply it at 11",
+        "of the eleventh rules, and the fixtures are logs at rules 5: below them it is refused as a report of nothing, as by every build before; a log made for the eleventh rules has it after a covered machine's shrink, and apply's reached_tests apply it at 11",
     ),
     (
         "Reported::HoldsNothing",
@@ -3974,6 +3974,25 @@ impl Log {
             cpus: Some(2),
             memory: Some(2 << 30),
         }));
+        // From the eleventh rules a shrink its guest gives up only partly:
+        // the worker the machine is on says it kept 2 GiB of the 1 asked, and
+        // the record has the 2 GiB it had before, as at the rules before.
+        if self.rules >= 11 {
+            self.push(C::ResizeMachine(proto::ResizeMachine {
+                machine: m(),
+                cpus: None,
+                memory: Some(1 << 30),
+            }));
+            self.stamped(
+                on,
+                Reported::Reached(proto::reported::Reached {
+                    machine: m(),
+                    asked: 1 << 30,
+                    memory: 2 << 30,
+                }),
+                None,
+            );
+        }
         self.push(C::ResizeMachine(proto::ResizeMachine {
             machine: m(),
             cpus: Some(9),
