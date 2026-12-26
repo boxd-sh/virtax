@@ -216,6 +216,11 @@ pub const hooks = struct {
     /// function here (c/hooks.h).
     pub const holdWrittenTaken = virtax_hold_written_taken;
     pub const holdWrittenProtected = virtax_hold_written_protected;
+    extern fn virtax_hold_write() void;
+    /// For the module's tests only (hold_write): holds a write() once it has
+    /// let the module's lock go, before it lays anything. A module built
+    /// without the hooks has an empty inline function here (c/hooks.h).
+    pub const holdWrite = virtax_hold_write;
 };
 
 pub const away = struct {

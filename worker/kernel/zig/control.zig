@@ -83,7 +83,9 @@ fn exportLayer(argument: *abi.Export) c_int {
 fn mapRegion(argument: *abi.Map) c_int {
     if (!names.isValid(&argument.into) or argument.at % page_size != 0) return -E.INVAL;
     const region = Region.find(&argument.region) orelse return failed(argument, .no_such_region);
-    if (region.memory != null) return -E.BUSY;
+    // A region a write() lays into now stays out of every memory until that
+    // write has ended: it began laying into no memory, and lays past any seal.
+    if (region.memory != null or region.isWritten()) return -E.BUSY;
     const existing = Memory.find(&argument.into);
     if (existing) |memory| {
         if (memory.overlaps(argument.at / page_size, region.pages)) return -E.INVAL;
@@ -295,7 +297,10 @@ fn writePages(argument: *abi.Write) c_int {
         kernel.lock.release();
         return failed(argument, .no_such_region);
     };
-    if (region.memory) |memory| {
+    // The memory the write lays into is the one it began laying into, kept
+    // here: the region's own may be read again only under the module's lock.
+    const laying = region.memory;
+    if (laying) |memory| {
         if (memory.isSealed()) {
             kernel.lock.release();
             return failed(argument, .region_in_use);
@@ -303,9 +308,12 @@ fn writePages(argument: *abi.Write) c_int {
         memory.beginLaying();
     }
     region.pin();
+    region.beginWriting();
     kernel.lock.release();
     defer region.unpin();
-    defer if (region.memory) |memory| memory.endLaying();
+    defer region.endWriting();
+    defer if (laying) |memory| memory.endLaying();
+    kernel.hooks.holdWrite();
     var no_room = false;
     const answer = write.pages(region, argument.from / kernel.page_size, argument.size / kernel.page_size, argument.buffer, &argument.written, &no_room);
     if (answer != 0) return answer;
