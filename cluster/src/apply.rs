@@ -3670,12 +3670,9 @@ fn start(state: &mut State, change: proto::StartMachine) -> Applied {
         return Err(doubted.into());
     }
     if crate::rules::eleventh(state)
-        && let Some(environment) = machine
-            .inside
-            .as_ref()
-            .and_then(|inside| inside.environment.as_ref())
+        && let Some(refusal) = start_secrets_refused(state, &change.machine)
     {
-        environment_refers(state, environment)?;
+        return Err(refusal);
     }
     let machine = machine_at(state, &change.machine)?;
     let need = place::Need::of_machine(state, machine);
@@ -4719,6 +4716,16 @@ pub fn secrets_dropped_refused<'a>(
 pub fn point_secrets_refused(state: &State, point: &str) -> Option<Refusal> {
     let point = state.table::<Points>().get(&String::from(point))?;
     environment_refers(state, point_environment(point)?).err()
+}
+
+/// Why a start of `machine` is refused for its secrets: a secret or a store
+/// its own environment names is gone. A machine there is none of is left to
+/// the change. Control asks it before it proposes the start; the change asks
+/// it from the eleventh rules.
+pub fn start_secrets_refused(state: &State, machine: &str) -> Option<Refusal> {
+    let machine = state.table::<Machines>().get(&String::from(machine))?;
+    let environment = machine.inside.as_ref()?.environment.as_ref()?;
+    environment_refers(state, environment).err()
 }
 
 fn refers_to_store(state: &State, store: &model::SecretStore) -> bool {

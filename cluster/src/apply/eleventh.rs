@@ -32,16 +32,33 @@ pub(crate) fn at_the_raise(state: &mut State, raise: &crate::proto::RaiseRules) 
     super::public::take_judged(state, &raise.judged);
 }
 
-/// A disk open on a worker that the record has held by none is held by that
-/// worker again: a build before the eleventh rules let a worker's word that
-/// it let a disk go clear the hold of one it had open again for another
-/// machine.
+/// A disk in use on the worker that has it open, and that the record has
+/// held by none, is held by that worker again: a build before the eleventh
+/// rules let a worker's word that it let a disk go clear the hold of one it
+/// had open again for another machine. In use: a block of a machine the
+/// record has on that worker, running or paused and wanted so, neither
+/// moving nor arriving. A disk let go for a hibernation, a stop or a move is
+/// left as it is: the machine's next transition settles it.
 fn held_where_open(state: &mut State) {
+    use super::{MachineDisk, Machines, Phase};
+    let in_use = |disk: &String, open: &String| {
+        state
+            .table::<Machines>()
+            .by_in_order::<MachineDisk>(disk.clone()..=disk.clone())
+            .any(|machine| {
+                machine.on.as_ref() == Some(open)
+                    && matches!(machine.phase(), Phase::Running | Phase::Paused)
+                    && matches!(machine.wanted(), Phase::Running | Phase::Paused)
+                    && machine.moving.is_none()
+                    && machine.arriving.is_none()
+            })
+    };
     let unheld: Vec<(String, String)> = state
         .table::<Volumes>()
         .in_order()
         .filter(|volume| volume.held.is_none())
         .filter_map(|volume| Some((volume.name.clone(), volume.open.clone()?)))
+        .filter(|(name, open)| in_use(name, open))
         .collect();
     for (name, open) in unheld {
         state.update::<Volumes, _>(&name, |volume| volume.held = Some(open));
