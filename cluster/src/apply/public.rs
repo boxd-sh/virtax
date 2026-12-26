@@ -993,6 +993,74 @@ fn change_host<T>(
 
 /// Changes the certificate of `id` where it stands; `None` when there is
 /// none.
+/// From the eleventh rules: takes what a control node that holds the kek
+/// found of certificates made elsewhere ([`proto::CertificateJudged`]), each
+/// only while its two secrets still hold what was read, as the SHA-256 of
+/// their sealed bytes says: a pair found whole and covering its hosts is
+/// the one shown, by every ingress node; one that cannot be shown says why,
+/// and the pair shown before goes on. A verdict read of secrets set since is
+/// left: it is not of what the secrets hold.
+pub(super) fn take_judged(state: &mut State, judged: &[proto::CertificateJudged]) {
+    use sha2::Digest as _;
+    for judged in judged {
+        let sealed = |secret: Option<&model::SecretRef>| {
+            let secret = secret?;
+            state
+                .table::<crate::state::Stores>()
+                .get(&secret.store)?
+                .sealed
+                .get(&secret.name)
+                .cloned()
+        };
+        let Some(Source::Secrets(secrets)) = state
+            .table::<Certificates>()
+            .get(&judged.certificate)
+            .and_then(|kept| kept.certificate.as_ref())
+            .and_then(|certificate| certificate.source.as_ref())
+        else {
+            continue;
+        };
+        let (Some(chain), Some(key)) = (
+            sealed(secrets.certificate.as_ref()),
+            sealed(secrets.key.as_ref()),
+        ) else {
+            continue;
+        };
+        let read = sha2::Sha256::digest(&chain).as_slice() == judged.certificate_read.as_slice()
+            && sha2::Sha256::digest(&key).as_slice() == judged.key_read.as_slice();
+        if !read {
+            continue;
+        }
+        change_certificate(state, &judged.certificate, |kept| {
+            kept.judged_certificate.clone_from(&judged.certificate_read);
+            kept.judged_key.clone_from(&judged.key_read);
+            take(kept, judged, key);
+        });
+    }
+}
+
+/// `judged`'s verdict in `kept`: a chain shown with `key`, its why cleared;
+/// a why said, the pair shown before kept.
+fn take(kept: &mut proto::KeptCertificate, judged: &proto::CertificateJudged, key: Vec<u8>) {
+    match &judged.verdict {
+        Some(proto::certificate_judged::Verdict::Chain(chain)) => {
+            kept.shown = Some(proto::ShownPair {
+                chain: chain.clone(),
+                key,
+            });
+            if let Some(certificate) = kept.certificate.as_mut() {
+                certificate.why = None;
+            }
+        }
+        Some(proto::certificate_judged::Verdict::Why(why)) => {
+            if let Some(certificate) = kept.certificate.as_mut() {
+                certificate.why = Some(why.clone());
+            }
+        }
+        None => {}
+    }
+}
+
 fn change_certificate<T>(
     state: &mut State,
     id: &str,
@@ -1109,9 +1177,13 @@ pub(super) fn refresh_name_servers(
             continue;
         }
         let id = zone.id.clone();
+        let eleventh = crate::rules::eleventh(state);
         change_zone(state, &id, |zone| {
             zone.records.retain(|record| !listener_record(record, name));
             zone.records.extend(records);
+            if eleventh {
+                aliases_give_way(&mut zone.records);
+            }
         });
     }
     let ids: Vec<String> = match made {
@@ -1195,9 +1267,13 @@ fn own_names_at(state: &mut State, before: &[proto::OwnName], addresses: &[IpAdd
         });
         records.extend(ours);
     }
+    let eleventh = crate::rules::eleventh(state);
     let changed: Vec<(String, Vec<proto::DnsRecord>)> = worked
         .into_iter()
         .map(|(id, (mut records, held))| {
+            if eleventh {
+                aliases_give_way(&mut records);
+            }
             in_key_order(&mut records);
             (id, (records, held))
         })
@@ -1327,10 +1403,104 @@ fn record_name(zone: &proto::Zone, text: &str) -> Result<String, Refusal> {
     Ok(name)
 }
 
+/// From the eleventh rules, held at the change as control held it only in
+/// its own look: an alias is the only record of its name (AliasAlone, for an
+/// alias where the caller has a record of another kind and for a record of
+/// another kind where the caller has an alias), and a caller's alias never
+/// hides what the cluster answers (MadeByCluster, on a name the cluster made
+/// a record of and on the zone's own name).
+fn alias_alone(zone: &proto::Zone, name: &str, kind: proto::RecordKind) -> Result<(), Refusal> {
+    let alias = kind == proto::RecordKind::Cname;
+    let beside = zone.records.iter().any(|record| {
+        record.name == name
+            && record.by() == By::Caller
+            && (record.kind() == proto::RecordKind::Cname) != alias
+    });
+    if beside {
+        return Err(proto::AliasAlone {
+            name: name.to_owned(),
+        }
+        .into());
+    }
+    let hides = name == dns_name(&zone.domain)
+        || zone
+            .records
+            .iter()
+            .any(|record| record.name == name && record.by() == By::Cluster);
+    if alias && hides {
+        return Err(proto::MadeByCluster {
+            name: name.to_owned(),
+            kind: kind as i32,
+        }
+        .into());
+    }
+    Ok(())
+}
+
+/// At the raise to the eleventh rules: a caller's alias on a name that has a
+/// record the cluster made goes, as it would have had the cluster made its
+/// record after it; one on a zone's own name is left.
+pub(super) fn aliases_beside_the_clusters_go(state: &mut State) {
+    let zones: Vec<String> = state
+        .table::<Zones>()
+        .in_order()
+        .map(|zone| zone.id.clone())
+        .collect();
+    for id in zones {
+        let hidden = state.table::<Zones>().get(&id).is_some_and(|zone| {
+            zone.records
+                .iter()
+                .any(|record| hidden_by_alias(zone, record))
+        });
+        if hidden {
+            change_zone(state, &id, |zone| aliases_give_way(&mut zone.records));
+        }
+    }
+}
+
+/// Whether `record` is a caller's alias on a name that has a record the
+/// cluster made that stays there.
+fn hidden_by_alias(zone: &proto::Zone, record: &proto::DnsRecord) -> bool {
+    record.by() == By::Caller
+        && record.kind() == proto::RecordKind::Cname
+        && zone
+            .records
+            .iter()
+            .any(|other| other.name == record.name && stays(other))
+}
+
+/// Whether `record` is one the cluster made that stays on its name: a
+/// host's, a listener's or one of the cluster's own names. A certificate's
+/// proof is there for a moment, and takes no name from a caller's alias.
+fn stays(record: &proto::DnsRecord) -> bool {
+    record.by() == By::Cluster
+        && !(record.kind() == proto::RecordKind::Txt && record.name.starts_with("_acme-challenge."))
+}
+
+/// From the eleventh rules, where the cluster makes a record that stays on
+/// a name that has a caller's alias, the alias goes: an alias is the only
+/// record of its name, and the cluster's record takes it, as it takes a
+/// caller's record of its own kind. A proof's record takes nothing ([`stays`]).
+fn aliases_give_way(records: &mut Vec<proto::DnsRecord>) {
+    let ours: BTreeSet<String> = records
+        .iter()
+        .filter(|record| stays(record))
+        .map(|record| record.name.clone())
+        .collect();
+    records.retain(|record| {
+        record.by() != By::Caller
+            || record.kind() != proto::RecordKind::Cname
+            || !ours.contains(&record.name)
+    });
+}
+
 pub(super) fn set_record(state: &mut State, change: proto::SetRecord) -> Applied {
     let zone = zone_at(state, &change.zone)?;
     let kind = change.kind();
     let name = record_name(zone, &change.name)?;
+    if crate::rules::eleventh(state) {
+        alias_alone(zone, &name, kind)?;
+    }
     if by_cluster(zone, &name, kind) {
         return Err(proto::MadeByCluster {
             name,
@@ -1767,6 +1937,12 @@ mod unchanged_rows_tests;
 #[cfg(test)]
 mod fifth_tests;
 
+#[cfg(test)]
+mod alias_alone_tests;
+
+#[cfg(test)]
+mod judged_tests;
+
 pub(super) fn host_resolved(state: &mut State, change: proto::HostResolved) -> Applied {
     host_at(state, &change.host)?;
     change_host(state, &change.host, |host| host.resolves = change.resolves);
@@ -1879,6 +2055,9 @@ pub(super) fn refresh_hosts(state: &mut State) {
                 .iter()
                 .flat_map(|hostname| address_records(hostname, &addresses)),
         );
+        if crate::rules::eleventh(state) {
+            aliases_give_way(&mut records);
+        }
         in_key_order(&mut records);
         if records != held.records {
             change_zone(state, &zone, |zone| zone.records = records);
@@ -1930,11 +2109,15 @@ pub(super) fn create_host(state: &mut State, change: proto::CreateHost) -> Appli
     let dns = match zone_of(state, &hostname).map(|zone| zone.id.clone()) {
         Some(zone) => {
             let records = address_records(&hostname, &addresses);
+            let eleventh = crate::rules::eleventh(state);
             change_zone(state, &zone, |held| {
                 held.records.retain(|record| {
                     record.name != hostname || !records.iter().any(|ours| ours.kind == record.kind)
                 });
                 held.records.extend(records);
+                if eleventh {
+                    aliases_give_way(&mut held.records);
+                }
             })
             .ok_or_else(|| no_such_zone(&zone))?;
             Dns::Cluster(proto::host::ByCluster { zone })
@@ -2740,6 +2923,116 @@ mod tests {
                 proof: proof as i32,
             }),
         }))
+    }
+
+    /// From the eleventh rules a record the cluster makes on a name that has
+    /// a caller's alias takes the name: the alias goes, as a caller's record
+    /// of the cluster's own kind does. Below them the alias stays, as the
+    /// tenth rules left it.
+    #[test]
+    fn from_the_eleventh_rules_the_clusters_record_takes_its_name_from_an_alias() {
+        for (rules, alias_stays) in [(10, true), (11, false)] {
+            let mut state = cluster();
+            state.set_rules(rules);
+            done::<proto::Zone>(run(&mut state, zone("z-1", "example.com")));
+            done::<proto::Zone>(run(
+                &mut state,
+                record("app.example.com", proto::RecordKind::Cname),
+            ));
+            done::<proto::Host>(run(
+                &mut state,
+                host("h-1", "app.example.com", issued("c-1", proto::Proof::Dns01)),
+            ));
+            let alias = first_zone(&state).records.iter().any(|record| {
+                record.name == "app.example.com" && record.kind() == proto::RecordKind::Cname
+            });
+            assert_eq!(alias, alias_stays, "at rules {rules}");
+        }
+    }
+
+    /// A certificate's proof takes no name from a caller's alias, at the
+    /// eleventh rules as at the tenth: one who hands the proving of the name
+    /// to another issuer keeps the alias, beside the proof's record, through
+    /// the hosts' records worked out again and through the raise.
+    #[test]
+    fn a_proof_takes_no_name_from_a_callers_alias() {
+        let alias_on = |state: &State| {
+            first_zone(state).records.iter().any(|record| {
+                record.name == "_acme-challenge.app.example.com"
+                    && record.kind() == proto::RecordKind::Cname
+                    && record.by() == By::Caller
+            })
+        };
+        let proved = |rules: u32| {
+            let mut state = cluster();
+            state.set_rules(rules);
+            done::<proto::Zone>(run(&mut state, zone("z-1", "example.com")));
+            done::<proto::Zone>(run(
+                &mut state,
+                record("_acme-challenge.app.example.com", proto::RecordKind::Cname),
+            ));
+            done::<proto::Certificate>(run(
+                &mut state,
+                Change::IssueCertificate(proto::IssueCertificate {
+                    id: String::from("c-1"),
+                    hostnames: vec![String::from("app.example.com")],
+                    issuer: Some(proto::IssuerChosen {
+                        name: String::from("le"),
+                        proof: proto::Proof::Dns01 as i32,
+                    }),
+                    ..Default::default()
+                }),
+            ));
+            done::<proto::Certificate>(run(
+                &mut state,
+                Change::Prove(proto::Prove {
+                    certificate: String::from("c-1"),
+                    dns: vec![proto::DnsProof {
+                        name: String::from("_acme-challenge.app.example.com"),
+                        value: String::from("v"),
+                    }],
+                    http: Vec::new(),
+                }),
+            ));
+            assert!(
+                first_zone(&state).records.iter().any(|record| {
+                    record.name == "_acme-challenge.app.example.com"
+                        && record.kind() == proto::RecordKind::Txt
+                        && record.by() == By::Cluster
+                }),
+                "the proof's record is put beside the alias"
+            );
+            state
+        };
+        for rules in [10, 11] {
+            let mut state = proved(rules);
+            assert!(
+                alias_on(&state),
+                "at rules {rules}: the proof leaves the alias"
+            );
+            done::<proto::Host>(run(
+                &mut state,
+                host(
+                    "h-1",
+                    "web.example.com",
+                    issued("c-2", proto::Proof::Http01),
+                ),
+            ));
+            assert!(
+                alias_on(&state),
+                "at rules {rules}: and so do the hosts' records worked out again"
+            );
+        }
+        let mut state = proved(10);
+        state.set_rules(11);
+        super::super::eleventh::at_the_raise(
+            &mut state,
+            &proto::RaiseRules {
+                to: 11,
+                judged: Vec::new(),
+            },
+        );
+        assert!(alias_on(&state), "the raise leaves an alias beside a proof");
     }
 
     #[test]

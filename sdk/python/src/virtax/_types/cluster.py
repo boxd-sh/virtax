@@ -425,7 +425,7 @@ class MachineCalledOff(_Happened):
 
     wire: ClassVar[str] = "machine_called_off"
     machine: MachineId
-    doing: Literal["move", "hibernation", "start"] | str
+    doing: Literal["move", "hibernation", "start", "run"] | str
     why: str
 
 

@@ -695,8 +695,12 @@ impl Handler for Answering {
     /// The file or directory a handle has changed at its path, as setstat
     /// does; on a file being written, its size and mode go with its bytes
     /// when it is written at its close, and its times and owner are set
-    /// then, once it is: asked first of init whether it can, so that what
-    /// it cannot is refused now and never answered done.
+    /// then, once it is (the write would otherwise make its times new, and
+    /// it replaces the file, so its owner too). An empty set first asks init
+    /// whether it has `set` at all, so that an init that has not refuses the
+    /// change now; it does not ask whether the change may be made. An owner
+    /// is asked of init now too when the file is there already, so that one
+    /// the user may not give is refused now and not at close.
     async fn fsetstat(
         &mut self,
         id: u32,
@@ -723,9 +727,22 @@ impl Handler for Answering {
                     return Ok(ok(id));
                 }
                 let path = writing.path.clone();
-                if let Err(FileFailed::Unsupported) = self.init.set(path, Settings::default()).await
-                {
-                    return Err(refused(&FileFailed::Unsupported));
+                match self.init.set(path.clone(), Settings::default()).await {
+                    Err(FileFailed::Unsupported) => {
+                        return Err(refused(&FileFailed::Unsupported));
+                    }
+                    Ok(_) if then.uid.is_some() || then.gid.is_some() => {
+                        let owner = Settings {
+                            uid: then.uid,
+                            gid: then.gid,
+                            ..Settings::default()
+                        };
+                        self.init
+                            .set(path, owner)
+                            .await
+                            .map_err(|failed| refused(&failed))?;
+                    }
+                    _ => {}
                 }
                 let Opened::Writing(writing) = self.opened(&handle)? else {
                     return Err(failure("no such handle"));
@@ -1133,6 +1150,67 @@ mod tests {
             (looked.mode() & 0o7777, looked.mtime()),
             (0o600, 1_200_000_000)
         );
+    }
+
+    /// A size and a mode without the owner's own write, asked in one SETSTAT,
+    /// are both made: the size first.
+    #[tokio::test]
+    async fn setstat_makes_the_size_before_the_mode() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // SAFETY: getuid cannot fail.
+        if unsafe { libc::getuid() } == 0 {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("f");
+        std::fs::write(&file, b"0123456789").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let raw = raw(Backend::fake(root.path().to_path_buf())).await;
+        raw.setstat(
+            "/f",
+            asked(|attrs| {
+                attrs.permissions = Some(0o444);
+                attrs.size = Some(2);
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"01");
+        assert_eq!(std::fs::metadata(&file).unwrap().mode() & 0o7777, 0o444);
+    }
+
+    /// On a file being written that is there already, an owner the user may
+    /// not give is refused at the fsetstat, not at the close.
+    #[tokio::test]
+    async fn a_chown_on_a_file_being_written_is_refused_at_once() {
+        // SAFETY: getuid cannot fail.
+        if unsafe { libc::getuid() } == 0 {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("f"), b"x").unwrap();
+        let raw = raw(Backend::fake(root.path().to_path_buf())).await;
+        let written = raw
+            .open(
+                "/f",
+                OpenFlags::WRITE | OpenFlags::TRUNCATE,
+                FileAttributes::empty(),
+            )
+            .await
+            .unwrap()
+            .handle;
+        raw.write(written.clone(), 0, b"hello".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(
+            code_of(
+                raw.fsetstat(written.clone(), asked(|attrs| attrs.uid = Some(0)))
+                    .await
+            ),
+            StatusCode::PermissionDenied
+        );
+        raw.close(written).await.unwrap();
+        assert_eq!(std::fs::read(root.path().join("f")).unwrap(), b"hello");
     }
 
     /// An owner the session's user may not give is refused as the machine

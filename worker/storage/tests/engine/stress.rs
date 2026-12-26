@@ -1086,7 +1086,20 @@ fn one(seed: u64, steps: usize, size: u64) {
             .join(run.node())
             .join("layers")
             .join(&live);
+        // The engine's cleaner goes on while this looks: a segment the map
+        // reached when it was taken may be cleaned and given back, its file
+        // removed, before its file is looked for. A segment the map reaches
+        // again after the look was reached all along, and no cleaning gives
+        // back a segment the map reaches.
         let gone = kept_but_gone(&dir, run.place.chunk, &stats(&run.engine, &live).live);
+        let reached_after = stats(&run.engine, &live).live;
+        let gone: Vec<u64> = gone
+            .into_iter()
+            .filter(|kept| {
+                let ordinal = kept * run.place.chunk / SEGMENT;
+                reached_after.contains_key(&u32::try_from(ordinal).expect("an ordinal"))
+            })
+            .collect();
         if !gone.is_empty() {
             run.fail(&format!(
                 "({what}) chunks {gone:?} of segments the map reaches are recorded kept but their files are gone"

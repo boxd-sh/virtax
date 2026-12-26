@@ -1,0 +1,266 @@
+//! From the eleventh rules a certificate made elsewhere never keeps showing
+//! a pair its secrets no longer hold: what a raise could not carry, a set
+//! whose own verdict was left because another crossed it, and a set made
+//! before the raise and applied after it, are each judged again by the pass,
+//! with no further set.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use virtax_cluster::proto::change::Change;
+use virtax_cluster::proto::{
+    CreateStore, GivenCertificate, Noted, RaiseRules, SetSecret, certificate_judged,
+};
+use virtax_machine::proto::{SecretRef, SecretStore};
+
+use crate::api::Api;
+
+const PATIENCE: Duration = Duration::from_secs(120);
+
+/// A control node alone in its cluster, with a kek, of a build that applies
+/// `applies` (this build's when none).
+async fn control_node(
+    keep: &std::path::Path,
+    applies: Option<virtax_cluster::proto::Applies>,
+) -> Arc<virtax_cluster::Cluster> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let [_, b, c, _] = virtax_program::testing::loopback().octets();
+    let address = std::net::Ipv4Addr::new(127, b, c, 1);
+    let common: virtax_cluster::Common = toml::from_str(&format!(
+        "controls = [{{ name = \"ctl-0\", at = \"{address}\" }}]\nkek = \"kek\"\nnode_key = \"node\""
+    ))
+    .expect("the configuration reads");
+    let node = virtax_cluster::Node::Control(common.controls[0].clone());
+    let keep = keep.join("ctl-0");
+    let cluster = Arc::new(
+        match applies {
+            Some(applies) => {
+                virtax_cluster::Cluster::start_applying(node, common, &keep, applies).await
+            }
+            None => virtax_cluster::Cluster::start(node, common, &keep).await,
+        }
+        .expect("the node starts"),
+    );
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !cluster.is_leader() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("it leads");
+    cluster
+}
+
+fn pair(name: &str) -> (String, String) {
+    let made = rcgen::generate_simple_self_signed(vec![name.to_owned()]).unwrap();
+    (made.cert.pem(), made.signing_key.serialize_pem())
+}
+
+fn reference(name: &str) -> SecretRef {
+    SecretRef {
+        store: "sto_1".to_owned(),
+        name: name.to_owned(),
+    }
+}
+
+/// A store holding a pair for each of `hosts`, and a certificate made from
+/// each: `crt_<n>` from `cert-<n>` and `key-<n>`.
+async fn certificates(api: &Api, hosts: &[String]) -> Vec<String> {
+    let mut sealed = HashMap::new();
+    let mut chains = Vec::new();
+    for (n, host) in hosts.iter().enumerate() {
+        let (chain, key) = pair(host);
+        sealed.insert(format!("cert-{n}"), api.seal(chain.as_bytes()).unwrap());
+        sealed.insert(format!("key-{n}"), api.seal(key.as_bytes()).unwrap());
+        chains.push(chain);
+    }
+    let _: SecretStore = api
+        .propose(Change::CreateStore(CreateStore {
+            id: "sto_1".to_owned(),
+            made: None,
+            sealed,
+            described: None,
+        }))
+        .await
+        .expect("the store is made");
+    for (n, host) in hosts.iter().enumerate() {
+        let _: virtax_cluster::proto::Certificate = api
+            .propose(Change::GivenCertificate(GivenCertificate {
+                id: format!("crt_{n}"),
+                certificate: Some(reference(&format!("cert-{n}"))),
+                key: Some(reference(&format!("key-{n}"))),
+                hostnames: vec![host.clone()],
+                ..Default::default()
+            }))
+            .await
+            .expect("the certificate is made");
+    }
+    chains
+}
+
+/// The chain the record shows for `id`, if any.
+fn shown(api: &Api, id: &str) -> Option<String> {
+    api.state()
+        .table::<virtax_cluster::state::Certificates>()
+        .get(&id.to_owned())
+        .and_then(|kept| kept.shown.as_ref())
+        .map(|shown| shown.chain.clone())
+}
+
+/// Waits until the record shows `wanted` for every certificate it names.
+async fn until_shown(api: &Api, wanted: &[(String, String)]) {
+    tokio::time::timeout(PATIENCE, async {
+        while wanted
+            .iter()
+            .any(|(id, chain)| shown(api, id).as_deref() != Some(chain.as_str()))
+        {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        let left = wanted
+            .iter()
+            .filter(|(id, chain)| shown(api, id).as_deref() != Some(chain.as_str()))
+            .count();
+        panic!(
+            "{left} of {} certificates do not show what their secrets hold",
+            wanted.len()
+        )
+    });
+}
+
+/// A raise to the eleventh rules over more certificates made elsewhere
+/// than its verdicts can carry is proposed and agreed, its verdicts under
+/// the budget; the pass judges the rest after it, and each shows its pair.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_raise_over_2500_certificates_is_agreed_and_each_has_its_pair_after_it() {
+    const MANY: usize = 2500;
+    let keep = tempfile::tempdir().expect("a directory");
+    let tenth = virtax_cluster::proto::Applies { from: 5, to: 10 };
+    let hosts: Vec<String> = (0..MANY).map(|n| format!("h{n}.example.com")).collect();
+    let chains = {
+        let cluster = control_node(keep.path(), Some(tenth)).await;
+        let api = Api::new(Arc::clone(&cluster));
+        let chains = certificates(&api, &hosts).await;
+        cluster.stop().await;
+        chains
+    };
+    let cluster = control_node(keep.path(), None).await;
+    let api = Api::new(Arc::clone(&cluster));
+    let state = api.state();
+    assert!(!virtax_cluster::rules::eleventh(&state), "at the tenth");
+    let judged = api.judged_at_the_raise(&state, 11);
+    let raise = RaiseRules { to: 11, judged };
+    assert!(
+        raise.judged.len() < MANY,
+        "the raise carries only what its budget takes: {}",
+        raise.judged.len()
+    );
+    assert!(
+        prost::Message::encoded_len(&raise) < 4 << 20,
+        "under the largest change"
+    );
+    let stop = tokio_util::sync::CancellationToken::new();
+    tokio::spawn(super::judge_again(api.clone(), stop.clone()));
+    let _: Noted = api
+        .propose(Change::RaiseRules(raise))
+        .await
+        .expect("the raise is agreed");
+    let wanted: Vec<(String, String)> = chains
+        .into_iter()
+        .enumerate()
+        .map(|(n, chain)| (format!("crt_{n}"), chain))
+        .collect();
+    until_shown(&api, &wanted).await;
+    stop.cancel();
+    cluster.stop().await;
+}
+
+fn set(
+    api: &Api,
+    name: &str,
+    value: &str,
+    judged: Vec<virtax_cluster::proto::CertificateJudged>,
+) -> Change {
+    Change::SetSecret(SetSecret {
+        secret: Some(reference(name)),
+        sealed: api.seal(value.as_bytes()).unwrap(),
+        made: None,
+        judged,
+    })
+}
+
+/// (a) Two sets cross: the second's verdict was read of what the first
+/// changed, and is left at the change. The pass judges again, and the
+/// record ends showing what the secrets hold, with no further set.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_set_whose_verdict_was_left_ends_showing_what_the_secrets_hold() {
+    let keep = tempfile::tempdir().expect("a directory");
+    let cluster = control_node(keep.path(), None).await;
+    let api = Api::new(Arc::clone(&cluster));
+    let stop = tokio_util::sync::CancellationToken::new();
+    tokio::spawn(super::judge_again(api.clone(), stop.clone()));
+    let hosts = vec!["a.example.com".to_owned()];
+    let first = certificates(&api, &hosts).await;
+    until_shown(&api, &[("crt_0".to_owned(), first[0].clone())]).await;
+    let (chain, key) = pair("a.example.com");
+    // The key first, then the certificate with a verdict read of the key
+    // before: the two crossed, and the second's verdict is not of what the
+    // secrets hold.
+    let _: SecretStore = api
+        .propose(set(&api, "key-0", &key, Vec::new()))
+        .await
+        .expect("the key is set");
+    let left = virtax_cluster::proto::CertificateJudged {
+        certificate: "crt_0".to_owned(),
+        certificate_read: Vec::new(),
+        key_read: Vec::new(),
+        verdict: Some(certificate_judged::Verdict::Chain(chain.clone())),
+    };
+    let _: SecretStore = api
+        .propose(set(&api, "cert-0", &chain, vec![left]))
+        .await
+        .expect("the certificate is set");
+    until_shown(&api, &[("crt_0".to_owned(), chain)]).await;
+    stop.cancel();
+    cluster.stop().await;
+}
+
+/// (c) A set made while the proposing node's view was at the tenth carries
+/// no verdict, and is applied once the raise is agreed: the pass judges the
+/// certificate again, and the record shows the new pair.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_set_made_before_the_raise_and_applied_after_it_ends_showing_its_pair() {
+    let keep = tempfile::tempdir().expect("a directory");
+    let tenth = virtax_cluster::proto::Applies { from: 5, to: 10 };
+    let hosts = vec!["a.example.com".to_owned()];
+    let first = {
+        let cluster = control_node(keep.path(), Some(tenth)).await;
+        let api = Api::new(Arc::clone(&cluster));
+        let first = certificates(&api, &hosts).await;
+        cluster.stop().await;
+        first
+    };
+    let cluster = control_node(keep.path(), None).await;
+    let api = Api::new(Arc::clone(&cluster));
+    let stop = tokio_util::sync::CancellationToken::new();
+    tokio::spawn(super::judge_again(api.clone(), stop.clone()));
+    let judged = api.judged_at_the_raise(&api.state(), 11);
+    let _: Noted = api
+        .propose(Change::RaiseRules(RaiseRules { to: 11, judged }))
+        .await
+        .expect("the raise is agreed");
+    until_shown(&api, &[("crt_0".to_owned(), first[0].clone())]).await;
+    let (chain, key) = pair("a.example.com");
+    for (name, value) in [("key-0", &key), ("cert-0", &chain)] {
+        let _: SecretStore = api
+            .propose(set(&api, name, value, Vec::new()))
+            .await
+            .expect("set as at the tenth, with no verdict");
+    }
+    until_shown(&api, &[("crt_0".to_owned(), chain)]).await;
+    stop.cancel();
+    cluster.stop().await;
+}

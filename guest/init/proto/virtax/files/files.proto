@@ -31,7 +31,7 @@ service Files {
   rpc Browse(stream BrowseRequest) returns (stream Browsed);
   // Changes what is said of what is at the path, a symlink followed, as the
   // user asking may: each field given is changed and nothing else, in the
-  // order mode, size, owner, times, and the entry is answered as it then is.
+  // order size, mode, owner, times, and the entry is answered as it then is.
   // What the user may not change is Denied; a size is for a regular file
   // only (NotRegular, IsDirectory).
   rpc Set(SetRequest) returns (Entry);

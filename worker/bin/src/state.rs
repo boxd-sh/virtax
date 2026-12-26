@@ -356,6 +356,10 @@ pub struct State {
     /// cluster's state, whether the cluster stores the layer or not.
     #[serde(default)]
     pub memory_placed: BTreeSet<MemoryLayerName>,
+    /// Why a machine is not started here: its environment names a secret or
+    /// a store that is gone. Only machines that name one are here.
+    #[serde(default)]
+    pub unfilled: BTreeMap<MachineId, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -529,6 +533,10 @@ pub enum Refused {
 pub enum Doing {
     Move,
     Hibernation,
+    /// A start given up after its vmm ended as it started again and again.
+    Start,
+    /// A machine that ran, whose vmm ended by a fault.
+    Run,
 }
 
 /// One disk of a moving machine as the worker it leaves let it go at the
@@ -691,6 +699,14 @@ pub enum Change {
         machine: MachineId,
         why: Option<String>,
     },
+    /// From the eleventh rules: the memory a running machine has after a
+    /// resize to `asked` its guest could not give up all of. The record
+    /// takes it as the machine's memory while it still has what was asked.
+    Reached {
+        machine: MachineId,
+        asked: u64,
+        memory: u64,
+    },
 }
 
 impl State {
@@ -760,6 +776,7 @@ impl State {
             sizes: BTreeMap::new(),
             stated: BTreeSet::new(),
             memory_placed: BTreeSet::new(),
+            unfilled: BTreeMap::new(),
         }
     }
 
@@ -1737,11 +1754,40 @@ impl State {
                 }
                 Ok(())
             }
+            Change::Stayed {
+                machine,
+                doing: Doing::Start | Doing::Run,
+                ..
+            } => {
+                let found = self
+                    .machines
+                    .get_mut(machine)
+                    .ok_or_else(|| Refused::NoSuchMachine(machine.clone()))?;
+                if found.phase == Phase::Stopped {
+                    found.wanted = Phase::Stopped;
+                    found.on = None;
+                }
+                Ok(())
+            }
             Change::Waiting { machine, .. } => self
                 .machines
                 .get(machine)
                 .map(|_| ())
                 .ok_or_else(|| Refused::NoSuchMachine(machine.clone())),
+            Change::Reached {
+                machine,
+                asked,
+                memory,
+            } => {
+                let found = self
+                    .machines
+                    .get_mut(machine)
+                    .ok_or_else(|| Refused::NoSuchMachine(machine.clone()))?;
+                if found.shape.memory == *asked && found.moving.is_none() {
+                    found.shape.memory = *memory;
+                }
+                Ok(())
+            }
         }
     }
 

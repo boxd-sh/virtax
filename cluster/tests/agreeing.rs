@@ -310,7 +310,10 @@ async fn from_rules_five_a_learner_is_sent_the_state_row_by_row_into_a_store_of_
             &control.cluster,
             Change {
                 change: Some(change::Change::RaiseRules(
-                    virtax_cluster::proto::RaiseRules { to: 5 },
+                    virtax_cluster::proto::RaiseRules {
+                        to: 5,
+                        judged: Vec::new(),
+                    },
                 )),
             },
         )
@@ -380,7 +383,10 @@ async fn a_learner_is_sent_a_state_whose_places_are_held_as_runs_and_holds_it_wh
             &control.cluster,
             Change {
                 change: Some(change::Change::RaiseRules(
-                    virtax_cluster::proto::RaiseRules { to: 5 },
+                    virtax_cluster::proto::RaiseRules {
+                        to: 5,
+                        judged: Vec::new(),
+                    },
                 )),
             },
         )
@@ -778,7 +784,10 @@ fn a_row_of_each_kind() -> Vec<Change> {
     use virtax_cluster::proto as cluster;
     use virtax_machine::proto as model;
     [
-        change::Change::RaiseRules(cluster::RaiseRules { to: 4 }),
+        change::Change::RaiseRules(cluster::RaiseRules {
+            to: 4,
+            judged: Vec::new(),
+        }),
         change::Change::CreateZone(cluster::CreateZone {
             id: String::from("zon-1"),
             domain: String::from("example.test"),

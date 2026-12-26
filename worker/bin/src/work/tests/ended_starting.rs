@@ -527,3 +527,127 @@ async fn a_start_the_vmm_cannot_build_while_the_record_says_it_runs_is_failed_wo
 
     ending.end().await;
 }
+
+/// The calls-off this worker reported of `id`, in order.
+fn called_off(local: &Local, id: &MachineId) -> Vec<(crate::state::Doing, String)> {
+    local
+        .registered()
+        .into_iter()
+        .filter_map(|change| match change {
+            Change::Stayed {
+                machine,
+                doing,
+                why,
+                ..
+            } if machine == *id => Some((doing, why)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// From the eleventh rules, a machine whose vmm ends as it starts five times
+/// in a row has its start called off, with why the vmm ended, and is wanted
+/// stopped: it is not started a sixth time.
+#[tokio::test]
+async fn from_the_eleventh_rules_a_start_that_ends_five_times_in_a_row_is_called_off() {
+    let ending = Ending::with("gives-up", |starts| {
+        *starts.ending.lock().unwrap() = Some(Some(String::from(CRASH)));
+    })
+    .await;
+    ending.local.at_the_eleventh_rules();
+    let given_up = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let off = called_off(&ending.local, &ending.id);
+            if !off.is_empty() {
+                return off;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the start is called off");
+    assert_eq!(
+        given_up,
+        [(
+            crate::state::Doing::Start,
+            format!("its vmm ended as it started, 5 times in a row: {CRASH}")
+        )]
+    );
+    assert_eq!(ending.starts(), 5);
+    assert_eq!(
+        ending.local.state().machines[&ending.id].wanted,
+        Phase::Stopped,
+        "the machine is wanted stopped"
+    );
+    assert_eq!(waiting::reason(&ending.id, waiting::Source::Ended), None);
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(ending.starts(), 5, "nothing starts it again by itself");
+    ending.end().await;
+}
+
+/// Has the vmm of the machine that runs end it by a fault, as a vmm does
+/// when a processor cannot run.
+fn crash(ending: &Ending) {
+    let running = ending.processes.running.lock().unwrap();
+    for (_, vmm) in running.values() {
+        let mut held = vmm.0.lock().unwrap();
+        if let Some((_, phase)) = &mut held.holding {
+            *phase = machine::Phase::Stopped.into();
+            held.why_ended = Some(String::from(CRASH));
+        }
+    }
+}
+
+async fn runs(ending: &Ending) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while ending.local.state().machines[&ending.id].phase != Phase::Running {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the machine runs");
+}
+
+/// From the eleventh rules, a machine whose vmm ends by a fault while it
+/// runs is stopped and says so: its run is called off with why. Below them
+/// it is only stopped, as before.
+#[tokio::test]
+async fn from_the_eleventh_rules_a_machine_whose_vmm_faults_while_it_runs_says_so() {
+    for eleventh in [true, false] {
+        let name = if eleventh {
+            "faults-eleven"
+        } else {
+            "faults-ten"
+        };
+        let ending = Ending::with(name, |_| {}).await;
+        if eleventh {
+            ending.local.at_the_eleventh_rules();
+        } else {
+            ending.local.at_the_tenth_rules();
+        }
+        ending
+            .processes
+            .silent
+            .store(false, std::sync::atomic::Ordering::Release);
+        runs(&ending).await;
+        crash(&ending);
+        let stopped = tokio::time::timeout(Duration::from_secs(10), async {
+            while ending.local.state().machines[&ending.id].phase != Phase::Stopped {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(stopped.is_ok(), "{name}: the machine is stopped");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let off = called_off(&ending.local, &ending.id);
+        match eleventh {
+            true => assert_eq!(
+                off,
+                [(crate::state::Doing::Run, String::from(CRASH))],
+                "{name}"
+            ),
+            false => assert!(off.is_empty(), "{name}: {off:?}"),
+        }
+        ending.end().await;
+    }
+}

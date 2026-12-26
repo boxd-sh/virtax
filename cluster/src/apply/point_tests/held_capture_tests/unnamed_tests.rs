@@ -352,3 +352,42 @@ fn from_the_tenth_rules_a_point_made_ready_with_a_disk_never_named_is_listed_as_
     );
     assert_eq!(listed(&running(9)), []);
 }
+
+/// At `rules`: m1 running over d1 with d2 plugged in as `data`, captured as
+/// p1; then d2 unplugged and d4 plugged in its place as `data`, before the
+/// worker took the point.
+fn swapped_before_the_word(rules: u32) -> State {
+    let mut state = running(rules);
+    disk(&mut state, "d2");
+    disk(&mut state, "d4");
+    plug(&mut state, "data", "d2");
+    capture_both(&mut state, "p1");
+    unplug(&mut state, "data");
+    plug(&mut state, "data", "d4");
+    state
+}
+
+#[test]
+fn from_the_eleventh_rules_a_point_whose_disk_had_another_put_in_its_place_fails() {
+    let word = word_of(
+        "p1",
+        &[("boot", "d1", "d1-base"), ("data", "d4", "d4-base")],
+    );
+    let mut tenth = swapped_before_the_word(10);
+    assert!(
+        matches!(report(&mut tenth, word.clone()), Outcome::Refused(_)),
+        "below the eleventh the word is refused, and the point waits"
+    );
+    assert_eq!(the_point(&tenth, "p1").failed, None);
+    let mut eleventh = swapped_before_the_word(11);
+    done::<proto::Noted>(report(&mut eleventh, word));
+    let p1 = the_point(&eleventh, "p1");
+    assert_eq!(
+        p1.failed.as_deref(),
+        Some(
+            "another disk was put in the place of a disk of its machine before the point was taken"
+        )
+    );
+    assert!(!p1.ready);
+    assert_eq!(captures_of(&eleventh, "d2"), [], "its capture's notes go");
+}

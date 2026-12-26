@@ -190,6 +190,7 @@ impl Alone {
             stalls: 0,
             fresh: 0,
             why_ended: None,
+            faulted: false,
             ended: None,
         }
     }

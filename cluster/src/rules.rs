@@ -120,6 +120,25 @@ pub fn tenth_number(rules: u32) -> bool {
     rules >= TENTH
 }
 
+/// The number of the eleventh rules: what the record does at the change
+/// that control did only before proposing (a disk a worker still holds, a
+/// point's own disks and its secrets, the bounds on sign-ins and pairings),
+/// and what the record keeps that it kept nowhere (a certificate's pair
+/// shown); what the raise to them puts right is said of each thing itself
+/// and never stops, starts or changes a machine that runs. Every piece of
+/// them asks [`eleventh`] at the change and keeps the way of the tenth below.
+pub const ELEVENTH: u32 = 11;
+
+/// Whether `state` applies changes by the eleventh rules or newer.
+pub fn eleventh(state: &crate::state::State) -> bool {
+    eleventh_number(crate::rules_of(state))
+}
+
+/// [`eleventh`] for a number of rules that no state holds yet.
+pub fn eleventh_number(rules: u32) -> bool {
+    rules >= ELEVENTH
+}
+
 /// Whether a node whose build said `applies` can apply `rules`: one that
 /// said nothing cannot.
 pub fn can(applies: Option<Applies>, rules: u32) -> bool {
