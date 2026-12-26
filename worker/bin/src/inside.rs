@@ -47,10 +47,26 @@ fn run(run: &model::Run) -> init::Run {
     }
 }
 
-pub trait Secrets {
-    fn secret(&self, secret: &model::SecretRef) -> Option<Vec<u8>>;
+/// What a machine's environment names that the cluster has no longer.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Gone {
+    Store(String),
+    Secret { store: String, name: String },
+}
 
-    fn store(&self, store: &str) -> Vec<(String, Vec<u8>)>;
+pub trait Secrets {
+    /// The secret's value; none when it is there but cannot be opened here.
+    fn secret(&self, secret: &model::SecretRef) -> Result<Option<Vec<u8>>, Gone>;
+
+    /// Every secret of the store that can be opened here.
+    fn store(&self, store: &str) -> Result<Vec<(String, Vec<u8>)>, Gone>;
+}
+
+/// What init is told to begin with, and what of it is left out because it
+/// is gone.
+pub struct Begin {
+    pub bytes: Vec<u8>,
+    pub gone: Vec<Gone>,
 }
 
 pub fn begin(
@@ -59,37 +75,54 @@ pub fn begin(
     inside: &model::Inside,
     mounts: Vec<init::Mount>,
     secrets: &dyn Secrets,
-) -> Vec<u8> {
+) -> Begin {
+    let mut gone = std::collections::BTreeSet::new();
+    let mut env = std::collections::HashMap::new();
     let environment = inside.environment.as_ref();
-    let from_stores = environment
+    for store in environment
         .into_iter()
         .flat_map(|environment| &environment.env_from)
-        .flat_map(|store| secrets.store(store));
-    let given = environment
+    {
+        match secrets.store(store) {
+            Ok(values) => env.extend(values),
+            Err(lacks) => {
+                gone.insert(lacks);
+            }
+        }
+    }
+    let mut value_of = |secret: &model::SecretRef| match secrets.secret(secret) {
+        Ok(value) => value,
+        Err(lacks) => {
+            gone.insert(lacks);
+            None
+        }
+    };
+    for (key, value) in environment
         .into_iter()
         .flat_map(|environment| &environment.env)
-        .filter_map(|(key, value)| match value.env_value.as_ref()? {
-            model::env_value::EnvValue::Value(value) => {
-                Some((key.clone(), value.clone().into_bytes()))
-            }
-            model::env_value::EnvValue::Secret(secret) => {
-                Some((key.clone(), secrets.secret(secret)?))
-            }
-        });
-    let env = from_stores.chain(given).collect();
+    {
+        let value = match value.env_value.as_ref() {
+            Some(model::env_value::EnvValue::Value(value)) => Some(value.clone().into_bytes()),
+            Some(model::env_value::EnvValue::Secret(secret)) => value_of(secret),
+            None => None,
+        };
+        if let Some(value) = value {
+            env.insert(key.clone(), value);
+        }
+    }
     let files = environment
         .into_iter()
         .flat_map(|environment| &environment.files)
         .filter_map(|file| {
             Some(init::File {
                 path: file.path.clone(),
-                bytes: secrets.secret(file.secret.as_ref()?)?,
+                bytes: value_of(file.secret.as_ref()?)?,
                 mode: file.mode,
                 user: file.user.clone(),
             })
         })
         .collect();
-    init::BeginRequest {
+    let bytes = init::BeginRequest {
         run: inside.run.as_ref().map(run),
         env,
         files,
@@ -106,7 +139,32 @@ pub fn begin(
         nets: Vec::new(),
         name: (!name.is_empty()).then(|| name.to_owned()),
     }
-    .encode_to_vec()
+    .encode_to_vec();
+    Begin {
+        bytes,
+        gone: gone.into_iter().collect(),
+    }
+}
+
+/// Why a machine whose environment names what is gone is not started, as
+/// "it is not started: its environment names the secret token of the store
+/// st_a, which is gone"; none when nothing it names is gone.
+pub fn not_started(gone: &[Gone]) -> Option<String> {
+    let named: Vec<String> = gone
+        .iter()
+        .map(|gone| match gone {
+            Gone::Store(store) => format!("the store {store}"),
+            Gone::Secret { store, name } => format!("the secret {name} of the store {store}"),
+        })
+        .collect();
+    let (last, before) = named.split_last()?;
+    let (named, verb) = match before {
+        [] => (last.clone(), "is"),
+        before => (format!("{} and {last}", before.join(", ")), "are"),
+    };
+    Some(format!(
+        "it is not started: its environment names {named}, which {verb} gone"
+    ))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -364,16 +422,86 @@ mod tests {
 
     use super::*;
 
+    /// A cluster with the store sto_a, which holds token, and sealed, whose
+    /// value cannot be opened here; every other store is gone.
     struct OneSecret;
 
     impl Secrets for OneSecret {
-        fn secret(&self, secret: &model::SecretRef) -> Option<Vec<u8>> {
-            (secret.name == "token").then(|| b"hidden".to_vec())
+        fn secret(&self, secret: &model::SecretRef) -> Result<Option<Vec<u8>>, Gone> {
+            match (secret.store.as_str(), secret.name.as_str()) {
+                ("sto_a", "token") => Ok(Some(b"hidden".to_vec())),
+                ("sto_a", "sealed") => Ok(None),
+                ("sto_a", name) => Err(Gone::Secret {
+                    store: "sto_a".into(),
+                    name: name.into(),
+                }),
+                (store, _) => Err(Gone::Store(store.into())),
+            }
         }
 
-        fn store(&self, _: &str) -> Vec<(String, Vec<u8>)> {
-            Vec::new()
+        fn store(&self, store: &str) -> Result<Vec<(String, Vec<u8>)>, Gone> {
+            match store {
+                "sto_a" => Ok(vec![("token".into(), b"hidden".to_vec())]),
+                store => Err(Gone::Store(store.into())),
+            }
         }
+    }
+
+    fn secret_env(store: &str, name: &str) -> model::EnvValue {
+        model::EnvValue {
+            env_value: Some(model::env_value::EnvValue::Secret(model::SecretRef {
+                store: store.into(),
+                name: name.into(),
+            })),
+        }
+    }
+
+    #[test]
+    fn what_the_environment_names_that_is_gone_is_left_out_and_named_and_what_cannot_be_opened_is_not_gone()
+     {
+        let inside = model::Inside {
+            run: None,
+            environment: Some(model::Environment {
+                env: [
+                    ("HIDDEN".to_owned(), secret_env("sto_a", "token")),
+                    ("SEALED".to_owned(), secret_env("sto_a", "sealed")),
+                    ("LOST".to_owned(), secret_env("sto_a", "lost")),
+                    ("ELSEWHERE".to_owned(), secret_env("sto_gone", "any")),
+                ]
+                .into(),
+                env_from: vec!["sto_a".into(), "sto_also_gone".into()],
+                files: vec![model::SecretFile {
+                    path: "/etc/key".into(),
+                    secret: Some(model::SecretRef {
+                        store: "sto_a".into(),
+                        name: "key".into(),
+                    }),
+                    ..Default::default()
+                }],
+            }),
+            services: Vec::new(),
+        };
+        let begun = begin("mch_a", "", &inside, Vec::new(), &OneSecret);
+        let told = init::BeginRequest::decode(begun.bytes.as_slice()).expect("a begin request");
+        let mut set: Vec<&str> = told.env.keys().map(String::as_str).collect();
+        set.sort_unstable();
+        assert_eq!(
+            set,
+            ["HIDDEN", "token"],
+            "what is gone or sealed is left out"
+        );
+        assert!(told.files.is_empty());
+        assert_eq!(
+            not_started(&begun.gone).as_deref(),
+            Some(
+                "it is not started: its environment names the store sto_also_gone, the store sto_gone, the secret key of the store sto_a and the secret lost of the store sto_a, which are gone"
+            )
+        );
+        assert_eq!(
+            not_started(&[Gone::Store("sto_b".into())]).as_deref(),
+            Some("it is not started: its environment names the store sto_b, which is gone")
+        );
+        assert_eq!(not_started(&[]), None);
     }
 
     #[test]
@@ -431,13 +559,17 @@ mod tests {
             at: "/data".into(),
         }];
         let told = init::BeginRequest::decode(
-            begin("mch_a", "web-1", &inside, mounts.clone(), &OneSecret).as_slice(),
+            begin("mch_a", "web-1", &inside, mounts.clone(), &OneSecret)
+                .bytes
+                .as_slice(),
         )
         .expect("a begin request");
         assert_eq!(told.machine, "mch_a");
         assert_eq!(told.name.as_deref(), Some("web-1"));
         let unnamed = init::BeginRequest::decode(
-            begin("mch_b", "", &inside, Vec::new(), &OneSecret).as_slice(),
+            begin("mch_b", "", &inside, Vec::new(), &OneSecret)
+                .bytes
+                .as_slice(),
         )
         .expect("a begin request");
         assert_eq!(unnamed.name, None);
