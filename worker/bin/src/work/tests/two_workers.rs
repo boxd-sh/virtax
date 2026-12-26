@@ -2968,7 +2968,13 @@ async fn a_machine_whose_disk_cannot_be_had_back_is_ended_by_a_stop_by_force_and
             let waits =
                 crate::waiting::reason(&MachineId::from(machine), crate::waiting::Source::Capture)
                     .unwrap_or_default();
-            if waits.contains("is not warm here") {
+            // Its captures do not go through for its disk, the machine running
+            // on: refused by the storage server ("is not warm here") when a
+            // capture's first try still has what the server said before it
+            // went away; else waiting for the server started again to say
+            // what it writes the disk to, which it never does for a disk it
+            // cannot open. Which of the two comes first is a matter of time.
+            if waits.contains("is not warm here") || waits.contains("has not said what it writes") {
                 return waits;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
