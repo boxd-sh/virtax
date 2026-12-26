@@ -4,6 +4,7 @@
 # answer on all of 127.0.0.0/8 and macOS only on the addresses its lo0 is given. Each block of 256 that a test names
 # (127.A.B.x) is given whole, as the tests count their fakes' last octet up from 1. Found in the tests themselves, so
 # a block a test adds is given too. Needs sudo; changes nothing but lo0's aliases, which end with the host's boot.
+# Each alias is a /32: one with the default mask of 127.0.0.0/8 takes the host's routes, and its resolver with them.
 set -eu
 cd "$(dirname "$0")/.."
 [ "$(uname -s)" = Darwin ] || { echo "release/loopbacks-for-tests: for macOS alone" >&2; exit 1; }
@@ -13,7 +14,7 @@ blocks=$(grep -rhoE '"127\.[0-9]+\.[0-9]+\.[0-9]+|Ipv4Addr::new\(127, *[0-9]+, *
 for block in $blocks; do
     last=1
     while [ "$last" -le 254 ]; do
-        sudo ifconfig lo0 alias "$block.$last" up
+        sudo ifconfig lo0 alias "$block.$last" netmask 255.255.255.255 up
         last=$((last + 1))
     done
 done
