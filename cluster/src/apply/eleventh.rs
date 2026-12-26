@@ -24,6 +24,7 @@ use crate::state::{State, Volumes};
 /// line a piece, in the order the pieces came.
 pub(crate) fn at_the_raise(state: &mut State) {
     held_where_open(state);
+    super::public::aliases_beside_the_clusters_go(state);
 }
 
 /// A disk open on a worker that the record has held by none is held by that

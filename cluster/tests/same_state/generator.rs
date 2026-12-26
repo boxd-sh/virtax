@@ -1926,6 +1926,21 @@ impl Log {
                         ttl: 300,
                     }));
                 }
+                // From the eleventh rules an alias is alone on its name: one
+                // set where a record may be is refused, one on a name of its
+                // own is set. They roll no dice, so that the rest of the log
+                // is as at the rules before.
+                if self.rules >= 11 {
+                    for name in ["r0", "alias"] {
+                        self.push(C::SetRecord(proto::SetRecord {
+                            zone: format!("zone{zone}"),
+                            name: format!("{name}.zone{zone}.example"),
+                            kind: proto::RecordKind::Cname as i32,
+                            values: vec![String::from("target.example.")],
+                            ttl: 300,
+                        }));
+                    }
+                }
             }
             3 => {
                 let zone = self.some(ZONES);
@@ -4042,6 +4057,17 @@ impl Log {
             node: String::from(on),
             volumes: vec![boot],
         }));
+        // From the eleventh rules a net of a machine made from a point that leaves its egress out takes the point's:
+        // the machine captured lets out nothing, so the one made from its point below shows it.
+        if self.rules >= 11 {
+            self.push(C::SetEgress(proto::SetEgress {
+                machine: m(),
+                net: String::from("eth0"),
+                egress: Some(model::Egress {
+                    egress: Some(model::egress::Egress::Everything(false)),
+                }),
+            }));
+        }
         self.push(C::CaptureMachine(proto::CaptureMachine {
             machine: m(),
             point: point.clone(),
