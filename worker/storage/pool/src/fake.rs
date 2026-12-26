@@ -22,6 +22,9 @@ pub(crate) enum Trouble {
     Kill,
     Stall,
     Refuse(u16),
+    /// Answers a read with the first half of its data, said to be the last
+    /// and a success.
+    Short,
 }
 
 pub(crate) struct Options {
@@ -48,6 +51,8 @@ pub(crate) struct Options {
     /// Says in the log's header how many descriptors the answer holds, not
     /// how many the log has, as LightOS does.
     pub counts_answer: bool,
+    /// What it answers a request for queues with: both counts, 0-based.
+    pub granted: u32,
 }
 
 impl Default for Options {
@@ -65,6 +70,7 @@ impl Default for Options {
             no_group_counts: false,
             shared_counts: false,
             counts_answer: false,
+            granted: 0x0001_0001,
         }
     }
 }
@@ -615,7 +621,7 @@ fn serve(state: &Arc<State>, path: usize, mut s: TcpStream) -> io::Result<()> {
                             .unwrap_or(state.options.mdts)
                         {
                             0 => usize::MAX,
-                            m => 4096 << m,
+                            m => largest_of(m),
                         };
                         let refused =
                             state.refuse_log.load(Ordering::SeqCst) || dwords * 4 > largest;
@@ -644,7 +650,7 @@ fn serve(state: &Arc<State>, path: usize, mut s: TcpStream) -> io::Result<()> {
                             _ => respond(&mut s, cid, 0, 0x02 | (1 << 14))?,
                         }
                     }
-                    (0x09, true) => respond(&mut s, cid, 0x0001_0001, 0)?,
+                    (0x09, true) => respond(&mut s, cid, u64::from(state.options.granted), 0)?,
                     (0x18, true) => respond(&mut s, cid, 0, 0)?,
                     (op, _) => {
                         if !io_command(state, path, &mut s, &mut pending, op, sqe, inline)? {
@@ -700,7 +706,7 @@ fn io_command(
     state.largest_seen.fetch_max(carried, Ordering::SeqCst);
     let largest = match state.options.mdts {
         0 => state.options.largest,
-        m => 4096 << m,
+        m => largest_of(m),
     };
     if carried > largest {
         state.too_large.fetch_add(1, Ordering::SeqCst);
@@ -717,7 +723,12 @@ fn io_command(
             respond(s, cid, 0, status)?;
             return Ok(true);
         }
-        None => {}
+        Some(Trouble::Short) if op == 0x02 => {
+            let data = lock(&state.disks)[nsid as usize - 1][at..at + len / 2].to_vec();
+            send_data(s, cid, &data, true)?;
+            return Ok(true);
+        }
+        Some(Trouble::Short) | None => {}
     }
     if let Some(status) = state.refusal(path, nsid) {
         if status & 0x700 == 0x300 {
@@ -767,4 +778,13 @@ fn io_command(
         _ => respond(s, cid, 0, 0x01 | (1 << 14))?,
     }
     Ok(true)
+}
+
+/// The largest transfer a controller of `mdts` takes, in 4 KiB pages: all of
+/// them where that is more than a usize holds.
+fn largest_of(mdts: u8) -> usize {
+    1usize
+        .checked_shl(u32::from(mdts))
+        .and_then(|pages| pages.checked_mul(4096))
+        .unwrap_or(usize::MAX)
 }

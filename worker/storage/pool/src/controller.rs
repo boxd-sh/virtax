@@ -6,7 +6,7 @@ use crate::Target;
 use crate::error::{Fault, Step};
 use crate::pdu::{
     self, ANA_DESCRIPTOR, ANA_HEADER, ANY_CONTROLLER, AnaLog, Cns, ControllerIdentity,
-    IDENTIFY_DATA, NamespaceIdentity, Property, Sqe,
+    IDENTIFY_DATA, NamespaceIdentity, Property, Protocol, Sqe,
 };
 use crate::wire::Wire;
 
@@ -104,9 +104,11 @@ impl Controller {
         )?;
         let identity = ControllerIdentity::parse(&id);
         let granted = wire.command(Step::SetQueues, Sqe::set_queues(queues), &[], None)?;
-        let submission = (granted & 0xffff) as u16 + 1;
-        let completion = ((granted >> 16) & 0xffff) as u16 + 1;
-        let queues = queues.min(submission).min(completion);
+        // Each count is 0-based: 0xffff grants 65,536 queues.
+        let submission = (granted & 0xffff) + 1;
+        let completion = ((granted >> 16) & 0xffff) + 1;
+        let queues = u16::try_from(u64::from(queues).min(submission).min(completion))
+            .expect("no more than asked, which is a u16");
         if queues == 0 {
             return Err(Fault::NoQueues);
         }
@@ -147,7 +149,12 @@ impl Controller {
             &[],
             Some(&mut b),
         )?;
-        Ok(NamespaceIdentity::parse(nsid, &b))
+        let identity = NamespaceIdentity::parse(nsid, &b);
+        identity.checked_bytes().ok_or(Protocol::NamespaceSize {
+            blocks: identity.blocks,
+            block_shift: identity.block_shift,
+        })?;
+        Ok(identity)
     }
 
     pub fn namespaces(&mut self) -> Result<Vec<NamespaceIdentity>, Fault> {
@@ -295,14 +302,14 @@ impl Controller {
     pub fn largest_transfer(&self) -> Option<u64> {
         match self.identity.mdts {
             0 => None,
-            m => Some(self.page() << m),
+            m => shifted(self.page(), m),
         }
     }
 
     pub fn largest_zeroes(&self) -> Option<u64> {
         match self.zeroes_limit {
             0 => None,
-            m => Some(self.page() << m),
+            m => shifted(self.page(), m),
         }
     }
 
@@ -328,4 +335,10 @@ impl Controller {
         )?;
         Ok(wire)
     }
+}
+
+/// `page` times 2^`exponent`, a limit a controller says; none (no limit this
+/// side can say) where it is more than 64 bits hold.
+fn shifted(page: u64, exponent: u8) -> Option<u64> {
+    page.checked_mul(1u64.checked_shl(u32::from(exponent))?)
 }

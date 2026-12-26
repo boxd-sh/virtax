@@ -466,3 +466,58 @@ fn a_connection_that_comes_back_to_a_larger_volume_is_taken_again() {
 }
 
 mod ana;
+
+/// A read the target answers as done with only part of its data is not
+/// taken as done: the connection is given up, the read goes on as any on a
+/// connection that broke, and what comes back is what was written.
+#[test]
+fn a_read_is_done_only_with_every_byte_it_reads() {
+    let f = fake(Options::default(), 1);
+    let v = connect(&f, 1, Duration::from_secs(5));
+    let data = pattern(7, 64 << 10);
+    v.write(0, &data).expect("writes");
+    f.trouble(1, Trouble::Short);
+    let mut back = vec![0u8; data.len()];
+    v.read(0, &mut back).expect("reads");
+    assert!(back == data, "every byte read is the one written");
+}
+
+/// A target may grant the most queues NVMe allows, 65,536 of each: the
+/// volume opens on it, with as many as it asked.
+#[test]
+fn a_target_that_grants_the_most_queues_is_taken() {
+    let f = fake(
+        Options {
+            granted: 0xffff_ffff,
+            ..Options::default()
+        },
+        1,
+    );
+    let v = connect(&f, 2, Duration::from_secs(5));
+    let data = pattern(3, 8 << 10);
+    v.write(0, &data).expect("writes");
+    let mut back = vec![0u8; data.len()];
+    v.read(0, &mut back).expect("reads");
+    assert!(back == data);
+}
+
+/// A controller whose largest transfer is more than 64 bits can say sets no
+/// limit this side can keep to: what is written reads back, in commands as
+/// large as without a limit.
+#[test]
+fn a_largest_transfer_past_what_can_be_said_is_no_limit() {
+    let f = fake(
+        Options {
+            mdts: 70,
+            ..Options::default()
+        },
+        1,
+    );
+    let v = connect(&f, 1, Duration::from_secs(5));
+    let data = pattern(5, 2 << 20);
+    v.write(0, &data).expect("writes");
+    let mut back = vec![0u8; data.len()];
+    v.read(0, &mut back).expect("reads");
+    assert!(back == data);
+    assert_eq!(f.state.too_large.load(Ordering::SeqCst), 0);
+}
