@@ -10,6 +10,9 @@ pub const PRESENT: u32 = 1;
 pub const INSERTING: u32 = 2;
 pub const REMOVING: u32 = 4;
 pub const EJECT: u32 = 8;
+/// The host's own: it asked for the processor back. Never shown to the
+/// machine, nor cleared by it; REMOVING is only what the machine is told.
+const ASKED: u32 = 1 << 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Removed {
@@ -75,17 +78,18 @@ impl Presence {
     pub fn given_all(&self) -> Vec<bool> {
         lock(&self.flags)
             .iter()
-            .map(|flags| flags & PRESENT != 0 && flags & REMOVING == 0)
+            .map(|flags| flags & PRESENT != 0 && flags & ASKED == 0)
             .collect()
     }
 
     /// Whether processor `id` is the machine's and not being taken away.
     pub fn given(&self, id: usize) -> bool {
-        self.read(id) & (PRESENT | REMOVING) == PRESENT
+        self.read(id) & (PRESENT | ASKED) == PRESENT
     }
 
+    /// Whether the host is taking processor `id` away.
     pub fn removing(&self, id: usize) -> bool {
-        self.read(id) & REMOVING != 0
+        self.read(id) & ASKED != 0
     }
 
     /// The machine gave processor `id` up, as an eject says on x86-64.
@@ -118,7 +122,9 @@ impl Presence {
         {
             let mut flags = lock(&self.flags);
             match flags.get_mut(id) {
-                Some(flag) if *flag & PRESENT != 0 => *flag = (*flag & !INSERTING) | REMOVING,
+                Some(flag) if *flag & PRESENT != 0 => {
+                    *flag = (*flag & !INSERTING) | REMOVING | ASKED;
+                }
                 _ => return Ok(Removed::ByTheMachine),
             }
         }
@@ -141,7 +147,7 @@ impl Presence {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 if let Some(flag) = flags.get_mut(id) {
-                    *flag &= !REMOVING;
+                    *flag &= !(REMOVING | ASKED);
                 }
                 drop(flags);
                 self.changed();
@@ -160,6 +166,9 @@ impl Presence {
         lock(&self.flags).get(id).copied().unwrap_or(0)
     }
 
+    /// What the machine says of processor `id`: it saw it come or go
+    /// (INSERTING, REMOVING), or it gives it up (EJECT). It gives up only a
+    /// processor the host asked back, never the first.
     fn write(&self, id: usize, value: u32) {
         let ejected = {
             let mut flags = lock(&self.flags);
@@ -167,7 +176,8 @@ impl Presence {
                 return;
             };
             *flag &= !(value & (INSERTING | REMOVING));
-            let ejected = value & EJECT != 0 && *flag & PRESENT != 0;
+            let ejected =
+                value & EJECT != 0 && *flag & (PRESENT | ASKED) == PRESENT | ASKED && id != 0;
             if ejected {
                 *flag = 0;
             }
@@ -188,7 +198,7 @@ impl Device for Registers {
     fn read(&mut self, offset: u64, data: &mut [u8]) {
         let id = usize::try_from(offset / 4).unwrap_or(usize::MAX);
         let value = if offset.is_multiple_of(4) {
-            self.0.read(id)
+            self.0.read(id) & !ASKED
         } else {
             0
         };
@@ -263,5 +273,59 @@ mod tests {
         let removed = presence.remove(1, Duration::from_millis(100)).unwrap();
         assert_eq!(removed, Removed::Kept);
         assert!(presence.given(1));
+    }
+
+    /// The machine gives up only a processor the host asked back, and never
+    /// the first: an EJECT of any other changes nothing.
+    #[test]
+    #[ignore = "needs /dev/kvm"]
+    fn the_machine_gives_up_only_a_processor_the_host_asked_back() {
+        let presence = presence();
+        let mut registers = Registers(presence.clone());
+        registers.write(0, &EJECT.to_le_bytes());
+        registers.write(8, &EJECT.to_le_bytes());
+        assert!(
+            presence.given(0) && presence.given(2),
+            "nothing was asked back"
+        );
+        assert_eq!(presence.count(), 3);
+        let removing = {
+            let presence = presence.clone();
+            std::thread::spawn(move || presence.remove(2, Duration::from_secs(10)))
+        };
+        while !presence.removing(2) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        registers.write(8, &EJECT.to_le_bytes());
+        assert_eq!(removing.join().unwrap().unwrap(), Removed::ByTheMachine);
+        assert_eq!(presence.count(), 2);
+    }
+
+    /// What the machine clears is only what it is told: a processor the host
+    /// is taking away stays so until it is given up or kept.
+    #[test]
+    #[ignore = "needs /dev/kvm"]
+    fn the_machine_clearing_removing_leaves_the_processor_being_taken_away() {
+        let presence = presence();
+        presence.stopped_by(Box::new(|_| false));
+        let mut registers = Registers(presence.clone());
+        let removing = {
+            let presence = presence.clone();
+            std::thread::spawn(move || presence.remove(2, Duration::from_millis(300)))
+        };
+        while !presence.removing(2) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        registers.write(8, &REMOVING.to_le_bytes());
+        assert!(!presence.given(2), "still being taken away");
+        let mut shown = [0u8; 4];
+        registers.read(8, &mut shown);
+        assert_eq!(
+            u32::from_le_bytes(shown),
+            PRESENT,
+            "the machine sees what it is told"
+        );
+        assert_eq!(removing.join().unwrap().unwrap(), Removed::Kept);
+        assert!(presence.given(2), "kept, it is given again");
     }
 }
