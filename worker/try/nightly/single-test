@@ -39,6 +39,8 @@ figure: cold_boot_ms 391
 figure: stop_start_ms 2104
 figure: wake_ms_a_running_machine 1180
 figure: plug_after_create_ms 860
+figure: own_port_round_trip_us 2
+figure: reach_direct_after_public_tcp_us_median ?
 figure: guest_kernel_x86-64 6.12.3
 09:00:03 FAILED: a machine does not reach its own public port 30002 (no answer in 5 s)
 FAIL (1)
@@ -55,7 +57,7 @@ check "the release is its address and version" "grep -q '^PROOF_RELEASE=https://
 check "the pool is the host's own: no pool host, device or bucket is given" "! grep -qE '^PROOF_(POOL_|BUCKET)' '$here/given.env'"
 check "an ok line is a passed check, whatever it proves" "jq -e '.checks[] | select(.name == \"two machines call each other through public port # over UDP\" and .ok)' '$result' >/dev/null"
 check "a FAILED line is a failed check, its numbers taken out of its name" "jq -e '.checks[] | select(.name == \"a machine does not reach its own public port # (no answer in # s)\" and (.ok | not))' '$result' >/dev/null"
-check "the figures are kept under the stage's names; one not printed is left out" "[ \"\$(jq -c '.figures | map_values(.value)' '$result')\" = '{\"up_seconds\":75,\"cold_boot_ms\":391,\"stop_start_ms\":2104,\"wake_ms\":1180,\"plug_after_create_ms\":860}' ]"
+check "the figures are kept under the stage's names; one not printed, or printed as ?, is left out" "[ \"\$(jq -c '.figures | map_values(.value)' '$result')\" = '{\"up_seconds\":75,\"cold_boot_ms\":391,\"stop_start_ms\":2104,\"wake_ms\":1180,\"plug_after_create_ms\":860,\"own_port_round_trip_us\":2}' ]"
 check "FAIL from hosts-proof fails the stage" "[ \"\$(jq -r .status '$result')\" = fail ] && jq -e '.checks[] | select(.name == \"hosts-proof says PASS\" and (.ok | not))' '$result' >/dev/null"
 check "the notes say the host's type and where the pool is" "jq -e '.notes | test(\"c5n.metal, the pool a file on its disk\")' '$result' >/dev/null"
 
