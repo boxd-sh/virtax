@@ -39,6 +39,10 @@ pub const ALL_HELD: &str = ".all-held";
 /// opened file as if it were the piece after: its offset is not the one asked.
 pub const OTHER_OFFSET: &str = ".other-offset";
 
+/// A file in the fake init's root that makes it answer a read with a byte
+/// more than was asked, as an init that is not one might.
+pub const MORE_THAN_ASKED: &str = ".more-than-asked";
+
 pub async fn start(address: IpAddr, root: PathBuf) -> SocketAddr {
     let before_open = root.join(BEFORE_OPEN);
     let init = Backend::fake(root).init(&MachineId::from("m1"));
@@ -518,11 +522,18 @@ impl wire_files::files_server::Files for FakeFiles {
         request: Request<wire_files::ReadRequest>,
     ) -> Result<Response<Answers<wire_files::Read>>, Status> {
         let request = request.into_inner();
-        let contents = self
+        let more = self.1.with_file_name(MORE_THAN_ASKED).exists();
+        let mut contents = self
             .0
             .read(request.path, request.offset, request.length)
             .await
             .map_err(file_status)?;
+        if more {
+            let mut bytes = contents.bytes.to_vec();
+            let past = usize::try_from(request.length.unwrap_or(0)).unwrap() + 1;
+            bytes.resize(past.max(bytes.len() + 1), b'+');
+            contents.bytes = bytes.into();
+        }
         let sent = contents.bytes.len() as u64;
         let mut said = vec![Ok(wire_files::Read {
             read: Some(wire_files::read::Read::Entry(entry(contents.entry))),

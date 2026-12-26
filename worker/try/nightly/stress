@@ -173,7 +173,7 @@ class Stress:
 
     def drop_disk(self, disk):
         began = time.monotonic()
-        until = began + 90
+        until = began + 120
         while True:
             ok, said, _ = self.stage.vx("disk", "remove", disk, timeout=60, as_json=False)
             if ok or time.monotonic() > until:

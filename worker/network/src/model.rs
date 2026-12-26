@@ -51,6 +51,12 @@ pub struct Outside {
     /// card's address is also a range that gives ports out: kept off them,
     /// so that an answer to a machine never arrives on a port the range has.
     pub source_ports: Option<std::ops::RangeInclusive<u16>>,
+    /// The blocks of the cluster's ranges: what is addressed to one of them is
+    /// for a public port, never a machine's own connection to the outside.
+    pub public: Vec<Block>,
+    /// Where the table that keeps the host from answering for its machines'
+    /// connections is written, for the host to load as it boots.
+    pub kept_for_boot: std::path::PathBuf,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
