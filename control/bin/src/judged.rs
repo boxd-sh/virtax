@@ -260,7 +260,11 @@ pub async fn judge_again(api: Api, stop: tokio_util::sync::CancellationToken) {
 /// state, and when the leader changes, so that a node that comes to lead
 /// with nothing more to apply still judges what is left.
 async fn try_again(api: &Api, read: &mut Read) {
+    // A node that does not lead, or cannot open what it would judge, keeps
+    // nothing of what it read: no state of the record is held while it
+    // follows.
     if !api.cluster.is_leader() || api.cluster.common().kek.is_none() {
+        *read = Read::default();
         return;
     }
     let judged = api.judged_again(&api.state(), read);

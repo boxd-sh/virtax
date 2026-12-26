@@ -450,3 +450,37 @@ async fn a_store_that_did_not_change_is_not_hashed_again() {
     );
     cluster.stop().await;
 }
+
+/// A control node that does not lead keeps nothing of what the pass read:
+/// here one of two control nodes, alone, which never leads, given a reading
+/// as a leader that lost its lead would have it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_does_not_lead_keeps_nothing_the_pass_read() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let keep = tempfile::tempdir().expect("a directory");
+    let [_, b, c, _] = virtax_program::testing::loopback().octets();
+    let (one, other) = (
+        std::net::Ipv4Addr::new(127, b, c, 1),
+        std::net::Ipv4Addr::new(127, b, c, 2),
+    );
+    let common: virtax_cluster::Common = toml::from_str(&format!(
+        "controls = [{{ name = \"ctl-0\", at = \"{one}\" }}, {{ name = \"ctl-1\", at = \"{other}\" }}]\nkek = \"kek\"\nnode_key = \"node\""
+    ))
+    .expect("the configuration reads");
+    let node = virtax_cluster::Node::Control(common.controls[0].clone());
+    let cluster = Arc::new(
+        virtax_cluster::Cluster::start(node, common, &keep.path().join("ctl-0"))
+            .await
+            .expect("the node starts"),
+    );
+    assert!(!cluster.is_leader(), "one of two does not lead alone");
+    let api = Api::new(Arc::clone(&cluster));
+    let mut read = super::Read {
+        before: Some(api.state()),
+        digests: [(("sto_1".to_owned(), "cert-0".to_owned()), vec![0; 32])].into(),
+    };
+    super::try_again(&api, &mut read).await;
+    assert!(read.before.is_none(), "no state is held");
+    assert!(read.digests.is_empty(), "no digest is kept");
+    cluster.stop().await;
+}
