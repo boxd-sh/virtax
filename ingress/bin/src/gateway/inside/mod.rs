@@ -187,6 +187,34 @@ pub struct Entry {
     pub symlink: Option<Vec<u8>>,
 }
 
+/// The most entries one page of a listing gives.
+pub const MOST_PAGE: usize = 100;
+
+/// A directory's entries as init gives them, a page at a time, each asked
+/// only when it is wanted: nothing of the directory waits on the way, only
+/// in init, which holds it between pages.
+pub struct Listed(Listing);
+
+enum Listing {
+    Fake(fake::Browsing),
+    Reach(Box<reach::Browsing>),
+    /// An init from before Browse: its List, read whole at once, as before.
+    Whole(std::collections::VecDeque<Entry>),
+}
+
+impl Listed {
+    /// The next page: at most `most` (and MOST_PAGE) of the entries not yet
+    /// given, none twice; none once all are.
+    pub async fn page(&mut self, most: usize) -> Result<Vec<Entry>, FileFailed> {
+        let most = most.clamp(1, MOST_PAGE);
+        match &mut self.0 {
+            Listing::Fake(fake) => fake.page(most).await,
+            Listing::Reach(reach) => reach.page(most).await,
+            Listing::Whole(left) => Ok(left.drain(..most.min(left.len())).collect()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum FileFailed {
     #[error("nothing is at this path")]
@@ -480,10 +508,11 @@ impl Files {
         }
     }
 
-    pub async fn list(&self, path: FilePath) -> Result<Vec<Entry>, FileFailed> {
+    /// The directory at `path`, listed a page at a time as each is asked.
+    pub async fn listing(&self, path: FilePath) -> Result<Listed, FileFailed> {
         match &self.init {
-            Init::Fake(fake, _) => fake.list(path).await,
-            Init::Reach(reach) => reach.list(self.user.as_deref(), path).await,
+            Init::Fake(fake, _) => Ok(Listed(Listing::Fake(fake.browse(path).await?))),
+            Init::Reach(reach) => reach.listing(self.user.as_deref(), path).await,
         }
     }
 
