@@ -115,6 +115,13 @@ for argument in "$@"; do
 done
 
 
+# Whether apt has a version of PACKAGE it would install: a name only other packages provide (a virtual package) has none.
+installable() {
+    local said
+    said=$(apt-cache policy "$1" 2>/dev/null)
+    grep -q '^  Candidate: [^(]' <<<"$said"
+}
+
 # Installs the packages given, asking apt first what it would do (-s): what it refuses is said in its own words, the
 # packages it names, and nothing is installed.
 apt_install() {
@@ -218,7 +225,10 @@ rustup toolchain install "$(channel_of worker/ebpf/rust-toolchain.toml)" --profi
 # and its toolchain is the aarch64 one.
 if [ "$(uname -m)" = x86_64 ]; then
     say "what builds the arm64 guest here: the cross compiler for its kernel, qemu-user and the aarch64 toolchain for its init"
-    apt_install gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu qemu-user-static binfmt-support
+    # qemu-user-static, which from Ubuntu 26.04 is a name qemu-user-binfmt provides: that one there.
+    qemu_user="qemu-user-static"
+    installable "$qemu_user" || qemu_user="qemu-user-binfmt"
+    apt_install gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu "$qemu_user" binfmt-support
     rustup toolchain install "$(channel_of rust-toolchain.toml)-aarch64-unknown-linux-gnu" --force-non-host --profile minimal
 fi
 
