@@ -2503,6 +2503,8 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     }
 
     fn letting_go(&self, volume: &VolumeName, removed: bool) -> LettingGo {
+        // A mark of an earlier let-go as unused answers that one alone.
+        self.parts.link.heard.was_unused_drop(volume);
         let (held, given_up, refused, server_holds, behind) = self.parts.link.heard.read(|heard| {
             (
                 heard.held.contains(volume),
@@ -5015,8 +5017,8 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
 
     /// Lets go each volume the record gives this worker that it never came
     /// to serve, as soon as no machine of its own has it and its storage
-    /// server has nothing of it: open nowhere, a block of no machine of the
-    /// record nor of this worker's own, not warm, followed, taken over,
+    /// server has nothing of it: open nowhere, a block of no machine on,
+    /// arriving at or moving to this worker, nor of this worker's own, not warm, followed, taken over,
     /// given up, coming here or not served here, and, with the storage
     /// server's store known to it, its live layer not among the layers the
     /// server said on this conversation that it keeps. A plug and an unplug
@@ -5071,9 +5073,17 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .values()
             .flat_map(|machine| machine.volumes.iter().cloned())
             .collect();
+        // The blocks of this worker's machines: those on it, arriving or
+        // moving to it. A stopped machine elsewhere is served nowhere, and a
+        // plug onto another worker's machine is refused while this one holds
+        // the volume.
+        let mine = Some(node.clone());
         let blocks: BTreeSet<&VolumeName> = state
             .machines
             .values()
+            .filter(|machine| {
+                machine.on == mine || machine.arriving == mine || machine.moving == mine
+            })
             .flat_map(|machine| machine.disks.iter().map(|disk| &disk.volume))
             .collect();
         // What the storage server said it keeps, on its present conversation:

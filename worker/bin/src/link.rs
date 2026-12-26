@@ -1194,8 +1194,10 @@ impl Hearing {
             .insert(volume.clone());
     }
 
-    /// Whether `volume` was ordered let go as unused, forgetting it.
-    fn was_unused_drop(&self, volume: &VolumeName) -> bool {
+    /// Whether `volume` was ordered let go as unused, forgetting it: a mark
+    /// answers its own Drop only, and goes when that Drop is answered,
+    /// fails, or another letting-go of the volume is ordered.
+    pub fn was_unused_drop(&self, volume: &VolumeName) -> bool {
         self.unused_drops
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1221,6 +1223,11 @@ impl Hearing {
             return;
         }
         tracing::warn!(orders = ?cut, "{STARTED_AGAIN}");
+        for order in &cut {
+            if let Order::Drop { volume, .. } = order {
+                self.was_unused_drop(volume);
+            }
+        }
         self.change(|heard| {
             for order in &cut {
                 heard.failed.push((order.clone(), STARTED_AGAIN.to_owned()));
@@ -1691,6 +1698,9 @@ async fn hear<C: Cluster>(
                         "the storage server says an order failed"
                     );
                     let answered = order.clone();
+                    if let Order::Drop { volume, .. } = &answered {
+                        heard.was_unused_drop(volume);
+                    }
                     heard.change(|heard| {
                         // A KnownStore that failed is ordered again after a
                         // pause that grows with each failure in a row: until
@@ -1810,6 +1820,7 @@ async fn hear<C: Cluster>(
                     if heard.keeps_held(&VolumeName::from(dropped.volume.clone())) =>
                 {
                     let volume = VolumeName::from(dropped.volume);
+                    heard.was_unused_drop(&volume);
                     tracing::error!(%volume, "{DROPPED_NOT_SERVED}");
                     let cut = heard.unanswered(&|order| {
                         matches!(order, Order::Drop { volume: of, .. } | Order::GiveUp(of) if *of == volume)
@@ -1866,14 +1877,21 @@ async fn hear<C: Cluster>(
                     // the record keeps it held here, where it is about to be
                     // served, and nothing tells it let go.
                     let volume = VolumeName::from(dropped.volume.clone());
+                    // Only a machine of this worker's is served here: one on
+                    // it, arriving or moving to it. A plug onto another
+                    // worker's machine is refused while this one holds it.
                     let given = heard.was_unused_drop(&volume) && {
                         let state = cluster.state();
+                        let node = Some(cluster.node().clone());
                         state
                             .volumes
                             .get(&volume)
-                            .is_some_and(|found| found.open.is_some())
+                            .is_some_and(|found| found.open == node)
                             || state.machines.values().any(|machine| {
-                                machine.disks.iter().any(|disk| disk.volume == volume)
+                                (machine.on == node
+                                    || machine.arriving == node
+                                    || machine.moving == node)
+                                    && machine.disks.iter().any(|disk| disk.volume == volume)
                             })
                     };
                     if given {

@@ -3443,6 +3443,50 @@ async fn plugged_again_while_its_worker_is_busy(applies: Option<cluster::Applies
     held.released.cancel();
     until_let_go(&bench, "dsk-p", "its second unplug, never taken up").await;
     removed(&bench, "dsk-p").await;
+    // A disk worker-1 holds and never served, plugged into a stopped
+    // machine, which no worker serves: it is let go all the same (from the
+    // eleventh rules the plug waits for that), and the machine then starts on
+    // the other worker.
+    bench.machine("mch-z", "worker-1").await;
+    bench
+        .propose(cluster::change::Change::StopMachine(cluster::StopMachine {
+            machine: "mch-z".into(),
+            force: true,
+            grace: 0,
+        }))
+        .await;
+    let stopped = tokio::time::timeout(PATIENCE, async {
+        while bench
+            .placed("mch-z")
+            .is_none_or(|placed| placed.phase() != model::Phase::Stopped || placed.on.is_some())
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(stopped.is_ok(), "mch-z is stopped");
+    bench.disk("dsk-z", DISK).await;
+    let held = bench.sides[1].hold.arm();
+    tokio::time::timeout(PATIENCE, held.reached.cancelled())
+        .await
+        .expect("a pass of worker-1 is held");
+    bench.propose(plugging("mch-p", "spare", "dsk-z")).await;
+    bench.propose(unplugging("mch-p", "spare")).await;
+    held.released.cancel();
+    // Below the eleventh rules the plug is taken at once; from them it is
+    // refused while worker-1 holds the disk, and taken once it lets it go.
+    bench.propose(plugging("mch-z", "data", "dsk-z")).await;
+    bench
+        .propose(cluster::change::Change::StartMachine(
+            cluster::StartMachine {
+                machine: "mch-z".into(),
+                on: "worker-0".into(),
+            },
+        ))
+        .await;
+    bench
+        .until_on("mch-z", "worker-0", model::Phase::Running)
+        .await;
     bench.down().await;
 }
 
