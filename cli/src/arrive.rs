@@ -234,6 +234,7 @@ fn called_off(machine: &str, off: &cluster_api::MachineCalledOff) -> Failure {
         machine_called_off::Doing::Move => Doing::Move,
         machine_called_off::Doing::Hibernation => Doing::Hibernation,
         machine_called_off::Doing::Start => Doing::Start,
+        machine_called_off::Doing::Run => Doing::Run,
     };
     called_off_as(machine, doing, off.why.clone())
 }

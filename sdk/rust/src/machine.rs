@@ -244,6 +244,8 @@ words! {
         Hibernation => "hibernation",
         /// Starting.
         Start => "start",
+        /// Running: its vmm ended by a fault.
+        Run => "run",
     }
 }
 
@@ -253,6 +255,7 @@ impl Doing {
             cluster::Doing::Move => Self::Move,
             cluster::Doing::Hibernation => Self::Hibernation,
             cluster::Doing::Start => Self::Start,
+            cluster::Doing::Run => Self::Run,
         }
     }
 }

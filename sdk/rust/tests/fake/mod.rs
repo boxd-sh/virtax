@@ -430,6 +430,7 @@ impl Fake {
                         cluster::Doing::Move => c::machine_called_off::Doing::Move,
                         cluster::Doing::Hibernation => c::machine_called_off::Doing::Hibernation,
                         cluster::Doing::Start => c::machine_called_off::Doing::Start,
+                        cluster::Doing::Run => c::machine_called_off::Doing::Run,
                     }
                     .into(),
                     why,

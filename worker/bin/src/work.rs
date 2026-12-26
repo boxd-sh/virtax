@@ -1520,6 +1520,20 @@ fn is_a_start(wanted: &Machine) -> bool {
     wanted.phase == Phase::Stopped
 }
 
+/// Why a machine's vmm ended by a fault, when the vmm said nothing of it.
+const FAULTED: &str = "its vmm ended by a fault";
+
+/// How many ends in a row at its start give a machine's start up, from the
+/// eleventh rules: its worker calls the start off.
+const ENDS_GIVING_UP: u32 = 5;
+
+/// Why a start is called off after [`ENDS_GIVING_UP`] ends in a row, with
+/// why the vmm last ended.
+fn given_up(times: u32, why_ended: Option<&str>) -> String {
+    let why = why_ended.filter(|why| !why.is_empty()).unwrap_or(FAULTED);
+    format!("its vmm ended as it started, {times} times in a row: {why}")
+}
+
 /// The waiting words of a machine whose vmm ended as it started, as "its
 /// worker could not start it, 4 times since 21:02 UTC: cannot run a
 /// processor: Function not implemented (os error 38); it is started again
@@ -1651,6 +1665,8 @@ struct Hand<C, P> {
     /// Why the machine's last run ended by itself, as its vmm said when it
     /// was last looked at: none from a vmm of an older build.
     why_ended: Option<String>,
+    /// Whether that end was a fault, as the vmm said.
+    faulted: bool,
     /// The machine's vmm ended as the machine started, before it ran, with
     /// the reason it gave.
     ended: Option<Option<String>>,
@@ -2923,7 +2939,8 @@ enum Holding {
     Nothing,
     /// The machine, its phase, what it has, its boots, the blocks it lost,
     /// the devices it left needing a reset, whether the vmm holds it built
-    /// ahead, waiting for its state, and why its last run ended by itself.
+    /// ahead, waiting for its state, why its last run ended by itself, and
+    /// whether that was a fault.
     Machine(
         MachineId,
         Phase,
@@ -2933,6 +2950,7 @@ enum Holding {
         Vec<String>,
         bool,
         Option<String>,
+        bool,
     ),
 }
 
@@ -2994,6 +3012,7 @@ async fn holding(orders: &mut Orders) -> anyhow::Result<Holding> {
                 busy.reset,
                 busy.prepared,
                 busy.why_ended,
+                busy.faulted,
             )
         }
         Some(vmm::holding_answer::Holding::Spare(_)) | None => Holding::Nothing,
@@ -3955,7 +3974,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 self.shared.attach_vmm_telemetry(&socket, orders);
                 lock(&self.shared.spares).push(socket);
             }
-            Ok(Holding::Machine(id, Phase::Stopped, has, _, _, _, true, _)) => {
+            Ok(Holding::Machine(id, Phase::Stopped, has, _, _, _, true, ..)) => {
                 tracing::warn!(%id, socket = %socket.display(), "found a vmm holding a machine built ahead for its move here and never run: what came of it went with this worker's restart, so the vmm is ended with its taps; the machine is neither reported stopped nor are its disks let go here");
                 if let Err(error) = self
                     .shared
@@ -4065,12 +4084,31 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                     if let Some(why_ended) = back.ended {
                         let ended =
                             EndedStarting::again(slot.ended.take(), id, why_ended.as_deref());
-                        let (wake, next) = (self.shared.wake.clone(), ended.next);
-                        tokio::spawn(async move {
-                            tokio::time::sleep_until(next.into()).await;
-                            let _ = wake.send(());
-                        });
-                        slot.ended = Some(ended);
+                        // From the eleventh rules a start that keeps failing
+                        // is given up: the worker calls it off, the machine
+                        // is wanted stopped, and nothing starts it again.
+                        if ended.times >= ENDS_GIVING_UP
+                            && virtax_cluster::rules::eleventh_number(
+                                self.shared.parts.cluster.rules(),
+                            )
+                        {
+                            let why = given_up(ended.times, why_ended.as_deref());
+                            tracing::warn!(%id, why, "the machine's start is given up");
+                            waiting::over(id, waiting::Source::Ended);
+                            self.shared.parts.cluster.register(Change::Stayed {
+                                machine: id.clone(),
+                                why,
+                                doing: crate::state::Doing::Start,
+                                point: None,
+                            });
+                        } else {
+                            let (wake, next) = (self.shared.wake.clone(), ended.next);
+                            tokio::spawn(async move {
+                                tokio::time::sleep_until(next.into()).await;
+                                let _ = wake.send(());
+                            });
+                            slot.ended = Some(ended);
+                        }
                     }
                     if let Some(asked) = slot.trying.take() {
                         slot.failing = match back.failed {
@@ -4314,6 +4352,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             stalls: 0,
             fresh: 0,
             why_ended: None,
+            faulted: false,
             ended: None,
         };
         let (id, state) = (id.clone(), Arc::clone(state));
@@ -7823,12 +7862,13 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             return Ok(());
         };
         match holding(&mut running.orders).await {
-            Ok(Holding::Machine(held, phase, has, boots, lost, reset, _, why_ended))
+            Ok(Holding::Machine(held, phase, has, boots, lost, reset, _, why_ended, faulted))
                 if held == *id =>
             {
                 running.phase = phase;
                 running.has = has;
                 self.why_ended = why_ended;
+                self.faulted = faulted;
                 if phase == Phase::Paused {
                     runs::paused_said(&self.shared.runs, id);
                 }
@@ -8464,11 +8504,28 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     && !matches!(wanted.phase, Phase::Running | Phase::Paused)
                     && !self.reached(wanted);
                 let why_ended = self.why_ended.take();
+                let faulted = std::mem::take(&mut self.faulted);
                 self.give_up_machine(id, Leaving::Stays).await?;
                 self.let_disks_go(id, wanted).await?;
                 self.report(id, Phase::Stopped);
+                // From the eleventh rules a machine whose vmm ended by a
+                // fault while it ran says so on the machine itself, once it
+                // is stopped; one that switched itself off does not.
+                let ran = matches!(wanted.phase, Phase::Running | Phase::Paused);
                 if at_start {
                     self.ended = Some(why_ended);
+                } else if faulted
+                    && ran
+                    && virtax_cluster::rules::eleventh_number(self.parts.cluster.rules())
+                {
+                    let why = why_ended.unwrap_or_else(|| String::from(FAULTED));
+                    tracing::warn!(%id, why, "the machine's vmm ended by a fault while it ran: it is stopped, and says why");
+                    self.parts.cluster.register(Change::Stayed {
+                        machine: id.clone(),
+                        why,
+                        doing: crate::state::Doing::Run,
+                        point: None,
+                    });
                 }
             }
             (Some(phase), Phase::Stopped) => {

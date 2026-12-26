@@ -4163,6 +4163,37 @@ impl Log {
                 ..Default::default()
             }));
         }
+        // From the eleventh rules a worker says that a machine that ran
+        // ended by a fault, and calls off a start that keeps failing: the
+        // machine is wanted stopped, then started again and runs.
+        if virtax_cluster::rules::eleventh_number(self.rules) {
+            self.transition(machine, model::Phase::Stopped, on);
+            self.report(Reported::Stayed(proto::reported::Stayed {
+                machine: m(),
+                why: String::from("a processor of the machine faulted: system event 7"),
+                doing: proto::Doing::Run as i32,
+                at: self.time(),
+                ..Default::default()
+            }));
+            self.push(C::StartMachine(proto::StartMachine {
+                machine: m(),
+                on: String::from(on),
+            }));
+            self.report(Reported::Stayed(proto::reported::Stayed {
+                machine: m(),
+                why: String::from(
+                    "its vmm ended as it started, 5 times in a row: its vmm ended by a fault",
+                ),
+                doing: proto::Doing::Start as i32,
+                at: self.time(),
+                ..Default::default()
+            }));
+            self.push(C::StartMachine(proto::StartMachine {
+                machine: m(),
+                on: String::from(on),
+            }));
+            self.transition(machine, model::Phase::Running, on);
+        }
     }
 
     fn covered_secrets(&mut self, round: u64, machine: &str) {
