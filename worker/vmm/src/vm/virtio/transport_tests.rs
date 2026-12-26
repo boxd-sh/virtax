@@ -1065,3 +1065,38 @@ fn a_queue_address_written_eight_bytes_at_once_is_set_whole() {
         assert_eq!(u64::from_le_bytes(read), address, "at {offset:#x}");
     }
 }
+
+/// A block whose driver's start found its storage server out of reach waits
+/// for it, without holding a resume up, and is started as its driver asked
+/// once the server is back: its driver resets no device on its own.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_block_its_driver_could_not_start_for_want_of_its_link_starts_once_the_link_is_back() {
+    let activated = Arc::new(AtomicUsize::new(0));
+    let failing = Arc::new(AtomicBool::new(true));
+    let mut device = transport_of(
+        Label {
+            kind: saved::Kind::Block,
+            name: String::from("data"),
+        },
+        &activated,
+        &failing,
+        memory(),
+    );
+    started(&mut device, 0x1000);
+    assert!(!device.running(), "its start was refused");
+    assert!(
+        Function::unjoined(&device) && !device.lost(),
+        "it waits, holding no resume up"
+    );
+    device.repair();
+    assert!(
+        !device.running() && Function::unjoined(&device),
+        "still out of reach, it waits on"
+    );
+    failing.store(false, Ordering::SeqCst);
+    device.repair();
+    assert!(device.running(), "the link back, it runs");
+    assert!(!Function::unjoined(&device) && !device.lost());
+    assert_eq!(activated.load(Ordering::SeqCst), 3);
+}
