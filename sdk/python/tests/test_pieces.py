@@ -87,8 +87,7 @@ def _input(seen: Seen, field: str) -> object:
                     seen.pieces.append(request.typed.bytes)
             else:
                 chunk = inside_pb2.CallRequest.FromString(raw)
-                # A tunnel's last piece says that what it sends has ended, and carries no bytes.
-                if chunk.WhichOneof("request") == "chunk" and not chunk.chunk.ended:
+                if chunk.WhichOneof("request") == "chunk" and chunk.chunk.bytes:
                     seen.pieces.append(chunk.chunk.bytes)
         if field == "typed":
             yield inside_pb2.Written(exited=inside_pb2.Exited(code=0))

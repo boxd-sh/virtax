@@ -230,8 +230,10 @@ impl MachineHandle {
 
     /// A connection to a port or a socket inside the machine that travels over the machine's own channel: it works
     /// for a machine with no net at all. What `sent` gives arrives there; the answer is what comes back. Each
-    /// direction ends by itself: the end of `sent` ends what is sent, and what comes back goes on arriving; the answer
-    /// ends where the machine's end ends what it sends, and what `sent` still gives goes on reaching it.
+    /// direction ends by itself, as on a TCP connection: the end of `sent` ends what is sent, and the answer ends
+    /// where the machine's end ends what it sends, while what `sent` still gives goes on arriving there until `sent`
+    /// ends. Dropping the answer before its end ends the tunnel at once. Through a control or a machine of a build
+    /// before halves, the tunnel is over when the machine's end ends what it sends.
     ///
     /// # Errors
     ///

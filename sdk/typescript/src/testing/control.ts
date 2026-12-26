@@ -1598,20 +1598,25 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
           call.on("cancelled", () => resolve());
         });
       }),
+    // An echo: what is sent comes back. To a caller with halves it ends its own sending where the caller ends
+    // its, and the tunnel is over then.
     "Inside.Tunnel": (call) =>
       new Promise<void>((resolve, reject) => {
         call.sendMetadata(new grpc.Metadata());
+        let halves = false;
         call.on("data", (request: W) => {
           if (request["start"]) {
+            halves = request["start"]["halves"] === true;
             try {
               oci(machine(request["start"]["machine"]));
             } catch (error) {
               reject(error);
             }
           } else if (request["chunk"]?.["ended"] === true) {
-            // As init with halves: what the caller sends has ended, so does what is sent back.
-            call.write({ ended: true });
-            call.end();
+            if (halves) {
+              call.write({ ended: true });
+              call.end();
+            }
           } else if (request["chunk"]) call.write({ bytes: request["chunk"]["bytes"] });
         });
         call.on("end", () => resolve());

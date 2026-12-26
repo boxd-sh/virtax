@@ -38,8 +38,7 @@ function keeping(pieces: Uint8Array[], field: "typed" | "chunk", last?: object) 
       call.sendMetadata(new grpc.Metadata());
       call.on("data", (request: any) => {
         const bytes = field === "typed" ? request.typed?.bytes : request.chunk?.bytes;
-        // A tunnel's last piece says that what it sends has ended, and carries no bytes.
-        if (bytes && request.chunk?.ended !== true) pieces.push(new Uint8Array(bytes));
+        if (bytes?.length) pieces.push(new Uint8Array(bytes));
       });
       call.on("end", () => {
         if (last) call.write(last);

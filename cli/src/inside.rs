@@ -472,7 +472,12 @@ impl Tunnel {
                     _ => sender = None,
                 },
                 answer = answers.message() => match answer? {
-                    Some(chunk) if cx.out.json => cx.out.item(json::of(&chunk, "virtax.control.inside.Chunk"), View::Nothing),
+                    Some(chunk) if cx.out.json => {
+                        cx.out.item(json::of(&chunk, "virtax.control.inside.Chunk"), View::Nothing);
+                        if chunk.ended {
+                            crate::system::end_stdout();
+                        }
+                    }
                     // The machine's end has ended what it sends: standard
                     // output ends, and what is still typed goes on.
                     Some(chunk) if chunk.ended => {
