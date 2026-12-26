@@ -37,14 +37,16 @@ pub fn load(
         (layout::GIC_REDISTRIBUTORS_END - layout::GIC_REDISTRIBUTORS)
             / layout::GIC_REDISTRIBUTOR_SIZE
     );
-    let entry = layout::KERNEL + header.text_offset;
-    let end = entry + header.span(u64::try_from(image.len())?);
     let tree_at = layout::device_tree(size);
-    anyhow::ensure!(
-        end <= tree_at,
-        "the kernel {} does not fit the machine's memory",
-        kernel.kernel
-    );
+    let Some((entry, end)) = header
+        .placed(layout::KERNEL, u64::try_from(image.len())?)
+        .filter(|(_, end)| *end <= tree_at)
+    else {
+        anyhow::bail!(
+            "the kernel {} does not fit the machine's memory",
+            kernel.kernel
+        );
+    };
     memory
         .write_slice(&image, GuestAddress(entry))
         .context("cannot put the kernel in the machine's memory")?;
