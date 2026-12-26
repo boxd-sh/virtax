@@ -1204,10 +1204,87 @@ fn record_name(zone: &proto::Zone, text: &str) -> Result<String, Refusal> {
     Ok(name)
 }
 
+/// From the eleventh rules, held at the change as control held it only in
+/// its own look: an alias is the only record of its name (AliasAlone, for an
+/// alias where the caller has a record of another kind and for a record of
+/// another kind where the caller has an alias), and a caller's alias never
+/// hides what the cluster answers (MadeByCluster, on a name the cluster made
+/// a record of and on the zone's own name).
+fn alias_alone(zone: &proto::Zone, name: &str, kind: proto::RecordKind) -> Result<(), Refusal> {
+    let alias = kind == proto::RecordKind::Cname;
+    let beside = zone.records.iter().any(|record| {
+        record.name == name
+            && record.by() == By::Caller
+            && (record.kind() == proto::RecordKind::Cname) != alias
+    });
+    if beside {
+        return Err(proto::AliasAlone {
+            name: name.to_owned(),
+        }
+        .into());
+    }
+    let hides = name == dns_name(&zone.domain)
+        || zone
+            .records
+            .iter()
+            .any(|record| record.name == name && record.by() == By::Cluster);
+    if alias && hides {
+        return Err(proto::MadeByCluster {
+            name: name.to_owned(),
+            kind: kind as i32,
+        }
+        .into());
+    }
+    Ok(())
+}
+
+/// At the raise to the eleventh rules: a caller's alias on a name that has a
+/// record the cluster made goes, as it would have had the cluster made its
+/// record after it; one on a zone's own name is left.
+pub(super) fn aliases_beside_the_clusters_go(state: &mut State) {
+    let zones: Vec<String> = state
+        .table::<Zones>()
+        .in_order()
+        .map(|zone| zone.id.clone())
+        .collect();
+    for id in zones {
+        let hidden = state.table::<Zones>().get(&id).is_some_and(|zone| {
+            zone.records
+                .iter()
+                .any(|record| hidden_by_alias(zone, record))
+        });
+        if hidden {
+            change_zone(state, &id, |zone| {
+                let kept: Vec<proto::DnsRecord> = zone
+                    .records
+                    .iter()
+                    .filter(|record| !hidden_by_alias(zone, record))
+                    .cloned()
+                    .collect();
+                zone.records = kept;
+            });
+        }
+    }
+}
+
+/// Whether `record` is a caller's alias on a name that has a record the
+/// cluster made.
+fn hidden_by_alias(zone: &proto::Zone, record: &proto::DnsRecord) -> bool {
+    record.by() == By::Caller
+        && record.kind() == proto::RecordKind::Cname
+        && zone
+            .records
+            .iter()
+            .any(|other| other.name == record.name && other.by() == By::Cluster)
+}
+
 pub(super) fn set_record(state: &mut State, change: proto::SetRecord) -> Applied {
     let zone = zone_at(state, &change.zone)?;
     let kind = change.kind();
     let name = record_name(zone, &change.name)?;
+    if crate::rules::eleventh(state) {
+        alias_alone(zone, &name, kind)?;
+    }
     if by_cluster(zone, &name, kind) {
         return Err(proto::MadeByCluster {
             name,
@@ -1643,6 +1720,9 @@ mod unchanged_rows_tests;
 
 #[cfg(test)]
 mod fifth_tests;
+
+#[cfg(test)]
+mod alias_alone_tests;
 
 pub(super) fn host_resolved(state: &mut State, change: proto::HostResolved) -> Applied {
     host_at(state, &change.host)?;
