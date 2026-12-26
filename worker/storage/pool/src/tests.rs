@@ -256,6 +256,41 @@ fn a_flush_goes_to_every_controller_that_took_writes_and_none_when_nothing_was_w
     assert_eq!(f.state.flushes.load(Ordering::SeqCst), flushes);
 }
 
+/// A flush answers only once every flush asked before it has been answered:
+/// a write made before it may be in one of those, and is safe only then.
+#[test]
+fn a_flush_answers_only_once_every_flush_asked_before_it_is_answered() {
+    let f = fake(Options::default(), 1);
+    let v = Arc::new(connect(&f, 1, Duration::from_secs(5)));
+    v.write(0, &pattern(1, 4096)).expect("writes");
+    f.state.hold_flushes.store(true, Ordering::SeqCst);
+    let first = {
+        let v = Arc::clone(&v);
+        thread::spawn(move || v.flush())
+    };
+    assert!(until(Duration::from_secs(5), || f
+        .state
+        .flushes
+        .load(Ordering::SeqCst)
+        == 1));
+    let (answered, answer) = mpsc::channel();
+    let second = {
+        let v = Arc::clone(&v);
+        thread::spawn(move || answered.send(v.flush()).expect("told"))
+    };
+    assert!(
+        answer.recv_timeout(Duration::from_millis(300)).is_err(),
+        "a flush answers while one asked before it is not answered"
+    );
+    f.state.hold_flushes.store(false, Ordering::SeqCst);
+    first.join().expect("the first").expect("flushes");
+    answer
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the second is answered")
+        .expect("flushes");
+    second.join().expect("the second");
+}
+
 #[test]
 fn a_flush_after_losing_a_controller_that_took_writes_says_so_once() {
     let f = fake(Options::default(), 1);

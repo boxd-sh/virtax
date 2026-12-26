@@ -8,7 +8,7 @@ use bytes::Bytes;
 
 use crate::Target;
 use crate::class::{Class, Queues};
-use crate::command::{Command, Job, Op, Session, Work, completions, lock};
+use crate::command::{Command, Done, Job, Op, Session, Work, completions, lock};
 use crate::controller::Controller;
 use crate::error::{Fault, PoolError};
 use crate::link::{Link, Outcome};
@@ -301,6 +301,8 @@ pub(crate) struct Shared {
     backlog: Mutex<Queues<Command>>,
     freed: AtomicU64,
     dirty: Mutex<Vec<Arc<Session>>>,
+    /// The flushes whose Flushes are out, in the order they were asked.
+    flights: Mutex<Vec<Arc<Flight>>>,
     closing: AtomicBool,
     wakes: Vec<Wake>,
     sessions: AtomicU64,
@@ -373,6 +375,7 @@ impl Shared {
             backlog: Mutex::new(Queues::default()),
             freed: AtomicU64::new(0),
             dirty: Mutex::new(Vec::new()),
+            flights: Mutex::new(Vec::new()),
             closing: AtomicBool::new(false),
             wakes: (0..controllers).map(|_| Wake::default()).collect(),
             sessions: AtomicU64::new(0),
@@ -736,6 +739,29 @@ impl Shared {
                 first_refused: None,
             });
         }
+    }
+
+    /// Begins a flush: the Flushes it sends for what was written since the
+    /// last, its own flight when it sends any, and the flights out before it.
+    /// A write made before the flush may be in one of those, taken clean by an
+    /// earlier flush whose Flush is not answered yet: the flush answers only
+    /// once all of them have.
+    pub fn begin_flush(&self) -> (Vec<Work>, Option<Arc<Flight>>, Vec<Arc<Flight>>) {
+        let mut flights = lock(&self.flights);
+        let before = flights.clone();
+        let works = self.flush_works();
+        let own = (!works.is_empty()).then(|| {
+            let flight = Arc::new(Flight::default());
+            flights.push(Arc::clone(&flight));
+            flight
+        });
+        (works, own, before)
+    }
+
+    /// Ends `flight`, answered with `outcome`.
+    pub fn end_flight(&self, flight: &Arc<Flight>, outcome: &Result<(), PoolError>) {
+        lock(&self.flights).retain(|out| !Arc::ptr_eq(out, flight));
+        flight.answer(outcome);
     }
 
     pub fn flush_works(&self) -> Vec<Work> {
@@ -1404,4 +1430,81 @@ pub(crate) fn start(
         }
     }
     Ok(())
+}
+
+/// A flush whose Flushes are out, and what waits for its answer.
+#[derive(Default)]
+pub(crate) struct Flight {
+    state: Mutex<FlightState>,
+}
+
+enum FlightState {
+    Out(Vec<Done>),
+    Answered(Result<(), PoolError>),
+}
+
+impl Default for FlightState {
+    fn default() -> Self {
+        Self::Out(Vec::new())
+    }
+}
+
+impl Flight {
+    /// Runs `done` with the flight's answer, at once when it has one.
+    pub fn then(&self, done: Done) {
+        let mut state = lock(&self.state);
+        match &mut *state {
+            FlightState::Out(waiting) => waiting.push(done),
+            FlightState::Answered(outcome) => {
+                let outcome = outcome.clone();
+                drop(state);
+                done(outcome);
+            }
+        }
+    }
+
+    fn answer(&self, outcome: &Result<(), PoolError>) {
+        let waiting = match std::mem::replace(
+            &mut *lock(&self.state),
+            FlightState::Answered(outcome.clone()),
+        ) {
+            FlightState::Out(waiting) => waiting,
+            FlightState::Answered(_) => Vec::new(),
+        };
+        for done in waiting {
+            done(outcome.clone());
+        }
+    }
+}
+
+/// Answers once every part it waits for has, with the first failure.
+pub(crate) struct Joined {
+    state: Mutex<(usize, Option<PoolError>, Option<Done>)>,
+}
+
+impl Joined {
+    pub fn new(parts: usize, done: Done) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new((parts, None, Some(done))),
+        })
+    }
+
+    pub fn part(&self, outcome: Result<(), PoolError>) {
+        let answer = {
+            let mut state = lock(&self.state);
+            state.0 -= 1;
+            if let Err(error) = outcome
+                && state.1.is_none()
+            {
+                state.1 = Some(error);
+            }
+            match state.0 {
+                0 => state.2.take().map(|done| (done, state.1.take())),
+                _ => None,
+            }
+        };
+        if let Some((done, failed)) = answer {
+            done(failed.map_or(Ok(()), Err));
+        }
+    }
 }
