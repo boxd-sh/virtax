@@ -289,6 +289,22 @@ pub(crate) async fn moved(agrees: &impl Agrees, request: MoveRequest) -> Result<
         .await
 }
 
+/// A start as the cluster decides it, refused before anything is proposed
+/// while a secret or a store the machine's environment names is gone in this
+/// node's copy ([`virtax_cluster::apply::start_secrets_refused`]): below the
+/// rules that judge it at the change too, applying a start does not refuse it.
+pub(crate) async fn started(agrees: &impl Agrees, machine: String) -> Result<Wanted, Status> {
+    if let Some(refusal) = virtax_cluster::apply::start_secrets_refused(&agrees.state(), &machine) {
+        return Err(failure::of_refusal(refusal));
+    }
+    agrees
+        .propose(Change::StartMachine(StartMachine {
+            machine,
+            on: String::new(),
+        }))
+        .await
+}
+
 /// A resize as the cluster decides it, refused before anything is proposed
 /// while this node's copy has the machine arriving, as a move is.
 pub(crate) async fn resized(
@@ -587,13 +603,9 @@ impl Service for Api {
 
     async fn start(&self, request: Request<StartRequest>) -> Result<Response<Wanted>, Status> {
         crate::given::Given::given(request.get_ref())?;
-        let machine = request.into_inner().machine;
-        self.propose(Change::StartMachine(StartMachine {
-            machine,
-            on: String::new(),
-        }))
-        .await
-        .map(Response::new)
+        started(self, request.into_inner().machine)
+            .await
+            .map(Response::new)
     }
 
     async fn stop(&self, request: Request<StopRequest>) -> Result<Response<Wanted>, Status> {
@@ -1032,3 +1044,5 @@ fn point_secrets(
 
 #[cfg(test)]
 mod point_secrets_tests;
+#[cfg(test)]
+mod start_secrets_tests;
