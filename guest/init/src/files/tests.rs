@@ -2163,3 +2163,51 @@ async fn a_page_asked_of_none_is_a_whole_page() {
         Some(3)
     );
 }
+
+/// The directories Mkdir makes are given their mode each, and nothing else
+/// is changed: not what another program puts at a new directory's name
+/// meanwhile, nor what that points at.
+#[tokio::test]
+async fn mkdir_changes_the_mode_of_what_it_makes_alone() {
+    let machine = Machine::start().await;
+    let parent = machine.at("/home/me/p");
+    fs::create_dir(&parent).unwrap();
+    let other = machine.at("/home/me/other");
+    fs::write(&other, b"").unwrap();
+    fs::set_permissions(&other, fs::Permissions::from_mode(0o600)).unwrap();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let swapping = {
+        let (parent, other, stop) = (parent.clone(), other.clone(), stop.clone());
+        std::thread::spawn(move || {
+            let mut n = 0u64;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                n += 1;
+                if fs::rename(parent.join("a"), parent.join(format!("moved-{n}"))).is_ok() {
+                    let _ = symlink(&other, parent.join("a"));
+                }
+            }
+        })
+    };
+    let started = std::time::Instant::now();
+    while started.elapsed() < Duration::from_secs(5) {
+        let _ = machine.mkdir(b"p/a/b", Some(0o711)).await;
+        let _ = fs::remove_file(parent.join("a"));
+        let _ = fs::remove_dir_all(parent.join("a"));
+        if fs::metadata(&other).unwrap().mode() & 0o7777 != 0o600 {
+            break;
+        }
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    swapping.join().unwrap();
+    assert_eq!(
+        fs::metadata(&other).unwrap().mode() & 0o7777,
+        0o600,
+        "what the name was swapped for is untouched"
+    );
+    let made = machine.mkdir(b"p/all/the/way", Some(0o777)).await.unwrap();
+    assert_eq!(made.mode, 0o777, "the mode asked, whatever the umask");
+    assert_eq!(
+        fs::metadata(parent.join("all/the/way")).unwrap().mode() & 0o7777,
+        0o777
+    );
+}

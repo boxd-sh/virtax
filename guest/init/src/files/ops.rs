@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use nix::dir::Dir;
 use nix::errno::Errno;
 use nix::fcntl::{AtFlags, OFlag, RenameFlags, openat, renameat2};
-use nix::sys::stat::{FchmodatFlags, FileStat, Mode, fchmod, fchmodat, fstat, fstatat, mkdirat};
+use nix::sys::stat::{FileStat, Mode, fchmod, fstat, fstatat, mkdirat};
 use nix::unistd::{Gid, Uid, UnlinkatFlags, fchown, unlinkat};
 use tokio::sync::mpsc;
 use tonic::Status;
@@ -368,28 +368,41 @@ fn directories(
         directory = match step(&directory, part) {
             Ok(next) => next,
             Err(Errno::ENOENT) => {
-                match mkdirat(
+                let made = mkdirat(
                     &directory,
                     part.as_slice(),
                     Mode::from_bits_truncate(wanted),
-                ) {
-                    Ok(()) => fchmodat(
-                        &directory,
-                        part.as_slice(),
-                        Mode::from_bits_truncate(wanted),
-                        FchmodatFlags::FollowSymlink,
-                    )
-                    .at(path)?,
-                    Err(Errno::EEXIST) => {}
+                );
+                match made {
+                    Ok(()) | Err(Errno::EEXIST) => {}
                     Err(errno) => return Err(Failure::At(Kind::of(errno), path.to_vec())),
                 }
-                step(&directory, part)
-                    .map_err(|errno| in_the_way(errno, last, index, parts, path))?
+                let next = step(&directory, part)
+                    .map_err(|errno| in_the_way(errno, last, index, parts, path))?;
+                // The mode is given to the directory opened here, never by
+                // its name: what is put at the name meanwhile is not changed.
+                if made.is_ok() {
+                    chmod_itself(&next, wanted).at(path)?;
+                }
+                next
             }
             Err(errno) => return Err(in_the_way(errno, last, index, parts, path)),
         };
     }
     Ok(directory)
+}
+
+/// Gives `mode` to the very file `opened` is (an O_PATH descriptor, which
+/// fchmod does not take), by the link /proc keeps to it.
+pub(crate) fn chmod_itself(opened: &OwnedFd, mode: u32) -> std::io::Result<()> {
+    let itself = format!(
+        "/proc/thread-self/fd/{}",
+        std::os::fd::AsRawFd::as_raw_fd(opened)
+    );
+    std::fs::set_permissions(
+        itself,
+        std::os::unix::fs::PermissionsExt::from_mode(mode & 0o7777),
+    )
 }
 
 fn step(directory: &OwnedFd, part: &[u8]) -> nix::Result<OwnedFd> {
