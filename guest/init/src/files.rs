@@ -304,24 +304,21 @@ impl virtax_init_proto::files::files_server::Files for Files {
         })?;
         // The directory is read on a thread of the user's own, a page each
         // time one is asked, and held between: counted, and let go when the
-        // caller ends what it asks, no one reads the answers any more, or no
-        // page is asked for so long.
+        // caller ends what it asks, no one reads the answers any more, or
+        // nothing is asked or taken for so long.
         let (ask, asks) = mpsc::channel(1);
-        let (answers, mut answered) = mpsc::channel(2);
-        let browsing = answers.clone();
+        let (paging, mut paged) = mpsc::channel(2);
+        // Only the thread holds a sender while the first answer is awaited: a
+        // thread whose work never ran (a user the machine lacks) closes the
+        // pages, and its refusal is said.
         let done = as_user(self.place()?, start.user, move |place| {
             let mut asks = asks;
-            if let Err(refused) = ops::browse(place, &given, &mut asks, &browsing) {
-                let _ = browsing.blocking_send(Err(refused.into()));
+            if let Err(refused) = ops::browse(place, &given, &mut asks, &paging) {
+                let _ = paging.blocking_send(Err(refused.into()));
             }
             Ok(())
         });
-        // Only the thread holds a sender while the first answer is awaited: a
-        // thread whose work never ran (a user the machine lacks) closes the
-        // answers, and its refusal is said.
-        let watching = answers.downgrade();
-        drop(answers);
-        let first = match answered.recv().await {
+        let first = match paged.recv().await {
             Some(first) => first?,
             None => {
                 answer(done).await?;
@@ -331,21 +328,47 @@ impl virtax_init_proto::files::files_server::Files for Files {
             }
         };
         let (fail, failed) = tokio::sync::oneshot::channel();
+        let fail = std::sync::Arc::new(std::sync::Mutex::new(Some(fail)));
+        // The failure the listing ends with: the first said, of the asking's
+        // and the answering's.
+        let failing = move |status: Status| {
+            let taken = fail
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(fail) = taken {
+                let _ = fail.send(status);
+            }
+        };
         let let_go = || {
-            tracing::debug!("a directory whose caller asked nothing for so long is let go");
+            tracing::debug!("a directory whose caller asked or took nothing for so long is let go");
             Status::aborted("the listing was let go: nothing was taken from it for so long")
         };
+        // The pages, to the caller: one it takes nothing of for so long is let
+        // go, and the thread, whose next page then has nowhere to go, ends.
+        let (answers, answered) = mpsc::channel(1);
+        let answering = {
+            let failing = failing.clone();
+            async move {
+                while let Some(page) = paged.recv().await {
+                    match tokio::time::timeout(IDLE, answers.send(page)).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(_)) => return,
+                        Err(_) => {
+                            failing(let_go());
+                            return;
+                        }
+                    }
+                }
+            }
+        };
         let relaying = async move {
-            // The thread has ended already: there is nothing to relay to.
-            let Some(answers) = watching.upgrade() else {
-                return;
-            };
             loop {
                 let next = tokio::select! {
                     next = asked.message() => next,
-                    () = answers.closed() => return,
+                    () = ask.closed() => return,
                     () = tokio::time::sleep(IDLE) => {
-                        let _ = fail.send(let_go());
+                        failing(let_go());
                         return;
                     }
                 };
@@ -354,7 +377,7 @@ impl virtax_init_proto::files::files_server::Files for Files {
                         request: Some(browse_request::Request::Page(page)),
                     })) => page.most,
                     Ok(Some(_)) => {
-                        let _ = fail.send(Status::invalid_argument(
+                        failing(Status::invalid_argument(
                             "after its start, a browse asks for pages only",
                         ));
                         return;
@@ -367,9 +390,8 @@ impl virtax_init_proto::files::files_server::Files for Files {
                     sent = ask.send(most) => if sent.is_err() {
                         return;
                     },
-                    () = answers.closed() => return,
                     () = tokio::time::sleep(IDLE) => {
-                        let _ = fail.send(let_go());
+                        failing(let_go());
                         return;
                     }
                 }
@@ -377,8 +399,9 @@ impl virtax_init_proto::files::files_server::Files for Files {
         };
         tokio::spawn(async move {
             let _holding = holding;
-            relaying.await;
-            // The thread ends once nothing more is asked of it.
+            tokio::join!(relaying, answering);
+            // The thread ends once nothing more is asked of it, or what it
+            // gives has nowhere to go.
             let _ = done.await;
         });
         let rest = EndedOrFailed {

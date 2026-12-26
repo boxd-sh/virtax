@@ -285,7 +285,12 @@ pub(crate) fn browse(
     .at(path)?;
     let seen = fstat(&opened).at(path)?;
     let link = linked(place.root(), &absolute);
-    let itself = described(&seen, path.to_vec(), given.name(), link);
+    // A directory, opened as one: said so, as Stat says it.
+    let mut itself = described(&seen, path.to_vec(), given.name(), link);
+    itself.target = Some(EntryType::Directory.into());
+    if itself.symlink.is_none() {
+        itself.r#type = EntryType::Directory.into();
+    }
     let first = Browsed {
         browsed: Some(browsed::Browsed::Directory(itself)),
     };
