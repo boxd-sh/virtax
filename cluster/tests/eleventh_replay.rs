@@ -10,7 +10,8 @@
 //! commit eleventh-replay/written-by names (eleventh-replay/make BASE).
 //!
 //! A change to the generator changes the log: it is written again by this
-//! test with VIRTAX_WRITE_ELEVENTH_REPLAY set, and the chain of the tenth
+//! test with VIRTAX_WRITE_ELEVENTH_REPLAY set (a change that reads as the
+//! one kept keeps its bytes, as maps are written in no fixed order), and the chain of the tenth
 //! again by `make`. A piece of the eleventh rules that adds a field to a
 //! change sets it here, as a newer node sets it below the eleventh, and
 //! clears it in `without_eleventh_fields`.
@@ -56,18 +57,108 @@ fn without_eleventh_fields(change: proto::Change) -> proto::Change {
     change
 }
 
-/// The seed's log with the fields of the eleventh set, and where its raise
-/// to the eleventh is: its last change.
+/// The seed's log with the fields of the eleventh set, each node it names
+/// then found alive and saying a build of the eleventh, as a raise needs,
+/// and where its raise to the eleventh is: its last change, carrying what a control node judges
+/// of the certificates made elsewhere in the state the log leaves.
 fn made(seed: u64) -> (Vec<proto::Change>, usize) {
     let mut log: Vec<proto::Change> = generator::generated(seed, STEPS, 10)
         .into_iter()
         .map(with_eleventh_fields)
         .collect();
+    let mut named: Vec<String> = Vec::new();
+    for change in &log {
+        let node = match &change.change {
+            Some(Change::Join(join)) => &join.name,
+            Some(Change::Built(built)) => &built.node,
+            _ => continue,
+        };
+        if !named.contains(node) {
+            named.push(node.clone());
+        }
+    }
+    for node in named {
+        log.push(proto::Change {
+            change: Some(Change::Health(proto::FoundHealth {
+                node: node.clone(),
+                found: proto::Found::Alive as i32,
+            })),
+        });
+        log.push(proto::Change {
+            change: Some(Change::Built(proto::Built {
+                node,
+                build: String::from("build11"),
+                applies: Some(proto::Applies { from: 5, to: 11 }),
+                size: None,
+            })),
+        });
+    }
     let raised = log.len();
+    let mut state = adapter::hold_whole(&generator::start(10, seed));
+    for change in &log {
+        adapter::apply(&mut state, change.clone());
+    }
     log.push(proto::Change {
-        change: Some(Change::RaiseRules(proto::RaiseRules { to: 11 })),
+        change: Some(Change::RaiseRules(proto::RaiseRules {
+            to: 11,
+            judged: judged_at_the_raise(&state),
+        })),
     });
     (log, raised)
+}
+
+/// The most bytes of verdicts a raise carries, as control's `BUDGET`.
+const BUDGET: usize = 1 << 20;
+
+/// What control's `judged_at_the_raise` proposes of `state`: each
+/// certificate made elsewhere whose secrets are both there, in the order
+/// taken, with the digests of what its secrets hold, up to [`BUDGET`]. The
+/// generator's secrets are sealed by no kek, so each is found unopenable.
+fn judged_at_the_raise(state: &adapter::Held) -> Vec<proto::CertificateJudged> {
+    use proto::certificate::{FromSecrets, Source};
+    use sha2::Digest as _;
+    use virtax_cluster::state::{Certificates, Stores};
+    let sealed = |secret: Option<&model::SecretRef>| {
+        let secret = secret?;
+        state
+            .table::<Stores>()
+            .get(&secret.store)?
+            .sealed
+            .get(&secret.name)
+            .cloned()
+    };
+    let mut used = 0;
+    let mut judged = Vec::new();
+    for kept in state.in_taken_order::<Certificates>(state.table::<Certificates>().in_order()) {
+        let Some(certificate) = kept.certificate.as_ref() else {
+            continue;
+        };
+        let Some(Source::Secrets(FromSecrets {
+            certificate: chain,
+            key,
+            ..
+        })) = &certificate.source
+        else {
+            continue;
+        };
+        let (Some(chain), Some(key)) = (sealed(chain.as_ref()), sealed(key.as_ref())) else {
+            continue;
+        };
+        let one = proto::CertificateJudged {
+            certificate: certificate.id.clone(),
+            certificate_read: sha2::Sha256::digest(&chain).to_vec(),
+            key_read: sha2::Sha256::digest(&key).to_vec(),
+            verdict: Some(proto::certificate_judged::Verdict::Why(String::from(
+                "its secrets cannot be opened with this cluster's kek",
+            ))),
+        };
+        used += one.encoded_len();
+        if used > BUDGET {
+            break;
+        }
+        judged.push(one);
+    }
+    judged
 }
 
 fn kept_log(seed: u64) -> Vec<Vec<u8>> {
@@ -101,9 +192,23 @@ fn the_kept_log_is_the_one_the_generator_makes() {
     for seed in SEEDS {
         let (made, _) = made(seed);
         if writing {
+            let kept = std::fs::read_to_string(here().join(format!("seed-{seed}.log")))
+                .map(|kept| kept.lines().map(run::unhex).collect::<Vec<_>>())
+                .unwrap_or_default();
+            let unchanged = |at: usize, change: &proto::Change| {
+                kept.get(at).filter(|bytes| {
+                    proto::Change::decode(bytes.as_slice()).is_ok_and(|kept| kept == *change)
+                })
+            };
             let lines: String = made
                 .iter()
-                .map(|change| run::hex(&change.encode_to_vec()) + "\n")
+                .enumerate()
+                .map(|(at, change)| {
+                    let bytes = unchanged(at, change)
+                        .cloned()
+                        .unwrap_or_else(|| change.encode_to_vec());
+                    run::hex(&bytes) + "\n"
+                })
                 .collect();
             std::fs::write(here().join(format!("seed-{seed}.log")), lines)
                 .expect("the log is written");
@@ -156,10 +261,28 @@ fn below_the_raise_a_build_of_the_tenth_leaves_what_this_one_leaves_and_holds_at
     for seed in SEEDS {
         let (_, raised) = made(seed);
         let log = kept_log(seed);
-        let eleventh = run::run(&shape, &generator::start(10, seed), &log, |_, _, _| {});
+        let mut raise = None;
+        let eleventh = run::run(
+            &shape,
+            &generator::start(10, seed),
+            &log,
+            |at, outcome, state| {
+                if at == raised {
+                    raise = Some((
+                        matches!(outcome, virtax_cluster::apply::Outcome::Done(_)),
+                        virtax_cluster::rules::eleventh(state),
+                    ));
+                }
+            },
+        );
         assert_eq!(
             eleventh.held, None,
             "seed {seed}: this build applies the eleventh rules"
+        );
+        assert_eq!(
+            raise,
+            Some((true, true)),
+            "seed {seed}: this build takes the raise with its verdicts, and is at the eleventh rules"
         );
         let path = here().join(format!("seed-{seed}.rules-10"));
         let tenth = std::fs::read_to_string(&path)
