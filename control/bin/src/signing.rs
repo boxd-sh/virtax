@@ -47,6 +47,7 @@ struct Claims {
     iss: String,
     sub: String,
     aud: Audience,
+    azp: Option<String>,
     exp: u64,
     nonce: Option<String>,
     email: Option<String>,
@@ -96,6 +97,7 @@ impl Default for Signing {
     fn default() -> Self {
         Self {
             http: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(PROVIDER_CONNECTS)
                 .timeout(PROVIDER_ANSWERS)
                 .build()
@@ -127,13 +129,46 @@ fn unreachable(why: impl std::fmt::Display) -> Status {
     Status::unavailable(format!("the provider does not answer: {why}"))
 }
 
+/// Why no sign-in goes through a configured issuer that is not reached over
+/// https: whoever is between this node and it could answer for anyone.
+pub const ISSUER_NOT_HTTPS: &str =
+    "the configured issuer is not reached over https: sign-in through it is refused";
+
+/// Whether `at` is reached over https, or over plain http on this host's
+/// loopback, where nothing is between.
+fn safely_reached(at: &str) -> bool {
+    let Ok(at) = url::Url::parse(at) else {
+        return false;
+    };
+    match (at.scheme(), at.host()) {
+        ("https", Some(_)) => true,
+        ("http", Some(url::Host::Ipv4(address))) => address.is_loopback(),
+        ("http", Some(url::Host::Ipv6(address))) => address.is_loopback(),
+        _ => false,
+    }
+}
+
+/// Whether sign-in can go through `provider`'s issuer: said at the start,
+/// where a configuration that names another is still started.
+pub fn issuer_reached_safely(provider: &Provider) -> bool {
+    safely_reached(&provider.issuer)
+}
+
+fn same_issuer(one: &str, other: &str) -> bool {
+    one.trim_end_matches('/') == other.trim_end_matches('/')
+}
+
 impl Signing {
     async fn discover(&self, provider: &Provider) -> Result<Discovered, Status> {
+        if !issuer_reached_safely(provider) {
+            return Err(Status::failed_precondition(ISSUER_NOT_HTTPS));
+        }
         let at = format!(
             "{}/.well-known/openid-configuration",
             provider.issuer.trim_end_matches('/')
         );
-        self.http
+        let discovered: Discovered = self
+            .http
             .get(at)
             .send()
             .await
@@ -141,7 +176,16 @@ impl Signing {
             .map_err(unreachable)?
             .json()
             .await
-            .map_err(unreachable)
+            .map_err(unreachable)?;
+        if !same_issuer(&discovered.issuer, &provider.issuer) {
+            return Err(unreachable("its configuration names another issuer"));
+        }
+        if !safely_reached(&discovered.authorization_endpoint)
+            || !safely_reached(&discovered.token_endpoint)
+        {
+            return Err(unreachable("it names an endpoint not reached over https"));
+        }
+        Ok(discovered)
     }
 
     pub async fn begin(&self, provider: &Provider) -> Result<(String, String, String), Status> {
@@ -210,8 +254,12 @@ impl Signing {
         let now = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_or(0, |since| since.as_secs());
-        if claims.iss != discovered.issuer
+        if !same_issuer(&claims.iss, &provider.issuer)
             || !claims.aud.has(&provider.client)
+            || claims
+                .azp
+                .as_deref()
+                .is_some_and(|azp| azp != provider.client)
             || claims.exp <= now
             || claims.nonce.as_deref() != Some(nonce)
         {
@@ -234,3 +282,6 @@ impl Signing {
         })
     }
 }
+
+#[cfg(test)]
+mod tests;
