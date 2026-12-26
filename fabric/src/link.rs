@@ -28,6 +28,14 @@ const BGP_PORT: u16 = 179;
 const ONLY_THIS_LINK: i32 = 255;
 const EVENTS_WAITING: usize = 64;
 const ADVERTISE_EVERY: Duration = Duration::from_secs(5);
+/// How many connections the switch opened may wait at once to become the
+/// session: a new one past them is closed as it is taken.
+const MOST_WAITING: usize = 4;
+/// How long a link waits before it tries again to bind its BFD sockets,
+/// after a try that failed.
+const CHECK_AGAIN: Duration = Duration::from_secs(5);
+/// The source ports a BFD session may send from (RFC 5881 4).
+const BFD_SOURCES: std::ops::RangeInclusive<u16> = 49152..=65535;
 const TRY_EVERY: Duration = Duration::from_secs(1);
 const MOST_PATIENCE: Duration = Duration::from_secs(120);
 // Linux's ICMP6_FILTER socket option (linux/icmpv6.h); libc does not name it.
@@ -102,6 +110,15 @@ impl Connections {
                 agreed: None,
             },
         );
+    }
+
+    /// How many connections opened by `opened` wait to become the session.
+    #[must_use]
+    pub fn waiting(&self, opened: Opened) -> usize {
+        self.open
+            .iter()
+            .filter(|(id, connection)| connection.opened == opened && self.session != Some(**id))
+            .count()
     }
 
     #[must_use]
@@ -405,11 +422,45 @@ fn discriminator_from(mut draw: impl FnMut() -> Result<u32, getrandom::Error>) -
 
 const DRAWS: usize = 8;
 
+/// The ports `first_free` tries, in order: from the one of the link's index
+/// through the end of [`BFD_SOURCES`], then from its start, each once.
+fn sources_from(index: u32) -> impl Iterator<Item = u16> {
+    let start = *BFD_SOURCES.start();
+    let count = u32::from(*BFD_SOURCES.end() - start) + 1;
+    let first = index % count;
+    (0..count).filter_map(move |step| {
+        u16::try_from((first + step) % count)
+            .ok()
+            .map(|at| start + at)
+    })
+}
+
+/// What `bind` makes of the first port of `ports` that is free: a port another
+/// socket holds is passed over; any other failure ends the search.
+fn first_free<S>(
+    ports: impl Iterator<Item = u16>,
+    mut bind: impl FnMut(u16) -> io::Result<S>,
+) -> io::Result<S> {
+    let mut last = io::Error::from(io::ErrorKind::AddrInUse);
+    for port in ports {
+        match bind(port) {
+            Ok(bound) => return Ok(bound),
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse => last = error,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last)
+}
+
 async fn checking(at: &Where, switch: Ipv6Addr) -> io::Result<Checking> {
     let receive = UdpSocket::bind(SocketAddrV6::new(at.own, bfd::PORT, 0, at.index)).await?;
     hearing_hops(&receive)?;
-    let source = 49152 + u16::try_from(at.index % 16384).unwrap_or(0);
-    let send = UdpSocket::bind(SocketAddrV6::new(at.own, source, 0, at.index)).await?;
+    let send = first_free(sources_from(at.index), |source| {
+        let socket = std::net::UdpSocket::bind(SocketAddrV6::new(at.own, source, 0, at.index))?;
+        socket.set_nonblocking(true)?;
+        Ok(socket)
+    })?;
+    let send = UdpSocket::from_std(send)?;
     socket2::SockRef::from(&send).set_unicast_hops_v6(255)?;
     Ok(Checking {
         bfd: Bfd::new(discriminator()),
@@ -584,6 +635,9 @@ async fn speak_on(
     let mut connections = Connections::new(settings.router_id);
     let mut connecting: JoinSet<io::Result<tokio::net::TcpStream>> = JoinSet::new();
     let mut checking_now: Option<Checking> = None;
+    // When BFD's sockets may be tried again after a try that failed, and
+    // whether that failure was said.
+    let mut check_at: Option<Instant> = None;
     let mut carrier = at.carrier;
     tell(LinkEvent::Carrier(carrier));
     let mut advertise_at = Instant::now();
@@ -619,9 +673,23 @@ async fn speak_on(
         }
         if check
             && checking_now.is_none()
+            && check_at.is_none_or(|at| Instant::now() >= at)
             && let Some(switch) = switch
         {
-            checking_now = checking(at, switch).await.ok();
+            match checking(at, switch).await {
+                Ok(checking) => {
+                    if check_at.take().is_some() {
+                        tracing::info!(%link, "BFD runs on the link again");
+                    }
+                    checking_now = Some(checking);
+                }
+                Err(error) => {
+                    if check_at.is_none() {
+                        tracing::warn!(%link, %error, again = ?CHECK_AGAIN, "BFD cannot run on the link: its sockets cannot be bound; the session's hold time alone finds the switch gone; tried again");
+                    }
+                    check_at = Some(Instant::now() + CHECK_AGAIN);
+                }
+            }
         }
         let bfd_deadline = checking_now
             .as_ref()
@@ -639,6 +707,10 @@ async fn speak_on(
                 let std::net::SocketAddr::V6(from) = from else { continue };
                 let from_the_switch = switch.is_none_or(|switch| switch == *from.ip());
                 if !from.ip().is_unicast_link_local() || !carrier || !from_the_switch {
+                    continue;
+                }
+                if connections.waiting(Opened::ByThem) >= MOST_WAITING {
+                    tracing::debug!(%link, %from, "as many connections of the switch as may wait are waiting: a new one is closed");
                     continue;
                 }
                 if only_this_link(socket2::SockRef::from(&stream)).is_err() {
@@ -738,6 +810,7 @@ async fn speak_on(
                 }
             }
             () = sleep_until(try_at), if may_connect => {}
+            () = sleep_until(check_at.unwrap_or_else(Instant::now)), if check && checking_now.is_none() && check_at.is_some() => {}
             () = sleep_until(lasting.unwrap_or_else(Instant::now)), if lasting.is_some() => {
                 lasting = None;
                 patience = TRY_EVERY;

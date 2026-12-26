@@ -43,6 +43,8 @@ struct Held {
     ending: bool,
     /// Why the machine's last run ended by itself, until it boots again.
     why_ended: Option<String>,
+    /// Whether that end was a fault.
+    faulted: bool,
 }
 
 enum Holding {
@@ -58,7 +60,7 @@ struct Shared {
     /// for that without holding `holding`.
     ended: std::sync::Condvar,
     changes: watch::Sender<proto::HoldingAnswer>,
-    out: mpsc::UnboundedSender<Vec<u8>>,
+    out: crate::vm::serial::Output,
     runs: std::sync::atomic::AtomicU64,
     telemetry: Option<virtax_program::telemetry::VmmSink>,
 }
@@ -112,10 +114,12 @@ fn stopped_by(held: &mut Held, ending: Ending) {
         Ending::PowerOff => {
             tracing::info!(machine = %held.machine.id, "the machine powered itself off");
             held.why_ended = Some(String::from(SWITCHED_OFF));
+            held.faulted = false;
         }
         Ending::Crash(reason) => {
             tracing::error!(machine = %held.machine.id, %reason, "the machine crashed");
             held.why_ended = Some(reason);
+            held.faulted = true;
         }
     }
     held.phase = Phase::Stopped;
@@ -143,6 +147,7 @@ fn busy(held: &Held) -> proto::Busy {
         lost: held.vm.as_ref().map_or_else(Vec::new, Vm::lost),
         reset: held.vm.as_ref().map_or_else(Vec::new, Vm::reset),
         why_ended: held.why_ended.clone(),
+        faulted: held.faulted,
     }
 }
 
@@ -573,14 +578,11 @@ impl Orders {
         stopping: CancellationToken,
         telemetry: Option<virtax_program::telemetry::VmmSink>,
     ) -> Self {
-        let (out, mut written) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (out, mut written) = crate::vm::serial::output();
         let (console, _) = broadcast::channel(CONSOLE_BACKLOG);
         let forwarding = console.clone();
         tokio::spawn(async move {
-            while let Some(mut bytes) = written.recv().await {
-                while let Ok(more) = written.try_recv() {
-                    bytes.extend_from_slice(&more);
-                }
+            while let Some(bytes) = written.recv().await {
                 let _ = forwarding.send(bytes);
             }
         });
@@ -721,6 +723,7 @@ impl Shared {
             .clone()
             .map_or(Backing::Plain, Backing::Module);
         let storage = self.storage.for_machine(&held.machine.id);
+        self.out.serves(&held.machine.id);
         let setup = Setup {
             machine: &held.machine,
             fittings: &held.fittings,
@@ -775,6 +778,7 @@ impl Shared {
             .clone()
             .map_or(Backing::Plain, Backing::Module);
         let storage = self.storage.for_machine(&held.machine.id);
+        self.out.serves(&held.machine.id);
         let setup = Setup {
             machine: &held.machine,
             fittings: &held.fittings,
@@ -853,6 +857,7 @@ impl Shared {
         held.run = run;
         held.boots += 1;
         held.why_ended = None;
+        held.faulted = false;
         sized(held);
         let runtime = tokio::runtime::Handle::current();
         let shared = self.clone();
@@ -1190,6 +1195,7 @@ impl vmm_server::Vmm for Orders {
                 prepared: None,
                 ending: false,
                 why_ended: None,
+                faulted: false,
             };
             if let Some(sink) = &shared.telemetry {
                 sink.set_machine(Some(held.machine.id.as_str().to_owned()));
@@ -1423,7 +1429,14 @@ impl vmm_server::Vmm for Orders {
             let (Phase::Running, Some(vm)) = (held.phase, &held.vm) else {
                 return Err(wrong_phase(held.phase));
             };
-            vm.pause();
+            // A processor whose thread ended leaves the machine ending: its
+            // state is never taken, and it runs on as before until its end
+            // stops or restarts it.
+            if vm.pause() == crate::vm::vcpu::Paused::Ended {
+                tracing::info!(machine = %held.machine.id, "the machine is not paused: one of its processors ended, and the machine with it");
+                let _ = vm.resume();
+                return Err(ending());
+            }
             held.phase = Phase::Paused;
             let reply = busy(held);
             shared.publish(&holding);

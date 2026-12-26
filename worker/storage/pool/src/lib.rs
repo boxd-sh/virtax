@@ -604,11 +604,27 @@ impl PoolVolume {
     }
 
     fn flush_then(&self, done: impl FnOnce(Result<(), PoolError>) + Send + 'static) {
-        let works = self.shared().flush_works();
-        if works.is_empty() {
+        let shared = self.shared();
+        let (works, own, before) = shared.begin_flush();
+        let parts = before.len() + usize::from(own.is_some());
+        if parts == 0 {
             return done(Ok(()));
         }
-        self.run(works, Finish::Done(Box::new(done)));
+        let joined = volume::Joined::new(parts, Box::new(done));
+        for flight in before {
+            let joined = Arc::clone(&joined);
+            flight.then(Box::new(move |outcome| joined.part(outcome)));
+        }
+        if let Some(own) = own {
+            let shared = Arc::clone(shared);
+            self.run(
+                works,
+                Finish::Done(Box::new(move |outcome| {
+                    shared.end_flight(&own, &outcome);
+                    joined.part(outcome);
+                })),
+            );
+        }
     }
 
     /// # Errors

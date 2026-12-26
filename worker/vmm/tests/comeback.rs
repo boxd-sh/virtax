@@ -31,8 +31,8 @@ struct Console {
 }
 
 impl Console {
-    fn open() -> (Self, mpsc::UnboundedSender<Vec<u8>>) {
-        let (out, mut written) = mpsc::unbounded_channel::<Vec<u8>>();
+    fn open() -> (Self, virtax_vmm::vm::serial::Output) {
+        let (out, mut written) = virtax_vmm::vm::serial::output();
         let seen = Arc::new(Mutex::new(String::new()));
         let filling = seen.clone();
         tokio::spawn(async move {
@@ -111,7 +111,7 @@ fn start(
     fittings: &Fittings,
     backing: &Backing,
     storage: &Storage,
-    out: mpsc::UnboundedSender<Vec<u8>>,
+    out: virtax_vmm::vm::serial::Output,
     state: Option<&virtax_vmm::proto::saved::State>,
     paused: bool,
 ) -> Vm {
@@ -291,7 +291,7 @@ async fn a_machine_carried_on_is_told_and_puts_its_clock_and_randomness_right() 
     let first = console.run(&vm, generation, "generation").await;
     let before = seconds(&console.run(&vm, "date +%s", "before").await);
 
-    vm.pause();
+    let _ = vm.pause();
     let state = saved(&vm);
     tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();
     println!(
@@ -369,7 +369,7 @@ async fn a_machine_resumed_after_a_pause_has_the_host_s_clock_and_nothing_more()
     let first = console.run(&vm, generation, "generation").await;
     let before = seconds(&console.run(&vm, "date +%s", "before").await);
 
-    vm.pause();
+    let _ = vm.pause();
     println!("\nvirtax-try: paused at {before}; resuming in {asleep:?}");
     tokio::time::sleep(asleep).await;
     let host = host_seconds();
@@ -411,7 +411,7 @@ async fn a_machine_carried_on_paused_and_resumed_is_told_once_with_the_host_s_cl
     let (vm, mut console) = machine.start(None, false).await;
     loaded(&vm, &mut console).await;
     let before = seconds(&console.run(&vm, "date +%s", "before").await);
-    vm.pause();
+    let _ = vm.pause();
     let state = saved(&vm);
     tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();
 
@@ -449,7 +449,7 @@ async fn a_machine_prepared_and_restored_runs_on_with_the_host_s_clock_and_is_to
     loaded(&vm, &mut console).await;
     let before = seconds(&console.run(&vm, "date +%s", "before").await);
     let shape = vm.shape();
-    vm.pause();
+    let _ = vm.pause();
     let state = saved(&vm);
     tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();
 

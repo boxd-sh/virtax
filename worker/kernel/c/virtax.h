@@ -64,6 +64,7 @@ void virtax_hold_written_protected(void);
 void virtax_hold_write(void);
 void virtax_hold_freeze_protect(void);
 void virtax_hold_copied(void);
+void virtax_hold_looked(void);
 void virtax_fault_release(struct vm_fault *vmf);
 u32 virtax_fault_retry(void);
 u32 virtax_fault_nopage(void);
@@ -109,6 +110,7 @@ void virtax_store_free(struct xarray *store);
 struct page *virtax_store_get(struct xarray *store, u64 index);
 u64 virtax_store_slot(struct xarray *store, u64 index);
 u64 virtax_store_entry(struct xarray *store, u64 index);
+struct page *virtax_store_look(struct xarray *store, u64 index, u64 *entry);
 bool virtax_store_absent(struct xarray *store, u64 index);
 struct page *virtax_store_offer(struct xarray *store, u64 index, struct page *page, int *failed);
 int virtax_store_lay(struct xarray *store, u64 first, u64 count, struct page **pages, bool *fresh, u64 offset,

@@ -500,6 +500,14 @@ async fn a_machine_whose_guest_keeps_more_memory_than_asked_says_how_much_until_
         })
         .count();
     assert_eq!(asked, 1, "the size is asked once");
+    assert!(
+        !trial
+            .local
+            .registered()
+            .iter()
+            .any(|change| matches!(change, Change::Reached { .. })),
+        "below the eleventh rules the record keeps what was asked"
+    );
     change_named(&trial.local, "m-kept", &|m| m.shape.memory = 192 * MIB);
     tokio::time::timeout(Duration::from_secs(10), async {
         while crate::waiting::holds(&id, crate::waiting::Source::Resize) {
@@ -508,6 +516,78 @@ async fn a_machine_whose_guest_keeps_more_memory_than_asked_says_how_much_until_
     })
     .await
     .expect("asked for a size it reaches, it says nothing of it");
+    trial.end().await;
+}
+
+/// From the eleventh rules, a machine whose guest could not give up all the
+/// memory a shrink asked has the cluster told what it reached, once: the
+/// record takes it as the machine's memory, and the machine no longer waits
+/// to be resized. A shrink the guest gives up whole is told nothing.
+#[tokio::test]
+async fn from_the_eleventh_rules_a_shrink_given_up_only_partly_tells_the_record_what_was_reached() {
+    let most = crate::state::Most {
+        cpus: 1,
+        memory: 256 * MIB,
+    };
+    let trial = running_named("m-reached", Some(most)).await;
+    trial.local.at_the_eleventh_rules();
+    let id = MachineId::from("m-reached");
+    change_named(&trial.local, "m-reached", &|m| m.shape.memory = 256 * MIB);
+    until_did(&trial.processes, "m-reached", |did| {
+        did.contains(&Did::Resized {
+            cpus: 1,
+            memory: 256 * MIB,
+        })
+    })
+    .await;
+    let reached = |local: &crate::cluster::Local| -> Vec<(u64, u64)> {
+        local
+            .registered()
+            .into_iter()
+            .filter_map(|change| match change {
+                Change::Reached { asked, memory, .. } => Some((asked, memory)),
+                _ => None,
+            })
+            .collect()
+    };
+    assert!(
+        reached(&trial.local).is_empty(),
+        "a size reached whole is told nothing"
+    );
+    trial
+        .processes
+        .running
+        .lock()
+        .unwrap()
+        .values()
+        .for_each(|(_, vmm)| vmm.0.lock().unwrap().keeps_memory = Some(192 * MIB));
+    change_named(&trial.local, "m-reached", &|m| m.shape.memory = 128 * MIB);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while trial.local.state().machines[&id].shape.memory != 192 * MIB {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the record has what the machine reached");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while crate::waiting::holds(&id, crate::waiting::Source::Resize) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the machine no longer waits to be resized");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(reached(&trial.local), [(128 * MIB, 192 * MIB)], "told once");
+    let shrunk = did_of(&trial.processes, "m-reached")
+        .into_iter()
+        .filter(|did| {
+            *did == Did::Resized {
+                cpus: 1,
+                memory: 128 * MIB,
+            }
+        })
+        .count();
+    assert_eq!(shrunk, 1, "the shrink is asked once");
     trial.end().await;
 }
 

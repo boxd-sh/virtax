@@ -75,8 +75,9 @@ export fn virtax_storage_pages(layer: *Layer, first: u64, count: u64, bounces: [
     var listed: usize = 0;
     for (0..many) |offset| {
         const index = first + offset;
-        if (index >= layer.pages or kernel.store.get(layer.store, index) != null) continue;
-        const entry = kernel.store.entry(layer.store, index);
+        if (index >= layer.pages) continue;
+        var entry: u64 = 0;
+        if (kernel.store.look(layer.store, index, &entry) != null) continue;
         if (Away.slotOf(entry) == 0) continue;
         indices[listed] = index;
         slots[listed] = entry;

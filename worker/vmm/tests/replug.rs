@@ -24,8 +24,8 @@ struct Console {
 }
 
 impl Console {
-    fn open() -> (Self, mpsc::UnboundedSender<Vec<u8>>) {
-        let (out, mut written) = mpsc::unbounded_channel::<Vec<u8>>();
+    fn open() -> (Self, virtax_vmm::vm::serial::Output) {
+        let (out, mut written) = virtax_vmm::vm::serial::output();
         let seen = Arc::new(Mutex::new(String::new()));
         let filling = seen.clone();
         tokio::spawn(async move {
@@ -90,7 +90,7 @@ fn start(
     fittings: &Fittings,
     backing: &Backing,
     storage: &Storage,
-    out: mpsc::UnboundedSender<Vec<u8>>,
+    out: virtax_vmm::vm::serial::Output,
     state: Option<&virtax_vmm::proto::saved::State>,
 ) -> Vm {
     let (endings, _ended) = mpsc::unbounded_channel::<Ending>();
@@ -217,7 +217,7 @@ async fn a_machine_booted_by_kernel_keeps_its_net_when_carried_on_and_nets_plug_
     println!("\nvirtax-try: booted with {before}");
     assert!(before.contains("02:00:0a:40:00:03"), "{before}");
 
-    vm.pause();
+    let _ = vm.pause();
     let state = virtax_vmm::saved::decode(&virtax_vmm::saved::encode(
         &vm.save().expect("the machine is saved"),
     ))

@@ -444,7 +444,14 @@ mod gone {
         )
         .expect("the configuration is written");
         let proposing = tokio::spawn(async move {
-            super::propose(&config, change::Change::RaiseRules(RaiseRules { to: 99 })).await
+            super::propose(
+                &config,
+                change::Change::RaiseRules(RaiseRules {
+                    to: 99,
+                    judged: Vec::new(),
+                }),
+            )
+            .await
         });
         let since = Instant::now();
         while relay.connections() == 0 {

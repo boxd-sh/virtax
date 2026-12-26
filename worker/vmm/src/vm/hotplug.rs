@@ -175,6 +175,7 @@ impl Hotplug {
             // Under the root's lock, as an unplug that stops waiting looks:
             // a device an unplug waits on is that unplug's to tell.
             let awaited = lock(&self.pending).awaited;
+            let mut let_go = 0;
             for slot in &removed {
                 if let Some(function) = root.ejected(*slot) {
                     tracing::info!(slot, "the machine ejected a device");
@@ -182,12 +183,15 @@ impl Hotplug {
                         let label = function.label();
                         late.push((label.kind, label.name.clone()));
                     }
+                    let_go |= bit(*slot);
                     taken.push(function);
                 }
             }
             // Before the root is let go, so that an unplug whose wait ends
-            // now finds the device ejected by the machine.
-            lock(&self.pending).ejected |= slots;
+            // now finds the device ejected by the machine: only a slot whose
+            // device the machine let go of, or one an unplug waits on, so
+            // that nothing is left said of a slot no unplug asked about.
+            lock(&self.pending).ejected |= let_go | (slots & awaited);
         }
         // Ended once the root's lock is let go (see `eject`).
         drop(taken);
@@ -668,6 +672,55 @@ mod tests {
             lock(&root).slot_of(saved::Kind::Block, "data"),
             None,
             "off the bus"
+        );
+    }
+
+    /// The machine ejects its boot block, its vsock and a data block, and
+    /// names an empty slot with them: only the data block goes, and nothing
+    /// is said of the empty slot, which a later unplug there must wait on.
+    #[test]
+    #[ignore = "needs /dev/kvm"]
+    fn the_machine_lets_go_only_of_its_other_blocks_and_nets() {
+        let vm = crate::vm::arch::machine_for_tests();
+        let root = Arc::new(Mutex::new(Root::new()));
+        lock(&root).boots_from("boot");
+        let hotplug = Arc::new(Hotplug::new(
+            root.clone(),
+            Arc::new(vm),
+            crate::vm::arch::EVENT_INTERRUPT,
+        ));
+        let mut slots = Vec::new();
+        for device in [
+            disk("boot"),
+            Box::new(Named(Label {
+                kind: saved::Kind::Vsock,
+                name: String::from("vsock"),
+            })) as Box<dyn super::super::pci::Function>,
+            disk("data"),
+        ] {
+            let slot = lock(&root).free().expect("a free slot");
+            assert!(lock(&root).place(slot, device));
+            slots.push(slot);
+        }
+        let empty = lock(&root).free().expect("an empty slot");
+        let written = slots
+            .iter()
+            .fold(bit(empty), |bits, slot| bits | bit(*slot));
+        Registers(hotplug.clone()).write(EJECTED, &written.to_le_bytes());
+        let root = lock(&root);
+        assert_eq!(root.slot_of(saved::Kind::Block, "boot"), Some(slots[0]));
+        assert_eq!(root.slot_of(saved::Kind::Vsock, "vsock"), Some(slots[1]));
+        assert_eq!(
+            root.slot_of(saved::Kind::Block, "data"),
+            None,
+            "the data block went"
+        );
+        drop(root);
+        let said = lock(&hotplug.pending).ejected;
+        assert_eq!(
+            said,
+            bit(slots[2]),
+            "only the data block's slot is said ejected"
         );
     }
 }

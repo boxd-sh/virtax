@@ -213,6 +213,10 @@ message Change {
     Identify identify = 118;
     SetLicense set_license = 119;
     EndpointSaid endpoint_said = 120;
+    // From the eleventh rules: what a control node found again of
+    // certificates made elsewhere whose shown pair is not of what their
+    // secrets now hold.
+    JudgeCertificates judge_certificates = 124;
     HasSaid has_said = 121;
     Pin pin = 122;
     PinnedSaid pinned_said = 123;
@@ -282,6 +286,8 @@ enum Doing {
   DOING_MOVE = 0;
   DOING_HIBERNATION = 1;
   DOING_START = 2;
+  // From rules 11: the machine ran, and its vmm ended by a fault.
+  DOING_RUN = 3;
 }
 
 // The last move or hibernation of a machine that was called off, and why;
@@ -604,6 +610,15 @@ message Reported {
     string machine = 1;
     optional string why = 2;
   }
+  // From rules 11: the memory a running machine has after a resize its guest
+  // could not give up all of, by the worker it runs on. `asked` is the memory
+  // the record had when the worker resized it: a report of a resize the
+  // record has since changed again is not taken.
+  message Reached {
+    string machine = 1;
+    uint64 asked = 2;
+    uint64 memory = 3;
+  }
   oneof reported {
     Transition transition = 1;
     Granted granted = 2;
@@ -633,6 +648,8 @@ message Reported {
     // reporter's storage server found holds nothing. The record takes it out
     // of every chain that names it.
     string holds_nothing = 25;
+    // From rules 11: the record takes it as the machine's memory.
+    Reached reached = 26;
   }
   string by = 100;
   uint64 incarnation = 101;

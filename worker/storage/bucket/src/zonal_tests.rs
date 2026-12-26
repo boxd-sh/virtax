@@ -3,7 +3,7 @@ use std::sync::mpsc;
 
 use tokio::sync::mpsc as channel;
 use tokio_stream::wrappers::ReceiverStream;
-use virtax_bucket_store::zonal::{BUCKET, Cut, ROUTE, Zonal as StandIn};
+use virtax_bucket_store::zonal::{BUCKET, Cut, Misread, ROUTE, Zonal as StandIn};
 
 use super::streams::MESSAGE;
 use super::*;
@@ -2263,4 +2263,90 @@ fn a_piece_past_the_first_page_of_a_listing_keeps_the_pool_unmarked() {
         Ok(None),
         "not marked"
     );
+}
+
+/// A read takes the store's ranges only end to end from where it asked:
+/// bytes that begin before it or after it, or a range left out between two,
+/// fail the read as DATA_LOSS, never filling it; asked again, a whole answer
+/// is taken.
+#[test]
+fn a_read_takes_the_store_s_ranges_only_end_to_end_from_where_it_asked() {
+    let content = pattern(1, 12288);
+    for misread in [
+        Misread::Before(16),
+        Misread::Before(8192),
+        Misread::After(16),
+        Misread::Hole,
+    ] {
+        let rig = rig_with(|switches| switches.misreads = Some((u32::MAX, misread)));
+        let zonal = client(&rig);
+        rig.put("p/a", &content, false);
+        let by = Instant::now() + Duration::from_secs(1);
+        let read = wait(|done| zonal.read("p/a", 4096, vec![0; 4096], by, done));
+        assert!(
+            matches!(&read, Err(Failure::Gone(why)) if why.starts_with("DataLoss")),
+            "{misread:?}: {:?}",
+            read.map(|(bytes, found)| (bytes == content[4096..8192], found))
+        );
+        rig.stand_in
+            .switch(|switches| switches.misreads = Some((1, misread)));
+        let (read, found) = wait(|done| zonal.read("p/a", 4096, vec![0; 4096], soon(), done))
+            .unwrap_or_else(|failed| panic!("{misread:?} once: {failed}"));
+        assert_eq!(found, Read::Bytes(4096), "{misread:?} once");
+        assert!(read == content[4096..8192], "{misread:?} once");
+        rig.clean();
+    }
+}
+
+/// A read answered in several ranges, the last an empty one that says the
+/// offset asked, takes them all: the empty one places nothing.
+#[test]
+fn a_read_answered_in_ranges_and_an_empty_last_is_read_whole() {
+    let rig = rig_with(|switches| switches.split_reads = true);
+    let zonal = client(&rig);
+    let content = pattern(1, 12288);
+    rig.put("p/a", &content, false);
+    for (from, len, came) in [(4096, 4096, 4096), (0, 12288, 12288), (8192, 8192, 4096)] {
+        let (read, found) = wait(|done| zonal.read("p/a", from, vec![0; len], soon(), done))
+            .unwrap_or_else(|failed| panic!("{from}: {failed}"));
+        assert_eq!(found, Read::Bytes(came), "{from}");
+        assert!(
+            read[..came] == content[from as usize..from as usize + came],
+            "{from}"
+        );
+    }
+    rig.clean();
+}
+
+/// A writing read back to go on after a cut is judged on the bytes that came:
+/// a description that says more than came is not taken as the start of
+/// these bytes, nor read past, and the try is asked again: once, the next
+/// try writes it whole.
+#[test]
+fn a_writing_read_back_after_a_cut_is_judged_on_the_bytes_that_came() {
+    let data = pattern(1, MESSAGE + 4096);
+    for (times, writes) in [(u32::MAX, false), (1, true)] {
+        let rig = rig();
+        let zonal = client(&rig);
+        rig.stand_in.switch(|switches| {
+            switches.cut = Some(Cut {
+                after: 2,
+                flush_lands: false,
+            });
+            switches.misreads = Some((times, Misread::Overstated(16)));
+        });
+        let written = first(&zonal, "p/a", &data, Shape::Grows, Tried::First);
+        match writes {
+            true => {
+                let tag = written.unwrap_or_else(|failed| panic!("the next try: {failed}"));
+                assert!(rig.data("p/a") == data, "once");
+                assert_eq!(Tag::of(&tag).map(|tag| tag.size), Some(data.len() as u64));
+            }
+            false => assert!(
+                matches!(&written, Err(Failure::Gone(why)) if why.contains("says more bytes than came")),
+                "{written:?}"
+            ),
+        }
+        rig.clean();
+    }
 }

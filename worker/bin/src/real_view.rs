@@ -533,11 +533,10 @@ impl Index {
             let id = MachineId::from(machine.as_str());
             match agreed.table::<Machines>().get(machine) {
                 Some(placed) => {
-                    state
-                        .machines
-                        .insert(id, machine_of(agreed, placed, fitted, &stores));
+                    put_machine(state, id, machine_of(agreed, placed, fitted, &stores));
                 }
                 None => {
+                    state.unfilled.remove(&id);
                     state.machines.remove(&id);
                 }
             }

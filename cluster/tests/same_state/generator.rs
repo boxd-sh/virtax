@@ -1655,6 +1655,7 @@ impl Log {
                     secret,
                     sealed: vec![self.dice.roll(255) as u8; 12],
                     made: self.time(),
+                    judged: Vec::new(),
                 }));
             }
             3 => {
@@ -1925,6 +1926,21 @@ impl Log {
                         values: vec![String::from("192.0.2.250")],
                         ttl: 300,
                     }));
+                }
+                // From the eleventh rules an alias is alone on its name: one
+                // set where a record may be is refused, one on a name of its
+                // own is set. They roll no dice, so that the rest of the log
+                // is as at the rules before.
+                if self.rules >= 11 {
+                    for name in ["r0", "alias"] {
+                        self.push(C::SetRecord(proto::SetRecord {
+                            zone: format!("zone{zone}"),
+                            name: format!("{name}.zone{zone}.example"),
+                            kind: proto::RecordKind::Cname as i32,
+                            values: vec![String::from("target.example.")],
+                            ttl: 300,
+                        }));
+                    }
                 }
             }
             3 => {
@@ -2467,7 +2483,10 @@ impl Log {
             }));
         }
         self.raised = Some(self.changes.len());
-        self.push(C::RaiseRules(proto::RaiseRules { to: 8 }));
+        self.push(C::RaiseRules(proto::RaiseRules {
+            to: 8,
+            judged: Vec::new(),
+        }));
         self.rules = 8;
         self.push(C::HasSaid(proto::HasSaid {
             node: String::from(WORKERS[0]),
@@ -2726,7 +2745,10 @@ impl Log {
             }));
         }
         self.raised = Some(self.changes.len());
-        self.push(C::RaiseRules(proto::RaiseRules { to: 7 }));
+        self.push(C::RaiseRules(proto::RaiseRules {
+            to: 7,
+            judged: Vec::new(),
+        }));
     }
 
     fn raised_to_fifth(&mut self) {
@@ -2755,12 +2777,16 @@ impl Log {
             }));
         }
         self.raised = Some(self.changes.len());
-        self.push(C::RaiseRules(proto::RaiseRules { to: self.newest() }));
+        self.push(C::RaiseRules(proto::RaiseRules {
+            to: self.newest(),
+            judged: Vec::new(),
+        }));
     }
 
     fn raise(&mut self) {
         self.push(C::RaiseRules(proto::RaiseRules {
             to: 2 + self.dice.roll(3) as u32,
+            judged: Vec::new(),
         }));
     }
 }
@@ -3175,6 +3201,9 @@ impl Log {
             if round + 1 == ROUNDS {
                 self.covered_volumes_out_of_key_order();
                 self.covered_waiting_start(&machine, &on);
+                if self.rules >= 11 {
+                    self.covered_waiting_bounded();
+                }
                 self.covered_failed_disk_under_ready_point();
                 self.covered_regions(round);
                 self.covered_captures(round);
@@ -3955,6 +3984,25 @@ impl Log {
             cpus: Some(2),
             memory: Some(2 << 30),
         }));
+        // From the eleventh rules a shrink its guest gives up only partly:
+        // the worker the machine is on says it kept 2 GiB of the 1 asked, and
+        // the record has the 2 GiB it had before, as at the rules before.
+        if self.rules >= 11 {
+            self.push(C::ResizeMachine(proto::ResizeMachine {
+                machine: m(),
+                cpus: None,
+                memory: Some(1 << 30),
+            }));
+            self.stamped(
+                on,
+                Reported::Reached(proto::reported::Reached {
+                    machine: m(),
+                    asked: 1 << 30,
+                    memory: 2 << 30,
+                }),
+                None,
+            );
+        }
         self.push(C::ResizeMachine(proto::ResizeMachine {
             machine: m(),
             cpus: Some(9),
@@ -3991,11 +4039,54 @@ impl Log {
                 })),
             }),
         }));
+        // From the eleventh rules a block is not taken from a paused
+        // machine: the unplug while it is paused is refused.
+        if virtax_cluster::rules::eleventh_number(self.rules) {
+            self.push(C::PauseMachine(proto::PauseMachine { machine: m() }));
+            self.transition(machine, model::Phase::Paused, on);
+            self.push(C::UnplugDevice(proto::UnplugDevice {
+                machine: m(),
+                name: String::from("data"),
+            }));
+            self.push(C::ResumeMachine(proto::ResumeMachine { machine: m() }));
+            self.transition(machine, model::Phase::Running, on);
+        }
         for name in ["data", "boot", "nothing"] {
             self.push(C::UnplugDevice(proto::UnplugDevice {
                 machine: m(),
                 name: String::from(name),
             }));
+        }
+        // From the eleventh rules a machine stopped while its own
+        // hibernation is under way keeps no point to carry on from: a stop
+        // meets one, and the machine is started and runs again.
+        if virtax_cluster::rules::eleventh_number(self.rules) {
+            self.push(C::HibernateMachine(proto::HibernateMachine {
+                machine: m(),
+            }));
+            self.report(Reported::Taken(proto::TakenHere {
+                point: format!("{machine}.c{round}"),
+                of: Some(proto::Taken {
+                    memory: vec![proto::MemoryRegion {
+                        at: 0,
+                        size: 1 << 30,
+                        layers: vec![format!("{machine}-cut{round}")],
+                    }],
+                    disks: Vec::new(),
+                }),
+                machine: m(),
+            }));
+            self.push(C::StopMachine(proto::StopMachine {
+                machine: m(),
+                force: false,
+                grace: 10,
+            }));
+            self.transition(machine, model::Phase::Stopped, on);
+            self.push(C::StartMachine(proto::StartMachine {
+                machine: m(),
+                on: String::from(on),
+            }));
+            self.transition(machine, model::Phase::Running, on);
         }
         self.push(C::HibernateMachine(proto::HibernateMachine {
             machine: m(),
@@ -4042,6 +4133,17 @@ impl Log {
             node: String::from(on),
             volumes: vec![boot],
         }));
+        // From the eleventh rules a net of a machine made from a point that leaves its egress out takes the point's:
+        // the machine captured lets out nothing, so the one made from its point below shows it.
+        if self.rules >= 11 {
+            self.push(C::SetEgress(proto::SetEgress {
+                machine: m(),
+                net: String::from("eth0"),
+                egress: Some(model::Egress {
+                    egress: Some(model::egress::Egress::Everything(false)),
+                }),
+            }));
+        }
         self.push(C::CaptureMachine(proto::CaptureMachine {
             machine: m(),
             point: point.clone(),
@@ -4115,6 +4217,37 @@ impl Log {
                 ..Default::default()
             }));
         }
+        // From the eleventh rules a worker says that a machine that ran
+        // ended by a fault, and calls off a start that keeps failing: the
+        // machine is wanted stopped, then started again and runs.
+        if virtax_cluster::rules::eleventh_number(self.rules) {
+            self.transition(machine, model::Phase::Stopped, on);
+            self.report(Reported::Stayed(proto::reported::Stayed {
+                machine: m(),
+                why: String::from("a processor of the machine faulted: system event 7"),
+                doing: proto::Doing::Run as i32,
+                at: self.time(),
+                ..Default::default()
+            }));
+            self.push(C::StartMachine(proto::StartMachine {
+                machine: m(),
+                on: String::from(on),
+            }));
+            self.report(Reported::Stayed(proto::reported::Stayed {
+                machine: m(),
+                why: String::from(
+                    "its vmm ended as it started, 5 times in a row: its vmm ended by a fault",
+                ),
+                doing: proto::Doing::Start as i32,
+                at: self.time(),
+                ..Default::default()
+            }));
+            self.push(C::StartMachine(proto::StartMachine {
+                machine: m(),
+                on: String::from(on),
+            }));
+            self.transition(machine, model::Phase::Running, on);
+        }
     }
 
     fn covered_secrets(&mut self, round: u64, machine: &str) {
@@ -4137,6 +4270,7 @@ impl Log {
                 store: target,
                 sealed: sealed(&["CERT", "KEY"], 2 + round as u8),
                 made: self.time(),
+                judged: Vec::new(),
             }));
         }
         let secret = |name: &str| model::SecretRef {
@@ -4161,6 +4295,7 @@ impl Log {
             store: store.clone(),
             sealed: sealed(&["CERT"], 9),
             made: self.time(),
+            judged: Vec::new(),
         }));
         self.push(C::RemoveSecret(proto::RemoveSecret {
             secret: Some(secret("KEY")),
@@ -4168,6 +4303,59 @@ impl Log {
         self.push(C::RemoveStore(proto::RemoveStore {
             store: store.clone(),
         }));
+        // From the eleventh rules a certificate made elsewhere is set its
+        // secrets with what the proposing node found of them: a store of its
+        // own, so that nothing else of the log changes, and no dice rolled.
+        if self.rules >= 11 {
+            use sha2::Digest as _;
+            let given = format!("{store}c");
+            let pair = sealed(&["CERT", "KEY"], 40 + round as u8);
+            self.push(C::CreateStore(proto::CreateStore {
+                id: given.clone(),
+                made: self.time(),
+                sealed: pair.clone(),
+                described: None,
+            }));
+            let of = |name: &str| model::SecretRef {
+                store: given.clone(),
+                name: String::from(name),
+            };
+            self.push(C::GivenCertificate(proto::GivenCertificate {
+                id: format!("cert-{given}"),
+                made: self.time(),
+                certificate: Some(of("CERT")),
+                key: Some(of("KEY")),
+                hostnames: vec![format!("a.{given}.example")],
+                ..Default::default()
+            }));
+            let renewed = vec![41 + round as u8; 12];
+            let digest = |bytes: &[u8]| sha2::Sha256::digest(bytes).to_vec();
+            self.push(C::SetSecret(proto::SetSecret {
+                secret: Some(of("CERT")),
+                sealed: renewed.clone(),
+                made: self.time(),
+                judged: vec![proto::CertificateJudged {
+                    certificate: format!("cert-{given}"),
+                    certificate_read: digest(&renewed),
+                    key_read: digest(&pair["KEY"]),
+                    verdict: Some(proto::certificate_judged::Verdict::Chain(format!(
+                        "CHAIN-{round}"
+                    ))),
+                }],
+            }));
+            // And judged again, as a control node's pass does for one whose
+            // shown pair is not of what its secrets hold.
+            self.push(C::JudgeCertificates(proto::JudgeCertificates {
+                judged: vec![proto::CertificateJudged {
+                    certificate: format!("cert-{given}"),
+                    certificate_read: digest(&renewed),
+                    key_read: digest(&pair["KEY"]),
+                    verdict: Some(proto::certificate_judged::Verdict::Why(String::from(
+                        "its key does not go with its certificate",
+                    ))),
+                }],
+            }));
+        }
         self.push(C::SetEgress(proto::SetEgress {
             machine: String::from(machine),
             net: String::from("eth0"),
@@ -4682,6 +4870,42 @@ impl Log {
         for which in [format!("cert{host}"), issued, given, String::from("nocert")] {
             self.push(C::RemoveCertificate(proto::RemoveCertificate {
                 certificate: which,
+            }));
+        }
+    }
+
+    /// From the eleventh rules the bound on sign-ins begun and pairings asked
+    /// for in progress is held at the change: as many of each as it lets be,
+    /// lasting a second, then one more of each, refused, and once those have
+    /// lasted their time one more of each again, taken. They roll no dice, so
+    /// that the rest of the log is as at the rules before.
+    fn covered_waiting_bounded(&mut self) {
+        let most = virtax_cluster::apply::WAITING_AT_MOST;
+        let names = (0..=most).map(|n| format!("bounded{n}"));
+        let (now, soon, after) = (self.time(), self.later(1), self.later(2));
+        for (id, until, made) in names.map(|id| (id, soon, now)).chain([(
+            String::from("bounded-after"),
+            self.later(600),
+            after,
+        )]) {
+            self.push(C::BeginSignIn(proto::BeginSignIn {
+                attempt: Some(proto::SignInAttempt {
+                    id: id.clone(),
+                    nonce: format!("n{id}"),
+                    until,
+                }),
+                made,
+            }));
+            self.push(C::Pair(proto::Pair {
+                pairing: Some(proto::WaitingPairing {
+                    code: format!("BOUND{id}"),
+                    id,
+                    what: None,
+                    since: now,
+                    until,
+                    approved: None,
+                }),
+                made,
             }));
         }
     }

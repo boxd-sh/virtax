@@ -555,6 +555,7 @@ fn told(event: &What) -> String {
                 api::machine_called_off::Doing::Move => "move",
                 api::machine_called_off::Doing::Hibernation => "hibernation",
                 api::machine_called_off::Doing::Start => "start",
+                api::machine_called_off::Doing::Run => "run",
             };
             return format!("{} {doing} called off: {}", off.machine, off.why);
         }

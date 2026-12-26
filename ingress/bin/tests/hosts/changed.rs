@@ -727,3 +727,146 @@ async fn a_change_to_another_host_leaves_a_connection_as_it_is() {
     }
     ingress.stop().await;
 }
+
+/// An upgraded stream on `stream` for `name`, its echo answered once.
+async fn upgraded_for<S>(stream: S, name: &str, upgrade: &str) -> TokioIo<hyper::upgrade::Upgraded>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut send, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    tokio::spawn(connection.with_upgrades());
+    let request = Request::get("/socket")
+        .header("host", name)
+        .header("connection", "upgrade")
+        .header("upgrade", upgrade)
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+    let response = send.send_request(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+    let mut upgraded = TokioIo::new(hyper::upgrade::on(response).await.unwrap());
+    upgraded.write_all(b"up").await.unwrap();
+    let mut back = [0u8; 2];
+    upgraded.read_exact(&mut back).await.unwrap();
+    upgraded
+}
+
+/// A connection to the cluster's own names, the control API's and the
+/// console's (an upgraded stream of it too), ends when their from no longer
+/// lets its caller in, as a host's connection does.
+#[tokio::test]
+async fn a_connection_to_an_own_name_ends_when_its_caller_is_let_in_no_longer() {
+    let at = address(86);
+    let control = address(87);
+    control_api(control).await;
+    console(control).await;
+    let made = certificate(&["api.example.test", "console.example.test"]);
+    let names = ["api.example.test", "console.example.test"];
+    let open = own_names(
+        &names,
+        &made,
+        &[
+            own_name("api", "api.example.test", ""),
+            own_name("console", "console.example.test", ""),
+        ]
+        .concat(),
+    );
+    let ingress = Ingress::with_control(at, control, &open).await;
+    let mut api = tls(at, "api.example.test", &[b"h2"]).await.unwrap();
+    let mut greeting = [0u8; 12];
+    api.read_exact(&mut greeting).await.unwrap();
+    let mut send = http(tls(at, "console.example.test", &[]).await.unwrap()).await;
+    assert_eq!(
+        get(&mut send, "console.example.test", "/").await.0,
+        StatusCode::OK
+    );
+    let mut live = upgraded_for(
+        tls(at, "console.example.test", &[]).await.unwrap(),
+        "console.example.test",
+        "websocket",
+    )
+    .await;
+
+    let narrowed = "from = [\"192.0.2.0/24\"]";
+    ingress.change(&own_names(
+        &names,
+        &made,
+        &[
+            own_name("api", "api.example.test", narrowed),
+            own_name("console", "console.example.test", narrowed),
+        ]
+        .concat(),
+    ));
+    learned("the narrowed from", || {
+        fresh_refused(at, "api.example.test")
+    })
+    .await;
+    ends(
+        &mut api,
+        "a connection to the API whose caller is let in no longer",
+    )
+    .await;
+    http_ends(
+        &mut send,
+        "a connection to the console whose caller is let in no longer",
+    )
+    .await;
+    ends(
+        &mut live,
+        "an upgraded console stream whose caller is let in no longer",
+    )
+    .await;
+    ingress.stop().await;
+}
+
+/// A stream upgraded for a name its connection's wildcard host covers holds
+/// to that name: once another host has it and does not let the caller in,
+/// the stream ends, though the connection's own name is as it was.
+#[tokio::test]
+async fn an_upgraded_stream_holds_to_the_name_it_was_asked_for() {
+    let at = address(88);
+    let made = certificate(&["*.example.test"]);
+    let sockets = echo_upgraded(at).await;
+    let ingress = Ingress::start(
+        at,
+        &[
+            host("w", "*.example.test", Mode::Http, "running", sockets, ""),
+            certificate_entry(&made),
+        ]
+        .concat(),
+    )
+    .await;
+    let mut upgraded = upgraded_for(
+        tls(at, "a.example.test", &[]).await.unwrap(),
+        "b.example.test",
+        "echo",
+    )
+    .await;
+
+    ingress.change(
+        &[
+            host("w", "*.example.test", Mode::Http, "running", sockets, ""),
+            host(
+                "b",
+                "b.example.test",
+                Mode::Http,
+                "running",
+                sockets,
+                "from = [\"192.0.2.0/24\"]",
+            ),
+            certificate_entry(&made),
+        ]
+        .concat(),
+    );
+    learned("the host made for the name", || {
+        fresh_refused(at, "b.example.test")
+    })
+    .await;
+    ends(
+        &mut upgraded,
+        "a stream upgraded for a name another host now has",
+    )
+    .await;
+    ingress.stop().await;
+}

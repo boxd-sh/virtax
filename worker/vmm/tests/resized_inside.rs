@@ -93,7 +93,7 @@ async fn start(
     );
     let mapping = shown.mapping();
     tokio::task::spawn_blocking(move || {
-        let (out, mut written) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (out, mut written) = virtax_vmm::vm::serial::output();
         std::thread::spawn(move || {
             while let Some(bytes) = written.blocking_recv() {
                 print!("{}", String::from_utf8_lossy(&bytes));
@@ -291,7 +291,7 @@ async fn init_runs_a_machine_resized_and_carried_on_at_its_size() {
         until(&channel, &vm, &format!("resized to {cpus}"), online).await;
     }
 
-    vm.pause();
+    let _ = vm.pause();
     let state = virtax_vmm::saved::decode(&virtax_vmm::saved::encode(
         &vm.save().expect("the machine is saved"),
     ))
@@ -346,7 +346,7 @@ async fn a_machine_saved_in_the_middle_of_a_shrink_ends_at_the_processors_its_vm
         .expect("the machine begins");
     until(&channel, &vm, "booted at 4", "0-3").await;
 
-    vm.pause();
+    let _ = vm.pause();
     let shrinking = {
         let vm = vm.clone();
         tokio::task::spawn_blocking(move || vm.resize_processors(1))
@@ -435,7 +435,7 @@ async fn a_machine_saved_while_a_processor_it_started_has_not_run_has_it_online_
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    vm.pause();
+    let _ = vm.pause();
     let state = virtax_vmm::saved::decode(&virtax_vmm::saved::encode(
         &vm.save()
             .expect("the machine is saved with a start in flight"),

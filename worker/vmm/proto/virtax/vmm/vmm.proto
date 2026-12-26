@@ -76,6 +76,9 @@ message Busy {
   // itself off, in the vmm's words, while the machine is stopped after it;
   // none once it boots again, and none from a vmm of an older build.
   optional string why_ended = 8;
+  // Whether that end was a fault, which why_ended says; false for a machine
+  // that switched itself off, and from a vmm of an older build.
+  bool faulted = 9;
 }
 
 // What a vmm builds a machine as; a saved state only fits a machine built

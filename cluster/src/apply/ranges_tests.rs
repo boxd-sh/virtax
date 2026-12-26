@@ -531,3 +531,175 @@ fn an_address_held_by_one_node_is_taken_in_by_no_other_from_the_fifth_rules() {
         assert!(!held_by_another(&state, "198.51.100.1", "ingress-0"));
     }
 }
+
+/// `allocate` on `state`, answered within a few seconds, as applying a
+/// change on a control node must be.
+fn allocated_soon(
+    state: &State,
+    range: proto::RangeConfig,
+    port: Option<PortOrRange>,
+    seed: u64,
+) -> Outcome {
+    let mut state = state.clone();
+    let (answered, answer) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let outcome = allocate(&mut state, "p-1", range, proto::Protocol::Tcp, port, seed);
+        let _ = answered.send(outcome);
+    });
+    answer
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the allocation is answered within seconds")
+}
+
+const SIX: &str = "2001:db8::/64";
+
+fn held_six(range: &str, use_: proto::RangeUse) -> proto::RangeHeld {
+    proto::RangeHeld {
+        range: String::from(range),
+        address: String::from("2001:db8::1"),
+        r#use: use_ as i32,
+        blocks: vec![String::from(SIX)],
+        only: Vec::new(),
+    }
+}
+
+fn shared_six() -> State {
+    let mut state = State::default();
+    let held = run(
+        &mut state,
+        Change::HoldAddresses(proto::HoldAddresses {
+            node: String::from("ctl-0"),
+            held: vec![
+                held_six("public", proto::RangeUse::Ports),
+                held_six("web", proto::RangeUse::Hosts),
+            ],
+            dns: None,
+        }),
+    );
+    assert!(matches!(held, Outcome::Done(_)), "{held:?}");
+    state
+}
+
+#[test]
+fn a_span_asked_wholly_outside_the_spans_given_is_answered_on_a_range_of_any_size() {
+    let state = shared(false);
+    let outside = refused(allocated_soon(
+        &state,
+        range(SIX, staging()),
+        Some(PortOrRange::Ports(span(100, 200))),
+        3,
+    ));
+    assert_eq!(outside.detail_type, "virtax.cluster.NoFreePort");
+    assert_eq!(
+        outside.decode::<proto::NoFreePort>().unwrap(),
+        proto::NoFreePort { address: None }
+    );
+}
+
+#[test]
+fn a_port_hosts_keep_on_every_address_of_a_range_is_answered_on_a_range_of_any_size() {
+    let state = shared_six();
+    for (port, seed) in [(80, 1), (443, 2)] {
+        let kept = refused(allocated_soon(
+            &state,
+            range(SIX, Vec::new()),
+            Some(PortOrRange::Port(port)),
+            seed,
+        ));
+        assert_eq!(
+            kept.decode::<proto::PortNotGiven>().unwrap(),
+            proto::PortNotGiven {
+                range: String::from("public"),
+                port,
+            }
+        );
+    }
+    let kept = refused(allocated_soon(
+        &state,
+        range(SIX, Vec::new()),
+        Some(PortOrRange::Ports(span(80, 80))),
+        4,
+    ));
+    assert_eq!(kept.detail_type, "virtax.cluster.NoFreePort");
+    let given: proto::PublicPort = done(allocated_soon(
+        &state,
+        range(SIX, Vec::new()),
+        Some(PortOrRange::Port(8080)),
+        5,
+    ));
+    assert_eq!(given.port, 8080);
+}
+
+/// Addresses in a range for ports that a range for hosts has too, some of
+/// them taken, each port asked of many draws: the walk that passes over
+/// what hosts keep answers what the walk of every address answered.
+#[test]
+fn a_walk_over_what_hosts_keep_answers_as_the_walk_of_every_address() {
+    walked_as_every_address(
+        "198.51.100.1",
+        ["198.51.100.0/26", "198.51.100.96/28"],
+        ["198.51.100.0/25", "198.51.100.200/30"],
+    );
+    walked_as_every_address(
+        "2001:db8:1::1",
+        ["2001:db8:1::/122", "2001:db8:1::60/124"],
+        ["2001:db8:1::/121", "2001:db8:1::c8/126"],
+    );
+}
+
+fn walked_as_every_address(address: &str, hosts: [&str; 2], ports: [&str; 2]) {
+    let mut state = State::default();
+    let held = run(
+        &mut state,
+        Change::HoldAddresses(proto::HoldAddresses {
+            node: String::from("ctl-0"),
+            held: vec![proto::RangeHeld {
+                range: String::from("web"),
+                address: String::from(address),
+                r#use: proto::RangeUse::Hosts as i32,
+                blocks: hosts.map(String::from).to_vec(),
+                only: Vec::new(),
+            }],
+            dns: None,
+        }),
+    );
+    assert!(matches!(held, Outcome::Done(_)), "{held:?}");
+    let wide = proto::RangeConfig {
+        name: String::from("public"),
+        r#use: proto::RangeUse::Ports as i32,
+        blocks: ports.map(String::from).to_vec(),
+        only: vec![span(80, 80), span(443, 443)],
+    };
+    for seed in 0..80 {
+        let port = match seed % 5 {
+            0 => model::port_or_range::PortOrRange::Port(80),
+            1 => model::port_or_range::PortOrRange::Port(443),
+            2 => model::port_or_range::PortOrRange::Ports(span(80, 80)),
+            3 => model::port_or_range::PortOrRange::Ports(span(443, 443)),
+            _ => model::port_or_range::PortOrRange::Ports(span(80, 443)),
+        };
+        let ask = proto::Allocation {
+            range: Some(wide.clone()),
+            protocol: proto::Protocol::Tcp as i32,
+            address: None,
+            port: Some(model::PortOrRange {
+                port_or_range: Some(port),
+            }),
+            seed,
+        };
+        assert_eq!(
+            super::public::allocated_now(&state, &ask),
+            super::public::allocated_one_by_one(&state, &ask),
+            "{address}, seed {seed}"
+        );
+        let given = allocate(
+            &mut state,
+            &format!("p-{seed}"),
+            wide.clone(),
+            proto::Protocol::Tcp,
+            ask.port.and_then(|port| port.port_or_range),
+            seed,
+        );
+        assert!(matches!(given, Outcome::Done(_)), "seed {seed}: {given:?}");
+    }
+}

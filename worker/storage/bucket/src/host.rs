@@ -31,6 +31,8 @@ const AGAIN: Duration = Duration::from_secs(10);
 pub struct HostCredentials {
     metadata: SocketAddr,
     held: RwLock<Option<Credentials>>,
+    /// Woken when a store refused the held credentials as ended.
+    ended: Arc<tokio::sync::Notify>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -61,7 +63,14 @@ impl HostCredentials {
         Arc::new(Self {
             metadata,
             held: RwLock::new(None),
+            ended: Arc::new(tokio::sync::Notify::new()),
         })
+    }
+
+    /// A store refused the held credentials as ended: they are asked for
+    /// again now, not at their end by this host's clock.
+    pub(crate) fn ended(&self) {
+        self.ended.notify_one();
     }
 
     pub(crate) fn get(&self) -> Result<Credentials, String> {
@@ -120,18 +129,33 @@ impl HostCredentials {
     }
 }
 
-/// Keeps `host`'s credentials fresh until no client holds them.
+/// Keeps `host`'s credentials fresh until no client holds them: asked for
+/// before their end, and again when a store refuses them as ended; either
+/// way at most once each [`AGAIN`].
 pub(crate) async fn refreshing(host: Weak<HostCredentials>, mut expires: Timestamp) {
+    let Some(ended) = host.upgrade().map(|host| Arc::clone(&host.ended)) else {
+        return;
+    };
+    let mut asked = tokio::time::Instant::now();
     loop {
         let left = Timestamp::now().duration_until(expires);
         let left = match left.is_negative() {
             true => Duration::ZERO,
             false => left.unsigned_abs(),
         };
-        tokio::time::sleep(left.saturating_sub(EARLY).max(Duration::from_secs(1))).await;
+        // Never sooner than AGAIN after the last ask, by either way: a
+        // refresh that gives an end already past by this host's clock is
+        // not asked again at once.
+        let soonest = asked + AGAIN;
+        let timer = tokio::time::Instant::now() + left.saturating_sub(EARLY);
+        tokio::select! {
+            () = tokio::time::sleep_until(timer.max(soonest)) => {}
+            () = ended.notified() => tokio::time::sleep_until(soonest).await,
+        }
         let Some(host) = host.upgrade() else {
             return;
         };
+        asked = tokio::time::Instant::now();
         match host.refresh().await {
             Ok(until) => expires = until,
             Err(error) => {

@@ -821,11 +821,6 @@ impl Fake {
         }
         let place = self.place(&path)?;
         let failed = |error| failure(&path, error);
-        if let Some(mode) = settings.mode {
-            tokio::fs::set_permissions(&place, std::fs::Permissions::from_mode(mode & 0o7777))
-                .await
-                .map_err(failed)?;
-        }
         if let Some(size) = settings.size {
             let metadata = tokio::fs::metadata(&place).await.map_err(failed)?;
             if metadata.is_dir() {
@@ -839,6 +834,11 @@ impl Fake {
                 .open(&place)
                 .map_err(failed)?;
             file.set_len(size).map_err(failed)?;
+        }
+        if let Some(mode) = settings.mode {
+            tokio::fs::set_permissions(&place, std::fs::Permissions::from_mode(mode & 0o7777))
+                .await
+                .map_err(failed)?;
         }
         if settings.uid.is_some() || settings.gid.is_some() {
             std::os::unix::fs::chown(&place, settings.uid, settings.gid).map_err(failed)?;

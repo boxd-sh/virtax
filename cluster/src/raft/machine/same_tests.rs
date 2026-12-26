@@ -448,6 +448,7 @@ fn sent_along(rules: u32) {
     let raise = proto::Change {
         change: Some(proto::change::Change::RaiseRules(proto::RaiseRules {
             to: rules,
+            judged: Vec::new(),
         })),
     };
     let _ = apply::apply_to(&mut state, raise);
@@ -591,7 +592,10 @@ fn raised_to_the_tenth(seed: u64) -> (Vec<proto::Change>, usize) {
     }
     let raised = changes.len();
     changes.push(proto::Change {
-        change: Some(C::RaiseRules(proto::RaiseRules { to: 10 })),
+        change: Some(C::RaiseRules(proto::RaiseRules {
+            to: 10,
+            judged: Vec::new(),
+        })),
     });
     changes.extend(generator::generated(seed + 100, STEPS / 3, 10));
     (changes, raised)

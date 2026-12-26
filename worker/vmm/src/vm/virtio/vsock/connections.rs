@@ -1,6 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
 
 use tokio::io::ReadBuf;
 
@@ -12,6 +13,12 @@ const _: () = assert!(ROOM == BUFFER as usize);
 pub const MOST_PAYLOAD: usize = 64 * 1024;
 const OUTGOING: usize = 256 * 1024;
 const FIRST_PORT: u32 = 1024;
+/// How long a connection the host has let go of waits for the machine to
+/// take what is left to send and to end it, before it is reset.
+const LINGER: Duration = Duration::from_secs(30);
+/// The most connections the host has let go of that wait so at once: one
+/// more resets the one let go of first.
+const LINGERING_AT_MOST: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Key {
@@ -69,6 +76,8 @@ struct Connection {
     writing: Writing,
     reader: Option<Waker>,
     writer: Option<Waker>,
+    /// When the host let go of it, while it waits for the machine.
+    dropped_at: Option<Instant>,
 }
 
 impl Connection {
@@ -89,6 +98,7 @@ impl Connection {
             writing: Writing::Open,
             reader: None,
             writer: None,
+            dropped_at: None,
         }
     }
 
@@ -340,7 +350,32 @@ impl Connections {
         }
     }
 
+    /// Resets the connections the host let go of that waited [`LINGER`] for
+    /// the machine: how long until the next of those left lapses, if any.
+    pub fn reset_lapsed(&mut self) -> Option<Duration> {
+        let now = Instant::now();
+        let lapsed: Vec<Key> = self
+            .open
+            .iter()
+            .filter(|(_, connection)| {
+                connection
+                    .dropped_at
+                    .is_some_and(|dropped| now.saturating_duration_since(dropped) >= LINGER)
+            })
+            .map(|(key, _)| *key)
+            .collect();
+        for key in lapsed {
+            self.reset_dropped(key);
+        }
+        self.open
+            .values()
+            .filter_map(|connection| connection.dropped_at)
+            .min()
+            .map(|dropped| LINGER.saturating_sub(now.saturating_duration_since(dropped)))
+    }
+
     fn settle(&mut self) {
+        self.reset_lapsed();
         let mut owed = Vec::new();
         for (key, connection) in &mut self.open {
             if connection.state != State::Established {
@@ -567,20 +602,60 @@ impl Connections {
                 self.open.remove(&key);
                 self.owe(key, Op::Rst, 0);
             }
-            State::Established => match connection.writing {
-                Writing::Open => connection.writing = Writing::Closing,
-                Writing::Closing => {}
-                Writing::Closed => self.owe(key, Op::Shutdown, SHUTDOWN_SEND | SHUTDOWN_RECEIVE),
-            },
+            State::Established => {
+                connection.dropped_at = Some(Instant::now());
+                match connection.writing {
+                    Writing::Open => connection.writing = Writing::Closing,
+                    Writing::Closing => {}
+                    Writing::Closed => {
+                        self.owe(key, Op::Shutdown, SHUTDOWN_SEND | SHUTDOWN_RECEIVE);
+                    }
+                }
+                self.linger_at_most();
+            }
             State::Refused | State::Reset | State::Ended => {
                 self.open.remove(&key);
             }
         }
     }
 
+    /// Resets the connections the host let go of first while more than
+    /// [`LINGERING_AT_MOST`] wait for the machine.
+    fn linger_at_most(&mut self) {
+        loop {
+            let mut lingering: Vec<(Instant, Key)> = self
+                .open
+                .iter()
+                .filter_map(|(key, connection)| Some((connection.dropped_at?, *key)))
+                .collect();
+            if lingering.len() <= LINGERING_AT_MOST {
+                return;
+            }
+            lingering.sort_by_key(|(dropped, _)| *dropped);
+            self.reset_dropped(lingering[0].1);
+        }
+    }
+
+    /// Ends a connection the host let go of that the machine did not end:
+    /// what was left to send is dropped with it, and the machine is told it
+    /// is reset.
+    fn reset_dropped(&mut self, key: Key) {
+        if self.open.remove(&key).is_some() {
+            self.owe(key, Op::Rst, 0);
+        }
+    }
+
     #[cfg(test)]
     fn count(&self) -> usize {
         self.open.len()
+    }
+
+    /// Has every connection the host let go of let go of `by` earlier.
+    #[cfg(test)]
+    fn let_go_earlier(&mut self, by: Duration) {
+        for connection in self.open.values_mut() {
+            connection.dropped_at = connection.dropped_at.map(|dropped| dropped - by);
+        }
     }
 }
 
@@ -629,6 +704,107 @@ mod tests {
         connections.receive(&guest(key, Op::Response, 0, 0), &[]);
         assert!(connections.poll_connected(key, &context()).is_ready());
         key
+    }
+
+    /// A connection the machine said it takes nothing on, with bytes the
+    /// host wrote waiting for it.
+    fn waiting_on_the_machine(connections: &mut Connections) -> Key {
+        connections.ready();
+        let key = connections.connect(PORT).expect("the driver is ready");
+        let _ = sent(connections);
+        let mut said = guest(key, Op::Response, 0, 0);
+        said.buf_alloc = 0;
+        connections.receive(&said, &[]);
+        assert!(connections.poll_connected(key, &context()).is_ready());
+        let Poll::Ready(Ok(_)) = connections.poll_write(key, &context(), &[7u8; 4096]) else {
+            panic!("the host's bytes are taken to be sent");
+        };
+        key
+    }
+
+    #[test]
+    fn a_connection_let_go_of_waits_for_the_machine_a_while_and_is_then_reset() {
+        let mut connections = Connections::default();
+        let key = waiting_on_the_machine(&mut connections);
+        let _ = sent(&mut connections);
+        connections.release(key);
+        assert!(
+            !sent(&mut connections)
+                .iter()
+                .any(|(op, _, _)| *op == Op::Rst),
+            "not reset at once: the machine may still take what is left"
+        );
+        assert_eq!(connections.count(), 1);
+        connections.let_go_earlier(LINGER);
+        assert_eq!(
+            sent(&mut connections)
+                .iter()
+                .filter(|(op, _, _)| *op == Op::Rst)
+                .count(),
+            1,
+            "reset once its while has passed"
+        );
+        assert_eq!(connections.count(), 0, "and nothing of it is kept");
+    }
+
+    #[test]
+    fn the_device_is_told_when_the_next_connection_let_go_of_lapses_and_it_is_reset_then() {
+        let mut connections = Connections::default();
+        assert_eq!(connections.reset_lapsed(), None, "nothing lingers");
+        let key = waiting_on_the_machine(&mut connections);
+        let _ = sent(&mut connections);
+        assert_eq!(connections.reset_lapsed(), None, "nothing let go of");
+        connections.release(key);
+        let left = connections.reset_lapsed().expect("it lingers");
+        assert!(
+            left <= LINGER && left > LINGER - Duration::from_secs(1),
+            "{left:?}"
+        );
+        connections.let_go_earlier(Duration::from_secs(20));
+        let left = connections.reset_lapsed().expect("it lingers");
+        assert!(left <= Duration::from_secs(10), "{left:?}");
+        connections.let_go_earlier(Duration::from_secs(10));
+        assert_eq!(connections.reset_lapsed(), None, "reset as it lapses");
+        assert_eq!(connections.count(), 0, "with nothing asked of the machine");
+    }
+
+    #[test]
+    fn at_most_so_many_connections_let_go_of_wait_and_the_first_is_reset_first() {
+        let mut connections = Connections::default();
+        let mut keys = Vec::new();
+        for _ in 0..=LINGERING_AT_MOST {
+            let key = waiting_on_the_machine(&mut connections);
+            let _ = sent(&mut connections);
+            connections.release(key);
+            keys.push(key);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(connections.count(), LINGERING_AT_MOST);
+        let reset: Vec<(u32, u32)> = std::iter::from_fn(|| connections.next(4096))
+            .filter(|(header, _)| header.op == Op::Rst as u16)
+            .map(|(header, _)| (header.src_port, header.dst_port))
+            .collect();
+        assert_eq!(
+            reset,
+            vec![(keys[0].host, keys[0].guest)],
+            "the one let go of first, and no other"
+        );
+    }
+
+    #[test]
+    fn a_connection_the_machine_ends_in_time_is_not_reset() {
+        let mut connections = Connections::default();
+        let key = established(&mut connections);
+        connections.release(key);
+        let _ = sent(&mut connections);
+        connections.receive(
+            &guest(key, Op::Shutdown, SHUTDOWN_SEND | SHUTDOWN_RECEIVE, 0),
+            &[],
+        );
+        let _ = sent(&mut connections);
+        assert_eq!(connections.count(), 0, "ended by the machine");
+        connections.let_go_earlier(LINGER);
+        assert!(sent(&mut connections).is_empty());
     }
 
     #[test]

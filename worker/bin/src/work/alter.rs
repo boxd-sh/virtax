@@ -11,7 +11,7 @@ use super::{Hand, STILL_AFTER, durable, lock, phase, refused};
 use crate::cluster::Cluster;
 use crate::link::Order;
 use crate::names::*;
-use crate::state::{Disk, Machine, Net, Phase, Point, State};
+use crate::state::{Change, Disk, Machine, Net, Phase, Point, State};
 use crate::vmm::Processes;
 use crate::waiting::{self, Source};
 
@@ -27,6 +27,9 @@ pub struct Has {
 pub struct Altered {
     sizes: BTreeMap<VolumeName, u64>,
     asked: Option<(u32, u64)>,
+    /// The memory the machine reached for the memory asked, as this worker
+    /// told the cluster, so that it is told once for each.
+    reached: Option<(u64, u64)>,
     /// The conversation with the storage server the sizes were given on: a
     /// storage server started again since may not have taken them.
     conversation: u64,
@@ -298,7 +301,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         if running.altered.asked == Some(size)
             || (running.altered.asked.is_none() && (running.has.cpus, running.has.memory) == size)
         {
-            return Ok(kept(running.has.memory, size.1));
+            let kept = kept(running.has.memory, size.1);
+            self.tell_reached(id, wanted);
+            return Ok(kept);
         }
         let request = vmm::ResizeRequest {
             cpus: (running.has.cpus != size.0).then_some(size.0),
@@ -320,7 +325,45 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         running.phase = phase(busy.phase)?;
         running.has = busy.holding.as_ref().map(Has::from).unwrap_or_default();
         running.altered.asked = Some(size);
-        Ok(kept(running.has.memory, size.1))
+        let kept = kept(running.has.memory, size.1);
+        self.tell_reached(id, wanted);
+        Ok(kept)
+    }
+
+    /// From the eleventh rules, tells the cluster the memory the machine has
+    /// when it is not what it was resized to, as when its guest could not
+    /// give up all that was asked: the vmm answers a resize once it has
+    /// waited for the guest, with what the machine then has. Told once for
+    /// each, and only while the record still has what was asked and the
+    /// machine does not move; below the eleventh rules the record keeps what
+    /// was asked, as before.
+    fn tell_reached(&mut self, id: &MachineId, wanted: &Machine) {
+        if !virtax_cluster::rules::eleventh_number(self.parts.cluster.rules()) {
+            return;
+        }
+        let Some(running) = self.running.as_mut() else {
+            return;
+        };
+        let Some((_, asked)) = running.altered.asked else {
+            return;
+        };
+        let memory = running.has.memory;
+        if running.phase != Phase::Running
+            || wanted.moving.is_some()
+            || wanted.shape.memory != asked
+            || memory == asked
+            || memory == 0
+            || running.altered.reached == Some((asked, memory))
+        {
+            return;
+        }
+        running.altered.reached = Some((asked, memory));
+        tracing::info!(%id, asked, memory, "the machine's guest did not give up all the memory asked: the cluster is told what it has");
+        self.parts.cluster.register(Change::Reached {
+            machine: id.clone(),
+            asked,
+            memory,
+        });
     }
 
     fn telling_for(&self) -> Duration {

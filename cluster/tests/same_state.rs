@@ -82,6 +82,7 @@ const WHOLE: [(u64, Ruled); 0] = [];
 /// The choices of those kinds, which no change that went through takes.
 const NEVER_TAKEN_AT_FIVE: &[&str] = &[
     "virtax.cluster.Reported.reported=holds_nothing",
+    "virtax.cluster.Reported.reported=reached",
     "virtax.cluster.Change.change=bring_back",
     "virtax.cluster.Change.change=raise_rules",
     "virtax.cluster.Change.change=identify",
@@ -92,6 +93,9 @@ const NEVER_TAKEN_AT_FIVE: &[&str] = &[
     "virtax.cluster.Change.change=pinned_said",
     "virtax.cluster.Pin.thing=disk",
     "virtax.cluster.Pin.thing=point",
+    "virtax.cluster.CertificateJudged.verdict=chain",
+    "virtax.cluster.CertificateJudged.verdict=why",
+    "virtax.cluster.Change.change=judge_certificates",
 ];
 
 /// Kinds of change a log at rules 5 makes but no run applies, with why.
@@ -498,6 +502,15 @@ fn every_kind_of_change_the_protocol_has_is_made_over_the_fixtures_seeds() {
             }
         }
     }
+    // A kind made only from newer rules is made by a log made for the newest
+    // this build applies: never made is judged over both, listed as never
+    // made over the fixtures' rules alone, as NOT_MADE says of each.
+    let mut made_newest: std::collections::BTreeSet<String> = Default::default();
+    for seed in SEEDS {
+        for change in generator::generated(seed, steps(seed), virtax_cluster::APPLIES.to) {
+            made_newest.insert(kind(&change));
+        }
+    }
     let unknown: Vec<&String> = made.keys().filter(|kind| !kinds.contains(kind)).collect();
     assert!(
         unknown.is_empty(),
@@ -507,6 +520,7 @@ fn every_kind_of_change_the_protocol_has_is_made_over_the_fixtures_seeds() {
         .iter()
         .filter(|kind| {
             !made.contains_key(*kind)
+                && !made_newest.contains(*kind)
                 && !generator::NOT_MADE.iter().any(|(listed, _)| listed == kind)
         })
         .collect();

@@ -80,6 +80,21 @@ void virtax_hold_copied(void)
 	virtax_hold(&hold_copied);
 }
 
+/*
+ * For the module's tests: set to 1, the next look for a page of a layer
+ * under a region (not a region's own) that did not find it in memory waits
+ * there, before it goes on with what it
+ * found, until it is set to 0 again; it reads 2 while held.
+ */
+static uint hold_looked;
+module_param(hold_looked, uint, 0600);
+MODULE_PARM_DESC(hold_looked, "for tests: 1 holds the next look for a page of a layer under a region that did not find it in memory, before it goes on, reading 2 while held, until set to 0");
+
+void virtax_hold_looked(void)
+{
+	virtax_hold(&hold_looked);
+}
+
 #endif
 
 static long virtax_control_unlocked_ioctl(struct file *file, unsigned int command, unsigned long argument)
