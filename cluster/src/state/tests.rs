@@ -1718,6 +1718,8 @@ mod maps;
 mod members;
 mod paired;
 mod points;
+#[cfg(test)]
+mod shared_rows;
 mod streamed;
 mod taken;
 mod volumes;
