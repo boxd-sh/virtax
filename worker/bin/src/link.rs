@@ -781,6 +781,21 @@ impl Order {
             _ => self == other,
         }
     }
+
+    /// What is left of this order, as it was sent, in `waiting`, an order
+    /// that still waits for its answer: the same order, or a bring of the
+    /// layers of it that are not here yet (one answered in part as each
+    /// layer comes). None when `waiting` is nothing of it.
+    fn left_in(&self, waiting: &Order) -> Option<Order> {
+        match (self, waiting) {
+            (Order::Bring(sent), Order::Bring(left))
+                if !left.is_empty() && left.iter().all(|layer| sent.contains(layer)) =>
+            {
+                Some(waiting.clone())
+            }
+            _ => waiting.same(self).then(|| self.clone()),
+        }
+    }
 }
 
 impl Hearing {
@@ -1193,7 +1208,8 @@ impl Hearing {
         self.answered(|waiting| cut.iter().any(|order| waiting.same(order)));
     }
 
-    /// The orders of `sent` that are not answered yet.
+    /// What is left of the orders of `sent` that are not answered yet, each
+    /// once: of a bring answered in part, the layers not here yet.
     fn still_unanswered(
         &self,
         sent: &[(Order, Option<virtax_program::TraceContext>)],
@@ -1202,10 +1218,16 @@ impl Hearing {
             .unanswered
             .lock()
             .expect("the unanswered orders are not poisoned");
-        sent.iter()
-            .filter(|(order, _)| unanswered.iter().any(|waiting| waiting.same(order)))
-            .cloned()
-            .collect()
+        let mut left: Vec<(Order, Option<virtax_program::TraceContext>)> = Vec::new();
+        for (order, trace) in sent {
+            let Some(rest) = unanswered.iter().find_map(|waiting| order.left_in(waiting)) else {
+                continue;
+            };
+            if !left.iter().any(|(known, _)| *known == rest) {
+                left.push((rest, trace.clone()));
+            }
+        }
+        left
     }
 
     pub fn take_local(&self) -> Option<Vec<LocalLayer>> {
@@ -2689,6 +2711,8 @@ pub async fn answer<C: Cluster>(cluster: &C, asked: wire::Asked) -> wire::Answer
 
 #[cfg(test)]
 mod answer_tests;
+#[cfg(test)]
+mod bring_again_tests;
 #[cfg(test)]
 mod dropped_tests;
 #[cfg(test)]
