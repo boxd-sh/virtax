@@ -164,24 +164,30 @@ async fn woken_and_asleep_again(
     (wakes, cluster, tell, learned)
 }
 
-/// A machine that ran after it was woken, and sleeps again, is woken again
-/// for the next connection, however soon: whether the connection it was
-/// woken for went on to it or left before it ran.
+/// The next connection for a machine that ran after it was woken and sleeps
+/// again: the cluster is asked again, and it goes on to the machine once it
+/// runs.
+async fn woken_again_for_the_next(stays: bool) {
+    let (wakes, cluster, tell, learned) = woken_and_asleep_again(stays).await;
+    let next = {
+        let (wakes, learned) = (wakes.clone(), learned.clone());
+        tokio::spawn(async move { wakes.reach(&learned, &host(true)).await })
+    };
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(cluster.asked.lock().unwrap().len(), 2, "asked again");
+    tell.send_replace(view(Phase::Running));
+    assert_eq!(next.await.unwrap().unwrap(), SocketAddr::new(AT, 80));
+}
+
+/// A machine that ran for the connection it was woken for, and sleeps again,
+/// is woken again for the next connection, however soon.
 #[tokio::test(start_paused = true)]
 async fn a_machine_that_ran_and_sleeps_again_is_woken_for_the_next_connection() {
-    for stays in [true, false] {
-        let (wakes, cluster, tell, learned) = woken_and_asleep_again(stays).await;
-        let next = {
-            let (wakes, learned) = (wakes.clone(), learned.clone());
-            tokio::spawn(async move { wakes.reach(&learned, &host(true)).await })
-        };
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        assert_eq!(
-            cluster.asked.lock().unwrap().len(),
-            2,
-            "asked again, the connection before having stayed: {stays}"
-        );
-        tell.send_replace(view(Phase::Running));
-        assert_eq!(next.await.unwrap().unwrap(), SocketAddr::new(AT, 80));
-    }
+    woken_again_for_the_next(true).await;
+}
+
+/// So is one whose connection left before it ran.
+#[tokio::test(start_paused = true)]
+async fn a_machine_woken_for_a_connection_that_left_is_woken_again_once_it_slept() {
+    woken_again_for_the_next(false).await;
 }
