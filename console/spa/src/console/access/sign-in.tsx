@@ -11,6 +11,12 @@ type Face = { face: "start" } | { face: "leaving" } | { face: "back" } | { face:
 
 const goingKey = "virtax.going";
 
+const noProvider = "the configuration names no provider to sign in with";
+
+function isNoProvider(answer: Failure): boolean {
+  return answer.reason === noProvider;
+}
+
 export function coming(): boolean {
   const query = new URLSearchParams(location.search);
   return query.has("state") && (query.has("code") || query.has("error"));
@@ -25,7 +31,7 @@ export function SignIn() {
     document.title = "Sign in · virtax";
     void api.access.provider({}).then((answer) => {
       setProvider(answer as { issuer: string } | Failure);
-      if (failed(answer) && answer.reason === "the configuration names no provider to sign in with") setFace((now) => (now.face === "start" ? { face: "no-provider" } : now));
+      if (failed(answer) && isNoProvider(answer)) setFace((now) => (now.face === "start" ? { face: "no-provider" } : now));
     });
   }, []);
 
@@ -51,7 +57,7 @@ export function SignIn() {
     setFace({ face: "leaving" });
     const answer = await asked.signIn();
     if (failed(answer)) {
-      setFace({ face: "no-provider" });
+      setFace(isNoProvider(answer) ? { face: "no-provider" } : { face: "failed", failure: answer });
       return;
     }
     localStorage.setItem(goingKey, address(parse(location.pathname, location.search)));
