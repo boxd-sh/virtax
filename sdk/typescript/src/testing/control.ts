@@ -692,7 +692,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     }
     if (device["block"]) {
       const d = disk(device["block"]["disk"]);
-      if (d["frozen"]) throw new Failed("conflict", "a frozen disk can be copied, and no machine can have it as a block", { disk: d["id"] });
+      if (d["frozen"]) throw new Failed("conflict", "a frozen disk can be copied, and no machine can have it as a block: copy it and give the copy", { disk: d["id"] });
       const user = usedBy(d["id"]);
       if (user) throw new Failed("conflict", "a machine has the disk as a block", { disk: d["id"], machine: user["id"] });
       m["shape"]["devices"].push({ block: { name: device["block"]["name"], disk: d["id"], ...(device["block"]["mount_at"] ? { mount_at: device["block"]["mount_at"] } : {}) } });
@@ -1598,15 +1598,24 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
           call.on("cancelled", () => resolve());
         });
       }),
+    // An echo: what is sent comes back. To a caller with halves it ends its own sending where the caller ends
+    // its, and the tunnel is over then.
     "Inside.Tunnel": (call) =>
       new Promise<void>((resolve, reject) => {
         call.sendMetadata(new grpc.Metadata());
+        let halves = false;
         call.on("data", (request: W) => {
           if (request["start"]) {
+            halves = request["start"]["halves"] === true;
             try {
               oci(machine(request["start"]["machine"]));
             } catch (error) {
               reject(error);
+            }
+          } else if (request["chunk"]?.["ended"] === true) {
+            if (halves) {
+              call.write({ ended: true });
+              call.end();
             }
           } else if (request["chunk"]) call.write({ bytes: request["chunk"]["bytes"] });
         });

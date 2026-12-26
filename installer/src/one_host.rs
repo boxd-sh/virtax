@@ -307,6 +307,11 @@ impl Prefix {
         self.first <= other.last() && other.first <= self.last()
     }
 
+    /// Whether every address of this block is in `other`.
+    pub(crate) fn within(self, other: Self) -> bool {
+        self.length >= other.length && other.contains(Ipv4Addr::from(self.first))
+    }
+
     pub(crate) fn contains(self, address: Ipv4Addr) -> bool {
         self.meets(Self::new(address, 32))
     }

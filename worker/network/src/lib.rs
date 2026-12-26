@@ -28,7 +28,8 @@ pub use naming::{
     all_ready as names_devices_ready, device as names_device, ready as names_device_ready,
 };
 pub use network::{
-    Carried, Counted, DEVICE, FABRIC_TUNNEL, FoundTap, Marks, Network, TUNNEL, connections_of,
+    Carried, Counted, DEVICE, FABRIC_TUNNEL, FoundTap, HardwareLooked, HardwareWanted, Marks,
+    Network, TUNNEL, connections_of, keep_the_hardware,
 };
 pub use programs::programs;
 pub use single_node::{

@@ -609,3 +609,76 @@ size = "32GiB"
     .expect("the file");
     crate::up::one_target_address(&apart).expect("two targets are the run's to judge");
 }
+
+/// Issue 2200: the one-server page's file (every node at the host's one address) is a single node from its first run:
+/// it is not refused for its nodes' one address, whether every host's look came back saying one host, or one did
+/// not come back at all (a worker whose look refused its host, said on its own); no refusal sends it to give a node
+/// an address of its own.
+#[test]
+fn the_one_server_file_is_a_single_node_from_its_first_run() {
+    let spec = ClusterSpec::parse(SINGLE_NODE).expect("the example");
+    let listening = crate::up::listens(&spec).expect("listens");
+    let one = |names: &[&str]| -> std::collections::BTreeMap<String, String> {
+        names
+            .iter()
+            .map(|name| ((*name).to_owned(), "machine 5555 boot-e".to_owned()))
+            .collect()
+    };
+    for looked in [
+        one(&["ctl-0", "worker-0", "ingress-0"]),
+        one(&["ctl-0", "ingress-0"]),
+        one(&[]),
+    ] {
+        let judged = crate::up::judged_hosts(&spec, &looked);
+        assert_eq!(
+            crate::up::listens_by_host(&judged, &listening),
+            Vec::<String>::new(),
+            "looked: {looked:?}"
+        );
+        assert_eq!(
+            crate::up::reached_by_host(&judged, &crate::up::addresses(&spec), &listening),
+            Vec::<String>::new(),
+            "looked: {looked:?}"
+        );
+    }
+    // Nodes reached at targets of their own are judged by what their hosts said, as before.
+    let apart = SINGLE_NODE.replace(
+        "name = \"worker-0\"\n",
+        "name = \"worker-0\"\nssh = \"ubuntu@192.0.2.11\"\nat = \"192.0.2.11\"\n",
+    );
+    assert_ne!(apart, SINGLE_NODE, "the worker is given a host of its own");
+    let spec = ClusterSpec::parse(&apart).expect("a cluster of two hosts");
+    let looked = one(&["ctl-0", "ingress-0"]);
+    assert_eq!(crate::up::judged_hosts(&spec, &looked), looked);
+    assert_eq!(
+        crate::up::listens_by_host(&looked, &crate::up::listens(&spec).expect("listens")).len(),
+        1,
+        "two nodes of one host at one address are still refused in a cluster"
+    );
+}
+
+/// An address an ingress node holds outside every block of the cluster's ranges is refused, in words, before any host
+/// is changed, for a single node and a cluster alike: the ingress node would refuse it at its start and restart for
+/// ever.
+#[test]
+fn an_ingress_address_outside_the_ranges_is_refused_before_any_host_is_changed() {
+    let spec = ClusterSpec::parse(SINGLE_NODE).expect("the example");
+    assert!(
+        crate::up::ingress_outside_ranges(&spec).is_empty(),
+        "the example's address is a range's"
+    );
+    let outside = SINGLE_NODE.replace(
+        "addresses = [\"192.0.2.10\"]",
+        "addresses = [\"192.0.2.250\"]",
+    );
+    assert_ne!(outside, SINGLE_NODE);
+    let words = "ingress 'ingress-0' holds 192.0.2.250, which is in none of the cluster's ranges (the blocks of [[cluster.ranges]]), and an ingress node starts only with addresses of them: give it an address of a range, or a range that holds this one";
+    let single = ClusterSpec::parse(&outside).expect("a single node's file");
+    assert_eq!(crate::up::ingress_outside_ranges(&single), [words]);
+    let cluster = outside.replace(
+        "name = \"worker-0\"\n",
+        "name = \"worker-0\"\nssh = \"ubuntu@192.0.2.11\"\nat = \"192.0.2.11\"\n",
+    );
+    let cluster = ClusterSpec::parse(&cluster).expect("a cluster's file");
+    assert_eq!(crate::up::ingress_outside_ranges(&cluster), [words]);
+}

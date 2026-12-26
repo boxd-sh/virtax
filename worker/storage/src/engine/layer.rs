@@ -65,6 +65,9 @@ pub struct Layer {
     pub store: Arc<LayerStore>,
     map: RwLock<ExtentMap>,
     log: Mutex<Log>,
+    /// The log's tail with no place, as the last append or look left it: for
+    /// a look that finds the log held (see `Layer::unplaced_tail_seen`).
+    tail_seen: std::sync::atomic::AtomicU64,
     changed: Condvar,
     map_places: Mutex<BTreeMap<u32, PoolPlace>>,
     checkpoints: Mutex<Checkpoints>,
@@ -738,6 +741,7 @@ impl Layer {
             store,
             map: RwLock::new(map),
             log: Mutex::new(log),
+            tail_seen: std::sync::atomic::AtomicU64::new(0),
             changed: Condvar::new(),
             map_places: Mutex::new(BTreeMap::new()),
             checkpoints: Mutex::new(Checkpoints::default()),
@@ -1272,6 +1276,16 @@ impl Layer {
     /// How many places the layer's next checkpoint lacks in its slot, which a
     /// loan of the tail must leave a return for: one while that slot holds
     /// none (its first is taken only while the pool has room), else none.
+    /// How many of the layer's two checkpoint slots hold no place for their
+    /// first segment yet: the room it takes before its log grows (see
+    /// `log_place`), kept for it by the look at the worker's room.
+    pub(super) fn checkpoint_places_lacking(&self) -> u64 {
+        let held = self.checkpoints();
+        (0..2)
+            .filter(|slot| !held.places[*slot].contains_key(&0))
+            .count() as u64
+    }
+
     pub(super) fn checkpoint_room_lacking(&self) -> u32 {
         let held = self.checkpoints();
         u32::from(!held.places[usize::from(held.next_slot)].contains_key(&0))
@@ -1933,6 +1947,8 @@ impl Layer {
         {
             self.append_batch(log, batch)?;
         }
+        self.tail_seen
+            .store(self.unplaced_in(log), std::sync::atomic::Ordering::Release);
         Ok(())
     }
 
@@ -2047,10 +2063,31 @@ impl Layer {
         self.room_wanted.load(std::sync::atomic::Ordering::Acquire) != 0
     }
 
-    /// Whether the layer takes the guest's writes here.
-    pub(super) fn is_live(&self) -> bool {
-        let log = self.log();
-        log.phase == Phase::Live && !log.released && !log.dropped
+    /// Whether the layer takes the guest's writes here, without waiting for
+    /// the log: one held is being written to, and so live.
+    pub(super) fn is_live_seen(&self) -> bool {
+        match self.log.try_lock() {
+            Ok(log) => log.phase == Phase::Live && !log.released && !log.dropped,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                let log = poisoned.into_inner();
+                log.phase == Phase::Live && !log.released && !log.dropped
+            }
+            Err(std::sync::TryLockError::WouldBlock) => true,
+        }
+    }
+
+    /// As [`Layer::unplaced_tail`], without waiting for the log: one held
+    /// answers as its last append left it.
+    pub(super) fn unplaced_tail_seen(&self) -> u64 {
+        match self.log.try_lock() {
+            Ok(log) => {
+                let tail = self.unplaced_in(&log);
+                self.tail_seen
+                    .store(tail, std::sync::atomic::Ordering::Release);
+                tail
+            }
+            Err(_) => self.tail_seen.load(std::sync::atomic::Ordering::Acquire),
+        }
     }
 
     /// How many segments the log has written into, past what is pushed, that
@@ -4403,6 +4440,29 @@ fn log_place(
             return Err(EngineError::Stopped);
         }
         match shared.segment(any.clone()) {
+            // What gives room back is held first: a checkpoint slot of a live
+            // layer that has no place yet takes the grant, and the log asks
+            // again. The two slots then hold their places before the log
+            // grows past its first segment, so no checkpoint, which is what
+            // frees the segments its map no longer reaches, ever waits for a
+            // place.
+            Ok(segment) if ordinal > 0 && layer.log().phase == Phase::Live => {
+                match slot_without_place(layer) {
+                    Some(slot) => {
+                        let place = taken(
+                            shared,
+                            &layer.name,
+                            segment,
+                            SegmentKind::Checkpoint,
+                            u32::from(slot),
+                        )?;
+                        layer.checkpoints().places[usize::from(slot)].insert(0, place);
+                        layer.trace(|| format!("checkpoint slot {slot} takes its place before segment {ordinal} of the log"));
+                        continue;
+                    }
+                    None => break segment,
+                }
+            }
             Ok(segment) => break segment,
             // A question not answered is not a short pool: asked again.
             Err(super::cluster::Asking::Unanswered(why)) => {
@@ -4491,6 +4551,13 @@ fn log_place(
     layer.store.set_place(ordinal, place.clone());
     layer.changed.notify_all();
     Ok(place)
+}
+
+/// The checkpoint slot of `layer` that holds no place for its first segment,
+/// if one does not.
+fn slot_without_place(layer: &Layer) -> Option<u8> {
+    let held = layer.checkpoints();
+    (0..2u8).find(|slot| !held.places[usize::from(*slot)].contains_key(&0))
 }
 
 /// Gives back the places of the checkpoint slot `layer` writes next, for a

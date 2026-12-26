@@ -184,7 +184,7 @@ fn egress_not_of_a_net(net: &str) -> Failure {
 
 fn not_from_point(flag: String) -> Failure {
     Failure::invalid(
-        "a machine made from a point takes its kind, its size and what it runs from the point",
+        "a machine made from a point takes its kind, its size and what it runs from the point: leave the flag out",
     )
     .detail("flag", flag)
 }

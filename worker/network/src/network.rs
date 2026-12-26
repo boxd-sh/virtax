@@ -341,12 +341,18 @@ impl Network {
         let held = hold_the_pins(&settings.pins)?;
         let mut netlink = Netlink::open()?;
         system::look_at_the_host();
-        let tunnel = device(&mut netlink, TUNNEL, Kind::Tunnel { port: GENEVE_PORT })?;
+        let tunnel = device(
+            &mut netlink,
+            TUNNEL,
+            Kind::Tunnel { port: GENEVE_PORT },
+            None,
+        )?;
         system::unchecked(TUNNEL);
-        let device = device(&mut netlink, DEVICE, Kind::Dummy)?;
-        netlink.set(
-            device,
-            Change::Hardware(maps::hardware(settings.gateway.octets())),
+        let device = device(
+            &mut netlink,
+            DEVICE,
+            Kind::Dummy,
+            Some(maps::hardware(settings.gateway.octets())),
         )?;
         netlink.add_address(device, settings.gateway)?;
 
@@ -692,7 +698,7 @@ impl Network {
             );
             self.netlink.remove(index)?;
         }
-        self.netlink.make(FABRIC_TUNNEL, kind)?;
+        self.netlink.make(FABRIC_TUNNEL, kind, None)?;
         let index = system::index(FABRIC_TUNNEL).ok_or(Error::FabricPort)?;
         quiet(&mut self.netlink, index);
         attach(
@@ -777,11 +783,56 @@ impl Network {
         Ok(None)
     }
 
+    /// The devices of the worker's that are to have the gateway's hardware
+    /// address: the worker's own device, every tap set up here and every
+    /// device for names. Taken under the network's lock, so that
+    /// [`keep_the_hardware`] asks the host with none held.
+    pub fn hardware_wanted(&self) -> HardwareWanted {
+        HardwareWanted {
+            gateway: maps::hardware(self.settings.gateway.octets()),
+            devices: iter::once((DEVICE.to_owned(), self.device))
+                .chain(
+                    self.tapped
+                        .iter()
+                        .map(|(name, tapped)| (name.as_str().to_owned(), tapped.index)),
+                )
+                .chain(
+                    self.names_made
+                        .iter()
+                        .map(|(vni, index)| (naming::device(*vni), *index)),
+                )
+                .collect(),
+        }
+    }
+
     /// Has the next pass apply everything, the connected networks' part
     /// too, whatever the routes: after drifted() found something.
     pub fn redo(&mut self) {
         self.connected_applied = None;
         self.again.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Has the device `name` of `index`, just set up, looked at again soon,
+    /// as [`HARDWARE_SOON`] has it: a tap takes no hardware address at its
+    /// making, so udev may write its own over the one given after, and
+    /// these looks put it right long before the worker's own look would.
+    /// Nothing waits for them.
+    fn look_soon(&self, name: &str, index: u32) {
+        let wanted = HardwareWanted {
+            gateway: maps::hardware(self.settings.gateway.octets()),
+            devices: vec![(name.to_owned(), index)],
+        };
+        let spawned = std::thread::Builder::new()
+            .name(String::from("hardware-soon"))
+            .spawn(move || {
+                for wait in HARDWARE_SOON {
+                    std::thread::sleep(wait);
+                    keep_the_hardware(&wanted);
+                }
+            });
+        if let Err(error) = spawned {
+            warn!(device = name, %error, "the device's hardware address is not looked at soon, only at the worker's next look");
+        }
     }
 
     fn share_taps(&self) {
@@ -913,6 +964,7 @@ impl Network {
         self.netlink.set(index, Change::Mtu(self.settings.mtu))?;
         quiet(&mut self.netlink, index);
         self.netlink.set(index, Change::Up)?;
+        self.look_soon(name.as_str(), index);
         let set = started.elapsed();
         let pin = self.settings.pins.join(TAPS).join(name.as_str());
         attach(
@@ -1110,6 +1162,7 @@ impl Network {
         match made {
             Ok(naming::Made::Ready(index)) => {
                 self.names_made.insert(vni, index);
+                self.look_soon(&naming::device(vni), index);
             }
             Ok(naming::Made::NotOurs) => {}
             Err(error) => {
@@ -2495,9 +2548,101 @@ fn quiet(netlink: &mut Netlink, index: u32) {
     }
 }
 
-fn device(netlink: &mut Netlink, name: &str, kind: Kind) -> Result<u32, Error> {
-    let made = netlink.make(name, kind)?;
+/// How long after a tap is set up its hardware address is looked at, each
+/// after the one before: once udev has seen it, and once more a few seconds
+/// later.
+pub(crate) const HARDWARE_SOON: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(4)];
+
+/// The devices that are to have the gateway's hardware address, as
+/// [`Network::hardware_wanted`] has them.
+#[derive(Debug, Clone)]
+pub struct HardwareWanted {
+    pub(crate) gateway: maps::Hardware,
+    pub(crate) devices: Vec<(String, u32)>,
+}
+
+/// What a look at the devices' hardware addresses came to: the devices put
+/// right, each with the address it had, and those that could not be looked
+/// at or put right, each with why.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct HardwareLooked {
+    pub put_right: Vec<(String, String)>,
+    pub failed: Vec<(String, String)>,
+}
+
+/// Gives each device of `wanted` that has another hardware address than the
+/// gateway's the gateway's again, and says so: under another address
+/// nothing a machine sends through it is answered. Asks the host on a
+/// socket of its own, with no lock of the network's held. A device that
+/// cannot be looked at or put right is said and passed over, and the others
+/// are looked at still; one gone since is passed over in silence.
+pub fn keep_the_hardware(wanted: &HardwareWanted) -> HardwareLooked {
+    let mut looked = HardwareLooked::default();
+    let mut netlink = match Netlink::open() {
+        Ok(netlink) => netlink,
+        Err(error) => {
+            warn!(%error, "the hardware addresses of the worker's devices cannot be looked at");
+            looked.failed = wanted
+                .devices
+                .iter()
+                .map(|(name, _)| (name.clone(), error.to_string()))
+                .collect();
+            return looked;
+        }
+    };
+    let there = |name: &str, index: u32| system::index(name) == Some(index);
+    for (name, index) in &wanted.devices {
+        if !there(name, *index) {
+            continue;
+        }
+        let had = match netlink.hardware(*index) {
+            Ok(Some(had)) => had,
+            Ok(None) => continue,
+            Err(_) if !there(name, *index) => continue,
+            Err(error) => {
+                warn!(device = %name, index, %error, "the device's hardware address cannot be read: it is looked at again at the next look");
+                looked.failed.push((name.clone(), error.to_string()));
+                continue;
+            }
+        };
+        if had == wanted.gateway {
+            continue;
+        }
+        let had = had
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<Vec<_>>()
+            .join(":");
+        match netlink.set(*index, Change::Hardware(wanted.gateway)) {
+            Ok(()) => {
+                warn!(device = %name, index, had = %had, "the device had another hardware address than the gateway's, under which nothing a machine sends through it is answered: it has the gateway's again");
+                looked.put_right.push((name.clone(), had));
+            }
+            Err(_) if !there(name, *index) => {}
+            Err(error) => {
+                error!(device = %name, index, had = %had, %error, "the device has another hardware address than the gateway's and cannot be given the gateway's: nothing a machine sends through it is answered until a look can");
+                looked.failed.push((name.clone(), error.to_string()));
+            }
+        }
+    }
+    looked
+}
+
+/// Device `name` of `kind`, made when it is not there, with `hardware` from
+/// its making; one kept from an earlier run is given `hardware` again.
+fn device(
+    netlink: &mut Netlink,
+    name: &str,
+    kind: Kind,
+    hardware: Option<maps::Hardware>,
+) -> Result<u32, Error> {
+    let made = netlink.make(name, kind, hardware)?;
     let index = system::index(name).ok_or_else(|| Error::NoDevice(name.to_owned()))?;
+    if let Some(hardware) = hardware
+        && !made
+    {
+        netlink.set(index, Change::Hardware(hardware))?;
+    }
     quiet(netlink, index);
     netlink.set(index, Change::Up)?;
     match made {
