@@ -365,3 +365,125 @@ fn two_written_calls_at_once_never_let_a_write_into_the_layer_a_freeze_froze() {
     removed(&control, vec![(over, reader), (frozen, mapping)]);
     forgotten(&control, [&shared]);
 }
+
+fn hold_state(name: &str) -> u32 {
+    std::fs::read_to_string(crate::away::hook(name))
+        .expect("the module says how its hook holds")
+        .trim()
+        .parse()
+        .expect("a number")
+}
+
+fn held_within(name: &str, within: Duration) -> bool {
+    let until = Instant::now() + within;
+    while hold_state(name) != 2 {
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    true
+}
+
+/// A freeze puts its new own layer on top and is held before it protects the
+/// region's pages, so that one mapping of the memory still writes the page
+/// now frozen in place. A write through a second mapping copies the page up,
+/// and is held once it has copied. A write through the first mapping then
+/// lands in the page the machine sees from now on, whichever moment it
+/// comes at: what the first mapping wrote reads back through both.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_page_is_unmapped_everywhere_before_it_is_copied_up() {
+    crate::away::test_hooks();
+    const REGION: u64 = 64;
+    const FIRST: usize = 2048;
+    let run = std::process::id();
+    let control = crate::common::open().unwrap();
+    let (region, mapping) = mapped(&control, REGION, &[], &format!("copied-{run}"));
+    let first = mapping.address();
+    for index in 0..REGION {
+        mapping.write(index, 0x11);
+    }
+    // SAFETY: a byte of the live, writable mapping.
+    unsafe { first.0.add(FIRST).write_volatile(0x11) };
+    // SAFETY: a second shared mapping of the same memory's descriptor, unmapped below.
+    let second = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            mapping.size,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            std::os::fd::AsRawFd::as_raw_fd(mapping.memory.file()),
+            0,
+        )
+    };
+    assert_ne!(
+        second,
+        libc::MAP_FAILED,
+        "{}",
+        std::io::Error::last_os_error()
+    );
+    let second = crate::mapping::Address(second.cast());
+    let first_mapped = crate::mapping::Address(first.0);
+    let (second_at, first_at) = (&second, &first_mapped);
+    std::fs::write(crate::away::hook("hold_freeze_protect"), "1\n")
+        .expect("the module holds the next freeze");
+    let release = |name: &str| {
+        std::fs::write(crate::away::hook(name), "0\n").expect("the module lets its hook go");
+    };
+    let (frozen, held, copied) = std::thread::scope(|scope| {
+        let freezing = scope.spawn(|| freeze(&control, &region));
+        let held = held_within("hold_freeze_protect", Duration::from_secs(10));
+        let mut copied = false;
+        if held {
+            std::fs::write(crate::away::hook("hold_copied"), "1\n")
+                .expect("the module holds the next copy");
+            let copying = scope.spawn(|| {
+                // SAFETY: the first byte of the second, live, writable mapping.
+                unsafe { second_at.0.write_volatile(0x22) };
+            });
+            copied = held_within("hold_copied", Duration::from_secs(10));
+            let writing = scope.spawn(|| {
+                // SAFETY: a byte of the first, live, writable mapping.
+                unsafe { first_at.0.add(FIRST).write_volatile(0x33) };
+            });
+            std::thread::sleep(Duration::from_millis(200));
+            release("hold_copied");
+            copying.join().expect("the copying write ends");
+            writing.join().expect("the first mapping's write ends");
+        }
+        release("hold_copied");
+        release("hold_freeze_protect");
+        (freezing.join().expect("the freeze ends"), held, copied)
+    });
+    assert!(
+        held,
+        "the freeze was held before it protected the region's pages"
+    );
+    assert!(
+        copied,
+        "the second mapping's write copied the page up and was held there"
+    );
+    // SAFETY: bytes of the two live mappings.
+    let (through_first, through_second, copying) = unsafe {
+        (
+            first.0.add(FIRST).read_volatile(),
+            second.0.add(FIRST).read_volatile(),
+            second.0.read_volatile(),
+        )
+    };
+    // SAFETY: the second mapping, made above with this size.
+    unsafe { libc::munmap(second.0.cast(), mapping.size) };
+    assert_eq!(copying, 0x22, "the copying write reads back");
+    assert_eq!(
+        (through_first, through_second),
+        (0x33, 0x33),
+        "what the first mapping wrote while the page was copied up reads back through both mappings"
+    );
+    println!(
+        "virtax-try: a page is unmapped everywhere before it is copied up: what another mapping wrote meanwhile reads back through both"
+    );
+    let layer = frozen_layer(&frozen);
+    removed(&control, vec![(frozen, mapping)]);
+    forgotten(&control, [&layer]);
+}

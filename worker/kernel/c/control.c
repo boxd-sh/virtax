@@ -56,6 +56,30 @@ void virtax_hold_written_protected(void)
 	virtax_hold(&hold_written_protected);
 }
 
+/*
+ * For the module's tests: set to 1, the next freeze that has put its new own
+ * layer on top waits there, before it protects the region's pages, until it
+ * is set to 0 again; it reads 2 while held. hold_copied: the next fault that
+ * has copied a page up into the own layer waits there, before it looks at
+ * what still maps the page below, holding its bucket.
+ */
+static uint hold_freeze_protect;
+module_param(hold_freeze_protect, uint, 0600);
+MODULE_PARM_DESC(hold_freeze_protect, "for tests: 1 holds the next freeze once its new own layer is on top, before it protects, reading 2 while held, until set to 0");
+static uint hold_copied;
+module_param(hold_copied, uint, 0600);
+MODULE_PARM_DESC(hold_copied, "for tests: 1 holds the next fault that copied a page up, before it looks at what maps the page below, reading 2 while held, until set to 0");
+
+void virtax_hold_freeze_protect(void)
+{
+	virtax_hold(&hold_freeze_protect);
+}
+
+void virtax_hold_copied(void)
+{
+	virtax_hold(&hold_copied);
+}
+
 #endif
 
 static long virtax_control_unlocked_ioctl(struct file *file, unsigned int command, unsigned long argument)
