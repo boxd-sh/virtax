@@ -391,3 +391,26 @@ fn from_the_eleventh_rules_a_point_whose_disk_had_another_put_in_its_place_fails
     assert!(!p1.ready);
     assert_eq!(captures_of(&eleventh, "d2"), [], "its capture's notes go");
 }
+
+/// The worker's word names each of a point's disks by the point's own disk,
+/// as its view of the point has it: a point whose machine kept its disks is
+/// taken at every rules, and fails only once another disk is in its
+/// machine's place.
+#[test]
+fn a_point_whose_machine_kept_its_disks_is_taken_whatever_disks_the_word_names() {
+    for rules in [10, 11] {
+        let mut state = running(rules);
+        disk(&mut state, "d2");
+        plug(&mut state, "data", "d2");
+        capture_both(&mut state, "p1");
+        let word = word_of(
+            "p1",
+            &[
+                ("boot", "p1-boot", "d1-base"),
+                ("data", "p1-data", "d2-base"),
+            ],
+        );
+        done::<proto::Noted>(report(&mut state, word));
+        assert_eq!(the_point(&state, "p1").failed, None, "at rules {rules}");
+    }
+}
