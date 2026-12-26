@@ -175,7 +175,7 @@ async fn started(
         tokio::runtime::Handle::current(),
     );
     let seen = Arc::new(Mutex::new(String::new()));
-    let (out, mut written) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (out, mut written) = virtax_vmm::vm::serial::output();
     {
         let seen = seen.clone();
         tokio::spawn(async move {

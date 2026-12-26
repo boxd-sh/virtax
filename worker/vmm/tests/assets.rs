@@ -29,8 +29,8 @@ struct Console {
 }
 
 impl Console {
-    fn open() -> (Self, mpsc::UnboundedSender<Vec<u8>>) {
-        let (out, mut written) = mpsc::unbounded_channel::<Vec<u8>>();
+    fn open() -> (Self, virtax_vmm::vm::serial::Output) {
+        let (out, mut written) = virtax_vmm::vm::serial::output();
         let seen = Arc::new(Mutex::new(String::new()));
         let filling = seen.clone();
         tokio::spawn(async move {

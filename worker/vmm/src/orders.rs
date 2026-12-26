@@ -58,7 +58,7 @@ struct Shared {
     /// for that without holding `holding`.
     ended: std::sync::Condvar,
     changes: watch::Sender<proto::HoldingAnswer>,
-    out: mpsc::UnboundedSender<Vec<u8>>,
+    out: crate::vm::serial::Output,
     runs: std::sync::atomic::AtomicU64,
     telemetry: Option<virtax_program::telemetry::VmmSink>,
 }
@@ -573,14 +573,11 @@ impl Orders {
         stopping: CancellationToken,
         telemetry: Option<virtax_program::telemetry::VmmSink>,
     ) -> Self {
-        let (out, mut written) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (out, mut written) = crate::vm::serial::output();
         let (console, _) = broadcast::channel(CONSOLE_BACKLOG);
         let forwarding = console.clone();
         tokio::spawn(async move {
-            while let Some(mut bytes) = written.recv().await {
-                while let Ok(more) = written.try_recv() {
-                    bytes.extend_from_slice(&more);
-                }
+            while let Some(bytes) = written.recv().await {
                 let _ = forwarding.send(bytes);
             }
         });
