@@ -391,7 +391,7 @@ async fn pass(api: &Api, asking: &Arc<Mutex<Asking>>) {
                         asking.renewed.insert(id.clone(), Instant::now());
                         asking.grounds.insert(id.clone(), now_grounds);
                     }
-                    let (api, asking, kept) = (api.clone(), asking.clone(), kept.clone());
+                    let (api, asking) = (api.clone(), asking.clone());
                     tokio::spawn(async move {
                         use tracing::Instrument;
                         let span = tracing::info_span!(
@@ -418,7 +418,15 @@ async fn pass(api: &Api, asking: &Arc<Mutex<Asking>>) {
                                     })
                                 }
                             };
-                            if !already_said(&kept, &change) {
+                            // Judged on the record as it is now the ask has
+                            // ended: a renewal or a new issue may have come
+                            // meanwhile.
+                            let now_kept = api
+                                .state()
+                                .table::<Certificates>()
+                                .get(&id)
+                                .cloned();
+                            if now_kept.is_none_or(|kept| !already_said(&kept, &change)) {
                                 record(&api, &id, change).await;
                             }
                             asking
