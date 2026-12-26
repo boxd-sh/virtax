@@ -583,6 +583,12 @@ impl Inner {
         let Some(within) = within.filter(|within| *within <= len) else {
             return Err(refusal("the writing holds what is not these bytes"));
         };
+        // Judged on the bytes that came, never past them.
+        if held.len() < within {
+            return Err(TryError::Store(Status::unavailable(
+                "the writing's description says more bytes than came of it",
+            )));
+        }
         if held[..within] != content[..within] {
             return Err(refusal("the writing holds other bytes"));
         }
