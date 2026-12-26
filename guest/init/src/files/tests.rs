@@ -2250,6 +2250,7 @@ async fn a_browse_whose_caller_reads_nothing_is_let_go() {
     let failed = ended.expect("a browse let go fails, never ends as if whole");
     assert_eq!(failed.code(), Code::Aborted, "{failed:?}");
     drop(ask);
+}
 
 /// The directories Mkdir makes are given their mode each, and nothing else
 /// is changed: not what another program puts at a new directory's name
