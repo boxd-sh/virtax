@@ -1142,6 +1142,10 @@ fn the_record_is_written_aside_synced_and_put_in_place() {
 }
 
 #[cfg(unix)]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn the_module_s_load_and_options_files_are_put_whole() {
     for written_in_place in [

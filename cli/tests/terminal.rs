@@ -82,8 +82,10 @@ impl Terminal {
         }
     }
 
+    /// The terminal's settings, read through its master, which shares them with the slave: macOS answers ENOTTY
+    /// on the slave once the session that had it as its terminal has ended.
     fn settings(&self) -> Termios {
-        termios::tcgetattr(&self.slave).expect("the terminal's settings")
+        termios::tcgetattr(&self.master).expect("the terminal's settings")
     }
 
     fn shown(&self) -> Vec<u8> {

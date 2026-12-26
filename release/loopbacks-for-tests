@@ -8,9 +8,10 @@
 set -eu
 cd "$(dirname "$0")/.."
 [ "$(uname -s)" = Darwin ] || { echo "release/loopbacks-for-tests: for macOS alone" >&2; exit 1; }
-blocks=$(grep -rhoE '"127\.[0-9]+\.[0-9]+\.[0-9]+|Ipv4Addr::new\(127, *[0-9]+, *[0-9]+,' cli sdk/rust installer client |
-    sed -E 's/"127\.([0-9]+)\.([0-9]+)\..*/127.\1.\2/; s/Ipv4Addr::new\(127, *([0-9]+), *([0-9]+),/127.\1.\2/' |
-    grep -v '^127\.0\.0$' | sort -u)
+blocks=$(find cli sdk/rust installer client -name '*.rs' -exec perl -0777 -ne '
+    print "127.$1.$2\n" while /"127\.(\d+)\.(\d+)\.\d+/g;
+    print "127.$1.$2\n" while /Ipv4Addr::new\(\s*127,\s*(\d+),\s*(\d+),/g;
+' {} + | grep -v '^127\.0\.0$' | sort -u)
 for block in $blocks; do
     last=1
     while [ "$last" -le 254 ]; do
