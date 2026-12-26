@@ -179,7 +179,7 @@ pub const inode = struct {
     extern fn virtax_inode_new() ?*Inode;
     extern fn virtax_inode_free(which: *Inode) void;
     extern fn virtax_zap(of: *Inode, first: u64, count: u64) void;
-    extern fn virtax_protect(of: *Inode, first: u64, count: u64) void;
+    extern fn virtax_protect(of: *Inode, first: u64, count: u64) bool;
     extern fn virtax_inode_mapped(of: *Inode) bool;
     pub const mapped = virtax_inode_mapped;
     pub const new = virtax_inode_new;

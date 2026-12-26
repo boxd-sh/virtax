@@ -119,6 +119,10 @@ pub fn describe(region: *const Region, into: *abi.Region) void {
     }
 }
 
+/// Unmaps pages of the region everywhere. Called with the bucket of every
+/// page it unmaps held: a fault that copies a page up asks, under that bucket,
+/// whether the page below is still mapped, and the kernel counts a page
+/// unmapped before the processors are told to let go of it.
 pub fn zap(region: *const Region, first: u64, count: u64) void {
     if (region.memory) |memory| kernel.inode.zap(memory.inode, region.firstPage() + first, count);
 }
@@ -159,8 +163,21 @@ pub fn isPinned(region: *Region) bool {
     return @atomicLoad(u32, &region.pins, .acquire) != 0;
 }
 
+/// Write-protects and cleans pages of the region, with no bucket held.
+/// Without memory to clean them with, it unmaps them instead, a group of 64
+/// at a time under its bucket, as every unmap is.
 pub fn protect(region: *const Region, first: u64, count: u64) void {
-    if (region.memory) |memory| kernel.inode.protect(memory.inode, region.firstPage() + first, count);
+    const memory = region.memory orelse return;
+    if (kernel.inode.protect(memory.inode, region.firstPage() + first, count)) return;
+    var at = first;
+    while (at < first + count) {
+        const end = @min(first + count, (at | 63) + 1);
+        const bucket = bucketOf(at);
+        kernel.lock.holdBucket(region.table, bucket);
+        region.zap(at, end - at);
+        kernel.lock.releaseBucket(region.table, bucket);
+        at = end;
+    }
 }
 
 /// Marks a page given back as written, so that `written` tells it: what the

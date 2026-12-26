@@ -753,8 +753,17 @@ fn sharing(layer: *Layer, into: *[most_sharing]*Region) u32 {
     return count;
 }
 
+/// Unmaps pages of one group of a layer in every region over it, holding the
+/// group's bucket in each, as `evict` does: a fault that copies one of them
+/// up looks whether it is mapped anywhere only under that bucket, so it sees
+/// it unmapped only once every processor has let go of it. A layer under more
+/// regions than can be held is never put away, so its pages are not unmapped.
 fn unmap(layer: *Layer, index: u64, pages: u64) void {
-    const count = @min(sharing(layer, &shared_by), most_sharing);
+    const count = sharing(layer, &shared_by);
+    if (count > most_sharing) return;
+    const bucket = Region.bucketOf(index);
+    for (shared_by[0..count]) |region| kernel.lock.holdBucket(region.table, bucket);
+    defer for (shared_by[0..count]) |region| kernel.lock.releaseBucket(region.table, bucket);
     for (shared_by[0..count]) |region| region.zap(index, pages);
 }
 

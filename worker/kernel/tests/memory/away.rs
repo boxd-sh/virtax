@@ -3105,3 +3105,140 @@ fn with_the_file_full_a_fault_waits_for_room_only_for_the_memory_it_takes() {
     drop(away);
     stop_putting_away(&control);
 }
+
+/// Pins the calling thread to one processor.
+fn pinned_to(cpu: usize) {
+    // SAFETY: a zeroed cpu_set_t is an empty set, filled and passed by reference for the call.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_SET(cpu, &mut set);
+        assert_eq!(
+            libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &raw const set),
+            0,
+            "the thread is pinned to processor {cpu}"
+        );
+    }
+}
+
+fn hold_zap_flush() -> u32 {
+    std::fs::read_to_string(hook("hold_zap_flush"))
+        .expect("the module says how its zap is held")
+        .trim()
+        .parse()
+        .expect("a number")
+}
+
+/// The away thread unmaps a page of a frozen layer that was touched (it
+/// spares it, so that the next access tells whether it is used), and is held
+/// there with the page's entries cleared and the processors not yet told to
+/// let go of it. Meanwhile one thread of the process keeps reading the page on
+/// one processor and another writes it on another. Every unmap of a layer's
+/// page is made under its bucket in each region over the layer, so the write
+/// is served only once the unmap has ended, and every read after the write
+/// returns has what it wrote.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_write_to_a_page_being_unmapped_is_served_once_the_unmap_has_ended() {
+    test_hooks();
+    const REGION: u64 = 64;
+    const WAS: u64 = 0x5afe_0000_0000_0001;
+    const WRITTEN: u64 = 0x5afe_0000_0000_0002;
+    assert!(
+        std::thread::available_parallelism().map_or(1, usize::from) >= 3,
+        "the rig gives the test three processors at least"
+    );
+    let run = std::process::id();
+    let control = crate::common::open().unwrap();
+    let file = File::made("unmapping", 64 * MIB);
+    let (region, mapping) = mapped(&control, REGION, &[], &format!("unmapping-{run}"));
+    let address = mapping.address();
+    let word = address.0.cast::<u64>();
+    for index in 1..REGION {
+        fill(&mapping, 3, index);
+    }
+    // SAFETY: the first word of the live, writable mapping.
+    unsafe { word.write_volatile(WAS) };
+    let region = freeze(&control, &region);
+    let frozen = frozen_layer(&region);
+    std::fs::write(hook("hold_zap_at"), format!("{}\n", word as usize))
+        .expect("the module watches this process's zaps");
+    std::fs::write(hook("hold_zap_flush"), "1\n").expect("the module holds the next zap");
+    let stop = AtomicBool::new(false);
+    let written = AtomicBool::new(false);
+    let reads = std::sync::atomic::AtomicU64::new(0);
+    let seen = std::sync::atomic::AtomicU64::new(0);
+    let shared = Address(address.0);
+    let at = &shared;
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            pinned_to(1);
+            let word = at.0.cast::<u64>();
+            while !stop.load(Ordering::Acquire) {
+                // SAFETY: the first word of the live mapping.
+                let value = unsafe { word.read_volatile() };
+                seen.store(value, Ordering::Release);
+                reads.fetch_add(1, Ordering::AcqRel);
+            }
+        });
+        while reads.load(Ordering::Acquire) < 1000 {
+            std::hint::spin_loop();
+        }
+        // A keep under which the away thread puts every page away at once
+        // (down to keep less 2048 pages), while a fault on these few pages is
+        // never over it and so never waits for room.
+        let away = put_away(&control, &file, 1024 * PAGE);
+        let until = Instant::now() + SETTLE_WITHIN;
+        while hold_zap_flush() != 2 {
+            if Instant::now() >= until {
+                stop.store(true, Ordering::Release);
+                panic!("the away thread unmapped the touched page within {SETTLE_WITHIN:?}");
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let writer = scope.spawn(|| {
+            pinned_to(2);
+            // SAFETY: the first word of the live, writable mapping.
+            unsafe { at.0.cast::<u64>().write_volatile(WRITTEN) };
+            written.store(true, Ordering::Release);
+        });
+        let held_for = Instant::now();
+        while !written.load(Ordering::Acquire) && held_for.elapsed() < Duration::from_millis(500) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let while_held = written.load(Ordering::Acquire);
+        let mut after_the_write = Vec::new();
+        if while_held {
+            let from = reads.load(Ordering::Acquire);
+            while reads.load(Ordering::Acquire) < from + 1000 {
+                std::hint::spin_loop();
+            }
+            after_the_write.push(seen.load(Ordering::Acquire));
+        }
+        std::fs::write(hook("hold_zap_flush"), "0\n").expect("the module lets the zap go");
+        writer.join().expect("the write ends");
+        let from = reads.load(Ordering::Acquire);
+        while reads.load(Ordering::Acquire) < from + 1000 {
+            std::hint::spin_loop();
+        }
+        after_the_write.push(seen.load(Ordering::Acquire));
+        stop.store(true, Ordering::Release);
+        std::fs::write(hook("hold_zap_at"), "0\n").expect("the module lets this process go");
+        assert!(
+            !while_held,
+            "the write to the page was served while the away thread's unmap of it was held, between its clear and its flush"
+        );
+        assert!(
+            after_the_write.iter().all(|&value| value == WRITTEN),
+            "every read after the write returned has what it wrote ({WRITTEN:#x}): {after_the_write:#x?}, the write {} while the unmap was held",
+            if while_held { "returned" } else { "waited" }
+        );
+        println!(
+            "virtax-try: a write to a page the away thread unmapped {} for the unmap to end, and every read after it has what it wrote",
+            if while_held { "did not wait" } else { "waited" }
+        );
+        drop(away);
+    });
+    removed(&control, vec![(region, mapping)]);
+    forgotten(&control, [&frozen]);
+    stop_putting_away(&control);
+}
