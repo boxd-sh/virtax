@@ -2225,3 +2225,42 @@ fn the_stand_in_answers_without_nagles_wait() {
         asked.elapsed()
     );
 }
+
+/// A listing gives every key under its prefix, page after page: 1,500 keys
+/// come back in more than one page of the store's, and all of them are
+/// answered, in order.
+#[test]
+fn a_listing_gives_every_key_past_the_store_s_first_page() {
+    let rig = rig();
+    let zonal = client(&rig);
+    for n in 0..1500 {
+        rig.put(&format!("p/{n:05}"), &[], true);
+    }
+    rig.put("q/other", &[], true);
+    let listed = wait(|done| zonal.list("p/", soon(), done)).expect("listed");
+    let wanted: Vec<String> = (0..1500).map(|n| format!("p/{n:05}")).collect();
+    assert_eq!(listed, wanted);
+}
+
+/// An earlier build's piece that a listing reaches only past the store's
+/// first page (a thousand keys sort before it) still keeps the pool from
+/// being marked as this layout's.
+#[test]
+fn a_piece_past_the_first_page_of_a_listing_keeps_the_pool_unmarked() {
+    let rig = rig();
+    let zonal = client(&rig);
+    for n in 0..1000 {
+        rig.put(&format!("c/pool/.kept-{n:04}"), &[], true);
+    }
+    rig.put("c/pool/00000000/00", &pattern(1, 4096), true);
+    let refused = crate::layout(&zonal, "c/pool").expect_err("an earlier build's pool");
+    assert!(
+        refused.to_string().contains("c/pool/00000000/00"),
+        "{refused}"
+    );
+    assert_eq!(
+        wait(|done| zonal.head("c/pool/layout", soon(), done)),
+        Ok(None),
+        "not marked"
+    );
+}

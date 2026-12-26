@@ -1388,38 +1388,42 @@ impl Objects for Zonal {
         let prefix = prefix.to_owned();
         self.spawn(move |inner| async move {
             let listed = async {
-                let mut tries = Tries::new(&inner, by);
+                let mut keys = Vec::new();
+                let mut page = String::new();
                 loop {
-                    let token = tries.token()?;
-                    if let Some(answer) = tries
-                        .ask(async {
-                            let request = inner.sendable(
-                                storage::ListObjectsRequest {
-                                    parent: inner.bucket.clone(),
-                                    prefix: prefix.clone(),
-                                    page_size: 1000,
-                                    ..storage::ListObjectsRequest::default()
-                                },
-                                token.as_deref(),
-                            )?;
-                            inner.reads.take().0.list_objects(request).await
-                        })
-                        .await
-                    {
-                        return answer;
+                    let mut tries = Tries::new(&inner, by);
+                    let asked = loop {
+                        let token = tries.token()?;
+                        if let Some(answer) = tries
+                            .ask(async {
+                                let request = inner.sendable(
+                                    storage::ListObjectsRequest {
+                                        parent: inner.bucket.clone(),
+                                        prefix: prefix.clone(),
+                                        page_size: 1000,
+                                        page_token: page.clone(),
+                                        ..storage::ListObjectsRequest::default()
+                                    },
+                                    token.as_deref(),
+                                )?;
+                                inner.reads.take().0.list_objects(request).await
+                            })
+                            .await
+                        {
+                            break answer?.into_inner();
+                        }
+                    };
+                    keys.extend(asked.objects.into_iter().map(|object| object.name));
+                    // Every page, up to the last: a list cut short at `by` is
+                    // answered late, never as all there is.
+                    if asked.next_page_token.is_empty() {
+                        return Ok(keys);
                     }
+                    page = asked.next_page_token;
                 }
             }
             .await;
-            done(match listed {
-                Ok(page) => Ok(page
-                    .into_inner()
-                    .objects
-                    .into_iter()
-                    .map(|object| object.name)
-                    .collect()),
-                Err(ended) => Err(ended.failure()),
-            });
+            done(listed.map_err(Ended::failure));
         });
     }
 }

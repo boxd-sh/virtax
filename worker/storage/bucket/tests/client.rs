@@ -1,4 +1,4 @@
-use std::num::NonZeroU64;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -9,9 +9,16 @@ use virtax_bucket::{
 use virtax_bucket_store::{ACCESS_KEY, BUCKET, SECRET_KEY, Store, Wrong};
 
 async fn client_of(store: &Store, service: Service) -> Client {
+    Client::connect(config_of(store, service).await)
+        .await
+        .expect("connected")
+}
+
+/// The configuration of a client of `store`, served from now on.
+async fn config_of(store: &Store, service: Service) -> Config {
     let (at, _task) = store.serve().await.expect("served");
     std::mem::forget(_task);
-    Client::connect(Config {
+    Config {
         endpoint: Endpoint {
             host: at.ip().to_string(),
             port: at.port(),
@@ -33,9 +40,7 @@ async fn client_of(store: &Store, service: Service) -> Client {
             stall: Duration::from_secs(2),
             ..Deadlines::default()
         },
-    })
-    .await
-    .expect("connected")
+    }
 }
 
 fn key(text: &str) -> Key {
@@ -289,4 +294,35 @@ fn the_wait_for_an_answer_s_head_grows_with_the_body_sent() {
         deadlines.first_byte + Duration::from_secs(4),
         "4 MiB at the floor of 1 MiB a second"
     );
+}
+
+/// A pool's listing through the store's client gives every key under its
+/// prefix, page after page: 1,500 keys come back in two pages of the
+/// store's, and all of them are answered, in order.
+#[test]
+fn a_pool_s_listing_gives_every_key_past_the_store_s_first_page() {
+    use virtax_bucket::{FetchSettings, Objects, Remote};
+    let serving = tokio::runtime::Runtime::new().expect("a runtime");
+    let store = Store::new();
+    for n in 0..1500 {
+        store.insert(&format!("p/{n:05}"), Bytes::from_static(b"1"));
+    }
+    store.insert("q/other", Bytes::from_static(b"1"));
+    let config = serving.block_on(config_of(&store, Service::S3));
+    let remote =
+        Remote::start(config, FetchSettings::default(), NonZeroUsize::MIN).expect("started");
+    let (sent, came) = std::sync::mpsc::channel();
+    remote.list(
+        "p/",
+        std::time::Instant::now() + Duration::from_secs(10),
+        Box::new(move |listed| {
+            let _ = sent.send(listed);
+        }),
+    );
+    let listed = came
+        .recv_timeout(Duration::from_secs(20))
+        .expect("answered")
+        .expect("listed");
+    let wanted: Vec<String> = (0..1500).map(|n| format!("p/{n:05}")).collect();
+    assert_eq!(listed, wanted);
 }
