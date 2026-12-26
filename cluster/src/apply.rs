@@ -3255,6 +3255,26 @@ mod placement_tests;
 #[cfg(test)]
 mod fifth_tests;
 
+/// From the eleventh rules: a net of a machine made from `point` that leaves
+/// its egress out lets out what the point's net of the same name let out when
+/// the point was taken (every net of such a machine is one of the point's:
+/// [`lines_up`]); one whose net said none is left as it was given, everything.
+/// Below them every net is as given.
+fn egress_from_the_point(mut device: proto::NewDevice, point: &model::Point) -> proto::NewDevice {
+    if let Some(proto::new_device::Kind::Net(net)) = &mut device.kind
+        && net.egress.is_none()
+    {
+        net.egress = devices(point.shape.as_ref()).find_map(|kind| match kind {
+            model::device::Kind::Net(theirs) if theirs.name == net.name => theirs.egress.clone(),
+            _ => None,
+        });
+    }
+    device
+}
+
+#[cfg(test)]
+mod point_egress_tests;
+
 fn create_machine(state: &mut State, change: proto::CreateMachine) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
@@ -3274,8 +3294,15 @@ fn create_machine(state: &mut State, change: proto::CreateMachine) -> Applied {
     let mut disks = HashSet::new();
     let mut addresses = HashSet::new();
     usable_disk(state, &start.disk, &change.id, &mut disks)?;
-    let devices = change
-        .devices
+    let given = match (crate::rules::eleventh(state), &start.from) {
+        (true, Some(point)) => change
+            .devices
+            .into_iter()
+            .map(|device| egress_from_the_point(device, point))
+            .collect(),
+        _ => change.devices,
+    };
+    let devices = given
         .into_iter()
         .map(|device| placed_device(state, device, &change.id, &mut disks, &mut addresses))
         .collect::<Result<Vec<_>, _>>()?;
