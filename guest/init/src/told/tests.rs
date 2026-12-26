@@ -797,3 +797,155 @@ fn measure_tellings_cold_and_warm() {
         );
     }
 }
+
+/// Runs the ignored test `test` of this binary in a process of its own,
+/// under init's own limit as PID 1 (1,024 open files), so that no other test
+/// runs under that limit; whether it passed is read from what it says, since
+/// another test may reap any child of this process first.
+fn under_inits_limit(test: &str) {
+    use std::io::Read as _;
+    use std::os::unix::process::CommandExt as _;
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    child
+        .args([
+            "--exact",
+            test,
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    // SAFETY: only getrlimit and setrlimit, system calls, between fork and
+    // exec.
+    unsafe {
+        child.pre_exec(|| {
+            let mut limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            limit.rlim_cur = limit.rlim_cur.min(1024);
+            match libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) {
+                0 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            }
+        });
+    }
+    let mut running = child.spawn().unwrap();
+    let mut errors = running.stderr.take().unwrap();
+    let said_wrong = std::thread::spawn(move || {
+        let mut said = String::new();
+        let _ = errors.read_to_string(&mut said);
+        said
+    });
+    let mut said = String::new();
+    running
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut said)
+        .unwrap();
+    let said_wrong = said_wrong.join().unwrap();
+    // Read to its end, it has ended; its status is not waited for, since
+    // another test may reap any child of this process first.
+    let _ = running.wait();
+    assert!(
+        said.contains("test result: ok. 1 passed"),
+        "{said}{said_wrong}"
+    );
+}
+
+/// A telling of any size holds few files open: one of 5,000 files works
+/// within init's own limit.
+#[test]
+fn a_telling_of_5000_files_works_within_inits_own_limit_of_open_files() {
+    under_inits_limit("told::tests::with_inits_limit_a_telling_of_5000_files");
+}
+
+/// A telling into any number of directories holds few of them open: one
+/// into 2,000 directories works within init's own limit.
+#[test]
+fn a_telling_into_2000_directories_works_within_inits_own_limit_of_open_files() {
+    under_inits_limit("told::tests::with_inits_limit_a_telling_into_2000_directories");
+}
+
+/// Run by the test above, in a process of its own under init's limit.
+#[test]
+#[ignore = "run by a_telling_into_2000_directories_works_within_inits_own_limit_of_open_files"]
+fn with_inits_limit_a_telling_into_2000_directories() {
+    let root = tempfile::tempdir().unwrap();
+    let told: Vec<File> = (0..2000)
+        .map(|n| file(&format!("/etc/app/{n}/k"), b"VAL"))
+        .collect();
+    tell(root.path(), &told, &[]).unwrap();
+    let mut renewed = told.clone();
+    renewed[1234].bytes = b"NEW".to_vec();
+    renewed.pop();
+    tell(root.path(), &renewed, &told).unwrap();
+    assert_eq!(
+        std::fs::read(at(root.path(), "/etc/app/1234/k")).unwrap(),
+        b"NEW"
+    );
+    assert_eq!(
+        std::fs::read(at(root.path(), "/etc/app/0/k")).unwrap(),
+        b"VAL"
+    );
+    assert!(!at(root.path(), "/etc/app/1999/k").exists());
+}
+
+/// Run by the test above, in a process of its own under init's limit.
+#[test]
+#[ignore = "run by a_telling_of_5000_files_works_within_inits_own_limit_of_open_files"]
+fn with_inits_limit_a_telling_of_5000_files() {
+    let root = tempfile::tempdir().unwrap();
+    let told: Vec<File> = (0..5000)
+        .map(|n| file(&format!("/etc/app/{}/k-{n}", n % 7), b"VAL"))
+        .collect();
+    tell(root.path(), &told, &[]).unwrap();
+    let mut renewed = told.clone();
+    renewed[1234].bytes = b"NEW".to_vec();
+    renewed.pop();
+    tell(root.path(), &renewed, &told).unwrap();
+    assert_eq!(
+        std::fs::read(at(root.path(), "/etc/app/2/k-1234")).unwrap(),
+        b"NEW"
+    );
+    assert_eq!(
+        std::fs::read(at(root.path(), "/etc/app/0/k-0")).unwrap(),
+        b"VAL"
+    );
+    assert!(!at(root.path(), "/etc/app/1/k-4999").exists());
+}
+
+/// A file written and let go is placed only in the directory it was written
+/// in: when another directory has taken that one's way, it is placed
+/// nowhere, and its staged copy (what it was told) is taken away from the
+/// directory it was written in, wherever that went.
+#[test]
+fn a_file_whose_directory_moved_before_its_placing_is_placed_nowhere_and_leaves_no_copy() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(at(root.path(), "/etc")).unwrap();
+    let mut staged = crate::machine::stage_file(
+        root.path(),
+        &file("/etc/k1", b"VAL_1"),
+        |_, _| Ok(()),
+        crate::machine::Durable::Later,
+    )
+    .unwrap();
+    staged.let_go();
+    std::fs::rename(at(root.path(), "/etc"), at(root.path(), "/old")).unwrap();
+    std::fs::create_dir(at(root.path(), "/etc")).unwrap();
+    let top = super::top(root.path()).unwrap();
+    let found = crate::way::existing(&top, b"etc").unwrap();
+    assert!(staged.place_in(&found).is_err(), "refused");
+    for directory in ["/etc", "/old"] {
+        let left: Vec<_> = std::fs::read_dir(at(root.path(), directory))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(left.is_empty(), "{directory} holds {left:?}");
+    }
+}

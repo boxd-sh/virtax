@@ -101,37 +101,44 @@ pub fn named(path: &str) -> String {
 }
 
 /// The directories a telling touched, each by its device and inode: listed
-/// once and synced once, at the telling's end.
+/// once and synced once, at the telling's end. None is held open: each is
+/// taken again by its way at the end, and only while it is the same.
 #[derive(Default)]
 struct Touched(BTreeMap<(u64, u64), Dir>);
 
-/// A directory a telling touched, the names it touched there, and whether
-/// it changed one of them.
+/// A directory a telling touched: its way from the root, the names it
+/// touched there, and whether it changed one of them.
 struct Dir {
-    opened: OwnedFd,
+    way: Vec<u8>,
     names: BTreeSet<Vec<u8>>,
     changed: bool,
 }
 
 impl Touched {
-    /// A name placed or removed in `directory`.
-    fn add(&mut self, directory: OwnedFd, name: &[u8]) -> io::Result<()> {
-        self.name(directory, name, true)
+    /// A name placed or removed in `directory`, at `way` from the root.
+    fn add(&mut self, directory: &OwnedFd, way: &[u8], name: &[u8]) -> io::Result<()> {
+        self.name(directory, way, name, true)
     }
 
     /// A name told whose file was left as it is, its staged copies to go
     /// all the same.
-    fn left(&mut self, directory: OwnedFd, name: &[u8]) -> io::Result<()> {
-        self.name(directory, name, false)
+    fn left(&mut self, directory: &OwnedFd, way: &[u8], name: &[u8]) -> io::Result<()> {
+        self.name(directory, way, name, false)
     }
 
-    fn name(&mut self, directory: OwnedFd, name: &[u8], changed: bool) -> io::Result<()> {
-        let seen = nix::sys::stat::fstat(&directory)?;
+    fn name(
+        &mut self,
+        directory: &OwnedFd,
+        way: &[u8],
+        name: &[u8],
+        changed: bool,
+    ) -> io::Result<()> {
+        let seen = nix::sys::stat::fstat(directory)?;
         let dir = self
             .0
             .entry((seen.st_dev, seen.st_ino))
             .or_insert_with(|| Dir {
-                opened: directory,
+                way: way.to_vec(),
                 names: BTreeSet::new(),
                 changed: false,
             });
@@ -142,14 +149,26 @@ impl Touched {
 
     /// Clears the staged copies of every name touched, each directory listed
     /// once, then makes what the telling did there last: a directory where
-    /// nothing was placed, removed or cleared is not synced.
-    fn settle(self) -> io::Result<()> {
-        for Dir {
-            opened,
-            names,
-            changed,
-        } in self.0.into_values()
+    /// nothing was placed, removed or cleared is not synced. A directory no
+    /// longer at its way is not settled.
+    fn settle(self, top: &OwnedFd) -> io::Result<()> {
+        for (
+            at,
+            Dir {
+                way,
+                names,
+                changed,
+            },
+        ) in self.0
         {
+            let opened = crate::way::existing(top, &way)?;
+            let seen = nix::sys::stat::fstat(&opened)?;
+            if (seen.st_dev, seen.st_ino) != at {
+                return Err(io::Error::other(format!(
+                    "/{} is no longer the directory the telling touched",
+                    String::from_utf8_lossy(&way)
+                )));
+            }
             let cleared = clear_staged(&opened, &names)?;
             if changed || cleared {
                 synced(&opened)?;
@@ -158,6 +177,10 @@ impl Touched {
         Ok(())
     }
 }
+
+/// The most directories a telling holds open for the files it writes; a
+/// file's past them is taken again by its way.
+const DIRECTORIES_HELD: usize = 256;
 
 /// Tells the machine under `root` its files: `told`, the whole of them.
 /// `earlier` is what init was told at the last telling of this boot: a file
@@ -207,29 +230,30 @@ pub fn tell(root: &Path, told: &[File], earlier: &[File]) -> io::Result<()> {
     for wrote in &recorded {
         by_path.entry(wrote.path.as_str()).or_default().push(wrote);
     }
+    let mut directory = None;
+    // One descriptor for each directory files are written in, shared by them
+    // until each is placed or taken away.
     let mut directories = BTreeMap::new();
     let mut comparing = settled;
     for file in last.into_values() {
         // A file already there as told is left as it is, once a telling of
         // this init has settled: before, every file is written.
         if comparing {
-            match as_told(root, &top, file, &by_path, &mut directories)? {
-                Told::There(directory, name) => {
-                    touched.left(directory, &name)?;
-                    continue;
-                }
+            match as_told(root, &top, file, &by_path, &mut directory, &mut touched)? {
+                Told::There => continue,
                 Told::Not => {}
                 // Pages let go are seldom let go one by one: the rest are
                 // written without asking.
                 Told::NotInMemory => comparing = false,
             }
         }
-        staged.push(crate::machine::stage_file(
-            root,
-            file,
-            refuse,
-            crate::machine::Durable::Later,
-        )?);
+        // Written, then let go: whatever its size, a telling holds none of
+        // the files it wrote open, only their directories.
+        let mut written =
+            crate::machine::stage_file(root, file, refuse, crate::machine::Durable::Later)?;
+        written.let_go();
+        written.share(&mut directories, DIRECTORIES_HELD);
+        staged.push(written);
     }
     let recorded_paths: BTreeSet<&str> = recorded.iter().map(|wrote| wrote.path.as_str()).collect();
     let unrecorded = |file: &&File| {
@@ -247,8 +271,8 @@ pub fn tell(root: &Path, told: &[File], earlier: &[File]) -> io::Result<()> {
             .all(|wrote| told_paths.contains(&wrote.path))
         && !earlier.iter().any(|file| unrecorded(&file))
     {
-        touched.left(record_directory, record_name)?;
-        touched.settle()?;
+        touched.left(&record_directory, record_parent, record_name)?;
+        touched.settle(&top)?;
         settled_roots().insert(root_at);
         return Ok(());
     }
@@ -268,7 +292,7 @@ pub fn tell(root: &Path, told: &[File], earlier: &[File]) -> io::Result<()> {
             kept.push(old.clone());
         }
     }
-    let record = crate::machine::stage_file(
+    let mut record = crate::machine::stage_file(
         root,
         &File {
             path: RECORD.to_owned(),
@@ -279,18 +303,32 @@ pub fn tell(root: &Path, told: &[File], earlier: &[File]) -> io::Result<()> {
         |_, _| Ok(()),
         crate::machine::Durable::Later,
     )?;
-    // Each file's own data made to last, all at once, so that the file
-    // system takes their syncs together.
+    // Every file's own data made to last before the first rename, the
+    // record's too, all at once, so that the file system takes their syncs
+    // together.
+    record.let_go();
     synced_together(staged.iter().chain([&record]))?;
     // From the first rename until this telling settles, what it placed may
     // be in memory only: a telling until then writes every file again.
     settled_roots().remove(&root_at);
-    let (directory, name) = record.place()?;
-    touched.add(directory, &name)?;
+    // The record's directory taken again by its way, as each file's is.
+    let record_directory = crate::way::existing(&top, record_parent)?;
+    record.place_in(&record_directory)?;
+    touched.add(&record_directory, record_parent, record_name)?;
+    // Each directory taken again by its way once for the files after one
+    // another in it; a file is placed only in the directory it was written in.
+    let mut within: Option<(Vec<u8>, OwnedFd)> = None;
     for staged in staged {
-        let (directory, name) = staged.place()?;
-        touched.add(directory, &name)?;
+        let directory = match within.take() {
+            Some((way, directory)) if way == staged.parent => directory,
+            _ => crate::way::existing(&top, &staged.parent)?,
+        };
+        let (way, name) = (staged.parent.clone(), staged.name.clone());
+        staged.place_in(&directory)?;
+        touched.add(&directory, &way, &name)?;
+        within = Some((way, directory));
     }
+    drop(within);
     for gone in recorded
         .iter()
         .filter(|wrote| !told_paths.contains(&wrote.path))
@@ -310,7 +348,7 @@ pub fn tell(root: &Path, told: &[File], earlier: &[File]) -> io::Result<()> {
             &mut touched,
         )?;
     }
-    touched.settle()?;
+    touched.settle(&top)?;
     settled_roots().insert(root_at);
     Ok(())
 }
@@ -328,10 +366,16 @@ fn settled_roots() -> std::sync::MutexGuard<'static, BTreeSet<(u64, u64)>> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// The directory of the file told last, by its way from the root, if any.
+struct Found {
+    way: Vec<u8>,
+    directory: Option<(OwnedFd, FileStat)>,
+}
+
 /// What a told file is found to be at its path.
 enum Told {
-    /// There as told, in this directory under this name: it is left.
-    There(OwnedFd, Vec<u8>),
+    /// There as told: it is left, and its name touched.
+    There,
     /// Not as told: it is written.
     Not,
     /// Its bytes are not all in memory, so not read: it is written.
@@ -351,27 +395,33 @@ fn as_told(
     top: &OwnedFd,
     file: &File,
     recorded: &BTreeMap<&str, Vec<&Wrote>>,
-    directories: &mut BTreeMap<String, Option<(OwnedFd, FileStat)>>,
+    last: &mut Option<Found>,
+    touched: &mut Touched,
 ) -> io::Result<Told> {
     let path = named(&file.path);
     let (parent, name) = split(&path);
-    // Each directory is found once in a telling, however many files it has.
-    let parent_name = String::from_utf8_lossy(parent).into_owned();
-    let found_directory = match directories.get(&parent_name) {
-        Some(found) => found,
-        None => {
-            let found = match crate::way::existing(top, parent) {
-                Ok(directory) => {
-                    let at = nix::sys::stat::fstat(&directory)?;
-                    Some((directory, at))
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-                Err(error) => return Err(error),
-            };
-            directories.entry(parent_name).or_insert(found)
-        }
-    };
-    let Some((directory, within)) = found_directory else {
+    // A directory is found once for the files after one another in it, and
+    // only the last one found is held.
+    if last.as_ref().is_none_or(|found| found.way != parent) {
+        *last = None;
+        let directory = match crate::way::existing(top, parent) {
+            Ok(directory) => {
+                let at = nix::sys::stat::fstat(&directory)?;
+                Some((directory, at))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        *last = Some(Found {
+            way: parent.to_vec(),
+            directory,
+        });
+    }
+    let Some(Found {
+        directory: Some((directory, within)),
+        ..
+    }) = last.as_ref()
+    else {
         return Ok(Told::Not);
     };
     let size_told = |found: &FileStat| {
@@ -430,7 +480,10 @@ fn as_told(
         return Ok(Told::NotInMemory);
     }
     match holds(&opened, &file.bytes) {
-        true => Ok(Told::There(directory.try_clone()?, name.to_vec())),
+        true => {
+            touched.left(directory, parent, name)?;
+            Ok(Told::There)
+        }
         false => Ok(Told::Not),
     }
 }
@@ -491,7 +544,8 @@ fn holds(opened: &OwnedFd, told: &[u8]) -> bool {
     }
 }
 
-/// Syncs the data of every staged file, a few at once.
+/// Syncs the data of every staged file, a few at once, each opened again
+/// in the directory it holds and let go once synced.
 fn synced_together<'a>(staged: impl Iterator<Item = &'a crate::machine::Staged>) -> io::Result<()> {
     const AT_ONCE: usize = 16;
     let staged: Vec<&crate::machine::Staged> = staged.collect();
@@ -499,7 +553,9 @@ fn synced_together<'a>(staged: impl Iterator<Item = &'a crate::machine::Staged>)
     std::thread::scope(|scope| {
         let syncing: Vec<_> = staged
             .chunks(share)
-            .map(|some| scope.spawn(move || some.iter().try_for_each(|staged| staged.sync_data())))
+            .map(|some| {
+                scope.spawn(move || some.iter().try_for_each(|staged| staged.sync_data_again()))
+            })
             .collect();
         syncing.into_iter().try_for_each(|syncing| {
             syncing
@@ -601,7 +657,7 @@ fn remove(
             ),
         }
     }
-    touched.add(directory, name)
+    touched.add(&directory, parent, name)
 }
 
 fn read_at(directory: &OwnedFd, name: &[u8]) -> io::Result<Vec<u8>> {

@@ -364,6 +364,39 @@ async fn reaches_init_through_the_worker_the_machine_is_on() {
     drop(sftp);
     std::fs::remove_file(root.join(worker::OTHER_OFFSET)).unwrap();
 
+    // A read answered with more than was asked fails: what comes past the
+    // length asked is never kept, nor handed to the client.
+    std::fs::write(root.join(worker::BEFORE_OPEN), b"").unwrap();
+    std::fs::write(root.join(worker::MORE_THAN_ASKED), b"").unwrap();
+    let channel = handle.channel_open_session().await.unwrap();
+    channel.request_subsystem(true, "sftp").await.unwrap();
+    let sftp = russh_sftp::client::SftpSession::new(channel.into_stream())
+        .await
+        .unwrap();
+    let mut file = sftp.open("/inside.txt").await.unwrap();
+    let mut read = Vec::new();
+    let fetched = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        file.read_to_end(&mut read),
+    )
+    .await
+    .expect("the read ends: more than was asked is never handed on, and asked past again");
+    assert!(
+        fetched.is_err(),
+        "more than was asked is a failure: {} bytes",
+        read.len()
+    );
+    drop(file);
+    assert!(
+        sftp.open_with_flags("/inside.txt", russh_sftp::protocol::OpenFlags::WRITE)
+            .await
+            .is_err(),
+        "a file opened for writing whole is refused as well"
+    );
+    drop(sftp);
+    std::fs::remove_file(root.join(worker::MORE_THAN_ASKED)).unwrap();
+    std::fs::remove_file(root.join(worker::BEFORE_OPEN)).unwrap();
+
     // Under an init from before `Open`, a session reads its files at their
     // path, as before: they are read all the same.
     std::fs::write(root.join(worker::BEFORE_OPEN), b"").unwrap();

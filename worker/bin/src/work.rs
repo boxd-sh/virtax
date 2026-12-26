@@ -1346,6 +1346,10 @@ pub struct Worker<C, P> {
     /// at every pass, and until then no machine without a vmm known here is
     /// started.
     unanswered: BTreeSet<PathBuf>,
+    /// The machines found running in a vmm here, at the start or once their
+    /// vmm answered: whether this worker is still named as their disks'
+    /// holder is looked at once (`hold_found_again`).
+    found: BTreeSet<MachineId>,
     /// The nets of the machines found running at start, whose taps take this
     /// worker's program once the first pass has applied the routes.
     found_running: Option<Vec<(MachineId, Vec<crate::state::Net>)>>,
@@ -1917,10 +1921,10 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             .lock()
             .expect("the network is not poisoned")
             .outside_written();
-        let Some((card, nets)) = written else {
+        let Some((card, nets, unanswered)) = written else {
             return;
         };
-        let held = virtax_network::outside_holds(&card, &nets);
+        let held = virtax_network::outside_holds(&card, &nets, unanswered);
         if held.is_ok() && self.outside_unread.swap(false, Ordering::SeqCst) {
             tracing::info!(%card, "the outside card's table is read back again");
         }
@@ -1930,7 +1934,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 let mut network = network.lock().expect("the network is not poisoned");
                 // An apply between the copy and the look wrote another set:
                 // the look compared the host with what is no longer meant.
-                if network.outside_written() != Some((card.clone(), nets.clone())) {
+                if network.outside_written() != Some((card.clone(), nets.clone(), unanswered)) {
                     return;
                 }
                 tracing::warn!(%card, nets = nets.len(), "the outside card's table is not on the host as the worker wrote it (something else on the host changed or wiped it): it is written again, and machines reach the outside again");
@@ -3105,6 +3109,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             absent: None,
             woken,
             unanswered: BTreeSet::new(),
+            found: BTreeSet::new(),
             found_running: Some(Vec::new()),
             copies: BTreeMap::new(),
             send_again: BTreeMap::new(),
@@ -3978,6 +3983,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             }
             Ok(Holding::Machine(id, phase, has, boots, ..)) => {
                 tracing::info!(%id, %phase, socket = %socket.display(), "found a machine running");
+                self.found.insert(id.clone());
                 if let Some(found) = &mut self.found_running {
                     found.push((id.clone(), has.nets.clone()));
                 }
@@ -4582,6 +4588,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             }
             kept
         });
+        self.hold_found_again(&state);
         self.drop_idle_volumes(&state);
         self.drop_removed_not_served(&state);
         self.freeze_what_the_state_froze(&state);
@@ -4608,9 +4615,69 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         record_machine_counts(&state, &node);
     }
 
+    /// Names this worker again as the holder of the disks of each machine
+    /// found running here whose disk the state has open here and held by
+    /// none, as a build before left it once its vmm answered late: it
+    /// reports the phase the machine is in, as at any transition, which names
+    /// it. Looked at once for each machine found, at the first pass that
+    /// follows the cluster; only a machine the state has here in the phase
+    /// its vmm says, wanted so, and not moving.
+    fn hold_found_again(&mut self, state: &State) {
+        if self.found.is_empty() || !self.shared.parts.cluster.follows_now() {
+            return;
+        }
+        let node = self.shared.node();
+        for id in std::mem::take(&mut self.found) {
+            let Some(seen) = self.slots.get(&id).and_then(|slot| slot.seen.as_ref()) else {
+                continue;
+            };
+            let Some(machine) = state.machines.get(&id) else {
+                continue;
+            };
+            let settled = machine.on.as_ref() == Some(&node)
+                && machine.phase == seen.phase
+                && machine.wanted == seen.phase
+                && matches!(seen.phase, Phase::Running | Phase::Paused)
+                && machine.moving.is_none()
+                && machine.arriving.is_none();
+            let unheld: Vec<&VolumeName> = machine
+                .disks
+                .iter()
+                .map(|disk| &disk.volume)
+                .filter(|volume| {
+                    state.volumes.get(*volume).is_some_and(|volume| {
+                        volume.open.as_ref() == Some(&node) && volume.held.is_none()
+                    })
+                })
+                .collect();
+            if settled && !unheld.is_empty() {
+                tracing::warn!(%id, phase = %seen.phase, disks = ?unheld, "a machine found running here has disks open here that the cluster says no worker holds: this worker reports its phase again, which names it their holder");
+                self.shared.report(&id, seen.phase);
+            }
+        }
+    }
+
     /// The disks of every machine this worker has or works on, as the state
-    /// lists them and as their vmms hold them.
+    /// lists them and as their vmms hold them; and while a vmm here has not
+    /// said what it holds, those of every machine the state places here
+    /// with no vmm known here, as any of them may be that vmm's and run on.
     fn in_use(&self, state: &State) -> BTreeSet<VolumeName> {
+        let node = self.shared.node();
+        let unknown: Vec<VolumeName> = match self.unanswered.is_empty() {
+            true => Vec::new(),
+            false => state
+                .machines
+                .iter()
+                .filter(|(id, machine)| {
+                    machine.on.as_ref() == Some(&node)
+                        && self
+                            .slots
+                            .get(*id)
+                            .is_none_or(|slot| slot.running.is_none())
+                })
+                .flat_map(|(_, machine)| machine.disks.iter().map(|disk| disk.volume.clone()))
+                .collect(),
+        };
         self.slots
             .iter()
             .filter(|(_, slot)| slot.busy.is_some() || slot.seen.is_some())
@@ -4623,6 +4690,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                     .chain(slot.seen.iter().flat_map(|seen| &seen.has.blocks))
                     .map(|disk| disk.volume.clone())
             })
+            .chain(unknown)
             .collect()
     }
 

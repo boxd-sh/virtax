@@ -319,3 +319,52 @@ fn on_aarch64_the_worker_boots_the_guest_s_image_with_no_firmware() {
         "AVIC and APICv are set up on x86_64 alone"
     );
 }
+
+const UNANSWERED_UNIT: &str = include_str!("../node/systemd/virtax-unanswered.service");
+const WORKER_PROGRAM: &str = include_str!("../../worker/bin/src/main.rs");
+
+#[test]
+fn the_host_loads_what_the_worker_kept_for_its_boot_before_its_network_is_up() {
+    let kept = "/var/lib/virtax/worker/unanswered.nft";
+    assert!(
+        WORKER_PROGRAM.contains(&format!("const UNANSWERED: &str = \"{kept}\";")),
+        "the worker keeps it where the unit reads it"
+    );
+    for line in [
+        "DefaultDependencies=no".to_owned(),
+        "After=local-fs.target systemd-modules-load.service".to_owned(),
+        "Before=network-pre.target shutdown.target".to_owned(),
+        "Wants=network-pre.target".to_owned(),
+        format!("ConditionPathExists={kept}"),
+        "Type=oneshot".to_owned(),
+        format!("ExecStart=/usr/sbin/nft -f {kept}"),
+        "WantedBy=sysinit.target".to_owned(),
+    ] {
+        assert!(
+            UNANSWERED_UNIT.lines().any(|seen| seen == line),
+            "{line}: {UNANSWERED_UNIT}"
+        );
+    }
+    assert!(
+        !UNANSWERED_UNIT.contains("network-online"),
+        "{UNANSWERED_UNIT}"
+    );
+}
+
+#[test]
+fn a_worker_s_host_is_given_the_unit_by_its_release_and_has_it_enabled() {
+    let script = include_str!("../node/install-node.sh");
+    assert!(script.contains(
+        "install_unit \"$unpack/systemd/virtax-unanswered.service\" virtax-unanswered.service"
+    ));
+    assert!(script.contains("systemctl enable virtax-unanswered.service >/dev/null"));
+    let marked = sh(&format!(
+        "{}\nmark_restart virtax-unanswered.service && echo marked",
+        crate::up::install_node_function("mark_restart").expect("mark_restart")
+    ));
+    assert_eq!(
+        marked.trim(),
+        "marked",
+        "the unit is known and restarts nothing"
+    );
+}

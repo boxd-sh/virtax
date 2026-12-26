@@ -23,7 +23,8 @@ use crate::things::matches;
 /// refused before it is proposed when it holds no PEM certificate, for the
 /// certificate's secret, or no PEM private key, for its key's: the pair can
 /// never be shown with it. That the two go together is not asked here: they
-/// are set one after the other.
+/// are set one after the other. Of certificates that name the same secret,
+/// the refusal names the pair of the one taken first.
 fn certificates_take(
     state: &virtax_cluster::state::State,
     store: &str,
@@ -33,9 +34,10 @@ fn certificates_take(
     let named = |secret: Option<&SecretRef>| {
         secret.is_some_and(|secret| secret.store == store && secret.name == name)
     };
-    for kept in state
-        .table::<virtax_cluster::state::Certificates>()
-        .in_order()
+    // The first taken that refuses it names its pair in the refusal. Every
+    // certificate is asked, one not numbered too (below the fifth rules).
+    let certificates = state.table::<virtax_cluster::state::Certificates>();
+    for kept in state.in_taken_order::<virtax_cluster::state::Certificates>(certificates.in_order())
     {
         let Some(Source::Secrets(secrets)) = kept
             .certificate
