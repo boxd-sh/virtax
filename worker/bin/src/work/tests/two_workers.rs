@@ -3400,3 +3400,101 @@ async fn a_disk_whose_warm_was_never_answered_is_let_go_once_unplugged() {
     until_let_go(&bench, "dsk-w", "an unplug of a disk never warmed").await;
     bench.down().await;
 }
+
+/// RemoveDisk of `disk`, and the record has it no more.
+async fn removed(bench: &Bench, disk: &str) {
+    bench
+        .propose(cluster::change::Change::RemoveDisk(cluster::RemoveDisk {
+            disk: disk.into(),
+        }))
+        .await;
+    assert!(
+        bench
+            .agreed()
+            .table::<virtax_cluster::state::Disks>()
+            .get(&String::from(disk))
+            .is_none(),
+        "{disk} is removed"
+    );
+}
+
+/// A disk let go once, then plugged into its machine again and unplugged
+/// while its worker's pass is held, so that the worker never takes the
+/// plug up: the record has it held by that worker again, and the worker,
+/// which let it go before, lets it go again.
+async fn plugged_again_while_its_worker_is_busy(applies: Option<cluster::Applies>, place: u8) {
+    let bench = Bench::up(place, applies).await;
+    bench.machine("mch-p", "worker-1").await;
+    bench.disk("dsk-p", DISK).await;
+    bench.propose(plugging("mch-p", "spare", "dsk-p")).await;
+    bench.propose(unplugging("mch-p", "spare")).await;
+    until_let_go(&bench, "dsk-p", "its first unplug").await;
+    let held = bench.sides[1].hold.arm();
+    tokio::time::timeout(PATIENCE, held.reached.cancelled())
+        .await
+        .expect("a pass of worker-1 is held");
+    bench.propose(plugging("mch-p", "spare", "dsk-p")).await;
+    bench.propose(unplugging("mch-p", "spare")).await;
+    assert_eq!(
+        holder_of(&bench, "dsk-p"),
+        (Some("worker-1".to_owned()), None),
+        "held by worker-1 again, open nowhere"
+    );
+    held.released.cancel();
+    until_let_go(&bench, "dsk-p", "its second unplug, never taken up").await;
+    removed(&bench, "dsk-p").await;
+    bench.down().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disk_plugged_again_while_its_worker_is_busy_is_let_go_again() {
+    plugged_again_while_its_worker_is_busy(None, 4).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn below_the_eleventh_rules_a_disk_plugged_again_while_its_worker_is_busy_is_let_go_again() {
+    plugged_again_while_its_worker_is_busy(Some(cluster::Applies { from: 5, to: 10 }), 5).await;
+}
+
+/// The SDKs' stage, as each of their programs orders it: a spare disk made,
+/// plugged into a running machine and taken out a second after, another a
+/// millisecond after, and a third plugged again two minutes after it was
+/// taken out; each is let go and removed.
+async fn the_sdk_stage(applies: Option<cluster::Applies>, place: u8) {
+    let bench = Bench::up(place, applies).await;
+    bench.machine("mch-s", "worker-1").await;
+    for (disk, after) in [("dsk-second", 1000), ("dsk-milli", 1)] {
+        bench.disk(disk, DISK).await;
+        bench.propose(plugging("mch-s", "spare", disk)).await;
+        tokio::time::sleep(Duration::from_millis(after)).await;
+        bench.propose(unplugging("mch-s", "spare")).await;
+        until_let_go(&bench, disk, "its unplug").await;
+        removed(&bench, disk).await;
+    }
+    // Plugged and taken out, and plugged again two minutes later: served
+    // there, and once taken out again let go and removed.
+    bench.disk("dsk-minutes", DISK).await;
+    bench
+        .propose(plugging("mch-s", "spare", "dsk-minutes"))
+        .await;
+    bench.propose(unplugging("mch-s", "spare")).await;
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    bench
+        .propose(plugging("mch-s", "spare", "dsk-minutes"))
+        .await;
+    until_served_on(&bench, 1, "dsk-minutes").await;
+    bench.propose(unplugging("mch-s", "spare")).await;
+    until_let_go(&bench, "dsk-minutes", "its unplug after it was served").await;
+    removed(&bench, "dsk-minutes").await;
+    bench.down().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spare_plugged_and_taken_out_at_once_is_let_go_and_removed() {
+    the_sdk_stage(None, 6).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn below_the_eleventh_rules_a_spare_plugged_and_taken_out_at_once_is_let_go_and_removed() {
+    the_sdk_stage(Some(cluster::Applies { from: 5, to: 10 }), 8).await;
+}
