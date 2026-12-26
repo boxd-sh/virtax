@@ -438,7 +438,10 @@ impl Ninth {
             }));
         }
         self.raised = self.changes.len();
-        self.push(C::RaiseRules(proto::RaiseRules { to: 9 }));
+        self.push(C::RaiseRules(proto::RaiseRules {
+            to: 9,
+            judged: Vec::new(),
+        }));
     }
 
     fn pin(&mut self, gate: Gate, disk: &str, pinned: bool, to: &[&str]) {

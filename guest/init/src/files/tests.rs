@@ -789,6 +789,29 @@ async fn set_changes_the_mode_the_size_and_the_times_and_nothing_else() {
     );
 }
 
+/// The size is made before the mode: an owner who asks a mode without its own
+/// write and a size in one set gets both.
+#[tokio::test]
+async fn set_makes_the_size_before_the_mode() {
+    // SAFETY: getuid cannot fail.
+    if unsafe { libc::getuid() } == 0 {
+        return;
+    }
+    let machine = Machine::start().await;
+    machine.write(b"/f", b"0123456789").await.unwrap();
+    fs::set_permissions(machine.at("f"), fs::Permissions::from_mode(0o644)).unwrap();
+    let set = machine
+        .set(SetRequest {
+            mode: Some(0o444),
+            size: Some(2),
+            ..set_of(b"/f")
+        })
+        .await
+        .unwrap();
+    assert_eq!((set.mode, set.size), (0o444, 2));
+    assert_eq!(fs::read(machine.at("f")).unwrap(), b"01");
+}
+
 #[tokio::test]
 async fn set_follows_a_symlink_and_a_size_is_for_a_regular_file_only() {
     let machine = Machine::start().await;

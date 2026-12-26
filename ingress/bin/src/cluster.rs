@@ -615,6 +615,19 @@ fn certificate(
                 before: Vec::new(),
             });
         };
+        // From the eleventh rules the record keeps the pair the cluster last
+        // found whole and covering its hosts: every node shows that one.
+        if let Some(pair) = &kept.shown {
+            shown.borrow_mut().remove(&described.id);
+            return Ok(Certificate {
+                id: CertificateId::from(described.id.as_str()),
+                hostnames,
+                names: Some(crate::pair::names(&pair.chain)),
+                chain: pair.chain.clone(),
+                key: opened(kek, &pair.key)?,
+                before: Vec::new(),
+            });
+        }
         let chain = secret(stores, kek, secrets.certificate.as_ref());
         let key = secret(stores, kek, secrets.key.as_ref());
         let why = match (&chain, &key) {
@@ -1304,6 +1317,37 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![only.0],
             "the renewals for *.app.example.test before the newest are let go"
+        );
+    }
+
+    /// From the eleventh rules a certificate made elsewhere is shown with
+    /// the pair the record keeps, whatever its secrets hold now: every node
+    /// shows that one.
+    #[test]
+    fn a_certificate_is_shown_with_the_pair_the_record_keeps() {
+        let kek = kek();
+        let (chain, key) = pair(&["*.app.example.test", "api.example.test"]);
+        let (kept_chain, kept_key) = pair(&["*.app.example.test", "api.example.test"]);
+        let mut state = from_secrets(state(), &chain, &key);
+        let mut kept = state
+            .table::<virtax_cluster::state::Certificates>()
+            .get(&"c1".to_owned())
+            .cloned()
+            .unwrap();
+        kept.shown = Some(proto::ShownPair {
+            chain: kept_chain.clone(),
+            key: kek::seal(&kek, kept_key.as_bytes()).unwrap(),
+        });
+        let Ok(_) = state.put::<virtax_cluster::state::Certificates>(kept);
+        let view = view(&state, Some(&kek));
+        let c1 = CertificateId::from("c1");
+        let shown = view.certificate(&c1).unwrap();
+        assert_eq!(shown.chain, kept_chain);
+        assert_eq!(shown.key, kept_key);
+        assert_eq!(
+            view.certificate_for(&c1, "api.example.test")
+                .map(|pair| pair.chain.clone()),
+            Some(kept_chain)
         );
     }
 

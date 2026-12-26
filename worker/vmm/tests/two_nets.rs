@@ -177,7 +177,10 @@ async fn run(channel: &Channel, command: &[&str]) -> String {
         match said {
             written::Written::Output(bytes) => output.push_str(&String::from_utf8_lossy(&bytes)),
             written::Written::Exited(_) => break,
-            written::Written::Errors(_) | written::Written::Taken(_) => {}
+            written::Written::Errors(_)
+            | written::Written::Taken(_)
+            | written::Written::Joined(_)
+            | written::Written::Missed(_) => {}
         }
     }
     output.trim().to_owned()

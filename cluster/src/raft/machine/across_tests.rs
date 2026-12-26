@@ -37,6 +37,7 @@ fn sent() -> State {
     let raise = proto::Change {
         change: Some(proto::change::Change::RaiseRules(proto::RaiseRules {
             to: 5,
+            judged: Vec::new(),
         })),
     };
     let _ = apply::apply_to(&mut state, raise);

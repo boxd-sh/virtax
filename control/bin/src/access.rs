@@ -74,8 +74,9 @@ const WHAT_LONGEST: usize = 512;
 /// How many sign-ins begun and pairings asked for may wait at once, each of
 /// them: each waits at most ten minutes, so this lets a hundred a minute
 /// begin; past it, a new one is refused until some are done or have lasted
-/// their time.
-const WAITING_AT_MOST: usize = 1000;
+/// their time. The cluster holds the same bound at the change from the
+/// eleventh rules, so it is the cluster's one number.
+const WAITING_AT_MOST: usize = virtax_cluster::apply::WAITING_AT_MOST;
 
 /// Why a new sign-in or pairing is refused as the request comes in: as
 /// many of its kind as may are waiting already, not yet lasted their time

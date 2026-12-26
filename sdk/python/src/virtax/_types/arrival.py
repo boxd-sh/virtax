@@ -9,7 +9,7 @@ from .machine import Placed
 
 __all__ = ["Arrival", "Arrived", "CalledOff", "Doing", "Overtaken"]
 
-Doing = Literal["move", "hibernation", "start"]
+Doing = Literal["move", "hibernation", "start", "run"]
 """What a worker was doing for a machine when it called it off."""
 
 

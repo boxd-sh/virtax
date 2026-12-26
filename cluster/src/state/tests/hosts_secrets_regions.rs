@@ -537,6 +537,7 @@ fn stores_keys_and_credentials_through_every_change_keep_their_indexes_touched_a
             secret: Some(secret("c")),
             sealed: vec![4],
             made: None,
+            judged: Vec::new(),
         }),
     );
     assert_eq!(
@@ -550,6 +551,7 @@ fn stores_keys_and_credentials_through_every_change_keep_their_indexes_touched_a
             store: String::from("s-1"),
             sealed: sealed(&["a", "c"]),
             made: None,
+            judged: Vec::new(),
         }),
     );
     done(
@@ -1118,6 +1120,7 @@ fn a_store_written_in_place_answers_the_store_as_written() {
             secret: Some(secret("c")),
             sealed: vec![4],
             made: None,
+            judged: Vec::new(),
         }),
         "s-1",
         store_shown,
@@ -1129,6 +1132,7 @@ fn a_store_written_in_place_answers_the_store_as_written() {
             store: String::from("s-1"),
             sealed: sealed(&["a", "d"]),
             made: None,
+            judged: Vec::new(),
         }),
         "s-1",
         store_shown,

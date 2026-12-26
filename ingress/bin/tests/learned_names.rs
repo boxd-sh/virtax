@@ -173,7 +173,7 @@ async fn an_ingress_node_serves_every_host_zone_and_certificate_in_the_order_of_
         let node = ingress(&common, ingress_at, keep.path()).await;
         propose(
             &control.cluster,
-            change::Change::RaiseRules(proto::RaiseRules { to: 4 }),
+            change::Change::RaiseRules(proto::RaiseRules { to: 4, judged: Vec::new() }),
         )
         .await;
         control

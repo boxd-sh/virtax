@@ -416,6 +416,7 @@ impl Proposer {
             change: Some(crate::proto::change::Change::RaiseRules(
                 crate::proto::RaiseRules {
                     to: self.applies.to,
+                    judged: Vec::new(),
                 },
             )),
         };
@@ -839,6 +840,7 @@ fn report_kind(change: &Change) -> Option<&'static str> {
         Some(Reported::Dropped(_)) => "Dropped",
         Some(Reported::Local(_)) => "Local",
         Some(Reported::HoldsNothing(_)) => "HoldsNothing",
+        Some(Reported::Reached(_)) => "Reached",
     })
 }
 

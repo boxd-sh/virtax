@@ -32,7 +32,10 @@ pub(super) fn generated() -> Vec<proto::Change> {
 /// The change that raises the cluster's rules to `to`.
 pub(super) fn raise(to: u32) -> proto::Change {
     proto::Change {
-        change: Some(Kind::RaiseRules(proto::RaiseRules { to })),
+        change: Some(Kind::RaiseRules(proto::RaiseRules {
+            to,
+            judged: Vec::new(),
+        })),
     }
 }
 

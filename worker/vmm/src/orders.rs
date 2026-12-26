@@ -43,6 +43,8 @@ struct Held {
     ending: bool,
     /// Why the machine's last run ended by itself, until it boots again.
     why_ended: Option<String>,
+    /// Whether that end was a fault.
+    faulted: bool,
 }
 
 enum Holding {
@@ -112,10 +114,12 @@ fn stopped_by(held: &mut Held, ending: Ending) {
         Ending::PowerOff => {
             tracing::info!(machine = %held.machine.id, "the machine powered itself off");
             held.why_ended = Some(String::from(SWITCHED_OFF));
+            held.faulted = false;
         }
         Ending::Crash(reason) => {
             tracing::error!(machine = %held.machine.id, %reason, "the machine crashed");
             held.why_ended = Some(reason);
+            held.faulted = true;
         }
     }
     held.phase = Phase::Stopped;
@@ -143,6 +147,7 @@ fn busy(held: &Held) -> proto::Busy {
         lost: held.vm.as_ref().map_or_else(Vec::new, Vm::lost),
         reset: held.vm.as_ref().map_or_else(Vec::new, Vm::reset),
         why_ended: held.why_ended.clone(),
+        faulted: held.faulted,
     }
 }
 
@@ -850,6 +855,7 @@ impl Shared {
         held.run = run;
         held.boots += 1;
         held.why_ended = None;
+        held.faulted = false;
         sized(held);
         let runtime = tokio::runtime::Handle::current();
         let shared = self.clone();
@@ -1187,6 +1193,7 @@ impl vmm_server::Vmm for Orders {
                 prepared: None,
                 ending: false,
                 why_ended: None,
+                faulted: false,
             };
             if let Some(sink) = &shared.telemetry {
                 sink.set_machine(Some(held.machine.id.as_str().to_owned()));

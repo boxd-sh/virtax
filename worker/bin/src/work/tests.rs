@@ -447,6 +447,7 @@ mod brought;
 mod calledoff;
 mod coming;
 mod disks;
+mod environment_gone;
 mod fetched;
 mod forgotten;
 mod giving_up;
@@ -1284,6 +1285,7 @@ impl FakeVmm {
                 && held.restored.is_none()
                 && !self.9.load(std::sync::atomic::Ordering::SeqCst),
             why_ended: held.why_ended.clone(),
+            faulted: held.why_ended.is_some(),
         }))
     }
 
@@ -7444,6 +7446,7 @@ async fn a_layer_of_memory_held_already_from_an_earlier_try_is_brought_again_who
         stalls: 0,
         fresh: 0,
         why_ended: None,
+        faulted: false,
         ended: None,
     };
     hand.bring(None, std::slice::from_ref(&layer))

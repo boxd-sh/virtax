@@ -83,10 +83,12 @@ fn superblock(file: &File, path: &Path) -> Result<Superblock, FinishError> {
     }
     let block_size = 1024u64 << word(24).min(6);
     let blocks = u64::from(word(4)) | u64::from(word(0x150)) << 32;
-    Ok(Superblock {
-        bytes: blocks * block_size,
-        block_size,
-    })
+    let bytes = blocks
+        .checked_mul(block_size)
+        .ok_or_else(|| FinishError::NotExt4 {
+            path: path.to_owned(),
+        })?;
+    Ok(Superblock { bytes, block_size })
 }
 
 fn run(
@@ -161,4 +163,39 @@ pub fn finish(path: &Path, size: u64) -> Result<(), FinishError> {
     run(Tool::Resize2fs, &[], path, &[&blocks], &[0])?;
     run(Tool::Tune2fs, &["-O", "has_journal"], path, &[], &[0])?;
     run(Tool::E2fsck, &["-f", "-y"], path, &[], &corrected)
+}
+
+#[cfg(test)]
+mod superblock_tests {
+    use std::os::unix::fs::FileExt;
+
+    use super::*;
+
+    /// A superblock of `blocks` blocks of 64 KiB.
+    fn with_blocks(blocks: u64) -> (tempfile::NamedTempFile, Result<Superblock, FinishError>) {
+        let file = tempfile::NamedTempFile::new().expect("a temporary file");
+        let mut block = [0u8; 1024];
+        block[4..8].copy_from_slice(&(blocks as u32).to_le_bytes());
+        block[24..28].copy_from_slice(&6u32.to_le_bytes());
+        block[56..58].copy_from_slice(&EXT4_MAGIC.to_le_bytes());
+        block[0x150..0x154].copy_from_slice(&((blocks >> 32) as u32).to_le_bytes());
+        file.as_file()
+            .write_all_at(&block, SUPERBLOCK_AT)
+            .expect("the superblock is written");
+        let found = superblock(file.as_file(), file.path());
+        (file, found)
+    }
+
+    /// A file system whose size in bytes is more than a u64 holds is no ext4
+    /// file system this takes, never one of a size wrapped around.
+    #[test]
+    fn a_size_past_what_a_u64_holds_is_not_ext4() {
+        let (_file, found) = with_blocks(1 << 48);
+        assert!(matches!(found, Err(FinishError::NotExt4 { .. })));
+        let (_file, found) = with_blocks((1 << 48) - 1);
+        assert_eq!(
+            found.expect("a size that fits").bytes,
+            ((1 << 48) - 1) << 16
+        );
+    }
 }

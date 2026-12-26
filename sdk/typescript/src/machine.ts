@@ -129,7 +129,7 @@ interface MachineCommon extends Described {
   /** Why the machine is not yet as it is wanted, in plain words, when that is known; gone once it is as wanted. */
   readonly waiting?: string;
   /** The last move, hibernation or start of the machine that was called off, why and when. A start is called off when nothing can ever make it happen, as when the point the machine was to carry on from has failed: the machine then rests stopped. It goes as soon as a later move, hibernation or start is asked for. */
-  readonly calledOff?: { readonly doing: "move" | "hibernation" | "start"; readonly why: string; readonly at: Date };
+  readonly calledOff?: { readonly doing: "move" | "hibernation" | "start" | "run"; readonly why: string; readonly at: Date };
   readonly moving?: NodeName;
   /** There from the change that moved the machine to the worker it is on until that worker says it runs, or is paused, there: the worker it came from still holds it still, whole, and it may still be brought back (`back`). */
   readonly arriving?: { readonly from: NodeName };
@@ -250,7 +250,7 @@ export interface ExecOptions extends Cancel {
  */
 export type Arrival =
   | { readonly arrived: Machine }
-  | { readonly calledOff: Machine; readonly doing: "move" | "hibernation" | "start"; readonly why: string }
+  | { readonly calledOff: Machine; readonly doing: "move" | "hibernation" | "start" | "run"; readonly why: string }
   | { readonly overtaken: Machine };
 
 /**

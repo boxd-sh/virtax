@@ -65,7 +65,7 @@ export type Placed = {
   on?: NodeName;
   phase: Phase;
   wanted: Phase;
-  calledOff?: { doing: "move" | "hibernation" | "start"; why: string; at: string };
+  calledOff?: { doing: "move" | "hibernation" | "start" | "run"; why: string; at: string };
   waiting?: string;
   needs?: Needs;
 } & Described & Made;
