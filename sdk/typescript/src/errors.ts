@@ -133,6 +133,7 @@ export type Failure = { readonly message: string } & (
   | { class: "exhausted"; code: "no-space"; path: string }
   | { class: "unavailable"; code: "io-error"; path: string }
   | { class: "unavailable"; code: "no-provider" }
+  | { class: "unavailable"; code: "issuer-not-https" }
   | { class: "unavailable"; code: "api-unreachable" | "connection-lost" | "certificate-refused" | "timed-out" | "outcome-unknown" | "cancelled" | "closed" }
   | { class: FailureClass; code: string; proposed: true }
 );

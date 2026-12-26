@@ -11,7 +11,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use tonic::Code;
 
-use super::{ISSUER_NOT_HTTPS, Signing};
+use super::{ISSUER_NOT_HTTPS, Signing, same_issuer};
 
 const CLIENT: &str = "virtax";
 
@@ -94,7 +94,14 @@ async fn signed_in(
     issuer: &str,
     answers: &Answers,
 ) -> Result<virtax_cluster::proto::Person, tonic::Status> {
-    let signing = signing();
+    signed_in_by(&signing(), issuer, answers).await
+}
+
+async fn signed_in_by(
+    signing: &Signing,
+    issuer: &str,
+    answers: &Answers,
+) -> Result<virtax_cluster::proto::Person, tonic::Status> {
     let provider = configured(issuer);
     let (attempt, _, nonce) = signing.begin(&provider).await?;
     *answers.nonce.lock().expect("not poisoned") = nonce.clone();
@@ -135,7 +142,12 @@ async fn a_configuration_that_names_another_issuer_vouches_for_no_one() {
         ..Default::default()
     })
     .await;
-    assert!(signed_in(&at, &answers).await.is_err());
+    let refused = signed_in(&at, &answers).await.expect_err("refused");
+    assert_eq!(refused.code(), Code::Unavailable);
+    assert_eq!(
+        refused.message(),
+        "the provider's configuration names another issuer than the one configured"
+    );
 }
 
 #[tokio::test]
@@ -172,7 +184,11 @@ async fn a_configuration_found_elsewhere_than_the_issuer_is_not_followed() {
         ..Default::default()
     })
     .await;
-    assert!(signed_in(&at, &answers).await.is_err());
+    let refused = signed_in(&at, &answers).await.expect_err("refused");
+    assert_eq!(
+        refused.message(),
+        "the provider redirects its configuration elsewhere"
+    );
 }
 
 #[tokio::test]
@@ -199,6 +215,138 @@ async fn an_issuer_not_reached_over_https_is_refused_at_once_saying_so() {
     .await
     .expect("refused at once, nothing asked of it")
     .expect_err("refused");
-    assert_eq!(refused.code(), Code::FailedPrecondition);
+    assert_eq!(refused.code(), Code::Unavailable);
     assert_eq!(refused.message(), ISSUER_NOT_HTTPS);
+    assert_eq!(
+        crate::failure::detail_name(&refused).as_deref(),
+        Some("virtax.control.access.IssuerNotHttps")
+    );
+    for issuer in [
+        "http://localhost.example.com",
+        "ftp://127.0.0.1",
+        "http://10.0.0.1",
+    ] {
+        let refused = signing()
+            .begin(&configured(issuer))
+            .await
+            .expect_err("refused");
+        assert_eq!(refused.message(), ISSUER_NOT_HTTPS, "{issuer}");
+    }
+}
+
+#[test]
+fn an_issuer_is_the_same_whatever_the_case_of_its_host_its_default_port_or_a_last_slash() {
+    for (one, other) in [
+        ("https://Accounts.Google.com", "https://accounts.google.com"),
+        (
+            "https://kc.example.com:443/realms/x",
+            "https://kc.example.com/realms/x/",
+        ),
+        (
+            "HTTPS://kc.example.com/realms/x/",
+            "https://kc.example.com/realms/x",
+        ),
+        ("http://localhost.:8080/", "http://localhost:8080"),
+    ] {
+        assert!(same_issuer(one, other), "{one} and {other}");
+    }
+    for (one, other) in [
+        (
+            "https://kc.example.com/realms/X",
+            "https://kc.example.com/realms/x",
+        ),
+        (
+            "https://kc.example.com:8443/realms/x",
+            "https://kc.example.com/realms/x",
+        ),
+        (
+            "http://kc.example.com/realms/x",
+            "https://kc.example.com/realms/x",
+        ),
+        (
+            "https://kc.example.com/realms/x?tenant=a",
+            "https://kc.example.com/realms/x?tenant=a",
+        ),
+        (
+            "https://accounts.google.com",
+            "https://accounts.google.com.evil.test",
+        ),
+    ] {
+        assert!(!same_issuer(one, other), "{one} and {other}");
+    }
+}
+
+/// A provider on loopback named as the configuration names it: its
+/// configuration says `issuer`, where `issuer` is made of its address.
+async fn named(issuer: impl Fn(&str) -> String) -> (String, Answers) {
+    let (at, answers) = provider(|at| Answers {
+        issuer: issuer(at),
+        ..Default::default()
+    })
+    .await;
+    (issuer(&at), answers)
+}
+
+#[tokio::test]
+async fn a_provider_on_localhost_by_name_vouches_as_on_its_address() {
+    for name in ["localhost", "LocalHost", "localhost."] {
+        let (issuer, answers) = named(|at| at.replace("127.0.0.1", name)).await;
+        signed_in(&issuer, &answers)
+            .await
+            .unwrap_or_else(|refused| panic!("{issuer}: {refused:?}"));
+    }
+}
+
+#[tokio::test]
+async fn a_configured_issuer_written_otherwise_than_the_provider_writes_it_vouches() {
+    let (issuer, answers) = named(|at| at.replace("127.0.0.1", "localhost")).await;
+    let written = format!(
+        "{}/",
+        issuer.replace("http://localhost", "HTTP://LocalHost")
+    );
+    signed_in(&written, &answers)
+        .await
+        .unwrap_or_else(|refused| panic!("{written}: {refused:?}"));
+}
+
+/// A proxy that takes every connection, counts it and answers nothing.
+async fn proxy() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let at = format!("http://{}", listener.local_addr().expect("its address"));
+    let taken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&taken);
+    tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((connection, _)) = listener.accept().await {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            open.push(connection);
+        }
+    });
+    (at, taken)
+}
+
+#[tokio::test]
+async fn a_provider_on_loopback_is_asked_past_any_proxy() {
+    let (through, taken) = proxy().await;
+    let signing = {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        Signing::through(&through)
+    };
+    for name in ["127.0.0.1", "localhost"] {
+        let (issuer, answers) = named(|at| at.replace("127.0.0.1", name)).await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            signed_in_by(&signing, &issuer, &answers),
+        )
+        .await
+        .expect("answered by the provider, not held at the proxy")
+        .unwrap_or_else(|refused| panic!("{issuer}: {refused:?}"));
+    }
+    assert_eq!(
+        taken.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "nothing went to the proxy"
+    );
 }

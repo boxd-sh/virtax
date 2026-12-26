@@ -1700,6 +1700,8 @@ pub enum Unavailable {
     },
     /// The configuration names no provider to sign in with.
     NoProvider,
+    /// The configured issuer is not reached over https: sign-in through it is refused.
+    IssuerNotHttps,
     /// Efi machines of this architecture are not there yet: the firmware for them is not part of virtax. Nothing was
     /// made.
     NoFirmwareThere {
@@ -1740,6 +1742,9 @@ impl Unavailable {
             }
             Self::IoError { .. } => "the disk under the file system failed",
             Self::NoProvider { .. } => "the configuration names no provider to sign in with",
+            Self::IssuerNotHttps { .. } => {
+                "the configured issuer is not reached over https: sign-in through it is refused"
+            }
             Self::NoFirmwareThere { .. } => {
                 "efi machines of arm64 are not there yet: the firmware for them is not part of virtax"
             }
@@ -1779,6 +1784,7 @@ impl fmt::Display for Unavailable {
                 Said::new(self.reason()).field("path", String::from_utf8_lossy(path))
             }
             Self::NoProvider => Said::new(self.reason()),
+            Self::IssuerNotHttps => Said::new(self.reason()),
             Self::NoFirmwareThere { architecture } => {
                 Said::new(self.reason()).field("architecture", architecture)
             }
@@ -1936,6 +1942,10 @@ fn known(name: &str, bytes: &[u8], sentence: &str) -> Option<Error> {
         "virtax.control.access.NoProvider" => {
             let _: api::access::NoProvider = decoded(bytes)?;
             Error::Unavailable(Unavailable::NoProvider)
+        }
+        "virtax.control.access.IssuerNotHttps" => {
+            let _: api::access::IssuerNotHttps = decoded(bytes)?;
+            Error::Unavailable(Unavailable::IssuerNotHttps)
         }
         "virtax.control.access.Refused" => {
             let _: api::access::Refused = decoded(bytes)?;

@@ -137,6 +137,8 @@ message Refused {}
 
 message NoProvider {}
 
+message IssuerNotHttps {}
+
 message NoSuchAttempt {}
 
 message TooManyWaiting {}
