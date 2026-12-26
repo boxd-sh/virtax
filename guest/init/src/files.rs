@@ -316,21 +316,36 @@ impl virtax_init_proto::files::files_server::Files for Files {
             }
             Ok(())
         });
-        let first = answered
-            .recv()
-            .await
-            .ok_or_else(|| Status::internal("the directory's browse ended before it began"))??;
+        // Only the thread holds a sender while the first answer is awaited: a
+        // thread whose work never ran (a user the machine lacks) closes the
+        // answers, and its refusal is said.
+        let watching = answers.downgrade();
+        drop(answers);
+        let first = match answered.recv().await {
+            Some(first) => first?,
+            None => {
+                answer(done).await?;
+                return Err(Status::internal(
+                    "the directory's browse ended before it began",
+                ));
+            }
+        };
         let (fail, failed) = tokio::sync::oneshot::channel();
+        let let_go = || {
+            tracing::debug!("a directory whose caller asked nothing for so long is let go");
+            Status::aborted("the listing was let go: nothing was taken from it for so long")
+        };
         let relaying = async move {
+            // The thread has ended already: there is nothing to relay to.
+            let Some(answers) = watching.upgrade() else {
+                return;
+            };
             loop {
                 let next = tokio::select! {
                     next = asked.message() => next,
                     () = answers.closed() => return,
                     () = tokio::time::sleep(IDLE) => {
-                        tracing::debug!("a directory whose caller asked nothing for so long is let go");
-                        let _ = fail.send(Status::aborted(
-                            "the listing was let go: nothing was taken from it for so long",
-                        ));
+                        let _ = fail.send(let_go());
                         return;
                     }
                 };
@@ -346,8 +361,17 @@ impl virtax_init_proto::files::files_server::Files for Files {
                     }
                     Ok(None) | Err(_) => return,
                 };
-                if ask.send(most).await.is_err() {
-                    return;
+                // A caller that asks ahead of what it reads waits here, and
+                // is let go as one that asks nothing.
+                tokio::select! {
+                    sent = ask.send(most) => if sent.is_err() {
+                        return;
+                    },
+                    () = answers.closed() => return,
+                    () = tokio::time::sleep(IDLE) => {
+                        let _ = fail.send(let_go());
+                        return;
+                    }
                 }
             }
         };

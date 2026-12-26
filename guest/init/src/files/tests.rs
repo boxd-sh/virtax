@@ -1954,3 +1954,74 @@ async fn measure_fs_through_init() {
         median(small).2
     );
 }
+
+/// A browse as a user the machine lacks is refused at once, as a List is:
+/// its work never runs, and its refusal is said.
+#[tokio::test]
+async fn a_directory_browsed_as_a_user_the_machine_lacks_is_refused() {
+    let machine = Machine::start().await;
+    fs::create_dir(machine.at("/home/me/many")).unwrap();
+    let lacked = Some("no-such-user".to_owned());
+    let mut answers = machine
+        .client
+        .clone()
+        .list(ListRequest {
+            path: b"many".to_vec(),
+            user: lacked.clone(),
+        })
+        .await
+        .map(tonic::Response::into_inner);
+    let listed = match &mut answers {
+        Ok(answers) => answers.next().await.expect("an answer").map(|_| ()),
+        Err(status) => Err(status.clone()),
+    }
+    .expect_err("a List is refused");
+    let (ask, asked) = mpsc::channel(2);
+    ask.send(browsing(b"many", lacked)).await.unwrap();
+    let browsed = tokio::time::timeout(
+        Duration::from_secs(5),
+        machine.client.clone().browse(ReceiverStream::new(asked)),
+    )
+    .await
+    .expect("a browse is answered")
+    .map(|_| ())
+    .expect_err("and so is a browse");
+    assert_eq!(browsed.code(), listed.code(), "{browsed:?} {listed:?}");
+    assert_eq!(
+        browsed.message(),
+        "the machine has no such user",
+        "{browsed:?}"
+    );
+}
+
+/// A page asked of none is a whole page, never an empty one that reads as
+/// the end.
+#[tokio::test]
+async fn a_page_asked_of_none_is_a_whole_page() {
+    let machine = Machine::start().await;
+    let at = machine.at("/home/me/some");
+    fs::create_dir(&at).unwrap();
+    for n in 0..3 {
+        fs::write(at.join(format!("f{n}")), b"").unwrap();
+    }
+    let (ask, asked) = mpsc::channel(2);
+    ask.send(browsing(b"some", machine.user.clone()))
+        .await
+        .unwrap();
+    let mut answers = machine
+        .client
+        .clone()
+        .browse(ReceiverStream::new(asked))
+        .await
+        .unwrap()
+        .into_inner();
+    answers.message().await.unwrap().unwrap();
+    ask.send(page_of(0)).await.unwrap();
+    assert_eq!(
+        next_page(&mut answers)
+            .await
+            .unwrap()
+            .map(|page| page.len()),
+        Some(3)
+    );
+}

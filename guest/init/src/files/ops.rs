@@ -266,7 +266,8 @@ pub(crate) const MOST_PAGE: usize = 100;
 
 /// The directory at `given`, browsed: its entry first, then for each page
 /// `asked` gives the most of, at most that many (and MOST_PAGE) of the
-/// entries not yet given, as `list` gives them; an empty page once all are.
+/// entries not yet given, as `list` gives them (a most of 0 is MOST_PAGE); an
+/// empty page once all are.
 /// It ends when nothing more is asked, or no one takes what it says.
 pub(crate) fn browse(
     place: &Place,
@@ -294,7 +295,11 @@ pub(crate) fn browse(
     let mut directory = Dir::from_fd(opened).at(path)?;
     let mut found = directory.iter();
     while let Some(most) = asked.blocking_recv() {
-        let most = usize::try_from(most).unwrap_or(usize::MAX).min(MOST_PAGE);
+        // A page of none would read as the end: one asked so is a whole page.
+        let most = match usize::try_from(most).unwrap_or(usize::MAX) {
+            0 => MOST_PAGE,
+            most => most.min(MOST_PAGE),
+        };
         let mut entries = Vec::with_capacity(most);
         while entries.len() < most {
             let Some(next) = found.next() else {
