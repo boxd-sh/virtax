@@ -668,7 +668,15 @@ async fn a_drain_wait_goes_on_by_reads_when_its_events_cannot_be_followed_again(
         let client = client.clone();
         async move { client.node("worker-1").drain().wait().await }
     });
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let called = |fake: &Fake, method: &str| {
+        fake.methods()
+            .iter()
+            .filter(|called| called.as_str() == method)
+            .count()
+    };
+    // The drain is asked only once the wait's events have started: they
+    // are broken only after.
+    fake.seen(|fake| called(fake, "Cluster.Drain") == 1).await;
     fake.fail_always("Cluster.Events", || {
         tonic::Status::unavailable("no control node")
     });
@@ -678,7 +686,10 @@ async fn a_drain_wait_goes_on_by_reads_when_its_events_cannot_be_followed_again(
             node: "worker-1".into(),
             to: api::node_health::To::Dead.into(),
         }));
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    // Followed again and refused, then the worker read after it.
+    fake.seen(|fake| called(fake, "Cluster.Events") >= 2).await;
+    let reads = called(&fake, "Cluster.Node");
+    fake.seen(|fake| called(fake, "Cluster.Node") > reads).await;
     assert!(!waiting.is_finished(), "the wait goes on");
     fake.answer(
         "Cluster.Node",
