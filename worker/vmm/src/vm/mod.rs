@@ -101,7 +101,7 @@ pub struct Setup<'a> {
     pub memory: &'a Backing,
     pub storage: &'a Storage,
     pub assets: Option<Arc<Mapping>>,
-    pub out: UnboundedSender<Vec<u8>>,
+    pub out: serial::Output,
     pub endings: UnboundedSender<Ending>,
 }
 
@@ -811,7 +811,7 @@ struct Built {
     assets: Option<memory::Shown>,
     serial: Arc<Mutex<serial::Port>>,
     interrupt: EventFd,
-    out: UnboundedSender<Vec<u8>>,
+    out: serial::Output,
     root: Arc<Mutex<pci::Root>>,
     maker: Arc<Maker>,
     connector: virtio::vsock::Connector,
