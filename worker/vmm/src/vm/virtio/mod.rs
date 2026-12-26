@@ -723,10 +723,14 @@ impl Transport {
         self.config_changed();
     }
 
+    /// The device as its driver resets it: nothing of it goes on, so a link
+    /// that broke while it ran leaves nothing to carry out again, and its
+    /// next start joins the backend afresh.
     fn reset(&mut self) {
         let ended = self.backend.reset();
         self.ending = std::mem::take(&mut self.ending).and(ended);
         self.held = None;
+        self.lost = false;
         self.unusable = false;
         self.status = 0;
         self.begun = false;
