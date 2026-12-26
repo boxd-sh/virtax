@@ -398,10 +398,14 @@ where
             };
             match record {
                 Record::Time { modified, accessed } => {
-                    let at = |seconds| UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+                    let at =
+                        |seconds| UNIX_EPOCH.checked_add(std::time::Duration::from_secs(seconds));
+                    let (Some(modified), Some(accessed)) = (at(modified), at(accessed)) else {
+                        return Err(self.give_up("protocol error: bad time").await);
+                    };
                     times = Some(Settings {
-                        modified: Some(at(modified)),
-                        accessed: Some(at(accessed)),
+                        modified: Some(modified),
+                        accessed: Some(accessed),
                         ..Settings::default()
                     });
                     self.ready().await?;
@@ -853,6 +857,34 @@ mod tests {
         assert_eq!((file.mtime(), file.atime()), (300, 400));
         let directory = std::fs::metadata(root.path().join("in/sub")).unwrap();
         assert_eq!((directory.mtime(), directory.atime()), (100, 200));
+    }
+
+    /// A T record with a time past what a clock holds is given up as scp
+    /// gives up a record it cannot read, and nothing panics.
+    #[tokio::test]
+    async fn a_time_past_any_clock_is_a_protocol_error() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("in")).unwrap();
+        let init = init(root.path());
+        let (client, server) = tokio::io::duplex(1 << 16);
+        let (server_reads, server_writes) = tokio::io::split(server);
+        let scp = parse("scp -p -t /in").unwrap();
+        let serving =
+            tokio::spawn(async move { serve(&init, scp, server_reads, server_writes).await });
+        let (mut reads, mut writes) = tokio::io::split(client);
+        let mut byte = [0u8; 1];
+        reads.read_exact(&mut byte).await.unwrap();
+        writes
+            .write_all(b"T18446744073709551615 0 0 0\n")
+            .await
+            .unwrap();
+        let mut said = Vec::new();
+        reads.read_to_end(&mut said).await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&said).contains("protocol error: bad time"),
+            "{said:?}"
+        );
+        assert_eq!(serving.await.expect("no panic"), 1);
     }
 
     /// A file sent from the machine is one file from its opening to its end:
