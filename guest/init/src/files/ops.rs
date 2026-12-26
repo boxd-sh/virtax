@@ -285,8 +285,21 @@ pub(crate) fn browse(
     .at(path)?;
     let seen = fstat(&opened).at(path)?;
     let link = linked(place.root(), &absolute);
-    // A directory, opened as one: said so, as Stat says it.
-    let mut itself = described(&seen, path.to_vec(), given.name(), link);
+    // A directory, opened as one: said so, as Stat says it. By a symlink's
+    // path, that is the link's own mode, owner and times, and the size of
+    // what it points at.
+    let own = link
+        .as_ref()
+        .and_then(|_| open(place.root(), &absolute, OFlag::O_PATH | OFlag::O_NOFOLLOW).ok())
+        .and_then(|own| fstat(&own).ok())
+        .filter(|own| Type::of(own) == Type::Symlink);
+    let mut itself = described(
+        own.as_ref().unwrap_or(&seen),
+        path.to_vec(),
+        given.name(),
+        link,
+    );
+    itself.size = u64::try_from(seen.st_size).unwrap_or(0);
     itself.target = Some(EntryType::Directory.into());
     if itself.symlink.is_none() {
         itself.r#type = EntryType::Directory.into();

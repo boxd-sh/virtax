@@ -2360,3 +2360,39 @@ async fn mkdir_leaves_a_directory_put_at_its_name_as_it_is() {
         "the other directories keep 0700: {changed:?}"
     );
 }
+
+/// A directory browsed by a symlink's path is said as Stat says that path:
+/// the link's own mode, owner and times, the directory's size and type.
+#[tokio::test]
+async fn a_directory_browsed_by_a_symlink_is_said_as_stat_says_it() {
+    let machine = Machine::start().await;
+    let directory = machine.at("/home/me/d");
+    fs::create_dir(&directory).unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    let long_ago = std::fs::FileTimes::new()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000));
+    fs::File::open(&directory)
+        .unwrap()
+        .set_times(long_ago)
+        .unwrap();
+    symlink("d", machine.at("/home/me/l")).unwrap();
+    let (ask, asked) = mpsc::channel(2);
+    ask.send(browsing(b"l", machine.user.clone()))
+        .await
+        .unwrap();
+    let mut answers = machine
+        .client
+        .clone()
+        .browse(ReceiverStream::new(asked))
+        .await
+        .unwrap()
+        .into_inner();
+    let first = answers.message().await.unwrap().unwrap();
+    let Some(proto::browsed::Browsed::Directory(entry)) = first.browsed else {
+        panic!("not its entry: {first:?}");
+    };
+    let stat = machine.stat(b"l").await.unwrap();
+    assert_eq!(stat.r#type(), EntryType::Symlink, "{stat:?}");
+    assert_eq!(stat.target(), EntryType::Directory, "{stat:?}");
+    assert_eq!(entry, stat, "as Stat says");
+}
