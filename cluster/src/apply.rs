@@ -5459,7 +5459,10 @@ fn held_capture_chains(
     let mut missing = false;
     let mut swapped = false;
     let eleventh = crate::rules::eleventh(state);
-    let now = machine_of(state, taken_of);
+    let now = match taken_of {
+        "" => machine_of(state, &point.of),
+        named => machine_of(state, named),
+    };
     for disk in &point.disks {
         let Some(at_the_ask) = blocks(point.shape.as_ref()).find(|block| block.name == disk.name)
         else {

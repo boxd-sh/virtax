@@ -415,11 +415,21 @@ fn from_the_eleventh_rules_a_point_whose_disk_had_another_put_in_its_place_fails
 }
 
 /// A point whose machine kept its disks is taken at every rules, however
-/// the word names them.
+/// the word names them, and whether or not it names the machine: a word
+/// that names none is of the point's own.
 #[test]
 fn a_point_whose_machine_kept_its_disks_is_taken_however_the_word_names_them() {
+    let words = words_naming("p1", &[("boot", "d1-base"), ("data", "d2-base")]);
+    let unnamed = words.iter().cloned().map(|word| match word {
+        Reported::Taken(taken) => Reported::Taken(proto::TakenHere {
+            machine: String::new(),
+            ..taken
+        }),
+        other => other,
+    });
+    let words: Vec<Reported> = words.iter().cloned().chain(unnamed).collect();
     for rules in [10, 11] {
-        for word in words_naming("p1", &[("boot", "d1-base"), ("data", "d2-base")]) {
+        for word in words.iter().cloned() {
             let mut state = running(rules);
             disk(&mut state, "d2");
             plug(&mut state, "data", "d2");
