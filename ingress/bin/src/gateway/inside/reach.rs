@@ -49,6 +49,7 @@ enum Method {
     Rename,
     Realpath,
     Open,
+    Browse,
 }
 
 impl Method {
@@ -68,6 +69,7 @@ impl Method {
             Self::Rename => "/virtax.files.Files/Rename",
             Self::Realpath => "/virtax.files.Files/Realpath",
             Self::Open => "/virtax.files.Files/Open",
+            Self::Browse => "/virtax.files.Files/Browse",
         }
     }
 }
@@ -776,9 +778,61 @@ impl Reach {
             .map_err(|status| file_failure(&path, user, &status))
     }
 
-    /// Init's list, taken as it is asked for: the call is let go, and init
-    /// stops, when the listing is.
+    /// The directory at `path` browsed by init (`Browse`), a page at a time
+    /// as each is asked; from an init of a build before it, its List read
+    /// whole at once, as before.
     pub async fn listing(
+        &self,
+        user: Option<&str>,
+        path: FilePath,
+    ) -> Result<super::Listed, FileFailed> {
+        let (ask, said) = mpsc::channel(4);
+        let start = wire_files::BrowseRequest {
+            request: Some(wire_files::browse_request::Request::Start(
+                wire_files::BrowseStart {
+                    path: path.clone(),
+                    user: user.map(str::to_owned),
+                },
+            )),
+        };
+        let _ = ask.send(Bytes::from(start.encode_to_vec())).await;
+        let before = |status: Status| status.code() == Code::Unimplemented;
+        let refused = |status: Status| match status.code() {
+            Code::ResourceExhausted => FileFailed::TooManyOpen,
+            _ => file_failure(&path, user, &status),
+        };
+        let mut answers = match self.call(Method::Browse, said).await {
+            Ok(answers) => answers,
+            Err(status) if before(status.clone()) => return self.listed_whole(user, path).await,
+            Err(status) => return Err(refused(status)),
+        };
+        let first = match answers.message().await {
+            Ok(Some(first)) => first,
+            Ok(None) => return Err(cut_short()),
+            Err(status) if before(status.clone()) => return self.listed_whole(user, path).await,
+            Err(status) => return Err(refused(status)),
+        };
+        if first.bytes.len() > MOST_ENTRY {
+            return Err(more_than_asked());
+        }
+        let browsed = wire_files::Browsed::decode(first.bytes.as_slice())
+            .map_err(|error| FileFailed::Unreachable(error.to_string()))?;
+        let Some(wire_files::browsed::Browsed::Directory(_)) = browsed.browsed else {
+            return Err(FileFailed::Unreachable(
+                "init browsed the directory without saying what it is".to_owned(),
+            ));
+        };
+        Ok(super::Listed(super::Listing::Reach(Box::new(Browsing {
+            ask,
+            answers,
+            path,
+            user: user.map(str::to_owned),
+        }))))
+    }
+
+    /// An init's List from before Browse, read whole at once, as before; no
+    /// entry larger than any a directory can have is kept.
+    async fn listed_whole(
         &self,
         user: Option<&str>,
         path: FilePath,
@@ -790,31 +844,18 @@ impl Reach {
         };
         let _ = send.send(Bytes::from(request.encode_to_vec())).await;
         drop(send);
-        let mut answers = self
-            .call(Method::List, said)
-            .await
-            .map_err(|status| file_failure(&path, user, &status))?;
-        let user = user.map(str::to_owned);
-        let (give, listed) = super::Listed::new();
-        tokio::spawn(async move {
-            loop {
-                let entry = match answers.message().await {
-                    // No entry is larger than its name, path and target can
-                    // make it: a larger one is refused before it is kept.
-                    Ok(Some(chunk)) if chunk.bytes.len() > MOST_ENTRY => Err(more_than_asked()),
-                    Ok(Some(chunk)) => wire_files::Entry::decode(chunk.bytes.as_slice())
-                        .map(from_wire)
-                        .map_err(|error| FileFailed::Unreachable(error.to_string())),
-                    Ok(None) => return,
-                    Err(status) => Err(file_failure(&path, user.as_deref(), &status)),
-                };
-                let ends = entry.is_err();
-                if give.send(entry).await.is_err() || ends {
-                    return;
-                }
+        let failed = |status: Status| file_failure(&path, user, &status);
+        let mut answers = self.call(Method::List, said).await.map_err(failed)?;
+        let mut entries = std::collections::VecDeque::new();
+        while let Some(chunk) = answers.message().await.map_err(failed)? {
+            if chunk.bytes.len() > MOST_ENTRY {
+                return Err(more_than_asked());
             }
-        });
-        Ok(listed)
+            let entry = wire_files::Entry::decode(chunk.bytes.as_slice())
+                .map_err(|error| FileFailed::Unreachable(error.to_string()))?;
+            entries.push_back(from_wire(entry));
+        }
+        Ok(super::Listed(super::Listing::Whole(entries)))
     }
 
     pub async fn mkdir(
@@ -983,6 +1024,64 @@ impl Opened {
 /// The most one entry of a listing is on the wire: a name (255 bytes), a
 /// path and a symlink's target (4,096 each) and its status, with room over.
 const MOST_ENTRY: usize = 16 << 10;
+
+/// A directory init browses for a gateway: a page asked each time one is
+/// wanted, and nothing sent but what is asked.
+pub struct Browsing {
+    ask: mpsc::Sender<Bytes>,
+    answers: Streaming<Chunk>,
+    path: FilePath,
+    user: Option<String>,
+}
+
+impl Browsing {
+    /// The next page, of at most `most` entries: one that has more, or a
+    /// larger message than so many entries can make, is refused before it is
+    /// kept.
+    pub async fn page(&mut self, most: usize) -> Result<Vec<Entry>, FileFailed> {
+        let asked = wire_files::BrowseRequest {
+            request: Some(wire_files::browse_request::Request::Page(
+                wire_files::PageAsk {
+                    most: u32::try_from(most).unwrap_or(u32::MAX),
+                },
+            )),
+        };
+        if self
+            .ask
+            .send(Bytes::from(asked.encode_to_vec()))
+            .await
+            .is_err()
+        {
+            return Err(cut_short());
+        }
+        let chunk = match self.answers.message().await {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => return Err(cut_short()),
+            Err(status) => return Err(file_failure(&self.path, self.user.as_deref(), &status)),
+        };
+        if chunk.bytes.len() > most.saturating_mul(MOST_ENTRY).max(MOST_ENTRY) {
+            return Err(more_than_asked());
+        }
+        let browsed = wire_files::Browsed::decode(chunk.bytes.as_slice())
+            .map_err(|error| FileFailed::Unreachable(error.to_string()))?;
+        let Some(wire_files::browsed::Browsed::Page(page)) = browsed.browsed else {
+            return Err(FileFailed::Unreachable("init sent no page".to_owned()));
+        };
+        if page.entries.len() > most
+            || page
+                .entries
+                .iter()
+                .any(|entry| entry.encoded_len() > MOST_ENTRY)
+        {
+            return Err(more_than_asked());
+        }
+        Ok(page.entries.into_iter().map(from_wire).collect())
+    }
+}
+
+fn cut_short() -> FileFailed {
+    FileFailed::Unreachable("the listing was cut short".to_owned())
+}
 
 fn more_than_asked() -> FileFailed {
     FileFailed::Unreachable("init sent more than was asked".to_owned())

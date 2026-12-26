@@ -717,39 +717,21 @@ impl Fake {
         self.entry(&path, &place).await
     }
 
-    /// As init lists: entry by entry, as they are taken, until the listing
-    /// is let go.
-    pub fn listing(self: &std::sync::Arc<Self>, path: FilePath) -> super::Listed {
-        let (give, listed) = super::Listed::new();
-        let fake = std::sync::Arc::clone(self);
-        tokio::spawn(async move {
-            if let Err(failed) = fake.list_into(&path, &give).await {
-                let _ = give.send(Err(failed)).await;
-            }
-        });
-        listed
-    }
-
-    async fn list_into(
-        &self,
-        path: &FilePath,
-        give: &mpsc::Sender<Result<Entry, FileFailed>>,
-    ) -> Result<(), FileFailed> {
-        let place = self.place(path)?;
-        let failed = |error| failure(path, error);
-        let mut directory = tokio::fs::read_dir(&place).await.map_err(failed)?;
-        while let Some(found) = directory.next_entry().await.map_err(failed)? {
-            let mut inner = path.clone();
-            if inner.last() != Some(&b'/') {
-                inner.push(b'/');
-            }
-            inner.extend_from_slice(found.file_name().as_bytes());
-            let entry = self.entry(&inner, &found.path()).await?;
-            if give.send(Ok(entry)).await.is_err() {
-                return Ok(());
-            }
-        }
-        Ok(())
+    /// As init browses: the directory opened now, and read a page at a time
+    /// as each is asked.
+    pub async fn browse(
+        self: &std::sync::Arc<Self>,
+        path: FilePath,
+    ) -> Result<Browsing, FileFailed> {
+        let place = self.place(&path)?;
+        let directory = tokio::fs::read_dir(&place)
+            .await
+            .map_err(|error| failure(&path, error))?;
+        Ok(Browsing {
+            fake: std::sync::Arc::clone(self),
+            path,
+            directory: Some(directory),
+        })
     }
 
     pub async fn mkdir(&self, path: FilePath, mode: Option<u32>) -> Result<Entry, FileFailed> {
@@ -1125,4 +1107,37 @@ pub(super) async fn piece(
     .await
     .map_err(|error| FileFailed::Unreachable(error.to_string()))?;
     read.map_err(|error| failure(path, error))
+}
+
+/// A directory the fake browses: read a page at a time, as asked.
+pub struct Browsing {
+    fake: std::sync::Arc<Fake>,
+    path: FilePath,
+    directory: Option<tokio::fs::ReadDir>,
+}
+
+impl Browsing {
+    pub async fn page(&mut self, most: usize) -> Result<Vec<Entry>, FileFailed> {
+        let mut entries = Vec::new();
+        while entries.len() < most {
+            let Some(directory) = self.directory.as_mut() else {
+                break;
+            };
+            let Some(found) = directory
+                .next_entry()
+                .await
+                .map_err(|error| failure(&self.path, error))?
+            else {
+                self.directory = None;
+                break;
+            };
+            let mut inner = self.path.clone();
+            if inner.last() != Some(&b'/') {
+                inner.push(b'/');
+            }
+            inner.extend_from_slice(found.file_name().as_bytes());
+            entries.push(self.fake.entry(&inner, &found.path()).await?);
+        }
+        Ok(entries)
+    }
 }

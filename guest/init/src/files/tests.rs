@@ -1310,6 +1310,17 @@ fn held(path: &Path) -> bool {
     })
 }
 
+/// Whether `path` is let go (held open no more) within a few seconds.
+async fn let_go_soon(path: &Path) -> bool {
+    for _ in 0..50 {
+        if !held(path) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
+}
+
 fn piece(offset: u64, length: u64) -> proto::OpenRequest {
     proto::OpenRequest {
         request: Some(proto::open_request::Request::Piece(proto::Piece {
@@ -1700,7 +1711,7 @@ async fn a_listing_is_held_as_an_opened_file_is_and_let_go_when_no_one_takes_fro
 
     tokio::time::sleep(super::IDLE + Duration::from_millis(300)).await;
     assert!(
-        !held(&at),
+        let_go_soon(&at).await,
         "its directory closed after no one took from it for so long"
     );
     let mut answers = listings.pop().unwrap();
@@ -1846,7 +1857,7 @@ async fn a_directory_browsed_is_held_as_an_opened_file_is_and_let_go_when_idle()
 
     tokio::time::sleep(super::IDLE + Duration::from_millis(300)).await;
     assert!(
-        !held(&at),
+        let_go_soon(&at).await,
         "its directory closed after nothing was asked for so long"
     );
     let (ask, mut answers) = browses.pop().unwrap();

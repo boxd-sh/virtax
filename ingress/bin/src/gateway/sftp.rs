@@ -179,7 +179,7 @@ struct Writing {
 }
 
 /// A directory opened to be listed: its path until the first READDIR, then
-/// init's listing, taken a READDIR's worth at a time, until its end; or how
+/// init's listing, a page asked of it for each READDIR, until its end; or how
 /// it failed, which every READDIR after is told again: a listing cut short
 /// never reads as one at its end.
 enum Listing {
@@ -691,27 +691,22 @@ impl Handler for Answering {
             Listing::Failed(failed) => return Err(refused(failed)),
             Listing::Unread(_) | Listing::Read => return Err(StatusCode::Eof.into()),
         };
-        let mut files = Vec::with_capacity(LISTED_AT_ONCE);
-        while files.len() < LISTED_AT_ONCE {
-            match listed.next().await {
-                Some(Ok(entry)) => files.push(File::new(
-                    text(&entry.name),
-                    attributes(&entry, Follow::Own),
-                )),
-                Some(Err(failed)) => {
-                    let answer = refused(&failed);
-                    *listing = Listing::Failed(failed);
-                    return Err(answer);
-                }
-                None => {
-                    *listing = Listing::Read;
-                    break;
-                }
+        let page = match listed.page(LISTED_AT_ONCE).await {
+            Ok(page) => page,
+            Err(failed) => {
+                let answer = refused(&failed);
+                *listing = Listing::Failed(failed);
+                return Err(answer);
             }
-        }
-        if files.is_empty() {
+        };
+        if page.is_empty() {
+            *listing = Listing::Read;
             return Err(StatusCode::Eof.into());
         }
+        let files = page
+            .iter()
+            .map(|entry| File::new(text(&entry.name), attributes(entry, Follow::Own)))
+            .collect();
         Ok(Name { id, files })
     }
 

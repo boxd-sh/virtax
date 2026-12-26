@@ -441,6 +441,99 @@ async fn reaches_init_through_the_worker_the_machine_is_on() {
     drop(raw);
     std::fs::remove_file(root.join(worker::HUGE_ENTRY)).unwrap();
 
+    // A READDIR's whole listing, by RawSftpSession, names counted and none
+    // twice; how it ended.
+    async fn listed_names(
+        handle: &russh::client::Handle<Client>,
+        path: &str,
+    ) -> (usize, russh_sftp::client::error::Error) {
+        let channel = handle.channel_open_session().await.unwrap();
+        channel.request_subsystem(true, "sftp").await.unwrap();
+        let raw = russh_sftp::client::RawSftpSession::new(channel.into_stream());
+        raw.init().await.unwrap();
+        let listing = raw.opendir(path).await.unwrap().handle;
+        let mut names = std::collections::BTreeSet::new();
+        loop {
+            match raw.readdir(listing.clone()).await {
+                Ok(answer) => {
+                    for file in answer.files {
+                        assert!(
+                            names.insert(file.filename.as_bytes().to_vec()),
+                            "told twice"
+                        );
+                    }
+                }
+                Err(error) => return (names.len(), error),
+            }
+        }
+    }
+
+    // A page with more entries than were asked is refused before it is kept.
+    std::fs::write(root.join(worker::MORE_THAN_ASKED), b"").unwrap();
+    let (_, failed) = listed_names(&handle, "/listed").await;
+    assert!(
+        not_an_end(&failed),
+        "a page past what was asked is a failure: {failed}"
+    );
+    std::fs::remove_file(root.join(worker::MORE_THAN_ASKED)).unwrap();
+
+    // Under an init from before Browse, a directory is listed whole with
+    // List, as before: every name once, then its end.
+    std::fs::write(root.join(worker::BEFORE_BROWSE), b"").unwrap();
+    let (names, ended) = listed_names(&handle, "/listed").await;
+    assert!(!not_an_end(&ended), "{ended}");
+    assert_eq!(names, 300);
+    std::fs::remove_file(root.join(worker::BEFORE_BROWSE)).unwrap();
+    let (names, ended) = listed_names(&handle, "/listed").await;
+    assert!(!not_an_end(&ended), "and browsed whole: {ended}");
+    assert_eq!(names, 300);
+
+    // Listings held open, each read once and then left, keep nothing of
+    // their directories in the ingress but the page each was given: init
+    // sends nothing that was not asked.
+    const HELD: usize = 32;
+    let large = root.join("large");
+    std::fs::create_dir(&large).unwrap();
+    for n in 0..20_000 {
+        std::fs::write(large.join(format!("{n:0>8}")), b"").unwrap();
+    }
+    let ingress = running.id().unwrap();
+    let resident = || {
+        let status = std::fs::read_to_string(format!("/proc/{ingress}/status")).unwrap();
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix("VmRSS:"))
+            .and_then(|rest| {
+                rest.trim()
+                    .trim_end_matches("kB")
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+            })
+            .unwrap()
+            * 1024
+    };
+    let before = resident();
+    let mut held = Vec::new();
+    for _ in 0..HELD {
+        let channel = handle.channel_open_session().await.unwrap();
+        channel.request_subsystem(true, "sftp").await.unwrap();
+        let raw = russh_sftp::client::RawSftpSession::new(channel.into_stream());
+        raw.init().await.unwrap();
+        let listing = raw.opendir("/large").await.unwrap().handle;
+        let page = raw.readdir(listing.clone()).await.unwrap();
+        assert_eq!(page.files.len(), 100);
+        held.push((raw, listing));
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let rose = resident().saturating_sub(before);
+    assert!(
+        rose < (HELD as u64) * (256 << 10),
+        "{HELD} listings held rose the ingress by {} KiB",
+        rose >> 10
+    );
+    drop(held);
+
     // A read answered with more than was asked fails: what comes past the
     // length asked is never kept, nor handed to the client.
     std::fs::write(root.join(worker::BEFORE_OPEN), b"").unwrap();
