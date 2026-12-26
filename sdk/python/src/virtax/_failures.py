@@ -302,7 +302,7 @@ class CrossDevice(ConflictFailure):
 
 @dataclass(frozen=True, slots=True)
 class DiskFrozen(ConflictFailure):
-    """A frozen disk can be copied, and no machine can have it as a block."""
+    """A frozen disk can be copied, and no machine can have it as a block: copy it and give the copy."""
 
     names: ClassVar[tuple[str, ...]] = ("virtax.machine.DiskFrozen",)
     disk: DiskId

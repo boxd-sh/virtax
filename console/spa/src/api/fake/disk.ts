@@ -10,7 +10,7 @@ import { changed, describe, described, emit, id, later, matches, now, type World
 const GiB = 1024 ** 3;
 
 export const noSuchDisk = (disk: DiskId): NoSuchDisk => ({ failure: "missing", reason: "no such disk", disk });
-export const diskFrozen = (disk: DiskId): DiskFrozen => ({ failure: "conflict", reason: "a frozen disk can be copied, and no machine can have it as a block", disk });
+export const diskFrozen = (disk: DiskId): DiskFrozen => ({ failure: "conflict", reason: "a frozen disk can be copied, and no machine can have it as a block: copy it and give the copy", disk });
 
 export function secretMissing(world: World, ref: SecretRef): NoSuchSecret | undefined {
   const store = world.stores.find((each) => each.id === ref.store);

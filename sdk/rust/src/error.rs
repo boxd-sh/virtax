@@ -977,7 +977,7 @@ pub enum Conflict {
         /// The machine that has it.
         machine: MachineId,
     },
-    /// A frozen disk can be copied, and no machine can have it as a block: copy it and use the copy.
+    /// A frozen disk can be copied, and no machine can have it as a block: copy it and give the copy.
     DiskFrozen {
         /// The disk.
         disk: DiskId,
@@ -1264,7 +1264,7 @@ impl Conflict {
             Self::NameInUse { .. } => "the machine has a block or a net of this name already",
             Self::DiskInUse { .. } => "a machine has the disk as a block",
             Self::DiskFrozen { .. } => {
-                "a frozen disk can be copied, and no machine can have it as a block"
+                "a frozen disk can be copied, and no machine can have it as a block: copy it and give the copy"
             }
             Self::DiskHeld { .. } => "a point still has the disk",
             Self::DiskNotLetGo { .. } => "another worker has not let the disk go yet",
