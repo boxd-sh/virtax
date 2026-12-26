@@ -140,7 +140,7 @@ struct file *virtax_file_open_direct(const char *path);
 void *virtax_inode_new(void);
 void virtax_inode_free(struct inode *inode);
 void virtax_zap(struct inode *inode, u64 first, u64 count);
-void virtax_protect(struct inode *inode, u64 first, u64 count);
+bool virtax_protect(struct inode *inode, u64 first, u64 count);
 
 int virtax_pages_init(void);
 void virtax_pages_exit(void);

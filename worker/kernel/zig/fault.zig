@@ -101,7 +101,9 @@ export fn virtax_fault(memory: *Memory, offset: u64, fault: *kernel.VmFault, wri
                 // page is unmapped, so that the access faults again as not
                 // present, through ->fault, which can.
                 if (current != null) {
+                    kernel.lock.holdBucket(region.table, bucket);
                     region.zap(index, 1);
+                    kernel.lock.releaseBucket(region.table, bucket);
                     return @intCast(kernel.fault.nopage());
                 }
                 switch (kernel.fault.waiting(fault)) {
