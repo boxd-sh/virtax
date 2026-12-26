@@ -26,6 +26,7 @@ export const byReason: Record<string, string> = {
   "the two paths are on different file systems": "cross-device",
   "the machine's user may not do this here": "denied",
   "a frozen disk can be copied, and no machine can have it as a block: copy it and give the copy": "disk-frozen",
+  "a frozen disk can be copied, and no machine can have it as a block": "disk-frozen",
   "a point still has the disk": "disk-held-by-point",
   "a worker has not let the disk go yet": "disk-not-let-go",
   "another worker has not let the disk go yet": "disk-not-let-go",

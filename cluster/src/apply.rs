@@ -424,12 +424,27 @@ pub struct Noted {
 /// The words DiskNotLetGo had below the eleventh rules.
 const NOT_LET_GO_BEFORE: &str = "another worker has not let the disk go yet";
 
+/// The words DiskFrozen had below the eleventh rules.
+const FROZEN_BEFORE: &str = "a frozen disk can be copied, and no machine can have it as a block";
+
+/// The failures whose words changed with the eleventh rules, each with the
+/// words it had below them.
+const WORDS_BEFORE: [(&str, &str); 2] = [
+    ("virtax.machine.DiskNotLetGo", NOT_LET_GO_BEFORE),
+    ("virtax.machine.DiskFrozen", FROZEN_BEFORE),
+];
+
 /// `refusal` in the words it has at the rules `state` applies: below the
-/// eleventh, DiskNotLetGo keeps the words it had, so that a build before
-/// them, beside this one, leaves the same outcome for every change.
+/// eleventh, a failure whose words changed with them keeps the words it
+/// had ([`WORDS_BEFORE`]), so that a build before them, beside this one,
+/// leaves the same outcome for every change.
 fn in_its_words(state: &State, mut refusal: Refusal) -> Refusal {
-    if !crate::rules::eleventh(state) && refusal.detail_type == "virtax.machine.DiskNotLetGo" {
-        NOT_LET_GO_BEFORE.clone_into(&mut refusal.reason);
+    if !crate::rules::eleventh(state)
+        && let Some((_, before)) = WORDS_BEFORE
+            .iter()
+            .find(|(name, _)| *name == refusal.detail_type)
+    {
+        (*before).clone_into(&mut refusal.reason);
     }
     refusal
 }
