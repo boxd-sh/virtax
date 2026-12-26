@@ -983,6 +983,16 @@ impl Engine {
         Ok(disk)
     }
 
+    /// The segments of layer `name`'s log, open here, whose cleaning failed
+    /// and that are left for later now, and how often one was said: for a
+    /// test.
+    #[cfg(feature = "testing")]
+    pub fn cleaning_set_aside(&self, name: &LayerName) -> (BTreeSet<u32>, u64) {
+        self.known(name)
+            .map(|layer| layer.cleaning_set_aside())
+            .unwrap_or_default()
+    }
+
     /// The places in the pool of the log of layer `name`, open here, by
     /// ordinal: for a test.
     #[cfg(feature = "testing")]

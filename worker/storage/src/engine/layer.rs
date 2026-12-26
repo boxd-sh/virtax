@@ -159,6 +159,12 @@ pub struct Layer {
     /// a write that waits or for a tail lent nothing, else `u64::MAX`: while
     /// it makes room, only the segments below it are victims (see `victim`).
     room_began_at: std::sync::atomic::AtomicU64,
+    /// The segments of the log whose cleaning failed, by ordinal: left for
+    /// later, until when and with the error it said, so that the next
+    /// victim is cleaned meanwhile and a failure is said once.
+    set_aside: Mutex<BTreeMap<u32, SetAside>>,
+    /// How often a segment set aside was said: for a test.
+    set_aside_said: std::sync::atomic::AtomicU64,
     /// When room for a waiting write may be asked again, and the wait after
     /// that while it is refused: doubled up to a second, reset by a grant.
     room_asked: Mutex<(Instant, Duration)>,
@@ -786,6 +792,8 @@ impl Layer {
             wait_began_at: std::sync::atomic::AtomicU64::new(u64::MAX),
             room_taking: std::sync::atomic::AtomicBool::new(false),
             room_began_at: std::sync::atomic::AtomicU64::new(u64::MAX),
+            set_aside: Mutex::new(BTreeMap::new()),
+            set_aside_said: std::sync::atomic::AtomicU64::new(0),
             room_asked: Mutex::new((Instant::now(), ROOM_ASKED_FIRST)),
             room_last_asked: Mutex::new(None),
             owed: std::sync::atomic::AtomicU64::new(0),
@@ -4017,7 +4025,9 @@ fn victim(shared: &Shared, layer: &Layer) -> Option<Victim> {
         }
     };
     let room_from = layer.store.ordinal(room_from.min(u64::MAX - 1));
+    let aside = layer.set_aside_now();
     live.range(..pushed.min(tail).min(room_from))
+        .filter(|(ordinal, _)| !aside.contains(*ordinal))
         .min_by_key(|(_, bytes)| **bytes)
         .filter(|(_, bytes)| **bytes < most)
         .map(|(ordinal, bytes)| Victim {
@@ -4048,6 +4058,100 @@ impl Victim {
             (false, true) => CopyFor::TheTail,
             (false, false) => CopyFor::Cleaning,
         }
+    }
+}
+
+/// How long a segment whose cleaning failed is left before it is tried
+/// again: a pool that was away comes back.
+const SET_ASIDE_FOR: Duration = Duration::from_secs(10);
+
+/// [`SET_ASIDE_FOR`] as a test sets it, in milliseconds; 0 for the constant.
+static SET_ASIDE_FOR_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Sets how long a segment whose cleaning failed is left, for a test; zero
+/// for [`SET_ASIDE_FOR`].
+#[cfg(feature = "testing")]
+pub fn set_aside_cleaning_for(left: Duration) {
+    SET_ASIDE_FOR_MS.store(
+        u64::try_from(left.as_millis()).unwrap_or(u64::MAX),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+fn set_aside_for() -> Duration {
+    match SET_ASIDE_FOR_MS.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => SET_ASIDE_FOR,
+        ms => Duration::from_millis(ms),
+    }
+}
+
+/// A segment of the log whose cleaning failed: tried again from `until`,
+/// and `said` the error it failed with, so that the same one is not said
+/// again.
+struct SetAside {
+    until: Instant,
+    said: String,
+}
+
+impl Layer {
+    /// The segments of the log left for later now.
+    fn set_aside_now(&self) -> BTreeSet<u32> {
+        let now = Instant::now();
+        self.set_aside
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|(_, aside)| aside.until > now)
+            .map(|(ordinal, _)| *ordinal)
+            .collect()
+    }
+
+    /// Leaves segment `ordinal`, whose cleaning failed with `error`, for
+    /// later: said the first time, and again only for another error.
+    fn set_aside(&self, ordinal: u32, error: &str) {
+        let mut aside = self
+            .set_aside
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let left = set_aside_for();
+        let until = Instant::now() + left;
+        let said = aside.get(&ordinal).is_some_and(|was| was.said == error);
+        if !said {
+            self.set_aside_said
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tracing::warn!(layer = %self.name, ordinal, %error, again_in = ?left, "cleaning a segment of the log failed: it is left for later, and the next is cleaned meanwhile");
+        }
+        aside.insert(
+            ordinal,
+            SetAside {
+                until,
+                said: error.to_owned(),
+            },
+        );
+    }
+
+    /// Segment `ordinal` is cleaned: if its cleaning had failed, it is
+    /// said cleaned at last.
+    fn cleaned_at_last(&self, ordinal: u32) {
+        let was = self
+            .set_aside
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&ordinal);
+        if was.is_some() {
+            tracing::info!(layer = %self.name, ordinal, "a segment of the log whose cleaning had failed is cleaned");
+        }
+    }
+
+    /// The segments left for later now, and how often one was said: for a
+    /// test.
+    #[cfg(feature = "testing")]
+    pub fn cleaning_set_aside(&self) -> (BTreeSet<u32>, u64) {
+        (
+            self.set_aside_now(),
+            self.set_aside_said
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
     }
 }
 
@@ -4186,13 +4290,13 @@ fn clean(shared: &Arc<Shared>, layer: &Arc<Layer>, written: u64) -> bool {
             Ok(None) => return cleaned,
             Ok(Some(moved)) => {
                 cleaned = true;
+                layer.cleaned_at_last(ordinal);
                 tracing::debug!(layer = %layer.name, ordinal, moved, took = ?started.elapsed(), "a segment of the log is cleaned");
             }
             Err(AppendError::Sealed | AppendError::Ended) => return cleaned,
-            Err(AppendError::Store(error)) => {
-                tracing::warn!(layer = %layer.name, ordinal, %error, "cleaning a segment of the log failed; trying again later");
-                return cleaned;
-            }
+            // Left for later, said once: the next victim is cleaned
+            // meanwhile, and this one is tried again once its while is over.
+            Err(AppendError::Store(error)) => layer.set_aside(ordinal, &error.to_string()),
         }
     }
 }
