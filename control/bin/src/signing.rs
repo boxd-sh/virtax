@@ -7,7 +7,7 @@ use serde::Deserialize;
 use tonic::{Code, Status};
 use virtax_cluster::configuration::Provider;
 use virtax_cluster::proto::Person;
-use virtax_control_api::access::{NoSuchAttempt, NotAdmitted, Refused};
+use virtax_control_api::access::{IssuerNotHttps, NoSuchAttempt, NotAdmitted, Refused};
 
 use crate::api::{Kind, new_id};
 use crate::failure;
@@ -47,6 +47,7 @@ struct Claims {
     iss: String,
     sub: String,
     aud: Audience,
+    azp: Option<String>,
     exp: u64,
     nonce: Option<String>,
     email: Option<String>,
@@ -83,7 +84,11 @@ fn not_admitted(email: &str) -> Status {
 
 #[derive(Clone)]
 pub struct Signing {
+    /// For a provider over https: through the proxies the environment names.
     http: reqwest::Client,
+    /// For one on this host's loopback: never through a proxy, and
+    /// `localhost` is this host whatever a resolver says.
+    direct: reqwest::Client,
 }
 
 /// How long a connection to the sign-in provider may take to open, and how
@@ -92,14 +97,54 @@ pub struct Signing {
 const PROVIDER_CONNECTS: Duration = Duration::from_secs(10);
 const PROVIDER_ANSWERS: Duration = Duration::from_secs(30);
 
+fn client() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(PROVIDER_CONNECTS)
+        .timeout(PROVIDER_ANSWERS)
+}
+
+fn direct(builder: reqwest::ClientBuilder) -> reqwest::Client {
+    let here = [
+        std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)),
+        std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 0)),
+    ];
+    builder
+        .no_proxy()
+        .resolve_to_addrs("localhost", &here)
+        .resolve_to_addrs("localhost.", &here)
+        .build()
+        .unwrap_or_default()
+}
+
 impl Default for Signing {
     fn default() -> Self {
         Self {
-            http: reqwest::Client::builder()
-                .connect_timeout(PROVIDER_CONNECTS)
-                .timeout(PROVIDER_ANSWERS)
+            http: client().build().unwrap_or_default(),
+            direct: direct(client()),
+        }
+    }
+}
+
+impl Signing {
+    /// Signing whose client for https goes through `proxy`, as one the
+    /// environment names would.
+    #[cfg(test)]
+    fn through(proxy: &str) -> Self {
+        Self {
+            http: client()
+                .proxy(reqwest::Proxy::all(proxy).expect("a proxy"))
                 .build()
-                .unwrap_or_default(),
+                .expect("a client"),
+            direct: direct(client().proxy(reqwest::Proxy::all(proxy).expect("a proxy"))),
+        }
+    }
+
+    /// The client that asks `at`.
+    fn to(&self, at: &str) -> &reqwest::Client {
+        match url::Url::parse(at).is_ok_and(|at| on_loopback(&at)) {
+            true => &self.direct,
+            false => &self.http,
         }
     }
 }
@@ -127,21 +172,115 @@ fn unreachable(why: impl std::fmt::Display) -> Status {
     Status::unavailable(format!("the provider does not answer: {why}"))
 }
 
+/// A provider that answers what no sign-in can go through: `what` it says.
+fn misanswered(what: &str) -> Status {
+    tracing::warn!(
+        what,
+        "the sign-in provider answers what no sign-in can go through"
+    );
+    Status::unavailable(what.to_owned())
+}
+
+fn issuer_not_https() -> Status {
+    failure::failure(
+        Code::Unavailable,
+        ISSUER_NOT_HTTPS,
+        "virtax.control.access.IssuerNotHttps",
+        &IssuerNotHttps {},
+    )
+}
+
+/// Why no sign-in goes through a configured issuer that is not reached over
+/// https: whoever is between this node and it could answer for anyone.
+pub const ISSUER_NOT_HTTPS: &str =
+    "the configured issuer is not reached over https: sign-in through it is refused";
+
+/// Whether `at` is reached over https, or over plain http on this host's
+/// loopback, where nothing is between.
+fn safely_reached(at: &str) -> bool {
+    let Ok(at) = url::Url::parse(at) else {
+        return false;
+    };
+    match at.scheme() {
+        "https" => at.host().is_some(),
+        "http" => on_loopback(&at),
+        _ => false,
+    }
+}
+
+/// Whether `at` is on this host's loopback: a loopback address, or the
+/// name `localhost`, which is pinned to it.
+fn on_loopback(at: &url::Url) -> bool {
+    match at.host() {
+        Some(url::Host::Ipv4(address)) => address.is_loopback(),
+        Some(url::Host::Ipv6(address)) => address.is_loopback(),
+        Some(url::Host::Domain(name)) => {
+            name.trim_end_matches('.').eq_ignore_ascii_case("localhost")
+        }
+        None => false,
+    }
+}
+
+/// Whether sign-in can go through `provider`'s issuer: said at the start,
+/// where a configuration that names another is still started.
+pub fn issuer_reached_safely(provider: &Provider) -> bool {
+    safely_reached(&provider.issuer)
+}
+
+/// An issuer as it is compared: its scheme, host and port as a URL has
+/// them (lowercased, a default port dropped), and its path without a
+/// trailing `/`; none with a query or a fragment.
+fn issuer_of(issuer: &str) -> Option<(String, String, Option<u16>, String)> {
+    let at = url::Url::parse(issuer).ok()?;
+    if at.query().is_some() || at.fragment().is_some() {
+        return None;
+    }
+    Some((
+        at.scheme().to_owned(),
+        at.host_str()?.trim_end_matches('.').to_owned(),
+        at.port(),
+        at.path().trim_end_matches('/').to_owned(),
+    ))
+}
+
+fn same_issuer(one: &str, other: &str) -> bool {
+    issuer_of(one).is_some_and(|one| issuer_of(other).is_some_and(|other| one == other))
+}
+
 impl Signing {
     async fn discover(&self, provider: &Provider) -> Result<Discovered, Status> {
+        if !issuer_reached_safely(provider) {
+            return Err(issuer_not_https());
+        }
         let at = format!(
             "{}/.well-known/openid-configuration",
             provider.issuer.trim_end_matches('/')
         );
-        self.http
-            .get(at)
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status)
+        let answered = self.to(&at).get(&at).send().await.map_err(unreachable)?;
+        if answered.status().is_redirection() {
+            return Err(misanswered(
+                "the provider redirects its configuration elsewhere",
+            ));
+        }
+        let discovered: Discovered = answered
+            .error_for_status()
             .map_err(unreachable)?
             .json()
             .await
-            .map_err(unreachable)
+            .map_err(unreachable)?;
+        if !same_issuer(&discovered.issuer, &provider.issuer) {
+            return Err(misanswered(
+                "the provider's configuration names another issuer than the one configured",
+            ));
+        }
+        if !safely_reached(&discovered.authorization_endpoint)
+            || !safely_reached(&discovered.token_endpoint)
+        {
+            return Err(misanswered(
+                "the provider's configuration names an endpoint not reached over https",
+            ));
+        }
+        Ok(discovered)
     }
 
     pub async fn begin(&self, provider: &Provider) -> Result<(String, String, String), Status> {
@@ -184,13 +323,19 @@ impl Signing {
         if let Some(secret) = &provider.secret {
             form.push(("client_secret", secret.expose()));
         }
-        let tokens: Tokens = self
-            .http
+        let answered = self
+            .to(&discovered.token_endpoint)
             .post(&discovered.token_endpoint)
             .form(&form)
             .send()
             .await
-            .map_err(unreachable)?
+            .map_err(unreachable)?;
+        if answered.status().is_redirection() {
+            return Err(misanswered(
+                "the provider redirects its token endpoint elsewhere",
+            ));
+        }
+        let tokens: Tokens = answered
             .error_for_status()
             .map_err(refused)?
             .json()
@@ -210,8 +355,12 @@ impl Signing {
         let now = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_or(0, |since| since.as_secs());
-        if claims.iss != discovered.issuer
+        if !same_issuer(&claims.iss, &provider.issuer)
             || !claims.aud.has(&provider.client)
+            || claims
+                .azp
+                .as_deref()
+                .is_some_and(|azp| azp != provider.client)
             || claims.exp <= now
             || claims.nonce.as_deref() != Some(nonce)
         {
@@ -234,3 +383,6 @@ impl Signing {
         })
     }
 }
+
+#[cfg(test)]
+mod tests;

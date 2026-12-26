@@ -71,6 +71,7 @@ __all__ = [
     "InvalidFailure",
     "IoError",
     "IsDirectory",
+    "IssuerNotHttps",
     "KeyTwice",
     "Loop",
     "MadeByCluster",
@@ -1353,6 +1354,13 @@ class NoProvider(UnavailableFailure):
     """The configuration names no provider to sign in with."""
 
     names: ClassVar[tuple[str, ...]] = ("virtax.control.access.NoProvider",)
+
+
+@dataclass(frozen=True, slots=True)
+class IssuerNotHttps(UnavailableFailure):
+    """The configured issuer is not reached over https: sign-in through it is refused."""
+
+    names: ClassVar[tuple[str, ...]] = ("virtax.control.access.IssuerNotHttps",)
 
 
 @dataclass(frozen=True, slots=True)

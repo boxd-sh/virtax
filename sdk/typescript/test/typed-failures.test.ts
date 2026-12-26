@@ -165,6 +165,7 @@ const rows: Row[] = [
   ["no-leader", "virtax.cluster.NoLeader", "unavailable", "no control node is leading right now", {}, {"class": "unavailable", "code": "no-leader", "message": "no control node is leading right now"}],
   ["not-settled", "virtax.control.machine.NotSettled", "unavailable", "the worker the machine moved to answers and cannot say yet whether it runs the machine", {"machine": "mch_1", "on": "worker-3"}, {"class": "unavailable", "code": "not-settled", "machine": "mch_1", "on": "worker-3", "message": "the worker the machine moved to answers and cannot say yet whether it runs the machine"}],
   ["no-provider", "virtax.control.access.NoProvider", "unavailable", "the configuration names no provider to sign in with", {}, {"class": "unavailable", "code": "no-provider", "message": "the configuration names no provider to sign in with"}],
+  ["issuer-not-https", "virtax.control.access.IssuerNotHttps", "unavailable", "the configured issuer is not reached over https: sign-in through it is refused", {}, {"class": "unavailable", "code": "issuer-not-https", "message": "the configured issuer is not reached over https: sign-in through it is refused"}],
 ];
 
 test("every typed failure reads as exactly the object its type names, from the detail control sends", async () => {

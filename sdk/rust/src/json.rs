@@ -522,7 +522,7 @@ impl Serialize for Error {
             | Self::Forbidden(
                 Forbidden::Unproven | Forbidden::NeedsPerson | Forbidden::Other { .. },
             )
-            | Self::Unavailable(Unavailable::NoProvider)
+            | Self::Unavailable(Unavailable::NoProvider | Unavailable::IssuerNotHttps)
             | Self::Unavailable(
                 Unavailable::NoLeader | Unavailable::NotInApi | Unavailable::Other { .. },
             )

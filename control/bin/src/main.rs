@@ -225,6 +225,15 @@ async fn run(Configuration { common, own }: Configuration) -> anyhow::Result<()>
         name: own.name,
         at: own.at,
     });
+    if let Some(provider) = &common.sign_in
+        && !signing::issuer_reached_safely(provider)
+    {
+        tracing::error!(
+            issuer = provider.issuer,
+            "{}; API keys work as before",
+            signing::ISSUER_NOT_HTTPS
+        );
+    }
     let cluster = Cluster::start(node, common, &own.keep.join("control")).await?;
     let replica = cluster.replica();
     let nodes = cluster.nodes();
