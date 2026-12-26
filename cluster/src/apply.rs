@@ -4235,6 +4235,7 @@ fn open_on(machine: &proto::Placed) -> Option<String> {
 
 fn unplug(state: &mut State, change: proto::UnplugDevice) -> Applied {
     let ninth = crate::rules::ninth(state);
+    let eleventh = crate::rules::eleventh(state);
     if let Ok(machine) = machine_at(state, &change.machine) {
         not_arriving(machine, ninth)?;
         let after = nets(machine.shape.as_ref()).find(|net| net.name != change.name);
@@ -4251,6 +4252,8 @@ fn unplug(state: &mut State, change: proto::UnplugDevice) -> Applied {
             if change.name == BOOT_BLOCK {
                 return Err(model::BootBlockStays { block: change.name }.into());
             }
+            let paused = machine.phase() == model::Phase::Paused;
+            let (phase, toward) = (machine.phase, machine.wanted);
             let shape = machine.shape.get_or_insert_with(Default::default);
             let Some(position) = shape.devices.iter().position(|device| {
                 device
@@ -4260,6 +4263,22 @@ fn unplug(state: &mut State, change: proto::UnplugDevice) -> Applied {
             }) else {
                 return Err(model::NoSuchDevice { name: change.name }.into());
             };
+            // From the eleventh rules a block is not taken from a paused
+            // machine: its guest cannot let the disk go, nor write what it
+            // still holds for it, until it runs. A net is.
+            if eleventh
+                && paused
+                && matches!(
+                    shape.devices[position].kind,
+                    Some(model::device::Kind::Block(_))
+                )
+            {
+                return Err(model::WrongPhase {
+                    phase,
+                    toward: Some(toward),
+                }
+                .into());
+            }
             let removed = shape.devices.remove(position);
             Ok((removed, Answer::of(&*machine)))
         })??;
@@ -6069,6 +6088,8 @@ pub mod pin;
 
 #[cfg(test)]
 mod fabric_tests;
+#[cfg(test)]
+mod paused_unplug_tests;
 mod registries;
 mod room;
 /// The size of the pieces the cluster hands a pool volume out in, one to a worker at a time.
