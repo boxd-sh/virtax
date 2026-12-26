@@ -254,8 +254,10 @@ async fn tell_waiting(
     stop: CancellationToken,
 ) {
     // What was told, the free room in tenths of a GiB: a figure that moves
-    // less is not told again.
-    let mut told = (Vec::new(), None);
+    // less is not told again. So for the pool's room while a disk waits for
+    // it: told again as its free or kept moves by a tenth of a GiB, so that
+    // the machine's words say the pool as it is now, not as its wait began.
+    let mut told = (Vec::new(), None, None);
     loop {
         tokio::select! {
             () = stop.cancelled() => return,
@@ -268,6 +270,16 @@ async fn tell_waiting(
             return;
         };
         let here = watcher.short_here(WAITING_LONG);
+        let segment = engine.segment_size();
+        let pool_room = (!pool.is_empty())
+            .then(|| engine.last_room())
+            .flatten()
+            .map(|(free, kept, _, _)| {
+                (
+                    free.saturating_mul(segment).saturating_mul(10) >> 30,
+                    kept.saturating_mul(segment).saturating_mul(10) >> 30,
+                )
+            });
         let seen = (
             pool,
             here.as_ref().map(|here| {
@@ -277,6 +289,7 @@ async fn tell_waiting(
                     here.reserve,
                 )
             }),
+            pool_room,
         );
         if seen != told {
             let (disk, free, reserve) = here.map_or((Vec::new(), 0, 0), |here| {
