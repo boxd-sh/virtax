@@ -1514,6 +1514,12 @@ impl EndedStarting {
     }
 }
 
+/// Whether bringing `wanted` up would start it: the record has it stopped,
+/// not running, paused or hibernated.
+fn is_a_start(wanted: &Machine) -> bool {
+    wanted.phase == Phase::Stopped
+}
+
 /// The waiting words of a machine whose vmm ended as it started, as "its
 /// worker could not start it, 4 times since 21:02 UTC: cannot run a
 /// processor: Function not implemented (os error 38); it is started again
@@ -8253,6 +8259,18 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         if wanted.moving.is_none() || waiting_point(&self.parts.cluster.state(), id).is_none() {
             waiting::over(id, waiting::Source::PointFirst);
         }
+        // From the eleventh rules a machine whose environment names a secret
+        // or a store that is gone is not started, and waits until there is
+        // one again: a boot, or a first start from a point. One that runs
+        // runs on, and one woken from hibernation carries on: each is begun
+        // without it, as before, and only its next start waits.
+        let unfilled = (self.parts.cluster.rules() >= virtax_cluster::rules::ELEVENTH
+            && is_a_start(wanted))
+        .then(|| state.unfilled.get(id).cloned())
+        .flatten();
+        if unfilled.is_none() {
+            waiting::over(id, waiting::Source::Gone);
+        }
         if wanted.wanted == Phase::Stopped && !self.holds_volumes_for(id) {
             self.arriving(id, false);
         }
@@ -8343,6 +8361,13 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 raft_linked(span, triggered)
             };
         match (local, wanted.wanted) {
+            (None, Phase::Running | Phase::Paused) if unfilled.is_some() => {
+                let why = unfilled.unwrap_or_default();
+                if waiting::reason(id, waiting::Source::Gone).as_deref() != Some(why.as_str()) {
+                    tracing::warn!(%id, "{why}");
+                }
+                waiting::says(id, waiting::Source::Gone, why);
+            }
             (None, Phase::Running | Phase::Paused) => {
                 let (span_name, op) = match &wanted.from {
                     Some(_) => (

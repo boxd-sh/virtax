@@ -58,21 +58,36 @@ impl Stores<'_> {
 }
 
 impl crate::inside::Secrets for Stores<'_> {
-    fn secret(&self, secret: &model::SecretRef) -> Option<Vec<u8>> {
-        let sealed = self.sealed(&secret.store)?.sealed.get(&secret.name)?;
-        virtax_cluster::kek::open(self.kek?, sealed).ok()
+    fn secret(&self, secret: &model::SecretRef) -> Result<Option<Vec<u8>>, crate::inside::Gone> {
+        let kept = self
+            .sealed(&secret.store)
+            .ok_or_else(|| crate::inside::Gone::Store(secret.store.clone()))?;
+        let sealed = kept
+            .sealed
+            .get(&secret.name)
+            .ok_or_else(|| crate::inside::Gone::Secret {
+                store: secret.store.clone(),
+                name: secret.name.clone(),
+            })?;
+        Ok(self
+            .kek
+            .and_then(|kek| virtax_cluster::kek::open(kek, sealed).ok()))
     }
 
-    fn store(&self, store: &str) -> Vec<(String, Vec<u8>)> {
-        let (Some(kek), Some(kept)) = (self.kek, self.sealed(store)) else {
-            return Vec::new();
+    fn store(&self, store: &str) -> Result<Vec<(String, Vec<u8>)>, crate::inside::Gone> {
+        let kept = self
+            .sealed(store)
+            .ok_or_else(|| crate::inside::Gone::Store(store.to_owned()))?;
+        let Some(kek) = self.kek else {
+            return Ok(Vec::new());
         };
-        kept.sealed
+        Ok(kept
+            .sealed
             .iter()
             .filter_map(|(name, sealed)| {
                 Some((name.clone(), virtax_cluster::kek::open(kek, sealed).ok()?))
             })
-            .collect()
+            .collect())
     }
 }
 
@@ -2832,6 +2847,8 @@ impl Cluster for Real {
                 name: name.to_owned(),
             },
         )
+        .ok()
+        .flatten()
     }
 
     fn directory(&self) -> crate::dns::Directory {
@@ -3086,7 +3103,7 @@ fn credentials_of(
         cluster::image_credentials::Password::Sealed(sealed) => {
             virtax_cluster::kek::open(secrets.kek?, sealed).ok()?
         }
-        cluster::image_credentials::Password::Secret(secret) => secrets.secret(secret)?,
+        cluster::image_credentials::Password::Secret(secret) => secrets.secret(secret).ok()??,
     };
     Some(state::Credentials {
         username: credentials.username.clone(),
@@ -3094,7 +3111,7 @@ fn credentials_of(
     })
 }
 
-fn begin(placed: &cluster::Placed, secrets: &Stores<'_>) -> Option<Vec<u8>> {
+fn begin(placed: &cluster::Placed, secrets: &Stores<'_>) -> Option<crate::inside::Begin> {
     let shape = placed.shape.as_ref()?;
     if model::Kind::try_from(shape.kind) != Ok(model::Kind::Oci) {
         return None;
@@ -3230,14 +3247,20 @@ fn taken_place(segment: &cluster::Segment) -> Option<(Placed, Option<AnyLayer>)>
     ))
 }
 
+/// The machine as this worker's view has it, and why it is not started when
+/// its environment names what is gone.
 fn machine_of(
     agreed: &Agreed,
     placed: &cluster::Placed,
     fitted: &Fitted,
     secrets: &Stores<'_>,
-) -> Machine {
+) -> (Machine, Option<String>) {
     let (shape, disks) = shape(agreed, placed.shape.as_ref());
-    Machine {
+    let begun = begin(placed, secrets);
+    let unfilled = begun
+        .as_ref()
+        .and_then(|begun| crate::inside::not_started(&begun.gone));
+    let machine = Machine {
         shape,
         most: placed
             .shape
@@ -3264,14 +3287,24 @@ fn machine_of(
             .arriving
             .as_ref()
             .map(|arriving| NodeName::from(arriving.from.as_str())),
-        begin: begin(placed, secrets),
+        begin: begun.map(|begun| begun.bytes),
         regions: agreed
             .table::<virtax_cluster::state::Regions>()
             .of_machine(&placed.id)
             .map(memory_region)
             .collect(),
         interrupt_controller: interrupt_controller(placed),
-    }
+    };
+    (machine, unfilled)
+}
+
+/// Puts the machine in `state` as [`machine_of`] has it.
+fn put_machine(state: &mut State, id: MachineId, (machine, unfilled): (Machine, Option<String>)) {
+    match unfilled {
+        Some(why) => state.unfilled.insert(id.clone(), why),
+        None => state.unfilled.remove(&id),
+    };
+    state.machines.insert(id, machine);
 }
 
 /// The interrupt controller `placed` needs: gic-v3 unless the cluster's
@@ -3582,7 +3615,8 @@ pub fn from_cluster(agreed: &Agreed, fitted: &Fitted) -> State {
         }
     }
     for placed in agreed.table::<virtax_cluster::state::Machines>().in_order() {
-        state.machines.insert(
+        put_machine(
+            &mut state,
             placed.id.as_str().into(),
             machine_of(agreed, placed, fitted, &secrets),
         );
@@ -3999,6 +4033,50 @@ mod tests {
         });
         state.list_places_anew(places);
         state
+    }
+
+    /// A machine whose environment names a store the cluster has not: the
+    /// worker's view says why it is not started, and what it tells init
+    /// leaves the store out.
+    #[test]
+    fn a_machine_naming_a_store_that_is_gone_is_held_in_the_view_with_its_words() {
+        let mut agreed = Agreed::default();
+        crate::machines_held::put(
+            &mut agreed,
+            cluster::Placed {
+                id: "mch_gone".into(),
+                phase: model::Phase::Stopped.into(),
+                wanted: model::Phase::Running.into(),
+                shape: Some(model::Shape {
+                    cpus: 1,
+                    memory: 1 << 30,
+                    kind: model::Kind::Oci.into(),
+                    ..Default::default()
+                }),
+                inside: Some(model::Inside {
+                    environment: Some(model::Environment {
+                        env_from: vec!["sto_gone".into()],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        let state = from_cluster(&agreed, &fitted());
+        let id = MachineId::from("mch_gone");
+        assert_eq!(
+            state.unfilled.get(&id).map(String::as_str),
+            Some("it is not started: its environment names the store sto_gone, which is gone")
+        );
+        let told = <virtax_init_proto::init::BeginRequest as prost::Message>::decode(
+            state.machines[&id]
+                .begin
+                .as_deref()
+                .expect("an oci machine begins"),
+        )
+        .unwrap();
+        assert!(told.env.is_empty());
     }
 
     #[test]
