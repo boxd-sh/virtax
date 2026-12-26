@@ -4046,6 +4046,37 @@ impl Log {
                 name: String::from(name),
             }));
         }
+        // From the eleventh rules a machine stopped while its own
+        // hibernation is under way keeps no point to carry on from: a stop
+        // meets one, and the machine is started and runs again.
+        if virtax_cluster::rules::eleventh_number(self.rules) {
+            self.push(C::HibernateMachine(proto::HibernateMachine {
+                machine: m(),
+            }));
+            self.report(Reported::Taken(proto::TakenHere {
+                point: format!("{machine}.c{round}"),
+                of: Some(proto::Taken {
+                    memory: vec![proto::MemoryRegion {
+                        at: 0,
+                        size: 1 << 30,
+                        layers: vec![format!("{machine}-cut{round}")],
+                    }],
+                    disks: Vec::new(),
+                }),
+                machine: m(),
+            }));
+            self.push(C::StopMachine(proto::StopMachine {
+                machine: m(),
+                force: false,
+                grace: 10,
+            }));
+            self.transition(machine, model::Phase::Stopped, on);
+            self.push(C::StartMachine(proto::StartMachine {
+                machine: m(),
+                on: String::from(on),
+            }));
+            self.transition(machine, model::Phase::Running, on);
+        }
         self.push(C::HibernateMachine(proto::HibernateMachine {
             machine: m(),
         }));
