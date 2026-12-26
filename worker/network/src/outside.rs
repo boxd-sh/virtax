@@ -30,6 +30,7 @@ use crate::{CardName, Error};
 
 const TABLE: &str = "ip virtax-net";
 const UNANSWERED: &str = "ip virtax-unanswered";
+const UNANSWERED_AT_THE_EDGE: &str = "ip virtax-unanswered-edge";
 
 /// Writes the outside card's table, then the table that keeps the host from
 /// answering its machines' connections, apart: a kernel that refuses the
@@ -37,22 +38,77 @@ const UNANSWERED: &str = "ip virtax-unanswered";
 /// machines their way out. Says whether the second is on the host.
 pub(crate) fn keep(outside: &crate::Outside) -> Result<bool, Error> {
     translating(outside)?;
-    let unanswered = unanswered(outside);
-    if let Err(error) = nft(&unanswered) {
+    Ok(loaded(&unanswered(outside), &outside.kept_for_boot))
+}
+
+/// Loads `ruleset`, a table that keeps the host from answering connections
+/// that are not its own, and keeps it at `kept` for the host's boot. A kernel
+/// that refuses it (one without nft_socket) is said once, loudly, and nothing
+/// is kept for its boot to refuse again. Says whether the host took it.
+fn loaded(ruleset: &str, kept: &std::path::Path) -> bool {
+    if let Err(error) = nft(ruleset) {
         if !UNLOADED_SAID.swap(true, std::sync::atomic::Ordering::SeqCst) {
             tracing::error!(
-                card = %outside.card,
                 %error,
-                "the host's kernel refuses the table that keeps it from answering its machines' connections (it lacks nft_socket or nf_socket_ipv4): the host may answer a machine's connection to the outside with a reset after a boot; machines reach the outside all the same"
+                "the host's kernel refuses the table that keeps it from answering connections that are not its own (it lacks nft_socket or nf_socket_ipv4): after a boot the host may answer a machine's connection with a reset; everything else goes on as it does"
             );
         }
-        not_kept_for_boot(&outside.kept_for_boot);
-        return Ok(false);
+        not_kept_for_boot(kept);
+        return false;
     }
-    if let Err(error) = kept_for_boot(&outside.kept_for_boot, &unanswered) {
-        tracing::warn!(%error, "the table that keeps the host from answering its machines' connections is on the host but not kept for its boot: after a boot the host may answer one with a reset until the worker is back");
+    if let Err(error) = kept_for_boot(kept, ruleset) {
+        tracing::warn!(%error, "the table that keeps the host from answering connections that are not its own is on the host but not kept for its boot: after a boot the host may answer one with a reset until the program is back");
     }
-    Ok(true)
+    true
+}
+
+/// On an ingress node's host, the table that keeps it from answering, with a
+/// reset, a caller's segment for a public port that the ingress node's
+/// programs do not carry yet, as at a boot before virtax-ingress runs: a TCP
+/// segment by one of the edge `cards`, for an address of `public`, that opens
+/// nothing, resets nothing, is of no connection the host tracks and that no
+/// socket of the host's would take, is dropped, and the caller sends it again
+/// to the programs once they carry it. Whatever a listener of the host's
+/// would take (the ingress node's own, on 80, 443 or its DNS) is answered as
+/// before. Kept at `kept` for the host's boot. Says whether the host took it;
+/// with no address there is nothing to keep, and none is.
+pub fn keep_unanswered_at_the_edge(
+    cards: &[CardName],
+    public: &[crate::Block],
+    kept: &std::path::Path,
+) -> bool {
+    if cards.is_empty() || public.is_empty() {
+        let _ = nft(&format!(
+            "table {UNANSWERED_AT_THE_EDGE} {{}}\ndelete table {UNANSWERED_AT_THE_EDGE}\n"
+        ));
+        not_kept_for_boot(kept);
+        return false;
+    }
+    loaded(&unanswered_at_the_edge(cards, public), kept)
+}
+
+pub(crate) fn unanswered_at_the_edge(cards: &[CardName], public: &[crate::Block]) -> String {
+    let cards: Vec<String> = cards.iter().map(|card| format!("\"{card}\"")).collect();
+    let blocks: Vec<String> = public.iter().map(ToString::to_string).collect();
+    format!(
+        "table {UNANSWERED_AT_THE_EDGE} {{}}\n\
+         delete table {UNANSWERED_AT_THE_EDGE}\n\
+         table {UNANSWERED_AT_THE_EDGE} {{\n\
+         \tset public {{\n\t\ttype ipv4_addr; flags interval;\n\t\telements = {{ {blocks} }}\n\t}}\n\
+         \tchain in {{\n\
+         \t\ttype filter hook input priority filter; policy accept;\n\
+         \t\tiifname != {{ {cards} }} accept\n\
+         \t\tct state != {{ new, invalid, untracked }} accept\n\
+         \t\tmeta l4proto != tcp accept\n\
+         \t\ttcp flags & (syn | rst) != 0 accept\n\
+         \t\tip daddr != @public accept\n\
+         \t\tsocket transparent {{ 0, 1 }} accept\n\
+         \t\tdrop\n\
+         \t}}\n\
+         }}\n",
+        blocks = blocks.join(", "),
+        cards = cards.join(", "),
+    )
 }
 
 /// Takes away what was kept for the host's boot, so that the boot loads
@@ -125,21 +181,25 @@ pub(crate) fn remove(outside: &crate::Outside) -> Result<(), Error> {
 /// sender sends it again, by which time the machine may have sent again and
 /// the translation be back. Whatever a socket of the host's would take is
 /// answered as before: a caller's old session to a listener of the host's is
-/// reset, as it always was. Nothing addressed to a public port is dropped:
-/// on a single node, where the public ports are on the card's address, only
-/// what is for a port of the span the machines' connections take theirs from
-/// is; elsewhere, nothing addressed to a block of the cluster's ranges.
+/// reset, as it always was. On a single node, where the public ports are on
+/// the card's address: what is for a port of the span the machines'
+/// connections take theirs from, or for one of its public ports before the
+/// single node's programs carry them, as at a boot. Elsewhere nothing
+/// addressed to a block of the cluster's ranges: an ingress node's own table
+/// keeps those.
 pub(crate) fn unanswered(outside: &crate::Outside) -> String {
     let card = &outside.card;
     let (public, which) = match (&outside.source_ports, outside.public.as_slice()) {
-        (Some(ports), _) => (
-            String::new(),
-            format!(
-                "\t\ttcp dport != {}-{} accept\n",
-                ports.start(),
-                ports.end()
-            ),
-        ),
+        (Some(ports), _) => {
+            let spans: Vec<String> = std::iter::once(ports)
+                .chain(&outside.public_ports)
+                .map(|span| format!("{}-{}", span.start(), span.end()))
+                .collect();
+            (
+                String::new(),
+                format!("\t\ttcp dport != {{ {} }} accept\n", spans.join(", ")),
+            )
+        }
         (None, []) => (String::new(), String::new()),
         (None, blocks) => {
             let blocks: Vec<String> = blocks.iter().map(ToString::to_string).collect();

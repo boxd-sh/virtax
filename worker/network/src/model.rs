@@ -54,6 +54,10 @@ pub struct Outside {
     /// The blocks of the cluster's ranges: what is addressed to one of them is
     /// for a public port, never a machine's own connection to the outside.
     pub public: Vec<Block>,
+    /// A single node's public ports, on the card's own address: kept
+    /// unanswered as the machines' connections are, until the single node's
+    /// programs carry them.
+    pub public_ports: Vec<std::ops::RangeInclusive<u16>>,
     /// Where the table that keeps the host from answering for its machines'
     /// connections is written, for the host to load as it boots.
     pub kept_for_boot: std::path::PathBuf,
