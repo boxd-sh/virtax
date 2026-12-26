@@ -254,19 +254,20 @@ const LONGEST: usize = 8;
 const MERGE_AGAIN: Duration = Duration::from_secs(60);
 
 /// The layers under a region of `id` that a merge takes: from the lowest
-/// that is whole in the pool and that no other machine, nor a point of
-/// another machine, has, up while the next one is so too; nothing when no
-/// two such lie one on the other. A point of the machine's own holds its
-/// layers back only while the region, its own layer counted, has at most
-/// half of [`MOST_LAYERS`], that is while `under` has fewer: past that they
-/// are merged too, and the point goes on naming the layers it had, which
-/// stay in the pool while it names them.
+/// that is whole in the pool and that no other machine has, nor a point
+/// while points hold, up while the next one is so too; nothing when no two
+/// such lie one on the other. A point, of the machine's own or of another
+/// machine alike, holds its layers back only while the region, its own
+/// layer counted, has at most half of [`MOST_LAYERS`], that is while `under`
+/// has fewer: past that they are merged too, and the point goes on naming
+/// the layers it had, which stay in the pool while it names them. Another
+/// machine's region always holds its layers back.
 fn mergeable(state: &State, id: &MachineId, under: &[MemoryLayerName]) -> Vec<MemoryLayerName> {
-    let own_points_hold = under.len() < MOST_LAYERS / 2;
+    let points_hold = under.len() < MOST_LAYERS / 2;
     let elsewhere: BTreeSet<&MemoryLayerName> = state
         .points
         .values()
-        .filter(|point| own_points_hold || point.of != *id)
+        .filter(|_| points_hold)
         .filter_map(|point| point.taken.as_ref())
         .flat_map(|taken| taken.memory.iter().flat_map(|region| &region.layers))
         .chain(
