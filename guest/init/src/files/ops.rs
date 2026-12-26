@@ -359,6 +359,7 @@ fn directories(
     last: Last,
     path: &[u8],
 ) -> Result<OwnedFd, Failure> {
+    let _umask = NoUmask::take().at(path)?;
     let mut directory = open(root, b"/", OFlag::O_PATH | OFlag::O_DIRECTORY).at(path)?;
     for (index, part) in parts.iter().enumerate() {
         let wanted = match (last, index + 1 == parts.len()) {
@@ -379,9 +380,10 @@ fn directories(
                 }
                 let next = step(&directory, part)
                     .map_err(|errno| in_the_way(errno, last, index, parts, path))?;
-                // The mode is given to the directory opened here, never by
-                // its name: what is put at the name meanwhile is not changed.
-                if made.is_ok() {
+                // mkdirat gave every bit asked but setuid and setgid, which a
+                // directory is never made with: those are given only to the
+                // very directory made here.
+                if made.is_ok() && wanted & 0o6000 != 0 && made_here(&next, wanted).at(path)? {
                     chmod_itself(&next, wanted).at(path)?;
                 }
                 next
@@ -390,6 +392,43 @@ fn directories(
         };
     }
     Ok(directory)
+}
+
+/// No umask for this thread while it is held: the thread is the operation's
+/// own (`as_user` starts one for each), its umask unshared from init's other
+/// threads first, so that what mkdirat makes has the bits asked at once and
+/// nothing is changed after by name. The umask is the thread's again after.
+struct NoUmask(libc::mode_t);
+
+impl NoUmask {
+    fn take() -> std::io::Result<Self> {
+        // SAFETY: unshare takes a flag; afterwards this thread's root, working directory and umask
+        // are its own copy, and no other thread's change.
+        if unsafe { libc::unshare(libc::CLONE_FS) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: umask takes a mode and changes only this thread's own, unshared above.
+        Ok(Self(unsafe { libc::umask(0) }))
+    }
+}
+
+impl Drop for NoUmask {
+    fn drop(&mut self) {
+        // SAFETY: as in take.
+        unsafe { libc::umask(self.0) };
+    }
+}
+
+/// Whether `opened` is surely the directory mkdirat just made with `wanted`:
+/// this thread's user's, empty, and of the bits mkdirat gave it. Another
+/// renamed to its name meanwhile is not, and is left as it is.
+fn made_here(opened: &OwnedFd, wanted: u32) -> nix::Result<bool> {
+    let seen = fstat(opened)?;
+    // SAFETY: setfsuid with -1 changes nothing and gives this thread's fsuid.
+    let fsuid = unsafe { libc::syscall(libc::SYS_setfsuid, -1) };
+    Ok(i64::from(seen.st_uid) == fsuid
+        && seen.st_nlink == 2
+        && seen.st_mode & 0o1777 == wanted & 0o1777)
 }
 
 /// Gives `mode` to the very file `opened` is (an O_PATH descriptor, which
