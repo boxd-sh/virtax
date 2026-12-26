@@ -895,7 +895,7 @@ fn a_machine_from_a_point_takes_no_size() {
     assert_eq!(output.status.code(), Some(2));
     assert_eq!(
         text(&output.stderr),
-        "error: a machine made from a point takes its kind, its size and what it runs from the point\n  flag: --cpus\n"
+        "error: a machine made from a point takes its kind, its size and what it runs from the point: leave the flag out\n  flag: --cpus\n"
     );
 }
 
@@ -944,7 +944,7 @@ fn an_efi_machine_and_one_from_a_point_take_no_interrupt_controller() {
     assert_eq!(output.status.code(), Some(2));
     assert_eq!(
         text(&output.stderr),
-        "error: a machine made from a point takes its kind, its size and what it runs from the point\n  flag: --interrupt-controller\n",
+        "error: a machine made from a point takes its kind, its size and what it runs from the point: leave the flag out\n  flag: --interrupt-controller\n",
         "after --kind and --architecture, before --cpus"
     );
     let output = offline(&[
@@ -1013,7 +1013,7 @@ fn an_oci_machine_and_one_from_a_point_take_no_architecture() {
     assert_eq!(output.status.code(), Some(2));
     assert_eq!(
         text(&output.stderr),
-        "error: a machine made from a point takes its kind, its size and what it runs from the point\n  flag: --architecture\n",
+        "error: a machine made from a point takes its kind, its size and what it runs from the point: leave the flag out\n  flag: --architecture\n",
         "--architecture comes after --kind and before --cpus in what is named first"
     );
 }
