@@ -397,6 +397,7 @@ export interface Machines {
   /** Joins again a kept command by the name it was given (`as`): what is written to it from now on is its input, and what it writes comes here. The caller that had it is told `{ taken: true }`. */
   join(machine: Inside, as: string, options?: { had?: number } & Cancel): Promise<Process>;
   connect(machine: Inside, options?: { shell?: string; user?: string; terminal?: { columns: number; rows: number } } & Cancel): Promise<Process>;
+  /** A connection to a port inside an oci machine. Each direction ends by itself: `end` ends what is written, and `output` ends where the machine's end ends what it sends, while what is written after still reaches it. */
   tunnel(machine: Inside, port: number, options?: Cancel): Promise<Duplex>;
 
   readonly fs: MachineFs;

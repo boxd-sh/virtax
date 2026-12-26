@@ -145,6 +145,7 @@ fn wire_typed(said: Typed) -> wire::Typed {
     let typed = match said {
         Typed::Chunk(bytes) => wire::typed::Typed::Chunk(wire::Chunk {
             bytes: bytes.to_vec(),
+            ended: false,
         }),
         Typed::Resize(size) => wire::typed::Typed::Resize(wire::Resize {
             columns: size.columns,
@@ -395,6 +396,7 @@ impl Reach {
         method: Method,
         first: M,
         then: fn(Vec<u8>) -> M,
+        ended: Option<M>,
     ) -> Result<Connection, Status> {
         let (send, said) = mpsc::channel(SAID_WAITING);
         let _ = send.send(Bytes::from(first.encode_to_vec())).await;
@@ -407,7 +409,13 @@ impl Reach {
             let mut buffer = vec![0; PIPE];
             loop {
                 match reading.read(&mut buffer).await {
-                    Ok(0) | Err(_) => return,
+                    Ok(0) => {
+                        if let Some(ended) = ended {
+                            let _ = send.send(Bytes::from(ended.encode_to_vec())).await;
+                        }
+                        return;
+                    }
+                    Err(_) => return,
                     Ok(read) => {
                         let sent = then(buffer.get(..read).unwrap_or_default().to_vec());
                         if send.send(Bytes::from(sent.encode_to_vec())).await.is_err() {
@@ -430,12 +438,31 @@ impl Reach {
             to: Some(place(to)),
             sent: None,
             r#as: user,
+            halves: Some(true),
         };
-        self.piped(Method::Tunnel, first, |bytes| wire::TunnelRequest {
+        let ended = wire::TunnelRequest {
             to: None,
-            sent: Some(wire::Chunk { bytes }),
+            sent: Some(wire::Chunk {
+                bytes: Vec::new(),
+                ended: true,
+            }),
             r#as: None,
-        })
+            halves: None,
+        };
+        self.piped(
+            Method::Tunnel,
+            first,
+            |bytes| wire::TunnelRequest {
+                to: None,
+                sent: Some(wire::Chunk {
+                    bytes,
+                    ended: false,
+                }),
+                r#as: None,
+                halves: None,
+            },
+            Some(ended),
+        )
         .await
         .map_err(|status| match (status.code(), no_such_user(&status)) {
             (Code::NotFound, _) => TunnelFailed::NothingListens,
@@ -532,12 +559,30 @@ impl Reach {
         let first = wire::AcceptRequest {
             connection: connection.0.clone(),
             sent: None,
+            halves: Some(true),
+        };
+        let ended = wire::AcceptRequest {
+            connection: String::new(),
+            sent: Some(wire::Chunk {
+                bytes: Vec::new(),
+                ended: true,
+            }),
+            halves: None,
         };
         let id = connection.0.clone();
-        self.piped(Method::Accept, first, |bytes| wire::AcceptRequest {
-            connection: String::new(),
-            sent: Some(wire::Chunk { bytes }),
-        })
+        self.piped(
+            Method::Accept,
+            first,
+            |bytes| wire::AcceptRequest {
+                connection: String::new(),
+                sent: Some(wire::Chunk {
+                    bytes,
+                    ended: false,
+                }),
+                halves: None,
+            },
+            Some(ended),
+        )
         .await
         .map_err(|status| match status.code() {
             Code::NotFound => AcceptFailed::NoSuchConnection(ConnectionId(id)),
@@ -1189,6 +1234,10 @@ async fn from_the_machine<S>(
             let _ = writing.shutdown().await;
             return;
         };
+        if said.ended {
+            let _ = writing.shutdown().await;
+            continue;
+        }
         if writing.write_all(&said.bytes).await.is_err() {
             return;
         }
@@ -1258,6 +1307,7 @@ mod forwarded_tests {
         Ok(Chunk {
             bytes: wire::Chunk {
                 bytes: bytes.to_vec(),
+                ended: false,
             }
             .encode_to_vec(),
         })
@@ -1291,6 +1341,38 @@ mod forwarded_tests {
         let (got, ended) = read(vec![chunk(b"all "), chunk(b"of it")]).await;
         assert_eq!(got, b"all of it");
         assert_eq!(ended.unwrap(), 0);
+    }
+
+    /// A tunnel with halves whose far end ended what it sends reads its end
+    /// there, while its call is still open for what the client sends on.
+    #[tokio::test]
+    async fn a_forwarded_connection_reads_its_end_where_the_machine_s_end_ended_its_own() {
+        let ended = Ok(Chunk {
+            bytes: wire::Chunk {
+                bytes: Vec::new(),
+                ended: true,
+            }
+            .encode_to_vec(),
+        });
+        let (ours, theirs) = tokio::io::duplex(64);
+        let cut = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (_reading, writing) = tokio::io::split(ours);
+        let answers = tokio_stream::iter(vec![chunk(b"hi"), ended]).chain(tokio_stream::pending());
+        tokio::spawn(from_the_machine(
+            Box::pin(answers),
+            writing,
+            std::sync::Arc::clone(&cut),
+        ));
+        let mut connection = Cuttable { pipe: theirs, cut };
+        let mut got = Vec::new();
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            connection.read_to_end(&mut got),
+        )
+        .await
+        .expect("the end is read while the call is open");
+        assert_eq!(read.unwrap(), 2);
+        assert_eq!(got, b"hi");
     }
 
     /// One whose call broke reads what came, then a reset, never an end, so

@@ -147,6 +147,7 @@ impl Reach for FarEnd {
                 Box::pin(tokio_stream::iter([said(
                     &init::Chunk {
                         bytes: b"SSH-2.0-far\r\n".to_vec(),
+                        ended: false,
                     }
                     .encode_to_vec(),
                 )]))
@@ -413,6 +414,7 @@ async fn a_tunnel_a_call_and_the_console_end_when_the_far_end_closes_first() {
                     port: 22,
                     address: None,
                 })),
+                halves: None,
             },
         )),
     }]);

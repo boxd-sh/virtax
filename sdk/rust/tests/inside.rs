@@ -155,6 +155,7 @@ async fn a_tunnel_a_call_and_the_logs_send_what_they_are_given_and_give_back_wha
         "Inside.Tunnel",
         &[api::Chunk {
             bytes: b"HTTP/1.1 200".to_vec(),
+            ended: false,
         }],
     );
     let back: Vec<Vec<u8>> = machine
@@ -193,18 +194,35 @@ async fn a_tunnel_a_call_and_the_logs_send_what_they_are_given_and_give_back_wha
                     port: 8080,
                     address: Some("127.0.0.1".into())
                 })),
+                halves: Some(true),
             })),
             Some(Tunnel::Chunk(api::Chunk {
-                bytes: b"GET /".to_vec()
+                bytes: b"GET /".to_vec(),
+                ended: false,
+            })),
+            Some(Tunnel::Chunk(api::Chunk {
+                bytes: Vec::new(),
+                ended: true,
             })),
             Some(Tunnel::Start(api::TunnelStart {
                 machine: "mch_1".into(),
                 to: Some(api::tunnel_start::To::Socket("/run/app.sock".into())),
+                halves: Some(true),
+            })),
+            Some(Tunnel::Chunk(api::Chunk {
+                bytes: Vec::new(),
+                ended: true,
             })),
         ]
     );
 
-    fake.stream("Inside.Call", &[api::Chunk { bytes: vec![1, 2] }]);
+    fake.stream(
+        "Inside.Call",
+        &[api::Chunk {
+            bytes: vec![1, 2],
+            ended: false,
+        }],
+    );
     let answered: Vec<Vec<u8>> = machine
         .call(
             "metrics",
@@ -231,7 +249,10 @@ async fn a_tunnel_a_call_and_the_logs_send_what_they_are_given_and_give_back_wha
                 service: "metrics".into(),
                 method: "/metrics.Metrics/Get".into(),
             })),
-            Some(Call::Chunk(api::Chunk { bytes: vec![9] })),
+            Some(Call::Chunk(api::Chunk {
+                bytes: vec![9],
+                ended: false
+            })),
         ]
     );
 
@@ -275,6 +296,65 @@ async fn a_tunnel_a_call_and_the_logs_send_what_they_are_given_and_give_back_wha
         .unwrap();
     assert_eq!((follow.follow, follow.tail), (Some(true), Some(10)));
     assert_eq!((once.follow, once.tail), (Some(false), None));
+}
+
+/// A tunnel says halves: its answer ends where the machine's end ends what it sends, and what is still sent after
+/// that reaches the machine's end, all of 1 MiB of it, until what is sent ends, which is said as its end.
+#[tokio::test]
+async fn a_tunnel_sends_on_after_the_machine_s_end_ended_its_own() {
+    const AFTER: usize = 1 << 20;
+    let (fake, client) = Fake::start().await;
+    let machine = client.machine("mch_1");
+    let (send, sent) = tokio::sync::mpsc::channel(4);
+    let back: Vec<Vec<u8>> = machine
+        .tunnel(
+            TunnelTo::Port {
+                port: 9000,
+                address: None,
+            },
+            tokio_stream::wrappers::ReceiverStream::new(sent),
+        )
+        .await
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+        .await;
+    assert_eq!(
+        back,
+        [b"hi".to_vec()],
+        "the answer ends at the machine's end"
+    );
+    for piece in vec![7u8; AFTER].chunks(64 * 1024) {
+        send.send(piece.to_vec())
+            .await
+            .expect("the tunnel goes on taking what is sent");
+    }
+    drop(send);
+    use api::tunnel_request::Request as Tunnel;
+    let started = std::time::Instant::now();
+    loop {
+        let pieces: Vec<api::Chunk> = fake
+            .asked::<api::TunnelRequest>("Inside.Tunnel")
+            .into_iter()
+            .filter_map(|message| match message.request {
+                Some(Tunnel::Chunk(piece)) => Some(piece),
+                _ => None,
+            })
+            .collect();
+        if pieces.last().is_some_and(|piece| piece.ended) {
+            let heard: usize = pieces.iter().map(|piece| piece.bytes.len()).sum();
+            assert_eq!(
+                heard, AFTER,
+                "all that was sent after reached the machine's end"
+            );
+            break;
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "the end of what is sent is said"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
 }
 
 #[tokio::test]

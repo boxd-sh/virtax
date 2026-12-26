@@ -20,6 +20,10 @@ service Init {
 
 message Chunk {
   bytes bytes = 1;
+  // This direction of a tunnel is over: its sender sends nothing more, and
+  // this chunk carries no bytes. Said only to a caller that asked for halves,
+  // and by such a caller.
+  bool ended = 2;
 }
 
 enum WhenItEnds {
@@ -188,6 +192,11 @@ message TunnelRequest {
   // The user inside the machine the connection is made as, by name or
   // number: a socket that user may not reach answers as if nothing listened.
   optional string as = 3;
+  // The caller ends each direction by itself and reads when the far end has
+  // ended its own: only such a caller is told (a chunk that says ended) and
+  // has what it still sends reach the far end. Without it the tunnel is over
+  // as soon as the far end has ended what it sends, as it was before.
+  optional bool halves = 4;
 }
 
 message ListenRequest {
@@ -208,6 +217,8 @@ message ListenAnswer {
 message AcceptRequest {
   string connection = 1;
   Chunk sent = 2;
+  // As a tunnel's halves.
+  optional bool halves = 3;
 }
 
 message LogsRequest {

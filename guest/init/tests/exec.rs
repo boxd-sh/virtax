@@ -103,6 +103,7 @@ async fn what_is_typed_is_the_commands_input_until_the_end() {
         vec![
             typed(typed::Typed::Chunk(Chunk {
                 bytes: b"typed in\n".to_vec(),
+                ended: false,
             })),
             typed(typed::Typed::End(true)),
         ],
@@ -177,10 +178,9 @@ async fn a_command_that_outlives_its_timeout_is_killed() {
     assert!(running.stop().await.success());
 }
 
-/// A command whose program has not started by its timeout is killed then, as one that outlives it: here its start
-/// waits on a lease of its program's file, as a start waits on a disk that waits for room.
-#[tokio::test]
-async fn a_command_that_has_not_started_by_its_timeout_is_killed_then() {
+/// A program whose start waits: an executable file under a write lease, which execve's open waits on until the lease
+/// breaks (`/proc/sys/fs/lease-break-time`), as a start waits on a disk that waits for room.
+fn held_program() -> (tempfile::TempDir, std::path::PathBuf, std::fs::File) {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::PermissionsExt;
     let directory = tempfile::tempdir().expect("a directory for the program");
@@ -198,6 +198,67 @@ async fn a_command_that_has_not_started_by_its_timeout_is_killed_then() {
     // SAFETY: the descriptor is open for as long as the call.
     let leased = unsafe { libc::fcntl(held.as_raw_fd(), libc::F_SETLEASE, libc::F_WRLCK) };
     assert_eq!(leased, 0, "a lease: {}", std::io::Error::last_os_error());
+    (directory, program, held)
+}
+
+/// A timeout past what a clock can count is no timeout: the command runs and is answered.
+#[tokio::test]
+async fn a_timeout_too_large_to_count_is_none() {
+    let assets = assets();
+    let (running, channel) = start(&assets).await;
+    for timeout in [1e19, f64::MAX] {
+        let mut request = exec(&["true"]);
+        request.timeout = Some(timeout);
+        request.keep = Some(true);
+        request.name = Some("large".into());
+        let seen = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            run(channel.clone(), request, vec![]),
+        )
+        .await
+        .expect("the call is answered")
+        .unwrap();
+        assert_eq!(seen.exited, Some(exited::Exited::Code(0)));
+    }
+    assert!(running.stop().await.success());
+}
+
+/// A kept command whose caller goes away while it starts lets its name go: the name can be given again at once.
+#[tokio::test]
+async fn a_kept_command_whose_caller_goes_away_while_it_starts_lets_its_name_go() {
+    let (_directory, program, held) = held_program();
+    let assets = assets();
+    let (running, channel) = start(&assets).await;
+    let mut request = exec(&[program.to_str().expect("a path in UTF-8")]);
+    request.keep = Some(true);
+    request.name = Some("starting".into());
+    let gone = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        run(channel.clone(), request, vec![]),
+    )
+    .await;
+    assert!(gone.is_err(), "the start waits on the lease: {gone:?}");
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let mut again = exec(&["true"]);
+    again.keep = Some(true);
+    again.name = Some("starting".into());
+    let seen = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        run(channel, again, vec![]),
+    )
+    .await
+    .expect("the call is answered")
+    .expect("the name is free again");
+    assert_eq!(seen.exited, Some(exited::Exited::Code(0)));
+    drop(held);
+    assert!(running.stop().await.success());
+}
+
+/// A command whose program has not started by its timeout is killed then, as one that outlives it: here its start
+/// waits on a lease of its program's file, as a start waits on a disk that waits for room.
+#[tokio::test]
+async fn a_command_that_has_not_started_by_its_timeout_is_killed_then() {
+    let (_directory, program, held) = held_program();
     let assets = assets();
     let (running, channel) = start(&assets).await;
     let init = running.id().expect("init runs");

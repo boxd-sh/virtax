@@ -12,6 +12,7 @@ from google.protobuf.message import Message
 from virtax import _given
 from virtax._common import labels_of, pieces, ref, refs
 from virtax._convert import decode, encode
+from virtax._failures import VirtaxError
 from virtax._ids import ServiceName, StoreId
 from virtax._io import aio as io
 from virtax._proto.virtax.cluster import cluster_pb2
@@ -102,6 +103,13 @@ def _written(message: inside_pb2.Written) -> Written:
 
 
 def _chunk(message: inside_pb2.Chunk) -> Chunk:
+    return Chunk(bytes=message.bytes)
+
+
+def _piece(message: inside_pb2.Chunk) -> Chunk | None:
+    """A tunnel's piece: its bytes, or None for the end of what the machine's end sends."""
+    if message.ended:
+        return None
     return Chunk(bytes=message.bytes)
 
 
@@ -309,6 +317,57 @@ class AsyncChunks:
         await self.aclose()
 
 
+class AsyncTunnel(AsyncChunks):
+    """A tunnel, whose two directions end each by itself, as on a TCP connection: `end` ends what is sent, and what
+    is read ends where the machine's end ends what it sends, while what is sent after still reaches it. Once both
+    have ended, leaving a `with` block over it, or closing it, lets the tunnel finish; before that it ends the call.
+    Through a control or a machine of a build before this, what is read ends with the call."""
+
+    def __init__(self, call: AsyncDuplex[Any, Chunk | None]) -> None:
+        super().__init__(
+            call,  # type: ignore[arg-type]  # its answers are read here alone, ended pieces included
+            lambda c: inside_pb2.TunnelRequest(chunk=inside_pb2.Chunk(bytes=c.bytes)),
+        )
+        self._tunnel = call
+        self._theirs = False
+        self._over = False
+        self._ours = False
+
+    async def end(self) -> None:
+        """Ends what is sent: the machine's end sees the end of what it reads, and goes on being read."""
+        if not self._ours:
+            self._ours = True
+            await self._tunnel.send(inside_pb2.TunnelRequest(chunk=inside_pb2.Chunk(ended=True)))
+            await self._tunnel.end()
+
+    async def __anext__(self) -> Chunk:
+        if self._theirs:
+            raise StopAsyncIteration
+        try:
+            piece = await self._tunnel.__anext__()
+        except StopAsyncIteration:
+            self._theirs = self._over = True
+            raise
+        if piece is None:
+            self._theirs = True
+            raise StopAsyncIteration
+        return piece
+
+    async def aclose(self) -> None:
+        """Lets the tunnel finish once both directions have ended; ends the call before that."""
+        if self._ours and self._theirs and not self._over:
+            self._over = True
+            try:
+                while True:
+                    await self._tunnel.__anext__()
+            except (StopAsyncIteration, VirtaxError):
+                return
+        await self._tunnel.aclose()
+
+    async def __aenter__(self) -> AsyncTunnel:
+        return self
+
+
 class AsyncInside:
     """What runs inside a machine: commands, logs, tunnels, the guest's services and its environment."""
 
@@ -378,10 +437,11 @@ class AsyncInside:
         port: int | None = None,
         address: str | None = None,
         socket: str | None = None,
-    ) -> AsyncChunks:
+    ) -> AsyncTunnel:
         """A connection to a port (at `address`, when given) or a socket inside the machine that travels to it over
-        the machine's own channel: it works for a machine with no net at all. One of `port` and `socket` is given."""
-        start = inside_pb2.TunnelStart(machine=ref(machine, "machine"))
+        the machine's own channel: it works for a machine with no net at all. One of `port` and `socket` is given.
+        Each direction ends by itself: see AsyncTunnel."""
+        start = inside_pb2.TunnelStart(machine=ref(machine, "machine"), halves=True)
         if (port is None) == (socket is None):
             raise TypeError("tunnel takes a port or a socket: one of the two")
         if port is not None:
@@ -392,8 +452,8 @@ class AsyncInside:
             if address is not None:
                 raise TypeError("address is of a port, and a socket was given")
             start.socket = _given.text("socket", socket)
-        call = await self._wire.duplex(TUNNEL, inside_pb2.TunnelRequest(start=start), _chunk)
-        return AsyncChunks(call, lambda c: inside_pb2.TunnelRequest(chunk=c), cut=True)
+        call = await self._wire.duplex(TUNNEL, inside_pb2.TunnelRequest(start=start), _piece)
+        return AsyncTunnel(call)
 
     async def logs(
         self, machine: MachineRef, *, follow: bool | None = None, tail: int | None = None

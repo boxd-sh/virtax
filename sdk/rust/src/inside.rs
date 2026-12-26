@@ -477,22 +477,28 @@ impl Client {
                     }),
                     TunnelTo::Socket(socket) => api::tunnel_start::To::Socket(socket),
                 }),
+                halves: Some(true),
             })),
         };
-        let sent = crate::pieces::pieces(Box::pin(sent), crate::pieces::cut).map(|bytes| {
-            api::TunnelRequest {
-                request: Some(api::tunnel_request::Request::Chunk(api::Chunk { bytes })),
-            }
-        });
+        let sent = crate::pieces::pieces(Box::pin(sent), crate::pieces::cut)
+            .map(|bytes| api::Chunk {
+                bytes,
+                ended: false,
+            })
+            .chain(tokio_stream::once(api::Chunk {
+                bytes: Vec::new(),
+                ended: true,
+            }))
+            .map(|piece| api::TunnelRequest {
+                request: Some(api::tunnel_request::Request::Chunk(piece)),
+            });
         let back = self
             .services
             .inside
             .clone()
             .tunnel(tokio_stream::once(start).chain(sent))
             .await?;
-        Ok(Box::pin(back.into_inner().map(|chunk| {
-            chunk.map(|chunk| chunk.bytes).map_err(Error::from)
-        })))
+        Ok(halves(back.into_inner()))
     }
 
     pub(crate) async fn logs(
@@ -535,7 +541,10 @@ impl Client {
             })),
         };
         let said = said.map(|bytes| api::CallRequest {
-            request: Some(api::call_request::Request::Chunk(api::Chunk { bytes })),
+            request: Some(api::call_request::Request::Chunk(api::Chunk {
+                bytes,
+                ended: false,
+            })),
         });
         let back = self
             .services
@@ -547,4 +556,36 @@ impl Client {
             chunk.map(|chunk| chunk.bytes).map_err(Error::from)
         })))
     }
+}
+
+/// What a tunnel with halves gives back: its bytes, ending where the far end ends what it sends (ended) or, from a
+/// control or an init that has no halves, where the call ends. The call itself is held on after the far end's end,
+/// so that what the caller still sends reaches it, until the caller ends its own; before that end, dropping the
+/// answers ends the tunnel as before.
+fn halves(mut back: tonic::Streaming<api::Chunk>) -> Answers<Vec<u8>> {
+    let (send, receive) = tokio::sync::mpsc::channel(16);
+    tokio::spawn(async move {
+        loop {
+            let piece = tokio::select! {
+                piece = back.message() => piece,
+                () = send.closed() => return,
+            };
+            match piece {
+                Ok(Some(piece)) if piece.ended => break,
+                Ok(Some(piece)) => {
+                    if send.send(Ok(piece.bytes)).await.is_err() {
+                        return;
+                    }
+                }
+                Ok(None) => return,
+                Err(status) => {
+                    let _ = send.send(Err(Error::from(status))).await;
+                    return;
+                }
+            }
+        }
+        drop(send);
+        while let Ok(Some(_)) = back.message().await {}
+    });
+    Box::pin(tokio_stream::wrappers::ReceiverStream::new(receive))
 }
