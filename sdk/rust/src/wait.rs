@@ -163,7 +163,7 @@ async fn settle(
         if let Some(arrival) = judged(now, until, asked, seen) {
             return Ok(arrival);
         }
-        match (events.next(client).await?, until) {
+        match (events.next_or_read(client).await?, until) {
             (Next::Moved(moved), Until::Moved { to: Some(to), .. }) if moved == to.as_str() => {
                 seen.switched = true;
                 seen.current = true;
@@ -289,6 +289,11 @@ fn moved(now: Machine, from: Option<&NodeName>, to: &NodeName, seen: Seen) -> Op
 /// call-off from the one before it.
 const STARTED_WITHIN: Duration = Duration::from_secs(10);
 
+/// How often a wait or a watch reads the machine although no event about it came, as the Python and TypeScript SDKs
+/// do: a read that answered from before the last event (one control node can tell of a change a moment before
+/// another, which the reads go to, shows it) or a stream lost unseen then holds it up only until the next read.
+const READ_EVERY: Duration = Duration::from_secs(3);
+
 /// The words of a wait whose stream of events did not start: nothing was asked.
 #[derive(Debug)]
 struct NotStarted;
@@ -356,6 +361,15 @@ impl Following {
         let opened = client.services.cluster.clone().events(request).await?;
         *self.events = opened.into_inner();
         Ok(())
+    }
+
+    /// The next event about the machine, or [`Next::About`] once [`READ_EVERY`] has passed without one, so that the
+    /// machine is read again either way.
+    async fn next_or_read(&mut self, client: &Client) -> Result<Next, Error> {
+        match tokio::time::timeout(READ_EVERY, self.next(client)).await {
+            Ok(next) => next,
+            Err(_) => Ok(Next::About),
+        }
     }
 
     /// Waits for the next event about the machine. A stream that had to be followed again counts as one: the machine
@@ -446,7 +460,7 @@ impl Watch {
                         return;
                     }
                 }
-                match events.next(&client).await {
+                match events.next_or_read(&client).await {
                     Ok(Next::About | Next::Moved(_) | Next::CalledOff) => {}
                     Ok(Next::Removed) => return,
                     Err(failed) => {

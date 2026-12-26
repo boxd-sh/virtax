@@ -36,6 +36,11 @@ pub struct Following {
 /// cannot tell a call-off from the one before it. A stream that does not start in time fails the wait, nothing asked.
 const STARTED_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// How often a wait reads the machine although no event about it came, as the SDKs do: a read that answered from
+/// before the last event (one control node can tell of a change a moment before another, which the reads go to,
+/// shows it) or a stream lost unseen then holds the wait up only until the next read.
+const READ_EVERY: std::time::Duration = std::time::Duration::from_secs(3);
+
 pub async fn follow(client: &Client, machine: &str) -> Result<Following, Failure> {
     let cluster = client.services().cluster.clone();
     Ok(Following {
@@ -308,7 +313,11 @@ impl Following {
                     out.status(Status::Doing, &format!("Waiting for: {waiting}"));
                 }
             }
-            match (self.next().await?, &until) {
+            let next = match tokio::time::timeout(READ_EVERY, self.next()).await {
+                Ok(next) => next?,
+                Err(_) => Next::About,
+            };
+            match (next, &until) {
                 (Next::Moved(moved), Until::Moved { to: Some(to), .. }) if moved == to.as_str() => {
                     seen.switched = true;
                     seen.current = true;
