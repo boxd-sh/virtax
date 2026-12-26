@@ -199,3 +199,36 @@ async fn a_finish_waits_for_its_sign_in_whatever_pairings_are_waited_for() {
     );
     cluster.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sign_ins_asking_the_provider_are_at_most_as_many_as_the_calls_with_no_proof() {
+    let keep = tempfile::tempdir().expect("a directory");
+    let (issuer, _provider) = provider_that_hangs().await;
+    let cluster = control_node_with(keep.path(), &issuer).await;
+    leading(&cluster).await;
+    let api = std::sync::Arc::new(crate::api::Api::new(std::sync::Arc::clone(&cluster)));
+    let mut begins = Vec::new();
+    for _ in 0..UNPROVEN_AT_ONCE {
+        let api = std::sync::Arc::clone(&api);
+        begins.push(tokio::spawn(async move {
+            api.begin(tonic::Request::new(BeginRequest {})).await
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let one_more = tokio::time::timeout(
+        Duration::from_secs(1),
+        api.begin(tonic::Request::new(BeginRequest {})),
+    )
+    .await
+    .expect("one more is answered at once")
+    .expect_err("and refused");
+    assert_eq!(
+        crate::failure::detail_name(&one_more).as_deref(),
+        Some("virtax.control.access.TooManyWaiting"),
+        "{one_more:?}"
+    );
+    for begin in begins {
+        begin.abort();
+    }
+    cluster.stop().await;
+}
