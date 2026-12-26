@@ -8264,7 +8264,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         // one again: a boot, or a first start from a point. One that runs
         // runs on, and one woken from hibernation carries on: each is begun
         // without it, as before, and only its next start waits.
-        let unfilled = (self.parts.cluster.rules() >= virtax_cluster::rules::ELEVENTH
+        let unfilled = (virtax_cluster::rules::eleventh_number(self.parts.cluster.rules())
             && is_a_start(wanted))
         .then(|| state.unfilled.get(id).cloned())
         .flatten();
