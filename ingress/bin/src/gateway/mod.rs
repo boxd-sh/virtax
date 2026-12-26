@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use russh::keys::PrivateKey;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio_util::sync::CancellationToken;
 use virtax_cluster::NodeName;
 
@@ -154,6 +154,21 @@ fn config(host_key: &str) -> Result<Arc<russh::server::Config>, russh::keys::Err
     }))
 }
 
+/// A connection as a gateway takes it: sent on at once when its
+/// configuration says so, as russh does only for the sockets it accepts
+/// itself; otherwise each turn of a session waits on the client's delayed
+/// acknowledgement.
+async fn accept(
+    listener: &TcpListener,
+    config: &russh::server::Config,
+) -> std::io::Result<(TcpStream, SocketAddr)> {
+    let (socket, peer) = listener.accept().await?;
+    if let Err(error) = socket.set_nodelay(config.nodelay) {
+        tracing::warn!(%peer, %error, "a connection cannot be told to send at once");
+    }
+    Ok((socket, peer))
+}
+
 async fn listen(
     at: SocketAddr,
     answered: Answered,
@@ -184,7 +199,7 @@ async fn listen(
     loop {
         let accepted = tokio::select! {
             () = stop.cancelled() => return,
-            accepted = listener.accept() => accepted,
+            accepted = accept(&listener, &config) => accepted,
         };
         let (socket, peer) = match accepted {
             Ok(accepted) => accepted,
@@ -274,6 +289,22 @@ mod tests {
                 unserved: GatewayId::from("b"),
             }]
         );
+    }
+
+    /// A connection a gateway takes is sent on at once, as its
+    /// configuration says.
+    #[tokio::test]
+    async fn a_connection_taken_is_sent_on_at_once() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let config = russh::server::Config {
+            nodelay: true,
+            ..Default::default()
+        };
+        let (client, taken) = tokio::join!(TcpStream::connect(at), accept(&listener, &config));
+        let _client = client.unwrap();
+        let (socket, _) = taken.unwrap();
+        assert!(socket.nodelay().unwrap(), "TCP_NODELAY is set");
     }
 
     #[test]
