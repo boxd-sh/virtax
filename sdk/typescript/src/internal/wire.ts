@@ -1,12 +1,8 @@
 import * as grpc from "@grpc/grpc-js";
-import * as loader from "@grpc/proto-loader";
-import protobuf from "protobufjs";
+import { conversion, definitionOf, Enum, Root, Type, type MethodDefinition } from "./codec.js";
 import { asGiven } from "./given.js";
 import { lookup } from "node:dns/promises";
 import { connect as handshake } from "node:tls";
-import { existsSync, readdirSync } from "node:fs";
-import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { VirtaxError, type FailureClass } from "../errors.js";
 import { failure, type Detail } from "./failures.js";
 
@@ -99,50 +95,26 @@ export function proveWith(proof: string | undefined): void {
   standingProof = proof;
 }
 
-const packageRoot = fileURLToPath(new URL("../../", import.meta.url));
-const repository = join(packageRoot, "..", "..");
-const protoRoots = [
-  join(repository, "control", "api", "proto"),
-  join(repository, "machine", "proto"),
-  join(repository, "cluster", "proto"),
-  join(repository, "guest", "init", "proto"),
-  join(packageRoot, "proto"),
-].filter((root) => existsSync(root));
+// How the protocol's messages are written and read is in the SDK's own code (codec.ts, by the tables tools/codec.ts made
+// from the .proto files): no file is read and nothing is made from the definitions as a program starts.
+export { conversion };
 
-function resolve(target: string): string {
-  const found = protoRoots.map((root) => join(root, target)).find((path) => existsSync(path));
-  return found ?? join(protoRoots[0] ?? packageRoot, target);
+function load(): { root: Root; definition: Record<string, Record<string, MethodDefinition>> } {
+  const root = new Root("control");
+  return { root, definition: definitionOf(root) };
 }
 
-function protoFiles(): string[] {
-  const control = resolve(join("virtax", "control"));
-  return [
-    ...readdirSync(control)
-      .filter((file) => file.endsWith(".proto"))
-      .sort()
-      .map((file) => `virtax/control/${file}`),
-    "virtax/not_given.proto",
-  ];
-}
-
-export const conversion = { longs: Number, enums: String, defaults: true, oneofs: true } as const;
-
-function load(): { root: protobuf.Root; definition: loader.PackageDefinition } {
-  const root = new protobuf.Root();
-  root.resolvePath = (_origin, target) => resolve(target);
-  root.loadSync(protoFiles(), { keepCase: true });
-  root.resolveAll();
-  return { root, definition: loader.fromJSON(root.toJSON(), { keepCase: true, ...conversion }) };
-}
+/** The sets of definitions a service other than the control API's is in, by the .proto file that defines it. */
+const services: Record<string, string> = {
+  "virtax/cluster/hosted.proto": "hosted",
+  "virtax/init/guest.proto": "guest",
+};
 
 export function serviceIn(file: string, name: string): Record<string, Method> {
-  const root = new protobuf.Root();
-  root.resolvePath = (_origin, target) => resolve(target);
-  root.loadSync([file], { keepCase: true });
-  root.resolveAll();
-  const definition = loader.fromJSON(root.toJSON(), { keepCase: true, ...conversion });
-  const found = definition[name];
-  if (found === undefined || "format" in found) throw notInApi(name);
+  const set = services[file];
+  if (set === undefined) throw notInApi(name);
+  const found = definitionOf(new Root(set))[name];
+  if (found === undefined) throw notInApi(name);
   return found as unknown as Record<string, Method>;
 }
 
@@ -182,20 +154,7 @@ const classes: Partial<Record<grpc.status, FailureClass>> = {
   [grpc.status.UNAVAILABLE]: "unavailable",
 };
 
-const statusType = protobuf.Root.fromJSON({
-  nested: {
-    google: {
-      nested: {
-        rpc: {
-          nested: {
-            Status: { fields: { code: { type: "int32", id: 1 }, message: { type: "string", id: 2 }, details: { rule: "repeated", type: "Any", id: 3 } } },
-            Any: { fields: { type_url: { type: "string", id: 1 }, value: { type: "bytes", id: 2 } } },
-          },
-        },
-      },
-    },
-  },
-}).lookupType("google.rpc.Status");
+const statusType = new Root("status").lookupType("google.rpc.Status");
 
 function detailNamed(bytes: string | Buffer | undefined): string | undefined {
   if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0) return undefined;
@@ -254,12 +213,12 @@ export function failureOf(error: grpc.ServiceError): VirtaxError {
   return new VirtaxError(failure(cls, error.details, detail));
 }
 
-function words(type: protobuf.Type, value: Record<string, unknown>): Record<string, unknown> {
+function words(type: Type, value: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const [name, field] of Object.entries(type.fields)) {
     const raw = value[name];
     const kind = field.resolve().resolvedType;
-    if (kind instanceof protobuf.Enum && (typeof raw === "string" || Array.isArray(raw))) {
+    if (kind instanceof Enum && (typeof raw === "string" || Array.isArray(raw))) {
       const names = Object.keys(kind.values);
       // The enum's own name, as Protocol Buffers prefixes its values (InterruptController's INTERRUPT_CONTROLLER_GIC_V2);
       // else what every value shares, for an enum whose values are not so named.
@@ -272,9 +231,9 @@ function words(type: protobuf.Type, value: Record<string, unknown>): Record<stri
           }, names[0] ?? "");
       const said = (one: unknown) => (typeof one === "string" ? one.slice(shared.length).toLowerCase().replaceAll("_", "-") : one);
       out[name] = Array.isArray(raw) ? raw.map(said) : said(raw);
-    } else if (kind instanceof protobuf.Type && Array.isArray(raw)) {
+    } else if (kind instanceof Type && Array.isArray(raw)) {
       out[name] = raw.map((one) => words(kind, one as Record<string, unknown>));
-    } else if (kind instanceof protobuf.Type && raw && typeof raw === "object" && !(raw instanceof Uint8Array)) {
+    } else if (kind instanceof Type && raw && typeof raw === "object" && !(raw instanceof Uint8Array)) {
       out[name] = words(kind, raw as Record<string, unknown>);
     } else {
       out[name] = raw;
@@ -284,7 +243,7 @@ function words(type: protobuf.Type, value: Record<string, unknown>): Record<stri
 }
 
 /** A failure's type by its name; one of init's, which control passes on under init's name, by the same message the control API declares for it. */
-export function lookedUp(root: protobuf.Root, name: string): protobuf.Type {
+export function lookedUp(root: Root, name: string): Type {
   try {
     return root.lookupType(name);
   } catch (missing) {
