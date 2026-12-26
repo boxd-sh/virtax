@@ -25,6 +25,7 @@ use crate::state::{State, Volumes};
 pub(crate) fn at_the_raise(state: &mut State) {
     held_where_open(state);
     super::public::aliases_beside_the_clusters_go(state);
+    stopped_with_an_unkept_from(state);
 }
 
 /// A disk open on a worker that the record has held by none is held by that
@@ -43,5 +44,34 @@ fn held_where_open(state: &mut State) {
     }
 }
 
+/// A machine that is stopped and whose `from` names no point of the record
+/// and no kept hibernation was stopped while its own hibernation was under
+/// way, by a build before the eleventh rules: it keeps no point to carry on
+/// from, so that its next start starts it afresh and is not called off
+/// first. A machine made from a point, or from one that carries a kept
+/// hibernation, keeps it. A machine that runs, is paused or is hibernated
+/// is not looked at.
+fn stopped_with_an_unkept_from(state: &mut State) {
+    use super::{Machines, Phase};
+    let unkept: Vec<String> = state
+        .table::<Machines>()
+        .in_order()
+        .filter(|machine| machine.phase() == Phase::Stopped && machine.wanted() == Phase::Stopped)
+        .filter(|machine| {
+            machine
+                .from
+                .as_ref()
+                .is_some_and(|from| super::unkept_from(state, from))
+        })
+        .map(|machine| machine.id.clone())
+        .collect();
+    for id in unkept {
+        let _ = state.update::<Machines, _>(&id, |machine| machine.from = None);
+    }
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod stopped_from_tests;

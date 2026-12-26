@@ -5876,6 +5876,9 @@ mod hibernated_stop_tests;
 mod given_up_tests;
 
 #[cfg(test)]
+mod stopped_in_hibernation_tests;
+
+#[cfg(test)]
 mod hibernation_called_off_tests;
 
 /// Takes out what was taken of the points tied to `machine`, but for the
@@ -5950,8 +5953,31 @@ fn forget_dropped_from(machine: &mut proto::Placed, dropped: &HashSet<String>) {
 
 const STOPPED_FIRST: &str = "the machine was stopped before it could be hibernated";
 
+/// Whether `from` names neither a point of the record nor a kept
+/// hibernation: what a machine stopped in its own hibernation was to carry
+/// on from, half made.
+pub(crate) fn unkept_from(state: &State, from: &str) -> bool {
+    let from = String::from(from);
+    state.table::<Points>().get(&from).is_none()
+        && !state
+            .table::<Taken>()
+            .get(&from)
+            .is_some_and(|taken| taken.kept)
+}
+
 fn transitioned(state: &mut State, transition: proto::Transition) -> Applied {
     let to = transition.to();
+    // From the eleventh rules a machine stopped while its own hibernation
+    // was under way keeps no point to carry on from: the one its `from`
+    // names is the hibernation's, half made: no point of the record and no
+    // kept hibernation. A machine made from a point keeps it, to start from
+    // it, and so does one made from a point that carries a kept hibernation.
+    let from_unkept = to == Phase::Stopped
+        && crate::rules::eleventh(state)
+        && machine_at(state, &transition.machine)
+            .ok()
+            .and_then(|machine| machine.from.as_ref())
+            .is_some_and(|from| unkept_from(state, from));
     let (woke, stopped_first, arrived, carried, through, open, disks, answer) =
         change_machine(state, &transition.machine, |machine| {
             let woke = machine.phase() == Phase::Hibernated
@@ -5999,6 +6025,9 @@ fn transitioned(state: &mut State, transition: proto::Transition) -> Applied {
                 && machine.moving.is_some()
                 && machine.moving == machine.on;
             let carried = machine.from.clone();
+            if from_unkept {
+                machine.from = None;
+            }
             if arrived {
                 machine.moving = None;
             }
