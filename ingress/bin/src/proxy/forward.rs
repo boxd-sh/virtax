@@ -157,11 +157,22 @@ impl Forwarding {
                     Err(unreachable) => return unanswered(Gone::from(&unreachable)),
                 }
             }
-            Upstream::Console(_, own) => (
-                CONSOLES.to_owned(),
-                Some(Watch::Own(own.clone())),
-                Sent::Console,
-            ),
+            // The console is asked for by its own name only, checked as a
+            // machine's host is: a request for another name, or for two, or
+            // one not a name, is refused before it reaches the console.
+            Upstream::Console(_, own) => match asked(request.headers(), request.uri()) {
+                Asked::Differ => return unanswered(Gone::TwoNames),
+                Asked::Malformed => return malformed_request(),
+                Asked::NotAName => return unanswered(Gone::AnotherName),
+                Asked::Name(Some(asking)) if asking.name != self.name => {
+                    return unanswered(Gone::AnotherName);
+                }
+                Asked::Name(asking) => (
+                    CONSOLES.to_owned(),
+                    Some(Watch::Own(own.clone())),
+                    Sent::Console(asking),
+                ),
+            },
         };
         let downstream = match upgrading {
             Upgrading::Yes => Some(hyper::upgrade::on(&mut request)),
@@ -177,17 +188,10 @@ impl Forwarding {
                 let own = HeaderValue::from_str(self.name.as_str()).ok();
                 (own.clone(), own)
             }
-            Sent::Console => {
-                let host = parts
-                    .headers
-                    .get(header::HOST)
-                    .cloned()
-                    .or_else(|| {
-                        parts
-                            .uri
-                            .authority()
-                            .and_then(|authority| HeaderValue::from_str(authority.as_str()).ok())
-                    })
+            Sent::Console(asking) => {
+                let host = asking
+                    .as_ref()
+                    .and_then(|asking| HeaderValue::from_str(&asking.sent()).ok())
                     .or_else(|| HeaderValue::from_str(self.name.as_str()).ok());
                 (host.clone(), host)
             }
@@ -246,12 +250,12 @@ impl Forwarding {
     }
 }
 
-/// What a request's Host is made of: for a machine, the name it asked for
-/// as it was checked, or the connection's own; for the console, what the
-/// caller sent, as before.
+/// What a request's Host is made of: the name it asked for as it was
+/// checked, with the port it was given, or the connection's own; the console
+/// is forwarded the same, so a page's origin at another port is its own.
 enum Sent {
     Machine(Option<Asking>),
-    Console,
+    Console(Option<Asking>),
 }
 
 /// The name a request asks for: its Host, or its authority when it has no
