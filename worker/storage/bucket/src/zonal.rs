@@ -900,9 +900,11 @@ impl Inner {
                 // Each range goes on from where the one before ended, the
                 // first from where the read asked: bytes said to begin
                 // anywhere else, or a range left out between two, would
-                // land at another place than theirs.
+                // land at another place than theirs. A range with no bytes
+                // places none, wherever it says it is.
                 let next = from.saturating_add(got as u64);
                 if let Some(read) = range.read_range
+                    && !data.content.is_empty()
                     && u64::try_from(read.read_offset).ok() != Some(next)
                 {
                     return Err(Status::data_loss(format!(
