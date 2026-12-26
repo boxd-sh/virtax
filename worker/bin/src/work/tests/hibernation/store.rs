@@ -347,12 +347,13 @@ async fn a_disk_served_is_kept_as_served_before_its_machine_runs() {
 }
 
 /// A second disk of a machine whose store is emptied under it: both disks
-/// are refused and the machine stopped. The second is unplugged from the
-/// stopped machine and removed alone, with the machine kept: it is let go
-/// as removed, so the store refuses it no longer, and the machine's own disk
-/// stays refused.
+/// are refused and the machine stopped. The second, unplugged from the
+/// stopped machine, stays held by its worker, which never serves it again:
+/// its removal alone is refused, by control's look and by the change, for as
+/// long as the record keeps it, so that it is never served elsewhere without
+/// its last writes. Its machine's removal lets it go (below).
 #[tokio::test(flavor = "multi_thread")]
-async fn a_disk_not_served_removed_alone_is_let_go() {
+async fn a_disk_its_store_refuses_unplugged_alone_stays_held_and_is_not_removed() {
     let mut staged = Staged::up(46).await;
     until("the new store is known", || !store_of(&staged).0).await;
     staged.machine("mch-plugged", SMALL).await;
@@ -419,18 +420,89 @@ async fn a_disk_not_served_removed_alone_is_let_go() {
             },
         ))
         .await;
-    staged
-        .propose(cluster::change::Change::RemoveDisk(cluster::RemoveDisk {
-            disk: "dsk-data".into(),
-        }))
-        .await;
-    until("the disk removed alone is refused no longer", || {
-        !refused(&staged, "dsk-data")
+    let removal = cluster::change::Change::RemoveDisk(cluster::RemoveDisk {
+        disk: "dsk-data".into(),
+    });
+    let until = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let state = staged.control.repository().agreed().1;
+        let looked = virtax_cluster::apply::held_for_another(&state, "dsk-data");
+        assert_eq!(
+            looked.map(|held| (held.disk, held.worker)),
+            Some((String::from("dsk-data"), String::from("worker-0"))),
+            "control's look refuses the removal, naming the worker that holds it"
+        );
+        match staged
+            .control
+            .proposer()
+            .propose(super::change(removal.clone()))
+            .await
+        {
+            Ok((_, Some(virtax_cluster::apply::Outcome::Refused(refusal)))) => assert_eq!(
+                refusal.detail_type, "virtax.machine.DiskNotLetGo",
+                "{}",
+                refusal.reason
+            ),
+            Ok((_, outcome)) => panic!("the removal alone is taken: {outcome:?}"),
+            Err(error) => panic!("the removal is not proposed: {error:?}"),
+        }
+        if tokio::time::Instant::now() >= until {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(
+        refused(&staged, "dsk-data") && refused(&staged, "dsk-mch-plugged"),
+        "both disks stay refused"
+    );
+    staged.down().await;
+}
+
+/// A machine whose store is emptied under it is removed with its disks: the
+/// worker lets each disk its store refuses go as its machine is removed, so
+/// that each disk's removal, refused while the worker held it, goes through.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_disks_its_store_refuses_are_removed_with_their_machine() {
+    let mut staged = Staged::up(49).await;
+    until("the new store is known", || !store_of(&staged).0).await;
+    staged.machine("mch-gone", SMALL).await;
+    let held = staged.directory.path().join("held.json");
+    until("the machine's disk is served", || {
+        std::fs::read(&held)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .is_some_and(|held| {
+                held["mch-gone"]["served"]
+                    .as_array()
+                    .is_some_and(|served| served.iter().any(|disk| disk == "dsk-mch-gone"))
+            })
     })
     .await;
-    assert!(
-        refused(&staged, "dsk-mch-plugged"),
-        "the machine's own disk stays refused"
-    );
+    staged.restart_storage(true).await;
+    staged.until_phase("mch-gone", model::Phase::Stopped).await;
+    let refused = |staged: &Staged| {
+        store_of(staged)
+            .1
+            .values()
+            .any(|volume| volume.as_str() == Some("dsk-mch-gone"))
+    };
+    until("its disk is refused", || refused(&staged)).await;
+    staged
+        .propose(cluster::change::Change::RemoveMachine(
+            cluster::RemoveMachine {
+                machine: "mch-gone".into(),
+            },
+        ))
+        .await;
+    staged
+        .propose(cluster::change::Change::RemoveDisk(cluster::RemoveDisk {
+            disk: "dsk-mch-gone".into(),
+        }))
+        .await;
+    until(
+        "the disk removed with its machine is refused no longer",
+        || !refused(&staged),
+    )
+    .await;
     staged.down().await;
 }
