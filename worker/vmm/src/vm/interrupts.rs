@@ -417,12 +417,12 @@ impl Msix {
         for (bit, pending) in state
             .pending
             .iter()
-            .enumerate()
             .skip(usize::try_from(offset * 8).unwrap_or(usize::MAX))
             .take(64)
+            .enumerate()
         {
             if *pending {
-                bits |= 1 << (bit % 64);
+                bits |= 1 << bit;
             }
         }
         write_le(data, bits);
@@ -586,6 +586,21 @@ mod gsi_tests {
             assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
         }
         true
+    }
+
+    /// A read of the pending bits from a later dword starts at that dword's
+    /// first vector.
+    #[test]
+    #[ignore = "needs /dev/kvm"]
+    fn the_pending_bits_read_from_a_later_dword_start_at_its_first_vector() {
+        let msix = Msix::new(routes(), 40, 0).expect("msix");
+        msix.trigger(33);
+        let mut later = [0u8; 4];
+        msix.read_pending(4, &mut later);
+        assert_eq!(u32::from_le_bytes(later), 1 << 1);
+        let mut whole = [0u8; 8];
+        msix.read_pending(0, &mut whole);
+        assert_eq!(u64::from_le_bytes(whole), 1 << 33);
     }
 
     /// Routes a device's first vector, as its driver does.
