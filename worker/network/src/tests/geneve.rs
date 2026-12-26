@@ -841,3 +841,56 @@ fn a_machine_moved_away_and_back_within_one_pass_is_reached_with_no_apply() {
         );
     });
 }
+
+/// What a machine that moved still sends from the worker it left, wrapped
+/// back to it, is judged there as at the machine: an address of this host's
+/// own, even one no route names, is never reached that way, while the
+/// outside is.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn what_a_moved_machine_sends_from_the_worker_it_left_reaches_none_of_its_hosts_own() {
+    isolated("geneve-left", |settings| {
+        sh("ip link add vx-lft0 type veth peer name vx-lft1
+            ip link set vx-lft0 up
+            ip link set vx-lft1 up
+            ip address add 192.0.2.1/24 dev vx-lft0
+            ip address add 192.0.2.7/24 dev vx-lft0
+            ip route add default via 192.0.2.2");
+        let mut network = with_the_machine_here(settings, &[OTHER]);
+        let own = Ipv4Addr::new(192, 0, 2, 7);
+        assert!(
+            comes_to(&mut network, |here| here.contains(&own)),
+            "the host's own address is kept"
+        );
+        let listening = std::net::UdpSocket::bind((own, 9999)).expect("a listener on the host");
+        listening
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .expect("a timeout");
+        let moved = Ipv4Addr::new(10, 1, 2, 4);
+        let to_the_host = inner_of(&udp_frame((moved, 4444), (own, 9999), b"to the host"));
+        let mut buffer = [0; 64];
+        for _ in 0..5 {
+            send(OTHER, &geneve(maps::wrapped::LEFT, None, &to_the_host));
+        }
+        assert!(
+            listening.recv(&mut buffer).is_err(),
+            "nothing reaches the host's own address"
+        );
+        network.drops_since();
+        let outside = inner_of(&udp_frame(
+            (moved, 4444),
+            (Ipv4Addr::new(192, 0, 3, 9), 9999),
+            b"out",
+        ));
+        send(OTHER, &geneve(maps::wrapped::LEFT, None, &outside));
+        std::thread::sleep(Duration::from_millis(200));
+        let counted = network.drops_since();
+        assert!(
+            !counted
+                .dropped
+                .iter()
+                .any(|(reason, _)| *reason == "not-left-here"),
+            "what goes outside leaves: {counted:?}"
+        );
+    });
+}
