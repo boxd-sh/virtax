@@ -703,3 +703,126 @@ fn walked_as_every_address(address: &str, hosts: [&str; 2], ports: [&str; 2]) {
         assert!(matches!(given, Outcome::Done(_)), "seed {seed}: {given:?}");
     }
 }
+
+/// A draw for [`walks_over_ranges_of_every_shape_answer_as_the_walk_of_every_address`]:
+/// splitmix64 from `seed`, below `bound`.
+fn drawn(seed: &mut u64, bound: u32) -> u32 {
+    *seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut mixed = *seed;
+    mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    u32::try_from((mixed ^ (mixed >> 31)) % u64::from(bound.max(1))).unwrap_or(0)
+}
+
+/// A block of 2^`bits` addresses at the `nth` such place of a /24 or a
+/// /120, and its first address but one.
+fn block_of(six: bool, bits: u32, nth: u32) -> (String, String) {
+    let size = 1u32 << bits;
+    let first = (nth * size) % 256;
+    match six {
+        true => (
+            format!("2001:db8:1::{first:x}/{}", 128 - bits),
+            format!("2001:db8:1::{:x}", first + 1),
+        ),
+        false => (
+            format!("198.51.100.{first}/{}", 32 - bits),
+            format!("198.51.100.{}", first + 1),
+        ),
+    }
+}
+
+/// Worlds of one to three ranges for hosts and ranges for ports of one to
+/// three blocks, IPv4 and IPv6 mixed, at each other's edges and over each
+/// other; ports asked one, wholly or partly inside the spans given, wholly
+/// outside them, or any; the state filling with each port given, so that
+/// walks pass what is taken and come round from where they began. The walk
+/// that passes over what hosts keep answers, at every ask, what the walk of
+/// every address answered.
+#[test]
+fn walks_over_ranges_of_every_shape_answer_as_the_walk_of_every_address() {
+    let mut seed = 0x5eed;
+    let mut asked = 0;
+    for world in 0..400u64 {
+        let mut state = State::default();
+        let hosts = (0..=drawn(&mut seed, 3))
+            .map(|n| {
+                let six = drawn(&mut seed, 2) == 1;
+                let bits = 2 + drawn(&mut seed, 5);
+                let (block, address) = block_of(six, bits, drawn(&mut seed, 4));
+                proto::RangeHeld {
+                    range: format!("web-{n}"),
+                    address,
+                    r#use: proto::RangeUse::Hosts as i32,
+                    blocks: vec![block],
+                    only: Vec::new(),
+                }
+            })
+            .collect();
+        let held = run(
+            &mut state,
+            Change::HoldAddresses(proto::HoldAddresses {
+                node: String::from("ctl-0"),
+                held: hosts,
+                dns: None,
+            }),
+        );
+        assert!(matches!(held, Outcome::Done(_)), "world {world}: {held:?}");
+        let blocks = (0..=drawn(&mut seed, 3))
+            .map(|_| {
+                let six = drawn(&mut seed, 2) == 1;
+                let bits = 1 + drawn(&mut seed, 5);
+                block_of(six, bits, drawn(&mut seed, 8)).0
+            })
+            .collect();
+        let only = match drawn(&mut seed, 4) {
+            0 => Vec::new(),
+            1 => vec![span(80, 80), span(443, 443)],
+            2 => vec![span(80, 81), span(443, 443)],
+            _ => vec![span(80, 80)],
+        };
+        let range = proto::RangeConfig {
+            name: String::from("public"),
+            r#use: proto::RangeUse::Ports as i32,
+            blocks,
+            only,
+        };
+        for step in 0..60u64 {
+            let port = match drawn(&mut seed, 9) {
+                0 => Some(PortOrRange::Port(80)),
+                1 => Some(PortOrRange::Port(443)),
+                2 => Some(PortOrRange::Port(81)),
+                3 => Some(PortOrRange::Ports(span(80, 80))),
+                4 => Some(PortOrRange::Ports(span(79, 80))),
+                5 => Some(PortOrRange::Ports(span(443, 600))),
+                6 => Some(PortOrRange::Ports(span(100, 200))),
+                7 => Some(PortOrRange::Ports(span(80, 443))),
+                _ => None,
+            };
+            let seed = world * 1000 + step;
+            let ask = proto::Allocation {
+                range: Some(range.clone()),
+                protocol: proto::Protocol::Tcp as i32,
+                address: None,
+                port: port.map(|port| model::PortOrRange {
+                    port_or_range: Some(port),
+                }),
+                seed,
+            };
+            assert_eq!(
+                super::public::allocated_now(&state, &ask),
+                super::public::allocated_one_by_one(&state, &ask),
+                "world {world}, {range:?}, {port:?}, seed {seed}"
+            );
+            asked += 1;
+            let _ = allocate(
+                &mut state,
+                &format!("p-{seed}"),
+                range.clone(),
+                proto::Protocol::Tcp,
+                port,
+                seed,
+            );
+        }
+    }
+    assert_eq!(asked, 24_000);
+}
