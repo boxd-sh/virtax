@@ -138,3 +138,50 @@ async fn only_a_hibernated_machine_of_a_host_that_wakes_is_woken() {
         "a running one is not woken"
     );
 }
+
+/// What happens to a machine woken for a host, once it ran: none, or its
+/// one connection left before it ran.
+async fn woken_and_asleep_again(
+    stays: bool,
+) -> (Wakes, Arc<Cluster>, watch::Sender<Arc<View>>, Learned) {
+    let (wakes, cluster) = wakes();
+    let (tell, learned) = watch::channel(view(Phase::Hibernated));
+    let first = {
+        let (wakes, learned) = (wakes.clone(), learned.clone());
+        tokio::spawn(async move { wakes.reach(&learned, &host(true)).await })
+    };
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    if !stays {
+        first.abort();
+    }
+    tell.send_replace(view(Phase::Running));
+    match first.await {
+        Ok(reached) => assert_eq!(reached.unwrap(), SocketAddr::new(AT, 80)),
+        Err(left) => assert!(left.is_cancelled()),
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    tell.send_replace(view(Phase::Hibernated));
+    (wakes, cluster, tell, learned)
+}
+
+/// A machine that ran after it was woken, and sleeps again, is woken again
+/// for the next connection, however soon: whether the connection it was
+/// woken for went on to it or left before it ran.
+#[tokio::test(start_paused = true)]
+async fn a_machine_that_ran_and_sleeps_again_is_woken_for_the_next_connection() {
+    for stays in [true, false] {
+        let (wakes, cluster, tell, learned) = woken_and_asleep_again(stays).await;
+        let next = {
+            let (wakes, learned) = (wakes.clone(), learned.clone());
+            tokio::spawn(async move { wakes.reach(&learned, &host(true)).await })
+        };
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(
+            cluster.asked.lock().unwrap().len(),
+            2,
+            "asked again, the connection before having stayed: {stays}"
+        );
+        tell.send_replace(view(Phase::Running));
+        assert_eq!(next.await.unwrap().unwrap(), SocketAddr::new(AT, 80));
+    }
+}

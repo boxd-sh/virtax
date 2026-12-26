@@ -9,7 +9,7 @@ use tokio::time::Instant;
 use virtax_machine::{MachineId, Phase};
 
 use super::machine::{self, Unreachable};
-use crate::state::{Host, HostId, Learned};
+use crate::state::{Host, HostId, HostTarget, Learned};
 
 /// How long the connections for a host whose machine is being woken are
 /// held before they are answered as for a machine that does not answer.
@@ -23,7 +23,9 @@ pub trait Asker: Send + Sync + 'static {
 }
 
 /// The machines this node has asked the cluster to wake, and since when:
-/// one ask for every connection that arrives while it wakes.
+/// one ask for every connection that arrives while it wakes. An ask is over
+/// once the machine runs, or after [`WAKING`]: a machine that sleeps again
+/// is asked again for whoever comes then.
 #[derive(Clone)]
 pub struct Wakes {
     asker: Arc<dyn Asker>,
@@ -54,7 +56,7 @@ impl Wakes {
             ) if host.wakes => to,
             _ => return first,
         };
-        self.ask(&to.machine, &host.id);
+        self.ask(learned, to, &host.id);
         let mut learned = learned.clone();
         let started = Instant::now();
         let woken = tokio::time::timeout(WAKING, async {
@@ -81,21 +83,32 @@ impl Wakes {
         }
     }
 
-    fn ask(&self, machine: &MachineId, host: &HostId) {
+    fn ask(&self, learned: &Learned, to: &HostTarget, host: &HostId) {
+        let machine = &to.machine;
+        let since = Instant::now();
         {
             let mut asked = self.asked.lock().expect("the asked wakes are not poisoned");
             asked.retain(|_, since| since.elapsed() < WAKING);
             if asked.contains_key(machine) {
                 return;
             }
-            asked.insert(machine.clone(), Instant::now());
+            asked.insert(machine.clone(), since);
         }
         tracing::info!(%machine, %host, "a connection for a hibernated machine's host wakes it");
         let asking = self.asker.wake(machine, host);
-        let machine = machine.clone();
+        let (asked, mut learned, to) = (Arc::clone(&self.asked), learned.clone(), to.clone());
+        // The ask is over once the machine runs, whether or not a connection
+        // still waits for it; or after WAKING, as before.
         tokio::spawn(async move {
+            let machine = &to.machine;
             if let Err(why) = asking.await {
                 tracing::warn!(%machine, %why, "the cluster did not take the wake");
+            }
+            let runs = learned.wait_for(|view| machine::reach(view, Some(&to)).is_ok());
+            let _ = tokio::time::timeout_at(since + WAKING, runs).await;
+            let mut asked = asked.lock().expect("the asked wakes are not poisoned");
+            if asked.get(machine) == Some(&since) {
+                asked.remove(machine);
             }
         });
     }
