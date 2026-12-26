@@ -22,7 +22,8 @@ const WITHIN: Duration = Duration::from_secs(10);
 
 struct Terminal {
     master: std::fs::File,
-    slave: OwnedFd,
+    /// Held open for as long as the terminal is, as the command's own ends of it are.
+    _slave: OwnedFd,
     shown: Arc<Mutex<Vec<u8>>>,
     child: Child,
 }
@@ -76,7 +77,7 @@ impl Terminal {
         });
         Self {
             master,
-            slave: pty.slave,
+            _slave: pty.slave,
             shown,
             child,
         }
