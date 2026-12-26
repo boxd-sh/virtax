@@ -1,12 +1,10 @@
 import * as grpc from "@grpc/grpc-js";
 import * as loader from "@grpc/proto-loader";
+import * as descriptors from "./descriptors.js";
 import protobuf from "protobufjs";
 import { asGiven } from "./given.js";
 import { lookup } from "node:dns/promises";
 import { connect as handshake } from "node:tls";
-import { existsSync, readdirSync } from "node:fs";
-import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { VirtaxError, type FailureClass } from "../errors.js";
 import { failure, type Detail } from "./failures.js";
 
@@ -99,48 +97,25 @@ export function proveWith(proof: string | undefined): void {
   standingProof = proof;
 }
 
-const packageRoot = fileURLToPath(new URL("../../", import.meta.url));
-const repository = join(packageRoot, "..", "..");
-const protoRoots = [
-  join(repository, "control", "api", "proto"),
-  join(repository, "machine", "proto"),
-  join(repository, "cluster", "proto"),
-  join(repository, "guest", "init", "proto"),
-  join(packageRoot, "proto"),
-].filter((root) => existsSync(root));
-
-function resolve(target: string): string {
-  const found = protoRoots.map((root) => join(root, target)).find((path) => existsSync(path));
-  return found ?? join(protoRoots[0] ?? packageRoot, target);
-}
-
-function protoFiles(): string[] {
-  const control = resolve(join("virtax", "control"));
-  return [
-    ...readdirSync(control)
-      .filter((file) => file.endsWith(".proto"))
-      .sort()
-      .map((file) => `virtax/control/${file}`),
-    "virtax/not_given.proto",
-  ];
-}
-
 export const conversion = { longs: Number, enums: String, defaults: true, oneofs: true } as const;
 
+// The definitions are in the code (descriptors.ts, made from the .proto files), so that no file is read to know them.
 function load(): { root: protobuf.Root; definition: loader.PackageDefinition } {
-  const root = new protobuf.Root();
-  root.resolvePath = (_origin, target) => resolve(target);
-  root.loadSync(protoFiles(), { keepCase: true });
+  const root = protobuf.Root.fromJSON(descriptors.control);
   root.resolveAll();
-  return { root, definition: loader.fromJSON(root.toJSON(), { keepCase: true, ...conversion }) };
+  return { root, definition: loader.fromJSON(descriptors.control, { keepCase: true, ...conversion }) };
 }
 
+/** The sets of definitions a service other than the control API's is in, by the .proto file that defines it. */
+const services: Record<string, protobuf.INamespace> = {
+  "virtax/cluster/hosted.proto": descriptors.hosted,
+  "virtax/init/guest.proto": descriptors.guest,
+};
+
 export function serviceIn(file: string, name: string): Record<string, Method> {
-  const root = new protobuf.Root();
-  root.resolvePath = (_origin, target) => resolve(target);
-  root.loadSync([file], { keepCase: true });
-  root.resolveAll();
-  const definition = loader.fromJSON(root.toJSON(), { keepCase: true, ...conversion });
+  const set = services[file];
+  if (set === undefined) throw notInApi(name);
+  const definition = loader.fromJSON(set, { keepCase: true, ...conversion });
   const found = definition[name];
   if (found === undefined || "format" in found) throw notInApi(name);
   return found as unknown as Record<string, Method>;
