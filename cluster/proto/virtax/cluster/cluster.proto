@@ -282,6 +282,8 @@ enum Doing {
   DOING_MOVE = 0;
   DOING_HIBERNATION = 1;
   DOING_START = 2;
+  // From rules 11: the machine ran, and its vmm ended by a fault.
+  DOING_RUN = 3;
 }
 
 // The last move or hibernation of a machine that was called off, and why;

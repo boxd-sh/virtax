@@ -155,6 +155,8 @@ pub fn reporting(change: &Change) -> Reporting {
             doing: match doing {
                 crate::state::Doing::Move => cluster::Doing::Move,
                 crate::state::Doing::Hibernation => cluster::Doing::Hibernation,
+                crate::state::Doing::Start => cluster::Doing::Start,
+                crate::state::Doing::Run => cluster::Doing::Run,
             }
             .into(),
             at: None,

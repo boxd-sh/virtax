@@ -3984,6 +3984,11 @@ fn stayed(state: &mut State, stayed: proto::reported::Stayed, by: &str) -> Appli
     let id = stayed.machine.clone();
     let doing = stayed.doing();
     let machine = machine_at(state, &id)?;
+    let eleventh = crate::rules::eleventh(state);
+    // From the eleventh rules a worker calls off a start that keeps failing,
+    // while the machine is still wanted up and has not run; and says that a
+    // machine it ran ended by a fault, once it is stopped. Below them a
+    // worker says neither, and either is nothing.
     let told = match doing {
         proto::Doing::Move => true,
         proto::Doing::Hibernation => {
@@ -3991,11 +3996,17 @@ fn stayed(state: &mut State, stayed: proto::reported::Stayed, by: &str) -> Appli
                 && !stayed.point.is_empty()
                 && machine.from.as_deref() == Some(stayed.point.as_str())
         }
-        proto::Doing::Start => false,
+        proto::Doing::Start => {
+            eleventh
+                && machine.phase() == Phase::Stopped
+                && matches!(machine.wanted(), Phase::Running | Phase::Paused)
+        }
+        proto::Doing::Run => eleventh && machine.phase() == Phase::Stopped,
     };
     if !told {
         return Ok(Answer::of(machine));
     }
+    let given_up = matches!(doing, proto::Doing::Start | proto::Doing::Run);
     let hibernating = doing == proto::Doing::Hibernation && machine.wanted() == Phase::Hibernated;
     if doing == proto::Doing::Move && !stayed.point.is_empty() {
         let point = stayed.point.clone();
@@ -4026,6 +4037,12 @@ fn stayed(state: &mut State, stayed: proto::reported::Stayed, by: &str) -> Appli
             let phase = machine.phase();
             machine.set_wanted(phase);
             forget_dropped_from(machine, &dropped);
+        }
+        if given_up {
+            machine.set_wanted(Phase::Stopped);
+            machine.on = None;
+            machine.waiting = None;
+            machine.gently = None;
         }
         machine.called_off = Some(proto::LastCalledOff {
             doing: doing.into(),
@@ -5854,6 +5871,9 @@ fn stop_hibernated(state: &mut State, machine: String) -> Applied {
 
 #[cfg(test)]
 mod hibernated_stop_tests;
+
+#[cfg(test)]
+mod given_up_tests;
 
 #[cfg(test)]
 mod hibernation_called_off_tests;

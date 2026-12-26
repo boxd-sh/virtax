@@ -533,6 +533,10 @@ pub enum Refused {
 pub enum Doing {
     Move,
     Hibernation,
+    /// A start given up after its vmm ended as it started again and again.
+    Start,
+    /// A machine that ran, whose vmm ended by a fault.
+    Run,
 }
 
 /// One disk of a moving machine as the worker it leaves let it go at the
@@ -1747,6 +1751,21 @@ impl State {
                             self.volumes.remove(&disk.volume);
                         }
                     }
+                }
+                Ok(())
+            }
+            Change::Stayed {
+                machine,
+                doing: Doing::Start | Doing::Run,
+                ..
+            } => {
+                let found = self
+                    .machines
+                    .get_mut(machine)
+                    .ok_or_else(|| Refused::NoSuchMachine(machine.clone()))?;
+                if found.phase == Phase::Stopped {
+                    found.wanted = Phase::Stopped;
+                    found.on = None;
                 }
                 Ok(())
             }
