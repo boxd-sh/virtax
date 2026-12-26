@@ -180,7 +180,7 @@ failures! {
     model::DiskInUse => "virtax.machine.DiskInUse", Conflict, "a machine has the disk as a block";
     model::DiskFrozen => "virtax.machine.DiskFrozen", Conflict, "a frozen disk can be copied, and no machine can have it as a block";
     model::DiskHeld => "virtax.machine.DiskHeld", Conflict, "a point still has the disk";
-    model::DiskNotLetGo => "virtax.machine.DiskNotLetGo", Conflict, "another worker has not let the disk go yet";
+    model::DiskNotLetGo => "virtax.machine.DiskNotLetGo", Conflict, "a worker has not let the disk go yet";
     model::DiskNotWhole => "virtax.machine.DiskNotWhole", Conflict, "the disk was let go by a move that did not finish, and its newest writes were never made whole in the pool";
     model::NotReady => "virtax.machine.NotReady", Conflict, "it is still being made";
     model::NeverReady => "virtax.machine.NeverReady", Conflict, "the disk could not be made, and never becomes ready";
@@ -1815,6 +1815,17 @@ pub fn not_whole(state: &State, disk: &str) -> Option<model::DiskNotWhole> {
 /// worker has let it go, the same call goes through. A disk a machine still
 /// has is left to the refusal of a disk in use. Control asks it before it
 /// proposes a plug, a machine or a removal of a disk.
+/// From the eleventh rules, the change itself refuses what control refuses
+/// before proposing ([`held_for_another`]): a disk a worker still holds for
+/// the machine it was taken from goes to no other machine and is not
+/// removed. Below them the change takes it, as every build before did.
+fn not_held_for_another(state: &State, disk: &str) -> Result<(), Refusal> {
+    match held_for_another(state, disk).filter(|_| crate::rules::eleventh(state)) {
+        Some(refusal) => Err(refusal.into()),
+        None => Ok(()),
+    }
+}
+
 pub fn held_for_another(state: &State, disk: &str) -> Option<model::DiskNotLetGo> {
     if using(state, disk).is_some() {
         return None;
@@ -2562,6 +2573,7 @@ fn remove_disk(state: &mut State, change: proto::RemoveDisk) -> Applied {
         }
         .into());
     }
+    not_held_for_another(state, &change.disk)?;
     if let Some(point) = state
         .in_taken_order::<Points>(
             state
@@ -3255,6 +3267,26 @@ mod placement_tests;
 #[cfg(test)]
 mod fifth_tests;
 
+/// From the eleventh rules: a net of a machine made from `point` that leaves
+/// its egress out lets out what the point's net of the same name let out when
+/// the point was taken (every net of such a machine is one of the point's:
+/// [`lines_up`]); one whose net said none is left as it was given, everything.
+/// Below them every net is as given.
+fn egress_from_the_point(mut device: proto::NewDevice, point: &model::Point) -> proto::NewDevice {
+    if let Some(proto::new_device::Kind::Net(net)) = &mut device.kind
+        && net.egress.is_none()
+    {
+        net.egress = devices(point.shape.as_ref()).find_map(|kind| match kind {
+            model::device::Kind::Net(theirs) if theirs.name == net.name => theirs.egress.clone(),
+            _ => None,
+        });
+    }
+    device
+}
+
+#[cfg(test)]
+mod point_egress_tests;
+
 fn create_machine(state: &mut State, change: proto::CreateMachine) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
@@ -3271,11 +3303,24 @@ fn create_machine(state: &mut State, change: proto::CreateMachine) -> Applied {
             return Err(model::NameTwice { name: name.clone() }.into());
         }
     }
+    not_held_for_another(state, &start.disk)?;
+    for device in &change.devices {
+        if let Some(proto::new_device::Kind::Block(block)) = &device.kind {
+            not_held_for_another(state, &block.disk)?;
+        }
+    }
     let mut disks = HashSet::new();
     let mut addresses = HashSet::new();
     usable_disk(state, &start.disk, &change.id, &mut disks)?;
-    let devices = change
-        .devices
+    let given = match (crate::rules::eleventh(state), &start.from) {
+        (true, Some(point)) => change
+            .devices
+            .into_iter()
+            .map(|device| egress_from_the_point(device, point))
+            .collect(),
+        _ => change.devices,
+    };
+    let devices = given
         .into_iter()
         .map(|device| placed_device(state, device, &change.id, &mut disks, &mut addresses))
         .collect::<Result<Vec<_>, _>>()?;
@@ -3613,9 +3658,12 @@ fn placed(machine: &mut proto::Placed, placing: place::Placing) {
 fn dropped(state: &mut State, report: &proto::reported::Dropped) -> Applied {
     given(&report.node, "the worker that let the volumes go")?;
     let mut let_go = Vec::new();
+    let eleventh = crate::rules::eleventh(state);
     for name in &report.volumes {
-        let held_by_it = volume(state, name)
-            .is_some_and(|volume| volume.held.as_deref() == Some(report.node.as_str()));
+        let held_by_it = volume(state, name).is_some_and(|volume| {
+            volume.held.as_deref() == Some(report.node.as_str())
+                && !(eleventh && volume.open.as_deref() == Some(report.node.as_str()))
+        });
         if held_by_it {
             state.update::<Volumes, _>(&String::from(name), |volume| volume.held = None);
             let_go.push(name.as_str());
@@ -3994,6 +4042,9 @@ fn plug(state: &mut State, change: proto::PlugDevice) -> Applied {
     };
     if devices(machine.shape.as_ref()).any(|kind| device_name(kind) == name) {
         return Err(model::NameInUse { name }.into());
+    }
+    if let Some(proto::new_device::Kind::Block(block)) = &device.kind {
+        not_held_for_another(state, &block.disk)?;
     }
     let kind = placed_device(
         state,

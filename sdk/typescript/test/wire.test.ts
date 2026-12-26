@@ -66,7 +66,7 @@ test("a failure's detail message named by the server gives its code", async () =
 test("a disk another worker has not let go of names that worker", async () => {
   await serve({
     "Machine.Plug": () => {
-      throw new Failed("conflict", "another worker has not let the disk go yet", { disk: "dsk_d1", worker: "worker-1" }, "virtax.machine.DiskNotLetGo");
+      throw new Failed("conflict", "a worker has not let the disk go yet", { disk: "dsk_d1", worker: "worker-1" }, "virtax.machine.DiskNotLetGo");
     },
   });
   const machines = (await client()).machine;
@@ -79,7 +79,7 @@ test("a disk another worker has not let go of names that worker", async () => {
     code: "disk-not-let-go",
     disk: "dsk_d1",
     worker: "worker-1",
-    message: "another worker has not let the disk go yet",
+    message: "a worker has not let the disk go yet",
   });
 });
 

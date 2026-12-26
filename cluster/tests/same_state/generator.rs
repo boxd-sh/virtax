@@ -4080,6 +4080,17 @@ impl Log {
             node: String::from(on),
             volumes: vec![boot],
         }));
+        // From the eleventh rules a net of a machine made from a point that leaves its egress out takes the point's:
+        // the machine captured lets out nothing, so the one made from its point below shows it.
+        if self.rules >= 11 {
+            self.push(C::SetEgress(proto::SetEgress {
+                machine: m(),
+                net: String::from("eth0"),
+                egress: Some(model::Egress {
+                    egress: Some(model::egress::Egress::Everything(false)),
+                }),
+            }));
+        }
         self.push(C::CaptureMachine(proto::CaptureMachine {
             machine: m(),
             point: point.clone(),
