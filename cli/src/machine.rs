@@ -177,15 +177,11 @@ fn rule_word(rule: &virtax::Rule) -> Rule {
     }
 }
 
-/// A net's egress as the cluster tells it; one that says none, which the
-/// cluster never answers with, is what the cluster reads none as: everything.
-pub fn egress_shown(egress: &Option<virtax::Egress>) -> String {
+pub fn egress_shown(egress: &virtax::Egress) -> String {
     let shown = match egress {
-        None | Some(virtax::Egress::Everything) => shown::Egress::Everything,
-        Some(virtax::Egress::Nothing) => shown::Egress::Nothing,
-        Some(virtax::Egress::Rules(rules)) => {
-            shown::Egress::Rules(rules.iter().map(rule_word).collect())
-        }
+        virtax::Egress::Everything => shown::Egress::Everything,
+        virtax::Egress::Nothing => shown::Egress::Nothing,
+        virtax::Egress::Rules(rules) => shown::Egress::Rules(rules.iter().map(rule_word).collect()),
     };
     shown::egress(&shown)
 }

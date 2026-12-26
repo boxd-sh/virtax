@@ -508,12 +508,8 @@ async fn a_net_whose_kept_egress_says_nothing_is_shown_as_letting_nothing_out() 
     }
     fake.state.put(kept);
     let machine = client.machines().get("mch_1").await.unwrap();
-    let egress: Vec<Option<&Egress>> = machine
-        .shape
-        .nets()
-        .map(|net| net.egress.as_ref())
-        .collect();
-    assert_eq!(egress, [Some(&Egress::Nothing)]);
+    let egress: Vec<&Egress> = machine.shape.nets().map(|net| &net.egress).collect();
+    assert_eq!(egress, [&Egress::Nothing]);
 }
 
 #[tokio::test]

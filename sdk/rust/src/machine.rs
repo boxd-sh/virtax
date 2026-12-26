@@ -617,13 +617,17 @@ pub struct Net {
     pub network: NetworkId,
     /// Its address; one is picked when a net is asked for without.
     pub address: Option<String>,
-    /// What the machine may send to the outside through it. A net asked for
-    /// without one says none, and lets out everything, or, for a machine made
-    /// from a point, what the net of its name let out at the point; a net the
-    /// cluster tells of always says its own.
-    pub egress: Option<Egress>,
+    /// What the machine may send to the outside through it: everything,
+    /// unless said; for a machine made from a point, what the net of its name
+    /// let out at the point, unless said.
+    pub egress: Egress,
     /// The names it is found by on its network.
     pub names: Vec<String>,
+    /// Whether its egress was said: by `egress`, or by the cluster of a net it
+    /// tells of. One not said is sent as none, which the cluster takes as
+    /// everything, or, for a machine made from a point, as the net of its
+    /// name at the point.
+    egress_said: bool,
 }
 
 impl Net {
@@ -634,7 +638,8 @@ impl Net {
             name: name.into(),
             network: network.into(),
             address: None,
-            egress: None,
+            egress: Egress::Everything,
+            egress_said: false,
             names: Vec::new(),
         }
     }
@@ -649,7 +654,8 @@ impl Net {
     /// Sending to the outside only as this says.
     #[must_use]
     pub fn egress(mut self, egress: Egress) -> Self {
-        self.egress = Some(egress);
+        self.egress = egress;
+        self.egress_said = true;
         self
     }
 
@@ -694,7 +700,8 @@ impl Device {
                 name: net.name,
                 network: net.network.into(),
                 address: net.address,
-                egress: Some(Egress::from_wire(net.egress)?),
+                egress: Egress::from_wire(net.egress)?,
+                egress_said: true,
                 names: net.names,
             }),
         }))
@@ -712,7 +719,7 @@ impl Device {
                     name: net.name,
                     network: net.network.into(),
                     address: net.address,
-                    egress: net.egress.map(Egress::wire),
+                    egress: net.egress_said.then(|| net.egress.wire()),
                     names: net.names,
                     scope: None,
                 }),

@@ -159,7 +159,7 @@ impl Serialize for Net {
         out.field("name", &self.name)?;
         out.field("network", &self.network)?;
         out.maybe("address", self.address.as_ref())?;
-        out.maybe("egress", self.egress.as_ref())?;
+        out.field("egress", &self.egress)?;
         out.field("names", &self.names)?;
         out.end()
     }
