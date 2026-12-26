@@ -280,7 +280,7 @@ impl Client {
         });
         match (status, range.start()) {
             (StatusCode::PARTIAL_CONTENT, _) => {
-                let until = content_range(&answer, range.start())?.min(end);
+                let until = content_range(&answer, range.start(), end)?;
                 let filling = std::time::Instant::now();
                 let (shape, _) = fill(
                     &mut body,
@@ -304,11 +304,14 @@ impl Client {
                 Ok(until)
             }
             (StatusCode::OK, 0) => {
-                // The whole object: as long as it says, or, unsaid, as long
-                // as what comes before its end.
-                let (until, coming) = match content_length(&answer) {
-                    Some(length) => (length, Coming::Exactly),
-                    None => (end, Coming::AtMost),
+                // The whole object: as long as it says; unsaid, as long as
+                // what comes before the range's end only where its chunks
+                // say where it ends. A body ended by the connection's close
+                // may be cut anywhere, and is to the range's end, as before.
+                let (until, coming) = match (content_length(&answer), chunked(&answer)) {
+                    (Some(length), _) => (length, Coming::Exactly),
+                    (None, true) => (end, Coming::AtMost),
+                    (None, false) => (end, Coming::Exactly),
                 };
                 if until > end {
                     return Err(Error::LongBody {
@@ -986,27 +989,47 @@ impl Returned<'_> {
 /// Where an answer's bytes stop: `bytes a-b/size` gives `b + 1`, and
 /// `bytes */size` (a range past the end) gives the size.
 /// Where a ranged answer's bytes end, from its `Content-Range`: they must
-/// begin at `start`, where the range asked.
-fn content_range(answer: &HeaderMap, start: u64) -> Result<u64, Error> {
+/// begin at `start`, where the range asked, and end at `end`, where it
+/// ends, or at the object's end before it.
+fn content_range(answer: &HeaderMap, start: u64, end: u64) -> Result<u64, Error> {
     let text = answer
         .get(http::header::CONTENT_RANGE)
         .and_then(|value| value.to_str().ok())
         .ok_or(Error::Unsupported("a ranged answer without Content-Range"))?;
     let unreadable = || {
         Error::Request(format!(
-            "a Content-Range of {text:?} for a range from {start}"
+            "a Content-Range of {text:?} for a range from {start} to {end}"
         ))
     };
-    let (first, last) = text
+    let (first, last, size) = text
         .strip_prefix("bytes ")
         .and_then(|rest| rest.split_once('/'))
-        .and_then(|(span, _)| span.split_once('-'))
-        .and_then(|(first, last)| Some((first.parse::<u64>().ok()?, last.parse::<u64>().ok()?)))
+        .and_then(|(span, size)| {
+            let (first, last) = span.split_once('-')?;
+            let size = match size {
+                "*" => None,
+                size => Some(size.parse::<u64>().ok()?),
+            };
+            Some((first.parse::<u64>().ok()?, last.parse::<u64>().ok()?, size))
+        })
         .ok_or_else(unreadable)?;
-    match first == start && first <= last {
-        true => last.checked_add(1).ok_or_else(unreadable),
+    let until = last.checked_add(1).ok_or_else(unreadable)?;
+    let whole = size.map_or(end, |size| size.min(end));
+    match first == start && first <= last && until.min(end) == whole {
+        true => Ok(whole),
         false => Err(unreadable()),
     }
+}
+
+/// Whether a body's chunks say where it ends.
+fn chunked(answer: &HeaderMap) -> bool {
+    answer
+        .get_all(http::header::TRANSFER_ENCODING)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .last()
+        .is_some_and(|coding| coding.trim().eq_ignore_ascii_case("chunked"))
 }
 
 /// The object's size a 416's `Content-Range` (`bytes */size`) says.

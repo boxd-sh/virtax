@@ -97,8 +97,9 @@ fn counting(len: u8) -> Vec<u8> {
     (0..len).collect()
 }
 
-/// A ranged answer is taken only as the bytes from where its range began, up
-/// to its last; any other span is refused, its bytes taken nowhere.
+/// A ranged answer is taken only as the bytes from where its range began to
+/// where it ends, or to the object's end before it; any other span is
+/// refused, its bytes taken nowhere.
 #[tokio::test]
 async fn a_ranged_answer_is_taken_only_from_where_its_range_began() {
     let (got, into) = read(&ranged("0-15/100", &counting(16)), 0, 16).await;
@@ -106,6 +107,12 @@ async fn a_ranged_answer_is_taken_only_from_where_its_range_began() {
     let (got, into) = read(&ranged("50-57/58", &counting(8)), 50, 16).await;
     assert_eq!(got.ok(), Some(58), "the object ends within the range");
     assert_eq!(&into[..8], &counting(8)[..]);
+    let (got, _) = read(&ranged("0-15/*", &counting(16)), 0, 16).await;
+    assert_eq!(
+        got.ok(),
+        Some(16),
+        "the whole range, of an object of unsaid size"
+    );
     for (span, at, body) in [
         ("8-23/100", 0, counting(16)),
         ("0-3/100", 50, counting(4)),
@@ -116,6 +123,8 @@ async fn a_ranged_answer_is_taken_only_from_where_its_range_began() {
             counting(16),
         ),
         ("*/100", 0, Vec::new()),
+        ("0-7/100", 0, counting(8)),
+        ("0-7/*", 0, counting(8)),
         ("x-15/100", 0, counting(16)),
     ] {
         let (got, into) = read(&ranged(span, &body), at, 16).await;
@@ -125,7 +134,8 @@ async fn a_ranged_answer_is_taken_only_from_where_its_range_began() {
 }
 
 /// A whole answer that says no length gives what came of it, up to the
-/// range's end.
+/// range's end, where its chunks end it; one ended by the connection's close
+/// is to come to the range's end.
 #[tokio::test]
 async fn a_whole_answer_of_unsaid_length_gives_what_came() {
     let chunked = answer(
@@ -141,6 +151,18 @@ async fn a_whole_answer_of_unsaid_length_gives_what_came() {
     );
     let (got, _) = read(&longer, 0, 16).await;
     assert!(matches!(got, Err(Error::LongBody { .. })), "{got:?}");
+    let closed = answer("HTTP/1.1 200 OK", &counting(8));
+    let (got, _) = read(&closed, 0, 16).await;
+    assert!(
+        matches!(
+            got,
+            Err(Error::ShortBody {
+                expected: 16,
+                got: 8
+            })
+        ),
+        "ended by the close, which may be a cut: {got:?}"
+    );
 }
 
 /// A range past the object's end gives nothing at or past its start: the
