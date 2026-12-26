@@ -45,6 +45,7 @@ enum Method {
     Stat,
     List,
     Mkdir,
+    Set,
     Remove,
     Rename,
     Realpath,
@@ -65,6 +66,7 @@ impl Method {
             Self::Stat => "/virtax.files.Files/Stat",
             Self::List => "/virtax.files.Files/List",
             Self::Mkdir => "/virtax.files.Files/Mkdir",
+            Self::Set => "/virtax.files.Files/Set",
             Self::Remove => "/virtax.files.Files/Remove",
             Self::Rename => "/virtax.files.Files/Rename",
             Self::Realpath => "/virtax.files.Files/Realpath",
@@ -924,6 +926,41 @@ impl Reach {
             .await
             .map(from_wire)
             .map_err(|status| file_failure(&path, user, &status))
+    }
+
+    /// `set` in init; an init of a build before it is Unsupported.
+    pub async fn set(
+        &self,
+        user: Option<&str>,
+        path: FilePath,
+        settings: super::Settings,
+    ) -> Result<Entry, FileFailed> {
+        let time = |at: Option<std::time::SystemTime>| {
+            at.map(|at| {
+                let since = at.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+                prost_types::Timestamp {
+                    seconds: i64::try_from(since.as_secs()).unwrap_or(i64::MAX),
+                    nanos: i32::try_from(since.subsec_nanos()).unwrap_or(0),
+                }
+            })
+        };
+        let request = wire_files::SetRequest {
+            path: path.clone(),
+            mode: settings.mode,
+            size: settings.size,
+            accessed: time(settings.accessed),
+            modified: time(settings.modified),
+            uid: settings.uid,
+            gid: settings.gid,
+            user: user.map(str::to_owned),
+        };
+        self.once::<wire_files::Entry>(Method::Set, request)
+            .await
+            .map(from_wire)
+            .map_err(|status| match status.code() {
+                Code::Unimplemented => FileFailed::Unsupported,
+                _ => file_failure(&path, user, &status),
+            })
     }
 
     pub async fn remove(

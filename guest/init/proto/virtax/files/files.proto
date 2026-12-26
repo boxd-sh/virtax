@@ -29,6 +29,12 @@ service Files {
   // ends any other way, or no page is asked for so long; a page asked after
   // that fails.
   rpc Browse(stream BrowseRequest) returns (stream Browsed);
+  // Changes what is said of what is at the path, a symlink followed, as the
+  // user asking may: each field given is changed and nothing else, in the
+  // order mode, size, owner, times, and the entry is answered as it then is.
+  // What the user may not change is Denied; a size is for a regular file
+  // only (NotRegular, IsDirectory).
+  rpc Set(SetRequest) returns (Entry);
 }
 
 enum EntryType {
@@ -96,6 +102,17 @@ message MkdirRequest {
   bytes path = 1;
   optional uint32 mode = 2;
   optional string user = 3;
+}
+
+message SetRequest {
+  bytes path = 1;
+  optional uint32 mode = 2;
+  optional uint64 size = 3;
+  google.protobuf.Timestamp accessed = 4;
+  google.protobuf.Timestamp modified = 5;
+  optional uint32 uid = 6;
+  optional uint32 gid = 7;
+  optional string user = 8;
 }
 
 message RemoveRequest {

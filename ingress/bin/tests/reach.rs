@@ -286,6 +286,20 @@ async fn reaches_init_through_the_worker_the_machine_is_on() {
         std::fs::read(root.join("notes/hello.txt")).unwrap(),
         b"hello through reach"
     );
+    let mut asked = russh_sftp::protocol::FileAttributes::empty();
+    asked.permissions = Some(0o600);
+    sftp.set_metadata("/notes/hello.txt", asked)
+        .await
+        .expect("init's set through the worker changes the file");
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        std::fs::metadata(root.join("notes/hello.txt"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o600
+    );
     std::fs::write(root.join("inside.txt"), b"made inside").unwrap();
     let mut file = sftp.open("/inside.txt").await.unwrap();
     let mut read = Vec::new();

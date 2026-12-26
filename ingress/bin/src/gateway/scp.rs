@@ -4,7 +4,7 @@ use bytes::Bytes;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
-use super::inside::{Entry, EntryType, FileFailed, FilePath, Files, Listed, MOST_PAGE};
+use super::inside::{Entry, EntryType, FileFailed, FilePath, Files, Listed, MOST_PAGE, Settings};
 
 const PIECE: u64 = 1 << 20;
 const RECEIVED_AT_ONCE: usize = 64 * 1024;
@@ -160,9 +160,21 @@ fn shell_words(command: &str) -> Option<Vec<String>> {
 }
 
 enum Record {
-    Time,
-    File { mode: u32, size: u64, name: Vec<u8> },
-    Directory { mode: u32, name: Vec<u8> },
+    /// The times of the file or directory that follows (scp -p): when it was
+    /// modified and when accessed, in seconds.
+    Time {
+        modified: u64,
+        accessed: u64,
+    },
+    File {
+        mode: u32,
+        size: u64,
+        name: Vec<u8>,
+    },
+    Directory {
+        mode: u32,
+        name: Vec<u8>,
+    },
     End,
     Warning,
     Fatal,
@@ -172,7 +184,16 @@ impl Record {
     fn parse(line: &[u8]) -> Option<Self> {
         let (&kind, rest) = line.split_first()?;
         match kind {
-            b'T' => Some(Self::Time),
+            b'T' => {
+                let mut parts = rest.split(|byte| *byte == b' ');
+                let mut number =
+                    || -> Option<u64> { std::str::from_utf8(parts.next()?).ok()?.parse().ok() };
+                let modified = number()?;
+                let _ = number()?;
+                let accessed = number()?;
+                let _ = number()?;
+                Some(Self::Time { modified, accessed })
+            }
             b'E' => Some(Self::End),
             WARNING => Some(Self::Warning),
             FATAL => Some(Self::Fatal),
@@ -366,31 +387,45 @@ where
             self.complain(&target, "not a directory").await?;
             return Err(Broken);
         }
-        let mut within: Vec<FilePath> = Vec::new();
+        // Each directory being received, with the times it is to have once
+        // all in it is (scp -p); and the times of what comes next.
+        let mut within: Vec<(FilePath, Option<Settings>)> = Vec::new();
+        let mut times: Option<Settings> = None;
         self.ready().await?;
         while let Some(line) = self.line().await? {
             let Some(record) = Record::parse(&line) else {
                 return Err(self.give_up("protocol error: unexpected record").await);
             };
             match record {
-                Record::Time => self.ready().await?,
+                Record::Time { modified, accessed } => {
+                    let at = |seconds| UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+                    times = Some(Settings {
+                        modified: Some(at(modified)),
+                        accessed: Some(at(accessed)),
+                        ..Settings::default()
+                    });
+                    self.ready().await?;
+                }
                 Record::Warning => self.failed = self.failed.saturating_add(1),
                 Record::Fatal => {
                     self.failed = self.failed.saturating_add(1);
                     return Ok(());
                 }
                 Record::End => {
-                    if within.pop().is_none() {
+                    let Some((directory, timed)) = within.pop() else {
                         return Err(self.give_up("protocol error: unexpected end").await);
+                    };
+                    match self.timed(&directory, timed).await {
+                        Ok(()) => self.ready().await?,
+                        Err(failed) => self.complain(&directory, &failed.to_string()).await?,
                     }
-                    self.ready().await?;
                 }
                 Record::Directory { mode, name } => {
                     if recursive == Recursive::No {
                         return Err(self.give_up("received a directory without -r").await);
                     }
                     let path = match (within.last(), target_is_directory) {
-                        (Some(directory), _) => join(directory, &name),
+                        (Some((directory, _)), _) => join(directory, &name),
                         (None, true) => join(&target, &name),
                         (None, false) => target.clone(),
                     };
@@ -398,18 +433,23 @@ where
                         self.complain(&path, &failed.to_string()).await?;
                         return Err(Broken);
                     }
-                    within.push(path);
+                    within.push((path, times.take()));
                     self.ready().await?;
                 }
                 Record::File { mode, size, name } => {
                     let path = match (within.last(), target_is_directory) {
-                        (Some(directory), _) => join(directory, &name),
+                        (Some((directory, _)), _) => join(directory, &name),
                         (None, true) => join(&target, &name),
                         (None, false) => target.clone(),
                     };
                     self.ready().await?;
                     let written = self.receive(path.clone(), mode, size).await?;
                     let sent = self.ack().await?;
+                    let timed = times.take();
+                    let written = match written {
+                        Ok(()) => self.timed(&path, timed).await,
+                        failed => failed,
+                    };
                     match (written, sent) {
                         (Ok(()), Ack::Ready) => self.ready().await?,
                         (Err(failed), Ack::Ready) => {
@@ -422,6 +462,15 @@ where
             }
         }
         Ok(())
+    }
+
+    /// Gives what was received at `path` the times its T record said, if it
+    /// came with one: done in the machine or refused, never let fall.
+    async fn timed(&self, path: &FilePath, times: Option<Settings>) -> Result<(), FileFailed> {
+        match times {
+            Some(times) => self.init.set(path.clone(), times).await.map(|_| ()),
+            None => Ok(()),
+        }
     }
 
     async fn made_directory(&self, path: &FilePath, mode: u32) -> Result<(), FileFailed> {
@@ -767,6 +816,43 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    /// The times a client sends with -p (T records) are given in the machine
+    /// to the file and the directory they come before: a directory's once
+    /// all in it is received.
+    #[tokio::test]
+    async fn the_times_sent_with_p_are_given_to_what_is_received() {
+        use std::os::unix::fs::MetadataExt;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("in")).unwrap();
+        let init = init(root.path());
+        let (client, server) = tokio::io::duplex(1 << 16);
+        let (server_reads, server_writes) = tokio::io::split(server);
+        let scp = parse("scp -r -p -t /in").unwrap();
+        let serving =
+            tokio::spawn(async move { serve(&init, scp, server_reads, server_writes).await });
+        let (mut reads, mut writes) = tokio::io::split(client);
+        let mut byte = [0u8; 1];
+        reads.read_exact(&mut byte).await.unwrap();
+        for sent in [
+            &b"T100 0 200 0\n"[..],
+            b"D0755 0 sub\n",
+            b"T300 0 400 0\n",
+            b"C0644 3 b\n",
+            b"xyz\0",
+            b"E\n",
+        ] {
+            writes.write_all(sent).await.unwrap();
+            reads.read_exact(&mut byte).await.unwrap();
+            assert_eq!(byte, [0], "after {}", String::from_utf8_lossy(sent));
+        }
+        writes.shutdown().await.unwrap();
+        assert_eq!(serving.await.unwrap(), 0);
+        let file = std::fs::metadata(root.path().join("in/sub/b")).unwrap();
+        assert_eq!((file.mtime(), file.atime()), (300, 400));
+        let directory = std::fs::metadata(root.path().join("in/sub")).unwrap();
+        assert_eq!((directory.mtime(), directory.atime()), (100, 200));
     }
 
     /// A file sent from the machine is one file from its opening to its end:

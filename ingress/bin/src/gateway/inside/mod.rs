@@ -254,8 +254,30 @@ pub enum FileFailed {
     /// The machine holds as many files open for reading as it may.
     #[error("Too many open files")]
     TooManyOpen,
+    /// The machine's init is of a build before `set`: the change cannot be
+    /// passed on.
+    #[error("the machine cannot make this change: its init is older than the gateway")]
+    Unsupported,
     #[error("{0}")]
     Unreachable(String),
+}
+
+/// What a `set` changes of a file: each thing given, and nothing else.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Settings {
+    pub mode: Option<u32>,
+    pub size: Option<u64>,
+    pub accessed: Option<std::time::SystemTime>,
+    pub modified: Option<std::time::SystemTime>,
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
+}
+
+impl Settings {
+    /// Whether it changes nothing.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 impl From<Unreachable> for FileFailed {
@@ -328,6 +350,12 @@ impl Backend {
     #[cfg(test)]
     pub fn fake_without_open(root: PathBuf) -> Self {
         Self::Fake(Arc::new(Fake::new(root).without_open()))
+    }
+
+    /// A fake whose init is of a build before `set`.
+    #[cfg(test)]
+    pub fn fake_without_set(root: PathBuf) -> Self {
+        Self::Fake(Arc::new(Fake::new(root).without_set()))
     }
 
     /// A fake that grows every file to `size` just before it reads it, and
@@ -520,6 +548,15 @@ impl Files {
         match &self.init {
             Init::Fake(fake, _) => fake.mkdir(path, mode).await,
             Init::Reach(reach) => reach.mkdir(self.user.as_deref(), path, mode).await,
+        }
+    }
+
+    /// Changes what `settings` give of what is at `path`, a symlink followed,
+    /// as the session's user may; the entry as it then is.
+    pub async fn set(&self, path: FilePath, settings: Settings) -> Result<Entry, FileFailed> {
+        match &self.init {
+            Init::Fake(fake, _) => fake.set(path, settings).await,
+            Init::Reach(reach) => reach.set(self.user.as_deref(), path, settings).await,
         }
     }
 

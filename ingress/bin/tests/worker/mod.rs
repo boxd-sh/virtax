@@ -444,6 +444,7 @@ fn file_status(failed: FileFailed) -> Status {
         | FileFailed::NoSuchUser(_) => Status::invalid_argument(reason),
         FileFailed::NoSpace(_) | FileFailed::TooManyOpen => Status::resource_exhausted(reason),
         FileFailed::IoError(_) | FileFailed::Unreachable(_) => Status::unavailable(reason),
+        FileFailed::Unsupported => Status::unimplemented(reason),
     }
 }
 
@@ -722,6 +723,35 @@ impl wire_files::files_server::Files for FakeFiles {
             .mkdir(request.path, request.mode)
             .await
             .map(|made| Response::new(entry(made)))
+            .map_err(file_status)
+    }
+
+    async fn set(
+        &self,
+        request: Request<wire_files::SetRequest>,
+    ) -> Result<Response<wire_files::Entry>, Status> {
+        let request = request.into_inner();
+        let time = |at: Option<prost_types::Timestamp>| {
+            at.map(|at| {
+                UNIX_EPOCH
+                    + std::time::Duration::new(
+                        u64::try_from(at.seconds).unwrap_or(0),
+                        u32::try_from(at.nanos).unwrap_or(0),
+                    )
+            })
+        };
+        let settings = virtax_ingress::gateway::inside::Settings {
+            mode: request.mode,
+            size: request.size,
+            accessed: time(request.accessed),
+            modified: time(request.modified),
+            uid: request.uid,
+            gid: request.gid,
+        };
+        self.0
+            .set(request.path, settings)
+            .await
+            .map(|set| Response::new(entry(set)))
             .map_err(file_status)
     }
 
