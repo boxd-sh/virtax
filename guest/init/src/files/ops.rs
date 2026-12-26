@@ -12,7 +12,7 @@ use nix::sys::stat::{FchmodatFlags, FileStat, Mode, fchmod, fchmodat, fstat, fst
 use nix::unistd::{Gid, Uid, UnlinkatFlags, fchown, unlinkat};
 use tokio::sync::mpsc;
 use tonic::Status;
-use virtax_init_proto::files::{Chunk, End, Entry, EntryType, Read, read};
+use virtax_init_proto::files::{Browsed, Chunk, End, Entry, EntryType, Page, Read, browsed, read};
 
 use super::failure::{At, Failure, Kind};
 use super::user::Place;
@@ -256,6 +256,78 @@ pub(crate) fn list(place: &Place, given: &Given, items: &Items<Entry>) -> Result
         };
         if !said(items, described) {
             break;
+        }
+    }
+    Ok(())
+}
+
+/// The most entries one page of a directory being browsed gives.
+pub(crate) const MOST_PAGE: usize = 100;
+
+/// The directory at `given`, browsed: its entry first, then for each page
+/// `asked` gives the most of, at most that many (and MOST_PAGE) of the
+/// entries not yet given, as `list` gives them (a most of 0 is MOST_PAGE); an
+/// empty page once all are.
+/// It ends when nothing more is asked, or no one takes what it says.
+pub(crate) fn browse(
+    place: &Place,
+    given: &Given,
+    asked: &mut mpsc::Receiver<u32>,
+    items: &Items<Browsed>,
+) -> Result<(), Failure> {
+    let absolute = given.absolute(place.home());
+    let path = given.bytes();
+    let opened = open(
+        place.root(),
+        &absolute,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY,
+    )
+    .at(path)?;
+    let seen = fstat(&opened).at(path)?;
+    let link = linked(place.root(), &absolute);
+    let itself = described(&seen, path.to_vec(), given.name(), link);
+    let first = Browsed {
+        browsed: Some(browsed::Browsed::Directory(itself)),
+    };
+    if !said(items, first) {
+        return Ok(());
+    }
+    let mut directory = Dir::from_fd(opened).at(path)?;
+    let mut found = directory.iter();
+    while let Some(most) = asked.blocking_recv() {
+        // A page of none would read as the end: one asked so is a whole page.
+        let most = match usize::try_from(most).unwrap_or(usize::MAX) {
+            0 => MOST_PAGE,
+            most => most.min(MOST_PAGE),
+        };
+        let mut entries = Vec::with_capacity(most);
+        while entries.len() < most {
+            let Some(next) = found.next() else {
+                break;
+            };
+            let next = next.at(path)?;
+            let name = next.file_name().to_bytes();
+            if matches!(name, b"." | b"..") {
+                continue;
+            }
+            let inside = given.child(name);
+            let described = entry(
+                place.root(),
+                &[&absolute[..], b"/", name].concat(),
+                inside.bytes().to_vec(),
+                name.to_vec(),
+            );
+            match described {
+                Ok(described) => entries.push(described),
+                Err(Errno::ENOENT) => {}
+                Err(errno) => return Err(Failure::At(Kind::of(errno), inside.into_bytes())),
+            }
+        }
+        let page = Browsed {
+            browsed: Some(browsed::Browsed::Page(Page { entries })),
+        };
+        if !said(items, page) {
+            return Ok(());
         }
     }
     Ok(())

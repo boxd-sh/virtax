@@ -783,20 +783,21 @@ impl Fake {
         self.entry(&path, &place).await
     }
 
-    pub async fn list(&self, path: FilePath) -> Result<Vec<Entry>, FileFailed> {
+    /// As init browses: the directory opened now, and read a page at a time
+    /// as each is asked.
+    pub async fn browse(
+        self: &std::sync::Arc<Self>,
+        path: FilePath,
+    ) -> Result<Browsing, FileFailed> {
         let place = self.place(&path)?;
-        let failed = |error| failure(&path, error);
-        let mut directory = tokio::fs::read_dir(&place).await.map_err(failed)?;
-        let mut entries = Vec::new();
-        while let Some(found) = directory.next_entry().await.map_err(failed)? {
-            let mut inner = path.clone();
-            if inner.last() != Some(&b'/') {
-                inner.push(b'/');
-            }
-            inner.extend_from_slice(found.file_name().as_bytes());
-            entries.push(self.entry(&inner, &found.path()).await?);
-        }
-        Ok(entries)
+        let directory = tokio::fs::read_dir(&place)
+            .await
+            .map_err(|error| failure(&path, error))?;
+        Ok(Browsing {
+            fake: std::sync::Arc::clone(self),
+            path,
+            directory: Some(directory),
+        })
     }
 
     pub async fn mkdir(&self, path: FilePath, mode: Option<u32>) -> Result<Entry, FileFailed> {
@@ -1172,4 +1173,37 @@ pub(super) async fn piece(
     .await
     .map_err(|error| FileFailed::Unreachable(error.to_string()))?;
     read.map_err(|error| failure(path, error))
+}
+
+/// A directory the fake browses: read a page at a time, as asked.
+pub struct Browsing {
+    fake: std::sync::Arc<Fake>,
+    path: FilePath,
+    directory: Option<tokio::fs::ReadDir>,
+}
+
+impl Browsing {
+    pub async fn page(&mut self, most: usize) -> Result<Vec<Entry>, FileFailed> {
+        let mut entries = Vec::new();
+        while entries.len() < most {
+            let Some(directory) = self.directory.as_mut() else {
+                break;
+            };
+            let Some(found) = directory
+                .next_entry()
+                .await
+                .map_err(|error| failure(&self.path, error))?
+            else {
+                self.directory = None;
+                break;
+            };
+            let mut inner = self.path.clone();
+            if inner.last() != Some(&b'/') {
+                inner.push(b'/');
+            }
+            inner.extend_from_slice(found.file_name().as_bytes());
+            entries.push(self.fake.entry(&inner, &found.path()).await?);
+        }
+        Ok(entries)
+    }
 }

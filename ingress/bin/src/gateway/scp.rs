@@ -6,7 +6,7 @@ use bytes::Bytes;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
-use super::inside::{Entry, EntryType, FileFailed, FilePath, Files};
+use super::inside::{Entry, EntryType, FileFailed, FilePath, Files, MOST_PAGE};
 
 const PIECE: u64 = 1 << 20;
 const RECEIVED_AT_ONCE: usize = 64 * 1024;
@@ -524,8 +524,10 @@ where
         entry: &Entry,
         times: Times,
     ) -> Result<(), Broken> {
-        let children = match self.init.list(path.clone()).await {
-            Ok(children) => children,
+        // The directory is taken from as it is sent, a page at a time: what
+        // is held of it is that page, at each depth being sent.
+        let mut listed = match self.init.listing(path.clone()).await {
+            Ok(listed) => listed,
             Err(failed) => return self.complain(path, &failed.to_string()).await,
         };
         if !self.send_times(entry, times).await? {
@@ -538,8 +540,21 @@ where
         if !self.proceed().await? {
             return Ok(());
         }
-        for child in children {
-            self.send_path(child.path, Recursive::Yes, times).await?;
+        loop {
+            let page = match listed.page(MOST_PAGE).await {
+                Ok(page) => page,
+                // Told as a failure, never as the directory's end.
+                Err(failed) => {
+                    self.complain(path, &failed.to_string()).await?;
+                    break;
+                }
+            };
+            if page.is_empty() {
+                break;
+            }
+            for child in page {
+                self.send_path(child.path, Recursive::Yes, times).await?;
+            }
         }
         self.say(b"E\n").await?;
         self.proceed().await.map(|_| ())
