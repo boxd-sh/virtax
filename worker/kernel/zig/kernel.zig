@@ -81,6 +81,7 @@ pub const store = struct {
     extern fn virtax_store_export(of: *Store, to: *File) c_int;
     extern fn virtax_store_slot(of: *Store, index: u64) u64;
     extern fn virtax_store_entry(of: *Store, index: u64) u64;
+    extern fn virtax_store_look(of: *Store, index: u64, entry: *u64) ?*Page;
     extern fn virtax_store_put_away(of: *Store, index: u64, page: *Page, slot: u64) bool;
     extern fn virtax_store_restore(of: *Store, index: u64, slot: u64, page: *Page) bool;
     pub const restore = virtax_store_restore;
@@ -109,6 +110,10 @@ pub const store = struct {
     /// The whole entry of a page put away: its slot plus one, and the
     /// writing it was put away in (Away.slotOf takes the slot from it).
     pub const entry = virtax_store_entry;
+    /// The page at `index`, or null with its whole entry in `entry` (0 where
+    /// the store has neither), from one look: never `get` then `entry`, as a
+    /// page brought back between them is in neither.
+    pub const look = virtax_store_look;
     pub const putAway = virtax_store_put_away;
     pub const bring = virtax_store_bring;
     pub const drop = virtax_store_drop;
@@ -230,6 +235,11 @@ pub const hooks = struct {
     /// here (c/hooks.h).
     pub const holdFreezeProtect = virtax_hold_freeze_protect;
     pub const holdCopied = virtax_hold_copied;
+    extern fn virtax_hold_looked() void;
+    /// For the module's tests only (hold_looked): holds a look for a layer's
+    /// page that did not find it in memory, before it goes on. A module built
+    /// without the hooks has an empty inline function here (c/hooks.h).
+    pub const holdLooked = virtax_hold_looked;
 };
 
 pub const away = struct {

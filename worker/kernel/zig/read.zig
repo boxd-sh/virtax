@@ -30,11 +30,11 @@ fn seen(chain: *const Chain, index: u64, bounce: *?*kernel.Page, away: *?Away_) 
         level -= 1;
         const layer = chain.layers[level];
         if (index >= layer.pages) continue;
-        if (kernel.store.get(layer.store, index)) |page| {
+        var entry: u64 = 0;
+        if (kernel.store.look(layer.store, index, &entry)) |page| {
             kernel.page.get(page);
             return page;
         }
-        const entry = kernel.store.entry(layer.store, index);
         if (Away.slotOf(entry) != 0) {
             // Read later with the group's other pages put away, by runs.
             away.* = .{ .store = layer.store, .entry = entry };
