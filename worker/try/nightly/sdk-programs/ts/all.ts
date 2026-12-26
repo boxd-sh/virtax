@@ -78,6 +78,21 @@ async function step<T>(name: string, work: () => Promise<T>, checked: (answer: T
   }
 }
 
+/** WORK asked again, once a second for at most SECONDS, while it is refused because a worker has not let a disk go
+ * yet: an unplugged disk is held by its worker until it says it let it go, and the same call then goes through. */
+async function letGo<T>(work: () => Promise<T>, seconds = 110): Promise<T> {
+  const until = Date.now() + seconds * 1000;
+  for (;;) {
+    try {
+      return await work();
+    } catch (error) {
+      const held = error instanceof VirtaxError && (error.failure as { code?: string }).code === "disk-not-let-go";
+      if (!held || Date.now() > until) throw error;
+      await new Promise((done) => setTimeout(done, 1000));
+    }
+  }
+}
+
 /** A call that must be refused: CODES are the failure codes that are right (any refusal of the API when empty). */
 async function refused(name: string, work: () => Promise<unknown>, codes: readonly string[] = [], seconds = 60) {
   const start = Date.now();
@@ -651,7 +666,7 @@ await section("a machine and everything inside it", async () => {
   await step("machine.addBlock", () => c.machine.addBlock(id, { disk: spare.id }), (m) => (m.devices.some((one) => one.kind === "block" && one.disk === spare.id) ? undefined : "not plugged"), 120);
   const plugged = (await c.machine.get(id)).devices.find((one) => one.kind === "block" && one.disk === spare.id)?.name;
   if (plugged) await step("machine.removeDevice", () => c.machine.removeDevice(id, plugged), (m) => (m.devices.some((one) => one.kind === "block" && one.disk === spare.id) ? "still plugged" : undefined), 120);
-  await step("machine.addDevice", () => c.machine.addDevice(id, c.machine.device.block({ disk: spare.id, name: "spare" })), (m) => (m.devices.some((one) => one.name === "spare") ? undefined : "not plugged"), 120);
+  await step("machine.addDevice", () => letGo(() => c.machine.addDevice(id, c.machine.device.block({ disk: spare.id, name: "spare" }))), (m) => (m.devices.some((one) => one.name === "spare") ? undefined : "not plugged"), 120);
   await step("machine.removeDevice (spare)", () => c.machine.removeDevice(id, "spare"), undefined, 120);
   const second = await c.network.create(named("net-2"));
   await step("machine.addNet", () => c.machine.addNet(id, { network: second.id }), (m) => (m.devices.some((one) => one.kind === "net" && one.network === second.id) ? undefined : "not plugged"), 120);

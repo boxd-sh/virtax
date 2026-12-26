@@ -516,7 +516,9 @@ impl Serialize for Error {
                 out.maybe("vni", vni.as_ref())?;
                 out.field("targets", targets)?
             }
-            Self::Exhausted(Exhausted::PoolFull | Exhausted::Other { .. })
+            Self::Exhausted(
+                Exhausted::PoolFull | Exhausted::TooManyWaiting | Exhausted::Other { .. },
+            )
             | Self::Forbidden(
                 Forbidden::Unproven | Forbidden::NeedsPerson | Forbidden::Other { .. },
             )

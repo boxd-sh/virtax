@@ -51,6 +51,11 @@ message WaitingPairing {
 
 message NotWaiting {}
 
+// The refusal of a sign-in begun or a pairing asked for beyond the bound on
+// those in progress, from the eleventh rules: the control API's own, under
+// its name, so that a caller is told the same whichever refused it.
+message TooManyWaiting {}
+
 message NoAddressFree {
   string block = 1;
 }

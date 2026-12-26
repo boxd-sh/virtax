@@ -57,13 +57,15 @@ import nightly  # noqa: E402
 LOCK = "/var/tmp/virtax-staging.lock.d"
 SNAPSHOT_EVERY = 5000
 KEPT_BEHIND = 1000
-# Words of a worker's log that say it did not take the state, or stopped applying.
+# Words of a worker's log that say it did not take the state, or stopped applying. "is held up" is how a node and a
+# worker say it ("this node is held up: ...", "this worker is held up: ..."); a line that says something is "not held
+# up" for it (vhost-net's absence) says the opposite, and is no failure.
 FAILED = (
     "keeps the rows of",
     "cannot be read",
     "is not installed",
     "is not opened",
-    "held up",
+    "is held up",
     "panicked",
     "state machine",
     "the store received",

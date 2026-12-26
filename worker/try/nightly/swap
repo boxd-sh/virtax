@@ -447,8 +447,9 @@ def body(stage):
         return {"skipped": True}
     other = next(w for w in nightly.WORKERS if w != worker)
     held_before = found[worker]
-    if held_before.get("abi") != 2:
-        raise nightly.Failed(f"{worker}'s host module answers ABI {held_before.get('abi')}, not 2")
+    # The put-away file came with ABI 2; a module of a higher number keeps what 2 means and adds to it.
+    if not isinstance(held_before.get("abi"), int) or held_before["abi"] < 2:
+        raise nightly.Failed(f"{worker}'s host module answers ABI {held_before.get('abi')}, not 2 or higher")
     keep = keep_of(worker)
     if not keep:
         raise nightly.Failed(f"{worker} has a put-away file, but its keep cannot be read from its configuration")

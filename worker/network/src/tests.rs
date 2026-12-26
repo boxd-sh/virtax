@@ -1570,6 +1570,7 @@ fn the_outside_card_translates_every_net_and_no_other_table_is_touched() {
             card,
             source_ports: None,
             public: Vec::new(),
+            public_ports: Vec::new(),
             kept_for_boot: kept_for_boot(),
         });
         let mut network = Network::open(settings.clone()).expect("the network opens");
@@ -3725,6 +3726,7 @@ fn the_outside_cards_translation_is_written_only_when_the_nets_it_names_change_a
             card: "vx-out".parse::<CardName>().expect("a card's name"),
             source_ports: None,
             public: Vec::new(),
+            public_ports: Vec::new(),
             kept_for_boot: kept_for_boot(),
         });
         let mut network = Network::open(settings).expect("the network opens");
@@ -3780,6 +3782,7 @@ fn a_single_nodes_masquerade_keeps_its_source_ports_off_the_range() {
             card: card.clone(),
             source_ports: crate::widest_outside(&[30_000..=32_767, 80..=80]),
             public: Vec::new(),
+            public_ports: Vec::new(),
             kept_for_boot: kept_for_boot(),
         });
         let mut network = Network::open(settings).expect("the network opens");
@@ -3825,6 +3828,7 @@ fn the_outside_table_wiped_behind_the_network_is_found_and_written_again_with_it
             card: card.clone(),
             source_ports: None,
             public: Vec::new(),
+            public_ports: Vec::new(),
             kept_for_boot: kept_for_boot(),
         });
         let mut network = Network::open(settings).expect("the network opens");
@@ -3889,6 +3893,7 @@ fn an_outside_net_deleted_from_the_set_behind_the_network_is_found_and_written_a
             card: card.clone(),
             source_ports: None,
             public: Vec::new(),
+            public_ports: Vec::new(),
             kept_for_boot: kept_for_boot(),
         });
         let mut network = Network::open(settings).expect("the network opens");
@@ -4683,6 +4688,7 @@ fn what_could_be_a_machine_s_and_no_socket_of_the_host_s_takes_is_not_answered()
             card: "vx-un".parse().expect("a card's name"),
             source_ports: None,
             public: vec!["203.0.113.0/24".parse().expect("a block")],
+            public_ports: Vec::new(),
             kept_for_boot: kept.clone(),
         };
         assert!(crate::outside::keep(&card).expect("the table"));
@@ -4721,6 +4727,7 @@ fn what_could_be_a_machine_s_and_no_socket_of_the_host_s_takes_is_not_answered()
         let single = Outside {
             source_ports: Some(32_768..=65_535),
             public: Vec::new(),
+            public_ports: std::iter::once(30_000..=32_767).collect(),
             ..card.clone()
         };
         assert!(crate::outside::keep(&single).expect("the table, of a single node"));
@@ -4729,8 +4736,12 @@ fn what_could_be_a_machine_s_and_no_socket_of_the_host_s_takes_is_not_answered()
             "in the span the machines' connections take theirs from: dropped"
         );
         assert!(
-            answered((HOST, 30001), ACK),
-            "a public port of a single node, outside the span: answered"
+            !answered((HOST, 30001), ACK),
+            "a public port of a single node, before its programs carry it: dropped"
+        );
+        assert!(
+            answered((HOST, 2000), ACK),
+            "neither the machines' nor a public port: answered"
         );
 
         crate::outside::remove(&single).expect("removed");
@@ -4755,6 +4766,7 @@ fn through_a_boot(kept: bool) -> (bool, bool) {
         card: "card".parse().expect("a card's name"),
         source_ports: None,
         public: Vec::new(),
+        public_ports: Vec::new(),
         kept_for_boot: file.clone(),
     };
     let cable = |host: &Named, booted: bool| {
@@ -4916,6 +4928,7 @@ fn a_kernel_that_refuses_the_table_that_answers_nothing_still_gives_machines_the
             card: card.clone(),
             source_ports: None,
             public: Vec::new(),
+            public_ports: Vec::new(),
             kept_for_boot: kept.clone(),
         });
         let mut network = Network::open(settings).expect("the network opens all the same");
@@ -4945,5 +4958,59 @@ fn a_kernel_that_refuses_the_table_that_answers_nothing_still_gives_machines_the
             .outside_again()
             .expect("written again, the refusal said once and not failed");
         assert!(!kept.exists());
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN: ./check runs it with sudo"]
+fn an_ingress_node_s_host_answers_no_caller_s_segment_for_a_public_port_its_programs_do_not_carry_yet()
+ {
+    isolated("unanswered-edge", |_| {
+        let outside = cabled_to_the_outside();
+        let kept = kept_for_boot();
+        let answered = |to: (Ipv4Addr, u16), flags: u8| {
+            outside.within(|| reset_for((CALLER, 9002), to, flags))
+        };
+        assert!(
+            answered((PUBLIC, 443), ACK),
+            "before the table, the host resets a caller's segment for a public port"
+        );
+        let card: CardName = "vx-un".parse().expect("a card's name");
+        let public = ["203.0.113.0/24".parse().expect("a block")];
+        assert!(crate::keep_unanswered_at_the_edge(
+            std::slice::from_ref(&card),
+            &public,
+            &kept
+        ));
+        assert!(
+            !answered((PUBLIC, 443), ACK),
+            "a caller's, as after a boot: dropped"
+        );
+        assert!(
+            answered((PUBLIC, 443), SYN),
+            "an opening: answered, as before"
+        );
+        assert!(
+            answered((HOST, 50000), ACK),
+            "the host's own address is not the ingress node's to keep"
+        );
+        let listening =
+            std::net::TcpListener::bind((PUBLIC, 53)).expect("the ingress node's own listener");
+        assert!(
+            answered((PUBLIC, 53), ACK),
+            "what the ingress node listens for itself: answered, as before"
+        );
+        drop(listening);
+        assert_eq!(
+            std::fs::read_to_string(&kept).expect("kept for the boot"),
+            crate::outside::unanswered_at_the_edge(std::slice::from_ref(&card), &public)
+        );
+        assert!(
+            !crate::keep_unanswered_at_the_edge(std::slice::from_ref(&card), &[], &kept),
+            "no address, nothing kept"
+        );
+        assert!(!kept.exists());
+        assert!(nft(&["list", "table", "ip", "virtax-unanswered-edge"]).is_err());
+        assert!(answered((PUBLIC, 443), ACK));
     });
 }

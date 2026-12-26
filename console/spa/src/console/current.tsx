@@ -6,6 +6,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { whenAnswered } from "@/ui/action";
 import { matches, type About } from "./about";
 import { api } from "./console";
+import { FollowedAgain } from "./followed-again";
 
 export type { About } from "./about";
 
@@ -17,7 +18,7 @@ type Heard = (event: Event) => void;
 const hearing = new Set<Heard>();
 const kept: Event[] = [];
 let following = false;
-let last: Event["at"] | undefined;
+const followed = new FollowedAgain();
 const reconnects = new Set<() => void>();
 
 
@@ -25,10 +26,11 @@ export function follow(): void {
   if (following) return;
   following = true;
   const open = () => {
-    api.cluster.events(last === undefined ? { follow: true } : { after: last, follow: true }).open({
+    const after = followed.after();
+    api.cluster.events(after === undefined ? { follow: true } : { after, follow: true }).open({
       item: (event) => {
         if (failed(event)) return;
-        last = event.at;
+        if (!followed.fresh(event)) return;
         kept.push(event);
         if (kept.length > 5000) kept.shift();
         for (const heard of hearing) heard(event);
