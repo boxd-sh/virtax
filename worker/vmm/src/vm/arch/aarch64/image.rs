@@ -51,6 +51,13 @@ impl Header {
     pub fn span(&self, length: u64) -> u64 {
         self.image_size.max(length)
     }
+
+    /// Where an image of `length` bytes put at `at` starts and ends, or none
+    /// when either is past the address space.
+    pub fn placed(&self, at: u64, length: u64) -> Option<(u64, u64)> {
+        let entry = at.checked_add(self.text_offset)?;
+        Some((entry, entry.checked_add(self.span(length))?))
+    }
 }
 
 #[cfg(test)]
@@ -90,5 +97,25 @@ mod tests {
         let mut gzip = image(0, 1);
         gzip[MAGIC_AT] = 0;
         assert_eq!(Header::read(&gzip), Err(NotAnImage::Magic));
+    }
+
+    #[test]
+    fn an_image_is_placed_only_where_it_ends_in_the_address_space() {
+        let header = |text_offset, image_size| Header {
+            text_offset,
+            image_size,
+        };
+        assert_eq!(
+            header(0x8_0000, 0).placed(0x4000_0000, 0x1000),
+            Some((0x4008_0000, 0x4008_1000))
+        );
+        assert_eq!(
+            header(u64::MAX - 0x1000, 0).placed(0x4000_0000, 0x1000),
+            None
+        );
+        assert_eq!(
+            header(0x8_0000, u64::MAX - 0x1000).placed(0x4000_0000, 0x1000),
+            None
+        );
     }
 }

@@ -936,6 +936,7 @@ impl Built {
         let add = |label: Label, device: Box<dyn Backend>| -> anyhow::Result<()> {
             maker.add(label, device).map(drop)
         };
+        lock(&root).boots_from(machine.boot.block.as_str());
         let mut blocks: Vec<_> = machine.blocks.iter().collect();
         blocks.sort_by_key(|block| block.name != machine.boot.block);
         for block in blocks {

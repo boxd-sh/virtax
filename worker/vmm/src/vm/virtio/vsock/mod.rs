@@ -280,9 +280,16 @@ impl Device {
                     .map(|active| pollfd(&active.kick)),
             );
             let count = libc::nfds_t::try_from(polled.len()).unwrap_or(2);
-            let wait = match self.announce {
-                Announce::Nothing => -1,
-                Announce::TransportReset | Announce::Awaiting { .. } => 50,
+            let announcing = match self.announce {
+                Announce::Nothing => None,
+                Announce::TransportReset | Announce::Awaiting { .. } => Some(50),
+            };
+            let lapsing = lock(&self.shared.connections)
+                .reset_lapsed()
+                .map(|left| i32::try_from(left.as_millis() + 1).unwrap_or(i32::MAX));
+            let wait = match (announcing, lapsing) {
+                (Some(announcing), Some(lapsing)) => announcing.min(lapsing),
+                (wait, None) | (None, wait) => wait.unwrap_or(-1),
             };
             // SAFETY: polled is a valid array of count pollfd that outlives the call.
             let ready = unsafe { libc::poll(polled.as_mut_ptr(), count, wait) };
