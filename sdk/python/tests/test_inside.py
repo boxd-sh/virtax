@@ -194,3 +194,17 @@ def test_asyncio_exec_and_join(control: str) -> None:
             assert lines == ["listening on :8080", "ready"]
 
     asyncio.run(run())
+
+
+def test_a_tunnels_answer_ends_where_the_machine_ends_and_what_is_sent_after_still_reaches_it(control: str) -> None:
+    """The fake answers as init does with halves: the end of what the caller sends is said back as the end of what it
+    answers, and what the caller sends before it is echoed."""
+    with virtax.Client(control) as client:
+        machine = running(client)
+        with client.inside.tunnel(machine, port=8080) as tunnel:
+            tunnel.send(virtax.Chunk(bytes=b"first"))
+            assert next(tunnel) == virtax.Chunk(bytes=b"first")
+            tunnel.send(virtax.Chunk(bytes=b"then"))
+            assert next(tunnel) == virtax.Chunk(bytes=b"then")
+            tunnel.end()
+            assert list(tunnel) == [], "the answer ends at the machine's end, with no empty chunk for it"

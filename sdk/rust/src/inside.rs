@@ -407,23 +407,58 @@ impl Client {
                     }),
                     TunnelTo::Socket(socket) => api::tunnel_start::To::Socket(socket),
                 }),
-                halves: None,
+                halves: Some(true),
             })),
         };
-        let sent = crate::pieces::pieces(Box::pin(sent), crate::pieces::cut).map(|bytes| {
-            api::TunnelRequest {
-                request: Some(api::tunnel_request::Request::Chunk(api::Chunk { bytes, ended: false })),
-            }
-        });
-        let back = self
+        // Each direction ends by itself: the end of what `sent` gives is said
+        // as the end of what is sent, and what the machine's end sends goes on
+        // arriving.
+        let ended = api::TunnelRequest {
+            request: Some(api::tunnel_request::Request::Chunk(api::Chunk {
+                bytes: Vec::new(),
+                ended: true,
+            })),
+        };
+        let sent = crate::pieces::pieces(Box::pin(sent), crate::pieces::cut)
+            .map(|bytes| api::TunnelRequest {
+                request: Some(api::tunnel_request::Request::Chunk(api::Chunk {
+                    bytes,
+                    ended: false,
+                })),
+            })
+            .chain(tokio_stream::once(ended));
+        let mut back = self
             .services
             .inside
             .clone()
             .tunnel(tokio_stream::once(start).chain(sent))
-            .await?;
-        Ok(Box::pin(back.into_inner().map(|chunk| {
-            chunk.map(|chunk| chunk.bytes).map_err(Error::from)
-        })))
+            .await?
+            .into_inner();
+        // The answer ends where the machine's end ends what it sends; the call
+        // is kept until what is sent has ended too, so that it still arrives.
+        let (give, answers) = tokio::sync::mpsc::channel(16);
+        tokio::spawn(async move {
+            let mut give = Some(give);
+            while let Some(chunk) = back.next().await {
+                let Some(open) = &give else {
+                    continue;
+                };
+                let answer = match chunk {
+                    Ok(chunk) if chunk.ended => {
+                        give = None;
+                        continue;
+                    }
+                    Ok(chunk) => Ok(chunk.bytes),
+                    Err(status) => Err(Error::from(status)),
+                };
+                if open.send(answer).await.is_err() {
+                    give = None;
+                }
+            }
+        });
+        Ok(Box::pin(tokio_stream::wrappers::ReceiverStream::new(
+            answers,
+        )))
     }
 
     pub(crate) async fn logs(
@@ -466,7 +501,10 @@ impl Client {
             })),
         };
         let said = said.map(|bytes| api::CallRequest {
-            request: Some(api::call_request::Request::Chunk(api::Chunk { bytes, ended: false })),
+            request: Some(api::call_request::Request::Chunk(api::Chunk {
+                bytes,
+                ended: false,
+            })),
         });
         let back = self
             .services

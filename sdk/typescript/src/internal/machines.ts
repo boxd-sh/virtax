@@ -844,8 +844,8 @@ export class Machines$ implements Machines {
 
   async tunnel(machine: OciMachine | MachineId, port: number, options: Cancel = {}): Promise<Duplex> {
     const call = this.wire.duplex("Inside", "Tunnel", options);
-    await call.send({ start: { machine: inward("machine", ref(machine)), port: { port } } });
-    return chunks(call, "chunk");
+    await call.send({ start: { machine: inward("machine", ref(machine)), port: { port }, halves: true } });
+    return tunnelled(call);
   }
 
   async *logs(
@@ -886,6 +886,40 @@ function chunks(call: ReturnType<Wire["duplex"]>, field: "typed" | "chunk"): Dup
       await Promise.all([...pieces(bytes(data))].map((part) => call.send({ [field]: { bytes: part } })));
     },
     end: () => call.end(),
+    close: async () => call.cancel(),
+  };
+}
+
+/**
+ * A tunnel whose directions end by themselves: `end()` ends what is sent, and what the machine's end sends goes on
+ * arriving; `output` ends where the machine's end ends what it sends, and what is still written goes on reaching it.
+ * The call is read to its end all the same, so that it lasts until both directions have ended.
+ */
+function tunnelled(call: ReturnType<Wire["duplex"]>): Duplex {
+  return {
+    output: (async function* () {
+      const answers = call.answers[Symbol.asyncIterator]();
+      for (;;) {
+        const next = await answers.next();
+        if (next.done === true) return;
+        if (next.value["ended"] === true) {
+          void (async () => {
+            while ((await answers.next()).done !== true) {
+              // What comes after the end of what is sent is nothing: read on only to keep the call.
+            }
+          })().catch(() => {});
+          return;
+        }
+        yield new Uint8Array(next.value["bytes"] ?? []);
+      }
+    })(),
+    write: async (data) => {
+      await Promise.all([...pieces(bytes(data))].map((part) => call.send({ chunk: { bytes: part } })));
+    },
+    end: async () => {
+      await call.send({ chunk: { ended: true } });
+      return call.end();
+    },
     close: async () => call.cancel(),
   };
 }

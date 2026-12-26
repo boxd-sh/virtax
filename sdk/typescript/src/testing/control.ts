@@ -1608,6 +1608,10 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
             } catch (error) {
               reject(error);
             }
+          } else if (request["chunk"]?.["ended"] === true) {
+            // As init with halves: what the caller sends has ended, so does what is sent back.
+            call.write({ ended: true });
+            call.end();
           } else if (request["chunk"]) call.write({ bytes: request["chunk"]["bytes"] });
         });
         call.on("end", () => resolve());

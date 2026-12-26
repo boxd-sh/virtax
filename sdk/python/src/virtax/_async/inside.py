@@ -98,6 +98,14 @@ def _chunk(message: inside_pb2.Chunk) -> Chunk:
     return Chunk(bytes=message.bytes)
 
 
+class _Ended(Chunk):
+    """What a tunnel's machine end said as the end of what it sends: no bytes, and no answer of its own."""
+
+
+def _tunnel_piece(message: inside_pb2.Chunk) -> Chunk:
+    return _Ended(bytes=b"") if message.ended else Chunk(bytes=message.bytes)
+
+
 def _env_value(name: str, value: str | SecretRef) -> model_pb2.EnvValue:
     if isinstance(value, SecretRef):
         secret = model_pb2.SecretRef(
@@ -170,11 +178,18 @@ class AsyncChunks:
     block over it, or closing it, ends the call."""
 
     def __init__(
-        self, call: AsyncDuplex[Any, Chunk], chunk: Callable[[inside_pb2.Chunk], Message], *, cut: bool = True
+        self,
+        call: AsyncDuplex[Any, Chunk],
+        chunk: Callable[[inside_pb2.Chunk], Message],
+        *,
+        cut: bool = True,
+        halves: bool = False,
     ) -> None:
         self._call = call
         self._chunk = chunk
         self._cut = cut
+        self._halves = halves
+        self._answered = False
 
     async def send(self, chunk: Chunk) -> None:
         """Sends CHUNK: through a tunnel in pieces the API takes; to a guest service as one message of it."""
@@ -184,14 +199,25 @@ class AsyncChunks:
             await self._call.send(self._chunk(inside_pb2.Chunk(bytes=piece)))
 
     async def end(self) -> None:
-        """Ends what is sent: the other end sees the end of what it reads."""
+        """Ends what is sent: the other end sees the end of what it reads. Through a tunnel what the other end sends
+        goes on arriving."""
+        if self._halves:
+            await self._call.send(self._chunk(inside_pb2.Chunk(ended=True)))
         await self._call.end()
 
     def __aiter__(self) -> AsyncChunks:
         return self
 
     async def __anext__(self) -> Chunk:
-        return await self._call.__anext__()
+        if self._answered:
+            raise StopAsyncIteration
+        chunk = await self._call.__anext__()
+        # Through a tunnel what is answered ends where the other end ends what it sends; the call goes on, so that
+        # what is still sent reaches it, until both have ended or it is closed.
+        if isinstance(chunk, _Ended):
+            self._answered = True
+            raise StopAsyncIteration
+        return chunk
 
     async def aclose(self) -> None:
         """Ends the call, if the API has not ended it."""
@@ -282,8 +308,9 @@ class AsyncInside:
             if address is not None:
                 raise TypeError("address is of a port, and a socket was given")
             start.socket = _given.text("socket", socket)
-        call = await self._wire.duplex(TUNNEL, inside_pb2.TunnelRequest(start=start), _chunk)
-        return AsyncChunks(call, lambda c: inside_pb2.TunnelRequest(chunk=c), cut=True)
+        start.halves = True
+        call = await self._wire.duplex(TUNNEL, inside_pb2.TunnelRequest(start=start), _tunnel_piece)
+        return AsyncChunks(call, lambda c: inside_pb2.TunnelRequest(chunk=c), cut=True, halves=True)
 
     async def logs(
         self, machine: MachineRef, *, follow: bool | None = None, tail: int | None = None

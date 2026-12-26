@@ -229,7 +229,9 @@ impl MachineHandle {
     }
 
     /// A connection to a port or a socket inside the machine that travels over the machine's own channel: it works
-    /// for a machine with no net at all. What `sent` gives arrives there; the answer is what comes back.
+    /// for a machine with no net at all. What `sent` gives arrives there; the answer is what comes back. Each
+    /// direction ends by itself: the end of `sent` ends what is sent, and what comes back goes on arriving; the answer
+    /// ends where the machine's end ends what it sends, and what `sent` still gives goes on reaching it.
     ///
     /// # Errors
     ///
