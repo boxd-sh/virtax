@@ -280,12 +280,13 @@ impl Client {
         });
         match (status, range.start()) {
             (StatusCode::PARTIAL_CONTENT, _) => {
-                let until = content_range(&answer)?.min(end);
+                let until = content_range(&answer, range.start())?.min(end);
                 let filling = std::time::Instant::now();
-                let shape = fill(
+                let (shape, _) = fill(
                     &mut body,
                     range.start(),
                     until,
+                    Coming::Exactly,
                     pieces,
                     self.inner.config.deadlines.stall,
                 )
@@ -303,16 +304,22 @@ impl Client {
                 Ok(until)
             }
             (StatusCode::OK, 0) => {
-                let until = content_length(&answer).unwrap_or(end);
+                // The whole object: as long as it says, or, unsaid, as long
+                // as what comes before its end.
+                let (until, coming) = match content_length(&answer) {
+                    Some(length) => (length, Coming::Exactly),
+                    None => (end, Coming::AtMost),
+                };
                 if until > end {
                     return Err(Error::LongBody {
                         expected: range.length(),
                     });
                 }
-                let _ = fill(
+                let (_, until) = fill(
                     &mut body,
                     0,
                     until,
+                    coming,
                     pieces,
                     self.inner.config.deadlines.stall,
                 )
@@ -321,9 +328,12 @@ impl Client {
                 Ok(until)
             }
             (StatusCode::RANGE_NOT_SATISFIABLE, _) => {
-                let size = content_range(&answer).ok();
+                // Nothing at or past the start: the object's size where the
+                // answer says one, never past the start.
+                let size =
+                    unsatisfied(&answer).map_or(range.start(), |size| size.min(range.start()));
                 self.inner.drained(body).await;
-                size.map_or_else(|| Ok(range.start()), Ok)
+                Ok(size)
             }
             (StatusCode::OK, _) => {
                 drop(body);
@@ -975,24 +985,39 @@ impl Returned<'_> {
 
 /// Where an answer's bytes stop: `bytes a-b/size` gives `b + 1`, and
 /// `bytes */size` (a range past the end) gives the size.
-fn content_range(answer: &HeaderMap) -> Result<u64, Error> {
+/// Where a ranged answer's bytes end, from its `Content-Range`: they must
+/// begin at `start`, where the range asked.
+fn content_range(answer: &HeaderMap, start: u64) -> Result<u64, Error> {
     let text = answer
         .get(http::header::CONTENT_RANGE)
         .and_then(|value| value.to_str().ok())
         .ok_or(Error::Unsupported("a ranged answer without Content-Range"))?;
-    let unreadable = || Error::Request(format!("a Content-Range of {text:?}"));
-    let (span, size) = text
+    let unreadable = || {
+        Error::Request(format!(
+            "a Content-Range of {text:?} for a range from {start}"
+        ))
+    };
+    let (first, last) = text
         .strip_prefix("bytes ")
         .and_then(|rest| rest.split_once('/'))
+        .and_then(|(span, _)| span.split_once('-'))
+        .and_then(|(first, last)| Some((first.parse::<u64>().ok()?, last.parse::<u64>().ok()?)))
         .ok_or_else(unreadable)?;
-    match span {
-        "*" => size.parse().map_err(|_| unreadable()),
-        span => span
-            .split_once('-')
-            .and_then(|(_, last)| last.parse::<u64>().ok())
-            .map(|last| last + 1)
-            .ok_or_else(unreadable),
+    match first == start && first <= last {
+        true => last.checked_add(1).ok_or_else(unreadable),
+        false => Err(unreadable()),
     }
+}
+
+/// The object's size a 416's `Content-Range` (`bytes */size`) says.
+fn unsatisfied(answer: &HeaderMap) -> Option<u64> {
+    answer
+        .get(http::header::CONTENT_RANGE)?
+        .to_str()
+        .ok()?
+        .strip_prefix("bytes */")?
+        .parse()
+        .ok()
 }
 
 fn content_length(answer: &HeaderMap) -> Option<u64> {
@@ -1022,13 +1047,23 @@ fn span(pieces: &[Piece<'_>]) -> Result<Range, Error> {
     }
 }
 
+/// How much of a body is to come: all of it to its end, or up to it.
+#[derive(Clone, Copy)]
+enum Coming {
+    Exactly,
+    AtMost,
+}
+
+/// The body's bytes from `start` into `pieces`, to `end` as `coming` says;
+/// how it came, and where it ended.
 async fn fill(
     body: &mut Returned<'_>,
     start: u64,
     end: u64,
+    coming: Coming,
     pieces: &mut [Piece<'_>],
     stall: Duration,
-) -> Result<Shape, Error> {
+) -> Result<(Shape, u64), Error> {
     let mut at = start;
     let mut next = 0;
     let mut shape = Shape::default();
@@ -1047,7 +1082,7 @@ async fn fill(
         transport::Counted::add(&body.pool.traffic.received, data.len());
         if at + u64::try_from(data.len()).unwrap_or(u64::MAX) > end {
             return Err(Error::LongBody {
-                expected: end - start,
+                expected: end.saturating_sub(start),
             });
         }
         while !data.is_empty() {
@@ -1073,14 +1108,14 @@ async fn fill(
             at += u64::try_from(step).unwrap_or(u64::MAX);
         }
     }
-    if at != end {
+    if at != end && matches!(coming, Coming::Exactly) {
         return Err(Error::ShortBody {
-            expected: end - start,
-            got: at - start,
+            expected: end.saturating_sub(start),
+            got: at.saturating_sub(start),
         });
     }
     body.ended();
-    Ok(shape)
+    Ok((shape, at))
 }
 
 /// How a body came: its longest wait between two frames, and how many.
