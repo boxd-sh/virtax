@@ -152,6 +152,9 @@ type Stopped = (String, Option<bool>, Option<u64>);
 static STOPPED: Mutex<Vec<Stopped>> = Mutex::new(Vec::new());
 static ORDER: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static ARRIVED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// What reached the fake's tunnel to port 23 after it had ended what it sends, and whether its caller said halves and
+/// the end of what it sends.
+static TUNNELED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 fn note(list: &Mutex<Vec<String>>, what: String) {
     list.lock()
@@ -635,6 +638,7 @@ impl i::inside_server::Inside for Fake {
         Ok(Response::new(Box::pin(tokio_stream::iter([Ok(
             i::Chunk {
                 bytes: answer.into_bytes(),
+                ended: false,
             },
         )]))))
     }
@@ -713,13 +717,60 @@ impl i::inside_server::Inside for Fake {
         &self,
         request: Request<Streaming<i::TunnelRequest>>,
     ) -> Result<Response<BoxStream<i::Chunk>>, Status> {
+        // As init with halves: port 22 answers what it is sent in capitals and ends what it sends once the caller
+        // has; port 23 says its piece and ends what it sends at once, and keeps what arrives after.
         let mut sent = request.into_inner();
         let (sender, receiver) = tokio::sync::mpsc::channel(4);
         tokio::spawn(async move {
+            let ended = || i::Chunk {
+                bytes: Vec::new(),
+                ended: true,
+            };
+            let mut first_ends = false;
             while let Ok(Some(message)) = sent.message().await {
-                if let Some(i::tunnel_request::Request::Chunk(chunk)) = message.request {
-                    let bytes = chunk.bytes.to_ascii_uppercase();
-                    let _ = sender.send(Ok(i::Chunk { bytes })).await;
+                match message.request {
+                    Some(i::tunnel_request::Request::Start(start)) => {
+                        let port = match &start.to {
+                            Some(i::tunnel_start::To::Port(port)) => port.port,
+                            _ => 0,
+                        };
+                        note(&TUNNELED, format!("{port} halves {:?}", start.halves));
+                        if port == 23 {
+                            first_ends = true;
+                            let _ = sender
+                                .send(Ok(i::Chunk {
+                                    bytes: b"bye".to_vec(),
+                                    ended: false,
+                                }))
+                                .await;
+                            let _ = sender.send(Ok(ended())).await;
+                        }
+                    }
+                    Some(i::tunnel_request::Request::Chunk(chunk)) if chunk.ended => {
+                        match first_ends {
+                            true => note(&TUNNELED, "23 ended".to_owned()),
+                            false => {
+                                let _ = sender.send(Ok(ended())).await;
+                            }
+                        }
+                        return;
+                    }
+                    Some(i::tunnel_request::Request::Chunk(chunk)) if first_ends => {
+                        note(
+                            &TUNNELED,
+                            String::from_utf8_lossy(&chunk.bytes).into_owned(),
+                        );
+                    }
+                    Some(i::tunnel_request::Request::Chunk(chunk)) => {
+                        let bytes = chunk.bytes.to_ascii_uppercase();
+                        let _ = sender
+                            .send(Ok(i::Chunk {
+                                bytes,
+                                ended: false,
+                            }))
+                            .await;
+                    }
+                    None => {}
                 }
             }
         });
@@ -1450,6 +1501,41 @@ async fn logs_and_a_tunnel_on_standard_streams() {
     let output = vx(api, &["machine", "tunnel", "m-1", "22"], b"ssh-2.0").await;
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
     assert_eq!(text(&output.stdout), "SSH-2.0");
+}
+
+/// Issue 2082: a tunnel's directions end by themselves. The machine's end that says its piece and ends what it sends
+/// still gets what vx's standard input gives after, and vx says the end of standard input; vx's standard output ends
+/// where the machine's end ended, and vx is over once both have.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tunnel_s_directions_end_by_themselves() {
+    let api = serve(82).await;
+    let output = vx(api, &["machine", "tunnel", "m-1", "23"], b"after the end").await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_eq!(text(&output.stdout), "bye");
+    let tunneled = TUNNELED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert!(
+        tunneled.iter().any(|seen| seen == "23 halves Some(true)"),
+        "vx said halves: {tunneled:?}"
+    );
+    let after: String = tunneled
+        .iter()
+        .skip_while(|seen| *seen != "23 halves Some(true)")
+        .skip(1)
+        .take_while(|seen| *seen != "23 ended")
+        .filter(|seen| !seen.contains(" halves "))
+        .cloned()
+        .collect();
+    assert_eq!(
+        after, "after the end",
+        "what was sent after the machine's end reached it: {tunneled:?}"
+    );
+    assert!(
+        tunneled.iter().any(|seen| seen == "23 ended"),
+        "vx said the end of standard input: {tunneled:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

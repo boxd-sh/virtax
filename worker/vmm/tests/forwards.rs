@@ -159,6 +159,7 @@ async fn tunnelled(
             to: Some(to),
             sent: None,
             r#as: Some(user.to_owned()),
+            halves: None,
         },
     )
     .await;

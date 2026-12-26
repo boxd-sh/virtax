@@ -104,12 +104,12 @@ fn each_volume_says_its_size_what_is_used_and_handed_and_to_which_worker() {
 }
 
 #[test]
-fn a_small_pool_keeps_at_least_64_gib_but_never_more_than_half() {
+fn a_small_pool_keeps_at_least_64_gib_but_never_more_than_a_quarter() {
     let mut state = State::default();
     let _ = state.put::<PoolSizes>(PoolSize::new(String::from("storage-1"), 512 * GIB));
     assert_eq!(seen(&state).reserve, 64 * GIB);
     let _ = state.put::<PoolSizes>(PoolSize::new(String::from("storage-1"), 100 * GIB));
-    assert_eq!(seen(&state).reserve, 50 * GIB);
+    assert_eq!(seen(&state).reserve, 25 * GIB);
     assert_eq!(seen(&State::default()).reserve, 0);
     assert!(seen(&State::default()).volumes.is_empty());
 }

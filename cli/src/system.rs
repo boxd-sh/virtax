@@ -25,6 +25,23 @@ pub fn own_directory() -> Option<PathBuf> {
     Some(base?.join("virtax"))
 }
 
+/// Ends standard output, so that what reads it sees its end (a ProxyCommand's ssh, a pipe): what vx writes there
+/// after goes nowhere. Best-effort.
+pub fn end_stdout() {
+    let _ = io::Write::flush(&mut io::stdout());
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        if let Ok(nothing) = fs::OpenOptions::new().write(true).open("/dev/null") {
+            // SAFETY: both are the process's own descriptors; dup2 puts /dev/null where standard output was, which
+            // closes standard output's own and leaves descriptor 1 a sink, never another file opened later.
+            unsafe { nix::libc::dup2(nothing.as_raw_fd(), 1) };
+        }
+    }
+    #[cfg(windows)]
+    windows::end_stdout();
+}
+
 /// DIRECTORY made, if it is not there, and readable by the person running vx alone, best-effort.
 pub fn own_directory_made(directory: &Path) -> io::Result<()> {
     fs::create_dir_all(directory)?;
@@ -275,7 +292,7 @@ mod windows {
         CONSOLE_MODE, DISABLE_NEWLINE_AUTO_RETURN, ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT,
         ENABLE_PROCESSED_INPUT, ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
         GetConsoleMode, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
-        SetConsoleMode,
+        SetConsoleMode, SetStdHandle,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -297,6 +314,20 @@ mod windows {
             return Err(io::Error::last_os_error());
         }
         Ok(())
+    }
+
+    /// Closes standard output's handle and leaves none in its place: the standard library writes to no handle as
+    /// to a sink.
+    pub fn end_stdout() {
+        let handle = standard(STD_OUTPUT_HANDLE);
+        // SAFETY: the process's own standard output handle, replaced with none first so that nothing writes to it
+        // after it is closed.
+        unsafe {
+            SetStdHandle(STD_OUTPUT_HANDLE, std::ptr::null_mut());
+            if !handle.is_null() {
+                CloseHandle(handle);
+            }
+        }
     }
 
     fn standard(which: u32) -> HANDLE {

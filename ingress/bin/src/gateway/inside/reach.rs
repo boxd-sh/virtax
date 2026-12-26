@@ -145,6 +145,7 @@ fn wire_typed(said: Typed) -> wire::Typed {
     let typed = match said {
         Typed::Chunk(bytes) => wire::typed::Typed::Chunk(wire::Chunk {
             bytes: bytes.to_vec(),
+            ended: false,
         }),
         Typed::Resize(size) => wire::typed::Typed::Resize(wire::Resize {
             columns: size.columns,
@@ -425,11 +426,16 @@ impl Reach {
             to: Some(place(to)),
             sent: None,
             r#as: user,
+            halves: None,
         };
         self.piped(Method::Tunnel, first, |bytes| wire::TunnelRequest {
             to: None,
-            sent: Some(wire::Chunk { bytes }),
+            sent: Some(wire::Chunk {
+                bytes,
+                ended: false,
+            }),
             r#as: None,
+            halves: None,
         })
         .await
         .map_err(|status| match (status.code(), no_such_user(&status)) {
@@ -527,11 +533,16 @@ impl Reach {
         let first = wire::AcceptRequest {
             connection: connection.0.clone(),
             sent: None,
+            halves: None,
         };
         let id = connection.0.clone();
         self.piped(Method::Accept, first, |bytes| wire::AcceptRequest {
             connection: String::new(),
-            sent: Some(wire::Chunk { bytes }),
+            sent: Some(wire::Chunk {
+                bytes,
+                ended: false,
+            }),
+            halves: None,
         })
         .await
         .map_err(|status| match status.code() {
@@ -1253,6 +1264,7 @@ mod forwarded_tests {
         Ok(Chunk {
             bytes: wire::Chunk {
                 bytes: bytes.to_vec(),
+                ended: false,
             }
             .encode_to_vec(),
         })

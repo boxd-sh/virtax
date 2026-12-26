@@ -52,6 +52,7 @@ impl Service for Api {
             let typed = match crate::given::typed(&typed)? {
                 typed::Typed::Bytes(bytes) => init::typed::Typed::Chunk(init::Chunk {
                     bytes: bytes.clone(),
+                    ended: false,
                 }),
                 typed::Typed::Resize(resize) => init::typed::Typed::Resize(init::Resize {
                     columns: resize.columns,
@@ -104,6 +105,7 @@ impl Service for Api {
             let typed = match crate::given::typed(&typed)? {
                 typed::Typed::Bytes(bytes) => init::typed::Typed::Chunk(init::Chunk {
                     bytes: bytes.clone(),
+                    ended: false,
                 }),
                 typed::Typed::Resize(resize) => init::typed::Typed::Resize(init::Resize {
                     columns: resize.columns,
@@ -156,14 +158,17 @@ impl Service for Api {
             to: Some(init::Place { at: Some(at) }),
             sent: None,
             r#as: None,
+            halves: start.halves,
         };
         let (rest, refusals) = crate::given::after_opening(incoming, |message: TunnelRequest| {
             Ok(match crate::given::more(message.request)? {
                 tunnel_request::Request::Chunk(chunk) => {
                     Some(prost::Message::encode_to_vec(&init::TunnelRequest {
-                        to: None,
-                        sent: Some(init::Chunk { bytes: chunk.bytes }),
-                        r#as: None,
+                        sent: Some(init::Chunk {
+                            bytes: chunk.bytes,
+                            ended: chunk.ended,
+                        }),
+                        ..Default::default()
                     }))
                 }
                 tunnel_request::Request::Start(_) => None,
@@ -226,7 +231,10 @@ impl Service for Api {
             Ok(match crate::given::more(message.request)? {
                 call_request::Request::Chunk(chunk) => {
                     Some(prost::Message::encode_to_vec(&init::CallRequest {
-                        said: Some(init::Chunk { bytes: chunk.bytes }),
+                        said: Some(init::Chunk {
+                            bytes: chunk.bytes,
+                            ended: false,
+                        }),
                         ..Default::default()
                     }))
                 }

@@ -844,8 +844,8 @@ export class Machines$ implements Machines {
 
   async tunnel(machine: OciMachine | MachineId, port: number, options: Cancel = {}): Promise<Duplex> {
     const call = this.wire.duplex("Inside", "Tunnel", options);
-    await call.send({ start: { machine: inward("machine", ref(machine)), port: { port } } });
-    return chunks(call, "chunk");
+    await call.send({ start: { machine: inward("machine", ref(machine)), port: { port }, halves: true } });
+    return halves(call);
   }
 
   async *logs(
@@ -888,6 +888,62 @@ function chunks(call: ReturnType<Wire["duplex"]>, field: "typed" | "chunk"): Dup
     end: () => call.end(),
     close: async () => call.cancel(),
   };
+}
+
+/**
+ * A tunnel with halves: each direction ends by itself. `end` says the end of what is written, and `output` ends where
+ * the machine's end ends what it sends, while what is still written goes on reaching it: the call is held open until
+ * both have ended. Leaving `output` before its end closes the tunnel, as it always has. Through a control or a machine
+ * of a build before halves, `output` ends where the call does.
+ */
+function halves(call: ReturnType<Wire["duplex"]>): Duplex {
+  const tunnel = chunks(call, "chunk");
+  let theirs: Promise<void> | undefined;
+  let ours = false;
+  return {
+    ...tunnel,
+    output: (async function* () {
+      const answers = call.answers[Symbol.asyncIterator]();
+      let ended = false;
+      try {
+        for (;;) {
+          const next = await answers.next();
+          if (next.done) {
+            theirs = Promise.resolve();
+            return;
+          }
+          if (next.value["ended"] === true) {
+            ended = true;
+            return;
+          }
+          yield new Uint8Array(next.value["bytes"] ?? []);
+        }
+      } finally {
+        if (ended) theirs = drained(answers);
+        else await answers.return?.(undefined);
+      }
+    })(),
+    end: async () => {
+      ours = true;
+      await call.send({ chunk: { ended: true } });
+      await call.end();
+    },
+    // Once both directions have ended, the tunnel is let finish rather than cut, so that the machine's end reads
+    // all that was sent to it.
+    close: async () => {
+      if (ours && theirs !== undefined) await theirs;
+      else call.cancel();
+    },
+  };
+}
+
+/** What is left of a call's answers read to their end, so that the call stays open until it is over. */
+async function drained(answers: AsyncIterator<unknown>): Promise<void> {
+  try {
+    while (!(await answers.next()).done);
+  } catch {
+    // the call broke after its last answer that mattered
+  }
 }
 
 /** A process once control has answered its call's headers: by then a kept command is kept under its name, so a join that follows finds it; a refusal before that is thrown here. */
