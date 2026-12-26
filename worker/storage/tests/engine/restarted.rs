@@ -1013,11 +1013,12 @@ fn a_disk_whose_link_was_left_empty_opens_with_every_flushed_write() {
 }
 
 /// A write flushed on worker-0 while the pool does not answer; the record
-/// then has the disk open nowhere (an unplug, or its machine removed), and
-/// worker-0 lets it go for `dropping`, its storage server started again in
-/// between with `restarted`. The pool answers again before the let-go.
-/// Every flushed write reads back on worker-1.
-fn a_disk_open_nowhere_let_go(restarted: bool, dropping: DropFor) {
+/// then answers the disk open on `answered` (none: an unplug or a removal
+/// as the cluster has it), and worker-0 lets it go for `dropping`, its
+/// storage server started again in between with `restarted`. The pool
+/// answers again before the let-go. Every flushed write reads back on
+/// worker-1.
+fn a_disk_let_go(answered: Option<&str>, restarted: bool, dropping: DropFor) {
     let place = Place::small();
     let volume = VolumeName::from("v");
     place
@@ -1039,7 +1040,7 @@ fn a_disk_open_nowhere_let_go(restarted: bool, dropping: DropFor) {
     } else {
         gated.let_go();
     }
-    place.record.put("v", SIZE, &[], Some("v-0"), None);
+    place.record.put("v", SIZE, &[], Some("v-0"), answered);
     let before = place.record.told().len();
     server
         .drop_volume_for(&volume, dropping)
@@ -1068,7 +1069,16 @@ fn a_disk_open_nowhere_let_go(restarted: bool, dropping: DropFor) {
 
 #[test]
 fn an_unplugged_disk_let_go_by_the_storage_server_that_wrote_it_reads_back_elsewhere() {
-    a_disk_open_nowhere_let_go(false, DropFor::Stop);
+    a_disk_let_go(None, false, DropFor::Stop);
+}
+
+/// An unplugged disk its worker still holds, answered open on that worker
+/// as the worker answers a disk it holds: a storage server started again
+/// before the write is in the pool opens it, puts the write in the pool,
+/// and only then lets it go.
+#[test]
+fn a_held_disk_is_put_in_the_pool_by_a_storage_server_started_again_before_it_is_let_go() {
+    a_disk_let_go(Some("worker-0"), true, DropFor::Stop);
 }
 
 /// The live layer written last by another worker, which took the disk
@@ -1454,4 +1464,64 @@ fn taken_over_then(opens: &[Option<&str>]) {
         );
         let _ = again.stop();
     }
+}
+
+/// A layer taken over from the pool, its log 32 MiB long, makes no file of
+/// its copy that its reads do not: the background thread that begins the
+/// writeback of what the live log writes begins it only for what this run
+/// wrote.
+#[test]
+fn a_layer_taken_over_makes_no_file_of_its_copy_its_reads_do_not() {
+    let place = Place::small();
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let first = place.worker("worker-0");
+    let disk = first.warm(&VolumeName::from("v")).expect("warm");
+    for at in 0..32u64 {
+        disk.write(at * MIB % SIZE, &pattern(at, MIB as usize))
+            .expect("a write");
+    }
+    drop(disk);
+    settle(&first);
+    let _ = first.stop();
+    drop(first);
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-1"));
+    let other = place.worker("worker-1");
+    let disk = other.warm(&VolumeName::from("v")).expect("taken over");
+    let dir = place.dir.path().join("worker-1").join("layers").join("v-0");
+    let segments = || -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .filter_map(|entry| entry.file_name().into_string().ok())
+                    .filter(|name| name.parse::<u32>().is_ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    };
+    let at_warm = segments();
+    let last = at_warm
+        .iter()
+        .filter_map(|name| name.parse::<u32>().ok())
+        .max()
+        .unwrap_or(0);
+    thread::sleep(Duration::from_millis(300));
+    // The log goes on past where it ended; nothing comes back below it.
+    let made: Vec<String> = segments()
+        .into_iter()
+        .filter(|name| !at_warm.contains(name))
+        .filter(|name| name.parse::<u32>().is_ok_and(|ordinal| ordinal < last))
+        .collect();
+    assert!(
+        made.is_empty(),
+        "no file of the copy below its log's end is made: {made:?}, at the warm {at_warm:?}"
+    );
+    drop(disk);
+    let _ = other.stop();
 }

@@ -23,6 +23,10 @@ pins: u32,
 /// meanwhile, and a second call taking them in between left a writable PTE
 /// unmarked, for a freeze to pass over.
 listing: u32,
+/// The write() calls laying into the region now: counted under the module's
+/// lock, so that a map, under that lock too, never makes the region part of a
+/// memory while one of them lays.
+writing: u32,
 at: u64,
 next: ?*Region,
 sibling: ?*Region,
@@ -73,6 +77,7 @@ pub fn create(under: []const *Layer, name: abi.Name, pages: u64) error{OutOfMemo
         .memory = null,
         .pins = 0,
         .listing = 0,
+        .writing = 0,
         .at = 0,
         .next = all,
         .sibling = null,
@@ -136,6 +141,18 @@ pub fn beginListing(region: *Region) void {
 
 pub fn endListing(region: *Region) void {
     @atomicStore(u32, &region.listing, 0, .release);
+}
+
+pub fn beginWriting(region: *Region) void {
+    _ = @atomicRmw(u32, &region.writing, .Add, 1, .acq_rel);
+}
+
+pub fn endWriting(region: *Region) void {
+    _ = @atomicRmw(u32, &region.writing, .Sub, 1, .acq_rel);
+}
+
+pub fn isWritten(region: *Region) bool {
+    return @atomicLoad(u32, &region.writing, .acquire) != 0;
 }
 
 pub fn isPinned(region: *Region) bool {

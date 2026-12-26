@@ -2450,6 +2450,7 @@ pub(crate) fn test_hooks() {
     hook("refuse_runs_buffer");
     hook("hold_written_taken");
     hook("hold_written_protected");
+    hook("hold_write");
 }
 
 pub(crate) fn fail_writebacks(count: u32) {

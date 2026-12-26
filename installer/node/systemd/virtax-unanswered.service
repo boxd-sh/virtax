@@ -6,13 +6,15 @@ After=local-fs.target systemd-modules-load.service
 Before=network-pre.target shutdown.target
 Wants=network-pre.target
 Conflicts=shutdown.target
-# Written by the worker each time it opens its network: a host whose worker never ran has nothing of a machine's.
-ConditionPathExists=/var/lib/virtax/worker/unanswered.nft
+# Written by the worker and by the ingress node each time they open their network: a host where neither ran has nothing to keep.
+ConditionPathExists=|/var/lib/virtax/worker/unanswered.nft
+ConditionPathExists=|/var/lib/virtax/ingress/unanswered.nft
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/usr/sbin/nft -f /var/lib/virtax/worker/unanswered.nft
+# Each table on its own: one the kernel refuses leaves the other in place.
+ExecStart=/bin/sh -c 'kept=0; for table in /var/lib/virtax/worker/unanswered.nft /var/lib/virtax/ingress/unanswered.nft; do [ ! -e "$table" ] || /usr/sbin/nft -f "$table" || kept=1; done; exit $kept'
 
 [Install]
 WantedBy=sysinit.target

@@ -52,6 +52,13 @@ pub fn moment(seconds: i64) -> prost_types::Timestamp {
 
 static BROKEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// How often the log whose two events share a position has been followed.
+static SHARED_FOLLOWED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The control node whose log has two events at one position, the events of one change, and whose first stream
+/// breaks between them.
+pub const SHARED_AT: &str = "127.42.0.37";
+
 pub struct Fake {
     pub at: String,
     pub home: PathBuf,
@@ -343,45 +350,42 @@ impl Cluster for Answers {
         request: Request<EventsRequest>,
     ) -> Result<Response<BoxStream<Event>>, Status> {
         let request = request.into_inner();
+        if self.at == SHARED_AT {
+            return Ok(shared_at(request));
+        }
         let after = request.after.unwrap_or(0);
         let breaks = self.at == "127.42.0.36" && BROKEN.fetch_add(1, Ordering::SeqCst) == 0;
         let follows = request.follow != Some(false);
-        let events = vec![
-            Ok(Event {
-                at: after + 1,
-                time: Some(moment(SECOND)),
-                what: Some(event::What::MachinePhase(MachinePhase {
-                    machine: "m-1".to_owned(),
-                    from: Phase::Stopped.into(),
-                    to: Phase::Running.into(),
-                })),
+        // As a log: the event at a position is the same whichever stream gives it.
+        let what = |at: u64| match (at % 10 + 3) % 4 {
+            0 => event::What::MachinePhase(MachinePhase {
+                machine: "m-1".to_owned(),
+                from: Phase::Stopped.into(),
+                to: Phase::Running.into(),
             }),
-            Ok(Event {
-                at: after + 2,
-                time: Some(moment(SECOND + 1)),
-                what: Some(event::What::DiskReady(DiskReady {
-                    disk: "d-1".to_owned(),
-                })),
+            1 => event::What::DiskReady(DiskReady {
+                disk: "d-1".to_owned(),
             }),
-            Ok(Event {
-                at: after + 3,
-                time: Some(moment(SECOND + 2)),
-                what: Some(event::What::MachineCalledOff(MachineCalledOff {
-                    machine: "m-1".to_owned(),
-                    doing: machine_called_off::Doing::Hibernation.into(),
-                    why: "the pool has no room for its memory".to_owned(),
-                })),
+            2 => event::What::MachineCalledOff(MachineCalledOff {
+                machine: "m-1".to_owned(),
+                doing: machine_called_off::Doing::Hibernation.into(),
+                why: "the pool has no room for its memory".to_owned(),
             }),
-            Ok(Event {
-                at: after + 4,
-                time: Some(moment(SECOND + 3)),
-                what: Some(event::What::PointFailed(PointFailed {
-                    point: "p-1".to_owned(),
-                    of: "m-1".to_owned(),
-                    why: "its machine stopped before all of the point was kept".to_owned(),
-                })),
+            _ => event::What::PointFailed(PointFailed {
+                point: "p-1".to_owned(),
+                of: "m-1".to_owned(),
+                why: "its machine stopped before all of the point was kept".to_owned(),
             }),
-        ];
+        };
+        let events: Vec<Result<Event, Status>> = (after + 1..=after + 4)
+            .map(|at| {
+                Ok(Event {
+                    at,
+                    time: Some(moment(SECOND + i64::try_from(at - after - 1).unwrap_or(0))),
+                    what: Some(what(at)),
+                })
+            })
+            .collect();
         let (send, receive) = tokio::sync::mpsc::channel(8);
         tokio::spawn(async move {
             for event in events {
@@ -403,6 +407,80 @@ impl Cluster for Answers {
             tokio_stream::wrappers::ReceiverStream::new(receive),
         )))
     }
+}
+
+/// The log of [`SHARED_AT`]: as a control node keeps it, each event after `after` by its position (all of it after
+/// 0), then nothing more. Its first stream breaks just after the first of the two events at 11.
+fn shared_at(request: EventsRequest) -> Response<BoxStream<Event>> {
+    let log = [
+        (
+            10,
+            event::What::MachinePhase(MachinePhase {
+                machine: "m-1".to_owned(),
+                from: Phase::Stopped.into(),
+                to: Phase::Running.into(),
+            }),
+        ),
+        (
+            11,
+            event::What::DiskReady(DiskReady {
+                disk: "d-1".to_owned(),
+            }),
+        ),
+        (
+            11,
+            event::What::PointFailed(PointFailed {
+                point: "p-1".to_owned(),
+                of: "m-1".to_owned(),
+                why: "its machine stopped before all of the point was kept".to_owned(),
+            }),
+        ),
+        (
+            12,
+            event::What::MachineCalledOff(MachineCalledOff {
+                machine: "m-1".to_owned(),
+                doing: machine_called_off::Doing::Hibernation.into(),
+                why: "the pool has no room for its memory".to_owned(),
+            }),
+        ),
+    ];
+    let first = SHARED_FOLLOWED.fetch_add(1, Ordering::SeqCst) == 0;
+    let after = request.after.unwrap_or(u64::MAX);
+    let mut events: Vec<Result<Event, Status>> = log
+        .into_iter()
+        .filter(|(at, _)| after == 0 || *at > after)
+        .map(|(at, what)| {
+            Ok(Event {
+                at,
+                time: Some(moment(SECOND + i64::try_from(at).unwrap_or(0))),
+                what: Some(what),
+            })
+        })
+        .collect();
+    let follows = request.follow != Some(false);
+    if first {
+        let cut = events
+            .iter()
+            .position(|event| matches!(event, Ok(Event { at: 11, .. })))
+            .map_or(events.len(), |at| at + 1);
+        events.truncate(cut);
+        events.push(Err(Status::unavailable("the connection broke")));
+    }
+    let (send, receive) = tokio::sync::mpsc::channel(8);
+    tokio::spawn(async move {
+        let broke = first;
+        for event in events {
+            if send.send(event).await.is_err() {
+                return;
+            }
+        }
+        if follows && !broke {
+            send.closed().await;
+        }
+    });
+    Response::new(Box::pin(tokio_stream::wrappers::ReceiverStream::new(
+        receive,
+    )))
 }
 
 pub fn disk(id: &str) -> model::Disk {

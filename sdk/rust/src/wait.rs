@@ -9,6 +9,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tonic::Streaming;
 use virtax_client::api::cluster::{self as cluster_api, event::What};
+use virtax_client::api::followed_again::FollowedAgain;
 
 use crate::client::Client;
 use crate::ids::{MachineId, NodeName};
@@ -305,7 +306,7 @@ impl std::error::Error for NotStarted {}
 struct Following {
     machine: Option<MachineId>,
     events: Box<Streaming<cluster_api::Event>>,
-    last: Option<u64>,
+    followed: FollowedAgain,
 }
 
 enum Next {
@@ -337,7 +338,7 @@ impl Following {
         Ok(Self {
             machine,
             events: Box::new(events),
-            last: None,
+            followed: FollowedAgain::default(),
         })
     }
 
@@ -347,7 +348,7 @@ impl Following {
 
     async fn reopen(&mut self, client: &Client) -> Result<(), Error> {
         let request = cluster_api::EventsRequest {
-            after: self.last,
+            after: self.followed.after(None),
             follow: Some(true),
             machine: self.machine.clone().map(String::from),
             node: None,
@@ -369,7 +370,9 @@ impl Following {
                     return Ok(Next::About);
                 }
             };
-            self.last = Some(event.at);
+            if !self.followed.fresh(&event) {
+                continue;
+            }
             let Some(machine) = &self.machine else {
                 continue;
             };
