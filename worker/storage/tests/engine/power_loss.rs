@@ -1557,3 +1557,94 @@ fn what_the_pool_lacks_at_a_freeze_is_safe_before_its_end_is_recorded() {
     drop(disk);
     let _ = again.stop();
 }
+
+/// A layer written a sector at a time, as a file system of 512-byte blocks
+/// writes, on a pool whose blocks are 4096 bytes: once its local copies are
+/// let go, the cleaner reads what is still read of its log from the pool
+/// wherever it lies, the segments it was in are given back, and the disk
+/// reads as written after the cleaning and after a power loss.
+#[test]
+fn a_layer_written_a_sector_at_a_time_is_cleaned_from_a_pool_of_larger_blocks() {
+    let place = Place::small_of_blocks(4096);
+    let root = watched(&place, "worker-0");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    let mut model = Model::new(SIZE);
+    const SECTOR: u64 = 512;
+    let sectors = MIB / SECTOR;
+    // A log that cannot be cleaned stays over its bound, and the guest's
+    // writes wait for good: past the limit the run ends, saying what waits.
+    let _watch = crate::watch(
+        "a log written a sector at a time, cleaned",
+        Duration::from_secs(120),
+        &place,
+        &[(&engine, "v-0")],
+    );
+    // Every sector of the first MiB, one write each; then seven of each eight
+    // written again: what the first writes left read lies a sector here and
+    // there in the log's first segments.
+    // Nothing is cleaned until the first writes are only in the pool: none
+    // of them is dead yet, so the log stays within its bound meanwhile.
+    engine.hold_cleaning(true);
+    for sector in 0..sectors {
+        model.write(
+            &disk,
+            sector * SECTOR,
+            &pattern(sector + 1, SECTOR as usize),
+        );
+    }
+    disk.flush().expect("a flush");
+    settle(&engine);
+    let first: Vec<u32> = stats(&engine, "v-0").live.keys().copied().collect();
+    // In the pool, and no longer on this worker's disk: the cleaner reads
+    // them from the pool.
+    assert!(
+        engine.make_room(u64::MAX) > 0,
+        "its local copies are let go"
+    );
+    engine.hold_cleaning(false);
+    for sector in (0..sectors).filter(|sector| sector % 8 != 0) {
+        model.write(
+            &disk,
+            sector * SECTOR,
+            &pattern(sector + 7_000, SECTOR as usize),
+        );
+    }
+    disk.flush().expect("a flush");
+    // Written on, a sector at a time, until the cleaner has emptied the
+    // first segments: it reads what they still hold from the pool.
+    let since = Instant::now();
+    let mut more = 0u64;
+    loop {
+        let now = stats(&engine, "v-0");
+        if first.iter().all(|ordinal| !now.live.contains_key(ordinal)) {
+            break;
+        }
+        assert!(
+            since.elapsed() < Duration::from_secs(60),
+            "the segments the first writes filled are cleaned: {first:?} {now:?}"
+        );
+        let at = 2 * MIB + (more % sectors) * SECTOR;
+        model.write(&disk, at, &pattern(more + 20_000, SECTOR as usize));
+        more += 1;
+        if more.is_multiple_of(64) {
+            disk.flush().expect("a flush");
+            settle(&engine);
+        }
+    }
+    model.check(&disk);
+    disk.flush().expect("a flush");
+    drop(disk);
+    // What the power loss may take is what is not pushed yet: in the pool
+    // first, the disk reads as written after it.
+    settle(&engine);
+    power_lost(&root, engine);
+    let again = place.worker("worker-0");
+    let disk = again.warm(&VolumeName::from("v")).expect("warm again");
+    model.check(&disk);
+    drop(disk);
+    let _ = again.stop();
+}

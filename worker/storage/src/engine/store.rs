@@ -1431,7 +1431,7 @@ impl LayerStore {
                 let place = self
                     .place(self.ordinal(at))
                     .ok_or(StoreError::NoSegment(at))?;
-                place.pool.read(place.at + at % self.segment, part)?;
+                read_whole_blocks(&place, at % self.segment, part)?;
             }
             done += step;
         }
@@ -1733,6 +1733,31 @@ impl LayerStore {
     pub fn segment_size(&self) -> u64 {
         self.segment
     }
+}
+
+/// Reads `into` from `within` of `place`'s segment as the pool takes reads:
+/// whole blocks of it, at most a piece at a time. A run of the log lies at
+/// any sector its writes made it, so the blocks around it are read and the
+/// run copied out of them.
+fn read_whole_blocks(place: &PoolPlace, within: u64, into: &mut [u8]) -> Result<(), PoolFailure> {
+    let block = u64::from(place.pool.block()).max(1);
+    let len = into.len() as u64;
+    let from = within / block * block;
+    let to = (within + len).next_multiple_of(block);
+    // Whole blocks in each read too, where a block is larger than a piece.
+    let step = (PIECE / block).max(1) * block;
+    let mut blocks = vec![0; usize::try_from(to - from).unwrap_or(usize::MAX)];
+    for (index, piece) in blocks
+        .chunks_mut(usize::try_from(step).unwrap_or(usize::MAX))
+        .enumerate()
+    {
+        place
+            .pool
+            .read(place.at + from + index as u64 * step, piece)?;
+    }
+    let skip = usize::try_from(within - from).unwrap_or(usize::MAX);
+    into.copy_from_slice(&blocks[skip..skip + into.len()]);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2315,13 +2340,23 @@ mod tests {
         writer: Keeping,
         bytes: &[u8],
     ) -> (Arc<LayerStore>, tempfile::TempDir) {
+        pooled_store_of_blocks(root, writer, bytes, 512)
+    }
+
+    /// As [`pooled_store`], its pool's blocks `block` bytes long.
+    fn pooled_store_of_blocks(
+        root: &Path,
+        writer: Keeping,
+        bytes: &[u8],
+        block: u32,
+    ) -> (Arc<LayerStore>, tempfile::TempDir) {
         use super::super::cluster::{NodeName, PoolName, Segment, Use};
         use super::super::place::Pools;
         use super::super::pool::{FilePool, PoolIo};
         const SEGMENT: u64 = 1 << 20;
         let pooled = tempfile::tempdir().expect("a temporary directory");
         let pool: Arc<dyn PoolIo> = Arc::new(
-            FilePool::create(&pooled.path().join("pool"), 4 * SEGMENT, 512).expect("a file pool"),
+            FilePool::create(&pooled.path().join("pool"), 4 * SEGMENT, block).expect("a file pool"),
         );
         pool.write(0, bytes)
             .expect("the pool takes the layer's bytes");
@@ -2350,6 +2385,38 @@ mod tests {
         .expect("the store is there");
         store.set_place(0, place);
         (store, pooled)
+    }
+
+    /// The cleaner reads a run of the log wherever it lies: one at a sector
+    /// that is not a whole block of the pool, one that crosses a chunk, and
+    /// one longer than a piece, each read from the pool whole blocks at a
+    /// time and copied out, never kept here.
+    #[test]
+    fn a_run_at_any_sector_is_read_through_from_a_pool_of_larger_blocks() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let bytes: Vec<u8> = (0..1u32 << 20).map(|at| (at % 251) as u8 + 1).collect();
+        let (kept, _queue) = Keeping::new(u64::MAX);
+        let (store, _pool) = pooled_store_of_blocks(root.path(), kept.clone(), &bytes, 4096);
+        let chunk = usize::try_from(store.chunk).expect("a chunk");
+        for (at, len) in [
+            (512, 1024),
+            (chunk - 512, 1024),
+            (4096 + 1536, 16384),
+            (512, (1 << 20) - 1024),
+        ] {
+            let mut read = vec![0; len];
+            store
+                .read_through(at as u64, &mut read)
+                .unwrap_or_else(|error| panic!("{len} bytes at {at} are read: {error}"));
+            assert!(
+                read == bytes[at..at + len],
+                "{len} bytes at {at} read as the pool has them"
+            );
+        }
+        assert!(
+            kept.next(Duration::from_millis(100)).is_none(),
+            "nothing read through is kept"
+        );
     }
 
     #[test]
