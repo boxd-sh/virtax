@@ -636,6 +636,7 @@ async fn inside_and_file_requests_name_what_they_leave_out() {
         i.tunnel(tunnel(Some(inside::TunnelStart {
             machine: s(""),
             to: to_port(80, None),
+            halves: None,
         })))
     );
     case!(
@@ -643,6 +644,7 @@ async fn inside_and_file_requests_name_what_they_leave_out() {
         i.tunnel(tunnel(Some(inside::TunnelStart {
             machine: s("mch_x"),
             to: None,
+            halves: None,
         })))
     );
     case!(
@@ -650,6 +652,7 @@ async fn inside_and_file_requests_name_what_they_leave_out() {
         i.tunnel(tunnel(Some(inside::TunnelStart {
             machine: s("mch_x"),
             to: to_port(0, None),
+            halves: None,
         })))
     );
     case!(
@@ -657,6 +660,7 @@ async fn inside_and_file_requests_name_what_they_leave_out() {
         i.tunnel(tunnel(Some(inside::TunnelStart {
             machine: s("mch_x"),
             to: to_port(80, Some("")),
+            halves: None,
         })))
     );
     case!(
@@ -664,6 +668,7 @@ async fn inside_and_file_requests_name_what_they_leave_out() {
         i.tunnel(tunnel(Some(inside::TunnelStart {
             machine: s("mch_x"),
             to: Some(inside::tunnel_start::To::Socket(s(""))),
+            halves: None,
         })))
     );
 

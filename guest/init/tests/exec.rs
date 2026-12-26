@@ -101,6 +101,7 @@ async fn what_is_typed_is_the_commands_input_until_the_end() {
         vec![
             typed(typed::Typed::Chunk(Chunk {
                 bytes: b"typed in\n".to_vec(),
+                ended: false,
             })),
             typed(typed::Typed::End(true)),
         ],

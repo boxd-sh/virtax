@@ -35,8 +35,10 @@ fn sent(bytes: &[u8]) -> TunnelRequest {
         to: None,
         sent: Some(Chunk {
             bytes: bytes.to_vec(),
+            ended: false,
         }),
         r#as: None,
+        halves: None,
     }
 }
 
@@ -46,6 +48,7 @@ async fn tunnel(channel: Channel, to: Place, then: &[&[u8]]) -> Result<Vec<u8>, 
         to: Some(to),
         sent: None,
         r#as: None,
+        halves: None,
     })
     .await
     .expect("the tunnel takes its request");
@@ -129,6 +132,7 @@ async fn what_the_caller_sends_after_the_service_closed_its_sending_side_reaches
         to: Some(to_port(port)),
         sent: None,
         r#as: None,
+        halves: None,
     })
     .await
     .expect("the tunnel takes its request");
@@ -233,6 +237,7 @@ async fn accept(
     send.send(AcceptRequest {
         connection,
         sent: None,
+        halves: None,
     })
     .await
     .expect("the accept takes its request");
@@ -241,7 +246,9 @@ async fn accept(
             connection: String::new(),
             sent: Some(Chunk {
                 bytes: bytes.to_vec(),
+                ended: false,
             }),
+            halves: None,
         })
         .await
         .expect("the accept takes bytes");
@@ -697,6 +704,7 @@ async fn tunnel_as(
         to: Some(to),
         sent: None,
         r#as: Some(user.to_owned()),
+        halves: None,
     })
     .await
     .expect("the tunnel takes its request");
@@ -1131,6 +1139,7 @@ async fn what_the_caller_sends_after_an_accepted_peer_closed_its_sending_side_re
     send.send(AcceptRequest {
         connection: arrived.connection,
         sent: None,
+        halves: None,
     })
     .await
     .expect("the accept takes its request");
@@ -1152,7 +1161,9 @@ async fn what_the_caller_sends_after_an_accepted_peer_closed_its_sending_side_re
                 connection: String::new(),
                 sent: Some(Chunk {
                     bytes: piece.to_vec(),
+                    ended: false,
                 }),
+                halves: None,
             })
             .await
             .is_err()
@@ -1190,8 +1201,10 @@ async fn a_tunnel_whose_caller_is_cut_resets_the_service_s_connection() {
         to: Some(to_port(port)),
         sent: Some(Chunk {
             bytes: b"some".to_vec(),
+            ended: false,
         }),
         r#as: None,
+        halves: None,
     };
     let _answers = InitClient::new(channel)
         .tunnel(tokio_stream::iter([start_tunnel]).chain(tokio_stream::pending()))
@@ -1232,6 +1245,7 @@ async fn a_tunnel_to_a_service_that_closed_whole_ends_once_the_caller_sends_agai
         to: Some(to_port(port)),
         sent: None,
         r#as: None,
+        halves: None,
     })
     .await
     .expect("the tunnel takes its request");

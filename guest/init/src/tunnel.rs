@@ -470,18 +470,41 @@ pub enum Connection {
     Unix(UnixStream),
 }
 
+/// Whether a tunnel's caller ends each direction by itself (it said halves),
+/// or takes the end of what the far end sends for the tunnel's end, as
+/// before halves were said.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Halves {
+    Each,
+    Whole,
+}
+
+impl Halves {
+    pub fn asked(halves: Option<bool>) -> Self {
+        match halves {
+            Some(true) => Self::Each,
+            Some(false) | None => Self::Whole,
+        }
+    }
+}
+
 pub fn carry<R: Send + 'static>(
     connection: Connection,
+    halves: Halves,
     first: Option<Chunk>,
     requests: Streaming<R>,
     sent: fn(R) -> Option<Chunk>,
 ) -> BoxStream<Chunk> {
-    match connection {
-        Connection::Tcp(stream) => {
+    match (connection, halves) {
+        (Connection::Tcp(stream), Halves::Whole) => whole(stream, first, requests, sent),
+        (Connection::Unix(stream), Halves::Whole) => whole(stream, first, requests, sent),
+        (Connection::Tcp(stream), Halves::Each) => {
             let reset = Reset::of_tcp(&stream);
-            both_ways(stream, reset, first, requests, sent)
+            in_halves(stream, reset, first, requests, sent)
         }
-        Connection::Unix(stream) => both_ways(stream, Reset::Unix, first, requests, sent),
+        (Connection::Unix(stream), Halves::Each) => {
+            in_halves(stream, Reset::Unix, first, requests, sent)
+        }
     }
 }
 
@@ -527,13 +550,15 @@ enum Sent {
     Cut(Status),
 }
 
-/// Carries a connection both ways, each direction until it is closed itself,
-/// as on a TCP connection: the end of what the service sends ends that
-/// direction alone, and what the caller still sends reaches the service until
-/// the caller ends it or the service stops reading; the answers end, whole,
-/// once both directions have. A caller's side cut short resets the connection
-/// and fails the answers.
-fn both_ways<C, R>(
+/// Carries a connection both ways for a caller that said halves, each
+/// direction until it is closed itself, as on a TCP connection: the end of
+/// what the service sends ends that direction alone and is said to the caller
+/// (a chunk that says ended), and what the caller still sends reaches the
+/// service until the caller ends it (its own ended, or the end of what it
+/// sends) or the service stops reading; the answers end, whole, once both
+/// directions have. A caller's side cut short resets the connection and fails
+/// the answers.
+fn in_halves<C, R>(
     connection: C,
     reset: Reset,
     first: Option<Chunk>,
@@ -553,13 +578,18 @@ where
         }
         loop {
             match requests.message().await {
-                Ok(Some(request)) => {
-                    if let Some(chunk) = sent(request)
-                        && writing.write_all(&chunk.bytes).await.is_err()
-                    {
-                        return Sent::Stopped;
+                Ok(Some(request)) => match sent(request) {
+                    Some(chunk) if chunk.ended => {
+                        let _ = writing.shutdown().await;
+                        return Sent::Ended;
                     }
-                }
+                    Some(chunk) => {
+                        if writing.write_all(&chunk.bytes).await.is_err() {
+                            return Sent::Stopped;
+                        }
+                    }
+                    None => {}
+                },
                 Ok(None) => {
                     let _ = writing.shutdown().await;
                     return Sent::Ended;
@@ -578,9 +608,18 @@ where
                 read = reading.read(&mut buffer), if !theirs_ended => match read {
                     Ok(0) => {
                         // The service ended what it sends: that direction
-                        // alone. The answers stay open, saying nothing,
+                        // alone, said to the caller. The answers stay open
                         // until what the caller sends ends too.
                         theirs_ended = true;
+                        let ended = Chunk {
+                            bytes: Vec::new(),
+                            ended: true,
+                        };
+                        if send.send(Ok(ended)).await.is_err() {
+                            writer.abort();
+                            reset.now();
+                            return;
+                        }
                         if ours.is_some() {
                             return;
                         }
@@ -588,6 +627,7 @@ where
                     Ok(read) => {
                         let chunk = Chunk {
                             bytes: buffer[..read].to_vec(),
+                            ended: false,
                         };
                         if send.send(Ok(chunk)).await.is_err() {
                             writer.abort();
@@ -629,6 +669,77 @@ where
     Box::pin(ReceiverStream::new(receive))
 }
 
+/// Carries a connection both ways for a caller that did not say halves, as
+/// tunnels always did: the end of what the service sends ends the tunnel, and
+/// what the caller sends after it is not carried.
+fn whole<C, R>(
+    connection: C,
+    first: Option<Chunk>,
+    mut requests: Streaming<R>,
+    sent: fn(R) -> Option<Chunk>,
+) -> BoxStream<Chunk>
+where
+    C: AsyncRead + AsyncWrite + Send + 'static,
+    R: Send + 'static,
+{
+    let (mut reading, mut writing) = tokio::io::split(connection);
+    let writer = tokio::spawn(async move {
+        if let Some(chunk) = first
+            && writing.write_all(&chunk.bytes).await.is_err()
+        {
+            return;
+        }
+        loop {
+            match requests.message().await {
+                Ok(Some(request)) => {
+                    if let Some(chunk) = sent(request)
+                        && writing.write_all(&chunk.bytes).await.is_err()
+                    {
+                        return;
+                    }
+                }
+                Ok(None) => {
+                    let _ = writing.shutdown().await;
+                    std::future::pending::<()>().await;
+                }
+                Err(_) => return,
+            }
+        }
+    });
+    let (send, receive) = mpsc::channel(16);
+    tokio::spawn(async move {
+        let mut buffer = vec![0; CHUNK];
+        loop {
+            let read = tokio::select! {
+                read = reading.read(&mut buffer) => read,
+                () = send.closed() => break,
+            };
+            match read {
+                Ok(0) => break,
+                Ok(read) => {
+                    let chunk = Chunk {
+                        bytes: buffer[..read].to_vec(),
+                        ended: false,
+                    };
+                    if send.send(Ok(chunk)).await.is_err() {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    let _ = send
+                        .send(Err(Status::unavailable(format!(
+                            "the connection broke: {error}"
+                        ))))
+                        .await;
+                    break;
+                }
+            }
+        }
+        writer.abort();
+    });
+    Box::pin(ReceiverStream::new(receive))
+}
+
 pub async fn tunnel(
     machine: &Machine,
     mut requests: Streaming<TunnelRequest>,
@@ -646,9 +757,13 @@ pub async fn tunnel(
             connect_as(machine.pid(), user.identity, spot).await?
         }
     };
-    Ok(carry(connection, first.sent, requests, |request| {
-        request.sent
-    }))
+    Ok(carry(
+        connection,
+        Halves::asked(first.halves),
+        first.sent,
+        requests,
+        |request| request.sent,
+    ))
 }
 
 pub struct Waiting {
@@ -950,9 +1065,13 @@ pub async fn accept(
             },
         )
     })?;
-    Ok(carry(connection, first.sent, requests, |request| {
-        request.sent
-    }))
+    Ok(carry(
+        connection,
+        Halves::asked(first.halves),
+        first.sent,
+        requests,
+        |request| request.sent,
+    ))
 }
 
 #[cfg(test)]
