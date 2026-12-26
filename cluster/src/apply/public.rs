@@ -986,9 +986,13 @@ pub(super) fn refresh_name_servers(
             continue;
         }
         let id = zone.id.clone();
+        let eleventh = crate::rules::eleventh(state);
         change_zone(state, &id, |zone| {
             zone.records.retain(|record| !listener_record(record, name));
             zone.records.extend(records);
+            if eleventh {
+                aliases_give_way(&mut zone.records);
+            }
         });
     }
     let ids: Vec<String> = match made {
@@ -1072,9 +1076,13 @@ fn own_names_at(state: &mut State, before: &[proto::OwnName], addresses: &[IpAdd
         });
         records.extend(ours);
     }
+    let eleventh = crate::rules::eleventh(state);
     let changed: Vec<(String, Vec<proto::DnsRecord>)> = worked
         .into_iter()
         .map(|(id, (mut records, held))| {
+            if eleventh {
+                aliases_give_way(&mut records);
+            }
             in_key_order(&mut records);
             (id, (records, held))
         })
@@ -1254,15 +1262,7 @@ pub(super) fn aliases_beside_the_clusters_go(state: &mut State) {
                 .any(|record| hidden_by_alias(zone, record))
         });
         if hidden {
-            change_zone(state, &id, |zone| {
-                let kept: Vec<proto::DnsRecord> = zone
-                    .records
-                    .iter()
-                    .filter(|record| !hidden_by_alias(zone, record))
-                    .cloned()
-                    .collect();
-                zone.records = kept;
-            });
+            change_zone(state, &id, |zone| aliases_give_way(&mut zone.records));
         }
     }
 }
@@ -1276,6 +1276,23 @@ fn hidden_by_alias(zone: &proto::Zone, record: &proto::DnsRecord) -> bool {
             .records
             .iter()
             .any(|other| other.name == record.name && other.by() == By::Cluster)
+}
+
+/// From the eleventh rules, where the cluster makes a record on a name that
+/// has a caller's alias, the alias goes: an alias is the only record of its
+/// name, and the cluster's record takes it, as it takes a caller's record of
+/// its own kind.
+fn aliases_give_way(records: &mut Vec<proto::DnsRecord>) {
+    let ours: BTreeSet<String> = records
+        .iter()
+        .filter(|record| record.by() == By::Cluster)
+        .map(|record| record.name.clone())
+        .collect();
+    records.retain(|record| {
+        record.by() != By::Caller
+            || record.kind() != proto::RecordKind::Cname
+            || !ours.contains(&record.name)
+    });
 }
 
 pub(super) fn set_record(state: &mut State, change: proto::SetRecord) -> Applied {
@@ -1836,6 +1853,9 @@ pub(super) fn refresh_hosts(state: &mut State) {
                 .iter()
                 .flat_map(|hostname| address_records(hostname, &addresses)),
         );
+        if crate::rules::eleventh(state) {
+            aliases_give_way(&mut records);
+        }
         in_key_order(&mut records);
         if records != held.records {
             change_zone(state, &zone, |zone| zone.records = records);
@@ -1887,11 +1907,15 @@ pub(super) fn create_host(state: &mut State, change: proto::CreateHost) -> Appli
     let dns = match zone_of(state, &hostname).map(|zone| zone.id.clone()) {
         Some(zone) => {
             let records = address_records(&hostname, &addresses);
+            let eleventh = crate::rules::eleventh(state);
             change_zone(state, &zone, |held| {
                 held.records.retain(|record| {
                     record.name != hostname || !records.iter().any(|ours| ours.kind == record.kind)
                 });
                 held.records.extend(records);
+                if eleventh {
+                    aliases_give_way(&mut held.records);
+                }
             })
             .ok_or_else(|| no_such_zone(&zone))?;
             Dns::Cluster(proto::host::ByCluster { zone })
@@ -2191,6 +2215,7 @@ pub(super) fn prove(state: &mut State, prove: proto::Prove) -> Applied {
             return Err(malformed("an HTTP challenge's token and answer"));
         }
     }
+    let eleventh = crate::rules::eleventh(state);
     for (zone, name, value) in records {
         change_zone(state, &zone, |zone| {
             match zone.records.iter_mut().find(|record| {
@@ -2207,6 +2232,9 @@ pub(super) fn prove(state: &mut State, prove: proto::Prove) -> Applied {
                     ttl: PROOF_TTL,
                     by: By::Cluster as i32,
                 }),
+            }
+            if eleventh {
+                aliases_give_way(&mut zone.records);
             }
         });
     }
@@ -2697,6 +2725,31 @@ mod tests {
                 proof: proof as i32,
             }),
         }))
+    }
+
+    /// From the eleventh rules a record the cluster makes on a name that has
+    /// a caller's alias takes the name: the alias goes, as a caller's record
+    /// of the cluster's own kind does. Below them the alias stays, as the
+    /// tenth rules left it.
+    #[test]
+    fn from_the_eleventh_rules_the_clusters_record_takes_its_name_from_an_alias() {
+        for (rules, alias_stays) in [(10, true), (11, false)] {
+            let mut state = cluster();
+            state.set_rules(rules);
+            done::<proto::Zone>(run(&mut state, zone("z-1", "example.com")));
+            done::<proto::Zone>(run(
+                &mut state,
+                record("app.example.com", proto::RecordKind::Cname),
+            ));
+            done::<proto::Host>(run(
+                &mut state,
+                host("h-1", "app.example.com", issued("c-1", proto::Proof::Dns01)),
+            ));
+            let alias = first_zone(&state).records.iter().any(|record| {
+                record.name == "app.example.com" && record.kind() == proto::RecordKind::Cname
+            });
+            assert_eq!(alias, alias_stays, "at rules {rules}");
+        }
     }
 
     #[test]
