@@ -127,7 +127,18 @@ impl Forwarding {
                     Err(unreachable) => return unanswered(Gone::from(&unreachable)),
                 }
             }
-            Upstream::Console(_) => (CONSOLES.to_owned(), None, Sent::Console),
+            // The console is asked for by its own name only, checked as a
+            // machine's host is: a request for another name, or for two, or
+            // one not a name, is refused before it reaches the console.
+            Upstream::Console(_) => match asked(request.headers(), request.uri()) {
+                Asked::Differ => return unanswered(Gone::TwoNames),
+                Asked::Malformed => return malformed_request(),
+                Asked::NotAName => return unanswered(Gone::AnotherName),
+                Asked::Name(Some(asking)) if asking.name != self.name => {
+                    return unanswered(Gone::AnotherName);
+                }
+                Asked::Name(asking) => (CONSOLES.to_owned(), None, Sent::Console(asking)),
+            },
         };
         let upgrading = upgrading(&request);
         let downstream = match upgrading {
@@ -144,20 +155,13 @@ impl Forwarding {
                 let own = HeaderValue::from_str(self.name.as_str()).ok();
                 (own.clone(), own)
             }
-            Sent::Console => {
-                let host = parts
-                    .headers
-                    .get(header::HOST)
-                    .cloned()
-                    .or_else(|| {
-                        parts
-                            .uri
-                            .authority()
-                            .and_then(|authority| HeaderValue::from_str(authority.as_str()).ok())
-                    })
-                    .or_else(|| HeaderValue::from_str(self.name.as_str()).ok());
-                (host.clone(), host)
-            }
+            Sent::Console(asking) => (
+                asking
+                    .as_ref()
+                    .and_then(|asking| HeaderValue::from_str(&asking.sent()).ok())
+                    .or_else(|| HeaderValue::from_str(self.name.as_str()).ok()),
+                HeaderValue::from_str(self.name.as_str()).ok(),
+            ),
         };
         strip(&mut parts.headers, upgrading);
         if let Some(host) = host {
@@ -213,12 +217,12 @@ impl Forwarding {
     }
 }
 
-/// What a request's Host is made of: for a machine, the name it asked for
-/// as it was checked, or the connection's own; for the console, what the
-/// caller sent, as before.
+/// What a request's Host is made of: the name it asked for as it was
+/// checked, or the connection's own; the console is told the connection's
+/// own name as the one forwarded.
 enum Sent {
     Machine(Option<Asking>),
-    Console,
+    Console(Option<Asking>),
 }
 
 /// The name a request asks for: its Host, or its authority when it has no
