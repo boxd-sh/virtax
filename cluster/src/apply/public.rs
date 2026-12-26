@@ -1268,24 +1268,32 @@ pub(super) fn aliases_beside_the_clusters_go(state: &mut State) {
 }
 
 /// Whether `record` is a caller's alias on a name that has a record the
-/// cluster made.
+/// cluster made that stays there.
 fn hidden_by_alias(zone: &proto::Zone, record: &proto::DnsRecord) -> bool {
     record.by() == By::Caller
         && record.kind() == proto::RecordKind::Cname
         && zone
             .records
             .iter()
-            .any(|other| other.name == record.name && other.by() == By::Cluster)
+            .any(|other| other.name == record.name && stays(other))
 }
 
-/// From the eleventh rules, where the cluster makes a record on a name that
-/// has a caller's alias, the alias goes: an alias is the only record of its
-/// name, and the cluster's record takes it, as it takes a caller's record of
-/// its own kind.
+/// Whether `record` is one the cluster made that stays on its name: a
+/// host's, a listener's or one of the cluster's own names. A certificate's
+/// proof is there for a moment, and takes no name from a caller's alias.
+fn stays(record: &proto::DnsRecord) -> bool {
+    record.by() == By::Cluster
+        && !(record.kind() == proto::RecordKind::Txt && record.name.starts_with("_acme-challenge."))
+}
+
+/// From the eleventh rules, where the cluster makes a record that stays on
+/// a name that has a caller's alias, the alias goes: an alias is the only
+/// record of its name, and the cluster's record takes it, as it takes a
+/// caller's record of its own kind. A proof's record takes nothing ([`stays`]).
 fn aliases_give_way(records: &mut Vec<proto::DnsRecord>) {
     let ours: BTreeSet<String> = records
         .iter()
-        .filter(|record| record.by() == By::Cluster)
+        .filter(|record| stays(record))
         .map(|record| record.name.clone())
         .collect();
     records.retain(|record| {
@@ -2215,7 +2223,6 @@ pub(super) fn prove(state: &mut State, prove: proto::Prove) -> Applied {
             return Err(malformed("an HTTP challenge's token and answer"));
         }
     }
-    let eleventh = crate::rules::eleventh(state);
     for (zone, name, value) in records {
         change_zone(state, &zone, |zone| {
             match zone.records.iter_mut().find(|record| {
@@ -2232,9 +2239,6 @@ pub(super) fn prove(state: &mut State, prove: proto::Prove) -> Applied {
                     ttl: PROOF_TTL,
                     by: By::Cluster as i32,
                 }),
-            }
-            if eleventh {
-                aliases_give_way(&mut zone.records);
             }
         });
     }
@@ -2750,6 +2754,85 @@ mod tests {
             });
             assert_eq!(alias, alias_stays, "at rules {rules}");
         }
+    }
+
+    /// A certificate's proof takes no name from a caller's alias, at the
+    /// eleventh rules as at the tenth: one who hands the proving of the name
+    /// to another issuer keeps the alias, beside the proof's record, through
+    /// the hosts' records worked out again and through the raise.
+    #[test]
+    fn a_proof_takes_no_name_from_a_callers_alias() {
+        let alias_on = |state: &State| {
+            first_zone(state).records.iter().any(|record| {
+                record.name == "_acme-challenge.app.example.com"
+                    && record.kind() == proto::RecordKind::Cname
+                    && record.by() == By::Caller
+            })
+        };
+        let proved = |rules: u32| {
+            let mut state = cluster();
+            state.set_rules(rules);
+            done::<proto::Zone>(run(&mut state, zone("z-1", "example.com")));
+            done::<proto::Zone>(run(
+                &mut state,
+                record("_acme-challenge.app.example.com", proto::RecordKind::Cname),
+            ));
+            done::<proto::Certificate>(run(
+                &mut state,
+                Change::IssueCertificate(proto::IssueCertificate {
+                    id: String::from("c-1"),
+                    hostnames: vec![String::from("app.example.com")],
+                    issuer: Some(proto::IssuerChosen {
+                        name: String::from("le"),
+                        proof: proto::Proof::Dns01 as i32,
+                    }),
+                    ..Default::default()
+                }),
+            ));
+            done::<proto::Certificate>(run(
+                &mut state,
+                Change::Prove(proto::Prove {
+                    certificate: String::from("c-1"),
+                    dns: vec![proto::DnsProof {
+                        name: String::from("_acme-challenge.app.example.com"),
+                        value: String::from("v"),
+                    }],
+                    http: Vec::new(),
+                }),
+            ));
+            assert!(
+                first_zone(&state).records.iter().any(|record| {
+                    record.name == "_acme-challenge.app.example.com"
+                        && record.kind() == proto::RecordKind::Txt
+                        && record.by() == By::Cluster
+                }),
+                "the proof's record is put beside the alias"
+            );
+            state
+        };
+        for rules in [10, 11] {
+            let mut state = proved(rules);
+            assert!(
+                alias_on(&state),
+                "at rules {rules}: the proof leaves the alias"
+            );
+            done::<proto::Host>(run(
+                &mut state,
+                host(
+                    "h-1",
+                    "web.example.com",
+                    issued("c-2", proto::Proof::Http01),
+                ),
+            ));
+            assert!(
+                alias_on(&state),
+                "at rules {rules}: and so do the hosts' records worked out again"
+            );
+        }
+        let mut state = proved(10);
+        state.set_rules(11);
+        super::super::eleventh::at_the_raise(&mut state);
+        assert!(alias_on(&state), "the raise leaves an alias beside a proof");
     }
 
     #[test]
