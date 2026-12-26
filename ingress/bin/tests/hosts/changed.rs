@@ -870,3 +870,110 @@ async fn an_upgraded_stream_holds_to_the_name_it_was_asked_for() {
     .await;
     ingress.stop().await;
 }
+
+/// A machine whose every answer is a body that never ends: a byte every
+/// tenth of a second.
+async fn trickling_http(at: Ipv4Addr) -> u16 {
+    let listener = TcpListener::bind((at, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let service = hyper::service::service_fn(|_: Request<Incoming>| async {
+                    let ticks = tokio_stream::wrappers::IntervalStream::new(tokio::time::interval(
+                        Duration::from_millis(100),
+                    ));
+                    let body = http_body_util::StreamBody::new(tokio_stream::StreamExt::map(
+                        ticks,
+                        |_| {
+                            Ok::<_, std::convert::Infallible>(hyper::body::Frame::data(
+                                Bytes::from_static(b"."),
+                            ))
+                        },
+                    ));
+                    Ok::<_, hyper::Error>(Response::new(body))
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    port
+}
+
+/// A response for a name its connection's wildcard host covers holds to
+/// that name, as a stream upgraded for it does: once another host has the
+/// name and does not let the caller in, the response's body ends, and the
+/// connection goes on for its own name.
+#[tokio::test]
+async fn a_response_holds_to_the_name_it_was_asked_for() {
+    let at = address(89);
+    let made = certificate(&["*.example.test"]);
+    let trickling = trickling_http(at).await;
+    let wildcard = host("w", "*.example.test", Mode::Http, "running", trickling, "");
+    let ingress = Ingress::start(at, &[wildcard.clone(), certificate_entry(&made)].concat()).await;
+    let stream = tls(at, "a.example.test", &[b"h2"]).await.unwrap();
+    let (mut send, connection) = hyper::client::conn::http2::handshake(
+        hyper_util::rt::TokioExecutor::new(),
+        TokioIo::new(stream),
+    )
+    .await
+    .unwrap();
+    tokio::spawn(connection);
+    let ask = |uri: &'static str| Request::get(uri).body(Empty::<Bytes>::new()).unwrap();
+    let response = send
+        .send_request(ask("https://b.example.test/"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    let first = body.frame().await.unwrap().unwrap();
+    assert_eq!(first.into_data().unwrap(), Bytes::from_static(b"."));
+
+    ingress.change(
+        &[
+            wildcard,
+            host(
+                "b",
+                "b.example.test",
+                Mode::Http,
+                "running",
+                trickling,
+                "from = [\"192.0.2.0/24\"]",
+            ),
+            certificate_entry(&made),
+        ]
+        .concat(),
+    );
+    learned("the host made for the name", || {
+        fresh_refused(at, "b.example.test")
+    })
+    .await;
+    let ended = tokio::time::timeout(ENDING, async {
+        loop {
+            match body.frame().await {
+                Some(Ok(_)) => {}
+                Some(Err(_)) | None => return,
+            }
+        }
+    })
+    .await;
+    assert!(
+        ended.is_ok(),
+        "a response for a name another host now has went on"
+    );
+
+    let response = send
+        .send_request(ask("https://a.example.test/"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    assert!(
+        body.frame().await.unwrap().is_ok(),
+        "the connection goes on for its own name"
+    );
+    ingress.stop().await;
+}

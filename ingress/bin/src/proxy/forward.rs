@@ -10,7 +10,7 @@ use bytes::Bytes;
 use http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use http::uri::Authority;
 use http::{Request, Response, StatusCode, Uri, Version};
-use http_body_util::combinators::BoxBody;
+use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper_util::client::legacy::Client;
@@ -25,7 +25,10 @@ use super::standing::{Current, Holds, OwnStanding, Standing};
 use super::wake::Wakes;
 use crate::state::{DnsName, Learned, Served};
 
-type Body = BoxBody<Bytes, hyper::Error>;
+type Body = UnsyncBoxBody<Bytes, Failed>;
+
+/// Why a response's body ended before its machine had sent all of it.
+type Failed = Box<dyn std::error::Error + Send + Sync>;
 
 /// How much a caller may send on one stream, and on the whole connection,
 /// before the node says it has taken it: large from the first byte, so that a
@@ -132,12 +135,13 @@ impl Forwarding {
                         false => return unanswered(Gone::AnotherName),
                     },
                 };
-                // A stream upgraded for another name than the connection's,
-                // one its host's wildcard covers, holds to that name: it ends
-                // once that name is no longer this host's, or no longer lets
-                // the caller in, as the connection does for its own.
-                let holding = match (&upgrading, &asking) {
-                    (Upgrading::Yes, Some(asking)) if asking.name != self.name => Standing::new(
+                // A request for another name than the connection's, one its
+                // host's wildcard covers, holds to that name, its stream once
+                // upgraded and its response's body alike: they end once that
+                // name is no longer this host's, or no longer lets the caller
+                // in, as the connection does for its own.
+                let holding = match &asking {
+                    Some(asking) if asking.name != self.name => Standing::new(
                         self.learned.clone(),
                         asking.name.clone(),
                         self.caller,
@@ -226,14 +230,22 @@ impl Forwarding {
                 });
             }
         };
-        match (downstream, response.status()) {
-            (Some(downstream), StatusCode::SWITCHING_PROTOCOLS) => {
+        let for_another = match &sent {
+            Sent::Machine(Some(asking)) => asking.name != self.name,
+            Sent::Machine(None) | Sent::Console(_) => false,
+        };
+        match (downstream, response.status(), held) {
+            (Some(downstream), StatusCode::SWITCHING_PROTOCOLS, held) => {
                 let upstream = hyper::upgrade::on(&mut response);
                 tokio::spawn(join(downstream, upstream, held));
             }
+            (_, _, Some(watch)) if for_another => {
+                strip(response.headers_mut(), Upgrading::No);
+                return response.map(|body| HeldBody::new(body, watch).boxed_unsync());
+            }
             _ => strip(response.headers_mut(), Upgrading::No),
         }
-        response.map(BodyExt::boxed)
+        response.map(|body| body.map_err(Failed::from).boxed_unsync())
     }
 }
 
@@ -416,6 +428,53 @@ fn upstream(at: &str, uri: &Uri) -> Uri {
         .unwrap_or_else(|_| Uri::from_static("/"))
 }
 
+/// A response's body for a request for another name than its connection's:
+/// it ends, broken, once that name holds no longer, though the connection's
+/// own name still does.
+struct HeldBody {
+    body: Incoming,
+    lost: Option<Pin<Box<dyn Future<Output = super::standing::Lost> + Send>>>,
+}
+
+impl HeldBody {
+    fn new(body: Incoming, watch: Watch) -> Self {
+        Self {
+            body,
+            lost: Some(Box::pin(async move { lost(Some(&watch)).await })),
+        }
+    }
+}
+
+impl hyper::body::Body for HeldBody {
+    type Data = Bytes;
+    type Error = Failed;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, Failed>>> {
+        let this = self.get_mut();
+        if let Some(lost) = &mut this.lost
+            && let Poll::Ready(lost) = lost.as_mut().poll(cx)
+        {
+            this.lost = None;
+            tracing::info!(reason = %lost, "ending a response");
+            return Poll::Ready(Some(Err(Box::new(lost))));
+        }
+        Pin::new(&mut this.body)
+            .poll_frame(cx)
+            .map_err(Failed::from)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.body.size_hint()
+    }
+}
+
 async fn lost(watch: Option<&Watch>) -> super::standing::Lost {
     match watch {
         Some(Watch::Host(standing, holds)) => standing.lost(holds.clone()).await,
@@ -481,7 +540,7 @@ fn malformed_request() -> Response<Body> {
     let mut response = Response::new(
         Full::new(Bytes::new())
             .map_err(|never| match never {})
-            .boxed(),
+            .boxed_unsync(),
     );
     *response.status_mut() = StatusCode::BAD_REQUEST;
     response
@@ -499,7 +558,7 @@ fn unanswered(gone: Gone) -> Response<Body> {
     let mut response = Response::new(
         Full::new(Bytes::from_static(words.as_bytes()))
             .map_err(|never| match never {})
-            .boxed(),
+            .boxed_unsync(),
     );
     *response.status_mut() = match gone {
         Gone::Stopped | Gone::Nowhere | Gone::Silent => StatusCode::BAD_GATEWAY,
