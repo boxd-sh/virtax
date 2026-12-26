@@ -870,6 +870,74 @@ fn change_host<T>(
 
 /// Changes the certificate of `id` where it stands; `None` when there is
 /// none.
+/// From the eleventh rules: takes what a control node that holds the kek
+/// found of certificates made elsewhere ([`proto::CertificateJudged`]), each
+/// only while its two secrets still hold what was read, as the SHA-256 of
+/// their sealed bytes says: a pair found whole and covering its hosts is
+/// the one shown, by every ingress node; one that cannot be shown says why,
+/// and the pair shown before goes on. A verdict read of secrets set since is
+/// left: it is not of what the secrets hold.
+pub(super) fn take_judged(state: &mut State, judged: &[proto::CertificateJudged]) {
+    use sha2::Digest as _;
+    for judged in judged {
+        let sealed = |secret: Option<&model::SecretRef>| {
+            let secret = secret?;
+            state
+                .table::<crate::state::Stores>()
+                .get(&secret.store)?
+                .sealed
+                .get(&secret.name)
+                .cloned()
+        };
+        let Some(Source::Secrets(secrets)) = state
+            .table::<Certificates>()
+            .get(&judged.certificate)
+            .and_then(|kept| kept.certificate.as_ref())
+            .and_then(|certificate| certificate.source.as_ref())
+        else {
+            continue;
+        };
+        let (Some(chain), Some(key)) = (
+            sealed(secrets.certificate.as_ref()),
+            sealed(secrets.key.as_ref()),
+        ) else {
+            continue;
+        };
+        let read = sha2::Sha256::digest(&chain).as_slice() == judged.certificate_read.as_slice()
+            && sha2::Sha256::digest(&key).as_slice() == judged.key_read.as_slice();
+        if !read {
+            continue;
+        }
+        change_certificate(state, &judged.certificate, |kept| {
+            kept.judged_certificate.clone_from(&judged.certificate_read);
+            kept.judged_key.clone_from(&judged.key_read);
+            take(kept, judged, key);
+        });
+    }
+}
+
+/// `judged`'s verdict in `kept`: a chain shown with `key`, its why cleared;
+/// a why said, the pair shown before kept.
+fn take(kept: &mut proto::KeptCertificate, judged: &proto::CertificateJudged, key: Vec<u8>) {
+    match &judged.verdict {
+        Some(proto::certificate_judged::Verdict::Chain(chain)) => {
+            kept.shown = Some(proto::ShownPair {
+                chain: chain.clone(),
+                key,
+            });
+            if let Some(certificate) = kept.certificate.as_mut() {
+                certificate.why = None;
+            }
+        }
+        Some(proto::certificate_judged::Verdict::Why(why)) => {
+            if let Some(certificate) = kept.certificate.as_mut() {
+                certificate.why = Some(why.clone());
+            }
+        }
+        None => {}
+    }
+}
+
 fn change_certificate<T>(
     state: &mut State,
     id: &str,
@@ -1748,6 +1816,9 @@ mod fifth_tests;
 
 #[cfg(test)]
 mod alias_alone_tests;
+
+#[cfg(test)]
+mod judged_tests;
 
 pub(super) fn host_resolved(state: &mut State, change: proto::HostResolved) -> Applied {
     host_at(state, &change.host)?;
@@ -2831,7 +2902,13 @@ mod tests {
         }
         let mut state = proved(10);
         state.set_rules(11);
-        super::super::eleventh::at_the_raise(&mut state);
+        super::super::eleventh::at_the_raise(
+            &mut state,
+            &proto::RaiseRules {
+                to: 11,
+                judged: Vec::new(),
+            },
+        );
         assert!(alias_on(&state), "the raise leaves an alias beside a proof");
     }
 

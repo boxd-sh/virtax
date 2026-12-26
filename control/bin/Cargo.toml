@@ -39,12 +39,12 @@ virtax-init-proto.workspace = true
 virtax-license.workspace = true
 virtax-machine.workspace = true
 tracing-opentelemetry.workspace = true
-virtax-program = { workspace = true, features = ["otel"] }
+virtax-program = { workspace = true, features = ["otel", "pair"] }
 x509-parser.workspace = true
 
 [dev-dependencies]
 ed25519-dalek.workspace = true
-virtax-cluster = { workspace = true, features = ["counted", "from-rest", "rules-five", "telemetry"] }
+virtax-cluster = { workspace = true, features = ["counted", "from-rest", "rules-at", "rules-five", "telemetry"] }
 protox.workspace = true
 axum = { workspace = true, features = ["json", "form"] }
 bytes.workspace = true

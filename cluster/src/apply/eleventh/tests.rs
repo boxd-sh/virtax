@@ -135,7 +135,13 @@ fn a_disk_in_use_where_it_is_open_and_held_by_none_is_held_by_it_again() {
             ..Default::default()
         });
     }
-    at_the_raise(&mut state);
+    at_the_raise(
+        &mut state,
+        &crate::proto::RaiseRules {
+            to: 11,
+            judged: Vec::new(),
+        },
+    );
     let held = |name: &str| volume_of(&state, name).1;
     assert_eq!(held("d-open-unheld"), some("w1"));
     assert_eq!(held("d-paused-unheld"), some("w1"));
@@ -161,7 +167,13 @@ fn a_disk_let_go_for_a_hibernation_is_held_by_none_once_the_machine_hibernates()
     );
     let_go(&mut state, "d1", "w1");
     assert_eq!(volume_of(&state, "d1"), (some("w1"), None));
-    at_the_raise(&mut state);
+    at_the_raise(
+        &mut state,
+        &crate::proto::RaiseRules {
+            to: 11,
+            judged: Vec::new(),
+        },
+    );
     assert_eq!(
         volume_of(&state, "d1"),
         (some("w1"), None),
@@ -203,7 +215,13 @@ fn a_disk_let_go_for_a_move_is_held_by_the_worker_it_moved_to() {
         ..Default::default()
     });
     let_go(&mut state, "d1", "w1");
-    at_the_raise(&mut state);
+    at_the_raise(
+        &mut state,
+        &crate::proto::RaiseRules {
+            to: 11,
+            judged: Vec::new(),
+        },
+    );
     assert_eq!(
         volume_of(&state, "d1"),
         (some("w1"), None),

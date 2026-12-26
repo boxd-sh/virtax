@@ -346,12 +346,42 @@ message SetSecret {
   virtax.machine.SecretRef secret = 1;
   bytes sealed = 2;
   google.protobuf.Timestamp made = 3;
+  // From the eleventh rules: what the proposing node found of each
+  // certificate made elsewhere that names the secret, taken only while its
+  // secrets still hold what was read.
+  repeated CertificateJudged judged = 4;
 }
 
 message SetAllSecrets {
   string store = 1;
   map<string, bytes> sealed = 2;
   google.protobuf.Timestamp made = 3;
+  // As SetSecret's.
+  repeated CertificateJudged judged = 4;
+}
+
+// From the eleventh rules: certificates made elsewhere judged again, each
+// taken only while its secrets still hold what was read, as at a set.
+message JudgeCertificates {
+  repeated CertificateJudged judged = 1;
+}
+
+// What a control node that holds the kek found of a certificate made
+// elsewhere from its two secrets as they are once the change is applied:
+// what it read of them, by the SHA-256 of each secret's sealed bytes as the
+// record keeps them, and its verdict. The record takes the verdict only
+// while the two still hold what was read.
+message CertificateJudged {
+  string certificate = 1;
+  bytes certificate_read = 2;
+  bytes key_read = 3;
+  oneof verdict {
+    // Whole and covering every host of the certificate: its chain, shown
+    // with the key its key's secret holds.
+    string chain = 4;
+    // Why the secrets cannot be shown: the pair shown before goes on.
+    string why = 5;
+  }
 }
 
 message RemoveSecret {
@@ -792,6 +822,9 @@ message BringBack {
 
 message RaiseRules {
   uint32 to = 1;
+  // A raise to the eleventh rules: what the proposing node found of each
+  // certificate made elsewhere, as for a set of its secrets.
+  repeated CertificateJudged judged = 2;
 }
 
 message Built {

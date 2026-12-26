@@ -39,7 +39,13 @@ fn a_machine_stopped_with_a_from_that_names_no_point_keeps_none_at_the_raise() {
         id: String::from("pnt_kept"),
         ..Default::default()
     });
-    at_the_raise(&mut state);
+    at_the_raise(
+        &mut state,
+        &crate::proto::RaiseRules {
+            to: 11,
+            judged: Vec::new(),
+        },
+    );
     let from: std::collections::BTreeMap<String, Option<String>> = held::machines(&state)
         .into_iter()
         .map(|machine| (machine.id, machine.from))

@@ -242,13 +242,24 @@ impl Service for Api {
     async fn set(&self, request: Request<SetRequest>) -> Result<Response<SecretStore>, Status> {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
+        let state = self.state();
         if let Some(secret) = &request.secret {
-            certificates_take(&self.state(), &secret.store, &secret.name, &request.value)?;
+            certificates_take(&state, &secret.store, &secret.name, &request.value)?;
         }
+        let sealed = self.seal(&request.value)?;
+        let judged = match &request.secret {
+            Some(secret) => self.judged_at_a_set(
+                &state,
+                &secret.store,
+                &HashMap::from([(secret.name.clone(), sealed.clone())]),
+            ),
+            None => Vec::new(),
+        };
         self.propose(Change::SetSecret(SetSecret {
             secret: request.secret,
-            sealed: self.seal(&request.value)?,
+            sealed,
             made: Some(now()),
+            judged,
         }))
         .await
         .map(Response::new)
@@ -269,10 +280,13 @@ impl Service for Api {
         for (name, value) in &request.secrets {
             certificates_take(&state, &request.store, name, value)?;
         }
+        let sealed = self.seal_all(request.secrets)?;
+        let judged = self.judged_at_a_set(&state, &request.store, &sealed);
         self.propose(Change::SetAllSecrets(SetAllSecrets {
             store: request.store,
-            sealed: self.seal_all(request.secrets)?,
+            sealed,
             made: Some(now()),
+            judged,
         }))
         .await
         .map(Response::new)

@@ -1655,6 +1655,7 @@ impl Log {
                     secret,
                     sealed: vec![self.dice.roll(255) as u8; 12],
                     made: self.time(),
+                    judged: Vec::new(),
                 }));
             }
             3 => {
@@ -2482,7 +2483,10 @@ impl Log {
             }));
         }
         self.raised = Some(self.changes.len());
-        self.push(C::RaiseRules(proto::RaiseRules { to: 8 }));
+        self.push(C::RaiseRules(proto::RaiseRules {
+            to: 8,
+            judged: Vec::new(),
+        }));
         self.rules = 8;
         self.push(C::HasSaid(proto::HasSaid {
             node: String::from(WORKERS[0]),
@@ -2741,7 +2745,10 @@ impl Log {
             }));
         }
         self.raised = Some(self.changes.len());
-        self.push(C::RaiseRules(proto::RaiseRules { to: 7 }));
+        self.push(C::RaiseRules(proto::RaiseRules {
+            to: 7,
+            judged: Vec::new(),
+        }));
     }
 
     fn raised_to_fifth(&mut self) {
@@ -2770,12 +2777,16 @@ impl Log {
             }));
         }
         self.raised = Some(self.changes.len());
-        self.push(C::RaiseRules(proto::RaiseRules { to: self.newest() }));
+        self.push(C::RaiseRules(proto::RaiseRules {
+            to: self.newest(),
+            judged: Vec::new(),
+        }));
     }
 
     fn raise(&mut self) {
         self.push(C::RaiseRules(proto::RaiseRules {
             to: 2 + self.dice.roll(3) as u32,
+            judged: Vec::new(),
         }));
     }
 }
@@ -4259,6 +4270,7 @@ impl Log {
                 store: target,
                 sealed: sealed(&["CERT", "KEY"], 2 + round as u8),
                 made: self.time(),
+                judged: Vec::new(),
             }));
         }
         let secret = |name: &str| model::SecretRef {
@@ -4283,6 +4295,7 @@ impl Log {
             store: store.clone(),
             sealed: sealed(&["CERT"], 9),
             made: self.time(),
+            judged: Vec::new(),
         }));
         self.push(C::RemoveSecret(proto::RemoveSecret {
             secret: Some(secret("KEY")),
@@ -4290,6 +4303,59 @@ impl Log {
         self.push(C::RemoveStore(proto::RemoveStore {
             store: store.clone(),
         }));
+        // From the eleventh rules a certificate made elsewhere is set its
+        // secrets with what the proposing node found of them: a store of its
+        // own, so that nothing else of the log changes, and no dice rolled.
+        if self.rules >= 11 {
+            use sha2::Digest as _;
+            let given = format!("{store}c");
+            let pair = sealed(&["CERT", "KEY"], 40 + round as u8);
+            self.push(C::CreateStore(proto::CreateStore {
+                id: given.clone(),
+                made: self.time(),
+                sealed: pair.clone(),
+                described: None,
+            }));
+            let of = |name: &str| model::SecretRef {
+                store: given.clone(),
+                name: String::from(name),
+            };
+            self.push(C::GivenCertificate(proto::GivenCertificate {
+                id: format!("cert-{given}"),
+                made: self.time(),
+                certificate: Some(of("CERT")),
+                key: Some(of("KEY")),
+                hostnames: vec![format!("a.{given}.example")],
+                ..Default::default()
+            }));
+            let renewed = vec![41 + round as u8; 12];
+            let digest = |bytes: &[u8]| sha2::Sha256::digest(bytes).to_vec();
+            self.push(C::SetSecret(proto::SetSecret {
+                secret: Some(of("CERT")),
+                sealed: renewed.clone(),
+                made: self.time(),
+                judged: vec![proto::CertificateJudged {
+                    certificate: format!("cert-{given}"),
+                    certificate_read: digest(&renewed),
+                    key_read: digest(&pair["KEY"]),
+                    verdict: Some(proto::certificate_judged::Verdict::Chain(format!(
+                        "CHAIN-{round}"
+                    ))),
+                }],
+            }));
+            // And judged again, as a control node's pass does for one whose
+            // shown pair is not of what its secrets hold.
+            self.push(C::JudgeCertificates(proto::JudgeCertificates {
+                judged: vec![proto::CertificateJudged {
+                    certificate: format!("cert-{given}"),
+                    certificate_read: digest(&renewed),
+                    key_read: digest(&pair["KEY"]),
+                    verdict: Some(proto::certificate_judged::Verdict::Why(String::from(
+                        "its key does not go with its certificate",
+                    ))),
+                }],
+            }));
+        }
         self.push(C::SetEgress(proto::SetEgress {
             machine: String::from(machine),
             net: String::from("eth0"),

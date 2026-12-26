@@ -6073,6 +6073,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "virtax-guest-program",
+ "x509-parser",
 ]
 
 [[package]]

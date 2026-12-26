@@ -93,6 +93,9 @@ const NEVER_TAKEN_AT_FIVE: &[&str] = &[
     "virtax.cluster.Change.change=pinned_said",
     "virtax.cluster.Pin.thing=disk",
     "virtax.cluster.Pin.thing=point",
+    "virtax.cluster.CertificateJudged.verdict=chain",
+    "virtax.cluster.CertificateJudged.verdict=why",
+    "virtax.cluster.Change.change=judge_certificates",
 ];
 
 /// Kinds of change a log at rules 5 makes but no run applies, with why.
