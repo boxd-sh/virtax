@@ -168,10 +168,12 @@ fn a_worker_of_the_build_before_reads_the_pool_alone_from_the_new_telling() {
 }
 
 /// A disk that waits for room in the pool says what the pool has free for
-/// its worker and what is kept for new disks, points and memory, in GiB to a
+/// its worker (the pieces it was handed and those the cluster has still to
+/// hand out) and what is kept for new disks, points and memory, in GiB to a
 /// tenth; a cluster that cannot say its room says as before.
 #[tokio::test]
-async fn a_disk_that_waits_for_room_in_the_pool_says_what_it_has_free_and_what_it_keeps() {
+async fn a_disk_that_waits_for_room_in_the_pool_says_what_is_free_for_its_worker_with_pieces_not_handed_yet_and_what_it_keeps()
+ {
     let directory = tempfile::tempdir().unwrap();
     let id = MachineId::from("mch_short_pool");
     let cluster = worker(&["mch_short_pool"], &directory);
