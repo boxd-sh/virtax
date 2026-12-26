@@ -84,10 +84,12 @@ impl Block {
 
 struct Random(u64);
 
+const GOLDEN: u64 = 0x9E37_79B9_7F4A_7C15;
+
 impl Random {
     fn next(&mut self) -> u64 {
         // splitmix64
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        self.0 = self.0.wrapping_add(GOLDEN);
         let mut mixed = self.0;
         mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
@@ -97,6 +99,16 @@ impl Random {
     fn below(&mut self, bound: u128) -> u128 {
         let wide = (u128::from(self.next()) << 64) | u128::from(self.next());
         wide.checked_rem(bound).unwrap_or(0)
+    }
+
+    /// Where `times` calls of [`Self::below`] leave it, without making them.
+    fn pass(&mut self, times: u128) {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "the counter moves modulo 2^64, so only the low bits of the steps count"
+        )]
+        let steps = times.wrapping_mul(2) as u64;
+        self.0 = self.0.wrapping_add(GOLDEN.wrapping_mul(steps));
     }
 }
 
@@ -203,6 +215,30 @@ impl Wanted {
         }
     }
 
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Within(spans) if spans.is_empty())
+    }
+
+    /// Whether every port wanted is one an address of a range for hosts
+    /// keeps: then no such address gives one.
+    fn only_hosts_keep(&self) -> bool {
+        let kept = |span: &Span| {
+            span.count() <= 2 && (span.first..=span.last).all(|port| HOST_PORTS.contains(&port))
+        };
+        match self {
+            Self::One(port) => HOST_PORTS.contains(port),
+            Self::Within(spans) => !spans.is_empty() && spans.iter().all(kept),
+        }
+    }
+
+    /// How many draws [`Self::free`] makes at each address.
+    fn draws(&self) -> u128 {
+        match self {
+            Self::One(_) => 0,
+            Self::Within(_) => 1,
+        }
+    }
+
     fn free(&self, open: impl Fn(u32) -> bool, random: &mut Random) -> Option<u32> {
         match self {
             Self::One(port) => open(*port).then_some(*port),
@@ -248,6 +284,18 @@ impl<'s> Shared<'s> {
             dns: state.table::<Listeners>(),
             gateways: gateways(state, protocol),
         }
+    }
+
+    /// How many addresses from `address` on a range for hosts has, one
+    /// after the other: none when it is in none.
+    fn hosts_from(&self, address: IpAddr) -> u128 {
+        let (number, _) = Block::number(address);
+        self.hosts
+            .iter()
+            .filter(|block| block.contains(address))
+            .map(|block| block.size - (number - block.first))
+            .max()
+            .unwrap_or(0)
     }
 
     fn keeps(&self, address: IpAddr, port: u32) -> bool {
@@ -338,6 +386,10 @@ fn allocated(state: &State, ask: &proto::Allocation) -> Result<(String, u32), Re
         .iter()
         .fold(0u128, |sum, block| sum.saturating_add(block.size));
     let start = random.below(total);
+    if wanted.is_empty() {
+        return Err(wanted.none(&range.name, None, false));
+    }
+    let over_hosts = wanted.only_hosts_keep();
     let mut offset = 0u128;
     while offset < total {
         let index = if offset < total - start {
@@ -345,7 +397,18 @@ fn allocated(state: &State, ask: &proto::Allocation) -> Result<(String, u32), Re
         } else {
             offset - (total - start)
         };
-        let address = nth(&blocks, index);
+        let (address, left_in_block) = nth(&blocks, index);
+        let kept_run = match over_hosts {
+            true => shared.hosts_from(address).min(left_in_block),
+            false => 0,
+        };
+        if kept_run > 0 {
+            let run = kept_run.min(total - offset);
+            random.pass(run * wanted.draws());
+            everywhere_kept &= kept(address);
+            offset += run;
+            continue;
+        }
         if let Some(port) = wanted.free(open(address), &mut random) {
             return Ok((address.to_string(), port));
         }
@@ -355,14 +418,74 @@ fn allocated(state: &State, ask: &proto::Allocation) -> Result<(String, u32), Re
     Err(wanted.none(&range.name, None, everywhere_kept && total > 0))
 }
 
-fn nth(blocks: &[Block], mut index: u128) -> IpAddr {
+/// [`allocated`] as it was, walking every address one by one: what it
+/// answers is what `allocated` must answer wherever this ends.
+#[cfg(test)]
+pub(super) fn allocated_one_by_one(
+    state: &State,
+    ask: &proto::Allocation,
+) -> Result<(String, u32), Refusal> {
+    let range = ask
+        .range
+        .as_ref()
+        .ok_or_else(|| malformed("the range to allocate from"))?;
+    let blocks = range
+        .blocks
+        .iter()
+        .map(|text| Block::parse(text).ok_or_else(|| malformed("the range's address blocks")))
+        .collect::<Result<Vec<_>, _>>()?;
+    let wanted = Wanted::of(ask.port.as_ref(), range)?;
+    let taken = InUse::of(state, ask.protocol());
+    let shared = Shared::of(state, ask.protocol());
+    let open = |address: IpAddr| {
+        let (taken, shared) = (&taken, &shared);
+        move |port: u32| !taken.contains(&(address, port)) && !shared.keeps(address, port)
+    };
+    let kept = |address: IpAddr| match &wanted {
+        Wanted::One(port) => shared.keeps(address, *port),
+        Wanted::Within(..) => false,
+    };
+    let mut random = Random(ask.seed);
+    let mut everywhere_kept = true;
+    let total = blocks
+        .iter()
+        .fold(0u128, |sum, block| sum.saturating_add(block.size));
+    let start = random.below(total);
+    let mut offset = 0u128;
+    while offset < total {
+        let index = if offset < total - start {
+            start + offset
+        } else {
+            offset - (total - start)
+        };
+        let (address, _) = nth(&blocks, index);
+        if let Some(port) = wanted.free(open(address), &mut random) {
+            return Ok((address.to_string(), port));
+        }
+        everywhere_kept &= kept(address);
+        offset += 1;
+    }
+    Err(wanted.none(&range.name, None, everywhere_kept && total > 0))
+}
+
+#[cfg(test)]
+pub(super) fn allocated_now(
+    state: &State,
+    ask: &proto::Allocation,
+) -> Result<(String, u32), Refusal> {
+    allocated(state, ask)
+}
+
+/// The address at `index` of `blocks` one after the other, and how many
+/// addresses its block has from it on.
+fn nth(blocks: &[Block], mut index: u128) -> (IpAddr, u128) {
     for block in blocks {
         if index < block.size {
-            return block.at(index);
+            return (block.at(index), block.size - index);
         }
         index -= block.size;
     }
-    IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+    (IpAddr::V4(Ipv4Addr::UNSPECIFIED), 1)
 }
 
 fn holder(state: &State, address: &str) -> String {
