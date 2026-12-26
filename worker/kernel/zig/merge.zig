@@ -76,8 +76,9 @@ pub fn bringBack(layers: []const *Layer, pages: u64) void {
             var span: u64 = 1;
             while (span < Away.run_pages and (index + span) % Away.run_pages != 0 and index + span < pages and !hidden(higher, index + span)) span += 1;
             // Looked for again while the entry changes, as storePage does.
-            while (kernel.store.get(layer.store, index) == null) {
-                const entry = kernel.store.entry(layer.store, index);
+            while (true) {
+                var entry: u64 = 0;
+                if (kernel.store.look(layer.store, index, &entry) != null) break;
                 if (Away.slotOf(entry) == 0) break;
                 if ((Away.bringRun(layer, index, entry, span) catch return) != null) break;
             }
@@ -90,8 +91,9 @@ pub fn bringBack(layers: []const *Layer, pages: u64) void {
 /// then takes that one, not a lower layer's.
 fn hidden(higher: []const *Layer, index: u64) bool {
     for (higher) |layer| {
-        if (kernel.store.get(layer.store, index) != null) return true;
-        if (Away.slotOf(kernel.store.entry(layer.store, index)) != 0) return true;
+        var entry: u64 = 0;
+        if (kernel.store.look(layer.store, index, &entry) != null) return true;
+        if (Away.slotOf(entry) != 0) return true;
     }
     return false;
 }

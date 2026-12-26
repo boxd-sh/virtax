@@ -16,7 +16,7 @@ use super::forward::{self, Forwarding, Upstream};
 use super::hello::{self, Hello, NoHello};
 use super::machine::{self, Preface, Unanswered};
 use super::preface::Ends;
-use super::standing::{Holds, Lost, Standing};
+use super::standing::{Holds, Lost, OwnStanding, Standing};
 use super::wake::Wakes;
 use crate::addresses;
 use crate::state::{
@@ -151,18 +151,32 @@ async fn own_name(
                 .await
                 .map_err(Refused::Handshake)?;
             let mut control = controls.dial(control::API).await?;
-            copy(&mut tls, &mut control).await
+            let holding = OwnStanding::new(learned, own.hostname, Program::Api, ends.caller.ip());
+            tokio::select! {
+                biased;
+                lost = holding.lost() => {
+                    tracing::info!(reason = %lost, "ending a connection to the control API");
+                    Ok(())
+                }
+                copied = copy(&mut tls, &mut control) => copied,
+            }
         }
         Program::Console => {
             let tls = StartHandshake::from_parts(accepted, stream)
                 .into_stream(config)
                 .await
                 .map_err(Refused::Handshake)?;
+            let holding = OwnStanding::new(
+                learned.clone(),
+                own.hostname.clone(),
+                Program::Console,
+                ends.caller.ip(),
+            );
             forward::serve(
                 tls,
                 Forwarding::new(
                     learned,
-                    Upstream::Console(controls),
+                    Upstream::Console(controls, holding),
                     Preface::Nothing,
                     ends.caller.ip(),
                     own.hostname,

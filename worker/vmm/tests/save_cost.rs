@@ -168,8 +168,8 @@ impl storage_server::Storage for Served {
 struct Console(Arc<Mutex<String>>);
 
 impl Console {
-    fn open() -> (Self, mpsc::UnboundedSender<Vec<u8>>) {
-        let (out, mut written) = mpsc::unbounded_channel::<Vec<u8>>();
+    fn open() -> (Self, virtax_vmm::vm::serial::Output) {
+        let (out, mut written) = virtax_vmm::vm::serial::output();
         let seen = Arc::new(Mutex::new(String::new()));
         let filling = seen.clone();
         tokio::spawn(async move {
@@ -392,7 +392,7 @@ async fn what_holding_a_machine_still_and_taking_its_state_costs() {
     let mut order: Vec<String> = Vec::new();
     for _ in 0..ROUNDS {
         let started = Instant::now();
-        vm.pause();
+        let _ = vm.pause();
         let (state, steps) = vm.save_timed().expect("the state is taken");
         let encoding = Instant::now();
         let bytes = virtax_vmm::saved::encode(&state);

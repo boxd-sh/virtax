@@ -162,6 +162,17 @@ pub struct Processor {
     thread: JoinHandle<()>,
 }
 
+/// What a pause found of the machine's processors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum Paused {
+    /// Each is held still where it was.
+    Whole,
+    /// One's thread had ended (the machine powered off or reset, or KVM
+    /// failed it): the machine is ending, and its state is not to be taken.
+    Ended,
+}
+
 pub type Vcpu = Arc<Mutex<VcpuFd>>;
 
 pub struct Processors {
@@ -274,22 +285,39 @@ impl Processors {
         }
     }
 
-    pub fn pause(&self) {
+    /// Holds the machine's processors still: returns once each processor
+    /// whose thread still runs has parked. A processor whose thread ended (the
+    /// machine powered off, reset, or KVM failed it) never parks, and is not
+    /// waited on: the pause says so. A parked processor runs nothing, so none
+    /// ends while the machine is held.
+    pub fn pause(&self) -> Paused {
         self.gate.set(Wanted::Pause);
         self.kick();
         while !self
             .gate
-            .all_parked(self.running.len(), Duration::from_millis(20))
+            .all_parked(self.still_running(), Duration::from_millis(20))
         {
             if self.gate.wanted() != Wanted::Pause {
-                return;
+                break;
             }
             self.kick();
+        }
+        match self.still_running() < self.running.len() {
+            true => Paused::Ended,
+            false => Paused::Whole,
         }
     }
 
     pub fn resume(&self) {
         self.gate.set(Wanted::Run);
+    }
+
+    /// How many of the processors' threads have not ended.
+    fn still_running(&self) -> usize {
+        self.running
+            .iter()
+            .filter(|processor| !processor.thread.is_finished())
+            .count()
     }
 }
 
@@ -397,3 +425,7 @@ fn run(id: usize, cell: Vcpu, gate: &Gate, buses: &Buses, endings: &UnboundedSen
         let _ = endings.send(ending);
     }
 }
+
+#[cfg(test)]
+#[path = "vcpu_pause_tests.rs"]
+mod pause_tests;

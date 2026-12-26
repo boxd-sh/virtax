@@ -150,7 +150,7 @@ async fn a_vmm_built_ahead_writes_nothing_into_the_machine_s_memory() {
     };
     let backing = Backing::File(file.clone());
     let prepared = tokio::task::spawn_blocking(move || {
-        let (out, _) = mpsc::unbounded_channel();
+        let (out, _) = crate::vm::serial::output();
         let (endings, _ended) = mpsc::unbounded_channel::<Ending>();
         Vm::prepare(
             Setup {

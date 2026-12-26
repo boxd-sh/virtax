@@ -878,6 +878,19 @@ impl Backend for VhostUserBlock {
         self.stop()
     }
 
+    fn mend_later(&self) {
+        // Off the PCI root's lock, which the driver's start holds and the
+        // mend takes.
+        if let Some(changes) = self.changes.clone() {
+            let spawned = std::thread::Builder::new()
+                .name("virtax-mend".to_owned())
+                .spawn(move || changes.broken());
+            if let Err(error) = spawned {
+                tracing::warn!(%error, "cannot start joining a block's storage server again");
+            }
+        }
+    }
+
     fn watch(&mut self, changes: Changes) {
         self.changes = Some(changes.clone());
         let Some(link) = self.link.as_mut() else {
