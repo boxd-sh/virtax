@@ -387,7 +387,10 @@ async fn reaches_inside_a_machine_through_its_vmm() {
             &init::CallRequest {
                 service: "mute".into(),
                 method: "/virtax.init.Guest/Configure".into(),
-                said: Some(init::Chunk { bytes: Vec::new(), ended: false }),
+                said: Some(init::Chunk {
+                    bytes: Vec::new(),
+                    ended: false,
+                }),
             },
         ),
     )

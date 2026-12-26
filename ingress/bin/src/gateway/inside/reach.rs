@@ -430,7 +430,10 @@ impl Reach {
         };
         self.piped(Method::Tunnel, first, |bytes| wire::TunnelRequest {
             to: None,
-            sent: Some(wire::Chunk { bytes, ended: false }),
+            sent: Some(wire::Chunk {
+                bytes,
+                ended: false,
+            }),
             r#as: None,
             halves: None,
         })
@@ -535,7 +538,10 @@ impl Reach {
         let id = connection.0.clone();
         self.piped(Method::Accept, first, |bytes| wire::AcceptRequest {
             connection: String::new(),
-            sent: Some(wire::Chunk { bytes, ended: false }),
+            sent: Some(wire::Chunk {
+                bytes,
+                ended: false,
+            }),
             halves: None,
         })
         .await

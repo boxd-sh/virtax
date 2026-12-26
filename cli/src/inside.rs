@@ -372,7 +372,10 @@ fn tunnel_ended() -> api::TunnelRequest {
 
 fn tunnel_chunk(bytes: Vec<u8>) -> api::TunnelRequest {
     api::TunnelRequest {
-        request: Some(api::tunnel_request::Request::Chunk(api::Chunk { bytes, ended: false })),
+        request: Some(api::tunnel_request::Request::Chunk(api::Chunk {
+            bytes,
+            ended: false,
+        })),
     }
 }
 
@@ -540,7 +543,10 @@ pub struct Call {
 
 fn said(bytes: Vec<u8>) -> api::CallRequest {
     api::CallRequest {
-        request: Some(api::call_request::Request::Chunk(api::Chunk { bytes, ended: false })),
+        request: Some(api::call_request::Request::Chunk(api::Chunk {
+            bytes,
+            ended: false,
+        })),
     }
 }
 

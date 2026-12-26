@@ -583,12 +583,10 @@ where
                         let _ = writing.shutdown().await;
                         return Sent::Ended;
                     }
-                    Some(chunk) => {
-                        if writing.write_all(&chunk.bytes).await.is_err() {
-                            return Sent::Stopped;
-                        }
+                    Some(chunk) if writing.write_all(&chunk.bytes).await.is_err() => {
+                        return Sent::Stopped;
                     }
-                    None => {}
+                    Some(_) | None => {}
                 },
                 Ok(None) => {
                     let _ = writing.shutdown().await;
