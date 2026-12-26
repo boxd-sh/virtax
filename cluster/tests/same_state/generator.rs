@@ -4343,6 +4343,18 @@ impl Log {
                     ))),
                 }],
             }));
+            // And judged again, as a control node's pass does for one whose
+            // shown pair is not of what its secrets hold.
+            self.push(C::JudgeCertificates(proto::JudgeCertificates {
+                judged: vec![proto::CertificateJudged {
+                    certificate: format!("cert-{given}"),
+                    certificate_read: digest(&renewed),
+                    key_read: digest(&pair["KEY"]),
+                    verdict: Some(proto::certificate_judged::Verdict::Why(String::from(
+                        "its key does not go with its certificate",
+                    ))),
+                }],
+            }));
         }
         self.push(C::SetEgress(proto::SetEgress {
             machine: String::from(machine),

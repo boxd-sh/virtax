@@ -85,6 +85,7 @@ virtax.cluster.IssueCertificate
 virtax.cluster.IssuedFor
 virtax.cluster.IssuerChosen
 virtax.cluster.JoinNode
+virtax.cluster.JudgeCertificates
 virtax.cluster.KeptCertificate
 virtax.cluster.KeptCredential
 virtax.cluster.KeptGateway

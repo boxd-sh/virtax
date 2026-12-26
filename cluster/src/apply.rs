@@ -795,6 +795,13 @@ fn applied(state: &mut State, change: Change) -> Applied {
         Change::BringBack(back) => bring_back(state, &back),
         Change::Identify(identify) => self::identify(state, &identify),
         Change::SetLicense(set) => set_license(state, set),
+        Change::JudgeCertificates(judge) => match crate::rules::eleventh(state) {
+            true => {
+                public::take_judged(state, &judge.judged);
+                noted()
+            }
+            false => Err(malformed("the change is empty")),
+        },
         Change::EndpointSaid(said) => match crate::rules::seventh(state) {
             true => fabric::endpoint_said(state, said),
             false => Err(unknown_below_seventh()),

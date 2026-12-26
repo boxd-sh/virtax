@@ -182,3 +182,39 @@ fn at_the_raise_a_certificate_is_shown_with_the_pair_its_secrets_hold() {
         ("CHAIN-1", &b"KEY-1"[..])
     );
 }
+
+/// JudgeCertificates, from the eleventh rules, takes each verdict as a set
+/// does; below them it is refused as an empty change, as by every build
+/// before.
+#[test]
+fn certificates_judged_again_are_taken_from_the_eleventh_rules_only() {
+    let judge = |state: &mut State| {
+        apply_to(
+            state,
+            proto::Change {
+                change: Some(Change::JudgeCertificates(proto::JudgeCertificates {
+                    judged: vec![judged(
+                        b"CERT-1",
+                        b"KEY-1",
+                        Verdict::Chain("CHAIN-1".to_owned()),
+                    )],
+                })),
+            },
+        )
+    };
+    let mut state = cluster(11);
+    assert!(matches!(judge(&mut state), Outcome::Done(_)));
+    let kept = c1(&state);
+    assert_eq!(
+        kept.shown.map(|shown| shown.chain).as_deref(),
+        Some("CHAIN-1")
+    );
+    assert_eq!(
+        kept.judged_certificate,
+        digest(b"CERT-1"),
+        "what it was read of is kept"
+    );
+    let mut tenth = cluster(10);
+    assert!(matches!(judge(&mut tenth), Outcome::Refused(_)));
+    assert_eq!(c1(&tenth).shown, None);
+}

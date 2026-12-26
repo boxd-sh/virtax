@@ -908,23 +908,33 @@ pub(super) fn take_judged(state: &mut State, judged: &[proto::CertificateJudged]
         if !read {
             continue;
         }
-        change_certificate(state, &judged.certificate, |kept| match &judged.verdict {
-            Some(proto::certificate_judged::Verdict::Chain(chain)) => {
-                kept.shown = Some(proto::ShownPair {
-                    chain: chain.clone(),
-                    key,
-                });
-                if let Some(certificate) = kept.certificate.as_mut() {
-                    certificate.why = None;
-                }
-            }
-            Some(proto::certificate_judged::Verdict::Why(why)) => {
-                if let Some(certificate) = kept.certificate.as_mut() {
-                    certificate.why = Some(why.clone());
-                }
-            }
-            None => {}
+        change_certificate(state, &judged.certificate, |kept| {
+            kept.judged_certificate.clone_from(&judged.certificate_read);
+            kept.judged_key.clone_from(&judged.key_read);
+            take(kept, judged, key);
         });
+    }
+}
+
+/// `judged`'s verdict in `kept`: a chain shown with `key`, its why cleared;
+/// a why said, the pair shown before kept.
+fn take(kept: &mut proto::KeptCertificate, judged: &proto::CertificateJudged, key: Vec<u8>) {
+    match &judged.verdict {
+        Some(proto::certificate_judged::Verdict::Chain(chain)) => {
+            kept.shown = Some(proto::ShownPair {
+                chain: chain.clone(),
+                key,
+            });
+            if let Some(certificate) = kept.certificate.as_mut() {
+                certificate.why = None;
+            }
+        }
+        Some(proto::certificate_judged::Verdict::Why(why)) => {
+            if let Some(certificate) = kept.certificate.as_mut() {
+                certificate.why = Some(why.clone());
+            }
+        }
+        None => {}
     }
 }
 

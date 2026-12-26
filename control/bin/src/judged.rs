@@ -6,13 +6,17 @@
 use std::collections::HashMap;
 
 use sha2::Digest as _;
-use virtax_cluster::proto::certificate::Source;
+use virtax_cluster::proto::certificate::{FromSecrets, Source};
 use virtax_cluster::proto::certificate_judged::Verdict;
 use virtax_cluster::proto::{CertificateJudged, KeptCertificate};
 use virtax_cluster::state::State;
 use virtax_machine::proto::SecretRef;
 
 use crate::api::Api;
+
+/// Which certificates are judged: given what the record keeps of one, and
+/// the digests its secrets have once the change is applied.
+type Asked<'a> = dyn Fn(&FromSecrets, &KeptCertificate, &[u8], &[u8]) -> bool + 'a;
 
 impl Api {
     /// Each certificate made elsewhere that names a secret of `store` that
@@ -30,55 +34,78 @@ impl Api {
         let set = |secret: Option<&SecretRef>| {
             secret.is_some_and(|secret| secret.store == store && sealed.contains_key(&secret.name))
         };
-        self.judged(
-            state,
-            |secret| {
-                secret
-                    .filter(|secret| secret.store == store)
-                    .and_then(|secret| sealed.get(&secret.name))
-                    .cloned()
-            },
-            |secrets| set(secrets.certificate.as_ref()) || set(secrets.key.as_ref()),
-        )
+        let pending = |secret: Option<&SecretRef>| {
+            secret
+                .filter(|secret| secret.store == store)
+                .and_then(|secret| sealed.get(&secret.name))
+                .cloned()
+        };
+        self.judged(state, &pending, &|secrets, _, _, _| {
+            set(secrets.certificate.as_ref()) || set(secrets.key.as_ref())
+        })
     }
 
-    /// Every certificate made elsewhere, judged with its secrets as they are
-    /// now: what a raise to the eleventh rules is given.
+    /// The certificates made elsewhere, in the order taken, judged with their
+    /// secrets as they are now, up to [`BUDGET`]: what a raise to the
+    /// eleventh rules is given. Those past it are judged after the raise by
+    /// [`judge_again`].
     pub fn judged_at_the_raise(&self, state: &State, to: u32) -> Vec<CertificateJudged> {
         if virtax_cluster::rules::eleventh(state) || !virtax_cluster::rules::eleventh_number(to) {
             return Vec::new();
         }
-        self.judged(state, |_| None, |_| true)
+        self.judged(state, &|_| None, &|_, _, _, _| true)
     }
 
+    /// From the eleventh rules, each certificate made elsewhere whose last
+    /// verdict taken was not read of what its secrets now hold, or that has
+    /// none, judged again with its secrets as they are, up to [`BUDGET`]:
+    /// only those are opened.
+    pub fn judged_again(&self, state: &State) -> Vec<CertificateJudged> {
+        if !virtax_cluster::rules::eleventh(state) {
+            return Vec::new();
+        }
+        self.judged(state, &|_| None, &|_, kept, chain, key| {
+            kept.judged_certificate != chain || kept.judged_key != key
+        })
+    }
+
+    /// The certificates `asked` names, in the order taken, judged, as many
+    /// as [`BUDGET`] takes.
     fn judged(
         &self,
         state: &State,
-        pending: impl Fn(Option<&SecretRef>) -> Option<Vec<u8>>,
-        asked: impl Fn(&virtax_cluster::proto::certificate::FromSecrets) -> bool,
+        pending: &dyn Fn(Option<&SecretRef>) -> Option<Vec<u8>>,
+        asked: &Asked<'_>,
     ) -> Vec<CertificateJudged> {
         let certificates = state.table::<virtax_cluster::state::Certificates>();
-        state
-            .in_taken_order::<virtax_cluster::state::Certificates>(certificates.in_order())
-            .into_iter()
-            .filter_map(|kept| self.judge(state, kept, &pending, &asked))
-            .collect()
+        let mut used = 0;
+        let mut judged = Vec::new();
+        for kept in
+            state.in_taken_order::<virtax_cluster::state::Certificates>(certificates.in_order())
+        {
+            let Some(one) = self.judge(state, kept, pending, asked) else {
+                continue;
+            };
+            used += prost::Message::encoded_len(&one);
+            if used > BUDGET {
+                break;
+            }
+            judged.push(one);
+        }
+        judged
     }
 
     fn judge(
         &self,
         state: &State,
         kept: &KeptCertificate,
-        pending: &impl Fn(Option<&SecretRef>) -> Option<Vec<u8>>,
-        asked: &impl Fn(&virtax_cluster::proto::certificate::FromSecrets) -> bool,
+        pending: &dyn Fn(Option<&SecretRef>) -> Option<Vec<u8>>,
+        asked: &Asked<'_>,
     ) -> Option<CertificateJudged> {
         let certificate = kept.certificate.as_ref()?;
         let Some(Source::Secrets(secrets)) = &certificate.source else {
             return None;
         };
-        if !asked(secrets) {
-            return None;
-        }
         let sealed = |secret: Option<&SecretRef>| {
             pending(secret).or_else(|| {
                 let secret = secret?;
@@ -92,6 +119,11 @@ impl Api {
         };
         let chain = sealed(secrets.certificate.as_ref())?;
         let key = sealed(secrets.key.as_ref())?;
+        let chain_read = sha2::Sha256::digest(&chain).to_vec();
+        let key_read = sha2::Sha256::digest(&key).to_vec();
+        if !asked(secrets, kept, &chain_read, &key_read) {
+            return None;
+        }
         let opened = |sealed: &[u8]| {
             self.open(sealed)
                 .ok()
@@ -103,10 +135,53 @@ impl Api {
         };
         Some(CertificateJudged {
             certificate: certificate.id.clone(),
-            certificate_read: sha2::Sha256::digest(&chain).to_vec(),
-            key_read: sha2::Sha256::digest(&key).to_vec(),
+            certificate_read: chain_read,
+            key_read,
             verdict: Some(verdict),
         })
+    }
+}
+
+/// The most bytes of verdicts one change carries: well under the largest
+/// change, so that a raise or a change of verdicts is never too large to
+/// propose; what is past it is judged at the next try.
+const BUDGET: usize = 1 << 20;
+
+/// From the eleventh rules, on the leader: each time the agreed state moves
+/// on (a change applied, a snapshot installed, the first entry of a new
+/// leader's term), one try at a change of verdicts for the certificates made
+/// elsewhere whose shown pair is not of what their secrets now hold: a set
+/// whose own verdict was left because another set crossed it, one set
+/// before the raise was agreed, one past the raise's budget. No timer: once
+/// every verdict is taken, nothing is proposed. A node without the kek
+/// judges nothing.
+pub async fn judge_again(api: Api, stop: tokio_util::sync::CancellationToken) {
+    let Some(mut moves) = api.cluster.repository().moves() else {
+        return;
+    };
+    loop {
+        tokio::select! {
+            () = stop.cancelled() => return,
+            moved = moves.moved() => if moved.is_none() { return },
+        }
+        if !api.cluster.is_leader() || api.cluster.common().kek.is_none() {
+            continue;
+        }
+        let judged = api.judged_again(&api.state());
+        if judged.is_empty() {
+            continue;
+        }
+        let count = judged.len();
+        if let Err(status) = api
+            .propose::<virtax_cluster::proto::Noted>(
+                virtax_cluster::proto::change::Change::JudgeCertificates(
+                    virtax_cluster::proto::JudgeCertificates { judged },
+                ),
+            )
+            .await
+        {
+            tracing::debug!(%status, count, "certificates made elsewhere are judged again at the next try");
+        }
     }
 }
 
@@ -128,5 +203,7 @@ fn verdict(hosts: &[String], chain: String, key: &str) -> Verdict {
     }
 }
 
+#[cfg(test)]
+mod pass_tests;
 #[cfg(test)]
 mod tests;

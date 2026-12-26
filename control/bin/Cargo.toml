@@ -44,7 +44,7 @@ x509-parser.workspace = true
 
 [dev-dependencies]
 ed25519-dalek.workspace = true
-virtax-cluster = { workspace = true, features = ["counted", "from-rest", "rules-five", "telemetry"] }
+virtax-cluster = { workspace = true, features = ["counted", "from-rest", "rules-at", "rules-five", "telemetry"] }
 protox.workspace = true
 axum = { workspace = true, features = ["json", "form"] }
 bytes.workspace = true

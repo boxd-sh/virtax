@@ -375,6 +375,11 @@ message KeptCertificate {
   // cluster last found whole and covering its hosts, which every ingress
   // node shows.
   ShownPair shown = 7;
+  // From the eleventh rules: what the verdict taken last was read of, the
+  // SHA-256 of each secret's sealed bytes; a certificate whose secrets no
+  // longer hold that, or that has none, is judged again.
+  bytes judged_certificate = 8;
+  bytes judged_key = 9;
 }
 
 // A certificate made elsewhere's pair: its chain, and its key sealed as its

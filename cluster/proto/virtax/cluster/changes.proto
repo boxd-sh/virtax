@@ -360,6 +360,12 @@ message SetAllSecrets {
   repeated CertificateJudged judged = 4;
 }
 
+// From the eleventh rules: certificates made elsewhere judged again, each
+// taken only while its secrets still hold what was read, as at a set.
+message JudgeCertificates {
+  repeated CertificateJudged judged = 1;
+}
+
 // What a control node that holds the kek found of a certificate made
 // elsewhere from its two secrets as they are once the change is applied:
 // what it read of them, by the SHA-256 of each secret's sealed bytes as the
