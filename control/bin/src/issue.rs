@@ -292,6 +292,9 @@ fn still_wanted<'k>(
 #[cfg(test)]
 mod asking_tests;
 
+#[cfg(test)]
+mod again_tests;
+
 pub async fn obtain(api: Api, stop: CancellationToken) {
     let asking = Arc::new(Mutex::new(Asking::default()));
     loop {
@@ -302,6 +305,14 @@ pub async fn obtain(api: Api, stop: CancellationToken) {
         if !api.cluster.is_leader() {
             continue;
         }
+        pass(&api, &asking).await;
+    }
+}
+
+/// One pass over the certificates an issuer is asked for: each due is
+/// asked for, and what came of it is recorded.
+async fn pass(api: &Api, asking: &Arc<Mutex<Asking>>) {
+    {
         let now = SystemTime::now();
         let whole = api.state();
         let certificates = whole.table::<Certificates>().clone();
