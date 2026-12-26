@@ -125,6 +125,6 @@ pub fn seen(state: &virtax_cluster::state::State) -> PoolAnswer {
     let total: u64 = volumes.iter().map(|volume| volume.size).sum();
     PoolAnswer {
         volumes,
-        reserve: (total / 20).max(LEAST_KEPT).min(total / 2),
+        reserve: (total / 20).max(LEAST_KEPT).min(total / 4),
     }
 }
