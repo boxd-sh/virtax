@@ -45,6 +45,8 @@ pub struct Fake {
     kept: Mutex<HashMap<String, Kept>>,
     /// Whether its init knows `Open`, as one from before it does not.
     opens: bool,
+    /// Whether its init knows `set`, as one from before it does not.
+    sets: bool,
     /// The size a file read is grown to just before it is read, as a
     /// program in the machine might write it between a stat and a read.
     grows: Option<u64>,
@@ -148,6 +150,7 @@ impl Fake {
             made: AtomicU64::new(0),
             kept: Mutex::new(HashMap::new()),
             opens: true,
+            sets: true,
             grows: None,
             largest_read: AtomicU64::new(0),
         }
@@ -798,6 +801,60 @@ impl Fake {
             path,
             directory: Some(directory),
         })
+    }
+
+    /// The fake as an init of a build before `set`.
+    #[cfg(test)]
+    pub fn without_set(mut self) -> Self {
+        self.sets = false;
+        self
+    }
+
+    /// As init's `set`, on the fake's files as this process's user.
+    pub async fn set(
+        &self,
+        path: FilePath,
+        settings: super::Settings,
+    ) -> Result<Entry, FileFailed> {
+        if !self.sets {
+            return Err(FileFailed::Unsupported);
+        }
+        let place = self.place(&path)?;
+        let failed = |error| failure(&path, error);
+        if let Some(mode) = settings.mode {
+            tokio::fs::set_permissions(&place, std::fs::Permissions::from_mode(mode & 0o7777))
+                .await
+                .map_err(failed)?;
+        }
+        if let Some(size) = settings.size {
+            let metadata = tokio::fs::metadata(&place).await.map_err(failed)?;
+            if metadata.is_dir() {
+                return Err(FileFailed::IsDirectory(path));
+            }
+            if !metadata.is_file() {
+                return Err(FileFailed::NotRegular(path));
+            }
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&place)
+                .map_err(failed)?;
+            file.set_len(size).map_err(failed)?;
+        }
+        if settings.uid.is_some() || settings.gid.is_some() {
+            std::os::unix::fs::chown(&place, settings.uid, settings.gid).map_err(failed)?;
+        }
+        if settings.accessed.is_some() || settings.modified.is_some() {
+            let mut times = std::fs::FileTimes::new();
+            if let Some(at) = settings.accessed {
+                times = times.set_accessed(at);
+            }
+            if let Some(at) = settings.modified {
+                times = times.set_modified(at);
+            }
+            let file = std::fs::File::open(&place).map_err(failed)?;
+            file.set_times(times).map_err(failed)?;
+        }
+        self.entry(&path, &place).await
     }
 
     pub async fn mkdir(&self, path: FilePath, mode: Option<u32>) -> Result<Entry, FileFailed> {

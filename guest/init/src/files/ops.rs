@@ -536,6 +536,81 @@ impl Drop for Temporary<'_> {
     }
 }
 
+/// What [`set`] changes: each thing given, and nothing else.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Settings {
+    pub(crate) mode: Option<u32>,
+    pub(crate) size: Option<u64>,
+    pub(crate) accessed: Option<libc::timespec>,
+    pub(crate) modified: Option<libc::timespec>,
+    pub(crate) uid: Option<u32>,
+    pub(crate) gid: Option<u32>,
+}
+
+/// Changes what is at the path, a symlink followed, as the user this runs as
+/// may: its permission bits, its size (a regular file only), its owner and
+/// its times, in that order, each only when given; then its entry as it is.
+/// The file is found once, inside the root, and every change is made to that
+/// one file: what is renamed over the path meanwhile is not touched. The
+/// kernel says what the user may not do (EPERM, EACCES).
+pub(crate) fn set(place: &Place, given: &Given, settings: Settings) -> Result<Entry, Failure> {
+    let path = given.bytes();
+    let absolute = given.absolute(place.home());
+    let file = open(place.root(), &absolute, OFlag::O_PATH).at(path)?;
+    // The file itself, by its descriptor: a path the kernel follows to this
+    // very file, under this thread's own rights.
+    let itself = format!(
+        "/proc/thread-self/fd/{}",
+        std::os::fd::AsRawFd::as_raw_fd(&file)
+    );
+    if let Some(mode) = settings.mode {
+        std::fs::set_permissions(
+            &itself,
+            std::os::unix::fs::PermissionsExt::from_mode(mode & 0o7777),
+        )
+        .at(path)?;
+    }
+    if let Some(size) = settings.size {
+        let kind = Type::of(&fstat(&file).at(path)?);
+        match kind {
+            Type::File => {}
+            Type::Directory => return Err(Failure::At(Kind::IsDirectory, path.to_vec())),
+            Type::Symlink | Type::Other => {
+                return Err(Failure::At(Kind::NotRegular, path.to_vec()));
+            }
+        }
+        let written = File::options().write(true).open(&itself).at(path)?;
+        written.set_len(size).at(path)?;
+    }
+    if settings.uid.is_some() || settings.gid.is_some() {
+        nix::unistd::fchownat(
+            &file,
+            "",
+            settings.uid.map(Uid::from_raw),
+            settings.gid.map(Gid::from_raw),
+            AtFlags::AT_EMPTY_PATH,
+        )
+        .at(path)?;
+    }
+    if settings.accessed.is_some() || settings.modified.is_some() {
+        let omitted = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: libc::UTIME_OMIT,
+        };
+        let times = [
+            settings.accessed.unwrap_or(omitted),
+            settings.modified.unwrap_or(omitted),
+        ];
+        let named = std::ffi::CString::new(itself).map_err(|_| Failure::BadPath)?;
+        // SAFETY: a path and two times that live across the call.
+        let done = unsafe { libc::utimensat(libc::AT_FDCWD, named.as_ptr(), times.as_ptr(), 0) };
+        if done < 0 {
+            return Err(Errno::last()).at(path);
+        }
+    }
+    stat(place, given)
+}
+
 pub(crate) fn remove(place: &Place, given: &Given, recursive: bool) -> Result<Vec<u8>, Failure> {
     let path = given.bytes();
     let Leaf { parent, name } = leaf(&given.absolute(place.home()))

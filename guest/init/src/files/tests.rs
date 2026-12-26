@@ -17,8 +17,8 @@ use virtax_guest_program::failure_detail;
 use virtax_init_proto::files::files_client::FilesClient;
 use virtax_init_proto::files::{
     self as proto, BrowseRequest, BrowseStart, Chunk, Entry, EntryType, ListRequest, MkdirRequest,
-    PageAsk, ReadRequest, RealpathRequest, RemoveRequest, RenameRequest, StatRequest, WriteRequest,
-    read,
+    PageAsk, ReadRequest, RealpathRequest, RemoveRequest, RenameRequest, SetRequest, StatRequest,
+    WriteRequest, read,
 };
 
 use super::passwd::from_tables;
@@ -189,6 +189,15 @@ impl Machine {
             entries.push(entry?);
         }
         Ok(entries)
+    }
+
+    async fn set(&self, mut request: SetRequest) -> Result<Entry, tonic::Status> {
+        request.user = self.user.clone();
+        self.client
+            .clone()
+            .set(request)
+            .await
+            .map(tonic::Response::into_inner)
     }
 
     async fn mkdir(&self, path: &[u8], mode: Option<u32>) -> Result<Entry, tonic::Status> {
@@ -706,6 +715,135 @@ async fn a_write_cut_short_leaves_the_file_as_it_was() {
         b"the old contents"
     );
     drop(sending);
+}
+
+fn set_of(path: &[u8]) -> SetRequest {
+    SetRequest {
+        path: path.to_vec(),
+        ..SetRequest::default()
+    }
+}
+
+#[tokio::test]
+async fn set_changes_the_mode_the_size_and_the_times_and_nothing_else() {
+    let machine = Machine::start().await;
+    machine.write(b"/f", b"0123456789").await.unwrap();
+    fs::set_permissions(machine.at("f"), fs::Permissions::from_mode(0o644)).unwrap();
+    let set = machine
+        .set(SetRequest {
+            mode: Some(0o600),
+            ..set_of(b"/f")
+        })
+        .await
+        .unwrap();
+    assert_eq!((set.mode, set.size), (0o600, 10));
+    assert_eq!(
+        fs::metadata(machine.at("f")).unwrap().mode() & 0o7777,
+        0o600
+    );
+
+    let cut = machine
+        .set(SetRequest {
+            size: Some(4),
+            ..set_of(b"/f")
+        })
+        .await
+        .unwrap();
+    assert_eq!(cut.size, 4);
+    assert_eq!(fs::read(machine.at("f")).unwrap(), b"0123");
+    machine
+        .set(SetRequest {
+            size: Some(6),
+            ..set_of(b"/f")
+        })
+        .await
+        .unwrap();
+    assert_eq!(fs::read(machine.at("f")).unwrap(), b"0123\0\0");
+
+    let then = prost_types::Timestamp {
+        seconds: 1_000_000_000,
+        nanos: 0,
+    };
+    let timed = machine
+        .set(SetRequest {
+            modified: Some(then),
+            ..set_of(b"/f")
+        })
+        .await
+        .unwrap();
+    assert_eq!(timed.modified.map(|at| at.seconds), Some(1_000_000_000));
+    let looked = fs::metadata(machine.at("f")).unwrap();
+    assert_eq!(looked.mtime(), 1_000_000_000);
+    assert_ne!(looked.atime(), 1_000_000_000, "the access time is left");
+    assert_eq!(looked.mode() & 0o7777, 0o600, "the mode is left");
+    machine
+        .set(SetRequest {
+            accessed: Some(then),
+            ..set_of(b"/f")
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::metadata(machine.at("f")).unwrap().atime(),
+        1_000_000_000
+    );
+}
+
+#[tokio::test]
+async fn set_follows_a_symlink_and_a_size_is_for_a_regular_file_only() {
+    let machine = Machine::start().await;
+    machine.write(b"/target", b"x").await.unwrap();
+    symlink("/target", machine.at("link")).unwrap();
+    machine
+        .set(SetRequest {
+            mode: Some(0o640),
+            ..set_of(b"/link")
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::metadata(machine.at("target")).unwrap().mode() & 0o7777,
+        0o640
+    );
+    machine.mkdir(b"/d", None).await.unwrap();
+    let refused = machine
+        .set(SetRequest {
+            size: Some(0),
+            ..set_of(b"/d")
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), Code::FailedPrecondition);
+    let missing = machine.set(set_of(b"/nothing")).await.unwrap_err();
+    assert_eq!(missing.code(), Code::NotFound);
+}
+
+#[tokio::test]
+async fn set_refuses_an_owner_the_user_may_not_give() {
+    let machine = Machine::start().await;
+    machine.write(b"/f", b"x").await.unwrap();
+    // SAFETY: getuid cannot fail.
+    if unsafe { libc::getuid() } == 0 {
+        return;
+    }
+    let refused = machine
+        .set(SetRequest {
+            uid: Some(0),
+            ..set_of(b"/f")
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), Code::PermissionDenied);
+    let me = fs::metadata(machine.at("f")).unwrap();
+    let kept = machine
+        .set(SetRequest {
+            uid: Some(me.uid()),
+            gid: Some(me.gid()),
+            ..set_of(b"/f")
+        })
+        .await
+        .unwrap();
+    assert_eq!((kept.uid, kept.gid), (me.uid(), me.gid()));
 }
 
 #[tokio::test]

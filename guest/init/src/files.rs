@@ -16,7 +16,7 @@ use tonic::{Request, Response, Status, Streaming};
 use virtax_init_proto::files::{
     BrowseRequest, Browsed, Entry, ListRequest, MkdirRequest, OpenRequest, Opened, PieceRead, Read,
     ReadRequest, RealpathAnswer, RealpathRequest, RemoveAnswer, RemoveRequest, RenameRequest,
-    StatRequest, WriteRequest, browse_request, open_request, opened,
+    SetRequest, StatRequest, WriteRequest, browse_request, open_request, opened,
 };
 
 use failure::Failure;
@@ -489,6 +489,47 @@ impl virtax_init_proto::files::files_server::Files for Files {
         let given = Given::parse(path)?;
         once(self.place()?, user, move |place| {
             ops::mkdir(place, &given, mode)
+        })
+        .await
+    }
+
+    async fn set(&self, request: Request<SetRequest>) -> Result<Response<Entry>, Status> {
+        let SetRequest {
+            path,
+            mode,
+            size,
+            accessed,
+            modified,
+            uid,
+            gid,
+            user,
+        } = request.into_inner();
+        let given = Given::parse(path)?;
+        let time = |at: Option<prost_types::Timestamp>| -> Result<Option<libc::timespec>, Status> {
+            at.map(|at| {
+                let nanos = libc::c_long::from(at.nanos);
+                if !(0..1_000_000_000).contains(&nanos) {
+                    return Err(Status::invalid_argument(
+                        "a time's nanoseconds are out of range",
+                    ));
+                }
+                Ok(libc::timespec {
+                    tv_sec: at.seconds,
+                    tv_nsec: nanos,
+                })
+            })
+            .transpose()
+        };
+        let settings = ops::Settings {
+            mode,
+            size,
+            accessed: time(accessed)?,
+            modified: time(modified)?,
+            uid,
+            gid,
+        };
+        once(self.place()?, user, move |place| {
+            ops::set(place, &given, settings)
         })
         .await
     }
