@@ -626,7 +626,6 @@ impl Hosts {
         let mut command = Command::new(&path);
         command
             .args(&started_with.argv[1..])
-            .current_dir(&files)
             .env_clear()
             .env("PATH", PATH)
             .envs(variables)
@@ -635,10 +634,15 @@ impl Hosts {
             .stdout(log.try_clone()?)
             .stderr(log)
             .process_group(0);
-        // The service is set before it is given its user: a process that has
-        // changed its user cannot write its own /proc files any more.
-        // SAFETY: crate::oom::set_own, setgroups, setgid and setuid are
-        // async-signal-safe and touch nothing of the parent's memory.
+        // The service is set before it is given its user, as a process that
+        // has changed its user cannot write its own /proc files any more; it
+        // goes into its files as that user, as one that cannot reach them is
+        // not started there.
+        let into =
+            std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(files.as_os_str()))?;
+        // SAFETY: crate::oom::set_own, setgroups, setgid, setuid and chdir are
+        // async-signal-safe and touch nothing of the parent's memory; `into`
+        // is NUL-terminated and moved into the closure.
         unsafe {
             command.pre_exec(move || {
                 crate::oom::set_own(crate::oom::HOST_SERVICE);
@@ -647,6 +651,9 @@ impl Hosts {
                         || libc::setgid(gid) != 0
                         || libc::setuid(uid) != 0)
                 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::chdir(into.as_ptr()) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
                 Ok(())
@@ -660,6 +667,11 @@ impl Hosts {
             .spawn()
             .with_context(|| format!("{program} could not be started"))?;
         let pid = child.id();
+        crate::oom::said(
+            &format!("the host service {name}"),
+            pid,
+            crate::oom::HOST_SERVICE,
+        );
         let started = started_at(pid).context("the host service ended at once")?;
         write_private(&place.record, &serde_json::to_vec(&started_with)?)?;
         write_private(&place.pid, format!("{pid} {started}").as_bytes())?;

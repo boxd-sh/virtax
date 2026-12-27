@@ -205,6 +205,9 @@ impl Processes for Program {
         let mut child = command
             .spawn()
             .with_context(|| format!("{} does not start", self.program.display()))?;
+        if let Some(pid) = child.id() {
+            crate::oom::said("a vmm", pid, crate::oom::VMM);
+        }
         let socket = socket.to_owned();
         tokio::spawn(async move {
             let ended = child.wait().await;

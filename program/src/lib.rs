@@ -597,6 +597,8 @@ fn bracketed(host: &str) -> String {
 pub mod allocated;
 pub mod checked;
 pub mod kept_free;
+#[cfg(unix)]
+pub mod oom;
 #[cfg(feature = "pair")]
 pub mod pair;
 pub mod passed;

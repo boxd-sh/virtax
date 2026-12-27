@@ -15,6 +15,7 @@ thiserror.workspace = true
 tracing.workspace = true
 virtax-bucket.workspace = true
 virtax-pool.workspace = true
+virtax-program.workspace = true
 virtax-storage.workspace = true
 
 [dev-dependencies]
