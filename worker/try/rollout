@@ -1024,6 +1024,23 @@ for m in json.load(sys.stdin).get("machines", []):
     print("\t".join([m.get("name") or m.get("id"), m.get("phase") or "stopped", m.get("on") or "-"]))'
 }
 
+# Where HOST's vmms keep the assets they saw, one a line: the cache its worker names (--vmm-assets), the worker's
+# disk (/var/lib/virtax/vmm-assets, for builds that keep them there) and tmpfs (/run/virtax/assets, for builds
+# before); each once, while workers of both kinds of build exist.
+seen_caches() {
+    local host=$1 named
+    named=$(systemctl show -p ExecStart --value "virtax-worker-$host" 2>/dev/null | grep -o -- '--vmm-assets [^ ;]*' | cut -d' ' -f2)
+    printf '%s\n' ${named:+"$named"} /var/lib/virtax/vmm-assets /run/virtax/assets | awk '!seen[$0]++'
+}
+
+# The newest .seen pointer in the caches given, by its time: none when they have none.
+newest_seen() {
+    local cache
+    for cache in "$@"; do
+        stat -c '%Y %n' "$cache"/*.seen 2>/dev/null
+    done | sort -n | tail -n 1 | cut -d' ' -f2-
+}
+
 on_worker_host() {
     local host=$1 node_dir=$2 sha=$3
     local run=$node_dir/run/$host unit pid
@@ -1041,10 +1058,11 @@ on_worker_host() {
     printf '  kernel %s; module %s; bin/virtax_host.ko %s\n' "$(uname -r)" "$(module_loaded_from "$node_dir/bin")" \
         "$(sha256sum "$node_dir/bin/virtax_host.ko" 2>/dev/null | cut -c1-16)"
     printf '  assets %s (one digest of every file under bin/assets)\n' "$(cd "$node_dir/bin/assets" && find . -type f | LC_ALL=C sort | xargs -d '\n' sha256sum | sha256sum | cut -c1-16)"
-    local pointer
-    pointer=$(stat -c '%Y %n' /run/virtax/assets/*.seen 2>/dev/null | sort -n | tail -n 1 | cut -d' ' -f2)
+    local pointer caches
+    mapfile -t caches < <(seen_caches "$host")
+    pointer=$(newest_seen "${caches[@]}")
     if [ -n "$pointer" ]; then
-        printf '  newest seen assets: %s -> %s (the vmm'"'"'s name of the image last built here)\n' "$(basename "$pointer" .seen | cut -c1-16)" "$(head -c 64 "$pointer" | cut -c1-16)"
+        printf '  newest seen assets: %s -> %s (the vmm'"'"'s name of the image last built here, in %s)\n' "$(basename "$pointer" .seen | cut -c1-16)" "$(head -c 64 "$pointer" | cut -c1-16)" "$(dirname "$pointer")"
     fi
     printf '  library %s\n' "$(systemctl show -p ExecStart --value "virtax-worker-$host" | grep -o -- '--library [0-9a-f]*' | cut -d' ' -f2 | cut -c1-16)"
     printf '  [own] move_* keys: %s\n' "$(sed -n '/^\[own\]/,/^\[/p' "$run/worker/node.toml" | grep -E '^move_' | tr '\n' ' ' || :)"
@@ -1108,7 +1126,7 @@ status() {
     local shown digests=()
     for host in "${workers[@]}"; do
         say "$host (staged: $(ssh "$host" 'ls -d /var/tmp/virtax-*/SHA256SUMS 2>/dev/null' | sed 's|/var/tmp/virtax-||; s|/SHA256SUMS||' | cut -c1-12 | tr '\n' ' '))"
-        shown=$(ssh "$host" "sudo bash -s" <<<"$(shipped pids_named on_worker_host module_loaded_from module_way module_differs package_source_here); on_worker_host $host $node_dir '$sha'") || fail "$host could not be read for its status: its host script stopped (see above)"
+        shown=$(ssh "$host" "sudo bash -s" <<<"$(shipped pids_named seen_caches newest_seen on_worker_host module_loaded_from module_way module_differs package_source_here); on_worker_host $host $node_dir '$sha'") || fail "$host could not be read for its status: its host script stopped (see above)"
         printf '%s\n' "$shown"
         digests+=("$(grep -o 'assets [0-9a-f]*' <<<"$shown")")
     done
