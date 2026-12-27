@@ -1662,9 +1662,19 @@ fn calls_held_on_a_key_come_back_apart() {
             })
         })
         .collect();
+    // Each is refused by its deadline: Throttled, or Late where its last try
+    // was still on its way at the deadline (a try sent and not answered may
+    // have landed, so the call does not say the store refused it whole).
+    // Either way the store took no delete of the key, and it is still there.
     for delete in deletes {
-        assert_eq!(delete.join().expect("a delete"), Err(Failure::Throttled));
+        let ended = delete.join().expect("a delete");
+        assert!(
+            matches!(ended, Err(Failure::Throttled | Failure::Late)),
+            "{ended:?}"
+        );
     }
+    assert_eq!(rig.count("p/a", "delete"), 0, "no delete taken");
+    assert!(rig.stand_in.object("p/a").is_some(), "the key is there");
     let refused: Vec<Instant> = rig
         .stand_in
         .landings()
