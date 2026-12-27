@@ -538,7 +538,7 @@ nguid = "00000000-0000-4000-8000-0000000000aa"
 
     let w0_cfg: Configuration =
         toml::from_str(&rendered.workers[0].worker_toml).expect("valid worker-0.toml");
-    assert_eq!(w0_cfg.own.overcommit, Overcommit::Times(3.5));
+    assert_eq!(w0_cfg.own.overcommit(), Overcommit::Times(3.5));
     assert_eq!(
         w0_cfg.own.put_away,
         Some(PutAway {
@@ -582,7 +582,7 @@ nguid = "00000000-0000-4000-8000-0000000000aa"
 
     let w1_cfg: Configuration =
         toml::from_str(&rendered.workers[1].worker_toml).expect("valid worker-1.toml");
-    assert_eq!(w1_cfg.own.overcommit, Overcommit::Disabled);
+    assert_eq!(w1_cfg.own.overcommit(), Overcommit::Disabled);
     assert_eq!(w1_cfg.own.move_way, MoveWay::Straight);
     assert_eq!(w1_cfg.own.move_connections, MoveConnections::Shared);
     assert!(rendered.workers[1].worker_env.contains("--outside ens3"));
@@ -970,7 +970,7 @@ size = "32GiB"
     assert_eq!(config.own.move_reader(), Ok(MoveReader::Mapping));
     assert_eq!(config.own.move_self_check(), Ok(false));
     assert_eq!(config.own.put_away, None);
-    assert_eq!(config.own.overcommit, Overcommit::default());
+    assert_eq!(config.own.overcommit(), Overcommit::Times(1.0));
     assert_eq!(config.own.worker().spare, 2);
     assert_eq!(config.own.longest(), 8);
 }

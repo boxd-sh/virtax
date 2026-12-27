@@ -310,7 +310,8 @@ pub struct WorkerNode {
     pub outside: Option<String>,
     /// Number of VMM processes started in advance on this worker (defaults to 2)
     pub spare: Option<u32>,
-    /// Memory overcommit ratio (`>= 1.0`, or `"disabled"`; defaults to `2.0`)
+    /// Memory overcommit ratio (`>= 1.0`, or `"disabled"`; when left out, `2.0` on a worker with `put_away` and `1.0`
+    /// on one without, as the worker decides)
     pub overcommit: Option<Overcommit>,
     /// Optional host-module swap file for cold guest memory pages (`{ file, size, keep? }`)
     pub put_away: Option<PutAway>,

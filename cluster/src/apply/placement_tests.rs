@@ -414,6 +414,51 @@ fn what_its_machines_are_given_may_be_more_than_the_worker_has_up_to_the_ratio()
     no_room(make(&mut state, 1).remove(0));
 }
 
+/// A worker that says a lower ratio than it said before, as one without
+/// `put_away` that runs a build whose ratio is 1 unless given: no machine it
+/// was given is moved or stopped, and a new one is refused, its short naming
+/// what it has given and what it may give.
+#[test]
+fn a_worker_whose_ratio_falls_keeps_its_machines_and_takes_no_new_one() {
+    let mut state = one_worker(Some(proto::overcommit::Most::Times(2.0)));
+    let made = make(&mut state, 20);
+    assert!(
+        made.iter()
+            .all(|outcome| matches!(outcome, Outcome::Done(_))),
+        "20 GiB given on 10 GiB, at the ratio of 2"
+    );
+    let placed = |state: &State| -> Vec<(String, Option<String>, i32)> {
+        state
+            .table::<Machines>()
+            .in_order()
+            .map(|machine| (machine.id.clone(), machine.on.clone(), machine.phase))
+            .collect()
+    };
+    let before = placed(&state);
+    overcommit(&mut state, "w", proto::overcommit::Most::Times(1.0));
+    assert_eq!(
+        placed(&state),
+        before,
+        "every machine stays where it is, as it is"
+    );
+    assert_eq!(super::place::given_to(&state, "w"), 20 << 30);
+    no_room(make(&mut state, 1).remove(0));
+    let member = state
+        .table::<Members>()
+        .get(&String::from("w"))
+        .cloned()
+        .expect("the worker");
+    assert_eq!(
+        super::place::short_of(&state, "w", &member, 1, 1 << 30),
+        Some(super::place::Short::MayGive {
+            given: 20 << 30,
+            total: 10 << 30,
+            times: 1.0,
+            needs: 1 << 30,
+        })
+    );
+}
+
 #[test]
 fn with_the_ratio_disabled_only_the_memory_in_use_keeps_a_machine_out() {
     let mut state = one_worker(Some(proto::overcommit::Most::Disabled(true)));

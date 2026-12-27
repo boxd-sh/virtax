@@ -984,7 +984,7 @@ async fn run_loaded(
                 },
             )
             .await?;
-            real.overcommits(own.overcommit);
+            real.overcommits(own.overcommit());
             let network = match flags.network {
                 true => Some(Networked {
                     said: endpoint.as_ref().map(|configured| {

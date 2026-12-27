@@ -581,6 +581,18 @@ impl Default for Overcommit {
 }
 
 impl Overcommit {
+    /// A worker's ratio when its configuration gives none: 2 on a worker that
+    /// puts memory away, which gives back what nothing reads any more, and 1
+    /// on one that does not, where nothing gives back what a machine wrote,
+    /// so that machines writing all of their memory never take more than the
+    /// host has.
+    pub fn unless_given(puts_away: bool) -> Self {
+        match puts_away {
+            true => Self::Times(2.0),
+            false => Self::Times(1.0),
+        }
+    }
+
     pub fn proto(self) -> crate::proto::Overcommit {
         use crate::proto::overcommit::Most;
         crate::proto::Overcommit {
@@ -680,9 +692,10 @@ pub struct Own {
     #[serde(default = "kept_in")]
     pub keep: PathBuf,
     /// How far placement may promise this worker's memory past what it has:
-    /// a number no less than 1, or "disabled"; 2 unless given.
-    #[serde(default)]
-    pub overcommit: Overcommit,
+    /// a number no less than 1, or "disabled". Unless given, as
+    /// [`Own::overcommit`] says.
+    #[serde(default, rename = "overcommit")]
+    overcommit_given: Option<Overcommit>,
     #[serde(default)]
     pub put_away: Option<PutAway>,
     /// The endpoint of this worker's host in a fabric: see [`Own::evpn`].
@@ -812,6 +825,14 @@ fn kept_in() -> PathBuf {
 }
 
 impl Own {
+    /// How far placement may promise this worker's memory past what it has:
+    /// what the configuration gives, whatever it is, else
+    /// [`Overcommit::unless_given`] by whether the worker puts memory away.
+    pub fn overcommit(&self) -> Overcommit {
+        self.overcommit_given
+            .unwrap_or_else(|| Overcommit::unless_given(self.put_away.is_some()))
+    }
+
     pub fn ingress(&self) -> IngressConfig {
         IngressConfig {
             addresses: self.addresses.clone(),
