@@ -47,6 +47,30 @@ fn point_of(staged: &Staged, point: &str) -> Option<model::Point> {
         .cloned()
 }
 
+/// Waits until the worker's own node holds what `holds` looks for in its
+/// view: what the cluster agreed while the worker was down. A worker whose
+/// node applies such a change only after it has started the machine again
+/// cannot tell it from one of the run that follows (the late case the
+/// release after 0.1.24 mends), and these tests are of the case it can.
+async fn until_its_node_holds(
+    staged: &Staged,
+    what: &str,
+    holds: impl Fn(&crate::state::State) -> bool,
+) {
+    let held = tokio::time::timeout(PATIENCE, async {
+        while !holds(&crate::cluster::Cluster::state(&*staged.real)) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(held.is_ok(), "the worker's node holds {what}");
+}
+
+/// The point `point` in the view of the worker's own node.
+fn holds_point(point: &'static str) -> impl Fn(&crate::state::State) -> bool {
+    move |state| state.points.contains_key(&PointId::from(point))
+}
+
 /// What the worker says of `machine`'s captures, as it tells the cluster.
 fn waiting_of(_: &Staged, machine: &str) -> Option<String> {
     crate::waiting::reason(&MachineId::from(machine), crate::waiting::Source::Capture)
@@ -73,6 +97,7 @@ async fn a_capture_asked_of_a_run_that_ended_unseen_is_never_taken_of_the_next()
             },
         ))
         .await;
+    until_its_node_holds(&staged, "the capture", holds_point("pnt-run")).await;
     staged.start_worker();
     staged.until_phase("mch-run", model::Phase::Running).await;
     let said = tokio::time::timeout(PATIENCE, async {
@@ -119,6 +144,13 @@ async fn a_hibernation_asked_of_a_run_that_ended_unseen_stops_the_machine_saying
     staged.stop_worker().await;
     kill_vmm(&staged, "mch-run-h").await;
     staged.hibernate("mch-run-h").await;
+    until_its_node_holds(&staged, "the hibernation", |state| {
+        state
+            .machines
+            .get(&MachineId::from("mch-run-h"))
+            .is_some_and(|machine| machine.wanted == crate::state::Phase::Hibernated)
+    })
+    .await;
     staged.start_worker();
     staged.until_phase("mch-run-h", model::Phase::Stopped).await;
     let placed = staged.placed("mch-run-h").expect("the machine is there");
@@ -155,6 +187,7 @@ async fn a_capture_asked_while_the_start_is_tried_again_is_of_the_run_to_come() 
             "pnt-before",
         )))
         .await;
+    until_its_node_holds(&staged, "the capture", holds_point("pnt-before")).await;
     staged
         .processes
         .starts
