@@ -174,7 +174,7 @@ class AsyncWire:
         target = _target(address, dialing.port)
         channel = self._channels.get(target)
         if channel is None:
-            channel = io.Channel(target, None)
+            channel = io.Channel(target, None, pinged=True)
             self._channels[target] = channel
         return channel
 
@@ -188,7 +188,7 @@ class AsyncWire:
                 credentials = grpc.ssl_channel_credentials(root_certificates=dialing.outside_roots)
             channel = self._channels.get(target)
             if channel is None:
-                channel = io.Channel(target, credentials)
+                channel = io.Channel(target, credentials, pinged=False)
                 self._channels[target] = channel
             return channel
         address = self._leader or self._known[self._next % len(self._known)]
