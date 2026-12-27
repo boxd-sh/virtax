@@ -467,8 +467,7 @@ mod tests {
                 fake.clone(),
                 &stop,
             );
-            let kept = until_kept(&next, "echo").await;
-            assert_ne!(kept, before, "{changed}");
+            let kept = until_kept_anew(&next, "echo", &before).await;
             let manifest: serde_json::Value =
                 serde_json::from_slice(&fs::read(kept.join("services/echo.json")).unwrap())
                     .unwrap();
@@ -480,6 +479,19 @@ mod tests {
             );
         }
         stop.cancel();
+    }
+
+    /// The files `service` is kept with once they are other than `before`:
+    /// a worker's next start offers the files kept before at once, then the
+    /// ones it keeps anew.
+    async fn until_kept_anew(guests: &Guests, service: &str, before: &Path) -> PathBuf {
+        for _ in 0..200 {
+            if let Some(kept) = guests.kept(service).filter(|kept| kept != before) {
+                return kept;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{service} was never kept anew");
     }
 
     async fn until_kept(guests: &Guests, service: &str) -> PathBuf {
