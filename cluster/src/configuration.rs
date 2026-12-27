@@ -560,6 +560,25 @@ impl From<bool> for UsageReports {
 }
 
 impl Common {
+    /// Whether every host service runs as a system user of its own: no two
+    /// names give the same user by [`host_service_user`], the one rule the
+    /// worker makes its users by.
+    pub fn host_services_apart(&self) -> Result<(), SharedUser> {
+        let mut users: BTreeMap<String, &ServiceName> = BTreeMap::new();
+        for service in &self.host_services {
+            let user = host_service_user(service.name.as_str());
+            if let Some(first) = users.get(&user) {
+                return Err(SharedUser {
+                    first: first.to_string(),
+                    second: service.name.to_string(),
+                    user,
+                });
+            }
+            users.insert(user, &service.name);
+        }
+        Ok(())
+    }
+
     /// Whether the node key can be carried as a call's proof, as every
     /// start makes it one ([`crate::proof::NodeProof::new`]): the one rule.
     pub fn node_key_carried(&self) -> Result<(), UnprovableKey> {
@@ -951,6 +970,12 @@ pub enum Unreadable {
         source: OnlyMissing,
     },
     #[error("cannot use {}", path.display())]
+    HostServices {
+        path: PathBuf,
+        #[source]
+        source: SharedUser,
+    },
+    #[error("cannot use {}", path.display())]
     NodeKey {
         path: PathBuf,
         #[source]
@@ -1017,6 +1042,35 @@ pub struct ApiListenClash {
     pub at: std::net::SocketAddr,
     pub what: &'static str,
     pub theirs: std::net::SocketAddr,
+}
+
+/// The system user a host service named `name` runs as: `virtax-` and the
+/// name, lowercased, every character a user's name cannot hold made `-`, and
+/// cut to the 32 bytes a user's name may have. The worker makes its users by
+/// this, and a configuration in which two services would share one does not
+/// read ([`Common::host_services_apart`]).
+pub fn host_service_user(name: &str) -> String {
+    let mut user: String = format!("virtax-{name}")
+        .chars()
+        .map(|character| match character {
+            'a'..='z' | '0'..='9' | '-' | '_' => character,
+            'A'..='Z' => character.to_ascii_lowercase(),
+            _ => '-',
+        })
+        .collect();
+    user.truncate(32);
+    user
+}
+
+/// Two host services of a configuration that would run as one system user.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "the host services {first:?} and {second:?} would run as one system user, {user}, and each host service runs as a user of its own: rename one of them (a service's user is virtax- and its name, lowercased, each character other than a-z, 0-9, - and _ made -, cut at 32 bytes)"
+)]
+pub struct SharedUser {
+    pub first: String,
+    pub second: String,
+    pub user: String,
 }
 
 /// A node key no call between two nodes can carry as its proof: a node with
@@ -1139,6 +1193,13 @@ impl Configuration {
             .common
             .node_key_carried()
             .map_err(|source| Unreadable::NodeKey {
+                path: path.to_owned(),
+                source,
+            })?;
+        configuration
+            .common
+            .host_services_apart()
+            .map_err(|source| Unreadable::HostServices {
                 path: path.to_owned(),
                 source,
             })?;
@@ -1282,6 +1343,9 @@ mod binding_tests;
 
 #[cfg(test)]
 mod node_key_tests;
+
+#[cfg(test)]
+mod host_users_tests;
 
 #[cfg(test)]
 mod api_listen_tests;

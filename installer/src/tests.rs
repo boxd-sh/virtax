@@ -1487,3 +1487,42 @@ addresses = ["203.0.113.10"]
         "{refused:#}"
     );
 }
+
+/// Each host service runs as a system user of its own: a cluster file in
+/// which two host services would run as one is refused before any host is
+/// touched, in the words every node's start would say, naming both.
+#[test]
+fn rejects_two_host_services_that_would_run_as_one_user() {
+    let spec = |first: &str, second: &str| {
+        format!(
+            r#"
+[[cluster.host_services]]
+name = "{first}"
+at = "10.64.0.10"
+image = "ghcr.io/example/one:latest"
+
+[[cluster.host_services]]
+name = "{second}"
+at = "10.64.0.11"
+image = "ghcr.io/example/two:latest"
+
+[[control]]
+name = "ctl-0"
+ssh = "ubuntu@10.0.0.1"
+at = "10.0.0.1"
+"#
+        )
+    };
+    let err = ClusterSpec::parse(&spec(
+        "tenant-metrics-collector-east",
+        "tenant-metrics-collector-west",
+    ))
+    .expect_err("one user for two services must be rejected");
+    assert!(
+        err.to_string().contains(
+            "the host services \"tenant-metrics-collector-east\" and \"tenant-metrics-collector-west\" would run as one system user, virtax-tenant-metrics-collector-"
+        ),
+        "{err}"
+    );
+    assert!(ClusterSpec::parse(&spec("mesh-a", "mesh-b")).is_ok());
+}

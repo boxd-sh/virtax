@@ -60,16 +60,7 @@ pub struct System;
 
 impl System {
     fn name(service: &str) -> String {
-        let mut name: String = format!("virtax-{service}")
-            .chars()
-            .map(|character| match character {
-                'a'..='z' | '0'..='9' | '-' | '_' => character,
-                'A'..='Z' => character.to_ascii_lowercase(),
-                _ => '-',
-            })
-            .collect();
-        name.truncate(32);
-        name
+        virtax_cluster::configuration::host_service_user(service)
     }
 
     fn id(flag: &str, user: &str) -> anyhow::Result<u32> {

@@ -47,6 +47,8 @@ pub enum Unusable {
     #[error(transparent)]
     NodeKey(#[from] virtax_cluster::configuration::UnprovableKey),
     #[error(transparent)]
+    HostServices(#[from] virtax_cluster::configuration::SharedUser),
+    #[error(transparent)]
     NotABlock(#[from] NotABlock),
     #[error("not an address: {0}")]
     NotAnAddress(String),
@@ -79,6 +81,7 @@ impl Configuration {
 
     fn read(cluster: virtax_cluster::Configuration) -> Result<Self, Unusable> {
         cluster.common.node_key_carried()?;
+        cluster.common.host_services_apart()?;
         if cluster.gives_an_endpoint() {
             return Err(Unusable::OnlyAWorker);
         }
