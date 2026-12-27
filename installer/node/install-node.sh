@@ -2066,6 +2066,8 @@ PartOf=$worker
 
 [Service]
 Type=simple
+# Ended by the kernel only when nothing else is left, as the worker's unit.
+OOMScoreAdjust=-900
 Environment=VIRTAX_LOG=info
 ExecStart=$program speaker --config $config
 Restart=on-failure

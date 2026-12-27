@@ -16,6 +16,7 @@ mod memory;
 mod metered;
 mod names;
 mod net;
+mod oom;
 mod peers;
 mod pinned;
 mod progress;

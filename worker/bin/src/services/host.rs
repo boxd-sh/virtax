@@ -635,8 +635,22 @@ impl Hosts {
             .stdout(log.try_clone()?)
             .stderr(log)
             .process_group(0);
-        if let Some((uid, gid)) = user {
-            command.uid(uid).gid(gid);
+        // The service is set before it is given its user: a process that has
+        // changed its user cannot write its own /proc files any more.
+        // SAFETY: crate::oom::set_own, setgroups, setgid and setuid are
+        // async-signal-safe and touch nothing of the parent's memory.
+        unsafe {
+            command.pre_exec(move || {
+                crate::oom::set_own(crate::oom::HOST_SERVICE);
+                if let Some((uid, gid)) = user
+                    && (libc::setgroups(0, std::ptr::null()) != 0
+                        || libc::setgid(gid) != 0
+                        || libc::setuid(uid) != 0)
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
         }
         if let Some((pid, started)) = replacing {
             end(name, pid, started);

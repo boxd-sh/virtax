@@ -170,10 +170,12 @@ impl Processes for Program {
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log);
-        // SAFETY: setsid is async-signal-safe and touches nothing of the parent's memory.
+        // SAFETY: setsid and crate::oom::set_own are async-signal-safe and touch nothing of the
+        // parent's memory.
         unsafe {
             command.as_std_mut().pre_exec(|| {
                 nix::unistd::setsid()?;
+                crate::oom::set_own(crate::oom::VMM);
                 Ok(())
             });
         }

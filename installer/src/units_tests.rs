@@ -448,3 +448,64 @@ fn a_worker_s_host_and_an_ingress_node_s_are_given_the_unit_by_their_release_and
         2
     );
 }
+
+/// Every value `key=` is given in a unit's `[Service]`.
+fn service_says<'a>(unit: &'a str, key: &str) -> Vec<&'a str> {
+    let service = unit
+        .split_once("\n[Service]\n")
+        .map_or("", |(_, rest)| rest.split("\n[").next().unwrap_or(""));
+    service
+        .lines()
+        .filter_map(|line| line.strip_prefix(key)?.strip_prefix('='))
+        .collect()
+}
+
+/// Every unit of a program of ours that stays running, and the oneshot that loads the boot's table, is ended by the
+/// kernel only when nothing else is left: a machine's vmm, which the worker raises, goes first.
+#[test]
+fn every_program_of_ours_is_the_last_the_kernel_ends_when_a_host_runs_out_of_memory() {
+    let units = [
+        (
+            "virtax-control",
+            include_str!("../node/systemd/virtax-control.service"),
+        ),
+        (
+            "virtax-console",
+            include_str!("../node/systemd/virtax-console.service"),
+        ),
+        (
+            "virtax-ingress",
+            include_str!("../node/systemd/virtax-ingress.service"),
+        ),
+        ("virtax-storage", STORAGE_UNIT),
+        ("virtax-worker", WORKER_UNIT),
+        (
+            "virtax-unanswered",
+            include_str!("../node/systemd/virtax-unanswered.service"),
+        ),
+    ];
+    for (name, unit) in units {
+        assert_eq!(service_says(unit, "OOMScoreAdjust"), ["-900"], "{name}");
+    }
+    let script = include_str!("../node/install-node.sh");
+    let start = script
+        .find("\nendpoint_speaker_unit() {")
+        .expect("the speaker's unit");
+    let speaker = &script[start..start + script[start..].find("\n}\n").expect("its end")];
+    assert_eq!(
+        service_says(speaker, "OOMScoreAdjust"),
+        ["-900"],
+        "virtax-speaker"
+    );
+    let systemd = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/node/systemd"))
+        .expect("the units")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".service"))
+        .count();
+    assert_eq!(
+        systemd,
+        units.len(),
+        "a unit the installer writes is named here"
+    );
+}

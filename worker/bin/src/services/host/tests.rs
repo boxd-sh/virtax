@@ -5,6 +5,7 @@ use super::*;
 const SERVE: &str = r#"#!/bin/sh
 env > "$OUT/env.$$"
 pwd > "$OUT/pwd.$$"
+cat /proc/self/oom_score_adj > "$OUT/oom.$$"
 id -u > "$OUT/uid.$$"
 id -G > "$OUT/groups.$$"
 printf '%s\n' "$@" > "$OUT/.args.$$"
@@ -161,6 +162,25 @@ impl Drop for Trial {
             );
         }
     }
+}
+
+/// A host service, the user's program, is ended by the kernel as any program
+/// of the host is, never kept from it as the worker that starts it is: this
+/// test's own process is raised first, so that the service's 0 is the
+/// worker's doing and not what it inherited.
+#[tokio::test]
+async fn a_host_service_is_ended_as_any_program_of_the_host() {
+    std::fs::write("/proc/self/oom_score_adj", "100").expect("a process may raise its own");
+    let trial = Trial::new();
+    trial
+        .secrets
+        .lock()
+        .unwrap()
+        .insert(("st".to_owned(), "tok".to_owned()), b"s3cret".to_vec());
+    let stop = CancellationToken::new();
+    trial.hosts().keep(&[trial.service("")], &stop);
+    trial.until_started(1).await;
+    assert_eq!(trial.started("oom")[0].trim(), "0");
 }
 
 #[tokio::test]
@@ -540,6 +560,8 @@ async fn as_root_a_host_service_runs_as_its_own_user_and_in_no_other_group() {
         0,
         "the test starts a process as another user, so it runs as root"
     );
+    // As the worker's unit has it: the service, given its user, is still at 0.
+    fs::write("/proc/self/oom_score_adj", "-900").expect("root may lower its own");
     let trial = Trial::new();
     fs::set_permissions(trial.place.path(), fs::Permissions::from_mode(0o755)).unwrap();
     fs::set_permissions(&trial.out, fs::Permissions::from_mode(0o777)).unwrap();
@@ -555,6 +577,7 @@ async fn as_root_a_host_service_runs_as_its_own_user_and_in_no_other_group() {
     trial.until_started(1).await;
     assert_eq!(trial.started("uid")[0].trim(), NOBODY.to_string());
     assert_eq!(trial.started("groups")[0].trim(), NOBODY.to_string());
+    assert_eq!(trial.started("oom")[0].trim(), "0");
     let directory = trial.place.path().join("host/echo");
     assert_eq!(
         std::os::unix::fs::MetadataExt::uid(&fs::metadata(directory.join("files")).unwrap()),
