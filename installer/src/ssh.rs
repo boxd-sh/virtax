@@ -6,8 +6,10 @@ use anyhow::{Context, Result, bail};
 use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, Command};
 
+/// What every call's ssh is given, beside where its shared connection's
+/// socket is ([`base_args`]).
 #[cfg(unix)]
-pub(crate) const SSH_BASE_ARGS: &[&str] = &[
+const SSH_COMMON_ARGS: &[&str] = &[
     "-o",
     "BatchMode=yes",
     "-o",
@@ -20,15 +22,217 @@ pub(crate) const SSH_BASE_ARGS: &[&str] = &[
     "ControlMaster=auto",
     "-o",
     "ControlPersist=60",
-    "-o",
-    "ControlPath=/tmp/virtax-ssh-%C",
 ];
+
+/// What every call's ssh is given: one connection to each host, shared by
+/// the installer's commands, its socket in a directory of the installer's
+/// user's own ([`sockets`]), never in one another user can write.
+#[cfg(unix)]
+pub(crate) fn base_args() -> Result<Vec<String>> {
+    Ok(args_with(&sockets()?))
+}
+
+/// [`base_args`] with its sockets in `sockets`.
+#[cfg(unix)]
+fn args_with(sockets: &std::path::Path) -> Vec<String> {
+    let mut args: Vec<String> = SSH_COMMON_ARGS
+        .iter()
+        .map(|arg| (*arg).to_owned())
+        .collect();
+    args.push(String::from("-o"));
+    args.push(format!(
+        "ControlPath={}/%C",
+        sockets.display().to_string().replace('%', "%%")
+    ));
+    args
+}
+
+#[cfg(windows)]
+pub(crate) fn base_args() -> Result<Vec<String>> {
+    Ok(SSH_BASE_ARGS.iter().map(|arg| (*arg).to_owned()).collect())
+}
+
+/// Where the sockets the installer's ssh connections share are kept: a
+/// directory of the installer's user's own, which only that user can enter.
+#[cfg(unix)]
+#[derive(Debug)]
+pub(crate) enum Sockets {
+    /// `$XDG_RUNTIME_DIR/virtax-ssh`, kept from run to run.
+    Kept(std::path::PathBuf),
+    /// One made for the run, removed when it ends.
+    Run(tempfile::TempDir),
+}
+
+#[cfg(unix)]
+impl Sockets {
+    pub(crate) fn path(&self) -> &std::path::Path {
+        match self {
+            Self::Kept(path) => path,
+            Self::Run(made) => made.path(),
+        }
+    }
+}
+
+#[cfg(unix)]
+static SOCKETS: std::sync::Mutex<Option<Sockets>> = std::sync::Mutex::new(None);
+
+/// The directory of the installer's sockets, made and checked at its first
+/// ask ([`made_sockets`]), the same for the rest of the run.
+#[cfg(unix)]
+fn sockets() -> Result<std::path::PathBuf> {
+    let mut sockets = SOCKETS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if sockets.is_none() {
+        *sockets = Some(made_sockets(
+            std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from),
+            std::path::Path::new("/tmp"),
+        )?);
+    }
+    Ok(sockets
+        .as_ref()
+        .map(|sockets| sockets.path().to_owned())
+        .unwrap_or_default())
+}
+
+/// Ends the run's own directory of sockets, if one was made for it.
+#[cfg(unix)]
+pub(crate) fn ended() {
+    drop(
+        SOCKETS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take(),
+    );
+}
+
+#[cfg(windows)]
+pub(crate) fn ended() {}
+
+/// The directory the installer's ssh keeps its sockets in: `virtax-ssh` in
+/// `runtime` (the user's XDG_RUNTIME_DIR) when there is one, made 0700; else
+/// one made for the run under `run_in`, 0700 and of a name no one can know.
+/// Either is checked before any ssh starts ([`private`]): what is not the
+/// user's alone is refused, never used.
+#[cfg(unix)]
+pub(crate) fn made_sockets(
+    runtime: Option<std::path::PathBuf>,
+    run_in: &std::path::Path,
+) -> Result<Sockets> {
+    use std::os::unix::fs::DirBuilderExt;
+    let Some(runtime) = runtime.filter(|runtime| runtime.is_absolute()) else {
+        let made = tempfile::Builder::new()
+            .prefix("virtax-ssh-")
+            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .tempdir_in(run_in)
+            .with_context(|| {
+                format!(
+                    "a directory for the installer's ssh connections cannot be made in {}",
+                    run_in.display()
+                )
+            })?;
+        private(made.path())?;
+        return Ok(Sockets::Run(made));
+    };
+    holding(&runtime)?;
+    let sockets = runtime.join("virtax-ssh");
+    match std::fs::DirBuilder::new().mode(0o700).create(&sockets) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "the directory for the installer's ssh connections, {}, cannot be made",
+                    sockets.display()
+                )
+            });
+        }
+    }
+    private(&sockets)?;
+    Ok(Sockets::Kept(sockets))
+}
+
+/// Refuses `directory`, in words, unless it is a directory of the user's own
+/// (not a link to one) that only the user can enter, holding nothing that is
+/// another's: what its connections share is then the user's alone.
+#[cfg(unix)]
+pub(crate) fn private(directory: &std::path::Path) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let refused = |why: String| {
+        anyhow::anyhow!(
+            "virtax-install keeps what its ssh connections share in {}, which {why}: it must be a directory of the user's own that only the user can enter (mode 0700); remove it, or set XDG_RUNTIME_DIR to a directory of the user's own",
+            directory.display()
+        )
+    };
+    let own = own_uid();
+    let found = std::fs::symlink_metadata(directory)
+        .with_context(|| format!("{} cannot be looked at", directory.display()))?;
+    if found.file_type().is_symlink() {
+        return Err(refused(String::from("is a link")));
+    }
+    if !found.is_dir() {
+        return Err(refused(String::from("is not a directory")));
+    }
+    if found.uid() != own {
+        return Err(refused(format!("is uid {}'s", found.uid())));
+    }
+    if found.permissions().mode() & 0o777 != 0o700 {
+        return Err(refused(format!(
+            "has mode {:04o}",
+            found.permissions().mode() & 0o777
+        )));
+    }
+    for entry in std::fs::read_dir(directory)
+        .with_context(|| format!("{} cannot be read", directory.display()))?
+    {
+        let entry = entry?;
+        let held = std::fs::symlink_metadata(entry.path())?;
+        if held.uid() != own {
+            return Err(refused(format!(
+                "holds {}, which is uid {}'s",
+                entry.file_name().to_string_lossy(),
+                held.uid()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a runtime directory that someone other than the user (or root)
+/// could change: what is made in it could be put aside and replaced.
+#[cfg(unix)]
+fn holding(runtime: &std::path::Path) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let found = std::fs::symlink_metadata(runtime).with_context(|| {
+        format!(
+            "XDG_RUNTIME_DIR, {}, cannot be looked at",
+            runtime.display()
+        )
+    })?;
+    let owner = found.uid();
+    if !found.is_dir()
+        || (owner != own_uid() && owner != 0)
+        || found.permissions().mode() & 0o022 != 0
+    {
+        bail!(
+            "XDG_RUNTIME_DIR, {}, is not a directory of the user's own that only the user can change, where virtax-install keeps what its ssh connections share: set it to one, or unset it for a directory made for the run",
+            runtime.display()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn own_uid() -> u32 {
+    // SAFETY: geteuid cannot fail and touches no memory.
+    unsafe { libc::geteuid() }
+}
 
 /// Windows' OpenSSH client cannot share one connection between calls (it has
 /// no ControlMaster): each call makes its own, whatever the person's ssh
 /// configuration says of a master.
 #[cfg(windows)]
-pub(crate) const SSH_BASE_ARGS: &[&str] = &[
+const SSH_BASE_ARGS: &[&str] = &[
     "-o",
     "BatchMode=yes",
     "-o",
@@ -117,7 +321,7 @@ pub struct CommandOutput {
 
 pub async fn run(target: &str, remote_cmd: &str) -> Result<CommandOutput> {
     let output = Command::new(client())
-        .args(SSH_BASE_ARGS)
+        .args(base_args()?)
         .arg("--")
         .arg(target)
         .arg(remote_cmd)
@@ -140,7 +344,7 @@ pub async fn run(target: &str, remote_cmd: &str) -> Result<CommandOutput> {
 
 pub async fn run_stdin(target: &str, remote_cmd: &str, stdin_data: &[u8]) -> Result<CommandOutput> {
     let mut child = Command::new(client())
-        .args(SSH_BASE_ARGS)
+        .args(base_args()?)
         .arg("--")
         .arg(target)
         .arg(remote_cmd)
@@ -273,7 +477,9 @@ pub fn shell_quote(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{SSH_BASE_ARGS, client, tunnel_args};
+    #[cfg(windows)]
+    use super::base_args;
+    use super::{client, tunnel_args};
 
     /// What the computer's own ssh would use for `host`, with `args` given
     /// and the configuration a person may have, where a master is opened
@@ -316,18 +522,182 @@ mod tests {
 
     #[test]
     fn every_other_call_shares_the_installer_s_own_master_or_none() {
-        let mut args = SSH_BASE_ARGS.to_vec();
-        args.extend(["--", "host"]);
+        #[cfg(unix)]
+        let own = tempfile::tempdir().expect("a directory");
+        #[cfg(unix)]
+        let sockets = super::made_sockets(None, own.path()).expect("the sockets' directory");
+        #[cfg(unix)]
+        let mut args = super::args_with(sockets.path());
+        #[cfg(windows)]
+        let mut args = base_args().expect("the arguments");
+        args.extend(["--".to_owned(), "host".to_owned()]);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let used = used(&args);
         #[cfg(unix)]
-        assert!(
-            used.iter().any(|line| line == "controlmaster auto")
-                && used
-                    .iter()
-                    .any(|line| line.starts_with("controlpath /tmp/virtax-ssh-")),
-            "the installer's own master, never the person's: {used:?}"
-        );
+        {
+            let sockets = sockets.path().to_owned();
+            assert!(
+                used.iter().any(|line| line == "controlmaster auto")
+                    && used
+                        .iter()
+                        .any(|line| line
+                            .strip_prefix("controlpath ")
+                            .is_some_and(|path| std::path::Path::new(path).parent()
+                                == Some(sockets.as_path()))),
+                "the installer's own master, its socket in its own directory: {used:?}"
+            );
+        }
         #[cfg(windows)]
         assert_eq!(used, ["controlmaster false"], "Windows' ssh shares none");
+    }
+
+    #[cfg(unix)]
+    mod sockets {
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::Path;
+
+        use super::super::{Sockets, made_sockets, private};
+
+        fn mode(path: &Path) -> u32 {
+            std::fs::symlink_metadata(path)
+                .expect("it is there")
+                .permissions()
+                .mode()
+                & 0o777
+        }
+
+        fn runtime() -> tempfile::TempDir {
+            let runtime = tempfile::tempdir().expect("a runtime directory");
+            std::fs::set_permissions(runtime.path(), std::fs::Permissions::from_mode(0o700))
+                .expect("its mode");
+            runtime
+        }
+
+        /// The sockets are kept in XDG_RUNTIME_DIR/virtax-ssh, made 0700 and
+        /// found so again at the next run.
+        #[test]
+        fn the_sockets_are_kept_in_a_directory_of_the_users_own_only_the_user_can_enter() {
+            let runtime = runtime();
+            for _ in 0..2 {
+                let sockets = made_sockets(Some(runtime.path().to_owned()), Path::new("/nowhere"))
+                    .expect("made and checked");
+                assert!(matches!(sockets, Sockets::Kept(_)));
+                assert_eq!(sockets.path(), runtime.path().join("virtax-ssh"));
+                assert_eq!(mode(sockets.path()), 0o700);
+            }
+        }
+
+        /// Without XDG_RUNTIME_DIR the run makes a directory of its own, 0700
+        /// and of a name no one knows, and removes it at its end.
+        #[test]
+        fn without_a_runtime_directory_the_run_makes_one_and_removes_it() {
+            let under = tempfile::tempdir().expect("a place");
+            let sockets = made_sockets(None, under.path()).expect("made for the run");
+            let path = sockets.path().to_owned();
+            assert!(matches!(sockets, Sockets::Run(_)));
+            assert_eq!(path.parent(), Some(under.path()));
+            assert_eq!(mode(&path), 0o700);
+            drop(sockets);
+            assert!(!path.exists(), "removed at the run's end");
+        }
+
+        /// A directory another can enter or that is a link is refused in
+        /// words, never used.
+        #[test]
+        fn a_directory_another_user_could_reach_is_refused() {
+            let runtime = runtime();
+            let sockets = runtime.path().join("virtax-ssh");
+            std::fs::create_dir(&sockets).unwrap();
+            std::fs::set_permissions(&sockets, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let said = made_sockets(Some(runtime.path().to_owned()), Path::new("/nowhere"))
+                .expect_err("refused")
+                .to_string();
+            assert!(
+                said.contains("has mode 0755") && said.contains("mode 0700"),
+                "{said}"
+            );
+
+            std::fs::remove_dir(&sockets).unwrap();
+            let elsewhere = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(elsewhere.path(), &sockets).unwrap();
+            let said = made_sockets(Some(runtime.path().to_owned()), Path::new("/nowhere"))
+                .expect_err("refused")
+                .to_string();
+            assert!(said.contains("is a link"), "{said}");
+
+            let open = tempfile::tempdir().unwrap();
+            std::fs::set_permissions(open.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+            let said = made_sockets(Some(open.path().to_owned()), Path::new("/nowhere"))
+                .expect_err("refused")
+                .to_string();
+            assert!(said.contains("XDG_RUNTIME_DIR"), "{said}");
+        }
+
+        /// A directory another user owns, or one holding another user's
+        /// socket, is refused.
+        #[test]
+        #[ignore = "needs root: ./check runs it with sudo"]
+        fn as_root_a_directory_or_a_socket_of_another_user_is_refused() {
+            let runtime = runtime();
+            let sockets = runtime.path().join("virtax-ssh");
+            std::fs::create_dir(&sockets).unwrap();
+            std::fs::set_permissions(&sockets, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::os::unix::fs::chown(&sockets, Some(65534), Some(65534)).unwrap();
+            let said = private(&sockets).expect_err("refused").to_string();
+            assert!(said.contains("is uid 65534's"), "{said}");
+
+            std::os::unix::fs::chown(&sockets, Some(0), Some(0)).unwrap();
+            let socket = sockets.join("0123456789abcdef");
+            let _listening = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            std::os::unix::fs::lchown(&socket, Some(65534), Some(65534)).unwrap();
+            let said = private(&sockets).expect_err("refused").to_string();
+            assert!(
+                said.contains("holds 0123456789abcdef, which is uid 65534's"),
+                "{said}"
+            );
+        }
+
+        /// A listener at the shared path an earlier installer used is never
+        /// spoken to: the installer's ssh shares only through its own
+        /// directory.
+        #[test]
+        fn a_listener_at_a_shared_path_is_never_spoken_to() {
+            let expanded = std::process::Command::new("ssh")
+                .args([
+                    "-G",
+                    "-o",
+                    "ControlPath=/tmp/virtax-ssh-%C",
+                    "-p",
+                    "1",
+                    "127.0.0.1",
+                ])
+                .stdin(std::process::Stdio::null())
+                .output()
+                .expect("ssh -G");
+            let old = String::from_utf8_lossy(&expanded.stdout)
+                .lines()
+                .find_map(|line| line.strip_prefix("controlpath ").map(str::to_owned))
+                .expect("the shared path ssh would use");
+            if Path::new(&old).exists() {
+                return;
+            }
+            let listening = std::os::unix::net::UnixListener::bind(&old).expect("a listener there");
+            listening.set_nonblocking(true).unwrap();
+            let own = tempfile::tempdir().expect("a directory");
+            let sockets = made_sockets(None, own.path()).expect("the sockets' directory");
+            let mut args = super::super::args_with(sockets.path());
+            args.extend(
+                ["-p", "1", "-o", "ConnectTimeout=2", "127.0.0.1", "true"].map(str::to_owned),
+            );
+            let ran = std::process::Command::new("ssh")
+                .args(&args)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .expect("ssh runs");
+            let spoken = listening.accept().is_ok();
+            let _ = std::fs::remove_file(&old);
+            assert!(!ran.status.success(), "no ssh answers on port 1");
+            assert!(!spoken, "the listener at {old} was spoken to");
+        }
     }
 }

@@ -33,13 +33,45 @@ from pathlib import Path
 LEFT_BEHIND = "left-behind.tsv"
 CONTROL = os.environ.get("NIGHTLY_CONTROL", "ctl-0")
 WORKERS = os.environ.get("NIGHTLY_WORKERS", "worker-0 worker-1").split()
+
+
+def ssh_sockets():
+    """Where the night's ssh connections share their sockets: a directory of this user's own that only it can enter,
+    never one another user can write. XDG_RUNTIME_DIR/virtax-nightly-ssh when there is one, else one made for the run.
+    What is not the user's alone and 0700 stops the night, never is used."""
+    import stat
+    import tempfile
+    runtime = os.environ.get("XDG_RUNTIME_DIR", "")
+    if os.path.isabs(runtime):
+        found = os.lstat(runtime)
+        if not stat.S_ISDIR(found.st_mode) or found.st_uid not in (os.geteuid(), 0) or found.st_mode & 0o022:
+            sys.exit(f"nightly: XDG_RUNTIME_DIR, {runtime}, is not a directory of the user's own that only it can change")
+        at = os.path.join(runtime, "virtax-nightly-ssh")
+        try:
+            os.mkdir(at, 0o700)
+        except FileExistsError:
+            pass
+    else:
+        at = tempfile.mkdtemp(prefix="nightly-ssh-", dir="/tmp")
+        import atexit
+        import shutil
+        atexit.register(shutil.rmtree, at, True)
+    found = os.lstat(at)
+    if not stat.S_ISDIR(found.st_mode) or found.st_uid != os.geteuid() or found.st_mode & 0o777 != 0o700:
+        sys.exit(f"nightly: {at} is not a directory of the user's own that only it can enter (0700)")
+    for name in os.listdir(at):
+        if os.lstat(os.path.join(at, name)).st_uid != os.geteuid():
+            sys.exit(f"nightly: {at} holds {name}, which is another user's")
+    return at
+
+
 SSH = [
     "ssh",
     "-o", "BatchMode=yes",
     "-o", "ConnectTimeout=15",
     "-o", "ServerAliveInterval=15",
     "-o", "ControlMaster=auto",
-    "-o", "ControlPath=/tmp/nightly-ssh-%C",
+    "-o", "ControlPath=" + ssh_sockets().replace("%", "%%") + "/%C",
     "-o", "ControlPersist=120",
 ]
 # The architecture of the workers the night's machines run on, in the spec's words: staging's x86-64 unless given. A

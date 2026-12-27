@@ -396,6 +396,7 @@ async fn main() -> ExitCode {
         }
     };
 
+    ssh::ended();
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => match error.downcast_ref::<failure::Failure>() {

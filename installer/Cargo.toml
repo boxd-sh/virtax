@@ -40,6 +40,10 @@ virtax-control-api.workspace = true
 virtax-license.workspace = true
 virtax-program.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+tempfile.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
