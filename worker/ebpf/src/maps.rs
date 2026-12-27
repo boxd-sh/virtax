@@ -455,6 +455,14 @@ const DATAGRAMS_LAST: u64 = 120_000_000_000;
 /// it writes it again, in nanoseconds: a second, nothing against
 /// [`DATAGRAMS_LAST`], so that most datagrams write nothing.
 const DATAGRAM_KEPT_FOR: u64 = 1_000_000_000;
+/// The coarse clock's tick at its longest (a kernel of 100 ticks a
+/// second), in nanoseconds: what each of its readings may lag behind.
+const COARSE_TICK: u64 = 10_000_000;
+/// The idle time past which a UDP flow's record goes, as its kept time
+/// tells it: that time may be up to [`DATAGRAM_KEPT_FOR`] and a tick older
+/// than the flow's last datagram, so the flow is never cut before
+/// [`DATAGRAMS_LAST`], and at most a second and a tick after.
+const DATAGRAMS_GONE: u64 = DATAGRAMS_LAST + DATAGRAM_KEPT_FOR + COARSE_TICK;
 
 fn coarse_now() -> u64 {
     // SAFETY: bpf_ktime_get_coarse_ns has no preconditions.
@@ -546,7 +554,8 @@ pub fn node_sent(key: &FlowKey, flags: u8) {
 /// on a connection that ended still passes for [`TAIL`] after its end; past
 /// it the record goes, and nothing passes. A UDP flow passes for
 /// [`DATAGRAMS_LAST`] after either side last sent on it, and each datagram
-/// that passes keeps it; past it the record goes, and nothing passes.
+/// that passes keeps it; past it the record goes ([`DATAGRAMS_GONE`]), and
+/// nothing passes.
 pub fn answered(key: &FlowKey, flags: u8) -> bool {
     let Some(state) = BY_NODES.get_ptr_mut(key) else {
         return false;
@@ -556,7 +565,7 @@ pub fn answered(key: &FlowKey, flags: u8) -> bool {
         // SAFETY: the pointer is the map's value for this key, valid for the program's run; an 8-byte value read and written whole.
         let sent = unsafe { state.read_volatile() };
         let idle = at.saturating_sub(sent);
-        if idle >= DATAGRAMS_LAST {
+        if idle >= DATAGRAMS_GONE {
             let _ = BY_NODES.remove(key);
             return false;
         }

@@ -3009,6 +3009,12 @@ fn a_udp_flow_a_node_opened_is_answered_until_two_minutes_after_either_side_last
         kept,
         "a time kept under a second ago is not written again"
     );
+    last_sent(
+        &mut kernel,
+        SENDER,
+        DATAGRAMS_LAST + Duration::from_millis(500),
+    );
+    into_the_host(&answer(&mut kernel));
     last_sent(&mut kernel, SENDER, a_little_less);
     let before = since_boot_coarse();
     into_the_host(&answer(&mut kernel));
