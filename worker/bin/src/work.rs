@@ -10084,6 +10084,17 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         prepared = Some(ready);
                     }
                     None if taken.on != self.shared.node() => {
+                        // Counted before the state is brought: a start the
+                        // host has too little memory for brings nothing.
+                        if let Some(why) = self.shared.too_little_for(
+                            id,
+                            wanted.shape.memory,
+                            taken.memory.iter().flat_map(|region| &region.layers),
+                            wanted.phase == Phase::Stopped,
+                        ) {
+                            waiting::says(id, waiting::Source::Worker, why);
+                            return Ok(());
+                        }
                         taken.state = self.fetch_whole(Some(id), point).await?;
                     }
                     None => {}

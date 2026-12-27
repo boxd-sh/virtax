@@ -3644,3 +3644,73 @@ async fn a_move_asked_of_a_run_that_ended_unseen_is_called_off_and_the_machine_r
     assert_eq!(settled.wanted(), model::Phase::Running, "{settled:?}");
     bench.down().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_from_a_point_taken_elsewhere_the_host_has_too_little_memory_for_brings_nothing_of_it()
+ {
+    let bench = Bench::up(5, None).await;
+    bench.machine("mch-fit-far", "worker-0").await;
+    bench.capture("mch-fit-far", "pnt-fit-far").await;
+    bench.until_ready("pnt-fit-far").await;
+    bench
+        .propose(cluster::change::Change::CopyDisk(cluster::CopyDisk {
+            id: "dsk-fit-far-new".into(),
+            made: None,
+            disk: "pnt-fit-far-boot".into(),
+            described: None,
+            live: "dsk-fit-far-new-live".into(),
+            source_live: String::new(),
+        }))
+        .await;
+    *bench.sides[1].memories.available.lock().unwrap() = Some(32 << 20);
+    bench
+        .propose(cluster::change::Change::CreateMachine(
+            cluster::CreateMachine {
+                id: "mch-fit-far-new".into(),
+                made: None,
+                start: Some(model::Start {
+                    from: Some(model::start::From::Point(model::FromPoint {
+                        point: "pnt-fit-far".into(),
+                        disk: "dsk-fit-far-new".into(),
+                    })),
+                }),
+                described: None,
+                devices: Vec::new(),
+                on: "worker-1".into(),
+            },
+        ))
+        .await;
+    let off = tokio::time::timeout(PATIENCE, async {
+        loop {
+            if let Some(off) = bench
+                .placed("mch-fit-far-new")
+                .and_then(|placed| placed.called_off)
+            {
+                return off;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the start is called off");
+    assert_eq!(off.doing(), cluster::Doing::Start);
+    assert!(
+        off.why
+            .starts_with("the host has too little memory for it: it may take ")
+            && off.why.ends_with(", and the host has 0.03 GiB available"),
+        "the machine says why: {}",
+        off.why
+    );
+    let fetched = bench.sides[1]
+        .shared
+        .lock()
+        .unwrap()
+        .as_ref()
+        .expect("worker-1 runs")
+        .parts
+        .link
+        .heard
+        .read(|heard| heard.fetched.contains_key(&PointId::from("pnt-fit-far")));
+    assert!(!fetched, "nothing of the point was brought to worker-1");
+    bench.down().await;
+}
