@@ -3301,6 +3301,68 @@ fn a_layer_of_memory_goes_into_the_pool_and_comes_back_whole() {
     ));
 }
 
+/// A save of a layer of memory cut short and asked again carries on from
+/// its record only in places the cluster still holds for the layer: where
+/// the record's places are another layer's by then, nothing is written in
+/// them, and the layer is saved again from the start in places of its own.
+#[test]
+fn a_save_carries_on_only_in_places_the_cluster_holds_for_its_layer() {
+    let place = Place::small();
+    let size = 32 * MIB;
+    let memory = pattern(41, size as usize);
+    let pages = vec![Pages {
+        from: Bytes(0),
+        size: Bytes(size),
+    }];
+    let layer = MemoryLayerName::try_from("point-1").expect("a name");
+    let any = AnyLayer::Memory(layer.clone());
+    let engine = place.worker("worker-0");
+    let failing = Source {
+        pages: pages.clone(),
+        memory: memory.clone(),
+        fail_after: Some(16 * MIB),
+        reads: AtomicU64::new(0),
+    };
+    assert!(engine.save_memory(&layer, &failing).is_err());
+    let other = AnyLayer::Memory(MemoryLayerName::try_from("other").expect("a name"));
+    let taken: Vec<u64> = {
+        let mut state = place.record.state.lock().expect("record");
+        state
+            .segments
+            .iter_mut()
+            .filter(|segment| segment.layer() == Some(&any))
+            .map(|segment| {
+                segment.usage = Use::Held {
+                    by: NodeName::from("worker-9"),
+                    layer: other.clone(),
+                };
+                segment.at
+            })
+            .collect()
+    };
+    assert!(!taken.is_empty(), "the cut save held places");
+    let marker = vec![0x5a; 4096];
+    for at in &taken {
+        place.pool_write(at + 4096, &marker);
+    }
+    let source = Source {
+        pages: pages.clone(),
+        memory: memory.clone(),
+        fail_after: None,
+        reads: AtomicU64::new(0),
+    };
+    engine.save_memory(&layer, &source).expect("save");
+    for at in &taken {
+        let mut there = vec![0; marker.len()];
+        place.pool_read(at + 4096, &mut there);
+        assert!(
+            there == marker,
+            "nothing is written in another layer's place at {at}"
+        );
+    }
+    brought_whole(&place.worker("worker-1"), &layer, &memory);
+}
+
 #[test]
 fn an_imported_file_is_a_base_layer() {
     let place = Place::small();

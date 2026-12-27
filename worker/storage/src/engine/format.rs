@@ -902,9 +902,15 @@ impl Pushed {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SavingPlace {
+    pub ordinal: u32,
     pub pool: String,
     pub at: u64,
 }
+
+/// The flag, in a saving record's spare bytes, that each place holds its
+/// ordinal; a record without it, of a build before, holds them from 0 in
+/// order.
+const SAVING_ORDINALS: u16 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Saving {
@@ -928,7 +934,7 @@ impl Saving {
         let mut body = Vec::new();
         body.extend_from_slice(b"VXMS");
         body.extend_from_slice(&VERSION.to_le_bytes());
-        body.extend_from_slice(&[0; 2]);
+        body.extend_from_slice(&SAVING_ORDINALS.to_le_bytes());
         body.extend_from_slice(&self.tag.to_le_bytes());
         body.extend_from_slice(&self.pages.to_le_bytes());
         body.extend_from_slice(&(self.places.len() as u32).to_le_bytes());
@@ -937,6 +943,7 @@ impl Saving {
             body.extend_from_slice(&(place.pool.len() as u16).to_le_bytes());
             body.extend_from_slice(place.pool.as_bytes());
             body.extend_from_slice(&place.at.to_le_bytes());
+            body.extend_from_slice(&place.ordinal.to_le_bytes());
         }
         sealed_record(body)
     }
@@ -944,17 +951,32 @@ impl Saving {
     pub fn decode(record: &[u8]) -> Result<Self, FormatError> {
         opened_record(record, b"VXMS")?;
         let get = Get { bytes: record };
+        let ordinals = match get.u16(6)? {
+            0 => false,
+            SAVING_ORDINALS => true,
+            _ => return Err(FormatError::Invalid("a saving record of an unknown kind")),
+        };
         let count = get.u32(20)?;
         let mut at = 32;
         let mut places = Vec::new();
-        for _ in 0..count {
+        for index in 0..count {
             let len = usize::from(get.u16(at)?);
             let pool = get.text(at + 2, len)?;
-            places.push(SavingPlace {
-                pool,
-                at: get.u64(at + 2 + len)?,
-            });
+            let place_at = get.u64(at + 2 + len)?;
             at += 2 + len + 8;
+            let ordinal = match ordinals {
+                true => {
+                    let ordinal = get.u32(at)?;
+                    at += 4;
+                    ordinal
+                }
+                false => index,
+            };
+            places.push(SavingPlace {
+                ordinal,
+                pool,
+                at: place_at,
+            });
         }
         if at + 4 != record.len() {
             return Err(FormatError::Invalid("a saving record has the wrong length"));
@@ -1167,6 +1189,7 @@ mod tests {
             pages: 4,
             done: 1 << 20,
             places: vec![SavingPlace {
+                ordinal: 0,
                 pool: "storage-2".to_owned(),
                 at: 1 << 36,
             }],
@@ -1203,5 +1226,39 @@ mod tests {
             ),
             "an index whose runs cannot be added up does not decode"
         );
+    }
+
+    /// A saving record keeps each place's ordinal, so places of ordinals not
+    /// from 0 in order come back at their own; one written by a build before
+    /// (no flag, no ordinals) is read as places from 0 in order.
+    #[test]
+    fn a_saving_record_keeps_each_place_at_its_own_ordinal() {
+        let place = |ordinal, at| SavingPlace {
+            ordinal,
+            pool: "storage-2".to_owned(),
+            at,
+        };
+        let saving = Saving {
+            tag: 9,
+            pages: 4,
+            done: 1 << 20,
+            places: vec![place(0, 1 << 26), place(2, 3 << 26), place(5, 7 << 26)],
+        };
+        assert_eq!(Saving::decode(&saving.encode()), Ok(saving.clone()));
+        let mut before = Vec::new();
+        before.extend_from_slice(b"VXMS");
+        before.extend_from_slice(&VERSION.to_le_bytes());
+        before.extend_from_slice(&[0; 2]);
+        before.extend_from_slice(&saving.tag.to_le_bytes());
+        before.extend_from_slice(&saving.pages.to_le_bytes());
+        before.extend_from_slice(&2u32.to_le_bytes());
+        before.extend_from_slice(&saving.done.to_le_bytes());
+        for at in [1u64 << 26, 3 << 26] {
+            before.extend_from_slice(&9u16.to_le_bytes());
+            before.extend_from_slice(b"storage-2");
+            before.extend_from_slice(&at.to_le_bytes());
+        }
+        let decoded = Saving::decode(&sealed_record(before)).expect("a record of a build before");
+        assert_eq!(decoded.places, vec![place(0, 1 << 26), place(1, 3 << 26)]);
     }
 }

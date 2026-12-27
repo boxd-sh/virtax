@@ -225,16 +225,16 @@ impl Engine {
             return None;
         }
         let mut places = BTreeMap::new();
-        for (ordinal, place) in saving.places.iter().enumerate() {
+        for place in &saving.places {
             let segment = Segment {
                 on: PoolName::from(place.pool.as_str()),
                 at: place.at,
                 usage: super::cluster::Use::Free,
             };
-            places.insert(
-                u32::try_from(ordinal).ok()?,
-                self.shared.pools.place(&segment).ok()?,
-            );
+            let placed = self.shared.pools.place(&segment).ok()?;
+            if places.insert(place.ordinal, placed).is_some() {
+                return None;
+            }
         }
         Some((saving.done, places))
     }
@@ -251,8 +251,9 @@ impl Engine {
             pages: sum,
             done,
             places: places
-                .values()
-                .map(|place| SavingPlace {
+                .iter()
+                .map(|(ordinal, place)| SavingPlace {
+                    ordinal: *ordinal,
                     pool: place.name.to_string(),
                     at: place.at,
                 })
@@ -455,7 +456,20 @@ impl Engine {
             segment: self.shared.segment,
         };
         let any = AnyLayer::Memory(layer.clone());
-        let resumed = self.saving(layer, sum);
+        // A save carried on from its record goes on only in places the
+        // cluster holds for the layer, each at the ordinal the record says:
+        // otherwise it is saved again from the start in those it holds.
+        let resumed = self.saving(layer, sum).and_then(|(done, recorded)| {
+            let held = recorded.iter().all(|(ordinal, place)| {
+                begun
+                    .get(ordinal)
+                    .is_some_and(|held| held.name == place.name && held.at == place.at)
+            });
+            if !held {
+                tracing::warn!(%layer, "the record of how far a layer of memory was saved names places the cluster does not hold for it: it is saved again from the start");
+            }
+            held.then_some((done, begun.clone()))
+        });
         let knows_all = resumed.is_none() && begun.is_empty();
         let (mut done, mut places) = resumed.unwrap_or_else(|| (0, begun.clone()));
         done = done.min(runs.total) / PIECE * PIECE;
