@@ -1729,7 +1729,9 @@ impl Vmm for FakeVmm {
                     &vmm::NoAssets {},
                 )
             })?;
-        let directory = std::env::temp_dir().join("virtax-fake-seen");
+        let directory = std::env::temp_dir()
+            .join("virtax-fake-seen")
+            .join(virtax_vmm::assets::seen::SEEN);
         let file = directory.join(format!("{assets}.assets"));
         if !file.exists() {
             std::fs::create_dir_all(&directory)

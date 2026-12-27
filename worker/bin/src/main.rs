@@ -1188,6 +1188,7 @@ async fn serve<C: cluster::Cluster>(
             .unwrap_or_else(|| PathBuf::from(virtax_vmm::assets::CACHE)),
         flags.assets.clone(),
     );
+    let seen_vmms = paths.vmms.clone();
     let processes = Arc::new(vmm::Program {
         program: paths.vmm.clone(),
         blocks: paths.blocks.clone(),
@@ -1296,7 +1297,7 @@ async fn serve<C: cluster::Cluster>(
             anyhow::Ok(())
         },
         async {
-            seen_kept::keep(seen_cache, seen_guest, stop.clone()).await;
+            seen_kept::keep(seen_cache, seen_guest, seen_vmms, stop.clone()).await;
             anyhow::Ok(())
         },
         async {

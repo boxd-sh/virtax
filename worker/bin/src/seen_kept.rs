@@ -265,60 +265,113 @@ pub fn carry_over(before: &Path, cache: &Path, mapped: &BTreeSet<PathBuf>, budge
 /// How often the assets seen here are swept.
 const EVERY: Duration = Duration::from_secs(600);
 
-/// Keeps the assets seen in `cache` until `stop`, on a thread of its own:
-/// first carries over what a build before kept in [`BEFORE`], then sweeps
-/// every [`EVERY`], keeping what a vmm maps and the assets of the guest's
-/// directories `guest`, made there if they are not yet.
+/// How long a vmm is given to say what assets its machine sees.
+const ASKING: Duration = Duration::from_secs(2);
+
+/// The files the vmms listening in `vmms` say their machines see now. Every
+/// vmm is asked, of this build or one before: a vmm before this build names
+/// the file its gained assets were kept in without mapping it, and a file a
+/// vmm names is one a capture, a hibernation or a move of its machine reads.
+/// A vmm that does not answer in time, or has no machine, names nothing.
+pub async fn named_by_vmms(vmms: &Path) -> BTreeSet<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(vmms) else {
+        return BTreeSet::new();
+    };
+    let mut named = BTreeSet::new();
+    for entry in entries.filter_map(Result::ok) {
+        let socket = entry.path();
+        if socket
+            .extension()
+            .is_none_or(|extension| extension != "sock")
+        {
+            continue;
+        }
+        let mut orders = crate::vmm::orders(&socket);
+        let asked = tokio::time::timeout(ASKING, orders.seen(virtax_vmm::SeenRequest {})).await;
+        if let Ok(Ok(seen)) = asked {
+            let file = seen.into_inner().file;
+            if !file.is_empty() {
+                named.insert(PathBuf::from(file));
+            }
+        }
+    }
+    named
+}
+
+/// One pass over the assets seen in `cache`: what a build before kept in
+/// [`BEFORE`] is carried over, then the cache is swept, keeping what a
+/// process here maps, what a vmm `named`, and the assets of the guest's
+/// directories `guest` (made there if they are not yet).
+pub fn pass(
+    cache: &Path,
+    guest: Option<&Path>,
+    named: &BTreeSet<PathBuf>,
+    budget: u64,
+    free: &dyn Fn() -> Option<u64>,
+) -> Swept {
+    let before = Path::new(BEFORE);
+    let mut mapped_before = mapped_under(&before.join(SEEN));
+    mapped_before.extend(
+        named
+            .iter()
+            .filter(|file| file.starts_with(before))
+            .cloned(),
+    );
+    let carried = carry_over(before, cache, &mapped_before, budget);
+    if carried > 0 {
+        tracing::info!(carried, from = %before.display(), to = %cache.display(), "assets a build before kept in memory are carried to the worker's disk");
+    }
+    let mut kept = mapped_under(&cache.join(SEEN));
+    kept.extend(named.iter().cloned());
+    if let Some(guest) = guest {
+        let own = virtax_vmm::assets::Assets {
+            from: vec![guest.to_path_buf()],
+        };
+        match own.image(cache) {
+            Ok(path) => {
+                kept.insert(path);
+            }
+            Err(error) => {
+                tracing::warn!(error = %anyhow::Error::from(error), "the guest's own assets are not made: every assets seen here may be swept");
+            }
+        }
+    }
+    let swept = sweep(cache, &kept, budget, SystemTime::now(), free);
+    if !swept.removed.is_empty() {
+        tracing::info!(
+            removed = swept.removed.len(),
+            left = swept.left,
+            budget,
+            "assets seen here and unused the longest are removed past the budget"
+        );
+    }
+    swept
+}
+
+/// Keeps the assets seen in `cache` until `stop`: a [`pass`] every
+/// [`EVERY`], after asking every vmm in `vmms` what its machine sees.
 pub async fn keep(
     cache: PathBuf,
     guest: Option<PathBuf>,
+    vmms: PathBuf,
     stop: tokio_util::sync::CancellationToken,
 ) {
-    let stopped = stop.clone();
-    let kept = tokio::task::spawn_blocking(move || {
-        let before = Path::new(BEFORE);
-        loop {
-            let carried = carry_over(before, &cache, &mapped_under(&before.join(SEEN)), BUDGET);
-            if carried > 0 {
-                tracing::info!(carried, from = %before.display(), to = %cache.display(), "assets a build before kept in memory are carried to the worker's disk");
-            }
-            let mut kept = mapped_under(&cache.join(SEEN));
-            if let Some(guest) = &guest {
-                let own = virtax_vmm::assets::Assets {
-                    from: vec![guest.clone()],
-                };
-                match own.image(&cache) {
-                    Ok(path) => {
-                        kept.insert(path);
-                    }
-                    Err(error) => {
-                        tracing::warn!(error = %anyhow::Error::from(error), "the guest's own assets are not made: every assets seen here may be swept");
-                    }
-                }
-            }
-            let swept = sweep(&cache, &kept, BUDGET, SystemTime::now(), &|| {
+    loop {
+        let named = named_by_vmms(&vmms).await;
+        let (cache, guest) = (cache.clone(), guest.clone());
+        let passed = tokio::task::spawn_blocking(move || {
+            pass(&cache, guest.as_deref(), &named, BUDGET, &|| {
                 free_at(&cache)
             });
-            if !swept.removed.is_empty() {
-                tracing::info!(
-                    removed = swept.removed.len(),
-                    left = swept.left,
-                    budget = BUDGET,
-                    "assets seen here and unused the longest are removed past the budget"
-                );
-            }
-            let until = std::time::Instant::now() + EVERY;
-            while std::time::Instant::now() < until {
-                if stopped.is_cancelled() {
-                    return;
-                }
-                std::thread::sleep(Duration::from_secs(1));
-            }
+        });
+        tokio::select! {
+            _ = passed => {}
+            () = stop.cancelled() => return,
         }
-    });
-    tokio::select! {
-        _ = kept => {}
-        () = stop.cancelled() => {}
+        tokio::select! {
+            () = tokio::time::sleep(EVERY) => {}
+            () = stop.cancelled() => return,
+        }
     }
 }
 

@@ -23,6 +23,7 @@ use virtax_storage::storage_link_client::StorageLinkClient;
 use super::*;
 
 mod fits;
+mod named;
 mod order;
 mod run;
 mod store;
