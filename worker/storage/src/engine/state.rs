@@ -460,10 +460,29 @@ fn extents(file: &std::fs::File, len: u64) -> Vec<(u64, u64)> {
     found
 }
 
-/// The most bytes of packed assets kept for reuse, and how long one is kept
-/// unused: the assets a worker's machines run on are few, and many points
-/// and hibernations are taken on each.
+/// The most bytes of packed assets kept for reuse, on a host with memory to
+/// spare for them (see [`packed_most`]), and how long one is kept unused:
+/// the assets a worker's machines run on are few, and many points and
+/// hibernations are taken on each.
 const PACKED_MOST: u64 = 512 << 20;
+
+/// What may be kept of packed assets on this host: [`PACKED_MOST`], or a
+/// sixty-fourth of the host's memory where that is less. The storage server
+/// is the last program the kernel ends when the host runs out of memory, so
+/// what it keeps beyond its need is kept small.
+fn packed_most() -> u64 {
+    let total = std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|meminfo| {
+            meminfo
+                .lines()
+                .find_map(|line| line.strip_prefix("MemTotal:"))
+                .and_then(|rest| rest.trim().strip_suffix("kB"))
+                .and_then(|kib| kib.trim().parse::<u64>().ok())
+        })
+        .map(|kib| kib.saturating_mul(1024));
+    total.map_or(PACKED_MOST, |total| (total / 64).min(PACKED_MOST))
+}
 const PACKED_IDLE: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// What [`packed`] made of the seen files lately, each reused while the file
@@ -521,7 +540,7 @@ impl Default for SeenPacked {
     fn default() -> Self {
         Self {
             held: std::sync::Mutex::default(),
-            most: PACKED_MOST,
+            most: packed_most(),
             packs: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -568,6 +587,34 @@ impl SeenPacked {
             });
         }
         Ok((part, bytes))
+    }
+
+    /// The most bytes kept, as this host allows.
+    pub(super) fn most(&self) -> u64 {
+        self.most
+    }
+
+    /// How many bytes of packed assets are kept now.
+    pub(super) fn held(&self) -> u64 {
+        self.held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|kept| kept.bytes.len() as u64)
+            .sum()
+    }
+
+    /// Lets go of what has not been used for [`PACKED_IDLE`]: called on the
+    /// room keeper's turn, so that nothing is held long after the last keep.
+    pub(super) fn let_go_idle(&self) {
+        self.let_go_idle_at(std::time::Instant::now());
+    }
+
+    fn let_go_idle_at(&self, now: std::time::Instant) {
+        self.held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|kept| now.saturating_duration_since(kept.used) < PACKED_IDLE);
     }
 
     /// How many times a seen file was packed, and how many bytes are kept:
@@ -779,6 +826,49 @@ mod seen_packed_tests {
         let (packs, kept) = cache.counts();
         assert_eq!(packs, 3);
         assert_eq!(kept, third.len() as u64, "only the file there now is kept");
+    }
+
+    /// What has not been used for its while is let go by the room keeper's
+    /// turn, with no keep after it; what was used lately stays.
+    #[test]
+    fn packed_assets_unused_for_their_while_are_let_go_with_no_keep_after_them() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let cache = SeenPacked::default();
+        let old = seen_at(dir.path(), "old.assets", &data(1, 1 << 20));
+        let new = seen_at(dir.path(), "new.assets", &data(2, 1 << 20));
+        let both = cache.packed(&old).expect("packed").1.len() as u64
+            + cache.packed(&new).expect("packed").1.len() as u64;
+        let later = std::time::Instant::now() + PACKED_IDLE / 2;
+        cache.let_go_idle_at(later);
+        assert_eq!(cache.counts().1, both, "both kept within their while");
+        cache.packed(&new).expect("used again");
+        cache.let_go_idle_at(
+            std::time::Instant::now() + PACKED_IDLE - std::time::Duration::from_secs(1),
+        );
+        assert_eq!(cache.counts().1, both, "still within it");
+        cache.let_go_idle_at(
+            std::time::Instant::now() + PACKED_IDLE + std::time::Duration::from_secs(1),
+        );
+        assert_eq!(cache.counts().1, 0, "both let go once their while is over");
+        assert_eq!(cache.counts().0, 2, "nothing packed again meanwhile");
+    }
+
+    /// The bound is the smaller of PACKED_MOST and a sixty-fourth of the
+    /// host's memory.
+    #[test]
+    fn what_may_be_kept_is_at_most_a_sixty_fourth_of_the_host_s_memory() {
+        let most = packed_most();
+        assert!(most <= PACKED_MOST);
+        let meminfo = std::fs::read_to_string("/proc/meminfo").expect("meminfo");
+        let total: u64 = meminfo
+            .lines()
+            .find_map(|line| line.strip_prefix("MemTotal:"))
+            .and_then(|rest| rest.trim().strip_suffix("kB"))
+            .and_then(|kib| kib.trim().parse::<u64>().ok())
+            .expect("MemTotal")
+            * 1024;
+        assert_eq!(most, (total / 64).min(PACKED_MOST));
+        assert_eq!(SeenPacked::default().most(), most);
     }
 
     /// No more than the bound is kept, the least lately used let go first;

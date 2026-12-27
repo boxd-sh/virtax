@@ -3862,6 +3862,12 @@ impl Engine {
         }
     }
 
+    /// How many bytes of packed assets this engine keeps for the points
+    /// taken on them, and the most it keeps on this host.
+    pub fn packed_assets(&self) -> (u64, u64) {
+        (self.seen_packed.held(), self.seen_packed.most())
+    }
+
     pub fn left_to_push(&self) -> Vec<LayerName> {
         self.pushing
             .lock()

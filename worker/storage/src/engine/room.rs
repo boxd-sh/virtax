@@ -321,6 +321,9 @@ impl Engine {
                     }
                     *asked = 0;
                 }
+                if let Some(engine) = weak.upgrade() {
+                    engine.seen_packed.let_go_idle();
+                }
                 let Some(disk) = *kept.seen.lock().unwrap_or_else(PoisonError::into_inner)
                 else {
                     continue;
