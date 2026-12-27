@@ -1182,3 +1182,50 @@ async fn a_forget_whose_vmm_does_not_end_is_asked_again_of_its_own_attempt() {
         "the later attempt and its vmm are left as they are"
     );
 }
+
+/// A machine expected here that this worker's view no longer has moving
+/// here is forgotten of the attempt expected when the view showed so: an
+/// Expect of a later attempt that came first, by a peer's call, before the
+/// view showed its move, is left as it is.
+#[tokio::test]
+async fn a_called_off_move_is_forgotten_of_the_attempt_expected_then() {
+    let mut alone = Alone::start();
+    let id = MachineId::from("mch_lag");
+    let expected = |attempt: &str| Expected {
+        from: NodeName::from("worker-1"),
+        attempt: String::from(attempt),
+        built: None,
+        nets: Vec::new(),
+        tap_indexes: BTreeMap::new(),
+        vmm: None,
+        layers: BTreeSet::new(),
+        carried: None,
+        shows: false,
+    };
+    lock(&alone.worker.shared.expecting).insert(id.clone(), expected("first"));
+    alone.worker.forget_called_off();
+    let queued = alone
+        .worker
+        .asks
+        .get_mut(&id)
+        .and_then(VecDeque::pop_front)
+        .expect("a forget is queued for it");
+    let crate::peers::Asked::Forget { attempt, .. } = &queued.asked else {
+        panic!("a forget: {:?}", queued.asked);
+    };
+    assert_eq!(
+        attempt.as_deref(),
+        Some("first"),
+        "of the attempt expected then"
+    );
+    // A later attempt is expected before the queued forget runs.
+    lock(&alone.worker.shared.expecting).insert(id.clone(), expected("second"));
+    alone.hand().answer(queued.asked).await.expect("answered");
+    assert_eq!(
+        lock(&alone.worker.shared.expecting)
+            .get(&id)
+            .map(|kept| kept.attempt.clone()),
+        Some(String::from("second")),
+        "the later attempt is left as it is"
+    );
+}

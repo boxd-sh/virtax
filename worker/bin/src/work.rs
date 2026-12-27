@@ -3736,16 +3736,20 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     fn forget_called_off(&mut self) {
         let node = self.shared.node();
         let state = self.shared.parts.cluster.state();
-        let called_off: Vec<(MachineId, NodeName)> = lock(&self.shared.expecting)
+        // Each forget names the attempt expected when the view showed its
+        // move called off: a view that lags behind an Expect of a later
+        // attempt, which a peer's call can bring first, then never forgets
+        // that later attempt.
+        let called_off: Vec<(MachineId, NodeName, String)> = lock(&self.shared.expecting)
             .iter()
             .filter(|(id, _)| {
                 state.machines.get(*id).is_none_or(|machine| {
                     machine.moving.as_ref() != Some(&node) && machine.on.as_ref() != Some(&node)
                 })
             })
-            .map(|(id, expected)| (id.clone(), expected.from.clone()))
+            .map(|(id, expected)| (id.clone(), expected.from.clone(), expected.attempt.clone()))
             .collect();
-        for (id, from) in called_off {
+        for (id, from, attempt) in called_off {
             let queued = self.asks.entry(id.clone()).or_default();
             if queued
                 .iter()
@@ -3753,13 +3757,13 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             {
                 continue;
             }
-            tracing::info!(%id, %from, "a machine expected here is no longer moving here in this worker's view: it is forgotten");
+            tracing::info!(%id, %from, attempt, "a machine expected here is no longer moving here in this worker's view: it is forgotten");
             let (answer, _) = tokio::sync::oneshot::channel();
             queued.push_back(crate::peers::Asking {
                 asked: crate::peers::Asked::Forget {
                     machine: id,
                     from,
-                    attempt: None,
+                    attempt: Some(attempt),
                 },
                 answer,
                 since: Instant::now(),
