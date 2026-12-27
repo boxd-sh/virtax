@@ -6203,6 +6203,8 @@ mod order_tests;
 #[cfg(test)]
 mod overlap_tests;
 mod place;
+/// What a worker is short of for a machine, as placement judges it: for the words a caller is told.
+pub use place::{Short, short_of};
 
 pub mod fabric;
 

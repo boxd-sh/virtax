@@ -765,3 +765,79 @@ fn a_move_a_drain_asked_for_is_refused_from_the_fifth_rules_unless_the_machine_i
         }
     }
 }
+
+/// Issue 2423: what `place::short_of` says a worker is short of is what
+/// keeps placement off it, case by case: none exactly where `place::check`
+/// takes the machine; its processors, the memory free on it, or the memory
+/// it may still give under its overcommit where it does not.
+#[test]
+fn what_a_worker_is_short_of_is_what_keeps_placement_off_it() {
+    const GIB: u64 = 1 << 30;
+    let mut state = cluster();
+    worker(&mut state, "w2", 4, 8 * GIB);
+    done::<proto::Member>(apply(
+        &mut state,
+        change(Change::Capacity(proto::Capacity {
+            node: String::from("w2"),
+            cpus: 4,
+            memory_total: 8 * GIB,
+            memory_in_use: Some(GIB),
+            ..Default::default()
+        })),
+    ));
+    for n in 0..12 {
+        disk(&mut state, &format!("d{n}"));
+        done::<proto::Placed>(apply(
+            &mut state,
+            bare_machine(&format!("m{n}"), &format!("d{n}"), "w2"),
+        ));
+    }
+    let given = place::given_to(&state, "w2");
+    assert_eq!(given, 12 * GIB, "the twelve machines are given");
+    let member = state
+        .table::<Members>()
+        .get(&String::from("w2"))
+        .cloned()
+        .expect("w2 is a member");
+    let mut kinds = std::collections::BTreeSet::new();
+    for cpus in [2, 4, 6] {
+        for more in [1, 4, 5, 6, 7, 8].map(|gib| gib * GIB) {
+            let need = place::Need {
+                cpus,
+                memory: more,
+                reach: place::Reach::default(),
+                needs: None,
+            };
+            let takes = place::check(&state, "w2", need).is_ok();
+            let short = place::short_of(&state, "w2", &member, cpus, more);
+            assert_eq!(
+                short.is_none(),
+                takes,
+                "{cpus} processors, {more} bytes: {short:?}"
+            );
+            if let Some(short) = short {
+                kinds.insert(match short {
+                    place::Short::Processors { has, needs } => {
+                        assert_eq!((has, needs), (4, cpus));
+                        "processors"
+                    }
+                    place::Short::Memory { free, total, needs } => {
+                        assert_eq!((free, total, needs), (7 * GIB, 8 * GIB, more));
+                        "memory"
+                    }
+                    place::Short::MayGive {
+                        given: so_far,
+                        total,
+                        times,
+                        needs,
+                    } => {
+                        assert_eq!((so_far, total, needs), (given, 8 * GIB, more));
+                        assert!((times - 2.0).abs() < f64::EPSILON, "the default overcommit");
+                        "may give"
+                    }
+                });
+            }
+        }
+    }
+    assert_eq!(kinds.len(), 3, "each kind of short is met: {kinds:?}");
+}

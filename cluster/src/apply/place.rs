@@ -195,6 +195,68 @@ fn takes(state: &State, worker: &str, member: &proto::Member, cpus: u32, more: u
     free && under
 }
 
+/// What a worker is short of for a machine of `cpus` processors that adds
+/// `more` bytes to what it was given, as [`takes`] judges it, the first that
+/// holds: its processors, the memory free on it, or the memory it may still
+/// give under its overcommit. None when [`takes`] would take it. For the
+/// words a caller is told beside the record's answer; placement itself asks
+/// [`takes`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Short {
+    Processors {
+        has: u32,
+        needs: u32,
+    },
+    Memory {
+        free: u64,
+        total: u64,
+        needs: u64,
+    },
+    MayGive {
+        given: u64,
+        total: u64,
+        times: f64,
+        needs: u64,
+    },
+}
+
+pub fn short_of(
+    state: &State,
+    worker: &str,
+    member: &proto::Member,
+    cpus: u32,
+    more: u64,
+) -> Option<Short> {
+    if let Some(most) = member.cpus.filter(|most| cpus > *most) {
+        return Some(Short::Processors {
+            has: most,
+            needs: cpus,
+        });
+    }
+    let total = member.memory_total?;
+    let in_use = member.memory_in_use.unwrap_or(0);
+    if !total.checked_sub(in_use).is_some_and(|free| free >= more) {
+        return Some(Short::Memory {
+            free: total.saturating_sub(in_use),
+            total,
+            needs: more,
+        });
+    }
+    let given = given_to(state, worker);
+    let times = ratio(member)?;
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "bytes of memory are far below 2^53"
+    )]
+    let under = given.saturating_add(more) as f64 <= total as f64 * times;
+    (!under).then_some(Short::MayGive {
+        given,
+        total,
+        times,
+        needs: more,
+    })
+}
+
 fn room(state: &State, member: &proto::Member, need: Need) -> Option<Room> {
     let name = member_name(member)?;
     if !takes_machines(member) || !takes(state, name, member, need.cpus, need.memory) {

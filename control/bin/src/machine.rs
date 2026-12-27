@@ -280,7 +280,8 @@ pub(crate) async fn moved(agrees: &impl Agrees, request: MoveRequest) -> Result<
     }
     let held_still_at_most = held_still(request.held_still_at_most)?;
     let to = request.to.unwrap_or_default();
-    let named = !to.is_empty();
+    let moving = request.machine.clone();
+    let target = to.clone();
     agrees
         .propose(Change::MoveMachine(MoveMachine {
             machine: request.machine,
@@ -289,9 +290,21 @@ pub(crate) async fn moved(agrees: &impl Agrees, request: MoveRequest) -> Result<
             draining: String::new(),
         }))
         .await
-        .map_err(|status| match named {
-            true => status,
-            false => crate::no_room::said(&agrees.state(), status),
+        .map_err(|status| {
+            let state = agrees.state();
+            let on = state
+                .table::<virtax_cluster::state::Machines>()
+                .get(&moving)
+                .and_then(|machine| machine.on.clone());
+            let asked = crate::no_room::Asked {
+                named: (!target.is_empty()).then_some(target.as_str()),
+                not: on.as_deref(),
+                ..crate::no_room::Asked::of_machine(&state, &moving)
+            };
+            match target.is_empty() {
+                true => crate::no_room::said_of(&state, status, asked),
+                false => crate::no_room::said_of_named(&state, status, asked),
+            }
         })
 }
 
@@ -304,13 +317,21 @@ pub(crate) async fn started(agrees: &impl Agrees, machine: String) -> Result<Wan
         return Err(failure::of_refusal(refusal));
     }
     machine_not_lost(&agrees.state(), &machine)?;
+    let machine_id = machine.clone();
     agrees
         .propose(Change::StartMachine(StartMachine {
             machine,
             on: String::new(),
         }))
         .await
-        .map_err(|status| crate::no_room::said(&agrees.state(), status))
+        .map_err(|status| {
+            let state = agrees.state();
+            crate::no_room::said_of(
+                &state,
+                status,
+                crate::no_room::Asked::of_machine(&state, &machine_id),
+            )
+        })
 }
 
 /// A resize as the cluster decides it, refused before anything is proposed
@@ -322,6 +343,8 @@ pub(crate) async fn resized(
     if let Some(refusal) = arriving(&agrees.state(), &request.machine) {
         return Err(refusal);
     }
+    let resizing = request.machine.clone();
+    let (cpus, memory) = (request.cpus, request.memory);
     agrees
         .propose(Change::ResizeMachine(ResizeMachine {
             machine: request.machine,
@@ -329,6 +352,22 @@ pub(crate) async fn resized(
             memory: request.memory,
         }))
         .await
+        .map_err(|status| {
+            let state = agrees.state();
+            let machine = state
+                .table::<virtax_cluster::state::Machines>()
+                .get(&resizing)
+                .cloned()
+                .unwrap_or_default();
+            let shape = machine.shape.unwrap_or_default();
+            let asked = crate::no_room::Asked {
+                cpus: cpus.unwrap_or(shape.cpus),
+                more: memory.unwrap_or(shape.memory).saturating_sub(shape.memory),
+                named: machine.on.as_deref(),
+                not: None,
+            };
+            crate::no_room::said_of_named(&state, status, asked)
+        })
 }
 
 /// An unplug as the cluster decides it, refused before anything is
@@ -552,9 +591,13 @@ impl Service for Api {
             return Err(self.rules_not_agreed(&state, virtax_cluster::rules::EIGHTH));
         }
         let devices = self.new_devices(&state, kinds)?;
-        if request.on.as_deref().is_none_or(str::is_empty) {
+        let named = request.on.clone().filter(|on| !on.is_empty());
+        if named.is_none() {
             crate::no_room::before(&state)?;
         }
+        let asked =
+            crate::no_room::Asked::of_start(&state, request.start.as_ref(), named.as_deref());
+        let (cpus, more) = (asked.cpus, asked.more);
         self.propose(Change::CreateMachine(CreateMachine {
             id: new_id(Kind::Machine)?,
             made: Some(now()),
@@ -565,6 +608,19 @@ impl Service for Api {
         }))
         .await
         .map(crate::answered::answer)
+        .map_err(|status| {
+            let state = self.state();
+            let asked = crate::no_room::Asked {
+                cpus,
+                more,
+                named: named.as_deref(),
+                not: None,
+            };
+            match named.is_some() {
+                true => crate::no_room::said_of_named(&state, status, asked),
+                false => crate::no_room::said_of(&state, status, asked),
+            }
+        })
     }
 
     async fn get(&self, request: Request<GetRequest>) -> Result<Response<Placed>, Status> {
@@ -663,13 +719,21 @@ impl Service for Api {
         crate::given::Given::given(request.get_ref())?;
         let machine = request.into_inner().machine;
         machine_not_lost(&self.state(), &machine)?;
+        let woken = machine.clone();
         self.propose(Change::WakeMachine(WakeMachine {
             machine,
             on: String::new(),
         }))
         .await
         .map(Response::new)
-        .map_err(|status| crate::no_room::said(&self.state(), status))
+        .map_err(|status| {
+            let state = self.state();
+            crate::no_room::said_of(
+                &state,
+                status,
+                crate::no_room::Asked::of_machine(&state, &woken),
+            )
+        })
     }
 
     async fn capture(&self, request: Request<CaptureRequest>) -> Result<Response<Point>, Status> {
