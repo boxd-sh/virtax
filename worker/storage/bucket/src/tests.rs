@@ -556,13 +556,14 @@ fn a_write_that_fills_a_piece_is_answered_when_its_put_is_and_one_that_does_not_
     // The piece held here first: a write into a piece not held reads it
     // from the bucket before it merges into it.
     pool.write(0, &pattern(1, 4096)).unwrap();
-    objects.set_latency(Duration::from_millis(200));
+    // From here the store does what it is asked and holds every answer: a
+    // write answered meanwhile waited for none of them.
+    objects.hold_answers();
     let (sent, came) = std::sync::mpsc::channel();
-    let started = Instant::now();
-    let answer = |sent: std::sync::mpsc::Sender<(&'static str, Duration)>, name| {
+    let answer = |sent: std::sync::mpsc::Sender<&'static str>, name| {
         Box::new(move |written: Result<(), BucketError>| {
             written.unwrap();
-            let _ = sent.send((name, started.elapsed()));
+            let _ = sent.send(name);
         }) as crate::pool::WriteThen
     };
     pool.write_then(
@@ -570,22 +571,37 @@ fn a_write_that_fills_a_piece_is_answered_when_its_put_is_and_one_that_does_not_
         &pattern(1, (2 * MIB) as usize),
         answer(sent.clone(), "half"),
     );
-    let (name, took) = came.recv().unwrap();
-    assert_eq!(name, "half");
-    assert!(
-        took < Duration::from_millis(100),
-        "a piece not full: at once, {took:?}"
+    assert_eq!(
+        came.recv_timeout(Duration::from_secs(30)),
+        Ok("half"),
+        "a piece not full: answered with every answer of the store held"
     );
+    let asked = objects.requests();
     pool.write_then(
         2 * MIB,
         &pattern(2, (2 * MIB) as usize),
         answer(sent, "filled"),
     );
-    let (name, took) = came.recv().unwrap();
-    assert_eq!(name, "filled");
-    assert!(
-        took >= Duration::from_millis(200),
-        "the piece's put answered first: {took:?}"
+    // Once the piece's put is asked, and while its answer is held, the
+    // write that filled it is not answered.
+    let since = Instant::now();
+    while objects.requests() == asked {
+        assert!(
+            since.elapsed() < Duration::from_secs(30),
+            "the full piece is put"
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        came.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Empty),
+        "the piece's put is answered first"
+    );
+    objects.release_answers();
+    assert_eq!(
+        came.recv_timeout(Duration::from_secs(30)),
+        Ok("filled"),
+        "answered once its put is"
     );
     assert_eq!(
         objects
