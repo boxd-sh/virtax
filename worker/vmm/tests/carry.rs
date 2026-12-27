@@ -469,3 +469,111 @@ async fn a_machine_saved_while_paused_carries_on_from_its_state() {
     stop.cancel();
     serving.await.unwrap().unwrap();
 }
+
+/// The serial port raises nothing while a paused machine's state is read:
+/// what is typed in once the state is being taken waits for the port, and
+/// goes in only after, so that the port's state and the interrupt
+/// controllers' agree.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a machine from a vhost-user-blk disk: needs root, KVM, qemu-storage-daemon and VIRTAX_TRY_KERNEL and VIRTAX_TRY_ROOT"]
+async fn what_is_typed_in_while_the_state_is_read_goes_in_only_after() {
+    virtax_program::logs();
+    let kernel = wanted("VIRTAX_TRY_KERNEL");
+    let directory = tempfile::tempdir().unwrap();
+    let disk = directory.path().join("root.ext4");
+    std::fs::copy(wanted("VIRTAX_TRY_ROOT"), &disk).unwrap();
+    let blocks = directory.path().join("blocks.sock");
+    let vhost: PathBuf = directory.path().join("vhost");
+    std::fs::create_dir(&vhost).unwrap();
+    let size = 512 << 20;
+    let _daemon = serve_volume(
+        &disk,
+        &virtax_vmm::storage::socket(&vhost, &VolumeName::from(VOLUME)),
+        1,
+    );
+    let stop = CancellationToken::new();
+    let serving = {
+        let (blocks, stop) = (blocks.clone(), stop.clone());
+        let router = Server::builder().add_service(StorageServer::new(StandIn {
+            volumes: BTreeSet::from([VOLUME.to_owned()]),
+            ledger: Arc::default(),
+        }));
+        tokio::spawn(async move { virtax_program::serve_unix(router, &blocks, stop).await })
+    };
+    while !blocks.exists() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let storage = Storage::new(&blocks, tokio::runtime::Handle::current());
+    let machine = machine(4, size, None);
+    let fittings = Fittings {
+        interrupt_controller: fitting::InterruptController::GicV3,
+        seen: None,
+        boot: fitting::Boot::Kernel {
+            kernel: kernel.into(),
+            command_line: String::from("console=ttyS0 root=/dev/vda rw init=/init panic=-1"),
+            initramfs: None,
+        },
+        taps: Default::default(),
+        memory: None,
+        files: Default::default(),
+        state: None,
+        assets: None,
+    };
+    let backing = Backing::File(Arc::new(memory::plain(size).unwrap()));
+    let (mut console, out) = Console::open();
+    let (vm, _ended) = tokio::task::spawn_blocking(move || {
+        start(&machine, &fittings, &backing, &storage, out, None)
+    })
+    .await
+    .unwrap();
+    console.wait(UP).await;
+    let _ = vm.pause();
+    let typing = std::sync::atomic::AtomicBool::new(true);
+    let (typed, (began, ended)) = std::thread::scope(|scope| {
+        let typer = scope.spawn(|| {
+            let mut typed = Vec::new();
+            while typing.load(std::sync::atomic::Ordering::SeqCst) {
+                let at = Instant::now();
+                vm.type_in(b"x");
+                typed.push((at, Instant::now()));
+            }
+            typed
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        let began = Instant::now();
+        vm.save().expect("the machine is saved");
+        let ended = Instant::now();
+        std::thread::sleep(Duration::from_millis(20));
+        typing.store(false, std::sync::atomic::Ordering::SeqCst);
+        (typer.join().unwrap(), (began, ended))
+    });
+    let took = ended - began;
+    println!("\nvirtax-try: the state was read in {took:?}");
+    assert!(
+        took >= Duration::from_millis(1),
+        "the state is read in {took:?}, too short to tell"
+    );
+    // The port is the save's within 200 µs of its start (the one typing
+    // that may hold it then is a few microseconds long), and is let go a
+    // few microseconds before the save returns.
+    let within: Vec<_> = typed
+        .iter()
+        .filter(|(at, done)| {
+            *at > began + Duration::from_micros(200) && *done + Duration::from_micros(100) < ended
+        })
+        .collect();
+    assert!(
+        within.is_empty(),
+        "{} typings went in while the state was read, in {took:?}",
+        within.len()
+    );
+    assert!(
+        typed
+            .iter()
+            .any(|(at, _)| *at > began + Duration::from_millis(1)),
+        "something was typed while the state was read"
+    );
+    tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();
+    stop.cancel();
+    let _ = serving.await;
+}
