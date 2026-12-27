@@ -151,8 +151,11 @@ pub fn place(entries: &mut [kvm_cpuid_entry2], id: u32, count: u32) {
             4 => {
                 let level = (entry.eax >> 5) & 0x7;
                 let sharing = if level >= 3 { count - 1 } else { 0 };
-                entry.eax =
-                    (entry.eax & 0x3fff) | ((sharing & 0xfff) << 14) | (((count - 1) & 0x3f) << 26);
+                // Bits 31:26 say the cores of the package less one, in six
+                // bits: past 64 processors they say 63, the most they can.
+                entry.eax = (entry.eax & 0x3fff)
+                    | ((sharing & 0xfff) << 14)
+                    | ((count - 1).min(0x3f) << 26);
             }
             0xb | 0x1f => {
                 entry.edx = id;
@@ -391,6 +394,24 @@ mod tests {
         assert_eq!(width(3), 2);
         assert_eq!(width(4), 2);
         assert_eq!(width(5), 3);
+    }
+
+    #[test]
+    fn leaf_four_says_the_cores_of_the_package_up_to_the_most_its_six_bits_hold() {
+        let cores = |count: u32| {
+            let mut entries = vec![kvm_cpuid_entry2 {
+                eax: 3 << 5,
+                ..leaf(4, 0, 1)
+            }];
+            place(&mut entries, 0, count);
+            (entries[0].eax >> 26, (entries[0].eax >> 14) & 0xfff)
+        };
+        assert_eq!(cores(1), (0, 0));
+        assert_eq!(cores(8), (7, 7));
+        assert_eq!(cores(64), (63, 63));
+        for count in [65, 66, 128, 255] {
+            assert_eq!(cores(count), (63, count - 1), "{count} processors");
+        }
     }
 
     fn leaf(function: u32, index: u32, flags: u32) -> kvm_cpuid_entry2 {
