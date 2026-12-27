@@ -78,6 +78,29 @@ void virtax_resched(void)
 	cond_resched();
 }
 
+#if VIRTAX_CAN_INSERT
+/*
+ * Maps `page` writable `offset` pages from the fault's address in the
+ * fault's own mapping, as the fault itself would map it for a write: for the
+ * pages a write copied up with its run, so that their next write (a vCPU's
+ * through KVM's fast path) needs no fault of the module.
+ */
+bool virtax_insert_near_writable(struct vm_fault *vmf, long offset, struct page *page)
+{
+	struct vm_fault near = {
+		.vma = vmf->vma,
+		.address = vmf->address + offset * (long)PAGE_SIZE,
+	};
+
+	return vmf_insert_page_mkwrite(&near, page, true) == VM_FAULT_NOPAGE;
+}
+#else
+bool virtax_insert_near_writable(struct vm_fault *vmf, long offset, struct page *page)
+{
+	return false;
+}
+#endif
+
 bool virtax_insert_near(struct vm_fault *vmf, long offset, struct page *page)
 {
 	unsigned long address = vmf->address + offset * (long)PAGE_SIZE;

@@ -145,6 +145,7 @@ pub const page = struct {
     extern fn virtax_zero_page() *Page;
     extern fn virtax_insert(fault: *VmFault, inserted: *Page, write: bool) u32;
     extern fn virtax_insert_near(fault: *VmFault, offset: i64, inserted: *Page) bool;
+    extern fn virtax_insert_near_writable(fault: *VmFault, offset: i64, inserted: *Page) bool;
     pub const new = virtax_page_new;
     pub const copy = virtax_page_copy;
     pub const put = virtax_page_put;
@@ -153,6 +154,7 @@ pub const page = struct {
     pub const zero = virtax_zero_page;
     pub const insert = virtax_insert;
     pub const insertNear = virtax_insert_near;
+    pub const insertNearWritable = virtax_insert_near_writable;
 };
 
 pub const file = struct {

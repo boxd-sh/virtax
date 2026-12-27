@@ -21,13 +21,97 @@ const Copying = struct {
     /// it, or a freeze left it there. Other regions that map it (machines
     /// started from the same point) have it in mappings of their own.
     pub fn before(copying: *Copying) void {
+        if (copying.zapped) return;
         if (copying.current == null and !copying.region.mayMapBelow(copying.index)) return;
         copying.region.zap(copying.index, 1);
         copying.zapped = true;
     }
 };
 
-fn served(region: *Region, index: u64, fault: *kernel.VmFault, write: bool, current: ?*kernel.Page) Layer.Error!u32 {
+/// The pages of a run a write copies up together, aligned: a quarter of a
+/// bucket's word, so the run's pages are all under the fault's bucket.
+const run_pages = 16;
+
+/// How many of a run's pages must be the own layer's already before a write
+/// that must unmap its page below copies up the rest of the run with it. A
+/// machine writing fewer than this a run (sparse) copies up only what it
+/// writes, and keeps all its sharing; one writing densely unmaps about
+/// `copy_run_after + 1` times a run instead of `run_pages`, for at most
+/// `run_pages - copy_run_after - 1` pages a run more than it writes, all of
+/// them pages it maps from below: a run taken whole holds at most 16 / 6,
+/// under three times, the pages written in it.
+const copy_run_after = 5;
+
+/// The page of the not yet own page `at` of a run, copied up with a write
+/// to its run: mapped from below by this region, so unmapped by the write's
+/// zap of the run, and in memory in a layer below (none is brought back or
+/// read from a file for a page not written).
+fn runCopyable(region: *const Region, chain: *const Chain, at: u64) ?*kernel.Page {
+    if (!region.mayMapBelow(at)) return null;
+    var entry: u64 = 0;
+    if (kernel.store.look(chain.top().store, at, &entry) != null or Away.slotOf(entry) != 0) return null;
+    return resident(chain, at);
+}
+
+/// Under the fault's bucket, before `index` is copied up for a write that
+/// must unmap its page below: when at least `copy_run_after` pages of its
+/// run are the own layer's already, the run's other pages this region maps
+/// from below are unmapped with it, a zap a stretch, then copied up; their
+/// bits in `copied` say which, for `mapRun` to map them writable and mark
+/// them written once the fault is served. Copied up only as far as keep has
+/// room for them as it stands, since making room would need other buckets.
+/// True when the run was unmapped.
+fn copyRun(region: *Region, chain: *const Chain, index: u64, copied: *u16) bool {
+    const first = index & ~@as(u64, run_pages - 1);
+    const end = @min(first + run_pages, region.pages);
+    var own: u64 = 0;
+    var copyable: u64 = 0;
+    // The pages taken: one bit each, from the run's first; the write's own is
+    // unmapped with them.
+    var taken: u16 = 0;
+    var at = first;
+    while (at < end) : (at += 1) {
+        var entry: u64 = 0;
+        if (kernel.store.look(chain.top().store, at, &entry) != null or Away.slotOf(entry) != 0) {
+            own += 1;
+        } else if (at != index and runCopyable(region, chain, at) != null) {
+            copyable += 1;
+            taken |= @as(u16, 1) << @intCast(at - first);
+        }
+    }
+    if (own < copy_run_after or copyable == 0) return false;
+    if (Away.limited() and !Away.fits(copyable + 1)) return false;
+    // Each stretch of pages taken (and the write's own) is unmapped in one
+    // zap; an own page between stretches, which other writers may have just
+    // mapped writable, stays mapped.
+    const unmapped = taken | (@as(u16, 1) << @intCast(index - first));
+    at = first;
+    while (at < end) {
+        if (unmapped & (@as(u16, 1) << @intCast(at - first)) == 0) {
+            at += 1;
+            continue;
+        }
+        const from = at;
+        while (at < end and unmapped & (@as(u16, 1) << @intCast(at - first)) != 0) at += 1;
+        region.zap(from, at - from);
+    }
+    at = first;
+    while (at < end) : (at += 1) {
+        if (taken & (@as(u16, 1) << @intCast(at - first)) == 0) continue;
+        const below = runCopyable(region, chain, at) orelse continue;
+        const page = kernel.page.new() orelse break;
+        kernel.page.copy(page, below);
+        // keep() lets go of a page it does not keep.
+        const found = (chain.top().keep(at, page) catch break) orelse break;
+        if (found == page) {
+            region.clearMappedBelow(at);
+            copied.* |= @as(u16, 1) << @intCast(at - first);
+        }
+    }
+    return true;
+}
+
+fn served(region: *Region, index: u64, fault: *kernel.VmFault, write: bool, current: ?*kernel.Page, copied: *u16) Layer.Error!u32 {
     const chain = @atomicLoad(*Chain, &region.chain, .acquire);
     if (!write) {
         if (try chain.top().lookup(index)) |page| return kernel.page.insert(fault, page, false);
@@ -36,6 +120,11 @@ fn served(region: *Region, index: u64, fault: *kernel.VmFault, write: bool, curr
         return kernel.page.insert(fault, page, false);
     }
     var copying = Copying{ .region = region, .index = index, .current = current };
+    var entry: u64 = 0;
+    const none_own = kernel.store.look(chain.top().store, index, &entry) == null and Away.slotOf(entry) == 0;
+    if (none_own and (current != null or region.mayMapBelow(index))) {
+        if (copyRun(region, chain, index, copied)) copying.zapped = true;
+    }
     const own = try chain.owned(index, &copying);
     if (own.displaced != null) kernel.hooks.holdCopied();
     region.markWritten(index);
@@ -105,6 +194,27 @@ fn bringing(region: *Region, index: u64) bool {
     return false;
 }
 
+/// Maps writable, in the fault's own mapping, the pages a write copied up
+/// with its run (`copied`, one bit a page of the run from its first), and
+/// marks them written and writable as their own write would: a move sends
+/// them, and a freeze protects them. Each is the own layer's page, mapped
+/// nowhere since the run's zap.
+fn mapRun(memory: *Memory, region: *Region, offset: u64, index: u64, fault: *kernel.VmFault, copied: u16) void {
+    const chain = @atomicLoad(*Chain, &region.chain, .acquire);
+    const first = index & ~@as(u64, run_pages - 1);
+    var bits = copied;
+    while (bits != 0) : (bits &= bits - 1) {
+        const at = first + @ctz(bits);
+        const near = offset - index + at;
+        var located: u64 = 0;
+        if (memory.locate(near, &located) != region or located != at) continue;
+        const page = kernel.store.get(chain.top().store, at) orelse continue;
+        if (page == kernel.page.zero()) continue;
+        region.markWritten(at);
+        _ = kernel.page.insertNearWritable(fault, @as(i64, @intCast(at)) - @as(i64, @intCast(index)), page);
+    }
+}
+
 fn around(memory: *Memory, region: *Region, offset: u64, index: u64, fault: *kernel.VmFault) void {
     const chain = @atomicLoad(*Chain, &region.chain, .acquire);
     const first = index & ~@as(u64, Away.run_pages - 1);
@@ -156,10 +266,12 @@ export fn virtax_fault(memory: *Memory, offset: u64, fault: *kernel.VmFault, wri
     }
     defer kernel.lock.releaseBucket(region.table, bucket);
     const brought = bringing(region, index);
-    const answer = served(region, index, fault, write, current) catch |failure| return switch (failure) {
+    var copied: u16 = 0;
+    const answer = served(region, index, fault, write, current, &copied) catch |failure| return switch (failure) {
         error.OutOfMemory => -E.NOMEM,
         error.Unreadable => -E.IO,
     };
+    if (copied != 0) mapRun(memory, region, offset, index, fault, copied);
     if (brought) around(memory, region, offset, index, fault);
     return @intCast(answer);
 }

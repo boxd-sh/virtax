@@ -46,6 +46,7 @@ struct page *virtax_store_unzero(struct xarray *store, u64 index, struct page *p
 bool virtax_page_is_zero(struct page *page);
 void virtax_resched(void);
 bool virtax_insert_near(struct vm_fault *vmf, long offset, struct page *page);
+bool virtax_insert_near_writable(struct vm_fault *vmf, long offset, struct page *page);
 u32 virtax_fault_waiting(struct vm_fault *vmf);
 bool virtax_inode_mapped(struct inode *inode);
 void virtax_store_counts(struct xarray *store, u64 *held, u64 *away);

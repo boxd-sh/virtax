@@ -613,6 +613,13 @@ pub fn handInRoom(need: u64) c_int {
     }
 }
 
+/// Whether NEED more pages fit under keep as it stands, with no eviction
+/// and no wait: for a caller that holds a bucket, which making room may
+/// need.
+pub fn fits(need: u64) bool {
+    return !over(need);
+}
+
 /// Room for NEED more pages now, evicting what it needs, or false with no
 /// wait.
 pub fn roomNow(need: u64) bool {

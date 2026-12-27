@@ -745,3 +745,132 @@ fn a_page_read_or_frozen_under_one_mapping_is_unmapped_there_before_a_write_thro
     removed(&control, vec![(region, mapping), (source, source_mapping)]);
     forgotten(&control, [&frozen, &point]);
 }
+
+/// A first write that must take its page out of its region's sight takes with it, under the one unmap, the rest of
+/// its aligned run of 16 that its region has in sight (maps from below), once five pages of the run are its own
+/// layer's already: copied, mapped writable at once in the writing mapping, and told written. Fewer than five a run (a
+/// sparse writer) copy up only what they write, and a page its region does not have in sight is never taken with a
+/// run.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_first_write_takes_the_rest_of_its_run_in_sight_once_five_of_its_pages_are_its_own() {
+    let run = std::process::id();
+    let control = crate::common::open().unwrap();
+    // A machine captured: its region frozen while it maps every page.
+    let (captured, mapping) = mapped(&control, 64, &[], &format!("run-captured-{run}"));
+    for index in 0..64 {
+        mapping.write(index, 0x11);
+    }
+    let captured = freeze(&control, &captured);
+    let point = frozen_layer(&captured);
+    // What was written before the capture is told once, as a move's first round asks it.
+    let _ = control
+        .written(&captured.name, captured.size)
+        .unwrap()
+        .unwrap();
+    for index in 0..5 {
+        mapping.write(index, 0x22);
+    }
+    let own = |region: &virtax_host_module::Region| {
+        pages(&control.holds(&region.chain.own).unwrap().unwrap())
+    };
+    assert_eq!(
+        own(&captured),
+        vec![(0, 5)],
+        "five writes copy up only what they write"
+    );
+    mapping.write(5, 0x33);
+    assert_eq!(
+        own(&captured),
+        vec![(0, 16)],
+        "the sixth takes the rest of its run"
+    );
+    for (index, byte) in [
+        (0, 0x22),
+        (4, 0x22),
+        (5, 0x33),
+        (6, 0x11),
+        (15, 0x11),
+        (16, 0x11),
+    ] {
+        assert_eq!(
+            mapping.page(index)[100],
+            byte,
+            "page {index} reads as it was written"
+        );
+    }
+    assert_eq!(
+        pages(
+            &control
+                .written(&captured.name, captured.size)
+                .unwrap()
+                .unwrap()
+        ),
+        vec![(0, 16)],
+        "the pages taken with the run count as written"
+    );
+    mapping.write(9, 0x44);
+    assert_eq!(mapping.page(9)[100], 0x44);
+    assert_eq!(
+        pages(
+            &control
+                .written(&captured.name, captured.size)
+                .unwrap()
+                .unwrap()
+        ),
+        vec![(9, 1)],
+        "a page taken with the run, written later, is told written again"
+    );
+    // A sparse writer: never five a run.
+    for index in [16, 21, 26, 32, 40, 47] {
+        mapping.write(index, 0x55);
+    }
+    assert_eq!(
+        own(&captured),
+        vec![(0, 17), (21, 1), (26, 1), (32, 1), (40, 1), (47, 1)],
+        "a sparse writer copies up only what it writes"
+    );
+
+    // A machine started from the point, which has in sight only the pages it read.
+    let (started, started_mapping) = mapped(
+        &control,
+        64,
+        std::slice::from_ref(&point),
+        &format!("run-started-{run}"),
+    );
+    assert_eq!(
+        started_mapping.page(10)[100],
+        0x11,
+        "page 10 is read, so in sight"
+    );
+    for index in 0..5 {
+        started_mapping.write(index, 0x66);
+    }
+    started_mapping.write(11, 0x77);
+    assert_eq!(
+        own(&started),
+        vec![(0, 5), (11, 1)],
+        "writes to pages not in sight take nothing out of sight, so copy up only their pages"
+    );
+    assert_eq!(started_mapping.page(12)[100], 0x11, "page 12 is read too");
+    started_mapping.write(12, 0x77);
+    assert_eq!(
+        own(&started),
+        vec![(0, 5), (10, 3)],
+        "a write that takes its page out of sight takes the run's page in sight with it, and no other"
+    );
+    assert_eq!(started_mapping.page(10)[100], 0x11);
+    assert_eq!(
+        mapping.page(10)[100],
+        0x11,
+        "the captured machine's page is its own"
+    );
+    println!(
+        "virtax-try: a first write took the rest of its run in sight, once five of its pages were its own"
+    );
+    removed(
+        &control,
+        vec![(started, started_mapping), (captured, mapping)],
+    );
+    forgotten(&control, [&point]);
+}
