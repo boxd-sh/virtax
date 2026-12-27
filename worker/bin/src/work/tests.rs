@@ -4360,6 +4360,18 @@ fn settings(address: &str) -> Vec<init::NetSettings> {
     }]
 }
 
+/// [`settings`] of a machine carried on from a point of another machine,
+/// whose net was at `former` there.
+fn carried_settings(address: &str, former: &str) -> Vec<init::NetSettings> {
+    settings(address)
+        .into_iter()
+        .map(|net| init::NetSettings {
+            former: former.into(),
+            ..net
+        })
+        .collect()
+}
+
 fn begun_of(begun: &Begun, machine: &str) -> Vec<init::BeginRequest> {
     begun
         .lock()
@@ -4535,8 +4547,10 @@ async fn init_is_told_the_nets_after_each_start_and_again_only_when_what_it_is_t
         })
         .unwrap();
     want(&local, phase_of("n", Phase::Running)).await;
+    // Carried on from a point of m, its net is told with its address at
+    // that point, which its device is still named for.
     let carried = told_times(&processes.begun, "n", 1).await;
-    assert_eq!(carried[0].nets, settings("10.64.0.4"));
+    assert_eq!(carried[0].nets, carried_settings("10.64.0.4", "10.64.0.3"));
     assert_eq!(processes.taken_with_state(), 1);
 
     want(
@@ -4569,7 +4583,11 @@ async fn init_is_told_the_nets_after_each_start_and_again_only_when_what_it_is_t
         .unwrap();
     let changed = told_times(&processes.begun, "n", 2).await;
     assert_eq!(changed[1].run.as_ref().unwrap().args, vec!["-c", "true"]);
-    assert_eq!(changed[1].nets, settings("10.64.0.4"));
+    assert_eq!(
+        changed[1].nets,
+        carried_settings("10.64.0.4", "10.64.0.3"),
+        "told again while it is still carried on from m's point, as at its start"
+    );
     assert_eq!(begun_of(&processes.begun, "m").len(), 2);
 
     stop.cancel();
