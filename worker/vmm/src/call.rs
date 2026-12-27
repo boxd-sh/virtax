@@ -265,7 +265,12 @@ async fn watch(
     }
 }
 
-/// Asks init a method none has: any answer is a sign that it is there.
+/// Asks init a method none has: any answer is a sign that it is there. The
+/// ask is a stream of its own on the connection, so this relies on init
+/// setting no limit on the streams it takes at once (it sets none, nor does
+/// tonic's server by default): were one set, a machine with that many calls
+/// open would have its ask wait behind them, and its connection cut for a
+/// silence that is only its being busy.
 async fn alive(channel: Channel) {
     let mut grpc = tonic::client::Grpc::new(channel);
     if grpc.ready().await.is_err() {

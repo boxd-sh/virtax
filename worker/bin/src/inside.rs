@@ -304,8 +304,31 @@ fn refused(error: &anyhow::Error) -> Option<&str> {
         .chain()
         .find_map(|cause| cause.downcast_ref::<tonic::Status>())
         .filter(|status| status.code() == tonic::Code::FailedPrecondition)
+        .filter(|status| wrong_phase(status).is_none())
         .map(tonic::Status::message)
 }
+
+/// The vmm's refusal of a call for its machine's phase: never init's.
+fn wrong_phase(status: &tonic::Status) -> Option<virtax_machine::proto::WrongPhase> {
+    virtax_program::failure_detail::<virtax_machine::proto::WrongPhase>(
+        status,
+        "virtax.machine.WrongPhase",
+    )
+}
+
+/// Whether the vmm refused a call because it holds the machine paused: init
+/// is silent then, and neither its time nor its words count.
+pub(crate) fn paused(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<tonic::Status>())
+        .and_then(wrong_phase)
+        .is_some_and(|wrong| wrong.phase() == virtax_machine::proto::Phase::Paused)
+}
+
+/// How soon a call refused while the machine is paused is made again: soon
+/// after the resume, whatever the pause.
+pub(crate) const PAUSED_AGAIN: Duration = Duration::from_secs(1);
 
 /// Whether init refused the change for a disk still in use inside the
 /// machine (its DiskBusy).
@@ -327,6 +350,11 @@ where
     Asked: std::future::Future<Output = anyhow::Result<init::BeginAnswer>>,
 {
     let started = tokio::time::Instant::now();
+    // How long init has been asked while its machine ran: what PATIENCE and
+    // the words on the machine count, never a pause.
+    let mut ran = Duration::ZERO;
+    let mut since = started;
+    let mut said_paused = false;
     let mut pause = FIRST_PAUSE;
     let mut warned = false;
     let mut tries: u32 = 0;
@@ -336,6 +364,19 @@ where
             Ok(tried) => tried,
             Err(_) => Err(anyhow!("init did not answer within {TRY:?}")),
         };
+        let now = tokio::time::Instant::now();
+        if matches!(&tried, Err(error) if paused(error)) {
+            since = now;
+            if !said_paused {
+                said_paused = true;
+                tracing::debug!(%machine, "the machine is paused: init is asked again soon after it is resumed");
+            }
+            pause = FIRST_PAUSE;
+            tokio::time::sleep(PAUSED_AGAIN).await;
+            continue;
+        }
+        ran += now.saturating_duration_since(since);
+        since = now;
         let held = matches!(&tried, Err(error) if begun && refused(error).is_some());
         match tried {
             Ok(answer) => {
@@ -371,7 +412,7 @@ where
             Err(error) if tries == 1 => {
                 tracing::info!(%machine, "init did not answer the begin of a change, or the begin after a wake or a carry; trying again: {error:#}");
             }
-            Err(error) if !warned && started.elapsed() < PATIENCE => {
+            Err(error) if !warned && ran < PATIENCE => {
                 tracing::info!(%machine, tries, "init does not answer yet: {error:#}");
             }
             Err(error) => {
@@ -386,7 +427,7 @@ where
                     waiting::Source::Begin,
                     format!(
                         "init in the machine has not begun its command after {tries} tries in {} s; the worker keeps asking: {error:#}",
-                        started.elapsed().as_secs()
+                        ran.as_secs()
                     ),
                 );
             }
@@ -712,6 +753,79 @@ mod tests {
             .expect("it begins once init takes the change")
             .unwrap();
         assert_eq!(waiting::reason(&id, waiting::Source::Begin), None);
+    }
+
+    /// Issue 2446: a machine paused while init is asked to begin is not said
+    /// to wait on init for the pause, its time is not counted, and init is
+    /// asked again within a second of the resume however long the pause.
+    #[tokio::test(start_paused = true)]
+    async fn a_begin_waits_out_a_pause_and_is_asked_again_soon_after_the_resume() {
+        for begun in [false, true] {
+            let machine = format!("mch_paused_{begun}");
+            let id = MachineId::from(machine.as_str());
+            let resumed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let asked = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let (resumes, asks) = (Arc::clone(&resumed), Arc::clone(&asked));
+            let named = machine.clone();
+            let ask = move || {
+                let resumed = resumes.load(std::sync::atomic::Ordering::SeqCst);
+                asks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let began = named.clone();
+                async move {
+                    match resumed {
+                        true => Ok(init::BeginAnswer {
+                            began,
+                            unset: Vec::new(),
+                        }),
+                        false => Err(anyhow::Error::from(virtax_program::failure(
+                            tonic::Code::FailedPrecondition,
+                            "the machine is paused",
+                            "virtax.machine.WrongPhase",
+                            &virtax_machine::proto::WrongPhase {
+                                phase: virtax_machine::proto::Phase::Paused.into(),
+                                toward: None,
+                            },
+                        ))),
+                    }
+                }
+            };
+            let asking = tokio::spawn(keep_asking(machine.clone(), begun, ask));
+            tokio::time::sleep(PATIENCE * 2 + LONGEST * 2).await;
+            assert_eq!(
+                waiting::reason(&id, waiting::Source::Begin),
+                None,
+                "a paused machine is not said to wait on init (begun {begun})"
+            );
+            resumed.store(true, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::timeout(PAUSED_AGAIN + Duration::from_millis(100), asking)
+                .await
+                .expect("asked again within a second of the resume")
+                .unwrap();
+            assert!(asked.load(std::sync::atomic::Ordering::SeqCst) > 1);
+        }
+    }
+
+    /// The vmm's refusal of a machine's phase is not init's refusal of a
+    /// change: only a paused one is taken as paused.
+    #[test]
+    fn the_vmms_word_for_a_phase_is_not_inits() {
+        let of = |phase: virtax_machine::proto::Phase| {
+            anyhow::Error::from(virtax_program::failure(
+                tonic::Code::FailedPrecondition,
+                "wrong phase",
+                "virtax.machine.WrongPhase",
+                &virtax_machine::proto::WrongPhase {
+                    phase: phase.into(),
+                    toward: None,
+                },
+            ))
+        };
+        assert!(paused(&of(virtax_machine::proto::Phase::Paused)));
+        assert!(!paused(&of(virtax_machine::proto::Phase::Stopped)));
+        assert_eq!(refused(&of(virtax_machine::proto::Phase::Paused)), None);
+        let inits = anyhow::Error::from(tonic::Status::failed_precondition("no interface yet"));
+        assert_eq!(refused(&inits), Some("no interface yet"));
+        assert!(!paused(&inits));
     }
 
     #[test]

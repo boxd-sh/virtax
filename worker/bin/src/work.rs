@@ -13337,6 +13337,12 @@ async fn ask_ends_until_gone<C: Cluster>(
                 tracing::info!(%machine, "the machine's init does not say how its command ended: it is asked again once its library is replaced");
                 return;
             }
+            // Paused: asked again soon after the resume, so that an end then
+            // is reported then, whatever the pause.
+            Err(error) if crate::inside::paused(&error) => {
+                pause = ENDS_AGAIN;
+                tokio::time::sleep(crate::inside::PAUSED_AGAIN).await;
+            }
             Err(error) => {
                 if !crate::vmm::listened(socket) {
                     tracing::debug!(%machine, "the machine's vmm listens no more: how its command ended is asked no more");
