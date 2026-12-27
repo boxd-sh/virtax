@@ -119,7 +119,9 @@ pub struct Services {
     kept: Mutex<BTreeMap<String, Kept>>,
     /// The keepers of services let go and still ending: a stop waits for
     /// them too, so that no service runs on once the machine's services are
-    /// stopped (its disks are let go next).
+    /// stopped (its disks are let go next). A service wanted again while one
+    /// of its name is still ending starts once that one has ended, so that
+    /// two never run at once on its one socket.
     leaving: Mutex<Vec<(String, JoinHandle<bool>)>>,
 }
 
@@ -196,7 +198,6 @@ impl Services {
                 leaving.push((name, service.keeper));
             }
         }
-        drop(leaving);
         for service in wanted {
             let order = Order::Run(Given {
                 machine: machine.to_owned(),
@@ -222,13 +223,24 @@ impl Services {
                 configured: told_configured,
             };
             let running = running.get(&service.service).cloned();
+            let ending: Vec<JoinHandle<bool>> = leaving
+                .extract_if(.., |(name, _)| *name == service.service)
+                .map(|(_, keeper)| keeper)
+                .collect();
+            let keeper = tokio::spawn(async move {
+                let mut whole = true;
+                for before in ending {
+                    whole &= before.await.unwrap_or(false);
+                }
+                keeper.keep(running).await && whole
+            });
             kept.insert(
                 service.service.clone(),
                 Kept {
                     orders,
                     pid,
                     configured,
-                    keeper: tokio::spawn(keeper.keep(running)),
+                    keeper,
                 },
             );
         }
@@ -1252,5 +1264,88 @@ mod tests {
             !there,
             "the service let go still ran when the stop was answered"
         );
+    }
+
+    /// A service let go and wanted again while it is still ending starts
+    /// again only once it has ended, and is reached on its socket after:
+    /// what ends never takes the socket of what runs. The service takes a
+    /// second to end on SIGTERM. In a process of its own, as above.
+    #[test]
+    fn a_service_wanted_again_while_it_ends_starts_once_it_has_ended_and_is_reached() {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "services::tests::inside_a_service_wanted_again_while_it_ends",
+                "--ignored",
+                "--test-threads=1",
+            ])
+            .env("VIRTAX_INIT_TEST_AGAIN", "1")
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("the test's own program runs");
+        let mut said = String::new();
+        std::io::Read::read_to_string(child.stdout.as_mut().unwrap(), &mut said).unwrap();
+        let _ = child.wait();
+        assert!(
+            said.contains("test result: ok. 1 passed") && !said.contains("FAILED"),
+            "{said}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "run in a process of its own by a_service_wanted_again_while_it_ends_starts_once_it_has_ended_and_is_reached"]
+    async fn inside_a_service_wanted_again_while_it_ends() {
+        if std::env::var_os("VIRTAX_INIT_TEST_AGAIN").is_none() {
+            return;
+        }
+        let place = tempfile::tempdir().unwrap();
+        let files = place.path().join("services");
+        let sockets = place.path().join("sockets");
+        let program = files.join("slow").join("bin/slow");
+        std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\n{:?} --exact services::tests::a_fake_guest_service --ignored --quiet \"$@\" >/dev/null 2>&1 &\nfake=$!\ntrap 'sleep 1; kill $fake; wait $fake; exit 0' TERM\nwait $fake\n",
+                std::env::current_exe().unwrap()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            files.join("slow.json"),
+            serde_json::json!({ "command": ["bin/slow"] }).to_string(),
+        )
+        .unwrap();
+        let services = Services::new(&files, &sockets, Children::start([]));
+        let started = |services: &Services| {
+            let mut pid = services.kept()["slow"].pid.clone();
+            async move {
+                tokio::time::timeout(Duration::from_secs(20), async {
+                    loop {
+                        let started = *pid.borrow_and_update();
+                        if let Some(pid) = started {
+                            return pid;
+                        }
+                        pid.changed().await.unwrap();
+                    }
+                })
+                .await
+                .expect("the service starts")
+            }
+        };
+        services.keep(&[uses("slow", None)], "mac-1");
+        let first = started(&services).await;
+        until(&services, "slow", "mac-1 WHY_STARTED null").await;
+        services.keep(&[], "mac-1");
+        services.keep(&[uses("slow", None)], "mac-1");
+        let second = started(&services).await;
+        // SAFETY: kill with signal 0 only asks whether the process is there.
+        let there = unsafe { libc::kill(first, 0) } == 0;
+        assert!(!there, "the service ran again while it was still ending");
+        assert_ne!(first, second);
+        until(&services, "slow", "mac-1 WHY_STARTED null").await;
+        let left = services.stop().await;
+        assert!(left.is_empty(), "{left:?}");
     }
 }
