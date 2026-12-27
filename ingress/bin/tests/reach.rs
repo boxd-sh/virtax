@@ -55,12 +55,11 @@ async fn run(handle: &Handle<Client>, command: &str) -> (Vec<u8>, Option<u32>) {
     (output, status)
 }
 
-fn free(address: IpAddr) -> u16 {
-    std::net::TcpListener::bind(SocketAddr::new(address, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+/// `N` ports free on `address`, each another: every one is held until all
+/// are picked, so the kernel cannot give one just let go again.
+fn free<const N: usize>(address: IpAddr) -> [u16; N] {
+    let held = [(); N].map(|()| std::net::TcpListener::bind(SocketAddr::new(address, 0)).unwrap());
+    held.map(|listener| listener.local_addr().unwrap().port())
 }
 
 async fn refused(at: SocketAddr, host: &PrivateKey, known: &PrivateKey) -> (String, Option<u32>) {
@@ -103,10 +102,7 @@ async fn reaches_init_through_the_worker_the_machine_is_on() {
     let on_worker = IpAddr::V4(loopback());
     worker::start(on_worker, root.clone()).await;
 
-    let port = free(address);
-    let paused = free(address);
-    let silent = free(address);
-    let gone = free(address);
+    let [port, paused, silent, gone] = free(address);
     let host = key(1);
     let known = key(2);
     let config = directory.path().join("ingress.toml");
@@ -709,7 +705,7 @@ async fn bench_a_listing_through_reach() {
     let address = IpAddr::V4(loopback());
     let on_worker = IpAddr::V4(loopback());
     worker::start(on_worker, root.clone()).await;
-    let port = free(address);
+    let [port] = free(address);
     let host = key(1);
     let known = key(2);
     let config = directory.path().join("ingress.toml");
