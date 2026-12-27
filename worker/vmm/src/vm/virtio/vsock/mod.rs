@@ -521,11 +521,10 @@ fn transmitted<M: GuestMemory>(
         let bytes = gather(memory, &descriptors, &mut buffer);
         match Header::parse(bytes) {
             Some(header) => {
-                let length = usize::try_from(header.len).unwrap_or(usize::MAX);
-                let payload = &bytes[HEADER..];
-                let payload = &payload[..length.min(payload.len())];
+                // All that came after the header: the connections judge it
+                // against the length the header says.
                 let mut connections = lock(connections);
-                connections.receive(&header, payload);
+                connections.receive(&header, &bytes[HEADER..]);
                 more = connections.takes_more(owed);
             }
             None => tracing::debug!("a vsock packet too short for its header"),
