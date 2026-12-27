@@ -139,7 +139,8 @@ impl Forwarding {
                 // host's wildcard covers, holds to that name, its stream once
                 // upgraded and its response's body alike: they end once that
                 // name is no longer this host's, or no longer lets the caller
-                // in, as the connection does for its own.
+                // in, as the connection does for its own; an upgraded stream
+                // ends too once the host is pointed elsewhere.
                 let holding = match &asking {
                     Some(asking) if asking.name != self.name => Standing::new(
                         self.learned.clone(),
@@ -239,8 +240,17 @@ impl Forwarding {
                 let upstream = hyper::upgrade::on(&mut response);
                 tokio::spawn(join(downstream, upstream, held));
             }
+            // A response for another name is answered as one for the
+            // connection's own: to its end by the machine it went to, also
+            // when the host is pointed elsewhere meanwhile, and ended once
+            // that name is no longer the host's, or no longer lets the
+            // caller in.
             (_, _, Some(watch)) if for_another => {
                 strip(response.headers_mut(), Upgrading::No);
+                let watch = match watch {
+                    Watch::Host(holding, _) => Watch::Host(holding, Holds::Host),
+                    own @ Watch::Own(_) => own,
+                };
                 return response.map(|body| HeldBody::new(body, watch).boxed_unsync());
             }
             _ => strip(response.headers_mut(), Upgrading::No),
