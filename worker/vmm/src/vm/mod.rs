@@ -1971,6 +1971,12 @@ impl Vm {
         let started = std::time::Instant::now();
         let chips = arch::save_chips(&self.vm, &self.irqchip)?;
         steps.push((String::from("chips"), started.elapsed().as_micros()));
+        // The clock is read under one hold of its lock: two holds of it in one
+        // expression would wait on each other for ever.
+        let (clock_index, clock_setting) = {
+            let clock = lock(&self.clock);
+            (u32::from(clock.index()), clock.setting())
+        };
         let state = saved::State {
             architecture: arch::ARCHITECTURE.into(),
             cpus: u32::try_from(processors.len())?,
@@ -1988,9 +1994,9 @@ impl Vm {
             chips: Some(chips),
             legacy: Some(saved::Legacy {
                 serial: Some(serial.save()),
-                clock_index: u32::from(lock(&self.clock).index()),
+                clock_index,
                 pci_address,
-                clock_setting: lock(&self.clock).setting(),
+                clock_setting,
                 timer: lock(&self.timer).count(),
             }),
             devices,
