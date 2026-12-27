@@ -9193,14 +9193,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 // the machine is held still for it: its disks are frozen only
                 // then, never by the move's freeze.
                 if let Some(point) = waiting_point(&self.parts.cluster.state(), id) {
-                    tracing::info!(%id, %to, %point, "the machine's move waits until its capture is taken here: a point's disks are frozen only while its machine is held still for it");
-                    waiting::says(
-                        id,
-                        waiting::Source::PointFirst,
-                        format!(
-                            "its move to {to} waits until its capture as point {point} is taken here"
-                        ),
-                    );
+                    let why = move_waits(&to, &point, lock(&self.untaken).contains(&point));
+                    tracing::info!(%id, %to, %point, "{why}: a point's disks are frozen only while its machine is held still for it");
+                    waiting::says(id, waiting::Source::PointFirst, why);
                     return Ok(());
                 }
                 let span = machine_span(
@@ -11949,7 +11944,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         // record refuses a capture while its machine moves (`settled`), and
         // this worker's view is a prefix of the record.
         if let Some(waiting) = waiting_point(&self.parts.cluster.state(), id) {
-            bail!("its capture as point {waiting} waits to be taken here, before it moves to {to}");
+            bail!(
+                "{}",
+                move_waits(to, &waiting, lock(&self.untaken).contains(&waiting))
+            );
         }
         let at_most = wanted.held_still_at_most.unwrap_or(self.still_at_most);
         let taken = self
@@ -13328,6 +13326,18 @@ fn asked_at(state: &State, point: &Point) -> usize {
                 .position(|layer| layer == top)
         })
         .unwrap_or(usize::MAX)
+}
+
+/// What a machine's move to `to` that waits for `point` says: one asked of
+/// a run that ended unseen (`untaken`) is never taken, and the move waits
+/// for as long as it is open.
+fn move_waits(to: &NodeName, point: &PointId, untaken: bool) -> String {
+    match untaken {
+        false => format!("its move to {to} waits until its capture as point {point} is taken here"),
+        true => format!(
+            "its move to {to} waits for as long as point {point} is open: the point is never taken, as the run it was asked of ended before it; removing the point lets the machine move"
+        ),
+    }
 }
 
 /// The first point of machine `id` neither taken, failed nor ready, as
