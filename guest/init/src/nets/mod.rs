@@ -237,6 +237,53 @@ impl Known {
 
     /// What the library before knew of the nets, as it handed it: none from
     /// a library that handed nothing of them.
+    /// What the library before knew of the nets: as it handed them, or,
+    /// from a library that handed nothing of them, rebuilt from the nets it
+    /// was told (`begun`): each net's interface is the one whose hardware
+    /// address follows from the net's address, which the library before gave
+    /// it when it set it. Exact, and kept through a hibernation with this
+    /// library's memory, so that a begin told no former address after it (a
+    /// wake) still finds every net where it is.
+    pub fn taken_or_rebuilt(nets: Option<crate::handoff::Nets>, begun: &[NetSettings]) -> Self {
+        match nets {
+            Some(nets) => Self::taken(Some(nets)),
+            None => {
+                let mut known = Self::default();
+                known.rebuild(begun);
+                known
+            }
+        }
+    }
+
+    /// Learns, from the nets `told` the library before set, which of the
+    /// machine's interfaces each is: the one whose hardware address follows
+    /// from its address. A net none is found for stays unknown.
+    pub fn rebuild(&mut self, told: &[NetSettings]) {
+        let Ok(found) = interfaces(self.drivers) else {
+            return;
+        };
+        for wanted in told
+            .iter()
+            .filter_map(|settings| Wanted::try_from(settings).ok())
+        {
+            let interface = found.iter().find(|interface| {
+                interface.ours
+                    && interface.mac == mac(wanted.address)
+                    && !self
+                        .interfaces
+                        .values()
+                        .any(|index| *index == interface.index)
+            });
+            if let Some(interface) = interface {
+                self.interfaces.insert(wanted.net.clone(), interface.index);
+                if self.first.is_none() {
+                    self.first = Some(wanted.net.clone());
+                }
+                self.set.insert(wanted.net.clone(), wanted);
+            }
+        }
+    }
+
     pub fn taken(nets: Option<crate::handoff::Nets>) -> Self {
         let Some(nets) = nets else {
             return Self::default();
@@ -1880,6 +1927,53 @@ mod tests {
         assert!(
             passes_inside_a_namespace_of_its_own(
                 "nets::tests::inside_a_waiting_carried_net_loses_its_source_s_address_at_once"
+            ),
+            "the test failed inside a namespace of its own"
+        );
+    }
+
+    /// A library handed nothing of the nets by the one before (an older
+    /// build) rebuilds which interface each is from the nets it was told, by
+    /// the hardware addresses the library before gave them: two nets told new
+    /// addresses and no former address (a wake after the replace, before the
+    /// begin set them) are set at once, each on its own device.
+    #[test]
+    #[ignore = "run inside a net namespace of its own by a_library_handed_no_nets_rebuilds_them_from_what_was_told_in_a_namespace_of_its_own"]
+    fn inside_a_library_handed_no_nets_rebuilds_them_from_what_was_told() {
+        tap("vxm", "10.64.0.2");
+        tap("vxs", "10.64.1.2");
+        let told = [main_net(), side_net()];
+        the_machine_s_nets(Duration::from_secs(10))
+            .set(&told)
+            .expect("the library before sets its nets");
+        let mut known = the_machine_s_nets(Duration::from_secs(10));
+        known.rebuild(&told);
+        let started = Instant::now();
+        known
+            .set(&[
+                net("main", "10.64.0.9", &[]),
+                net("side", "10.64.1.9", &["10.200.0.0/16"]),
+            ])
+            .expect("the nets are set");
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(1), "it waited {took:?}");
+        assert!(
+            addresses_of("vxm").contains("10.64.0.9/32"),
+            "{}",
+            addresses_of("vxm")
+        );
+        assert!(
+            addresses_of("vxs").contains("10.64.1.9/32"),
+            "{}",
+            addresses_of("vxs")
+        );
+    }
+
+    #[test]
+    fn a_library_handed_no_nets_rebuilds_them_from_what_was_told_in_a_namespace_of_its_own() {
+        assert!(
+            passes_inside_a_namespace_of_its_own(
+                "nets::tests::inside_a_library_handed_no_nets_rebuilds_them_from_what_was_told"
             ),
             "the test failed inside a namespace of its own"
         );
