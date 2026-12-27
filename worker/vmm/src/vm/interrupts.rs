@@ -129,10 +129,11 @@ impl Routes {
     /// Routes as `changes` say; if KVM refuses the table, the routes added or
     /// changed are as they were again (one taken away stays away), so that
     /// one refused route fails no later change of another.
-    fn update(&self, changes: impl IntoIterator<Item = (u32, Option<Msi>)>) {
+    /// Whether KVM routes as `changes` say: false when it refused the table.
+    fn update(&self, changes: impl IntoIterator<Item = (u32, Option<Msi>)>) -> bool {
         let mut table = lock(&self.table);
         let changed = table.change(changes);
-        self.settle(&mut table, changed);
+        self.settle(&mut table, changed)
     }
 
     /// Takes away the routes of a device gone, whose irqfds are gone: its
@@ -142,10 +143,11 @@ impl Routes {
         let mut table = lock(&self.table);
         let changed = table.change(gsis.iter().map(|gsi| (*gsi, None)));
         table.going.extend_from_slice(gsis);
-        self.settle(&mut table, changed);
+        let _ = self.settle(&mut table, changed);
     }
 
-    fn settle(&self, table: &mut Table, changed: Vec<(u32, Option<Msi>, bool)>) {
+    #[must_use]
+    fn settle(&self, table: &mut Table, changed: Vec<(u32, Option<Msi>, bool)>) -> bool {
         if !changed.is_empty() || !table.taken {
             match self.commit(&table.msi) {
                 Ok(()) => table.taken = true,
@@ -158,7 +160,7 @@ impl Routes {
                             None => table.msi.remove(&gsi),
                         };
                     }
-                    return;
+                    return false;
                 }
             }
         }
@@ -166,6 +168,7 @@ impl Routes {
         let count = u32::try_from(going.len()).unwrap_or(u32::MAX);
         self.release(going);
         self.give_back(count);
+        true
     }
 }
 
@@ -342,6 +345,13 @@ impl Msix {
             return;
         };
         if deliverable(&state, &entry) {
+            // A route or an irqfd that did not hold is tried again at the
+            // device's raise, not only at the guest's next write.
+            if entry.msi != Some(entry.message(self.device.load(Ordering::Relaxed)))
+                || !state.wired[index]
+            {
+                self.sync(&mut state);
+            }
             self.signal(index);
         } else {
             state.pending[index] = true;
@@ -457,14 +467,30 @@ impl Msix {
             }
             if route != entry.msi {
                 state.entries[index].msi = route;
-                changes.push((self.vectors[index].gsi, route));
+                changes.push((index, entry.msi));
             }
         }
         #[cfg(test)]
         gsi_tests::between();
-        self.routes.update(changes);
+        let routed: Vec<_> = changes
+            .iter()
+            .map(|&(index, _)| (self.vectors[index].gsi, state.entries[index].msi))
+            .collect();
+        if !self.routes.update(routed) {
+            // KVM kept the routes put as they were: so does each entry, and
+            // the next sync puts them again.
+            for (index, was) in changes {
+                if state.entries[index].msi.is_some() {
+                    state.entries[index].msi = was;
+                }
+            }
+        }
         for index in 0..state.entries.len() {
-            if !deliverable(state, &state.entries[index]) || state.wired[index] {
+            let entry = state.entries[index];
+            if !deliverable(state, &entry)
+                || state.wired[index]
+                || entry.msi != Some(entry.message(self.device.load(Ordering::Relaxed)))
+            {
                 continue;
             }
             if raised(&self.vectors[index].event) {
@@ -1024,6 +1050,37 @@ mod gsi_tests {
             .commit(&lock(&routes.table).msi)
             .expect("KVM takes the machine's routes");
         drop(devices);
+    }
+
+    /// A vector routed while KVM refuses the table keeps no route KVM does
+    /// not have and listens on no irqfd for it; the device's next raise,
+    /// with no write of the guest's, routes it again and arrives.
+    #[test]
+    #[ignore = "needs /dev/kvm"]
+    #[cfg(target_arch = "x86_64")]
+    fn a_route_kvm_refused_is_taken_only_once_it_holds_and_tried_again_at_the_next_raise() {
+        let routes = routes();
+        let seen = Seen::new(&routes);
+        let msix = Msix::new(routes.clone(), 1, 0).expect("msix");
+        let refused = Msi {
+            address_lo: 0xfee0_0000,
+            address_hi: 0,
+            data: 0x30,
+            device: 0,
+        };
+        lock(&routes.table).msi.insert(4096, refused);
+        route_first(&msix);
+        {
+            let state = lock(&msix.state);
+            assert_eq!(state.entries[0].msi, None, "the refused route is not taken");
+            assert!(!state.wired[0], "nor is its irqfd listened on");
+        }
+        lock(&routes.table).msi.remove(&4096);
+        msix.trigger(0);
+        assert!(seen.came(), "the next raise routes it and arrives");
+        assert!(seen.none(), "once");
+        msix.event(0).expect("a vector").write(1).expect("raised");
+        assert!(seen.came(), "and its irqfd is listened on from then on");
     }
 
     /// A device whose routes KVM still has, since it refused the table
