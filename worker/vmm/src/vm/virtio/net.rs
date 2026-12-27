@@ -521,9 +521,15 @@ fn command(
     let ack = descriptors
         .last()
         .filter(|last| last.is_write_only() && last.len() > 0)?;
+    // Its last byte, only where the whole of the part lies in the guest's
+    // memory: a part whose end wraps past the top of the address space, or
+    // runs off the memory, is no part to answer in.
     let at = ack
         .addr()
-        .unchecked_add(u64::from(ack.len().saturating_sub(1)));
+        .checked_add(u64::from(ack.len() - 1))
+        .filter(|_| {
+            memory.check_range(ack.addr(), usize::try_from(ack.len()).unwrap_or(usize::MAX))
+        })?;
     let mut said = Vec::with_capacity(COMMAND);
     for part in descriptors.iter().take_while(|part| !part.is_write_only()) {
         let wanted = (COMMAND - said.len()).min(usize::try_from(part.len()).unwrap_or(COMMAND));
@@ -1022,6 +1028,36 @@ mod tests {
             single.answer(&[4, 0, 1, 0]),
             ERR,
             "no multiqueue taken, no pairs set"
+        );
+    }
+
+    #[test]
+    fn a_command_is_answered_only_in_a_part_wholly_in_the_guest_s_memory() {
+        let memory = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
+        let part = |at: u64, len: u32, write: bool| {
+            let flags = if write { WRITE } else { 0 };
+            virtio_queue::desc::split::Descriptor::new(at, len, flags, 0)
+        };
+        memory
+            .write_slice(&[4, 0, 2, 0], GuestAddress(0x8000))
+            .unwrap();
+        // Its last byte past the top of the address space, as a sum that
+        // wraps would put it at 0x10.
+        assert!(
+            command(
+                &memory,
+                &[part(0x8000, 4, false), part(u64::MAX - 0xe, 0x20, true)]
+            )
+            .is_none(),
+            "a part whose end wraps is no part to answer in"
+        );
+        assert!(
+            command(
+                &memory,
+                &[part(0x8000, 4, false), part(0x1_fff0, 0x20, true)]
+            )
+            .is_none(),
+            "nor one that runs off the guest's memory"
         );
     }
 
