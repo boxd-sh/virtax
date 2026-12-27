@@ -5,7 +5,8 @@
 #   - a big log held with O_APPEND keeps its last bytes as <name>.kept and is emptied in place, its holder writing on
 #     at the new end, whatever its path (one with a space);
 #   - one held without O_APPEND is left as it is, and said;
-#   - a copy that cannot be made is said failed, leaves no .kept.new, and the log is not emptied;
+#   - a copy that cannot be made, or a log that cannot be read, is said failed, leaves no .kept.new, and the log is
+#     not emptied; a link put at .kept.new is never written through;
 #   - a small log is not touched; a log no virtax program holds is not seen, nor one reached through a symlink;
 #   - a live vmm's log over the most is said apart and never emptied;
 #   - a vmm log of a gone vmm older than 3 days goes; one with its socket beside it, or a newer one, stays;
@@ -31,7 +32,7 @@ holds() {
 python3 -c "import sys; s=open(sys.argv[1]).read(); open(sys.argv[2], 'w').write(s.split('HOST = r\"\"\"')[1].split('\"\"\"')[0])" \
     "$stage/logs" "$here/host.sh"
 holder=$here/bin/virtax-holder
-mkdir -p "$here/bin" "$here/run/worker/vmm" "$here/other" "$here/with space" "$here/shut"
+mkdir -p "$here/bin" "$here/run/worker/vmm" "$here/other" "$here/with space" "$here/shut" "$here/unread" "$here/planted"
 cp "$(command -v sleep)" "$holder"
 big() { head -c "$2" /dev/zero | tr '\0' x >>"$1"; }
 run_host() { bash -s -- 1000 100 3 7 "$1" <"$here/host.sh" 2>&1; }
@@ -41,12 +42,18 @@ big "$here/run/worker/worker.log" 300
 big "$here/other/unheld.log" 5000
 big "$here/with space/ingress.log" 5000
 big "$here/shut/control.log" 5000
+big "$here/unread/control.log" 5000
+big "$here/planted/ingress.log" 5000
+echo "not to be written" >"$here/victim"
+ln -s "$here/victim" "$here/planted/ingress.log.kept.new"
 ln -s "$here/run/storage.log" "$here/other/linked.log"
 (exec "$holder" 600 >>"$here/run/storage.log" 2>&1) & pids+=($!)
 (exec "$holder" 600 >>"$here/run/worker/worker.log" 2>&1) & pids+=($!)
 (exec "$holder" 600 >"$here/other/control.log" 2>&1) & pids+=($!)
 (exec "$holder" 600 >>"$here/with space/ingress.log" 2>&1) & pids+=($!)
 (exec "$holder" 600 >>"$here/shut/control.log" 2>&1) & pids+=($!)
+(exec "$holder" 600 >>"$here/unread/control.log" 2>&1) & pids+=($!)
+(exec "$holder" 600 >>"$here/planted/ingress.log" 2>&1) & pids+=($!)
 (exec sleep 600 >>"$here/other/unheld.log" 2>&1) & pids+=($!)
 vmm=$here/run/worker/vmm
 (exec "$holder" 600 >"$vmm/vmm.live-big.log" 2>&1) & pids+=($!)
@@ -61,8 +68,9 @@ touch -d '5 days ago' "$vmm/vmm.gone-old.log" "$vmm/vmm.live-old.log"
 echo old >"$here/run/storage.log.kept-20261201"
 echo new >"$here/run/storage.log.kept-20261227"
 touch -d '9 days ago' "$here/run/storage.log.kept-20261201"
-# A directory its .kept cannot be written into.
+# A directory its .kept cannot be written into, and a log that cannot be read (this test does not run as root).
 chmod a-w "$here/shut"
+chmod a-r "$here/unread/control.log"
 
 dry=$(run_host 1)
 expect "a dry run empties nothing" "$(holds [ "$(stat -c %s "$here/run/storage.log")" = 5000 ])"
@@ -83,6 +91,12 @@ expect "a big log held without O_APPEND is left, and said" \
 expect "a copy that cannot be made is said failed, and the log is not emptied" \
     "$(holds grep -qx "log 5000 5000 failed its-last-bytes-were-not-kept $here/shut/control.log" <<<"$said")" "$said"
 expect "it leaves no .kept.new" "$(holds [ ! -e "$here/shut/control.log.kept.new" ])"
+expect "a log whose last bytes cannot be read is said failed, and not emptied after a short copy" \
+    "$(holds grep -qx "log 5000 5000 failed its-last-bytes-were-not-kept $here/unread/control.log" <<<"$said")" "$said"
+expect "a link put at .kept.new is not written through" \
+    "$(holds [ "$(cat "$here/victim")" = "not to be written" ])"
+expect "the log beside it is kept and emptied all the same" \
+    "$(holds grep -qx "log 5000 0 emptied - $here/planted/ingress.log" <<<"$said")" "$said"
 expect "a small log is not touched" "$(holds grep -qx "log 300 300 small - $here/run/worker/worker.log" <<<"$said")"
 expect "a log no virtax program holds is not seen" "$(holds ! grep -q unheld <<<"$said")"
 expect "a log reached through a symlink is not seen" "$(holds ! grep -q linked <<<"$said")"

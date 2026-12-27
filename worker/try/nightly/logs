@@ -46,7 +46,7 @@ DRY = os.environ.get("NIGHTLY_LOGS_DRY") == "1"
 #   vmm COUNT_BEFORE COUNT_AFTER REMOVED DIRECTORY
 #   kept removed|dry PATH
 HOST = r"""
-set -u
+set -uo pipefail
 over=$1 keep=$2 vmm_days=$3 kept_days=$4 dry=$5
 untouched() { case "$1" in /etc/boxd/*|/var/lib/boxd/*|/mnt/boxd-data/*) return 0 ;; esac; return 1; }
 declare -A logs
@@ -71,13 +71,21 @@ not_appending() {
     done
 }
 # $1's last bytes, at most $keep, as $1.kept: those up to its size when it is read, then what it grew by meanwhile;
-# then it is emptied. Lines written between the second read and the truncate (a moment) are lost.
+# then it is emptied. Lines written between the second read and the truncate (a moment) are lost. dd reads by byte,
+# with no pipe whose reader may stop first; the copy must hold every byte it was to, or the log is not emptied (dd
+# says nothing of a short read). Whatever is at .kept.new is removed first, so that a link put there is never
+# written through.
 keep_and_empty() {
-    local path=$1 size grown
-    size=$(stat -c %s "$path")
-    if tail -c +$(( size > keep ? size - keep + 1 : 1 )) "$path" | head -c "$keep" > "$path.kept.new" \
+    local path=$1 size grown start
+    rm -f "$path.kept.new" || return 1
+    size=$(stat -c %s "$path") || return 1
+    start=$(( size > keep ? size - keep : 0 ))
+    if dd if="$path" of="$path.kept.new" iflag=skip_bytes,count_bytes skip="$start" count=$(( size - start )) \
+            status=none \
         && grown=$(stat -c %s "$path") \
-        && tail -c +$(( size + 1 )) "$path" | head -c $(( grown - size )) >> "$path.kept.new" \
+        && dd if="$path" of="$path.kept.new" iflag=skip_bytes,count_bytes skip="$size" count=$(( grown - size )) \
+            oflag=append conv=notrunc status=none \
+        && [ "$(stat -c %s "$path.kept.new")" -eq $(( grown - start )) ] \
         && mv -f "$path.kept.new" "$path.kept" \
         && truncate -s 0 "$path"; then
         return 0
