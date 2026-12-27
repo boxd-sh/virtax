@@ -98,6 +98,18 @@ struct Attachment {
     watcher: Option<tokio::task::AbortHandle>,
 }
 
+/// The volume whose sessions wait, as they end, before they remove their
+/// socket, and how long: for a test that has the next session bind meanwhile.
+#[cfg(feature = "testing")]
+static SOCKET_REMOVED_AFTER: Mutex<Option<(String, Duration)>> = Mutex::new(None);
+
+/// Has every session of `volume` that ends wait `pause` before it removes
+/// its socket.
+#[cfg(feature = "testing")]
+pub fn socket_removed_after(volume: &str, pause: Duration) {
+    *locked(&SOCKET_REMOVED_AFTER) = Some((volume.to_owned(), pause));
+}
+
 /// How long a stop waits for the serving threads of all its attachments.
 pub const SERVED: Duration = Duration::from_secs(5);
 
@@ -149,6 +161,11 @@ struct Inner {
     landing: Mutex<HashMap<VolumeName, Arc<vhost::Landing>>>,
     generations: AtomicU64,
     changing: tokio::sync::Mutex<()>,
+    /// Whose socket is at each volume's path: the generation of the session
+    /// that bound it. A socket is bound and removed only under this lock, so
+    /// a session that ends removes its own socket and never one a later
+    /// session of the volume bound at the same path.
+    sockets: Mutex<HashMap<VolumeName, u64>>,
 }
 
 impl Inner {
@@ -323,6 +340,7 @@ impl Blocks {
                 landing: Mutex::new(HashMap::new()),
                 generations: AtomicU64::new(started_numbering()),
                 changing: tokio::sync::Mutex::new(()),
+                sockets: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -442,13 +460,18 @@ impl Blocks {
             return Err(Cause::LongPath(path.display().to_string()).into());
         }
         std::fs::create_dir_all(&self.inner.vhost).map_err(io)?;
-        match std::fs::remove_file(&path) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                return Err(io(error));
+        let listener = {
+            let mut sockets = locked(&self.inner.sockets);
+            match std::fs::remove_file(&path) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(io(error));
+                }
+                _ => {}
             }
-            _ => {}
-        }
-        let listener = UnixListener::bind(&path).map_err(io)?;
+            let listener = UnixListener::bind(&path).map_err(io)?;
+            sockets.insert(volume.clone(), generation);
+            listener
+        };
         listener.set_nonblocking(true).map_err(io)?;
         let ending = Arc::new(Ending {
             stop: EventFd::new(EFD_NONBLOCK).map_err(io)?,
@@ -600,8 +623,31 @@ impl Serving {
                 }
             }
         }
-        if let Err(error) = std::fs::remove_file(&self.path) {
-            tracing::warn!(path = %self.path.display(), %error, "cannot remove a volume's socket");
+        #[cfg(feature = "testing")]
+        {
+            let pause = locked(&SOCKET_REMOVED_AFTER)
+                .as_ref()
+                .filter(|(volume, _)| volume == self.volume.as_str())
+                .map(|(_, pause)| *pause);
+            if let Some(pause) = pause {
+                std::thread::sleep(pause);
+            }
+        }
+        // Its own socket only: a later session of the volume may have bound
+        // another at the same path since this one was let go.
+        {
+            let mut sockets = locked(&self.inner.sockets);
+            match sockets.get(&self.volume) {
+                Some(bound) if *bound == self.generation => {
+                    if let Err(error) = std::fs::remove_file(&self.path) {
+                        tracing::warn!(path = %self.path.display(), %error, "cannot remove a volume's socket");
+                    }
+                    sockets.remove(&self.volume);
+                }
+                _ => {
+                    tracing::info!(volume = %self.volume, "a later session of the volume has its socket now: it is left as it is");
+                }
+            }
         }
         drop(self.inner.release(&self.volume, self.generation));
     }

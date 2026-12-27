@@ -456,3 +456,56 @@ async fn a_volume_ordered_warm_and_held_and_attached_meanwhile_is_told_only_as_o
     drop(worker);
     server.stop().await;
 }
+
+/// A vmm that dies while another attaches the volume at once: the session
+/// of the first, ending after the second's socket is bound at the same path,
+/// leaves that socket where it is, and the second is served.
+#[tokio::test]
+async fn a_session_that_ends_after_the_next_attaches_leaves_the_next_ones_socket() {
+    let server = Server::start().await;
+    let worker = server.talk().await;
+    let answering = tokio::spawn(answer_everything(worker, 1 << 20));
+    let volume = "disk-next";
+    virtax_storage::socket_removed_after(volume, Duration::from_millis(600));
+    let socket = virtax_storage::vhost_socket(&server.blocks(), &volume.into());
+    let mut first = helper("helper_attach_then_exec")
+        .env(ATTACH_BLOCKS, server.blocks())
+        .env(ATTACH_VOLUME, volume)
+        .env(ATTACH_EXEC, "sleep\u{1f}60")
+        .stdin(std::process::Stdio::null())
+        .spawn()
+        .expect("the first vmm starts");
+    let started = tokio::time::Instant::now();
+    while !socket.exists() {
+        assert!(started.elapsed() < PATIENCE, "the first vmm attaches");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The first vmm dies; its session ends, and waits before it removes its
+    // socket. The next attaches meanwhile, at the same path.
+    first.kill().expect("the first vmm is killed");
+    let _ = first.wait();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    server
+        .storage()
+        .attach(AttachRequest {
+            volume: volume.to_owned(),
+            r#as: "data".to_owned(),
+            machine: String::new(),
+        })
+        .await
+        .expect("the next vmm attaches");
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert!(
+        socket.exists(),
+        "the next vmm's socket is where it connects"
+    );
+    let connected = tokio::task::spawn_blocking({
+        let socket = socket.clone();
+        move || std::os::unix::net::UnixStream::connect(socket).is_ok()
+    })
+    .await
+    .expect("the connect is tried");
+    assert!(connected, "the next vmm can connect to it");
+    answering.abort();
+    server.stop().await;
+}
