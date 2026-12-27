@@ -21,7 +21,7 @@ export interface Disk extends Described {
   readonly waiting?: string;
   /** Why what the disk holds cannot be vouched for: a layer it shares was told whole naming a place in the pool that another layer holds. Such a disk is not copied and no machine is started from it (`disk-in-doubt`). */
   readonly doubtful?: string;
-  /** The worker whose local store lost the disk's newest writes, as it said: such a disk can be removed and is never used again (`disk-lost`). From rules 12. */
+  /** The worker whose local store does not have the disk's newest writes, as it said: such a disk can be removed and is not used (`disk-lost`) unless that worker's store comes back with them. From rules 12. */
   readonly lost?: NodeName;
   /** For a disk made from an image, the architecture of the image's variant it was made of, kept with every copy; not there for a disk made empty or from a URL, which says nothing of what it holds, nor for one the cluster made before it knew architectures. */
   readonly architecture?: Architecture;

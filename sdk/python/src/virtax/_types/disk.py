@@ -84,8 +84,8 @@ class Disk:
     another layer holds, so what that layer wrote there may be another layer's. Such a disk is not copied and no machine
     is started from it (DiskInDoubt). From rules 5."""
     lost: str | None
-    """The worker whose local store lost the disk's newest writes, as it said: such a disk can be removed and is never
-    used again (DiskLost). From rules 12."""
+    """The worker whose local store does not have the disk's newest writes, as it said: such a disk can be removed and
+    is not used (DiskLost) unless that worker's store comes back with them. From rules 12."""
     architecture: Architecture | str | None
     """For a disk made from an OCI image: the architecture of the image's variant it was made of, and so of the
     programs it holds; kept with every copy of it. A disk made empty or from a URL has none. From rules 8."""

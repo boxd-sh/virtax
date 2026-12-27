@@ -114,8 +114,9 @@ pub struct Disk {
     /// another layer holds. Such a disk is not copied and no machine is started from it
     /// ([`Conflict::DiskInDoubt`](crate::Conflict::DiskInDoubt)).
     pub doubtful: Option<String>,
-    /// The worker whose local store lost the disk's newest writes, as it said: such a disk can be removed and is never
-    /// used again ([`Conflict::DiskLost`](crate::Conflict::DiskLost)). From rules 12.
+    /// The worker whose local store does not have the disk's newest writes, as it said: such a disk can be removed
+    /// and is not used ([`Conflict::DiskLost`](crate::Conflict::DiskLost)) unless that worker's store comes back with
+    /// them. From rules 12.
     pub lost: Option<NodeName>,
     /// For a disk made from an image, the architecture of the image's variant it was made of, kept with every copy;
     /// none for a disk made empty or from an address, which says nothing of what it holds, and for one the cluster made

@@ -998,12 +998,12 @@ pub enum Conflict {
         /// The worker that still has it open.
         worker: NodeName,
     },
-    /// The disk's newest writes were on a worker whose local store lost them: it can be removed, and is never a
-    /// block, a copy's source or part of a capture again. From rules 12.
+    /// The disk's newest writes were on a worker whose local store does not have them: it can be removed, and is not
+    /// a block, a copy's source or part of a capture unless that worker's store comes back with them. From rules 12.
     DiskLost {
         /// The disk.
         disk: DiskId,
-        /// The worker whose local store lost them.
+        /// The worker whose local store does not have them.
         worker: NodeName,
     },
     /// What the disk holds cannot be vouched for: a layer it shares names a place in the pool that another layer

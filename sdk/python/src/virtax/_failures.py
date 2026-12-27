@@ -340,7 +340,8 @@ class DiskInUse(ConflictFailure):
 
 @dataclass(frozen=True, slots=True)
 class DiskLost(ConflictFailure):
-    """The disk's newest writes were on a worker whose local store lost them."""
+    """The disk's newest writes were on a worker whose local store does not have them: it can be removed, and is not
+    used unless that worker's store comes back with them."""
 
     names: ClassVar[tuple[str, ...]] = ("virtax.machine.DiskLost",)
     disk: DiskId
