@@ -635,3 +635,43 @@ fn assets_found_again_are_said_used_whatever_the_mount_does_with_access_times() 
         "found again, it is said used now: {modified:?}"
     );
 }
+
+fn mapped_here(path: &Path) -> bool {
+    let maps = fs::read_to_string("/proc/self/maps").expect("this process's mappings");
+    let path = path.to_string_lossy();
+    maps.lines()
+        .any(|line| line.trim_end().ends_with(path.as_ref()))
+}
+
+#[test]
+fn the_file_the_gained_assets_are_kept_in_stays_mapped_while_they_are_named() {
+    let source = tempfile::tempdir().expect("a directory");
+    sample(source.path());
+    let added = tempfile::tempdir().expect("a directory");
+    let library = added.path().join("library");
+    fs::write(&library, pattern(90_000, 6)).expect("written");
+    let cache = tempfile::tempdir().expect("a directory");
+    let mut shown = Assets {
+        from: vec![source.path().to_path_buf()],
+    }
+    .shown(cache.path())
+    .expect("the image is made");
+    let (_, first) = shown.seen(cache.path()).expect("seen");
+    assert!(
+        mapped_here(&first),
+        "the machine maps the file it was shown"
+    );
+    shown
+        .gain(&library, &"init/0a1b2c".parse().expect("a place"))
+        .expect("the library is gained");
+    let (_, gained) = shown.seen(cache.path()).expect("the gained image is kept");
+    assert_ne!(gained, first);
+    assert!(
+        mapped_here(&gained),
+        "the file the gained assets are kept in is mapped, so the worker's sweep keeps it"
+    );
+    let (_, again) = shown.seen(cache.path()).expect("seen again");
+    assert_eq!(again, gained);
+    drop(shown);
+    assert!(!mapped_here(&gained), "and let go with the assets");
+}

@@ -15,7 +15,7 @@ use crate::proto::saved::Plan;
 const MAGIC: &[u8; 8] = b"virtax-a";
 pub(super) const VERSION: u32 = 1;
 const FIXED: u64 = 20;
-const PAGE: u64 = 4096;
+pub(super) const PAGE: u64 = 4096;
 const CHUNK: usize = 1 << 20;
 const MOST_PLAN: u64 = 64 << 20;
 
