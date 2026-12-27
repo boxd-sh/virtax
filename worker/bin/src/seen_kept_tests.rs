@@ -40,7 +40,13 @@ fn past_the_budget_the_longest_unused_assets_go_first_and_their_pointers_with_th
     let newer = seen(cache.path(), "aa03", 4 * MIB, 10 * HOUR);
     let to_oldest = pointer(cache.path(), &"d1".repeat(32), "aa01");
     let to_newer = pointer(cache.path(), &"d3".repeat(32), "aa03");
-    let swept = sweep(cache.path(), &BTreeSet::new(), 5 * MIB, SystemTime::now());
+    let swept = sweep(
+        cache.path(),
+        &BTreeSet::new(),
+        5 * MIB,
+        SystemTime::now(),
+        &|| None,
+    );
     assert_eq!(swept.removed, vec![oldest.clone(), older.clone()]);
     assert!(!oldest.exists() && !older.exists() && newer.exists());
     assert!(swept.left <= 5 * MIB);
@@ -59,7 +65,7 @@ fn assets_a_vmm_maps_the_guest_s_own_and_those_used_lately_stay_whatever_the_bud
     let lately = seen(cache.path(), "bb03", 4 * MIB, Duration::from_secs(60));
     let unused = seen(cache.path(), "bb04", 4 * MIB, 30 * HOUR);
     let kept = BTreeSet::from([mapped.clone(), own.clone()]);
-    let swept = sweep(cache.path(), &kept, 0, SystemTime::now());
+    let swept = sweep(cache.path(), &kept, 0, SystemTime::now(), &|| None);
     assert_eq!(swept.removed, vec![unused.clone()]);
     for path in [&mapped, &own, &lately] {
         assert!(path.exists(), "{} stays", path.display());
@@ -70,7 +76,13 @@ fn assets_a_vmm_maps_the_guest_s_own_and_those_used_lately_stay_whatever_the_bud
 fn within_the_budget_nothing_goes() {
     let cache = tempfile::tempdir().unwrap();
     let one = seen(cache.path(), "cc01", 4 * MIB, 30 * HOUR);
-    let swept = sweep(cache.path(), &BTreeSet::new(), BUDGET, SystemTime::now());
+    let swept = sweep(
+        cache.path(),
+        &BTreeSet::new(),
+        BUDGET,
+        SystemTime::now(),
+        &|| None,
+    );
     assert!(swept.removed.is_empty());
     assert!(one.exists());
 }
@@ -84,7 +96,13 @@ fn files_not_named_as_assets_are_never_counted_nor_removed() {
     std::fs::write(&making, vec![0u8; 4096]).unwrap();
     let other = directory.join("notes.txt");
     std::fs::write(&other, b"x").unwrap();
-    let swept = sweep(cache.path(), &BTreeSet::new(), 0, SystemTime::now());
+    let swept = sweep(
+        cache.path(),
+        &BTreeSet::new(),
+        0,
+        SystemTime::now(),
+        &|| None,
+    );
     assert!(swept.removed.is_empty());
     assert!(making.exists() && other.exists());
 }
@@ -177,4 +195,81 @@ fn a_build_before_s_assets_are_carried_over_mapped_first_then_the_newest_within_
     for gone in [&newest, &older, &oldest] {
         assert!(!gone.exists(), "{} is no longer in memory", gone.display());
     }
+}
+
+#[test]
+fn a_disk_short_of_room_has_the_longest_unused_assets_go_within_the_budget_too() {
+    let cache = tempfile::tempdir().unwrap();
+    let oldest = seen(cache.path(), "ab01", 4 * MIB, 30 * HOUR);
+    let older = seen(cache.path(), "ab02", 4 * MIB, 20 * HOUR);
+    let mapped = seen(cache.path(), "ab03", 4 * MIB, 40 * HOUR);
+    let lately = seen(cache.path(), "ab04", 4 * MIB, Duration::from_secs(60));
+    let removed = std::cell::Cell::new(0u64);
+    // The disk is LOW short by a little more than one file's room, and each
+    // file removed gives its room back.
+    let free = || {
+        let gone = u64::try_from(seen_in(cache.path()).len()).unwrap();
+        removed.set(4 - gone);
+        Some(LOW - 5 * MIB + removed.get() * 4 * MIB)
+    };
+    let swept = sweep(
+        cache.path(),
+        &BTreeSet::from([mapped.clone()]),
+        BUDGET,
+        SystemTime::now(),
+        &free,
+    );
+    assert_eq!(
+        swept.removed,
+        vec![oldest.clone(), older.clone()],
+        "until the disk has its room again"
+    );
+    assert!(
+        mapped.exists() && lately.exists(),
+        "never what is in use or used lately"
+    );
+}
+
+#[test]
+fn a_digest_kept_under_a_look_whose_pointer_went_goes_too() {
+    let cache = tempfile::tempdir().unwrap();
+    let looked = cache.path().join(virtax_vmm::assets::look::LOOKED);
+    std::fs::create_dir_all(&looked).unwrap();
+    let pointed = "a1".repeat(32);
+    pointer(cache.path(), &pointed, "ac01");
+    let old = |name: &str, digest: &str, ago: Duration| {
+        let path = looked.join(name);
+        std::fs::write(&path, digest).unwrap();
+        let at = SystemTime::now() - ago;
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(FileTimes::new().set_accessed(at).set_modified(at))
+            .unwrap();
+        path
+    };
+    let kept = old("k1", &pointed, HOUR);
+    let gone = old("k2", &"b2".repeat(32), HOUR);
+    let new = old("k3", &"c3".repeat(32), Duration::from_secs(5));
+    sweep(
+        cache.path(),
+        &BTreeSet::new(),
+        BUDGET,
+        SystemTime::now(),
+        &|| None,
+    );
+    assert!(kept.exists(), "its pointer is there");
+    assert!(!gone.exists(), "its pointer went");
+    assert!(
+        new.exists(),
+        "written a moment ago: its pointer may be on its way"
+    );
+}
+
+#[test]
+fn the_free_room_of_a_directory_s_disk_is_read() {
+    let here = tempfile::tempdir().unwrap();
+    assert!(free_at(here.path()).is_some_and(|free| free > 0));
+    assert_eq!(free_at(Path::new("/no/such/place")), None);
 }

@@ -610,3 +610,28 @@ fn files_whose_modification_time_is_in_the_future_settle_by_their_change_time() 
         "settled by its change time: its digest is kept"
     );
 }
+
+#[test]
+fn assets_found_again_are_said_used_whatever_the_mount_does_with_access_times() {
+    let (_source, cache, assets) = settled();
+    let name = assets.shown(cache.path()).expect("shown").name().clone();
+    let file = seen::kept(cache.path(), &name);
+    let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 24 * 3600);
+    fs::File::open(&file)
+        .expect("open")
+        .set_times(
+            fs::FileTimes::new()
+                .set_modified(long_ago)
+                .set_accessed(long_ago),
+        )
+        .expect("used long ago");
+    assets.shown(cache.path()).expect("found again");
+    let modified = fs::metadata(&file)
+        .expect("metadata")
+        .modified()
+        .expect("a time");
+    assert!(
+        modified > std::time::SystemTime::now() - std::time::Duration::from_secs(60),
+        "found again, it is said used now: {modified:?}"
+    );
+}

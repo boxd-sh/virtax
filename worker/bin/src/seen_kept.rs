@@ -22,6 +22,11 @@ pub const BUDGET: u64 = 2 << 30;
 /// handed a moment ago may not be mapped yet.
 pub const LATELY: Duration = Duration::from_secs(600);
 
+/// How much of the cache's disk must stay free: below it, the assets seen
+/// here go past the budget too, the longest unused first, so that a vmm can
+/// still make the assets a start needs.
+pub const LOW: u64 = 2 << 30;
+
 /// Where the vmms of a build before kept their assets: tmpfs, memory.
 pub const BEFORE: &str = "/run/virtax/assets";
 
@@ -101,11 +106,33 @@ pub struct Swept {
     pub left: u64,
 }
 
-/// Removes the assets seen in `cache` past `budget`, the longest unused
+/// The bytes free for an unprivileged writer on the filesystem of `path`.
+pub fn free_at(path: &Path) -> Option<u64> {
+    let path =
+        std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str())).ok()?;
+    // SAFETY: a zeroed statvfs is a valid value for the call to fill.
+    let mut found: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `path` is NUL-terminated and outlives the call, which fills `found`.
+    if unsafe { libc::statvfs(path.as_ptr(), &raw mut found) } != 0 {
+        return None;
+    }
+    Some(found.f_bavail.saturating_mul(found.f_frsize))
+}
+
+/// Removes the assets seen in `cache` past `budget`, and further while
+/// `free` says the disk has less than [`LOW`] free, the longest unused
 /// first, but none of `kept` (mapped by a vmm, or the guest directories'
 /// own) and none used since `now - LATELY`; and with each file removed the
-/// pointers to it from the digests of directories that made it.
-pub fn sweep(cache: &Path, kept: &BTreeSet<PathBuf>, budget: u64, now: SystemTime) -> Swept {
+/// pointers to it from the digests of directories that made it. Then the
+/// digests kept under looks whose pointer is gone.
+pub fn sweep(
+    cache: &Path,
+    kept: &BTreeSet<PathBuf>,
+    budget: u64,
+    now: SystemTime,
+    free: &dyn Fn() -> Option<u64>,
+) -> Swept {
+    let short = || free().is_some_and(|free| free < LOW);
     let mut all = seen_in(cache);
     let mut left: u64 = all.iter().map(|seen| seen.bytes).sum();
     let lately = now.checked_sub(LATELY).unwrap_or(SystemTime::UNIX_EPOCH);
@@ -113,7 +140,7 @@ pub fn sweep(cache: &Path, kept: &BTreeSet<PathBuf>, budget: u64, now: SystemTim
     all.sort_by_key(|seen| seen.used);
     let mut removed = Vec::new();
     for seen in all {
-        if left <= budget {
+        if left <= budget && !short() {
             break;
         }
         match std::fs::remove_file(&seen.path) {
@@ -129,7 +156,39 @@ pub fn sweep(cache: &Path, kept: &BTreeSet<PathBuf>, budget: u64, now: SystemTim
     if !removed.is_empty() {
         forget_pointers(cache, &removed);
     }
+    forget_looks(cache, lately);
+    if let Some(free) = free().filter(|free| *free < LOW) {
+        tracing::warn!(free, low = LOW, cache = %cache.display(), "the worker's disk is short of room for the assets seen here, with none left to remove that is not in use: a start whose assets must be made may fail for want of room");
+    }
     Swept { removed, left }
+}
+
+/// Removes the digests kept under looks (`looked/<key>`) in `cache` whose
+/// `<digest>.seen` pointer is gone, and that were written before `lately`:
+/// a look kept a moment ago may wait for its pointer to be written.
+fn forget_looks(cache: &Path, lately: SystemTime) {
+    let directory = cache.join(virtax_vmm::assets::look::LOOKED);
+    let Ok(entries) = std::fs::read_dir(&directory) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        let old = entry
+            .metadata()
+            .ok()
+            .filter(std::fs::Metadata::is_file)
+            .and_then(|metadata| metadata.modified().ok())
+            .is_some_and(|modified| modified < lately);
+        if !old {
+            continue;
+        }
+        let pointed = std::fs::read_to_string(&path)
+            .ok()
+            .is_some_and(|digest| cache.join(format!("{}.seen", digest.trim())).is_file());
+        if !pointed {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
 }
 
 /// Removes the pointers (`<digest>.seen`) in `cache` that name one of the
@@ -237,7 +296,9 @@ pub async fn keep(
                     }
                 }
             }
-            let swept = sweep(&cache, &kept, BUDGET, SystemTime::now());
+            let swept = sweep(&cache, &kept, BUDGET, SystemTime::now(), &|| {
+                free_at(&cache)
+            });
             if !swept.removed.is_empty() {
                 tracing::info!(
                     removed = swept.removed.len(),
