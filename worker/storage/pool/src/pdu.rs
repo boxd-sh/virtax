@@ -126,6 +126,8 @@ pub enum Protocol {
     },
     #[error("a namespace of {blocks} blocks of 2^{block_shift} bytes, more than can be said")]
     NamespaceSize { blocks: u64, block_shift: u8 },
+    #[error("an active namespace list gave NSID {nsid} after {after}: the list is not ascending")]
+    NamespaceList { after: u32, nsid: u32 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

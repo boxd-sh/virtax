@@ -617,3 +617,49 @@ fn a_largest_transfer_past_what_can_be_said_is_no_limit() {
     assert!(back == data);
     assert_eq!(f.state.too_large.load(Ordering::SeqCst), 0);
 }
+
+/// A pool volume whose namespace lies past the first 1,024 active ones its
+/// subsystem shows (NSID 2000, after 1,998 others) is found, as every
+/// active list is asked for, each from the last NSID of the one before.
+#[test]
+fn a_volume_past_the_first_list_of_active_namespaces_is_found() {
+    let f = fake(
+        Options {
+            second: true,
+            second_at: 2000,
+            others: (2..2000).collect(),
+            ..Options::default()
+        },
+        1,
+    );
+    let mut sought = config(f.paths.clone(), 1, Duration::from_secs(5));
+    sought.nguid = crate::fake::NGUID_2;
+    let volume = PoolVolume::connect(&sought).expect("the volume is found past the first list");
+    let data = pattern(7, BLOCK as usize);
+    volume.write(0, &data).expect("a write");
+    assert_eq!(f.disk_of(2000, 0, data.len()), data, "written to NSID 2000");
+}
+
+/// A namespace whose Identify the target refuses between the list and its
+/// Identify (one removed meanwhile) is passed over: the volume after it is
+/// found. Where the one sought is not among the rest, that refusal is said.
+#[test]
+fn a_namespace_whose_identify_is_refused_is_passed_over_unless_it_may_be_the_one_sought() {
+    let options = || Options {
+        second: true,
+        second_at: 5,
+        others: vec![3],
+        identify_refused: vec![3],
+        ..Options::default()
+    };
+    let f = fake(options(), 1);
+    let mut sought = config(f.paths.clone(), 1, Duration::from_secs(5));
+    sought.nguid = crate::fake::NGUID_2;
+    PoolVolume::connect(&sought).expect("the volume past a refused namespace is found");
+    let mut absent = config(f.paths.clone(), 1, Duration::from_secs(5));
+    absent.nguid = [0x55; 16];
+    assert!(
+        PoolVolume::connect(&absent).is_err(),
+        "a refused namespace may have been the one sought: not said found nor absent"
+    );
+}
