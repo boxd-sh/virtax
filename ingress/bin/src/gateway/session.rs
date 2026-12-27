@@ -371,6 +371,7 @@ async fn exec(
             Some(Written::Output(bytes)) => {
                 had += bytes.len() as u64;
                 if writing.data_bytes(bytes).await.is_err() {
+                    ended = true;
                     break;
                 }
                 continue;
@@ -378,6 +379,7 @@ async fn exec(
             Some(Written::Errors(bytes)) => {
                 had += bytes.len() as u64;
                 if writing.extended_data_bytes(ERRORS, bytes).await.is_err() {
+                    ended = true;
                     break;
                 }
                 continue;
@@ -395,6 +397,7 @@ async fn exec(
                     .await
                     .is_err()
                 {
+                    ended = true;
                     break;
                 }
                 continue;
