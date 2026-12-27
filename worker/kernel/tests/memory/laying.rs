@@ -653,8 +653,8 @@ fn a_region_a_write_lays_into_is_mapped_only_once_the_write_has_ended() {
     let (sealed, seal) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let answer = taken.seal().map(|_| ());
-        let _ = sealed.send(answer.is_ok());
         drop(taken);
+        let _ = sealed.send(answer.is_ok());
     });
     let returned = seal.recv_timeout(std::time::Duration::from_secs(10));
     println!(
