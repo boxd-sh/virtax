@@ -418,3 +418,141 @@ fn the_image_of_the_same_files_with_the_same_gains_keeps_its_name_from_build_to_
          name."
     );
 }
+
+fn read_now() -> u64 {
+    tree::READ.with(std::cell::Cell::get)
+}
+
+/// Assets of the sample, its files settled: their last change older than
+/// a look must be for its digest to be kept.
+fn settled() -> (tempfile::TempDir, tempfile::TempDir, Assets) {
+    let source = tempfile::tempdir().expect("a directory");
+    sample(source.path());
+    std::thread::sleep(look::SETTLED + std::time::Duration::from_millis(50));
+    let cache = tempfile::tempdir().expect("a directory");
+    let assets = Assets {
+        from: vec![source.path().to_path_buf()],
+    };
+    (source, cache, assets)
+}
+
+#[test]
+fn assets_shown_again_over_files_unchanged_read_none_of_them() {
+    let (_source, cache, assets) = settled();
+    let before = read_now();
+    let first = assets.shown(cache.path()).expect("shown");
+    assert!(read_now() > before, "the first showing reads the files");
+    let read = read_now();
+    for _ in 0..3 {
+        let again = assets.shown(cache.path()).expect("shown");
+        assert_eq!(again.name(), first.name());
+    }
+    assert_eq!(
+        read_now(),
+        read,
+        "a showing over files unchanged reads none of them"
+    );
+}
+
+#[test]
+fn a_file_replaced_by_a_rename_gives_the_new_assets_at_the_next_showing() {
+    let (source, cache, assets) = settled();
+    let old = assets.shown(cache.path()).expect("shown").name().clone();
+    let root = source.path().join("init/root");
+    let new = source.path().join("init/.root.new");
+    fs::write(&new, vec![8u8; 5000]).expect("write");
+    fs::set_permissions(&new, fs::Permissions::from_mode(0o755)).expect("mode");
+    fs::rename(&new, &root).expect("rename");
+    let after = assets.shown(cache.path()).expect("shown").name().clone();
+    assert_ne!(after, old, "the replaced file makes other assets");
+    let fresh = tempfile::tempdir().expect("a directory");
+    assert_eq!(
+        assets.shown(fresh.path()).expect("shown").name(),
+        &after,
+        "the very assets the files make now"
+    );
+}
+
+#[test]
+fn a_file_changed_in_place_gives_the_new_assets_at_the_next_showing() {
+    let (source, cache, assets) = settled();
+    let old = assets.shown(cache.path()).expect("shown").name().clone();
+    {
+        use std::os::unix::fs::FileExt;
+        let file = OpenOptions::new()
+            .write(true)
+            .open(source.path().join("init/lib/libc.so.6"))
+            .expect("open");
+        file.write_all_at(b"changed", 1000).expect("write");
+    }
+    let after = assets.shown(cache.path()).expect("shown").name().clone();
+    assert_ne!(
+        after, old,
+        "the same file, its size the same, changed in place"
+    );
+    let fresh = tempfile::tempdir().expect("a directory");
+    assert_eq!(assets.shown(fresh.path()).expect("shown").name(), &after);
+}
+
+#[test]
+fn files_changed_within_the_settling_time_are_read_at_every_showing() {
+    let source = tempfile::tempdir().expect("a directory");
+    sample(source.path());
+    let cache = tempfile::tempdir().expect("a directory");
+    let assets = Assets {
+        from: vec![source.path().to_path_buf()],
+    };
+    let first = assets.shown(cache.path()).expect("shown").name().clone();
+    let read = read_now();
+    assert_eq!(assets.shown(cache.path()).expect("shown").name(), &first);
+    assert!(
+        read_now() > read,
+        "no digest is kept under a look not settled: the files are read again"
+    );
+    std::thread::sleep(look::SETTLED + std::time::Duration::from_millis(50));
+    assets.shown(cache.path()).expect("shown");
+    let read = read_now();
+    assets.shown(cache.path()).expect("shown");
+    assert_eq!(read_now(), read, "once settled, its digest is kept");
+}
+
+#[test]
+fn a_file_added_or_removed_gives_the_new_assets_at_the_next_showing() {
+    let (source, cache, assets) = settled();
+    let old = assets.shown(cache.path()).expect("shown").name().clone();
+    fs::write(source.path().join("init/lib/libinit.so.2"), b"kept beside").expect("write");
+    let added = assets.shown(cache.path()).expect("shown").name().clone();
+    assert_ne!(added, old);
+    fs::remove_file(source.path().join("init/lib/libinit.so.2")).expect("remove");
+    assert_eq!(
+        assets.shown(cache.path()).expect("shown").name(),
+        &old,
+        "the files as they were make the assets they made"
+    );
+}
+
+#[test]
+fn assets_shown_by_a_vmm_before_an_upgrade_landed_are_not_what_a_later_take_carries_on_over() {
+    let (source, cache, assets) = settled();
+    // A spare showed the assets as they were, and its digest is kept.
+    let before = assets.shown(cache.path()).expect("shown").name().clone();
+    let read = read_now();
+    assets.shown(cache.path()).expect("shown");
+    assert_eq!(read_now(), read, "kept under the files' look");
+    // The upgrade's files land: a library added beside, init replaced.
+    fs::write(
+        source.path().join("init/lib/libinit.so.20"),
+        pattern(70_000, 9),
+    )
+    .expect("write");
+    let new = source.path().join("init/.root.new");
+    fs::write(&new, pattern(5000, 10)).expect("write");
+    fs::rename(&new, source.path().join("init/root")).expect("rename");
+    let after = assets.shown(cache.path()).expect("shown").name().clone();
+    assert_ne!(
+        after, before,
+        "the take after the upgrade shows the new files"
+    );
+    let fresh = tempfile::tempdir().expect("a directory");
+    assert_eq!(assets.shown(fresh.path()).expect("shown").name(), &after);
+}

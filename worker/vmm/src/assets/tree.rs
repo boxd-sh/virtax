@@ -9,6 +9,12 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
+#[cfg(test)]
+thread_local! {
+    /// How many files this thread's digests read.
+    pub static READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Meta {
     pub permissions: u16,
@@ -181,6 +187,8 @@ impl Node {
         hash.update(nsec.to_le_bytes());
         match &self.content {
             Content::Regular { source, size } => {
+                #[cfg(test)]
+                READ.with(|read| read.set(read.get() + 1));
                 hash.update([0]);
                 hash.update(size.to_le_bytes());
                 let mut file = File::open(source).map_err(io(source))?;

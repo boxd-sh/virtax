@@ -967,3 +967,38 @@ async fn a_vmm_that_stops_ends_its_streams_finished_only_when_its_machine_stoppe
         }
     }
 }
+
+#[tokio::test]
+async fn a_state_taken_on_the_assets_before_its_tree_changed_is_not_carried_on_over_the_new_files()
+{
+    let two = two();
+    let cache = tempfile::tempdir().expect("a directory");
+    let (old, _) = made(&two.first, cache.path());
+    std::thread::sleep(crate::assets::look::SETTLED + std::time::Duration::from_millis(50));
+    // Shown again, settled: its digest is kept under the tree's look.
+    let (again, _) = made(&two.first, cache.path());
+    assert_eq!(again, old);
+    // An upgrade replaces a file of the tree, and the assets kept of the old
+    // files are gone from the cache.
+    let new = two.first.join("init/.root.new");
+    fs::write(&new, vec![9u8; 5000]).expect("write");
+    fs::rename(&new, two.first.join("init/root")).expect("rename");
+    fs::remove_file(seen::kept(cache.path(), &old)).expect("the old assets kept");
+    let status = orders_in(cache.path())
+        .take(Request::new(taking(
+            &two.first,
+            Some(state(old.as_str())),
+            None,
+        )))
+        .await
+        .expect_err("a state is not carried on over files other than it was taken on");
+    let other = refusal(&status);
+    assert_eq!(other.taken, old.as_str());
+    let (now, _) = made(&two.first, cache.path());
+    assert_ne!(now, old);
+    assert_eq!(
+        other.handed.as_deref(),
+        Some(now.as_str()),
+        "the tree's new assets are named"
+    );
+}
