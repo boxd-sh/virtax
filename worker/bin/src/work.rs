@@ -11541,7 +11541,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             doing: crate::state::Doing::Hibernation,
             point: None,
         });
-        self.give_up_machine(id, Leaving::Stays, VmmLog::Goes)
+        self.give_up_machine(id, Leaving::Stays, VmmLog::Kept)
             .await?;
         self.let_disks_go(id, wanted).await?;
         self.report(id, Phase::Stopped);
@@ -12762,21 +12762,27 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             waiting::forget(id);
         }
         if let Some(running) = self.running.take() {
-            self.sockets_remove(id);
-            runs::gone(&self.shared.runs, id);
             let within = match running.phase {
                 Phase::Stopped => crate::vmm::STOPPED,
                 Phase::Running | Phase::Paused | Phase::Hibernated => crate::vmm::ENDING,
             };
-            match log {
+            let ended = match log {
                 VmmLog::Goes => {
                     self.parts
                         .processes
                         .end_as_asked(&running.socket, within)
-                        .await?;
+                        .await
                 }
-                VmmLog::Kept => self.parts.processes.end(&running.socket, within).await?,
+                VmmLog::Kept => self.parts.processes.end(&running.socket, within).await,
+            };
+            // A vmm that did not end is still this machine's: it is ended at
+            // a later pass, and is not forgotten meanwhile.
+            if let Err(error) = ended {
+                self.running = Some(running);
+                return Err(error);
             }
+            self.sockets_remove(id);
+            runs::gone(&self.shared.runs, id);
         }
         // Only once its vmm has ended: a vmm that could not be ended may still
         // run the machine slowed, and keeps the mark that says so.
