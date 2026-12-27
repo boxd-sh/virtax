@@ -2380,6 +2380,30 @@ fn hostnames_of(state: &State, id: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Whether anything of the proving of `certificate` is in the state: an
+/// HTTP challenge of it, or a TXT record the cluster put under the proof
+/// name of one of its hostnames.
+pub fn proving_left(state: &State, certificate: &str) -> bool {
+    if state
+        .table::<crate::state::Challenges>()
+        .count::<crate::state::ChallengeByCertificate>(&certificate.to_owned())
+        > 0
+    {
+        return true;
+    }
+    let names: Vec<String> = hostnames_of(state, certificate)
+        .iter()
+        .map(|name| proof_name(name))
+        .collect();
+    state.table::<Zones>().in_order().any(|zone| {
+        zone.records.iter().any(|record| {
+            names.contains(&record.name)
+                && record.kind() == proto::RecordKind::Txt
+                && record.by() == By::Cluster
+        })
+    })
+}
+
 pub fn proof_name(hostname: &str) -> String {
     let name = dns_name(hostname);
     format!(
@@ -3272,6 +3296,7 @@ mod tests {
                 .map(|challenge| challenge.certificate.as_str()),
             Some("c-1")
         );
+        assert!(proving_left(&state, "c-1"), "its proving is in place");
         done::<proto::Certificate>(run(
             &mut state,
             Change::Proved(proto::Proved {
@@ -3280,6 +3305,10 @@ mod tests {
         ));
         assert!(first_zone(&state).records.is_empty());
         assert!(state.table::<crate::state::Challenges>().is_empty());
+        assert!(
+            !proving_left(&state, "c-1"),
+            "nothing of its proving is left"
+        );
         let mut held = state.clone();
         done::<proto::Noted>(run_held(
             &mut held,

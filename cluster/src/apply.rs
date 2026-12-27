@@ -6305,7 +6305,7 @@ mod whole;
 #[cfg(test)]
 mod whole_tests;
 
-pub use public::proof_name;
+pub use public::{proof_name, proving_left};
 
 pub use public::{Block, covers, dns_name, under};
 
