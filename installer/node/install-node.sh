@@ -1615,6 +1615,18 @@ is_module_param_enabled() {
     [ "${1:-}" = "Y" ] || [ "${1:-}" = "1" ]
 }
 
+# Whether kvm's module MODULE, with WHAT off, waits for its setting in CONF: on a worker that is not drained and whose
+# program runs, nothing that runs is stopped for it, and it is loaded again at the worker's next drained run or boot.
+# A drained worker holds nothing (checked before anything is changed), and a worker whose program does not run has
+# nothing to stop: kvm is loaded again there now, and a vmm still holding it keeps it loaded as it is.
+kvm_reload_waits() {
+    local module=$1 what=$2 conf=$3
+    if [ "$drained" -eq 1 ] || ! systemctl is-active --quiet virtax-worker.service 2>/dev/null; then
+        return 1
+    fi
+    say "$module has $what off: $conf has it on for the next boot, and $module is loaded again with it at this worker's next drained run or reboot; nothing that runs is stopped for it"
+}
+
 ensure_amd_avic() {
     local param="/sys/module/kvm_amd/parameters/avic"
     if ! grep -q '^kvm_amd ' /proc/modules || [ ! -r "$param" ]; then
@@ -1632,6 +1644,10 @@ ensure_amd_avic() {
 
     if ! grep -qwE 'avic|x2avic' /proc/cpuinfo; then
         say "warning: kvm_amd has avic=$current and CPU does not advertise avic/x2avic; skipping reload"
+        return 0
+    fi
+
+    if kvm_reload_waits kvm_amd "avic ($current)" "$conf"; then
         return 0
     fi
 
@@ -1719,6 +1735,10 @@ ensure_intel_apicv() {
                 say "Intel APICv active on kvm_intel (enable_apicv=$apicv_current; persisted in $conf)"
             fi
         fi
+        return 0
+    fi
+
+    if kvm_reload_waits kvm_intel "enable_apicv ($apicv_current) or enable_ipiv (${ipiv_current:-none})" "$conf"; then
         return 0
     fi
 

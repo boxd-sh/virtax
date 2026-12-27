@@ -1029,17 +1029,33 @@ fn install_node_starts_the_workers_programs_before_it_lets_the_swap_go() {
     assert!(started < let_go, "the programs are started before");
 }
 
+/// The worker a kvm reload is tried on.
+#[derive(Clone, Copy)]
+struct KvmWorker {
+    drained: bool,
+    running: bool,
+}
+
+/// What a kvm reload did: whether the run succeeded, the calls the
+/// stand-ins saw, what it said, and the module's file in /etc/modprobe.d.
+struct KvmReloaded {
+    ok: bool,
+    calls: Vec<String>,
+    said: String,
+    next_boot: String,
+}
+
 /// Runs install-node.sh's `ensure_amd_avic` or `ensure_intel_apicv` (by
 /// `function`) on a host whose kvm module `module` has `param` off and whose
-/// CPU can have it, with the worker running, then `then`; answers whether the
-/// run succeeded, the calls the stand-ins saw, and what it said.
+/// CPU can have it, on `worker`, then `then`.
 fn kvm_reload(
     function: &str,
     module: &str,
     param: &str,
     cpu: &str,
+    worker: KvmWorker,
     then: &str,
-) -> (bool, Vec<String>, String) {
+) -> KvmReloaded {
     let dir = TempDir::new().expect("temp dir");
     let bin = dir.path().join("bin");
     std::fs::create_dir_all(&bin).expect("bin dir");
@@ -1055,7 +1071,10 @@ fn kvm_reload(
     for (name, body) in [
         (
             "systemctl",
-            format!("echo \"systemctl $*\" >> {log}\nif [ \"$1\" = is-active ]; then exit 0; fi\n"),
+            format!(
+                "echo \"systemctl $*\" >> {log}\nif [ \"$1\" = is-active ]; then exit {}; fi\n",
+                if worker.running { 0 } else { 3 }
+            ),
         ),
         ("rmmod", format!("echo \"rmmod $*\" >> {log}\n")),
         (
@@ -1081,11 +1100,13 @@ fn kvm_reload(
             &dir.path().join("modprobe.d").display().to_string(),
         );
     let script = format!(
-        "set -euo pipefail\nscratch='{}'\nrestart_worker=0\ndaemon_reload=0\nswap_armed=0\nswap_dest=''\nswap_before=''\nswap_new_loaded=0\nprograms_down=0\nsay() {{ :; }}\n{}\n{}\n{}\n{}\n{}\n{}\ntrap swap_put_back EXIT\n{reload}\n{function}\n{then}\n",
+        "set -euo pipefail\nscratch='{}'\ndrained={}\nrestart_worker=0\ndaemon_reload=0\nswap_armed=0\nswap_dest=''\nswap_before=''\nswap_new_loaded=0\nprograms_down=0\nsay() {{ echo \"$*\" >&2; }}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\ntrap swap_put_back EXIT\n{reload}\n{function}\n{then}\n",
         dir.path().display(),
+        u8::from(worker.drained),
         install_node_function("put_whole"),
         install_node_function("put_text"),
         install_node_function("is_module_param_enabled"),
+        install_node_function("kvm_reload_waits"),
         install_node_function("worker_program_files"),
         install_node_function("put_back_worker_programs"),
         install_node_function("swap_put_back")
@@ -1109,11 +1130,18 @@ fn kvm_reload(
         .lines()
         .map(str::to_owned)
         .collect();
-    (
-        output.status.success(),
-        seen,
-        String::from_utf8_lossy(&output.stderr).into_owned(),
-    )
+    let next_boot = std::fs::read_dir(dir.path().join("modprobe.d"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| std::fs::read_to_string(entry.path()).unwrap_or_default())
+        .collect();
+    KvmReloaded {
+        ok: output.status.success(),
+        calls: seen,
+        said: String::from_utf8_lossy(&output.stderr).into_owned(),
+        next_boot,
+    }
 }
 
 #[cfg_attr(
@@ -1126,7 +1154,13 @@ fn a_failure_after_the_worker_is_stopped_to_reload_kvm_starts_it_again() {
         ("ensure_amd_avic", "kvm_amd", "avic", "avic"),
         ("ensure_intel_apicv", "kvm_intel", "enable_apicv", "apicv"),
     ] {
-        let (ok, calls, said) = kvm_reload(function, module, param, cpu, "false");
+        let drained = KvmWorker {
+            drained: true,
+            running: true,
+        };
+        let KvmReloaded {
+            ok, calls, said, ..
+        } = kvm_reload(function, module, param, cpu, drained, "false");
         assert!(!ok, "{function}: the run stops");
         assert_eq!(
             calls,
@@ -1143,11 +1177,82 @@ fn a_failure_after_the_worker_is_stopped_to_reload_kvm_starts_it_again() {
             said.contains("the run stopped with the worker's programs stopped: the worker's programs are started again"),
             "{function}: {said}"
         );
-        let (ok, calls, _) = kvm_reload(function, module, param, cpu, "programs_down=0");
+        let KvmReloaded { ok, calls, .. } =
+            kvm_reload(function, module, param, cpu, drained, "programs_down=0");
         assert!(ok, "{function}: {calls:?}");
         assert!(
             !calls.iter().any(|call| call.starts_with("systemctl start")),
             "{function}: a run that goes on leaves the start to the service section: {calls:?}"
+        );
+    }
+}
+
+/// A run on a worker that is not drained, its program running, as `up` runs
+/// one that only lacks a running program: kvm's setting is written for the
+/// next boot, said, and nothing is stopped or loaded again; the speaker, part
+/// of the worker's unit, is left as it is with it.
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
+#[test]
+fn a_worker_not_drained_gets_kvms_setting_for_the_next_boot_and_nothing_is_stopped() {
+    for (function, module, param, cpu, wanted) in [
+        (
+            "ensure_amd_avic",
+            "kvm_amd",
+            "avic",
+            "avic",
+            "options kvm_amd avic=1\n",
+        ),
+        (
+            "ensure_intel_apicv",
+            "kvm_intel",
+            "enable_apicv",
+            "apicv",
+            "options kvm_intel enable_apicv=1\n",
+        ),
+    ] {
+        let serving = KvmWorker {
+            drained: false,
+            running: true,
+        };
+        let reloaded = kvm_reload(function, module, param, cpu, serving, "true");
+        assert!(reloaded.ok, "{function}: {}", reloaded.said);
+        assert_eq!(
+            reloaded.calls,
+            vec!["systemctl is-active --quiet virtax-worker.service".to_owned()],
+            "{function}: nothing is stopped, unloaded or loaded"
+        );
+        assert_eq!(
+            reloaded.next_boot, wanted,
+            "{function}: the next boot's line"
+        );
+        let said: Vec<&str> = reloaded.said.lines().collect();
+        assert_eq!(said.len(), 1, "{function}: one line: {said:?}");
+        assert!(
+            said[0].starts_with(&format!("{module} has "))
+                && said[0].contains("loaded again with it at this worker's next drained run or reboot; nothing that runs is stopped for it"),
+            "{function}: {said:?}"
+        );
+
+        // A worker whose program does not run, as a new one is, has nothing
+        // to stop: kvm is loaded again there now.
+        let new = KvmWorker {
+            drained: false,
+            running: false,
+        };
+        let reloaded = kvm_reload(function, module, param, cpu, new, "true");
+        assert!(reloaded.ok, "{function}: {}", reloaded.said);
+        assert_eq!(
+            reloaded.calls,
+            vec![
+                "systemctl is-active --quiet virtax-worker.service".to_owned(),
+                "systemctl is-active --quiet virtax-worker.service".to_owned(),
+                format!("rmmod {module}"),
+                format!("modprobe {module}"),
+            ],
+            "{function}: loaded again without a stop"
         );
     }
 }
