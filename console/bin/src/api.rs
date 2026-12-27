@@ -165,18 +165,23 @@ pub struct Asked {
     caller: Caller,
 }
 
+/// The access calls the console makes itself, by the names of the calls:
+/// the page never asks them, however it spells them.
+const KEPT: [&str; 5] = ["Begin", "Finish", "SignOut", "Pair", "Paired"];
+
 impl Asked {
     pub fn parse(call: Call) -> Result<Self, Failure> {
         let area: Area = call.area.parse()?;
-        let caller = match (area, call.operation.as_str()) {
-            (Area::Access, "begin" | "finish" | "signOut" | "pair" | "paired") => {
+        let named = pascal(&call.operation);
+        let caller = match area {
+            Area::Access if KEPT.iter().any(|kept| kept.eq_ignore_ascii_case(&named)) => {
                 return Err(
                     Failure::new(Class::Invalid, "the page cannot ask for this operation")
                         .with("area", area.name())
                         .with("operation", call.operation),
                 );
             }
-            (Area::Access, "provider") => Caller::NotNeeded,
+            Area::Access if named == "Provider" => Caller::NotNeeded,
             _ => Caller::Needed,
         };
         Ok(Self {

@@ -9,7 +9,7 @@ use tonic::codegen::BoxStream;
 use tonic::transport::Server;
 use tonic::{Code, Request, Response, Status, Streaming};
 use virtax_cluster::proto::{Control, Learner, Member, Placed, Worker, learner, placed::Ended};
-use virtax_console::{Api, Asked, Call, Class, Failure, Token};
+use virtax_console::{Api, Asked, Call, Caller, Class, Failure, Token};
 use virtax_control_api::cluster::cluster_server::{Cluster, ClusterServer};
 use virtax_control_api::cluster::{
     Event, EventsRequest, MachinePhase, NoSuchNode, NodeAnswer, NodeRequest, event, node_answer,
@@ -395,6 +395,38 @@ async fn the_page_cannot_ask_what_the_console_does_itself() {
         })
         .expect_err("the console keeps this operation");
         assert_eq!(refused.class, Class::Invalid);
+    }
+}
+
+#[tokio::test]
+async fn an_operation_the_page_may_not_ask_is_refused_however_it_is_spelled() {
+    for operation in [
+        "Begin", "Finish", "SignOut", "Pair", "Paired", "BEGIN", "FINISH", "SIGNOUT", "PAIR",
+        "PAIRED", "bEgIn", "fInIsH", "SiGnOuT", "signout", "pAiR", "PaIrEd",
+    ] {
+        let refused = Asked::parse(Call {
+            area: "access".to_owned(),
+            operation: operation.to_owned(),
+            request: json!({}),
+        })
+        .expect_err(operation);
+        assert_eq!(refused.class, Class::Invalid, "{operation}");
+        assert_eq!(
+            refused.reason, "the page cannot ask for this operation",
+            "{operation}"
+        );
+    }
+    for operation in ["provider", "Provider"] {
+        let provider = Asked::parse(Call {
+            area: "access".to_owned(),
+            operation: operation.to_owned(),
+            request: json!({}),
+        })
+        .expect("the page may ask who signs it in");
+        assert!(
+            matches!(provider.caller(), Caller::NotNeeded),
+            "{operation}"
+        );
     }
 }
 
