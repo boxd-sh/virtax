@@ -9,6 +9,10 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
+/// How the digest of a tree is made: a build that makes it otherwise names
+/// another scheme, and finds nothing an older one kept under its own.
+pub const SCHEME: &[u8] = b"virtax assets erofs 1";
+
 #[cfg(test)]
 thread_local! {
     /// How many files this thread's digests read.
@@ -167,7 +171,7 @@ impl Node {
 
     pub fn digest(&self) -> Result<[u8; 32], Unreadable> {
         let mut hash = Sha256::new();
-        hash.update(b"virtax assets erofs 1");
+        hash.update(SCHEME);
         self.feed(&mut hash)?;
         Ok(hash.finalize().into())
     }

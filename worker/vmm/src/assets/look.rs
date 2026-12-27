@@ -7,8 +7,10 @@
 //!
 //! A change time is as coarse as the kernel's clock tick: a file changed
 //! again within the tick of a look could keep its look. So a digest is kept
-//! under a look only once the newest time in it is [`SETTLED`] old, and only
-//! when the look taken again after the files were read is the same.
+//! under a look only once the newest change time in it is [`SETTLED`] old,
+//! and only when the look taken again after the files were read is the same.
+//! The key names how the digest is made and the images' version, so that a
+//! build that makes them otherwise never finds what an older one kept.
 
 use std::fs::Metadata;
 use std::io::Write;
@@ -21,7 +23,7 @@ use sha2::{Digest, Sha256};
 
 use super::tree::{Unreadable, io};
 
-/// How old the newest time in a look must be before a digest is kept under
+/// How old the newest change time in a look must be before a digest is kept under
 /// it: well past any kernel's clock tick.
 #[cfg(not(test))]
 pub const SETTLED: Duration = Duration::from_secs(2);
@@ -34,15 +36,25 @@ pub const LOOKED: &str = "looked";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Look {
     bytes: Vec<u8>,
-    /// The newest change or modification time in it, in nanoseconds since
-    /// the epoch.
+    /// The newest change time in it, in nanoseconds since the epoch.
     newest: i128,
 }
 
 impl Look {
     pub fn of(directories: &[PathBuf]) -> Result<Self, Unreadable> {
+        Self::under(directories, super::tree::SCHEME, super::seen::VERSION)
+    }
+
+    /// The look, keyed as a build whose digest is made by `scheme` and whose
+    /// seen images are of `version` keys it: what one build kept is never
+    /// what another finds.
+    fn under(directories: &[PathBuf], scheme: &[u8], version: u32) -> Result<Self, Unreadable> {
+        let mut bytes = b"virtax assets look 2".to_vec();
+        bytes.extend_from_slice(&(scheme.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(scheme);
+        bytes.extend_from_slice(&version.to_le_bytes());
         let mut look = Self {
-            bytes: b"virtax assets look 1".to_vec(),
+            bytes,
             newest: i128::MIN,
         };
         for directory in directories {
@@ -92,16 +104,20 @@ impl Look {
         ] {
             self.bytes.extend_from_slice(&seconds.to_le_bytes());
             self.bytes.extend_from_slice(&nanoseconds.to_le_bytes());
-            let at = i128::from(seconds) * 1_000_000_000 + i128::from(nanoseconds);
-            self.newest = self.newest.max(at);
         }
+        // Settled by its change time alone: the kernel sets it, to its own
+        // clock, at every change, where a modification time is whatever an
+        // archive or a copy set, in the future as well.
+        let changed =
+            i128::from(metadata.ctime()) * 1_000_000_000 + i128::from(metadata.ctime_nsec());
+        self.newest = self.newest.max(changed);
     }
 
     fn key(&self) -> String {
         super::hex(&Sha256::digest(&self.bytes))
     }
 
-    /// Whether the newest time in the look is [`SETTLED`] old now.
+    /// Whether the newest change time in the look is [`SETTLED`] old now.
     fn settled(&self) -> bool {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -139,5 +155,12 @@ impl Look {
             return false;
         }
         true
+    }
+}
+
+#[cfg(test)]
+impl Look {
+    pub(super) fn under_scheme(directories: &[PathBuf], scheme: &[u8]) -> Result<Self, Unreadable> {
+        Self::under(directories, scheme, super::seen::VERSION)
     }
 }

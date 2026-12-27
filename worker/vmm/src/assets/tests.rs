@@ -556,3 +556,57 @@ fn assets_shown_by_a_vmm_before_an_upgrade_landed_are_not_what_a_later_take_carr
     let fresh = tempfile::tempdir().expect("a directory");
     assert_eq!(assets.shown(fresh.path()).expect("shown").name(), &after);
 }
+
+#[test]
+fn a_digest_kept_under_another_scheme_s_look_is_never_found() {
+    let (_source, cache, assets) = settled();
+    let ours = Look::of(&assets.from).expect("a look");
+    let theirs = look::Look::under_scheme(&assets.from, b"virtax assets erofs 0").expect("a look");
+    assert_ne!(
+        theirs, ours,
+        "the same files, looked at by a build that digests them otherwise"
+    );
+    let again = look::Look::under_scheme(&assets.from, b"virtax assets erofs 0").expect("a look");
+    assert!(theirs.remember(&again, cache.path(), &"0".repeat(64)));
+    assert_eq!(
+        theirs.remembered(cache.path()).as_deref(),
+        Some("0".repeat(64).as_str())
+    );
+    assert_eq!(
+        ours.remembered(cache.path()),
+        None,
+        "what the other build kept is not ours"
+    );
+    let shown = assets.shown(cache.path()).expect("shown");
+    let fresh = tempfile::tempdir().expect("a directory");
+    assert_eq!(
+        shown.name(),
+        assets.shown(fresh.path()).expect("shown").name()
+    );
+}
+
+#[test]
+fn files_whose_modification_time_is_in_the_future_settle_by_their_change_time() {
+    let source = tempfile::tempdir().expect("a directory");
+    sample(source.path());
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(365 * 24 * 3600);
+    fs::File::options()
+        .write(true)
+        .open(source.path().join("init/root"))
+        .expect("open")
+        .set_modified(later)
+        .expect("a time in the future, as an archive may set");
+    std::thread::sleep(look::SETTLED + std::time::Duration::from_millis(50));
+    let cache = tempfile::tempdir().expect("a directory");
+    let assets = Assets {
+        from: vec![source.path().to_path_buf()],
+    };
+    assets.shown(cache.path()).expect("shown");
+    let read = read_now();
+    assets.shown(cache.path()).expect("shown");
+    assert_eq!(
+        read_now(),
+        read,
+        "settled by its change time: its digest is kept"
+    );
+}
