@@ -520,3 +520,81 @@ async fn a_held_pass_caller_that_sends_more_after_its_hello_reaches_the_machine_
     assert_eq!(back, sent, "the machine got the hello and what came after");
     ingress.stop().await;
 }
+
+/// What a machine's worker says while it wakes it, its memory being brought
+/// from the pool for 8 s and its words changed every second, is the wake
+/// going on: every connection held for it is carried to the machine once it
+/// runs. One whose wake is given up (the machine no longer wanted running)
+/// is answered at once.
+#[tokio::test]
+async fn connections_held_while_a_machines_memory_is_brought_are_carried_to_it() {
+    let at = address(106);
+    let made = certificate(&["*.example.test", "a.example.test"]);
+    let echo = echo_http(at, "woken").await;
+    let bringing = |words: &str| {
+        waking_long(at, &made, Mode::Http, echo).replace(
+            "wanted = \"running\"",
+            &format!(
+                "wanted = \"running\"\n        waiting = {}",
+                toml::Value::String(words.to_owned())
+            ),
+        )
+    };
+    let ingress = Ingress::start(
+        at,
+        &bringing("its memory is being brought from the pool: 0.0 of 8.0 GiB"),
+    )
+    .await;
+    let mut held = Vec::new();
+    for at_ in 0..3 {
+        let mut send = http(tls(at, "a.example.test", &[b"http/1.1"]).await.unwrap()).await;
+        held.push(tokio::spawn(async move {
+            get(&mut send, "a.example.test", &format!("/held{at_}")).await
+        }));
+    }
+    for second in 1..=8 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        ingress.change(&bringing(&format!(
+            "its memory is being brought from the pool: {second}.0 of 8.0 GiB"
+        )));
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        held.iter().all(|one| !one.is_finished()),
+        "held while the memory is brought"
+    );
+    ingress.change(&waking_state(at, &made, Mode::Http, echo, "running"));
+    for one in held {
+        let (status, body) = tokio::time::timeout(PATIENCE, one).await.unwrap().unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.starts_with("woken\n/held"), "{body}");
+    }
+
+    // Hibernated again, and a new wake of it, its memory being brought.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    ingress.change(&bringing(
+        "its memory is being brought from the pool: 0.0 of 8.0 GiB",
+    ));
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let mut send = http(tls(at, "a.example.test", &[b"http/1.1"]).await.unwrap()).await;
+    let given_up = tokio::spawn(async move { get(&mut send, "a.example.test", "/given-up").await });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!given_up.is_finished(), "held while it wakes");
+    let started = Instant::now();
+    ingress.change(&waking_state(at, &made, Mode::Http, echo, "hibernated"));
+    let (status, _) = tokio::time::timeout(PATIENCE, given_up)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        status,
+        StatusCode::BAD_GATEWAY,
+        "a wake given up is answered at once"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+    ingress.stop().await;
+}

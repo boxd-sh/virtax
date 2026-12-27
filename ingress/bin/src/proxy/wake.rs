@@ -179,12 +179,6 @@ impl Wakes {
             (tell, wake)
         };
         tracing::info!(%machine, %host, "a connection for a hibernated machine's host wakes it");
-        // What the machine waited on when it was asked: words that come to
-        // say something else after are the wake's failure.
-        let before = learned
-            .borrow()
-            .machine(machine)
-            .and_then(|found| found.waiting.clone());
         let asking = self.asker.wake(machine, host);
         let (asked, mut learned, to) = (Arc::clone(&self.asked), learned.clone(), to.clone());
         let mine = wake.clone();
@@ -206,7 +200,7 @@ impl Wakes {
             }
             while *tell.borrow() != Wake::Over {
                 let now = *tell.borrow();
-                let next = woken(&learned.borrow_and_update(), &to, now, before.as_deref());
+                let next = woken(&learned.borrow_and_update(), &to, now);
                 if next != now {
                     tell.send_replace(next);
                     continue;
@@ -241,24 +235,19 @@ impl Wakes {
     }
 }
 
-/// Where a wake taken by the cluster is now, by this node's view; `before`,
-/// what the machine waited on when it was asked.
-fn woken(view: &View, to: &HostTarget, now: Wake, before: Option<&str>) -> Wake {
+/// Where a wake taken by the cluster is now, by this node's view: over once
+/// the machine runs, once it is gone from the view, or once it is no longer
+/// wanted running. What its worker says of it meanwhile (its waiting words:
+/// its memory being brought, a start tried again) is no sign either way, so
+/// a wake that the worker fails while the machine stays wanted running holds
+/// its connections to [`WAKING`].
+fn woken(view: &View, to: &HostTarget, now: Wake) -> Wake {
     if machine::reach(view, Some(to)).is_ok() {
         return Wake::Over;
     }
     let Some(found) = view.machine(&to.machine) else {
         return Wake::Over;
     };
-    // The worker says a failed wake in the machine's waiting words, and none
-    // of its own while the memory comes.
-    let failed = found
-        .waiting
-        .as_deref()
-        .is_some_and(|waiting| Some(waiting) != before);
-    if failed && matches!(now, Wake::Taken(_) | Wake::Waking) {
-        return Wake::Over;
-    }
     let wanted_running = found.wanted == Some(Phase::Running);
     match now {
         Wake::Asking | Wake::Over => now,

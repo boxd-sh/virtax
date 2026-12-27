@@ -310,29 +310,34 @@ async fn a_machine_woken_for_a_connection_that_left_is_woken_again_once_it_slept
     woken_again_for_the_next(false).await;
 }
 
-/// A wake whose failure the machine's waiting words come to say after the
-/// ask (the machine still hibernated and wanted running, the start tried
-/// again) has its held connections answered at once; words it waited on
-/// before the ask do not end it.
+/// What a machine's worker says while it wakes it (its memory being
+/// brought, refreshed every second, or a start tried again) never ends the
+/// wake: its held connections go on to the machine once it runs.
 #[tokio::test(start_paused = true)]
-async fn a_wake_whose_failure_is_said_has_its_held_connections_answered_at_once() {
+async fn what_the_worker_says_while_it_wakes_a_machine_never_ends_the_wake() {
     let (wakes, _cluster) = wakes();
-    let before = Some("the worker had no room for it");
-    let (tell, learned) = watch::channel(said(Phase::Hibernated, None, before));
+    let (tell, learned) = watch::channel(said(Phase::Hibernated, None, None));
     let held = {
         let (wakes, learned) = (wakes.clone(), learned.clone());
         tokio::spawn(async move { wakes.reach(&learned, &host(true)).await })
     };
     tokio::time::sleep(Duration::from_secs(1)).await;
-    tell.send_replace(said(Phase::Hibernated, Some(Phase::Running), before));
-    tokio::time::sleep(Duration::from_secs(30)).await;
-    assert!(!held.is_finished(), "the words of before do not end it");
+    for second in 0..8 {
+        let words = format!("its memory is being brought from the pool: {second}.0 of 8.0 GiB");
+        tell.send_replace(said(Phase::Hibernated, Some(Phase::Running), Some(&words)));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
     tell.send_replace(said(
         Phase::Hibernated,
         Some(Phase::Running),
         Some("its memory could not be brought from the pool in time"),
     ));
-    let answered = Instant::now();
-    assert!(not_running(&held.await.unwrap()));
-    assert_eq!(answered.elapsed(), Duration::ZERO, "at once");
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert!(!held.is_finished(), "words are no sign either way");
+    tell.send_replace(view(Phase::Running));
+    assert_eq!(
+        held.await.unwrap().unwrap(),
+        SocketAddr::new(AT, 80),
+        "carried to the machine once it runs"
+    );
 }
