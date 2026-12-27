@@ -2019,6 +2019,10 @@ const DEV_ONLY_FEATURES: &[(&str, &str)] = &[
         "rules-at",
         "a control node started as one of a build that applies older rules, by the two-worker bench",
     ),
+    (
+        "apply-held",
+        "a node held before it applies an entry, by the worker's hibernation bench",
+    ),
 ];
 
 /// The features of this crate a build may turn on, each with the build
