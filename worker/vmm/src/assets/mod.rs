@@ -15,7 +15,11 @@ pub use seen::{SeenName, Unseen};
 pub use shown::{Mapping, Outside, Shown, Ungained, Within};
 pub use tree::{Meta, Node, Unreadable};
 
-pub const CACHE: &str = "/run/virtax/assets";
+/// Where a vmm keeps the assets it made, gained or was handed, when it is not
+/// told: the worker's disk, so that a guest's mapping of them is page cache
+/// the host can take back, not memory. Builds before kept them in
+/// /run/virtax/assets, tmpfs; the worker carries those over.
+pub const CACHE: &str = "/var/lib/virtax/vmm-assets";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Assets {
