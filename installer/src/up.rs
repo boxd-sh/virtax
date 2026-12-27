@@ -120,6 +120,9 @@ pub(crate) const RAISE_AFTER: &str = "common.raise_after";
 /// The key that says whether the cluster sends its usage reports.
 pub(crate) const USAGE_REPORTS: &str = "common.usage_reports";
 
+/// The key of every node's configuration that lets a registry's token endpoint be on any host.
+pub(crate) const REGISTRY_TOKEN_HOSTS: &str = "common.registry_token_hosts";
+
 /// The key of a worker's configuration that gives its host's endpoint in a fabric.
 pub(crate) const OWN_EVPN: &str = "own.evpn";
 
@@ -173,6 +176,13 @@ pub(crate) fn strict_keys(spec: &ClusterSpec) -> Vec<Strict> {
             knows: USAGE_REPORTS,
             sets: "cluster sets usage_reports",
             key: "usage_reports",
+        });
+    }
+    if spec.cluster.registry_token_hosts == Some(crate::spec::RegistryTokenHosts::Any) {
+        keys.push(Strict {
+            knows: REGISTRY_TOKEN_HOSTS,
+            sets: "cluster sets registry_token_hosts = \"any\"",
+            key: "registry_token_hosts",
         });
     }
     if spec.worker.iter().any(|node| node.evpn.is_some()) {

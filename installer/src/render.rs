@@ -195,6 +195,14 @@ fn build_common_table(
             toml::Value::Boolean(usage_reports),
         );
     }
+    // Only "any" is written: "own-domain" is every node's own when the key is left out, so a cluster
+    // that says it hands no node a key a node of an older release would refuse.
+    if spec.cluster.registry_token_hosts == Some(crate::spec::RegistryTokenHosts::Any) {
+        common.insert(
+            "registry_token_hosts".to_owned(),
+            toml::Value::String("any".to_owned()),
+        );
+    }
     if let Some(raise_after) = spec.cluster.raise_after {
         common.insert(
             "raise_after".to_owned(),

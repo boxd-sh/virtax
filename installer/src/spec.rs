@@ -103,9 +103,37 @@ pub struct ClusterConfig {
     /// Whether the cluster sends boxd its usage reports (`usage_reports = false` turns them off
     /// while a license allows it); written into every node's configuration as given
     pub usage_reports: Option<bool>,
+    /// Where the token endpoint that a registry names may be, for a registry the cluster keeps a
+    /// credential for: "own-domain" when not given, the registry's own host or another host of its
+    /// registrable domain; "any" takes whatever host the registry names, which lets a registry have
+    /// its credential sent where it chooses. Written into every node's configuration only as "any"
+    pub registry_token_hosts: Option<RegistryTokenHosts>,
     /// What the endpoints of the cluster's hosts in an EVPN fabric have in common (`[cluster.evpn]`),
     /// and what of the fabric no network may name
     pub evpn: Option<ClusterEvpn>,
+}
+
+/// Where a registry's token endpoint may be (`registry_token_hosts`): its own registrable domain,
+/// or any host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+pub enum RegistryTokenHosts {
+    OwnDomain,
+    Any,
+}
+
+impl TryFrom<String> for RegistryTokenHosts {
+    type Error = String;
+
+    fn try_from(said: String) -> Result<Self, Self::Error> {
+        match said.as_str() {
+            "own-domain" => Ok(Self::OwnDomain),
+            "any" => Ok(Self::Any),
+            _ => Err(format!(
+                "cluster.registry_token_hosts is {said:?}: it is \"own-domain\" (a registry's token endpoint in the registry's own registrable domain, as when it is left out) or \"any\" (any host the registry names)"
+            )),
+        }
+    }
 }
 
 /// `[cluster.evpn]`: the AS number and the links when every host has the same, said once, and the
