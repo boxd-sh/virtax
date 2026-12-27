@@ -21,9 +21,11 @@ pub(super) struct Held {
 pub(super) struct Found {
     pub kind: libc::mode_t,
     pub uid: u32,
-    pub links: u64,
-    pub device: u64,
-    pub inode: u64,
+    /// The kernel's own types, which differ by architecture (a link count
+    /// is 64 bits on x86-64, 32 on aarch64).
+    pub links: libc::nlink_t,
+    pub device: libc::dev_t,
+    pub inode: libc::ino_t,
 }
 
 /// Which files with more than one link a tree's giving gives.
@@ -264,7 +266,7 @@ impl Held {
 
     fn count_links(
         &self,
-        seen: &mut std::collections::BTreeMap<(u64, u64), u64>,
+        seen: &mut std::collections::BTreeMap<(libc::dev_t, libc::ino_t), libc::nlink_t>,
     ) -> anyhow::Result<()> {
         for entry in self.names()? {
             let Some(found) = self.found_at(&entry)? else {
@@ -286,7 +288,7 @@ impl Held {
         uid: u32,
         gid: u32,
         links: Links,
-        inside: &std::collections::BTreeMap<(u64, u64), u64>,
+        inside: &std::collections::BTreeMap<(libc::dev_t, libc::ino_t), libc::nlink_t>,
     ) -> anyhow::Result<()> {
         for entry in self.names()? {
             let Some(found) = self.found_at(&entry)? else {
