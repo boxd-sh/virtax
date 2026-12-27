@@ -3351,6 +3351,41 @@ fn an_imported_file_is_a_base_layer() {
     );
 }
 
+/// A file whose look for its next data fails part way (EIO, as a failing
+/// device answers) is not imported: the import fails with its words, and no
+/// layer of it is whole. A look that says no data is left (ENXIO) is the
+/// file's end, as before.
+#[test]
+fn an_import_reads_the_whole_of_its_file_or_fails() {
+    let place = Place::small();
+    let size = 16 * MIB;
+    let image = place.dir.path().join("image.ext4");
+    let mut content = vec![0u8; size as usize];
+    for at in [0u64, 8 * MIB] {
+        content[at as usize..at as usize + 4096].copy_from_slice(&pattern(at, 4096));
+    }
+    std::fs::write(&image, &content).expect("an image");
+    let engine = place.worker("worker-0");
+    virtax_storage::engine::look_for_data_fails(Some((4 * MIB, libc::EIO)));
+    let failed = engine.import(&LayerName::from("failing"), Path::new(&image));
+    virtax_storage::engine::look_for_data_fails(None);
+    let said = failed
+        .err()
+        .expect("an import whose look for data failed fails")
+        .to_string();
+    assert!(said.contains("looking for data"), "{said}");
+    assert!(
+        !place
+            .record
+            .whole(&AnyLayer::Disk(LayerName::from("failing")))
+    );
+    virtax_storage::engine::look_for_data_fails(Some((12 * MIB, libc::ENXIO)));
+    let imported = engine.import(&LayerName::from("ended"), Path::new(&image));
+    virtax_storage::engine::look_for_data_fails(None);
+    let imported = imported.expect("no data left is the file's end");
+    assert_eq!(imported.data, 2 * 4096);
+}
+
 #[test]
 fn a_layer_imported_twice_is_unreadable_for_good_and_once_is_readable() {
     let place = Place::small();
