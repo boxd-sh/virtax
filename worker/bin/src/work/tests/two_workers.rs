@@ -115,11 +115,38 @@ struct Bench {
     _logs: tracing::dispatcher::DefaultGuard,
 }
 
-/// The loopback addresses of bench `place`: its control node's, then each
-/// worker's.
-fn addresses(place: u8) -> [Ipv4Addr; 3] {
+/// The loopback addresses of a bench: its control node's, then each
+/// worker's. Each bench of this process takes three of its own, whatever
+/// place it names, in a third octet the other benches of the process (whose
+/// addresses are of the process's own) never use: two benches never share an
+/// address, so no two tests can clash by naming the same place, nor a bench
+/// with a hibernation bench.
+fn addresses(_place: u8) -> [Ipv4Addr; 3] {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    const EACH: usize = 84;
+    let taken = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let [_, b, c, _] = virtax_program::testing::loopback().octets();
-    [0, 1, 2].map(|n| Ipv4Addr::new(127, b, c, 200 + 3 * place + n))
+    let other = u8::try_from(1 + (taken / EACH) % 255).expect("from 1 to 255");
+    let first = u8::try_from(1 + 3 * (taken % EACH)).expect("at most 250");
+    [0, 1, 2].map(|n| Ipv4Addr::new(127, b, c ^ other, first + n))
+}
+
+/// Two benches never share an address, whether they name the same place or
+/// not, and none takes the octet the process's other benches are in.
+#[test]
+fn no_two_benches_share_an_address() {
+    let [_, _, c, _] = virtax_program::testing::loopback().octets();
+    let mut seen = std::collections::BTreeSet::new();
+    for place in [5, 5, 1, 1, 8] {
+        for address in addresses(place) {
+            assert_ne!(
+                address.octets()[2],
+                c,
+                "{address} is in the other benches' octet"
+            );
+            assert!(seen.insert(address), "{address} is taken twice");
+        }
+    }
 }
 
 /// What serves the control node: it ends once `served` returns.
