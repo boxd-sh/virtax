@@ -5443,7 +5443,9 @@ impl Followers {
     /// Adds the link of the dir `dir`, or, if it cannot be read (nor
     /// settled with what was opened live while it could not), holds the dir
     /// as unread: one dir that cannot be read fails nothing but the opens it
-    /// may matter to. A dir that reads has its lines taken out of the record
+    /// may matter to. A dir that reads is no longer held (one put back at
+    /// the start is read again by the start's read), and has its lines taken
+    /// out of the record
     /// of what was opened live while it could not be read (a dir unread in
     /// an earlier life, read at this start): they are applied, and needed no
     /// more.
@@ -5457,6 +5459,11 @@ impl Followers {
             self.hold_unread(dir, &why);
             return;
         }
+        // Read now, its link is known: no longer held, as at a read again.
+        self.unread
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(dir);
         let settled = {
             let mut marking = self
                 .marking

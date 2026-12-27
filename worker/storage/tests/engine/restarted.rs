@@ -2364,3 +2364,50 @@ fn a_dir_unread_in_a_life_that_reads_at_the_next_start_leaves_the_record() {
     );
     let _ = again.stop();
 }
+
+/// The layer a missed freeze made, held aside by an open a kill cut short,
+/// put back as the server starts with a link that cannot be read (its
+/// `follows` 0o000): the start goes on, the dir held as unread like any
+/// found so at the start; the disk the server had open waits, naming it,
+/// and nothing of the copy changes. Once the link reads, the disk goes on
+/// in the follower, every flushed write read back.
+#[test]
+fn a_held_copy_put_back_with_a_link_that_cannot_be_read_is_waited_for() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let place = Place::small();
+    let model = a_missed_freeze_killed(&place);
+    let layers = place.dir.path().join("worker-0").join("layers");
+    let holding = layers.join("%held");
+    std::fs::create_dir_all(&holding).expect("the holding dir");
+    std::fs::rename(layers.join("v-1"), holding.join("v-1")).expect("v-1 held aside");
+    let link = layers.join("v-1").join("follows");
+    std::fs::set_permissions(
+        holding.join("v-1").join("follows"),
+        std::fs::Permissions::from_mode(0o000),
+    )
+    .expect("unreadable");
+    let again = started(&place).expect("the start goes on");
+    assert!(link.exists(), "the copy is put back under its own name");
+    let before = listed(&layers.join("v-1"));
+    let refused = again
+        .warm(&VolumeName::from("v"))
+        .err()
+        .expect("the disk the server had open waits while the link cannot be read");
+    let said = refused.to_string();
+    assert!(
+        said.contains("v-1") && said.contains("cannot be read"),
+        "it says which: {said}"
+    );
+    assert_eq!(
+        listed(&layers.join("v-1")),
+        before,
+        "nothing of the copy changed"
+    );
+    std::fs::set_permissions(&link, std::fs::Permissions::from_mode(0o644)).expect("readable");
+    let disk = again
+        .warm(&VolumeName::from("v"))
+        .expect("the disk goes on once the link reads");
+    model.check(&disk);
+    drop(disk);
+    let _ = again.stop();
+}
