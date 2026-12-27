@@ -38,6 +38,7 @@ mod machine;
 #[cfg(test)]
 mod machines_held;
 mod network;
+mod no_room;
 mod operator;
 mod own;
 mod pinned;

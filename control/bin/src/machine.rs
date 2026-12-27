@@ -279,14 +279,20 @@ pub(crate) async fn moved(agrees: &impl Agrees, request: MoveRequest) -> Result<
         return Err(refusal);
     }
     let held_still_at_most = held_still(request.held_still_at_most)?;
+    let to = request.to.unwrap_or_default();
+    let named = !to.is_empty();
     agrees
         .propose(Change::MoveMachine(MoveMachine {
             machine: request.machine,
-            to: request.to.unwrap_or_default(),
+            to,
             held_still_at_most,
             draining: String::new(),
         }))
         .await
+        .map_err(|status| match named {
+            true => status,
+            false => crate::no_room::said(&agrees.state(), status),
+        })
 }
 
 /// A start as the cluster decides it, refused before anything is proposed
@@ -304,6 +310,7 @@ pub(crate) async fn started(agrees: &impl Agrees, machine: String) -> Result<Wan
             on: String::new(),
         }))
         .await
+        .map_err(|status| crate::no_room::said(&agrees.state(), status))
 }
 
 /// A resize as the cluster decides it, refused before anything is proposed
@@ -545,6 +552,9 @@ impl Service for Api {
             return Err(self.rules_not_agreed(&state, virtax_cluster::rules::EIGHTH));
         }
         let devices = self.new_devices(&state, kinds)?;
+        if request.on.as_deref().is_none_or(str::is_empty) {
+            crate::no_room::before(&state)?;
+        }
         self.propose(Change::CreateMachine(CreateMachine {
             id: new_id(Kind::Machine)?,
             made: Some(now()),
@@ -659,6 +669,7 @@ impl Service for Api {
         }))
         .await
         .map(Response::new)
+        .map_err(|status| crate::no_room::said(&self.state(), status))
     }
 
     async fn capture(&self, request: Request<CaptureRequest>) -> Result<Response<Point>, Status> {
