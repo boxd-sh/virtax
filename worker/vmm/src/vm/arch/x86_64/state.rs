@@ -2,7 +2,7 @@ use anyhow::Context;
 use kvm_bindings::{
     CpuId, KVM_IRQCHIP_IOAPIC, KVM_IRQCHIP_PIC_MASTER, KVM_IRQCHIP_PIC_SLAVE,
     KVM_MAX_CPUID_ENTRIES, Msrs, kvm_clock_data, kvm_cpuid_entry2, kvm_irqchip, kvm_msr_entry,
-    kvm_xsave,
+    kvm_vcpu_events, kvm_xsave,
 };
 use kvm_ioctls::{Cap, Kvm, VcpuFd, VmFd};
 use zerocopy::{FromBytes, Immutable, IntoBytes};
@@ -147,7 +147,8 @@ pub fn save_processor(vcpu: &VcpuFd, host: &Host) -> anyhow::Result<saved::Proce
     step("cpuid");
     let msrs = read_msrs(vcpu, &host.msrs)?;
     step("msrs");
-    let events = vcpu.get_vcpu_events()?;
+    let mut events = vcpu.get_vcpu_events()?;
+    nmi_cut_short(&mut events);
     step("events");
     tracing::debug!(
         steps_us = took.join(" "),
@@ -255,6 +256,29 @@ fn check_features(saved: &[kvm_cpuid_entry2], host: &CpuId) -> anyhow::Result<()
     Ok(())
 }
 
+/// An NMI whose delivery an exit cut short, as KVM keeps it itself
+/// (`__vmx_complete_interrupts`, `svm_complete_interrupts`): injected, with
+/// NMIs no longer blocked, as VM entry asks of an NMI injected. A hypervisor
+/// under KVM may tell such an exit as one cut short in the delivery of an
+/// exception of the NMI's vector, which KVM then reads back as that
+/// exception and refuses to be set (KVM_SET_VCPU_EVENTS takes no exception
+/// of vector 2): such events are made the NMI's where they are read, and
+/// where a state an earlier vmm kept so is restored.
+pub(super) fn nmi_cut_short(events: &mut kvm_vcpu_events) {
+    if (events.exception.injected == 0 && events.exception.pending == 0)
+        || events.exception.nr != NMI_VECTOR
+    {
+        return;
+    }
+    events.exception = Default::default();
+    events.exception_has_payload = 0;
+    events.exception_payload = 0;
+    events.nmi.injected = 1;
+    events.nmi.masked = 0;
+}
+
+const NMI_VECTOR: u8 = 2;
+
 pub fn restore_processor(
     vcpu: &VcpuFd,
     saved: &saved::Processor,
@@ -266,16 +290,22 @@ pub fn restore_processor(
     vcpu.set_cpuid2(&cpuid)
         .context("this host does not take the machine's CPUID")?;
     count_as(vcpu, saved)?;
-    vcpu.set_mp_state(read(&saved.mp_state, "processor state")?)?;
-    vcpu.set_regs(&read(&saved.regs, "registers")?)?;
-    vcpu.set_sregs(&read(&saved.sregs, "special registers")?)?;
+    vcpu.set_mp_state(read(&saved.mp_state, "processor state")?)
+        .context("this host does not take the machine's processor state")?;
+    vcpu.set_regs(&read(&saved.regs, "registers")?)
+        .context("this host does not take the machine's registers")?;
+    vcpu.set_sregs(&read(&saved.sregs, "special registers")?)
+        .context("this host does not take the machine's special registers")?;
     let xsave: kvm_xsave = read(&saved.xsave, "XSAVE area")?;
     // SAFETY: the area is a whole kvm_xsave, the size KVM_SET_XSAVE reads.
     unsafe { vcpu.set_xsave(&xsave) }
         .context("this host does not take the machine's XSAVE area")?;
-    vcpu.set_xcrs(&read(&saved.xcrs, "extended control registers")?)?;
-    vcpu.set_debug_regs(&read(&saved.debug_regs, "debug registers")?)?;
-    vcpu.set_lapic(&read(&saved.lapic, "local APIC")?)?;
+    vcpu.set_xcrs(&read(&saved.xcrs, "extended control registers")?)
+        .context("this host does not take the machine's extended control registers")?;
+    vcpu.set_debug_regs(&read(&saved.debug_regs, "debug registers")?)
+        .context("this host does not take the machine's debug registers")?;
+    vcpu.set_lapic(&read(&saved.lapic, "local APIC")?)
+        .context("this host does not take the machine's local APIC")?;
     let mut msrs: Vec<_> = saved
         .msrs
         .iter()
@@ -292,7 +322,9 @@ pub fn restore_processor(
     });
     for chunk in msrs.chunks(CHUNK) {
         let wrapped = Msrs::from_entries(chunk).map_err(|error| anyhow::anyhow!("{error:?}"))?;
-        let written = vcpu.set_msrs(&wrapped)?;
+        let written = vcpu
+            .set_msrs(&wrapped)
+            .context("this host does not take the machine's MSRs")?;
         if let Some(refused) = chunk.get(written) {
             anyhow::bail!(
                 "this host does not take the machine's MSR {:#x}",
@@ -300,7 +332,10 @@ pub fn restore_processor(
             );
         }
     }
-    vcpu.set_vcpu_events(&read(&saved.events, "pending events")?)?;
+    let mut events: kvm_vcpu_events = read(&saved.events, "pending events")?;
+    nmi_cut_short(&mut events);
+    vcpu.set_vcpu_events(&events)
+        .context("this host does not take the machine's pending events")?;
     Ok(())
 }
 
@@ -505,6 +540,166 @@ mod tests {
             None,
             "a state of a vmm that kept no rate leaves the host's"
         );
+    }
+
+    /// An NMI that KVM reads back as an exception of its vector, injected or
+    /// pending, is made the NMI injected with NMIs no longer blocked; any
+    /// other exception, and events with none, are left as they are.
+    #[test]
+    fn an_nmi_read_as_its_vector_s_exception_is_made_the_nmi_injected() {
+        let mut events = kvm_vcpu_events::default();
+        events.exception.injected = 1;
+        events.exception.nr = 2;
+        events.nmi.masked = 1;
+        events.nmi.pending = 1;
+        events.interrupt.shadow = 0;
+        nmi_cut_short(&mut events);
+        assert_eq!(
+            (
+                events.exception.injected,
+                events.exception.pending,
+                events.exception.nr
+            ),
+            (0, 0, 0)
+        );
+        assert_eq!((events.nmi.injected, events.nmi.masked), (1, 0));
+        assert_eq!(events.nmi.pending, 1, "an NMI not yet begun stays pending");
+        let mut pending = kvm_vcpu_events::default();
+        pending.exception.pending = 1;
+        pending.exception.nr = 2;
+        nmi_cut_short(&mut pending);
+        assert_eq!((pending.exception.pending, pending.nmi.injected), (0, 1));
+        for nr in [0u8, 1, 3, 6, 13, 14] {
+            let mut other = kvm_vcpu_events::default();
+            other.exception.injected = 1;
+            other.exception.nr = nr;
+            other.exception.has_error_code = 1;
+            other.exception.error_code = 7;
+            other.nmi.masked = 1;
+            let before = other;
+            nmi_cut_short(&mut other);
+            assert_eq!(other, before, "exception {nr} is left as it is");
+        }
+        let mut none = kvm_vcpu_events::default();
+        none.exception.nr = 2;
+        let before = none;
+        nmi_cut_short(&mut none);
+        assert_eq!(
+            none, before,
+            "a vector with nothing injected or pending is no NMI"
+        );
+    }
+
+    /// On a real vcpu: a state whose events hold an NMI as an injected
+    /// exception of its vector, NMIs still blocked (as a hypervisor under KVM
+    /// may tell an NMI whose delivery an exit cut short, and as a vmm before
+    /// this one kept it), is restored, and its processor takes the NMI: the
+    /// first thing it runs is its NMI handler.
+    #[test]
+    #[ignore = "needs /dev/kvm"]
+    fn on_kvm_a_state_holding_an_nmi_as_its_vector_s_exception_restores_and_takes_it() {
+        const SIZE: usize = 0x10000;
+        const LOOP: u64 = 0x500;
+        const HANDLER: u64 = 0x1000;
+        let kvm = Kvm::new().expect("KVM");
+        // SAFETY: a fresh anonymous mapping, unmapped once the test is done.
+        let memory = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                SIZE,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(memory, libc::MAP_FAILED);
+        let guest = memory.cast::<u8>();
+        // SAFETY: every offset lies inside the mapping.
+        unsafe {
+            // The real-mode IVT's entry for vector 2: offset HANDLER, segment 0.
+            guest.add(8).cast::<u16>().write_unaligned(HANDLER as u16);
+            guest.add(10).cast::<u16>().write_unaligned(0);
+            // At the handler: mov al, 0x5a; out 0x80, al; jmp $. Where the
+            // processor runs: out 0x81, al; jmp back, so that a processor
+            // that never takes the NMI says so.
+            for (at, byte) in [0xb0u8, 0x5a, 0xe6, 0x80, 0xeb, 0xfe]
+                .into_iter()
+                .enumerate()
+            {
+                guest.add(HANDLER as usize + at).write(byte);
+            }
+            for (at, byte) in [0xe6u8, 0x81, 0xeb, 0xfc].into_iter().enumerate() {
+                guest.add(LOOP as usize + at).write(byte);
+            }
+        }
+        let made = || {
+            let vm = kvm.create_vm().expect("a VM");
+            super::super::create(&vm, crate::fitting::InterruptController::GicV3, 1)
+                .expect("its interrupt controllers");
+            let region = kvm_bindings::kvm_userspace_memory_region {
+                slot: 0,
+                flags: 0,
+                guest_phys_addr: 0,
+                memory_size: SIZE as u64,
+                userspace_addr: memory as u64,
+            };
+            // SAFETY: the mapping outlives both VMs.
+            unsafe { vm.set_user_memory_region(region) }.expect("its memory");
+            vm
+        };
+        let host = Host::new(&kvm).expect("the host");
+        let saving = made();
+        let first = saving.create_vcpu(0).expect("processor 0");
+        first
+            .set_cpuid2(&cpu::cpuid(&kvm, 0, 1).expect("this host's CPUID"))
+            .expect("KVM takes it");
+        cpu::msrs(&first).expect("its MSRs");
+        let mut sregs = first.get_sregs().expect("its special registers");
+        sregs.cs.base = 0;
+        sregs.cs.selector = 0;
+        first.set_sregs(&sregs).expect("set");
+        let mut regs = first.get_regs().expect("its registers");
+        regs.rip = LOOP;
+        regs.rflags = 2;
+        regs.rsp = 0x8000;
+        first.set_regs(&regs).expect("set");
+        let mut saved = save_processor(&first, &host).expect("processor 0 is saved");
+        let mut events: kvm_vcpu_events =
+            read(&saved.events, "pending events").expect("its events");
+        events.exception.injected = 1;
+        events.exception.nr = 2;
+        events.nmi.injected = 0;
+        events.nmi.masked = 1;
+        saved.events = bytes(&events);
+
+        let restoring = made();
+        let mut zero = restoring.create_vcpu(0).expect("processor 0");
+        restore_processor(&zero, &saved, &host).expect("a state holding the NMI so is restored");
+        let taken = zero.get_vcpu_events().expect("its events");
+        assert_eq!(
+            (
+                taken.exception.injected,
+                taken.nmi.injected,
+                taken.nmi.masked
+            ),
+            (0, 1, 0),
+            "the NMI is injected, as KVM keeps one cut short"
+        );
+        match zero.run().expect("the processor runs") {
+            kvm_ioctls::VcpuExit::IoOut(0x80, data) => {
+                assert_eq!(data, [0x5a], "its NMI handler ran");
+            }
+            other => panic!("the processor did not take the NMI first: {other:?}"),
+        }
+        let regs = zero.get_regs().expect("its registers");
+        assert_eq!(regs.rip, HANDLER + 2, "it is at its NMI handler's out");
+        drop(zero);
+        drop(restoring);
+        drop(first);
+        drop(saving);
+        // SAFETY: the mapping made above, no VM using it any more.
+        unsafe { libc::munmap(memory, SIZE) };
     }
 
     /// On a real vcpu: a machine saved with one processor present, on a set
