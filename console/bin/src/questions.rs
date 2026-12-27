@@ -23,9 +23,6 @@ struct SignedIn {
 }
 
 pub async fn sign_in(State(console): State<Console>, headers: HeaderMap) -> Response {
-    if let Err(failure) = console.sessions.room() {
-        return failure.into_response();
-    }
     let begun = match console
         .api
         .call(Asked::own(Own::Begin, json!({})), None)
@@ -38,10 +35,7 @@ pub async fn sign_in(State(console): State<Console>, headers: HeaderMap) -> Resp
         (Ok(attempt), Ok(at)) => (attempt, at),
         (Err(failure), _) | (_, Err(failure)) => return failure.into_response(),
     };
-    let cookie = match console
-        .sessions
-        .attempting(&headers, attempt, Scheme::of(&headers))
-    {
+    let cookie = match console.sessions.attempting(attempt, Scheme::of(&headers)) {
         Ok(cookie) => cookie,
         Err(failure) => return failure.into_response(),
     };
@@ -57,8 +51,10 @@ pub async fn signed_in(
         Ok(request) => request,
         Err(failure) => return failure.into_response(),
     };
-    let Some((browser, attempt)) = console.sessions.take(&headers) else {
-        return Failure::no_such_attempt().into_response();
+    let scheme = Scheme::of(&headers);
+    let let_go = || Sessions::let_go(scheme).headers();
+    let Some(attempt) = console.sessions.attempt(&headers) else {
+        return (let_go(), Failure::no_such_attempt().into_response()).into_response();
     };
     let finishing = Asked::own(
         Own::Finish,
@@ -66,11 +62,11 @@ pub async fn signed_in(
     );
     let session = match console.api.call(finishing, None).await {
         Ok(session) => session,
-        Err(failure) => return failure.into_response(),
+        Err(failure) => return (let_go(), failure.into_response()).into_response(),
     };
     let (token, until) = match kept(&session) {
         Ok(kept) => kept,
-        Err(failure) => return failure.into_response(),
+        Err(failure) => return (let_go(), failure.into_response()).into_response(),
     };
     let answer = match shape::to_json(&session) {
         Value::Object(mut fields) => {
@@ -82,17 +78,20 @@ pub async fn signed_in(
             }
             answer
         }
-        _ => return unexpected("finish").into_response(),
+        _ => return (let_go(), unexpected("finish").into_response()).into_response(),
     };
     let person = answer.get("person").cloned().unwrap_or(Value::Null);
-    let cookies = match console.sessions.signed_in(
-        &browser,
-        &Session::new(token, until, person),
-        Scheme::of(&headers),
-    ) {
+    let cookies = match console
+        .sessions
+        .signed_in(&Session::new(token, until, person), scheme)
+    {
         Ok(cookies) => cookies,
         Err(_) => {
-            return Failure::new(Class::Unavailable, "the console cannot seal the session")
+            return (
+                let_go(),
+                Failure::new(Class::Unavailable, "the console cannot seal the session")
+                    .into_response(),
+            )
                 .into_response();
         }
     };

@@ -42,14 +42,6 @@ impl Failure {
         Self::new(Class::Forbidden, "the call does not prove who is calling")
     }
 
-    /// As control says it when as many sign-ins wait as may.
-    pub fn too_many_waiting() -> Self {
-        Self::new(
-            Class::Exhausted,
-            "too many sign-ins or pairings are waiting; ask again later",
-        )
-    }
-
     pub fn no_such_attempt() -> Self {
         Self::new(
             Class::Missing,

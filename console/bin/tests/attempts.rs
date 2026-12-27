@@ -1,41 +1,60 @@
+use std::collections::HashSet;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_stream::wrappers::TcpListenerStream;
-use tonic::{Request, Response, Status, async_trait};
+use tonic::{Code, Request, Response, Status, async_trait};
 use virtax_control_api::access as a;
 use virtax_program::testing::{Running, loopback};
 
-/// As many sign-ins as control lets wait: the console holds no more.
-const WAITING_AT_MOST: usize = 1000;
+static BEGUN: Mutex<usize> = Mutex::new(0);
+static FINISHED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+static ASKED: Mutex<usize> = Mutex::new(0);
 
-static BEGUN: AtomicUsize = AtomicUsize::new(0);
-static FINISHED: AtomicUsize = AtomicUsize::new(0);
-
-/// Control, as far as sign-in goes: every begin gives an attempt, and every
-/// finish refuses its answer, as a wrong one is refused.
+/// Control, as far as sign-in goes: every begin gives an attempt; a finish
+/// with the right answer gives a session, once an attempt; a wrong one is
+/// refused.
 #[derive(Clone)]
 struct Control;
 
 #[async_trait]
 impl a::access_server::Access for Control {
     async fn begin(&self, _: Request<a::BeginRequest>) -> Result<Response<a::BeginAnswer>, Status> {
-        let n = BEGUN.fetch_add(1, Ordering::SeqCst);
+        let mut begun = BEGUN.lock().expect("begun");
+        *begun += 1;
         Ok(Response::new(a::BeginAnswer {
-            attempt: format!("attempt-{n}"),
+            attempt: format!("attempt-{begun}"),
             at: "https://provider.virtax.test/authorize".to_owned(),
         }))
     }
 
-    async fn finish(&self, _: Request<a::FinishRequest>) -> Result<Response<a::Session>, Status> {
-        FINISHED.fetch_add(1, Ordering::SeqCst);
-        Err(Status::invalid_argument(
-            "the provider's answer does not vouch for anyone",
-        ))
+    async fn finish(
+        &self,
+        request: Request<a::FinishRequest>,
+    ) -> Result<Response<a::Session>, Status> {
+        *ASKED.lock().expect("asked") += 1;
+        let finish = request.into_inner();
+        if !finish.answer.contains("code=right") {
+            return Err(Status::invalid_argument(
+                "the provider's answer does not vouch for anyone",
+            ));
+        }
+        if !FINISHED.lock().expect("finished").insert(finish.attempt) {
+            return Err(Status::new(
+                Code::NotFound,
+                "no such sign-in is under way; it may have taken too long",
+            ));
+        }
+        let until = SystemTime::now() + Duration::from_secs(3600);
+        Ok(Response::new(a::Session {
+            token: "tok-1".to_owned(),
+            person: None,
+            until: Some(prost_types::Timestamp::from(until)),
+        }))
     }
 }
 
@@ -48,6 +67,22 @@ async fn control(at: std::net::Ipv4Addr) {
             .add_service(a::access_server::AccessServer::new(Control))
             .serve_with_incoming(TcpListenerStream::new(listener)),
     );
+}
+
+fn console(host: std::net::Ipv4Addr, port: u16, config: &std::path::Path) -> (Running, SocketAddr) {
+    let at = SocketAddr::new(host.into(), port);
+    let running = Running::start_alone(
+        env!("CARGO_BIN_EXE_virtax-console"),
+        &[
+            "--listen",
+            &at.to_string(),
+            "--control",
+            &host.to_string(),
+            "--config",
+            &config.to_string_lossy(),
+        ],
+    );
+    (running, at)
 }
 
 /// What the console answers `request`: its status line, the attempt cookie
@@ -91,10 +126,7 @@ async fn asked(
         .lines()
         .filter_map(|line| line.strip_prefix("set-cookie: "))
         .filter_map(|cookie| cookie.split(';').next())
-        .find(|pair| {
-            pair.starts_with("virtax-console-attempt=")
-                && pair.len() > "virtax-console-attempt=".len()
-        })
+        .find(|pair| pair.starts_with("virtax-console-attempt="))
         .map(str::to_owned);
     (
         status,
@@ -113,14 +145,14 @@ fn post(path: &str, cookie: Option<&str>, body: &str) -> String {
     )
 }
 
-/// The console keeps a browser's attempt only while control does: it is
-/// let go the moment its finish is asked, whatever the answer, and the
-/// console holds at most as many attempts as control lets wait.
+/// A sign-in begun at one console of the cluster is finished at any: the
+/// console keeps nothing of it but what it gives the browser, and control
+/// alone lets it be finished, once. What no console of this cluster sealed,
+/// an earlier build's among it, is no sign-in, and control is not asked.
 #[tokio::test]
-async fn an_attempt_is_kept_only_while_control_keeps_it_and_no_more_than_control_lets_wait() {
+async fn a_sign_in_begun_at_one_console_is_finished_at_any_and_once() {
     let host = loopback();
     control(host).await;
-    let at = SocketAddr::new(host.into(), 7482);
     let config = std::env::temp_dir().join(format!(
         "virtax-console-attempts-{}.toml",
         std::process::id()
@@ -130,99 +162,86 @@ async fn an_attempt_is_kept_only_while_control_keeps_it_and_no_more_than_control
         "[common]\ncontrols = []\nranges = []\nkek = \"kek\"\nnode_key = \"node\"\n\n[own]\nname = \"ctl-0\"\nat = \"127.0.0.1\"\n",
     )
     .expect("the configuration is written");
-    let mut running = Running::start_alone(
-        env!("CARGO_BIN_EXE_virtax-console"),
-        &[
-            "--listen",
-            &at.to_string(),
-            "--control",
-            &host.to_string(),
-            "--config",
-            &config.to_string_lossy(),
-        ],
-    );
+    let (mut one, at_one) = console(host, 7482, &config);
+    let (mut other, at_other) = console(host, 7483, &config);
+    let right = r#"{"answer":"https://console.virtax.test/?code=right"}"#;
     let wrong = r#"{"answer":"https://console.virtax.test/?code=wrong"}"#;
 
-    // Finishes with wrong answers leave no attempt behind: the attempt is
-    // asked of control once, and then the console has none.
-    for _ in 0..5 {
-        let (status, cookie, body) =
-            asked(&mut running, at, post("/console/signIn", None, "")).await;
-        assert!(status.starts_with("HTTP/1.1 200"), "{status} {body}");
-        let cookie = cookie.expect("an attempt cookie");
+    let (status, cookie, body) = asked(&mut one, at_one, post("/console/signIn", None, "")).await;
+    assert!(status.starts_with("HTTP/1.1 200"), "{status} {body}");
+    let cookie = cookie.expect("an attempt cookie");
+    assert!(
+        !cookie.contains("attempt-"),
+        "the attempt is not readable: {cookie}"
+    );
+
+    let (status, let_go, body) = asked(
+        &mut other,
+        at_other,
+        post("/console/signedIn", Some(&cookie), right),
+    )
+    .await;
+    assert!(status.starts_with("HTTP/1.1 200"), "{status} {body}");
+    assert_eq!(
+        let_go.as_deref(),
+        Some("virtax-console-attempt="),
+        "the attempt is let go"
+    );
+
+    let (status, let_go, body) = asked(
+        &mut one,
+        at_one,
+        post("/console/signedIn", Some(&cookie), right),
+    )
+    .await;
+    assert!(status.starts_with("HTTP/1.1 404"), "{status} {body}");
+    assert_eq!(
+        body["reason"], "no such sign-in is under way; it may have taken too long",
+        "{body}"
+    );
+    assert_eq!(let_go.as_deref(), Some("virtax-console-attempt="));
+
+    let (_, cookie, _) = asked(&mut other, at_other, post("/console/signIn", None, "")).await;
+    let cookie = cookie.expect("an attempt cookie");
+    let (status, let_go, body) = asked(
+        &mut one,
+        at_one,
+        post("/console/signedIn", Some(&cookie), wrong),
+    )
+    .await;
+    assert!(status.starts_with("HTTP/1.1 400"), "{status} {body}");
+    assert_eq!(
+        let_go.as_deref(),
+        Some("virtax-console-attempt="),
+        "let go whatever the answer"
+    );
+
+    let asked_before = *ASKED.lock().expect("asked");
+    let an_earlier_builds = format!("virtax-console-attempt={}", "9f3c".repeat(16));
+    let mut changed = cookie.clone().into_bytes();
+    let last = changed.len() - 1;
+    changed[last] = if changed[last] == b'A' { b'B' } else { b'A' };
+    let changed = String::from_utf8(changed).expect("a cookie");
+    for carried in [an_earlier_builds, changed] {
         let (status, _, body) = asked(
-            &mut running,
-            at,
-            post("/console/signedIn", Some(&cookie), wrong),
+            &mut other,
+            at_other,
+            post("/console/signedIn", Some(&carried), right),
         )
         .await;
-        assert!(status.starts_with("HTTP/1.1 4"), "{status} {body}");
-        let (status, _, body) = asked(
-            &mut running,
-            at,
-            post("/console/signedIn", Some(&cookie), wrong),
-        )
-        .await;
-        assert!(status.starts_with("HTTP/1.1 404"), "{status} {body}");
+        assert!(
+            status.starts_with("HTTP/1.1 404"),
+            "{carried}: {status} {body}"
+        );
         assert_eq!(body["failure"], "missing", "{body}");
     }
     assert_eq!(
-        FINISHED.load(Ordering::SeqCst),
-        5,
-        "each attempt finished once"
+        *ASKED.lock().expect("asked"),
+        asked_before,
+        "control is not asked"
     );
 
-    // As many attempts as control lets wait are kept, the wrong ones above
-    // among none of them; the last places are taken by sign-ins all asked
-    // at once, of which no more are kept than there are places; one more
-    // after is refused as control says it, and control is not asked.
-    const AT_ONCE: usize = 100;
-    const LEFT: usize = 10;
-    for n in 0..WAITING_AT_MOST - LEFT {
-        let (status, _, body) = asked(&mut running, at, post("/console/signIn", None, "")).await;
-        assert!(status.starts_with("HTTP/1.1 200"), "{n}: {status} {body}");
-    }
-    let asking: Vec<_> = (0..AT_ONCE)
-        .map(|_| {
-            tokio::spawn(async move {
-                let mut stream = TcpStream::connect(at).await.expect("the console listens");
-                stream
-                    .write_all(post("/console/signIn", None, "").as_bytes())
-                    .await
-                    .expect("the console takes the request");
-                let mut answer = Vec::new();
-                stream
-                    .read_to_end(&mut answer)
-                    .await
-                    .expect("the console answers");
-                String::from_utf8_lossy(&answer).into_owned()
-            })
-        })
-        .collect();
-    let mut kept = 0;
-    for asked in asking {
-        let answer = asked.await.expect("asked");
-        match answer.lines().next().unwrap_or_default() {
-            line if line.starts_with("HTTP/1.1 200") => kept += 1,
-            line if line.starts_with("HTTP/1.1 429") => {}
-            line => panic!("{line}"),
-        }
-    }
-    assert_eq!(kept, LEFT, "no more kept than there were places");
-    let begun = BEGUN.load(Ordering::SeqCst);
-    let (status, _, body) = asked(&mut running, at, post("/console/signIn", None, "")).await;
-    assert!(status.starts_with("HTTP/1.1 429"), "{status} {body}");
-    assert_eq!(body["failure"], "exhausted", "{body}");
-    assert_eq!(
-        body["reason"], "too many sign-ins or pairings are waiting; ask again later",
-        "{body}"
-    );
-    assert_eq!(
-        BEGUN.load(Ordering::SeqCst),
-        begun,
-        "control is not asked past the bound"
-    );
-
-    assert!(running.stop().await.success());
+    assert!(one.stop().await.success());
+    assert!(other.stop().await.success());
     std::fs::remove_file(&config).expect("the configuration is removed");
 }

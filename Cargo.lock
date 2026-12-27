@@ -5630,6 +5630,7 @@ dependencies = [
  "mime_guess",
  "prost",
  "prost-reflect",
+ "prost-types",
  "serde",
  "serde_json",
  "tempfile",
