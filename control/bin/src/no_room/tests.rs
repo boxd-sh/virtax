@@ -154,7 +154,7 @@ fn each_worker_says_what_it_is_short_of() {
     assert_eq!(
         both.as_deref(),
         Some(
-            "every worker lacks memory or processors: w1 has 2 processors and the machine needs 4; \
+            "every worker lacks free memory or processors: w1 has 2 processors and the machine needs 4; \
              w2 has 2.0 GiB free of 8.0 GiB and the machine needs 4.0 GiB"
         )
     );
@@ -164,7 +164,7 @@ fn each_worker_says_what_it_is_short_of() {
     };
     assert_eq!(
         why(&said_of_named(&state, full(), named)).as_deref(),
-        Some("w2 lacks memory: w2 has 2.0 GiB free of 8.0 GiB and the machine needs 4.0 GiB")
+        Some("w2 lacks free memory: w2 has 2.0 GiB free of 8.0 GiB and the machine needs 4.0 GiB")
     );
 }
 

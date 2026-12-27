@@ -841,3 +841,101 @@ fn what_a_worker_is_short_of_is_what_keeps_placement_off_it() {
     }
     assert_eq!(kinds.len(), 3, "each kind of short is met: {kinds:?}");
 }
+
+/// Each ask of a grid on `worker`: `short_of` is none exactly where
+/// `place::check` takes the machine. The kinds of short met.
+fn short_agrees_with_check(
+    state: &State,
+    worker: &str,
+    cpus: &[u32],
+    more: &[u64],
+) -> std::collections::BTreeSet<&'static str> {
+    let member = state
+        .table::<Members>()
+        .get(&String::from(worker))
+        .cloned()
+        .expect("the worker is a member");
+    let mut kinds = std::collections::BTreeSet::new();
+    for &cpus in cpus {
+        for &more in more {
+            let need = place::Need {
+                cpus,
+                memory: more,
+                reach: place::Reach::default(),
+                needs: None,
+            };
+            let takes = place::check(state, worker, need).is_ok();
+            let short = place::short_of(state, worker, &member, cpus, more);
+            assert_eq!(
+                short.is_none(),
+                takes,
+                "{worker}: {cpus} processors, {more} bytes: {short:?}"
+            );
+            if let Some(short) = short {
+                kinds.insert(match short {
+                    place::Short::Processors { .. } => "processors",
+                    place::Short::Memory { .. } => "memory",
+                    place::Short::MayGive { .. } => "may give",
+                });
+            }
+        }
+    }
+    kinds
+}
+
+/// The two edges of `takes` the first test does not reach: a worker that has
+/// said no memory total is short of processors alone, whatever the memory;
+/// and one whose overcommit is disabled is never short of what it may give,
+/// only of what is free.
+#[test]
+fn what_a_worker_is_short_of_holds_at_takes_edges() {
+    const GIB: u64 = 1 << 30;
+    let mut state = cluster();
+    worker(&mut state, "w2", 4, 8 * GIB);
+    let mut no_total = state
+        .table::<Members>()
+        .get(&String::from("w2"))
+        .cloned()
+        .expect("w2 is a member");
+    no_total.memory_total = None;
+    no_total.memory_in_use = None;
+    let Ok(_) = state.put::<Members>(no_total);
+    let kinds = short_agrees_with_check(&state, "w2", &[2, 4, 6], &[GIB, 64 * GIB, 1 << 50]);
+    assert_eq!(kinds.into_iter().collect::<Vec<_>>(), ["processors"]);
+
+    let mut state = cluster();
+    worker(&mut state, "w3", 4, 8 * GIB);
+    done::<proto::Member>(apply(
+        &mut state,
+        change(Change::Capacity(proto::Capacity {
+            node: String::from("w3"),
+            cpus: 4,
+            memory_total: 8 * GIB,
+            memory_in_use: Some(GIB),
+            ..Default::default()
+        })),
+    ));
+    overcommit(&mut state, "w3", proto::overcommit::Most::Disabled(true));
+    for n in 0..12 {
+        disk(&mut state, &format!("d{n}"));
+        done::<proto::Placed>(apply(
+            &mut state,
+            bare_machine(&format!("m{n}"), &format!("d{n}"), "w3"),
+        ));
+    }
+    assert_eq!(
+        place::given_to(&state, "w3"),
+        12 * GIB,
+        "more given than its memory"
+    );
+    let kinds = short_agrees_with_check(
+        &state,
+        "w3",
+        &[2, 4, 6],
+        &[1, 4, 5, 6, 7, 8].map(|gib| gib * GIB),
+    );
+    assert_eq!(
+        kinds.into_iter().collect::<Vec<_>>(),
+        ["memory", "processors"]
+    );
+}

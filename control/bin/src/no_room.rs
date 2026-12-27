@@ -163,7 +163,7 @@ fn room_why(state: &State, asked: Asked<'_>) -> Option<String> {
     }
     let kind = |short: &Short| match short {
         Short::Processors { .. } => "processors",
-        Short::Memory { .. } => "memory",
+        Short::Memory { .. } => "free memory",
         Short::MayGive { .. } => "memory it may still give",
     };
     let mut kinds: Vec<&str> = shorts.iter().map(|(_, short)| kind(short)).collect();
