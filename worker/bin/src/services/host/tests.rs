@@ -682,9 +682,25 @@ fn a_host_service_s_files_are_kept_only_once_made_safe() {
         fs::create_dir_all(&place.directory).unwrap();
         let steps = PowerLoss::default();
         steps.written_by_others(&place.directory);
-        keep_files(&place, &service, &trial.fake, &steps, None).unwrap();
+        keep_files(
+            &place,
+            &service,
+            &trial.fake,
+            &steps,
+            None,
+            Fresh::IfChanged,
+        )
+        .unwrap();
         steps.lose(lost);
-        let (digest, says, how) = keep_files(&place, &service, &trial.fake, &steps, None).unwrap();
+        let (digest, says, how) = keep_files(
+            &place,
+            &service,
+            &trial.fake,
+            &steps,
+            None,
+            Fresh::IfChanged,
+        )
+        .unwrap();
         assert_eq!(how, FilesKept::Safe, "{lost:?}");
         assert_eq!(digest, "sha256:abc1", "{lost:?}");
         assert_eq!(says.command, ["/bin/serve"], "{lost:?}");
@@ -724,6 +740,7 @@ fn a_host_service_s_files_are_kept_only_once_made_safe() {
         &trial.fake,
         &crate::work::durable::Disk,
         None,
+        Fresh::IfChanged,
     )
     .unwrap();
     assert_eq!((digest.as_str(), how), ("sha256:abc1", FilesKept::Before));
@@ -750,6 +767,7 @@ fn a_host_service_s_files_are_kept_only_once_made_safe() {
         &trial.fake,
         &crate::work::durable::Disk,
         None,
+        Fresh::IfChanged,
     )
     .unwrap();
     assert_eq!(how, FilesKept::Safe);
@@ -1325,6 +1343,12 @@ async fn as_root_files_given_again_give_nothing_a_name_is_swapped_for() {
             }
         })
     };
+    // Files that are not the user's are unpacked anew when the image can be
+    // had; given as they are only while it cannot, which this test takes.
+    trial
+        .fake
+        .down
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     let victim_inode = std::os::unix::fs::MetadataExt::ino(&fs::metadata(&victim).unwrap());
     for _ in 0..2000 {
         // As files left the worker's, or another user's, are found again.
@@ -1350,4 +1374,87 @@ async fn as_root_files_given_again_give_nothing_a_name_is_swapped_for() {
         "the file outside is still the worker's"
     );
     outside.untouched();
+}
+
+/// A program of the service's own under more than one name starts without
+/// the low ports, its capability left as it is: setting it would replace
+/// what each of its names is let.
+#[tokio::test]
+#[ignore = "needs root: ./check runs it with sudo"]
+async fn as_root_a_program_with_more_than_one_link_starts_without_the_low_ports() {
+    let trial = as_root_trial();
+    let hosts = trial.hosts_as(Arc::new(Nobody));
+    let first = hosts.prepare(&trial.service("")).unwrap();
+    kill(first.process.pid());
+    let _ = fs::remove_file(trial.place.path().join("pids/echo"));
+    let files = trial.place.path().join("host/echo/files");
+    let _ = fs::remove_file(files.join("bin/serve"));
+    fs::write(files.join("bin/serve"), SERVE).unwrap();
+    fs::set_permissions(files.join("bin/serve"), fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::chown(files.join("bin/serve"), Some(NOBODY), Some(NOBODY)).unwrap();
+    fs::hard_link(files.join("bin/serve"), files.join("bin/applet")).unwrap();
+    let started = hosts.prepare(&trial.service("")).expect("it starts");
+    kill(started.process.pid());
+    assert!(
+        capability(&files.join("bin/serve")).is_empty(),
+        "no capability set on a file of two names"
+    );
+}
+
+/// Files that are not the service's user's, as after its user was made
+/// again with another uid, are unpacked anew: nothing of the other user's
+/// is left in them, a file of many links included.
+#[tokio::test]
+#[ignore = "needs root: ./check runs it with sudo"]
+async fn as_root_files_of_another_user_are_unpacked_anew() {
+    let trial = as_root_trial();
+    let first = trial
+        .hosts_as(Arc::new(Other))
+        .prepare(&trial.service(""))
+        .unwrap();
+    kill(first.process.pid());
+    let _ = fs::remove_file(trial.place.path().join("pids/echo"));
+    let files = trial.place.path().join("host/echo/files");
+    fs::write(files.join("bin/kept"), "the other user's").unwrap();
+    fs::hard_link(files.join("bin/kept"), files.join("bin/kept-too")).unwrap();
+    std::os::unix::fs::chown(files.join("bin/kept"), Some(OTHER), Some(OTHER)).unwrap();
+    let pulls = trial.fake.pulls.load(std::sync::atomic::Ordering::SeqCst);
+    let started = trial
+        .hosts_as(Arc::new(Nobody))
+        .prepare(&trial.service(""))
+        .unwrap();
+    kill(started.process.pid());
+    assert_eq!(
+        trial.fake.pulls.load(std::sync::atomic::Ordering::SeqCst),
+        pulls + 1,
+        "unpacked anew"
+    );
+    let mut pending = vec![files.clone()];
+    while let Some(path) = pending.pop() {
+        let found = fs::symlink_metadata(&path).unwrap();
+        assert_eq!(
+            std::os::unix::fs::MetadataExt::uid(&found),
+            NOBODY,
+            "{}",
+            path.display()
+        );
+        if found.is_dir() {
+            pending.extend(
+                fs::read_dir(&path)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path()),
+            );
+        }
+    }
+    assert!(!files.join("bin/kept").exists());
+}
+
+const OTHER: u32 = 65533;
+
+struct Other;
+
+impl Users for Other {
+    fn user(&self, _: &str) -> anyhow::Result<Option<(u32, u32)>> {
+        Ok(Some((OTHER, OTHER)))
+    }
 }

@@ -671,7 +671,12 @@ impl Hosts {
             }
         }
         on_this_worker(service)?;
-        let (image, says, how) = keep_files(&place, service, &*self.fetch, &durable::Disk, user)?;
+        let fresh = match (user, directory.found_at(FILES.as_ref())?) {
+            (Some((uid, _)), Some(found)) if found.uid != uid => Fresh::Always,
+            _ => Fresh::IfChanged,
+        };
+        let (image, says, how) =
+            keep_files(&place, service, &*self.fetch, &durable::Disk, user, fresh)?;
         let (variables, kept) = variables(service, &*self.secret, &self.key()?)?;
         let text = config_text(service);
         // The service reads its config, of its group; only the worker writes
@@ -699,8 +704,13 @@ impl Hosts {
             .split_first()
             .context("neither the configuration nor the image says what to run")?;
         let path = inside(&place.files(), program);
-        if let Some((uid, _)) = user {
-            may_listen_on_low_ports(&files, program, uid)?;
+        let low_ports = match user {
+            Some((uid, _)) => may_listen_on_low_ports(&files, program, uid)?,
+            None => LowPorts::AsTheWorker,
+        };
+        match &low_ports {
+            LowPorts::Not(why) => said::host_service_without(name, "low ports", why),
+            LowPorts::Given | LowPorts::AsTheWorker => said::host_service_has(name, "low ports"),
         }
         let files = place.files();
         let mut command = Command::new(&path);
@@ -755,7 +765,7 @@ impl Hosts {
         let started = started_at(pid).context("the host service ended at once")?;
         write_private(&place.record, &serde_json::to_vec(&started_with)?)?;
         write_private(&place.pid, format!("{pid} {started}").as_bytes())?;
-        tracing::info!(service = name, pid, at = %service.at, "a host service runs");
+        tracing::info!(service = name, pid, at = %service.at, low_ports = %low_ports, "a host service runs");
         Ok(Running {
             process: Process::Child(child),
             // Run on files from before, it is held against its registry again
@@ -792,7 +802,7 @@ fn low_ports() -> Vec<u8> {
 /// what was opened, never by its name: only on a file the service's user
 /// owns, so never on a file of the host's that a link inside the files
 /// names.
-fn may_listen_on_low_ports(files: &Held, program: &str, uid: u32) -> anyhow::Result<()> {
+fn may_listen_on_low_ports(files: &Held, program: &str, uid: u32) -> anyhow::Result<LowPorts> {
     let relative = inside(Path::new(""), program);
     let opened = files
         .open_beneath(&relative)
@@ -810,16 +820,34 @@ fn may_listen_on_low_ports(files: &Held, program: &str, uid: u32) -> anyhow::Res
     // link (an image's applets are often one file under many names) keeps
     // what it has, and the service starts without the low ports.
     if found.links != 1 {
-        tracing::warn!(
-            program,
-            links = found.links,
-            "the program has more than one link: it is not let listen on a low port"
-        );
-        return Ok(());
+        return Ok(LowPorts::Not(format!(
+            "its program {program} has {} links: it is not let listen on a port below 1024, as setting that would replace what each of them is let",
+            found.links
+        )));
     }
     opened
         .set_attribute(c"security.capability", &low_ports())
-        .with_context(|| format!("{program} cannot be let listen on a low port"))
+        .with_context(|| format!("{program} cannot be let listen on a low port"))?;
+    Ok(LowPorts::Given)
+}
+
+/// Whether a service's program may listen on a port below 1024.
+#[derive(Debug)]
+enum LowPorts {
+    Given,
+    /// It runs as the worker's own user, whose rights it has.
+    AsTheWorker,
+    Not(String),
+}
+
+impl std::fmt::Display for LowPorts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Given => f.write_str("given"),
+            Self::AsTheWorker => f.write_str("as the worker's user"),
+            Self::Not(why) => write!(f, "not given: {why}"),
+        }
+    }
 }
 
 /// Whether the service's address is one of this worker's, so that it can
@@ -905,6 +933,17 @@ fn kept_digest(place: &Place) -> Option<(String, FilesKept)> {
     }
 }
 
+/// Whether a service's kept files are used again when its image has not
+/// changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fresh {
+    IfChanged,
+    /// Files that are not the service's user's are unpacked anew, so that
+    /// nothing of another user's is left in them; kept and given only while
+    /// the image cannot be had.
+    Always,
+}
+
 /// What is said while a service runs on files a build before kept.
 const FROM_BEFORE: &str = "its files were kept by a build before and not made safe: they are used as they are, and fetched again as soon as its registry answers";
 
@@ -919,6 +958,7 @@ fn keep_files(
     fetch: &dyn Fetch,
     steps: &dyn durable::Steps,
     user: Option<(u32, u32)>,
+    fresh: Fresh,
 ) -> anyhow::Result<(String, Says, FilesKept)> {
     let digest = fetch
         .resolve(service.image.as_str())
@@ -929,7 +969,9 @@ fn keep_files(
     let kept = kept_digest(place);
     let kept_says = || -> anyhow::Result<Says> { Ok(serde_json::from_slice(&fs::read(&said)?)?) };
     let digest = match (digest, &kept) {
-        (Ok(digest), Some((was, FilesKept::Safe))) if *was == digest => {
+        (Ok(digest), Some((was, FilesKept::Safe)))
+            if *was == digest && fresh == Fresh::IfChanged =>
+        {
             return Ok((digest, kept_says()?, FilesKept::Safe));
         }
         (Ok(digest), _) => digest,
@@ -962,6 +1004,10 @@ fn keep_files(
             Some((was, FilesKept::Before)) => {
                 tracing::warn!(service = %service.name, "{error:#}; {FROM_BEFORE}");
                 return Ok((was.clone(), kept_says()?, FilesKept::Before));
+            }
+            Some((was, FilesKept::Safe)) if fresh == Fresh::Always => {
+                tracing::warn!(service = %service.name, "{error:#}; the files kept before are used, and given to the service's user");
+                return Ok((was.clone(), kept_says()?, FilesKept::Safe));
             }
             _ => return Err(error),
         },
