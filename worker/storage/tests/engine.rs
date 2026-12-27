@@ -5177,6 +5177,9 @@ mod reused;
 #[path = "engine/set_aside.rs"]
 mod set_aside;
 
+#[path = "engine/seen_bench.rs"]
+mod seen_bench;
+
 #[path = "engine/pool_reads.rs"]
 mod pool_reads;
 

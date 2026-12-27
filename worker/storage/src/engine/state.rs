@@ -63,7 +63,7 @@ impl Engine {
                 ))),
             };
         }
-        let assets = seen.map(packed).transpose()?;
+        let assets = seen.map(|seen| self.seen_packed.packed(seen)).transpose()?;
         let state_bytes = len.next_multiple_of(BLOCK_U64);
         let assets_bytes = assets.as_ref().map_or(0, |(_, bytes)| bytes.len() as u64);
         let layout = self.state_layout();
@@ -460,6 +460,128 @@ fn extents(file: &std::fs::File, len: u64) -> Vec<(u64, u64)> {
     found
 }
 
+/// The most bytes of packed assets kept for reuse, and how long one is kept
+/// unused: the assets a worker's machines run on are few, and many points
+/// and hibernations are taken on each.
+const PACKED_MOST: u64 = 512 << 20;
+const PACKED_IDLE: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// What [`packed`] made of the seen files lately, each reused while the file
+/// is the very one it was made of: the same assets name, the same file (its
+/// device and inode), and the same size and times. At most [`PACKED_MOST`]
+/// bytes, the least lately used let go first, and none kept [`PACKED_IDLE`]
+/// past its last use.
+pub(super) struct SeenPacked {
+    held: std::sync::Mutex<Vec<Packed>>,
+    /// The most bytes kept: [`PACKED_MOST`].
+    most: u64,
+    /// How many times a seen file was packed: for a test.
+    packs: std::sync::atomic::AtomicU64,
+}
+
+struct Packed {
+    of: SeenKey,
+    part: AssetsPart,
+    bytes: std::sync::Arc<[u8]>,
+    used: std::time::Instant,
+}
+
+/// What a seen file is, as far as its packing goes.
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct SeenKey {
+    assets: String,
+    file: PathBuf,
+    dev: u64,
+    ino: u64,
+    len: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl SeenKey {
+    fn of(seen: &SeenFile) -> Result<Self, EngineError> {
+        use std::os::unix::fs::MetadataExt;
+        let found = std::fs::metadata(&seen.file).map_err(io_error(format!(
+            "reading the assets {}",
+            seen.file.display()
+        )))?;
+        Ok(Self {
+            assets: seen.assets.clone(),
+            file: seen.file.clone(),
+            dev: found.dev(),
+            ino: found.ino(),
+            len: found.len(),
+            modified: (found.mtime(), found.mtime_nsec()),
+            changed: (found.ctime(), found.ctime_nsec()),
+        })
+    }
+}
+
+impl Default for SeenPacked {
+    fn default() -> Self {
+        Self {
+            held: std::sync::Mutex::default(),
+            most: PACKED_MOST,
+            packs: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+}
+
+impl SeenPacked {
+    /// `seen` packed as the pool keeps it: made again only when the file is
+    /// not the one last packed. Packed with no lock held, so that one keep
+    /// does not wait for another's packing.
+    pub(super) fn packed(
+        &self,
+        seen: &SeenFile,
+    ) -> Result<(AssetsPart, std::sync::Arc<[u8]>), EngineError> {
+        let of = SeenKey::of(seen)?;
+        let now = std::time::Instant::now();
+        {
+            let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+            held.retain(|kept| now.duration_since(kept.used) < PACKED_IDLE);
+            if let Some(kept) = held.iter_mut().find(|kept| kept.of == of) {
+                kept.used = now;
+                return Ok((kept.part, std::sync::Arc::clone(&kept.bytes)));
+            }
+        }
+        self.packs
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (part, bytes) = packed(seen)?;
+        let bytes: std::sync::Arc<[u8]> = bytes.into();
+        // Kept only if the file did not change while it was read, and fits.
+        if SeenKey::of(seen).ok().as_ref() == Some(&of) && bytes.len() as u64 <= self.most {
+            let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+            // What was packed of this path before is of another file now.
+            held.retain(|kept| kept.of.file != of.file);
+            held.push(Packed {
+                of,
+                part,
+                bytes: std::sync::Arc::clone(&bytes),
+                used: std::time::Instant::now(),
+            });
+            held.sort_by_key(|kept| std::cmp::Reverse(kept.used));
+            let mut total = 0u64;
+            held.retain(|kept| {
+                total += kept.bytes.len() as u64;
+                total <= self.most
+            });
+        }
+        Ok((part, bytes))
+    }
+
+    /// How many times a seen file was packed, and how many bytes are kept:
+    /// for a test.
+    #[cfg(test)]
+    pub(super) fn counts(&self) -> (u64, u64) {
+        let held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        (
+            self.packs.load(std::sync::atomic::Ordering::Relaxed),
+            held.iter().map(|kept| kept.bytes.len() as u64).sum(),
+        )
+    }
+}
+
 /// A file as the pool keeps it: its length, where its data is, then that
 /// data, with its holes and its pages of zeros left out.
 fn packed(seen: &SeenFile) -> Result<(AssetsPart, Vec<u8>), EngineError> {
@@ -589,5 +711,106 @@ fn unpacked(
             let _ = std::fs::remove_file(&making);
             Err(error)
         }
+    }
+}
+
+#[cfg(test)]
+mod seen_packed_tests {
+    use super::*;
+
+    const ASSETS: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn seen_at(dir: &std::path::Path, name: &str, data: &[u8]) -> SeenFile {
+        let file = dir.join(name);
+        std::fs::write(&file, data).expect("the assets");
+        SeenFile {
+            assets: ASSETS.to_owned(),
+            file,
+        }
+    }
+
+    fn data(seed: u8, len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|at| seed.wrapping_add((at / 4096) as u8) | 1)
+            .collect()
+    }
+
+    /// A seen file is packed once and its packing reused by the keeps that
+    /// follow, as the pool would have it packed again.
+    #[test]
+    fn a_seen_file_is_packed_once_for_every_keep_on_it() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let seen = seen_at(dir.path(), "a.assets", &data(3, 1 << 20));
+        let cache = SeenPacked::default();
+        let (part, first) = cache.packed(&seen).expect("packed");
+        let (again, second) = cache.packed(&seen).expect("packed again");
+        assert!(std::sync::Arc::ptr_eq(&first, &second), "the same bytes");
+        assert_eq!(part, again);
+        assert_eq!(cache.counts().0, 1, "packed once");
+        let (fresh_part, fresh) = packed(&seen).expect("packed afresh");
+        assert_eq!(
+            (part, &first[..]),
+            (fresh_part, &fresh[..]),
+            "as packing it again"
+        );
+    }
+
+    /// A file changed at the same path, or a new file put there, is packed
+    /// again and never served from the packing of the one before.
+    #[test]
+    fn a_changed_seen_file_is_packed_again() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let seen = seen_at(dir.path(), "a.assets", &data(3, 1 << 20));
+        let cache = SeenPacked::default();
+        let (_, first) = cache.packed(&seen).expect("packed");
+        // Written again in place, the same length: its times change.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&seen.file, data(9, 1 << 20)).expect("written over");
+        let (part, second) = cache.packed(&seen).expect("packed again");
+        assert_ne!(&first[..], &second[..], "the new bytes");
+        let (fresh_part, fresh) = packed(&seen).expect("packed afresh");
+        assert_eq!((part, &second[..]), (fresh_part, &fresh[..]));
+        // Put there anew (another inode).
+        let aside = dir.path().join("b.assets");
+        std::fs::write(&aside, data(17, 1 << 19)).expect("another file");
+        std::fs::rename(&aside, &seen.file).expect("put in its place");
+        let (_, third) = cache.packed(&seen).expect("packed a third time");
+        assert_eq!(&third[..], &packed(&seen).expect("afresh").1[..]);
+        let (packs, kept) = cache.counts();
+        assert_eq!(packs, 3);
+        assert_eq!(kept, third.len() as u64, "only the file there now is kept");
+    }
+
+    /// No more than the bound is kept, the least lately used let go first;
+    /// a packing larger than the bound is used and not kept.
+    #[test]
+    fn what_is_kept_of_packed_files_stays_within_its_bound() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let cache = SeenPacked {
+            most: 3 << 20,
+            ..SeenPacked::default()
+        };
+        let files: Vec<SeenFile> = (0..4u8)
+            .map(|index| {
+                seen_at(
+                    dir.path(),
+                    &format!("{index}.assets"),
+                    &data(index, 1 << 20),
+                )
+            })
+            .collect();
+        for seen in &files {
+            cache.packed(seen).expect("packed");
+            assert!(cache.counts().1 <= 3 << 20, "within the bound");
+        }
+        // The first, least lately used, was let go; the last three are kept.
+        cache.packed(&files[3]).expect("kept");
+        assert_eq!(cache.counts().0, 4, "the last is reused");
+        cache.packed(&files[0]).expect("packed again");
+        assert_eq!(cache.counts().0, 5, "the first was let go");
+        let large = seen_at(dir.path(), "large.assets", &data(5, 4 << 20));
+        cache.packed(&large).expect("packed");
+        cache.packed(&large).expect("packed again");
+        assert_eq!(cache.counts().0, 7, "larger than the bound: not kept");
     }
 }

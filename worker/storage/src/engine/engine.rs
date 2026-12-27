@@ -182,6 +182,8 @@ pub struct Engine {
     forgot: std::sync::atomic::AtomicU64,
     pub(super) memory_work: Mutex<HashMap<MemoryLayerName, InUse>>,
     pub(super) keeping: Mutex<BTreeSet<PointId>>,
+    /// What the seen files were packed as lately, for the next keep on them.
+    pub(super) seen_packed: super::state::SeenPacked,
     /// The keeps of points' states ordered and not ended yet, each counted:
     /// told kept with those under way, as a keep waiting its turn may still
     /// write the state.
@@ -274,6 +276,7 @@ impl Engine {
             forgot: std::sync::atomic::AtomicU64::new(0),
             memory_work: Mutex::new(HashMap::new()),
             keeping: Mutex::new(BTreeSet::new()),
+            seen_packed: super::state::SeenPacked::default(),
             keeps_ordered: Mutex::default(),
             importing: Mutex::new(BTreeSet::new()),
             saves: Mutex::new(HashMap::new()),
