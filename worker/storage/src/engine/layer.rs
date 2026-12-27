@@ -5405,18 +5405,17 @@ impl Followers {
                 let reader = std::thread::Builder::new()
                     .name(format!("virtax-links-{at}"))
                     .spawn_scoped(scope, move || {
-                        dirs.iter()
-                            .try_for_each(|dir| self.add_dir_or_hold(root, dir))
+                        for dir in dirs {
+                            self.add_dir_or_hold(root, dir);
+                        }
+                        Ok::<(), EngineError>(())
                     });
                 let reader = match reader {
                     Ok(reader) => reader,
                     // No thread for these: they are read here.
                     Err(_) => {
-                        if let Err(error) = dirs
-                            .iter()
-                            .try_for_each(|dir| self.add_dir_or_hold(root, dir))
-                        {
-                            failed.get_or_insert(error);
+                        for dir in dirs {
+                            self.add_dir_or_hold(root, dir);
                         }
                         continue;
                     }
@@ -5441,20 +5440,14 @@ impl Followers {
         Ok(())
     }
 
-    /// Adds the link of the layer whose dir is `dir`, if it has one: a dir
-    /// put back into the layers' root.
-    pub fn add_dir(&self, root: &Path, dir: &Path) -> Result<(), EngineError> {
-        if let Some((frozen, follower)) = link_at(dir).map_err(|source| unread(dir, source))? {
-            self.add_unless_older(root, dir, &frozen, &follower)?;
-        }
-        Ok(())
-    }
-
     /// Adds the link of the dir `dir`, or, if it cannot be read (nor
     /// settled with what was opened live while it could not), holds the dir
     /// as unread: one dir that cannot be read fails nothing but the opens it
-    /// may matter to.
-    fn add_dir_or_hold(&self, root: &Path, dir: &Path) -> Result<(), EngineError> {
+    /// may matter to. A dir that reads has its lines taken out of the record
+    /// of what was opened live while it could not be read (a dir unread in
+    /// an earlier life, read at this start): they are applied, and needed no
+    /// more.
+    pub fn add_dir_or_hold(&self, root: &Path, dir: &Path) {
         let added = match link_at(dir) {
             Ok(Some((frozen, follower))) => self.add_unless_older(root, dir, &frozen, &follower),
             Ok(None) => Ok(()),
@@ -5462,8 +5455,18 @@ impl Followers {
         };
         if let Err(why) = added {
             self.hold_unread(dir, &why);
+            return;
         }
-        Ok(())
+        let settled = {
+            let mut marking = self
+                .marking
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            settled_unread(&mut marking, root, dir)
+        };
+        if let Err(error) = settled {
+            tracing::warn!(dir = %dir.display(), %error, "the record of the layers opened live while a dir could not be read is kept: it is settled again once the dir is read again");
+        }
     }
 
     /// Adds the link of `follower`, in `dir`, to `frozen`, unless `frozen`
@@ -5611,7 +5614,7 @@ impl Followers {
         if opened.len() + new.len() > MOST_OPENED_WHILE_UNREAD {
             let (dir, _) = &new[0];
             return Err(EngineError::Unread(format!(
-                "layer {live} is not opened live here: {MOST_OPENED_WHILE_UNREAD} layers have been opened live while {dir} in the layers' dir on this worker's disk could not be read, and no more are recorded until it reads, is put back or is removed"
+                "layer {live} is not opened live here: {MOST_OPENED_WHILE_UNREAD} layers have been opened live while {dir} in the layers' dir on this worker's disk could not be read, and no more are recorded until it reads or is removed"
             )));
         }
         opened.extend(new);

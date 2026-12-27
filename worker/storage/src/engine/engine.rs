@@ -1318,7 +1318,9 @@ impl Engine {
     }
 
     /// Puts this worker's copy of `name` back where it was, as no layer was
-    /// opened in its place.
+    /// opened in its place. Back in the root, its link is added, or, if it
+    /// cannot be read (nor settled with what was opened live while it could
+    /// not), the dir is held as unread, as any dir's at the start.
     fn put_held_back(&self, name: &LayerName, held: &Path) -> Result<(), EngineError> {
         let dir = self.shared.layers_root.join(escaped(name.as_str()));
         fs::rename(held, &dir).map_err(|source| EngineError::Io {
@@ -1327,7 +1329,25 @@ impl Engine {
         })?;
         self.shared
             .followers
-            .add_dir(&self.shared.layers_root, &dir)
+            .add_dir_or_hold(&self.shared.layers_root, &dir);
+        Ok(())
+    }
+
+    /// Whether a copy of `name` is held aside by an open that did not finish
+    /// (only an open whose last step failed, and whose putting back failed
+    /// too, leaves one while this engine runs): it is put back only as the
+    /// storage server starts, so nothing of the layer is opened or made here
+    /// meanwhile, or the start would put the older copy over it.
+    fn held_aside(&self, name: &LayerName) -> Result<bool, EngineError> {
+        let held = self
+            .shared
+            .layers_root
+            .join(HELD)
+            .join(escaped(name.as_str()));
+        held.try_exists().map_err(|source| EngineError::Io {
+            what: format!("looking for {}", held.display()),
+            source,
+        })
     }
 
     /// Puts back, as this engine starts, every copy an open that a crash cut
@@ -1406,16 +1426,7 @@ impl Engine {
         volume: &VolumeName,
         name: &LayerName,
     ) -> Result<(), EngineError> {
-        let held = self
-            .shared
-            .layers_root
-            .join(HELD)
-            .join(escaped(name.as_str()));
-        let is_held = held.try_exists().map_err(|source| EngineError::Io {
-            what: format!("looking for {}", held.display()),
-            source,
-        })?;
-        if is_held {
+        if self.held_aside(name)? {
             tracing::error!(%volume, layer = %name, "this worker's copy of a live layer is held aside by an open that did not finish; the layer is not opened here until the storage server starts again");
             return Err(EngineError::Invalid(format!(
                 "this worker's copy of live layer {name} of volume {volume} is held aside by an open that did not finish; it is opened here again once the storage server has started again"
@@ -1929,6 +1940,12 @@ impl Engine {
                 self.tell_whole_unless_agreed(&layer, segments);
             }
             return Ok(layer);
+        }
+        if self.held_aside(name)? {
+            tracing::error!(layer = %name, "this worker's copy of a frozen layer is held aside by an open that did not finish; the layer is not opened here until the storage server starts again");
+            return Err(EngineError::Invalid(format!(
+                "this worker's copy of frozen layer {name} is held aside by an open that did not finish; it is opened here again once the storage server has started again"
+            )));
         }
         let any = AnyLayer::Disk(name.clone());
         if read.is_none()

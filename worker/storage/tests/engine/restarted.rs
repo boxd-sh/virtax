@@ -2274,3 +2274,93 @@ fn a_link_read_late_to_a_layer_opened_live_meanwhile_is_never_gone_on_in() {
     drop(disk);
     let _ = last.stop();
 }
+
+/// A frozen layer's copy held aside here by an open that did not finish (a
+/// made-up copy here, one marker in it): a frozen open of that layer, a disk
+/// whose chain holds it, is refused while it is held, and nothing of the
+/// layer is made in the root, or the next start would put the older copy
+/// over it. The start puts it back; the copy does not fit, is set aside,
+/// and the disk is served from the pool as written.
+#[test]
+fn a_frozen_layer_held_aside_is_not_opened_until_the_start_puts_it_back() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place.record.put("v", SIZE, &[], Some("v-0"), None);
+    let first = place.worker("worker-0");
+    let disk = first.warm(&volume).expect("warm");
+    let mut model = Model::new(SIZE);
+    scribble(&mut model, &disk, 71, 50);
+    disk.flush().expect("a flush");
+    first
+        .freeze(&volume, LayerName::from("v-1"))
+        .expect("a freeze");
+    place.record.put("v", SIZE, &["v-0"], Some("v-1"), None);
+    settle(&first);
+    drop(disk);
+    first.drop_volume(&volume).expect("drop");
+    let _ = first.stop();
+    let root = place.dir.path().join("worker-0").join("layers");
+    let again = place.worker("worker-0");
+    // As an open whose last step and whose putting back both failed leaves
+    // it.
+    let _ = std::fs::remove_dir_all(root.join("v-0"));
+    let held = root.join("%held").join("v-0");
+    std::fs::create_dir_all(&held).expect("held aside");
+    std::fs::write(held.join("marker"), b"the older copy").expect("a marker");
+    place.record.put("c", SIZE, &["v-0"], Some("c-0"), None);
+    let refused = again
+        .warm(&VolumeName::from("c"))
+        .err()
+        .expect("a disk over a frozen layer held aside is refused");
+    let said = refused.to_string();
+    assert!(
+        said.contains("v-0") && said.contains("held aside"),
+        "it says why: {said}"
+    );
+    assert!(
+        !root.join("v-0").exists(),
+        "nothing of v-0 is made in the root"
+    );
+    assert!(held.join("marker").exists(), "the held copy is as it was");
+    let _ = again.stop();
+    let last = place.worker("worker-0");
+    let disk = last
+        .warm(&VolumeName::from("c"))
+        .expect("served once the start has put the copy back");
+    model.check(&disk);
+    drop(disk);
+    let _ = last.stop();
+}
+
+/// A dir unread in one life, with a layer opened live meanwhile, that
+/// reads at the next start: what was recorded of it is applied, and its
+/// lines leave the record, so they never count toward its bound.
+#[test]
+fn a_dir_unread_in_a_life_that_reads_at_the_next_start_leaves_the_record() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let place = Place::small();
+    let root = place.dir.path().join("worker-0").join("layers");
+    let _ = place.worker("worker-0").stop();
+    let stray = root.join("x-1");
+    std::fs::create_dir(&stray).expect("a dir");
+    std::fs::write(stray.join("follows"), "z-0\nx-1\n").expect("a link");
+    let link = stray.join("follows");
+    std::fs::set_permissions(&link, std::fs::Permissions::from_mode(0o000)).expect("unreadable");
+    let first = place.worker("worker-0");
+    place.record.put("n", SIZE, &[], Some("n-0"), None);
+    drop(
+        first
+            .warm(&VolumeName::from("n"))
+            .expect("a disk new to the server is served, recorded"),
+    );
+    away(&first, Away::Killed);
+    let record = root.join("%opened-while-unread");
+    assert!(record.exists(), "the live open is recorded");
+    std::fs::set_permissions(&link, std::fs::Permissions::from_mode(0o644)).expect("readable");
+    let again = place.worker("worker-0");
+    assert!(
+        !record.exists(),
+        "the dir read at the start leaves the record"
+    );
+    let _ = again.stop();
+}
