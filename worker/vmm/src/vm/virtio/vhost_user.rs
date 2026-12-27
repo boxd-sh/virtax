@@ -233,15 +233,57 @@ struct Link {
     /// Whether the storage server keeps what it has in flight in a region
     /// the vmm holds for it (vhost-user's INFLIGHT_SHMFD).
     inflight: bool,
+    /// Whether the storage server took the block's region on this session:
+    /// then it, not the machine, says where each ring's answers stand.
+    tracking: bool,
 }
 
 /// The region a storage server keeps a block's requests in flight in,
-/// given by the server and held by the vmm, never read or written by it,
-/// so that it outlives the server: each later session of the device is
-/// given it again, and does again exactly what it marks.
+/// given by the server and held by the vmm, never written by it, so that it
+/// outlives the server: each later session of the device is given it again,
+/// and does again exactly what it marks. A stop reads in it where each ring's
+/// answers stand ([`Kept`]).
 struct Region {
     description: VhostUserInflight,
     file: std::fs::File,
+}
+
+/// A block's region of requests in flight as a stop reads it: each ring's
+/// used index as the storage server writes it once an answer is in the used
+/// ring, which the machine cannot write, laid out as vhost-user's split
+/// rings lay it (each ring's part 64-byte aligned: a header of 16 bytes,
+/// the used index its last two, and 16 bytes for each descriptor).
+struct Kept {
+    file: std::fs::File,
+    offset: u64,
+    size: u16,
+}
+
+impl Kept {
+    fn of(region: &Region) -> std::io::Result<Self> {
+        Ok(Self {
+            file: region.file.try_clone()?,
+            offset: region.description.mmap_offset,
+            size: region.description.queue_size,
+        })
+    }
+
+    /// Ring `ring`'s used index as the storage server keeps it: none where
+    /// the region does not keep a ring of `size` descriptors.
+    fn used(&self, ring: usize, size: u16) -> Option<std::io::Result<u16>> {
+        use std::os::unix::fs::FileExt;
+        if size != self.size {
+            return None;
+        }
+        let part = (16 + 16 * u64::from(self.size)).next_multiple_of(64);
+        let at = self.offset + part * u64::try_from(ring).ok()? + 14;
+        let mut used = [0u8; 2];
+        Some(
+            self.file
+                .read_exact_at(&mut used, at)
+                .map(|()| u16::from_le_bytes(used)),
+        )
+    }
 }
 
 impl Link {
@@ -298,6 +340,7 @@ impl Link {
             watched,
             watching: false,
             inflight,
+            tracking: false,
         })
     }
 
@@ -473,6 +516,8 @@ fn gone(stream: &UnixStream) -> bool {
 /// index the storage server answers a stop with can be held to it.
 struct Started {
     index: usize,
+    /// How many descriptors its ring has.
+    size: u16,
     used: GuestAddress,
     memory: GuestMemoryMmap,
 }
@@ -610,12 +655,16 @@ impl VhostUserBlock {
                     }
                 }
             }
-            if let Some(region) = &self.region
-                && let Err(error) = link
+            if let Some(region) = &self.region {
+                match link
                     .frontend
                     .set_inflight_fd(&region.description, region.file.as_raw_fd())
-            {
-                tracing::error!(%volume, %error, "the storage server refuses the block's region of requests in flight; this session goes on without it, and a session that ends without a save takes up its rings from the used index alone");
+                {
+                    Ok(()) => link.tracking = true,
+                    Err(error) => {
+                        tracing::error!(%volume, %error, "the storage server refuses the block's region of requests in flight; this session goes on without it, and a session that ends without a save takes up its rings from the used index alone");
+                    }
+                }
             }
         }
         link.frontend
@@ -636,6 +685,7 @@ impl VhostUserBlock {
             link.frontend.set_vring_enable(index, true)?;
             self.started.push(Started {
                 index,
+                size: queue.size(),
                 used: GuestAddress(queue.used_ring()),
                 memory: memory.clone(),
             });
@@ -682,12 +732,17 @@ impl VhostUserBlock {
         let Some(link) = self.link.as_ref() else {
             return Ok(None);
         };
+        let kept = match (&self.region, link.tracking) {
+            (Some(region), true) => Some(Kept::of(region)?),
+            _ => None,
+        };
         Ok(Some(Asking {
             frontend: link.frontend.clone(),
             volume: self.volume.clone(),
             queues: link.queues,
             watched: link.watched.try_clone()?,
             started: std::mem::take(&mut self.started),
+            kept,
         }))
     }
 
@@ -721,6 +776,7 @@ struct Asking {
     queues: u16,
     watched: UnixStream,
     started: Vec<Started>,
+    kept: Option<Kept>,
 }
 
 impl Asking {
@@ -738,6 +794,7 @@ impl Asking {
             queues: self.queues,
             watched: self.watched,
             stopped,
+            kept: self.kept,
             asked: Instant::now(),
         })
     }
@@ -756,6 +813,9 @@ struct Stopping {
     queues: u16,
     watched: UnixStream,
     stopped: Vec<(Started, u16)>,
+    /// The region the storage server keeps its answers in, where it took it:
+    /// what it says there is waited on, never what the machine's memory says.
+    kept: Option<Kept>,
     asked: Instant,
 }
 
@@ -766,6 +826,7 @@ impl Stopping {
             queues,
             watched,
             stopped,
+            kept,
             asked,
         } = self;
         let mut positions = vec![None; usize::from(queues)];
@@ -773,11 +834,23 @@ impl Stopping {
         for (started, next) in stopped {
             let mut first = true;
             loop {
-                let used: u16 = started
-                    .memory
-                    .read_obj(GuestAddress(started.used.0 + 2))
-                    .context("cannot read a ring's used index")
-                    .map_err(Waited::Failed)?;
+                let used: u16 = match kept
+                    .as_ref()
+                    .and_then(|kept| kept.used(started.index, started.size))
+                {
+                    Some(used) => used
+                        .context(
+                            "cannot read a ring's used index in its region of requests in flight",
+                        )
+                        .map_err(Waited::Failed)?,
+                    // Only a server that keeps no region for the ring leaves
+                    // it to the machine's memory.
+                    None => started
+                        .memory
+                        .read_obj(GuestAddress(started.used.0 + 2))
+                        .context("cannot read a ring's used index")
+                        .map_err(Waited::Failed)?,
+                };
                 if used == next {
                     break;
                 }
@@ -1169,6 +1242,7 @@ mod tests {
         block.link = Some(Link::open(ours, VolumeName::from("stopped"), 1).unwrap());
         block.started = vec![Started {
             index: 0,
+            size: 16,
             used: GuestAddress(USED),
             memory: memory.clone(),
         }];
@@ -1219,6 +1293,68 @@ mod tests {
             "the late answer is waited for"
         );
         assert_eq!(positions, vec![Some(Position::settled(5))]);
+        drop(block);
+        serving.join().unwrap();
+    }
+
+    /// A region of requests in flight for one ring of 16 descriptors, its
+    /// used index at `used`, as the storage server keeps it.
+    fn region_at(used: u16) -> Region {
+        use std::os::unix::fs::FileExt;
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(320).unwrap();
+        file.write_all_at(&used.to_le_bytes(), 14).unwrap();
+        Region {
+            description: VhostUserInflight::new(320, 0, 1, 16),
+            file,
+        }
+    }
+
+    fn kept_at(block: &mut VhostUserBlock, used: u16) {
+        block.region = Some(region_at(used));
+        block.link.as_mut().unwrap().tracking = true;
+    }
+
+    /// A stop waits on what the storage server says of its requests, in the
+    /// region it keeps them in, never on what the machine's memory says: a
+    /// used index the machine wrote anything to does not hold the stop.
+    #[test]
+    fn a_stop_waits_on_what_the_storage_server_says_of_its_requests_not_on_the_machine_s_memory() {
+        let memory = memory_answered(3);
+        let (mut block, serving) = stopping(&memory, 5, || {});
+        kept_at(&mut block, 5);
+        let asked = Instant::now();
+        let positions = block.stop().expect("the ring stops");
+        assert_eq!(positions, vec![Some(Position::settled(5))]);
+        assert!(
+            asked.elapsed() < Duration::from_millis(500),
+            "nothing is waited for: {:?}",
+            asked.elapsed()
+        );
+        drop(block);
+        serving.join().unwrap();
+
+        // The machine's memory saying all is answered does not end the wait
+        // for what the server still has.
+        let memory = memory_answered(5);
+        let (mut block, serving) = stopping(&memory, 5, || {});
+        kept_at(&mut block, 4);
+        let file = block.region.as_ref().unwrap().file.try_clone().unwrap();
+        let late = std::thread::spawn(move || {
+            use std::os::unix::fs::FileExt;
+            std::thread::sleep(Duration::from_millis(200));
+            file.write_all_at(&5u16.to_le_bytes(), 14).unwrap();
+        });
+        let asked = Instant::now();
+        let positions = block
+            .stop()
+            .expect("the ring stops once the server says so");
+        assert!(
+            asked.elapsed() >= Duration::from_millis(200),
+            "what the server still has is waited for"
+        );
+        assert_eq!(positions, vec![Some(Position::settled(5))]);
+        late.join().unwrap();
         drop(block);
         serving.join().unwrap();
     }
