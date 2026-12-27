@@ -248,6 +248,10 @@ struct State {
     masked: bool,
     entries: Vec<Entry>,
     pending: Vec<bool>,
+    /// Whether each vector's irqfd is registered: only while the vector is
+    /// deliverable. Otherwise what vhost or the storage server raises on its
+    /// eventfd stays counted there, for the vector to take up as pending.
+    wired: Vec<bool>,
 }
 
 pub struct Msix {
@@ -291,7 +295,7 @@ impl Msix {
             }
         }
         let count = usize::from(count);
-        Ok(Self {
+        let msix = Self {
             routes,
             device: AtomicU32::new(device),
             vectors,
@@ -306,8 +310,18 @@ impl Msix {
                     count
                 ],
                 pending: vec![false; count],
+                wired: vec![true; count],
             }),
-        })
+        };
+        // Registered once above, so that a refused irqfd refuses the device;
+        // every vector starts masked, so none stays registered yet.
+        {
+            let mut state = lock(&msix.state);
+            for index in 0..count {
+                msix.unwire(&mut state, index);
+            }
+        }
+        Ok(msix)
     }
 
     pub fn count(&self) -> u16 {
@@ -412,7 +426,8 @@ impl Msix {
     }
 
     pub fn read_pending(&self, offset: u64, data: &mut [u8]) {
-        let state = lock(&self.state);
+        let mut state = lock(&self.state);
+        self.take_up_raised(&mut state);
         let mut bits = 0u64;
         for (bit, pending) in state
             .pending
@@ -428,18 +443,44 @@ impl Msix {
         write_le(data, bits);
     }
 
+    /// Routes each vector as it now is. A vector that cannot be delivered
+    /// has its irqfd taken away before its route, so that what is raised on
+    /// its eventfd meanwhile stays there, as the MSI-X rules hold it pending;
+    /// one that can be delivered again gets its route back, then takes up
+    /// what waits on its eventfd as pending, then its irqfd, and whatever is
+    /// pending is raised once.
     fn sync(&self, state: &mut State) {
         let mut changes = Vec::new();
         for index in 0..state.entries.len() {
             let entry = state.entries[index];
             let route = deliverable(state, &entry)
                 .then(|| entry.message(self.device.load(Ordering::Relaxed)));
+            if route.is_none() && state.wired[index] {
+                self.unwire(state, index);
+            }
             if route != entry.msi {
                 state.entries[index].msi = route;
                 changes.push((self.vectors[index].gsi, route));
             }
         }
+        #[cfg(test)]
+        gsi_tests::between();
         self.routes.update(changes);
+        for index in 0..state.entries.len() {
+            if !deliverable(state, &state.entries[index]) || state.wired[index] {
+                continue;
+            }
+            if raised(&self.vectors[index].event) {
+                state.pending[index] = true;
+            }
+            let vector = &self.vectors[index];
+            match self.routes.vm().register_irqfd(&vector.event, vector.gsi) {
+                Ok(()) => state.wired[index] = true,
+                Err(error) => {
+                    tracing::warn!(%error, vector = index, "cannot listen for a device's interrupts")
+                }
+            }
+        }
         for index in 0..state.entries.len() {
             if state.pending[index] && deliverable(state, &state.entries[index]) {
                 state.pending[index] = false;
@@ -447,11 +488,33 @@ impl Msix {
             }
         }
     }
+
+    fn unwire(&self, state: &mut State, index: usize) {
+        let vector = &self.vectors[index];
+        match self.routes.vm().unregister_irqfd(&vector.event, vector.gsi) {
+            Ok(()) => state.wired[index] = false,
+            Err(error) => {
+                tracing::warn!(%error, vector = index, "cannot stop listening for a device's interrupts")
+            }
+        }
+    }
+
+    /// What was raised on the eventfd of each vector that cannot be
+    /// delivered now, taken up as pending: what the PBA shows, and what a
+    /// saved state keeps.
+    fn take_up_raised(&self, state: &mut State) {
+        for index in 0..state.entries.len() {
+            if !state.wired[index] && raised(&self.vectors[index].event) {
+                state.pending[index] = true;
+            }
+        }
+    }
 }
 
 impl Msix {
     pub fn save(&self) -> saved::Msix {
-        let state = lock(&self.state);
+        let mut state = lock(&self.state);
+        self.take_up_raised(&mut state);
         saved::Msix {
             enabled: state.enabled,
             masked: state.masked,
@@ -501,6 +564,12 @@ impl Msix {
     }
 }
 
+/// Whether something was raised on `event` since it was last read: read, so
+/// that it is counted once.
+fn raised(event: &EventFd) -> bool {
+    matches!(event.read(), Ok(count) if count > 0)
+}
+
 fn deliverable(state: &State, entry: &Entry) -> bool {
     state.enabled
         && !state.masked
@@ -510,7 +579,8 @@ fn deliverable(state: &State, entry: &Entry) -> bool {
 
 impl Drop for Msix {
     fn drop(&mut self) {
-        for vector in &self.vectors {
+        let wired = std::mem::take(&mut lock(&self.state).wired);
+        for (vector, _) in self.vectors.iter().zip(wired).filter(|(_, wired)| *wired) {
             let _ = self.routes.vm().unregister_irqfd(&vector.event, vector.gsi);
         }
         let gsis: Vec<u32> = self.vectors.iter().map(|vector| vector.gsi).collect();
@@ -551,9 +621,24 @@ mod held_tests {
 
 #[cfg(test)]
 mod gsi_tests {
+    use std::cell::RefCell;
     use std::sync::Arc;
 
     use super::{Msi, Msix, PINS, Routes, lock};
+
+    thread_local! {
+        /// What a test does between a vector's irqfd taken away and its
+        /// route taken away, on the thread that syncs.
+        static BETWEEN: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn between() {
+        BETWEEN.with(|between| {
+            if let Some(between) = between.borrow().as_ref() {
+                between();
+            }
+        });
+    }
 
     fn routes() -> Arc<Routes> {
         let vm = crate::vm::arch::machine_for_tests();
@@ -609,6 +694,241 @@ mod gsi_tests {
         msix.write_table(0, &0xfee0_0000u32.to_le_bytes());
         msix.write_table(8, &0x30u32.to_le_bytes());
         msix.write_table(12, &0u32.to_le_bytes());
+    }
+
+    /// A processor of the machine, its APIC enabled, which says whether the
+    /// first vector's interrupt (0x30) has arrived and forgets it.
+    #[cfg(target_arch = "x86_64")]
+    struct Seen(kvm_ioctls::VcpuFd);
+
+    #[cfg(target_arch = "x86_64")]
+    impl Seen {
+        /// The byte of the APIC's interrupt request register that holds
+        /// vectors 0x30 to 0x37.
+        const ASKED: usize = 0x212;
+
+        fn new(routes: &Routes) -> Self {
+            let vcpu = routes.vm().create_vcpu(0).expect("a processor");
+            let mut lapic = vcpu.get_lapic().expect("its APIC");
+            // The spurious vector 0xff, and the APIC enabled.
+            (lapic.regs[0xf0], lapic.regs[0xf1]) = (-1, 1);
+            vcpu.set_lapic(&lapic).expect("its APIC is set");
+            Self(vcpu)
+        }
+
+        fn arrived(&self) -> bool {
+            self.0.get_lapic().expect("its APIC").regs[Self::ASKED] & 1 != 0
+        }
+
+        /// Waits up to a second for the interrupt, and forgets it.
+        fn came(&self) -> bool {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            while !self.arrived() {
+                if std::time::Instant::now() > until {
+                    return false;
+                }
+                std::thread::yield_now();
+            }
+            self.forget();
+            true
+        }
+
+        /// Whether nothing arrives in a while.
+        fn none(&self) -> bool {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            !self.arrived()
+        }
+
+        fn forget(&self) {
+            let mut lapic = self.0.get_lapic().expect("its APIC");
+            lapic.regs[Self::ASKED] = 0;
+            self.0.set_lapic(&lapic).expect("its APIC is set");
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn mask_first(msix: &Msix, masked: bool) {
+        msix.write_table(12, &u32::from(masked).to_le_bytes());
+    }
+
+    /// What vhost or the storage server raises on a vector's eventfd while
+    /// the machine has the vector masked is held pending, shown so, and
+    /// raised once when it is unmasked.
+    #[test]
+    #[ignore = "needs /dev/kvm"]
+    #[cfg(target_arch = "x86_64")]
+    fn an_interrupt_raised_on_its_eventfd_while_masked_comes_once_unmasked() {
+        let routes = routes();
+        let seen = Seen::new(&routes);
+        let msix = Msix::new(routes.clone(), 1, 0).expect("msix");
+        route_first(&msix);
+        mask_first(&msix, true);
+        msix.event(0).expect("a vector").write(1).expect("raised");
+        assert!(seen.none(), "nothing arrives while it is masked");
+        let mut bits = [0u8; 8];
+        msix.read_pending(0, &mut bits);
+        assert_eq!(u64::from_le_bytes(bits), 1, "it is shown pending");
+        mask_first(&msix, false);
+        assert!(seen.came(), "it comes once the vector is unmasked");
+        assert!(seen.none(), "and only once");
+        msix.read_pending(0, &mut bits);
+        assert_eq!(u64::from_le_bytes(bits), 0, "and is no longer pending");
+    }
+
+    /// A vector masked and unmasked, by itself or with its whole function,
+    /// with nothing raised meanwhile, raises nothing; one never masked is
+    /// raised as it always was.
+    #[test]
+    #[ignore = "needs /dev/kvm"]
+    #[cfg(target_arch = "x86_64")]
+    fn a_vector_masked_and_unmasked_with_nothing_raised_raises_nothing() {
+        let routes = routes();
+        let seen = Seen::new(&routes);
+        let msix = Msix::new(routes.clone(), 1, 0).expect("msix");
+        route_first(&msix);
+        msix.event(0).expect("a vector").write(1).expect("raised");
+        assert!(seen.came(), "a vector never masked is raised at once");
+        mask_first(&msix, true);
+        mask_first(&msix, false);
+        assert!(seen.none(), "its own mask gives nothing spurious");
+        msix.set_control(true, true);
+        msix.set_control(true, false);
+        assert!(seen.none(), "nor does its function's");
+        msix.event(0).expect("a vector").write(1).expect("raised");
+        assert!(seen.came(), "and it is raised as before");
+    }
+
+    /// A vector masked and unmasked again and again, as a guest does when
+    /// it moves the vector to another processor, while the host raises it
+    /// from its own thread: every raise arrives, wherever it falls.
+    #[test]
+    #[ignore = "needs /dev/kvm"]
+    #[cfg(target_arch = "x86_64")]
+    fn raises_racing_the_vector_s_masking_are_never_lost() {
+        let routes = routes();
+        let seen = Seen::new(&routes);
+        let msix = Arc::new(Msix::new(routes.clone(), 1, 0).expect("msix"));
+        route_first(&msix);
+        for round in 0..500u32 {
+            let raising = {
+                let msix = msix.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..round % 7 {
+                        std::thread::yield_now();
+                    }
+                    msix.event(0).expect("a vector").write(1).expect("raised");
+                })
+            };
+            mask_first(&msix, true);
+            if round % 2 == 0 {
+                raising.join().expect("raised");
+                mask_first(&msix, false);
+            } else {
+                mask_first(&msix, false);
+                raising.join().expect("raised");
+            }
+            assert!(seen.came(), "the raise of round {round} arrives");
+        }
+    }
+
+    /// A raise held pending on a masked vector's eventfd is in the state
+    /// taken of it, and arrives once the restored vector is unmasked.
+    #[test]
+    #[ignore = "needs /dev/kvm"]
+    #[cfg(target_arch = "x86_64")]
+    fn a_raise_held_while_masked_is_saved_and_comes_after_a_restore() {
+        let routes = routes();
+        let seen = Seen::new(&routes);
+        let msix = Msix::new(routes.clone(), 1, 0).expect("msix");
+        route_first(&msix);
+        mask_first(&msix, true);
+        msix.event(0).expect("a vector").write(1).expect("raised");
+        let saved = msix.save();
+        assert!(saved.vectors[0].pending, "it is saved pending");
+        drop(msix);
+        let restored = Msix::new(routes.clone(), 1, 0).expect("msix");
+        restored.restore(&saved).expect("restored");
+        assert!(seen.none(), "still masked, nothing arrives");
+        mask_first(&restored, false);
+        assert!(seen.came(), "unmasked, it arrives");
+    }
+
+    /// What is raised while the whole function is masked, or while MSI-X is
+    /// off, is held as for a masked vector, and comes once it is deliverable
+    /// again.
+    #[test]
+    #[ignore = "needs /dev/kvm"]
+    #[cfg(target_arch = "x86_64")]
+    fn a_raise_while_the_function_is_masked_or_msix_is_off_comes_after() {
+        let routes = routes();
+        let seen = Seen::new(&routes);
+        let msix = Msix::new(routes.clone(), 1, 0).expect("msix");
+        route_first(&msix);
+        msix.set_control(true, true);
+        msix.event(0).expect("a vector").write(1).expect("raised");
+        assert!(seen.none(), "nothing arrives while the function is masked");
+        msix.set_control(true, false);
+        assert!(seen.came(), "it comes once the function is unmasked");
+        msix.set_control(false, false);
+        msix.event(0).expect("a vector").write(1).expect("raised");
+        assert!(seen.none(), "nothing arrives while MSI-X is off");
+        msix.set_control(true, false);
+        assert!(seen.came(), "it comes once MSI-X is on again");
+        assert!(seen.none(), "and only once");
+    }
+
+    /// A raise that falls between a vector's irqfd taken away and its route
+    /// taken away, as it is masked, is held and comes at the unmask.
+    #[test]
+    #[ignore = "needs /dev/kvm"]
+    #[cfg(target_arch = "x86_64")]
+    fn a_raise_between_the_irqfd_taken_away_and_the_route_is_not_lost() {
+        let routes = routes();
+        let seen = Seen::new(&routes);
+        let msix = Arc::new(Msix::new(routes.clone(), 1, 0).expect("msix"));
+        route_first(&msix);
+        let raising = msix.clone();
+        BETWEEN.with(|between| {
+            *between.borrow_mut() = Some(Box::new(move || {
+                raising
+                    .event(0)
+                    .expect("a vector")
+                    .write(1)
+                    .expect("raised");
+            }));
+        });
+        mask_first(&msix, true);
+        BETWEEN.with(|between| *between.borrow_mut() = None);
+        assert!(seen.none(), "nothing arrives while it is masked");
+        mask_first(&msix, false);
+        assert!(seen.came(), "it comes at the unmask");
+    }
+
+    /// On any architecture: what is raised on a masked vector's eventfd is
+    /// left there by KVM and shown pending, and taken up once it is
+    /// unmasked. (The tests above see it arrive in an x86-64 APIC.)
+    #[test]
+    #[ignore = "needs /dev/kvm"]
+    fn a_raise_while_masked_is_held_pending_and_taken_up_at_the_unmask() {
+        let msix = Msix::new(routes(), 1, 0).expect("msix");
+        route_first(&msix);
+        mask_first_anywhere(&msix, true);
+        msix.event(0).expect("a vector").write(1).expect("raised");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let mut bits = [0u8; 8];
+        msix.read_pending(0, &mut bits);
+        assert_eq!(u64::from_le_bytes(bits), 1, "it is held pending");
+        mask_first_anywhere(&msix, false);
+        msix.read_pending(0, &mut bits);
+        assert_eq!(u64::from_le_bytes(bits), 0, "it is taken up at the unmask");
+        assert!(
+            !lock(&msix.state).pending[0],
+            "and raised, not left pending"
+        );
+    }
+
+    fn mask_first_anywhere(msix: &Msix, masked: bool) {
+        msix.write_table(12, &u32::from(masked).to_le_bytes());
     }
 
     /// A device that goes gives its gsis back and the next one takes them
