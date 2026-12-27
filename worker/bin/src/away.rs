@@ -178,8 +178,10 @@ const FIEMAP_FLAG_SYNC: u32 = 0x1;
 const FIEMAP_EXTENT_LAST: u32 = 0x1;
 const FIEMAP_EXTENT_UNWRITTEN: u32 = 0x800;
 
-/// Whether every extent of the first `size` bytes of `file` is written:
-/// None when the file system does not say (no FIEMAP).
+/// Whether the first `size` bytes of `file` are all written: covered by
+/// extents with no hole before the first or between two, and none of them
+/// only taken (fallocate). None when the file system does not say (no
+/// FIEMAP).
 fn all_written(file: &Path, size: u64) -> Option<bool> {
     let opened = std::fs::File::open(file).ok()?;
     let empty = FiemapExtent {
@@ -222,10 +224,15 @@ fn all_written(file: &Path, size: u64) -> Option<bool> {
         let Some(last) = mapped.last() else {
             return Some(false);
         };
-        if last.flags & FIEMAP_EXTENT_LAST != 0 {
-            return Some(last.logical + last.length >= size);
+        for extent in mapped {
+            if extent.logical > start {
+                return Some(false);
+            }
+            start = start.max(extent.logical.saturating_add(extent.length));
         }
-        start = last.logical + last.length;
+        if last.flags & FIEMAP_EXTENT_LAST != 0 {
+            return Some(start >= size);
+        }
     }
     Some(true)
 }
@@ -695,6 +702,61 @@ mod abi_tests {
             anew.iter().all(|byte| *byte == 0),
             "a file of another size is made anew"
         );
+    }
+
+    /// Punches a hole of `length` bytes at `at` into `file`, its size kept;
+    /// false where its file system punches none.
+    fn punched(file: &Path, at: u64, length: u64) -> bool {
+        let opened = std::fs::OpenOptions::new()
+            .write(true)
+            .open(file)
+            .expect("the file opens");
+        // SAFETY: fallocate takes an open descriptor and a range, and touches nothing else.
+        let done = unsafe {
+            libc::fallocate(
+                opened.as_raw_fd(),
+                libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                i64::try_from(at).expect("an offset"),
+                i64::try_from(length).expect("a length"),
+            )
+        };
+        done == 0
+    }
+
+    #[test]
+    fn a_file_with_a_hole_at_its_start_or_in_its_middle_is_not_written_and_is_made_again() {
+        let directory = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .expect("a directory on the build's disk");
+        let file = directory.path().join("away/memory");
+        let size: u64 = 4 << 20;
+        for (at, place) in [(0, "at its start"), (2 << 20, "in its middle")] {
+            prepared(&file, size).expect("made");
+            if all_written(&file, size).is_none() {
+                println!("the file system says nothing of extents: nothing to judge");
+                return;
+            }
+            assert_eq!(all_written(&file, size), Some(true), "made whole");
+            if !punched(&file, at, 256 << 10) {
+                println!("the file system punches no holes: nothing to judge");
+                return;
+            }
+            assert_eq!(
+                all_written(&file, size),
+                Some(false),
+                "a file with a hole {place} is not written"
+            );
+            assert!(
+                matches!(
+                    prepared(&file, size).expect("prepared"),
+                    Prepared::Made {
+                        why: Remade::Unwritten,
+                        ..
+                    }
+                ),
+                "a file with a hole {place} is made again"
+            );
+            assert_eq!(all_written(&file, size), Some(true), "and is whole again");
+        }
     }
 
     #[test]
