@@ -242,13 +242,15 @@ async fn a_move_called_off_after_its_vmm_was_built_ahead_ends_that_vmm() {
 
 impl Coming {
     /// The switch is agreed: the machine is on this worker as it was where it
-    /// ran, `wanted`, its volume open here, and carried on from no point.
+    /// ran, `wanted`, arriving from worker-0, its volume open here, and
+    /// carried on from no point.
     pub(super) fn switched(&self, wanted: Phase) {
         self.local
             .change(|state| {
                 if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
                     m.on = Some("worker-1".into());
                     m.moving = None;
+                    m.arriving = Some("worker-0".into());
                     m.from = None;
                     m.phase = wanted;
                     m.wanted = wanted;
