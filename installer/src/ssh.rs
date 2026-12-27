@@ -110,17 +110,34 @@ pub(crate) fn ended() {
 pub(crate) fn ended() {}
 
 /// The directory the installer's ssh keeps its sockets in: `virtax-ssh` in
-/// `runtime` (the user's XDG_RUNTIME_DIR) when there is one, made 0700; else
-/// one made for the run under `run_in`, 0700 and of a name no one can know.
-/// Either is checked before any ssh starts ([`private`]): what is not the
-/// user's alone is refused, never used.
+/// `runtime` (the user's XDG_RUNTIME_DIR, as its links lead) when there is
+/// one of the user's own, made 0700; else one made for the run under
+/// `run_in`, 0700 and of a name no one can know. A runtime directory of
+/// another user's is none of the user's (root's under `sudo -E` keeps the
+/// person's own): the run makes its own. Either is checked before any ssh
+/// starts ([`holding`], [`private`]): what is not the user's alone is
+/// refused, never used.
 #[cfg(unix)]
 pub(crate) fn made_sockets(
     runtime: Option<std::path::PathBuf>,
     run_in: &std::path::Path,
 ) -> Result<Sockets> {
     use std::os::unix::fs::DirBuilderExt;
-    let Some(runtime) = runtime.filter(|runtime| runtime.is_absolute()) else {
+    use std::os::unix::fs::MetadataExt;
+    let runtime = match runtime.filter(|runtime| runtime.is_absolute()) {
+        Some(runtime) => Some(std::fs::canonicalize(&runtime).with_context(|| {
+            format!(
+                "XDG_RUNTIME_DIR, {}, cannot be looked at",
+                runtime.display()
+            )
+        })?),
+        None => None,
+    };
+    let own = |runtime: &std::path::PathBuf| {
+        std::fs::symlink_metadata(runtime)
+            .is_ok_and(|found| found.uid() == own_uid() || found.uid() == 0)
+    };
+    let Some(runtime) = runtime.filter(own) else {
         let made = tempfile::Builder::new()
             .prefix("virtax-ssh-")
             .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
@@ -198,26 +215,33 @@ pub(crate) fn private(directory: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-/// Refuses a runtime directory that someone other than the user (or root)
-/// could change: what is made in it could be put aside and replaced.
+/// Refuses a runtime directory (its real path) that someone other than the
+/// user (or root) could change, or that lies in a directory another could
+/// change: what is made in it could be put aside and replaced. A directory
+/// above it that all may write in is let be only when it is sticky, as
+/// /tmp is: no one there can move what is another's.
 #[cfg(unix)]
 fn holding(runtime: &std::path::Path) -> Result<()> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let found = std::fs::symlink_metadata(runtime).with_context(|| {
-        format!(
-            "XDG_RUNTIME_DIR, {}, cannot be looked at",
-            runtime.display()
-        )
-    })?;
-    let owner = found.uid();
-    if !found.is_dir()
-        || (owner != own_uid() && owner != 0)
-        || found.permissions().mode() & 0o022 != 0
-    {
-        bail!(
-            "XDG_RUNTIME_DIR, {}, is not a directory of the user's own that only the user can change, where virtax-install keeps what its ssh connections share: set it to one, or unset it for a directory made for the run",
-            runtime.display()
-        );
+    for (at, directory) in runtime.ancestors().enumerate() {
+        let found = std::fs::symlink_metadata(directory)
+            .with_context(|| format!("{} cannot be looked at", directory.display()))?;
+        let owner = found.uid();
+        let mode = found.permissions().mode();
+        let sticky = at > 0 && mode & 0o1000 != 0;
+        if !found.is_dir() || (owner != own_uid() && owner != 0) || (mode & 0o022 != 0 && !sticky) {
+            if at == 0 {
+                bail!(
+                    "XDG_RUNTIME_DIR, {}, is not a directory of the user's own that only the user can change, where virtax-install keeps what its ssh connections share: set it to one, or unset it for a directory made for the run",
+                    runtime.display()
+                );
+            }
+            bail!(
+                "XDG_RUNTIME_DIR, {}, lies in {}, which another user could change, where virtax-install keeps what its ssh connections share: set it to a directory only the user and root can change all the way down, or unset it for a directory made for the run",
+                runtime.display(),
+                directory.display()
+            );
+        }
     }
     Ok(())
 }
@@ -582,7 +606,12 @@ mod tests {
                 let sockets = made_sockets(Some(runtime.path().to_owned()), Path::new("/nowhere"))
                     .expect("made and checked");
                 assert!(matches!(sockets, Sockets::Kept(_)));
-                assert_eq!(sockets.path(), runtime.path().join("virtax-ssh"));
+                assert_eq!(
+                    sockets.path(),
+                    std::fs::canonicalize(runtime.path())
+                        .unwrap()
+                        .join("virtax-ssh")
+                );
                 assert_eq!(mode(sockets.path()), 0o700);
             }
         }
@@ -631,6 +660,78 @@ mod tests {
                 .expect_err("refused")
                 .to_string();
             assert!(said.contains("XDG_RUNTIME_DIR"), "{said}");
+        }
+
+        /// A runtime directory in a directory others may write in is
+        /// refused in words that name it, unless that one is sticky; a link
+        /// to the runtime directory is followed, and it is its real path
+        /// that is checked and used.
+        #[test]
+        fn a_runtime_directory_below_one_others_may_change_is_refused_unless_that_is_sticky() {
+            let base = runtime();
+            let open = base.path().join("open");
+            let within = open.join("run");
+            std::fs::create_dir_all(&within).unwrap();
+            std::fs::set_permissions(&within, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+            let said = made_sockets(Some(within.clone()), Path::new("/nowhere"))
+                .expect_err("refused")
+                .to_string();
+            let real = std::fs::canonicalize(&open).unwrap();
+            assert!(
+                said.contains(&format!(
+                    "lies in {}, which another user could change",
+                    real.display()
+                )),
+                "{said}"
+            );
+            let linked = base.path().join("linked");
+            std::os::unix::fs::symlink(&within, &linked).unwrap();
+            assert!(
+                made_sockets(Some(linked.clone()), Path::new("/nowhere")).is_err(),
+                "a link is judged by where it leads"
+            );
+
+            std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o1777)).unwrap();
+            let sockets = made_sockets(Some(linked), Path::new("/nowhere")).expect("sticky");
+            assert!(matches!(sockets, Sockets::Kept(_)));
+            assert_eq!(
+                sockets.path(),
+                std::fs::canonicalize(&within).unwrap().join("virtax-ssh")
+            );
+        }
+
+        /// A runtime directory of another user's, as root's XDG_RUNTIME_DIR
+        /// is under `sudo -E`, is none of the user's: the run makes its own
+        /// and removes it at its end. One of the user's own that lies in a
+        /// directory of another's is refused.
+        #[test]
+        #[ignore = "needs root: ./check runs it with sudo"]
+        fn as_root_a_runtime_directory_of_another_user_gives_a_directory_made_for_the_run() {
+            let persons = runtime();
+            std::os::unix::fs::chown(persons.path(), Some(65534), Some(65534)).unwrap();
+            let under = tempfile::tempdir().expect("a place");
+            let sockets = made_sockets(Some(persons.path().to_owned()), under.path())
+                .expect("made for the run");
+            assert!(matches!(sockets, Sockets::Run(_)));
+            assert_eq!(sockets.path().parent(), Some(under.path()));
+            assert!(
+                std::fs::read_dir(persons.path()).unwrap().next().is_none(),
+                "nothing is made in the person's own"
+            );
+            let path = sockets.path().to_owned();
+            drop(sockets);
+            assert!(!path.exists(), "removed at the run's end");
+
+            let theirs = runtime();
+            std::os::unix::fs::chown(theirs.path(), Some(65534), Some(65534)).unwrap();
+            let mine = theirs.path().join("run");
+            std::fs::create_dir(&mine).unwrap();
+            std::fs::set_permissions(&mine, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let said = made_sockets(Some(mine), Path::new("/nowhere"))
+                .expect_err("refused")
+                .to_string();
+            assert!(said.contains("which another user could change"), "{said}");
         }
 
         /// A directory another user owns, or one holding another user's

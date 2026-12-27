@@ -37,15 +37,34 @@ WORKERS = os.environ.get("NIGHTLY_WORKERS", "worker-0 worker-1").split()
 
 def ssh_sockets():
     """Where the night's ssh connections share their sockets: a directory of this user's own that only it can enter,
-    never one another user can write. XDG_RUNTIME_DIR/virtax-nightly-ssh when there is one, else one made for the run.
-    What is not the user's alone and 0700 stops the night, never is used."""
+    never one another user can write. XDG_RUNTIME_DIR/virtax-nightly-ssh (its real path) when it is this user's own or
+    root's, else one made for the run: another user's, as root's is under sudo -E, is none of this user's. The runtime
+    directory and each directory above it must be this user's or root's, none that others may write in but a sticky
+    one above it, as /tmp is. What is not the user's alone and 0700 stops the night, never is used."""
     import stat
     import tempfile
     runtime = os.environ.get("XDG_RUNTIME_DIR", "")
     if os.path.isabs(runtime):
-        found = os.lstat(runtime)
-        if not stat.S_ISDIR(found.st_mode) or found.st_uid not in (os.geteuid(), 0) or found.st_mode & 0o022:
-            sys.exit(f"nightly: XDG_RUNTIME_DIR, {runtime}, is not a directory of the user's own that only it can change")
+        try:
+            runtime = os.path.realpath(runtime, strict=True)
+        except OSError as error:
+            sys.exit(f"nightly: XDG_RUNTIME_DIR, {runtime}, cannot be looked at: {error}")
+        if os.lstat(runtime).st_uid not in (os.geteuid(), 0):
+            runtime = ""
+    if runtime:
+        at, above = runtime, False
+        while True:
+            found = os.lstat(at)
+            sticky = above and found.st_mode & stat.S_ISVTX
+            if not stat.S_ISDIR(found.st_mode) or found.st_uid not in (os.geteuid(), 0) or (
+                found.st_mode & 0o022 and not sticky
+            ):
+                if not above:
+                    sys.exit(f"nightly: XDG_RUNTIME_DIR, {runtime}, is not a directory of the user's own that only it can change")
+                sys.exit(f"nightly: XDG_RUNTIME_DIR, {runtime}, lies in {at}, which another user could change")
+            if at == "/":
+                break
+            at, above = os.path.dirname(at), True
         at = os.path.join(runtime, "virtax-nightly-ssh")
         try:
             os.mkdir(at, 0o700)
@@ -63,7 +82,6 @@ def ssh_sockets():
         if os.lstat(os.path.join(at, name)).st_uid != os.geteuid():
             sys.exit(f"nightly: {at} holds {name}, which is another user's")
     return at
-
 
 SSH = [
     "ssh",
