@@ -58,11 +58,16 @@ pub fn record_fails(_path: &std::path::Path) -> bool {
 #[cfg(not(feature = "testing"))]
 pub fn copy_waits(_path: &std::path::Path) {}
 
+/// A sync of the file at `path` begins: what a sync makes safe is what the
+/// file held then, not what was written while it ran.
+#[cfg(not(feature = "testing"))]
+pub fn sync_begins(_path: &std::path::Path) {}
+
 #[cfg(feature = "testing")]
 pub use model::{
     PowerLoss, copy_syncs, copy_waits, dir_removed, dir_synced, fail_records, fail_syncs,
-    record_fails, removed, slow_copies, slow_starts, slow_syncs, start_waits, sync_fails,
-    sync_waits, synced, watch,
+    record_fails, removed, slow_copies, slow_starts, slow_syncs, start_waits, sync_begins,
+    sync_fails, sync_waits, synced, watch,
 };
 
 #[cfg(feature = "testing")]
@@ -95,6 +100,9 @@ mod model {
         unlinked: HashMap<PathBuf, (Vec<u8>, PathBuf)>,
         /// Where the writes of layers' records fail, for now.
         failing_records: Vec<PathBuf>,
+        /// What each file held when the sync of it now under way began:
+        /// what that sync makes safe, whatever is written while it runs.
+        begun: HashMap<PathBuf, Vec<u8>>,
     }
 
     static WATCHED: Mutex<Option<Watched>> = Mutex::new(None);
@@ -310,8 +318,28 @@ mod model {
         {
             return;
         }
-        if let Ok(bytes) = std::fs::read(path) {
+        let bytes = match watched.begun.remove(path) {
+            Some(bytes) => Some(bytes),
+            None => std::fs::read(path).ok(),
+        };
+        if let Some(bytes) = bytes {
             watched.safe.insert(path.to_path_buf(), bytes);
+        }
+    }
+
+    /// A sync of `path` begins: what it makes safe once it answers is what
+    /// the file holds now, as a disk's flush covers only what was written
+    /// before it.
+    pub fn sync_begins(path: &Path) {
+        let mut watched = watched();
+        let Some(watched) = watched.as_mut() else {
+            return;
+        };
+        if !watched.roots.iter().any(|root| path.starts_with(root)) {
+            return;
+        }
+        if let Ok(bytes) = std::fs::read(path) {
+            watched.begun.insert(path.to_path_buf(), bytes);
         }
     }
 

@@ -1049,7 +1049,7 @@ impl Engine {
                 seq: replay.seq,
                 phase: Phase::Live,
                 ends,
-                dirty: BTreeSet::new(),
+                dirty: BTreeMap::new(),
                 pushed: end + BLOCK_U64,
                 failure: None,
                 dropped: false,

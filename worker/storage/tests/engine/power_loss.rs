@@ -1648,3 +1648,70 @@ fn a_layer_written_a_sector_at_a_time_is_cleaned_from_a_pool_of_larger_blocks() 
     drop(disk);
     let _ = again.stop();
 }
+
+/// A write laid while a freeze's sync of its segment still runs (a disk
+/// slower than the freeze's bounds: the freeze is refused and the layer
+/// writes on), then a freeze whose end is recorded on this worker's disk,
+/// and the power lost with nothing pushed: the later freeze made the
+/// write's segment safe before it recorded the end, so the copy reads back
+/// every flushed write and the layer is told whole once the pool can have
+/// it.
+#[test]
+fn a_write_laid_while_its_segment_is_synced_is_safe_before_a_later_freeze_records_its_end() {
+    let place = Place::small();
+    let root = watched(&place, "worker-0");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let volume = VolumeName::from("v");
+    let gated = Arc::new(WritesHeld::new(place.base()));
+    let engine = place.worker_on("worker-0", Arc::clone(&gated) as Arc<dyn PoolIo>);
+    let disk = engine.warm(&volume).expect("warm");
+    let mut model = Model::new(SIZE);
+    scribble(&mut model, &disk, 101, 12);
+    disk.flush().expect("a flush");
+    slow_copies(&root, Duration::from_secs(14));
+    let started = Instant::now();
+    let refused = engine.freeze(&volume, LayerName::from("v-1"));
+    assert!(refused.is_err(), "the freeze is refused: {refused:?}");
+    slow_copies(&root, Duration::ZERO);
+    assert!(
+        started.elapsed() < Duration::from_secs(14),
+        "the refused freeze's sync still runs"
+    );
+    model.write(&disk, 0, &pattern(102, 4096));
+    disk.flush().expect("a flush");
+    while started.elapsed() < Duration::from_secs(15) {
+        thread::sleep(Duration::from_millis(50));
+    }
+    drop(disk);
+    engine
+        .freeze(&volume, LayerName::from("v-2"))
+        .expect("a freeze whose end is recorded on this worker's disk");
+    // The cluster agrees the freeze it was told.
+    place
+        .record
+        .put("v", SIZE, &["v-0"], Some("v-2"), Some("worker-0"));
+    let loss = PowerLoss::cut(&root);
+    gated.fail();
+    let _ = engine.stop();
+    drop(engine);
+    comes_back(loss);
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&volume).expect("warm again");
+    assert_eq!(
+        differing(&model, &disk),
+        0,
+        "every flushed write reads back"
+    );
+    drop(disk);
+    let since = Instant::now();
+    while !place.record.whole(&AnyLayer::Disk(LayerName::from("v-0"))) {
+        assert!(
+            since.elapsed() < Duration::from_secs(30),
+            "the frozen layer is told whole"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    let _ = engine.stop();
+}

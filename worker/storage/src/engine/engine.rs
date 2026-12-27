@@ -2458,7 +2458,7 @@ impl Engine {
             seq: header.next_seq,
             phase: Phase::Whole,
             ends: BTreeMap::new(),
-            dirty: BTreeSet::new(),
+            dirty: BTreeMap::new(),
             pushed: header.log_end,
             failure: None,
             dropped: false,
@@ -2586,9 +2586,10 @@ impl Engine {
         // kernel's cache after a crash of the program alone): it is synced
         // with the rest before the layer is told whole or frozen.
         let dirty = match store.local_from() {
-            u64::MAX => BTreeSet::new(),
+            u64::MAX => BTreeMap::new(),
             from => (store.ordinal(from)..=store.ordinal(end.saturating_sub(1)))
                 .filter(|ordinal| store.has_ordinal(*ordinal).unwrap_or(true))
+                .map(|ordinal| (ordinal, replayed.seq))
                 .collect(),
         };
         let log = Log {
@@ -2665,7 +2666,7 @@ impl Engine {
             seq: replayed.seq,
             phase,
             ends,
-            dirty: BTreeSet::new(),
+            dirty: BTreeMap::new(),
             pushed,
             failure: None,
             dropped: false,
@@ -3116,7 +3117,7 @@ impl Engine {
             seq: 0,
             phase: Phase::Live,
             ends: BTreeMap::new(),
-            dirty: BTreeSet::new(),
+            dirty: BTreeMap::new(),
             pushed: BLOCK_U64,
             failure: None,
             dropped: false,

@@ -44,7 +44,11 @@ pub struct Log {
     pub seq: u64,
     pub phase: Phase,
     pub ends: BTreeMap<u32, u64>,
-    pub dirty: BTreeSet<u32>,
+    /// The segments of the copy's log written since they were last synced,
+    /// each with the `seq` of its latest write: a sync takes a segment out
+    /// only if no write came to it since the sync began, so that a write
+    /// laid while a sync of its segment runs is never left out of the next.
+    pub dirty: BTreeMap<u32, u64>,
     pub pushed: u64,
     pub failure: Option<String>,
     pub dropped: bool,
@@ -2391,9 +2395,9 @@ impl Layer {
                 }
             }
         }
-        log.dirty.insert(self.store.ordinal(at));
         log.end = at + bytes;
         log.seq += 1;
+        log.dirty.insert(self.store.ordinal(at), log.seq);
         if log.end.is_multiple_of(segment) {
             log.ends.insert(self.store.ordinal(at), log.end);
             self.filled
@@ -2460,13 +2464,11 @@ impl Layer {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         for ordinal in filled {
-            if !self.log().dirty.contains(&ordinal) {
+            let Some(written) = self.log().dirty.get(&ordinal).copied() else {
                 continue;
-            }
+            };
             match self.store.sync(ordinal) {
-                Ok(()) => {
-                    self.log().dirty.remove(&ordinal);
-                }
+                Ok(()) => self.synced(ordinal, written),
                 Err(error) => {
                     tracing::warn!(layer = %self.name, ordinal, %error, "a filled segment of the log was not synced on this worker's disk; it is synced again with the layer");
                 }
@@ -2481,18 +2483,26 @@ impl Layer {
             .syncing
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let tail: Vec<u32> = self
+        let tail: Vec<(u32, u64)> = self
             .log()
             .dirty
-            .iter()
-            .copied()
-            .filter(|ordinal| *ordinal >= from)
+            .range(from..)
+            .map(|(ordinal, written)| (*ordinal, *written))
             .collect();
-        for ordinal in &tail {
-            self.store.sync(*ordinal)?;
-            self.log().dirty.remove(ordinal);
+        for (ordinal, written) in tail {
+            self.store.sync(ordinal)?;
+            self.synced(ordinal, written);
         }
         Ok(())
+    }
+
+    /// Segment `ordinal` is synced as it was at its write `written`: it
+    /// leaves the dirty segments only if no write came to it since.
+    fn synced(&self, ordinal: u32, written: u64) {
+        let mut log = self.log();
+        if log.dirty.get(&ordinal) == Some(&written) {
+            log.dirty.remove(&ordinal);
+        }
     }
 
     pub fn sync(&self) -> Result<(), StoreError> {
@@ -2501,9 +2511,13 @@ impl Layer {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let dirty = std::mem::take(&mut self.log().dirty);
-        for ordinal in &dirty {
+        for ordinal in dirty.keys() {
             if let Err(error) = self.store.sync(*ordinal) {
-                self.log().dirty.extend(dirty.iter().copied());
+                // A write since keeps its own, later, mark.
+                let mut log = self.log();
+                for (ordinal, written) in &dirty {
+                    log.dirty.entry(*ordinal).or_insert(*written);
+                }
                 return Err(error);
             }
         }
