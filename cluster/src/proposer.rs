@@ -139,6 +139,19 @@ pub fn never_proposed(status: &Status) -> bool {
     said_no || never_sent(status)
 }
 
+/// For tests: the kind of the io error under `status`, if one is.
+#[cfg(feature = "proposals-said")]
+fn io_kind(status: &Status) -> Option<std::io::ErrorKind> {
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(status);
+    while let Some(error) = cause {
+        if let Some(io) = error.downcast_ref::<std::io::Error>() {
+            return Some(io.kind());
+        }
+        cause = error.source();
+    }
+    None
+}
+
 /// Whether the call that failed with `status` never reached the control
 /// node: its connection was refused, or not made within [`CONNECT`].
 fn never_sent(status: &Status) -> bool {
@@ -221,6 +234,12 @@ pub struct Proposer {
     heard: Arc<crate::heard::Heard>,
     up: Vec<(u64, Up)>,
     lane: Lane,
+    /// For tests: what the last change this node sent on to a control node
+    /// came to there, by that node's name and address.
+    #[cfg(feature = "proposals-said")]
+    said: Mutex<Option<String>>,
+    #[cfg(feature = "proposals-said")]
+    named: BTreeMap<u64, String>,
 }
 
 /// How many changes other than a switch the leader has agreed at once: a
@@ -363,7 +382,39 @@ impl Proposer {
             heard,
             up,
             lane: Lane::default(),
+            #[cfg(feature = "proposals-said")]
+            said: Mutex::new(None),
+            #[cfg(feature = "proposals-said")]
+            named: common
+                .controls
+                .iter()
+                .map(|control| {
+                    (
+                        id(&control.name),
+                        format!("{} at {}:{}", control.name, control.at, ports::NODES),
+                    )
+                })
+                .collect(),
         })
+    }
+
+    /// For tests: what the last change this node sent on to a control node
+    /// came to there.
+    #[cfg(feature = "proposals-said")]
+    pub fn last_said(&self) -> Option<String> {
+        self.said.lock().ok()?.clone()
+    }
+
+    #[cfg(feature = "proposals-said")]
+    fn says(&self, node: u64, what: String) {
+        let named = self
+            .named
+            .get(&node)
+            .cloned()
+            .unwrap_or_else(|| node.to_string());
+        if let Ok(mut said) = self.said.lock() {
+            *said = Some(format!("{named}: {what}"));
+        }
     }
 
     /// The control node this node takes to lead: the one Raft names, while
@@ -531,6 +582,10 @@ impl Proposer {
                     .iter()
                     .filter(|(node, _)| leader.is_some_and(|leader| leader != *node)),
             );
+        #[cfg(feature = "proposals-said")]
+        if let Ok(mut said) = self.said.lock() {
+            *said = Some(String::from("sent to no control node"));
+        }
         for (node, up) in ordered {
             let request = ProposeRequest {
                 from: from.to_owned(),
@@ -550,6 +605,27 @@ impl Proposer {
             } else {
                 tokio::time::timeout(NOT_LEADING_PATIENCE, call).await.ok()
             };
+            #[cfg(feature = "proposals-said")]
+            self.says(
+                *node,
+                match &answered {
+                    None => String::from("no answer: gone, or past its patience"),
+                    Some(Ok(_)) => String::from("answered"),
+                    Some(Err(status)) => format!(
+                        "{:?} {:?}, {PROPOSED}: {:?}, never sent: {}, io error: {:?}, from {}",
+                        status.code(),
+                        status.message(),
+                        status
+                            .metadata()
+                            .get(PROPOSED)
+                            .and_then(|said| said.to_str().ok()),
+                        never_sent(status),
+                        io_kind(status),
+                        std::error::Error::source(status)
+                            .map_or_else(|| String::from("the node"), ToString::to_string),
+                    ),
+                },
+            );
             let Some(answered) = answered else {
                 tracing::warn!(
                     node,

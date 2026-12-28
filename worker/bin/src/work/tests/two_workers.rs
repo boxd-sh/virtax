@@ -123,29 +123,94 @@ fn addresses(place: u8) -> [Ipv4Addr; 3] {
 }
 
 /// What serves the control node: it ends once `served` returns.
+/// A control node's services, on a runtime of their own: ended, the
+/// runtime goes with every connection they took, as a control node's do
+/// when its process ends, so no caller is left answered by an instance that
+/// stopped.
 struct ControlServing {
     stop: CancellationToken,
-    served: tokio::task::JoinHandle<()>,
+    served: Vec<(&'static str, SocketAddr, ServedPort)>,
+    runtime: Option<tokio::runtime::Runtime>,
+}
+
+type ServedPort = tokio::task::JoinHandle<Result<(), virtax_program::Error>>;
+
+impl ControlServing {
+    /// Waits until each port of it takes connections, failing the test
+    /// with why when one is not served: a listener that did not bind says
+    /// so here, never as a caller's wait run out later.
+    async fn listening(&mut self) {
+        let listens = tokio::time::timeout(PATIENCE, async {
+            loop {
+                let mut all = true;
+                for (name, at, served) in &mut self.served {
+                    if served.is_finished() {
+                        let ended = served.await;
+                        panic!("the control node's {name} port {at} is not served: {ended:?}");
+                    }
+                    all &= tokio::net::TcpStream::connect(*at).await.is_ok();
+                }
+                if all {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(listens.is_ok(), "the control node's ports take connections");
+    }
+
+    /// Ends the services and every connection they took.
+    async fn end(mut self) {
+        self.stop.cancel();
+        for (_, _, served) in self.served.drain(..) {
+            let _ = tokio::time::timeout(PATIENCE, served).await;
+        }
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
+impl Drop for ControlServing {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
+        }
+    }
 }
 
 /// Serves control node `control` at `at` until `stop`.
 fn serve_control(control: &Nodes, at: Ipv4Addr, stop: CancellationToken) -> ControlServing {
-    let replica = tokio::spawn(virtax_program::serve_tcp(
-        tonic::transport::Server::builder().add_service(control.replica()),
-        SocketAddr::new(IpAddr::V4(at), ports::REPLICA),
-        stop.clone(),
-    ));
-    let nodes = tokio::spawn(virtax_program::serve_tcp(
-        tonic::transport::Server::builder().add_service(control.nodes()),
-        SocketAddr::new(IpAddr::V4(at), ports::NODES),
-        stop.clone(),
-    ));
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("a runtime for the control node's services");
+    let mut served = Vec::new();
+    for (name, port, router) in [
+        (
+            "replica",
+            ports::REPLICA,
+            tonic::transport::Server::builder().add_service(control.replica()),
+        ),
+        (
+            "nodes",
+            ports::NODES,
+            tonic::transport::Server::builder().add_service(control.nodes()),
+        ),
+    ] {
+        let at = SocketAddr::new(IpAddr::V4(at), port);
+        served.push((
+            name,
+            at,
+            runtime.spawn(virtax_program::serve_tcp(router, at, stop.clone())),
+        ));
+    }
     ControlServing {
         stop,
-        served: tokio::spawn(async move {
-            let _ = replica.await;
-            let _ = nodes.await;
-        }),
+        served,
+        runtime: Some(runtime),
     }
 }
 
@@ -165,7 +230,8 @@ async fn start_control(
             .unwrap(),
         None => Nodes::start(node, common.clone(), keep).await.unwrap(),
     });
-    let serving = serve_control(&control, at, stop.child_token());
+    let mut serving = serve_control(&control, at, stop.child_token());
+    serving.listening().await;
     tokio::time::timeout(PATIENCE, async {
         while control.leader().is_none() {
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -521,11 +587,11 @@ impl Bench {
             &mut self.control_serving,
             ControlServing {
                 stop: CancellationToken::new(),
-                served: tokio::spawn(async {}),
+                served: Vec::new(),
+                runtime: None,
             },
         );
-        serving.stop.cancel();
-        let _ = serving.served.await;
+        serving.end().await;
         until_keep_let_go(&self.control_keep).await;
         let (control, serving) = start_control(
             &self.common,

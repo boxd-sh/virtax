@@ -57,6 +57,8 @@ keeper-rig = []
 apply-held = []
 rules-at = []
 rules-five = []
+# For tests: the proposer keeps what its last forwarded call answered.
+proposals-said = []
 
 [lints]
 workspace = true
