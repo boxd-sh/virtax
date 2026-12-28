@@ -5418,6 +5418,9 @@ mod warm_bench;
 #[path = "engine/claims.rs"]
 mod claims;
 
+#[path = "engine/zero_batch_at_the_end.rs"]
+mod zero_batch_at_the_end;
+
 #[path = "engine/given_up.rs"]
 mod given_up;
 

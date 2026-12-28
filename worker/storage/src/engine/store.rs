@@ -1284,7 +1284,8 @@ impl LayerStore {
     /// Only a part that opened and whose length was read can be short: a
     /// part that cannot be opened, or its length read, is the failure it is.
     pub(super) fn holds_locally(&self, address: u64, len: u64) -> Result<bool, StoreError> {
-        if address < self.local_from() {
+        // A read of no bytes asks nothing of any part.
+        if len == 0 || address < self.local_from() {
             return Ok(true);
         }
         let within = address % self.segment;

@@ -3031,11 +3031,15 @@ impl Replay {
             return Ok(Batch::Unpushed);
         }
         let mut payload = vec![0; descriptor.payload_blocks as usize * BLOCK];
-        // A batch whose payload goes past the part's end was cut short.
-        if !log.reads_whole(self.at + BLOCK_U64, payload.len() as u64)? {
-            return Ok(Batch::Short);
+        // A batch whose payload goes past the part's end was cut short. One
+        // with no payload is whole once its descriptor reads: nothing past
+        // it is read.
+        if !payload.is_empty() {
+            if !log.reads_whole(self.at + BLOCK_U64, payload.len() as u64)? {
+                return Ok(Batch::Short);
+            }
+            log.read_payload(self.at + BLOCK_U64, &mut payload)?;
         }
-        log.read_payload(self.at + BLOCK_U64, &mut payload)?;
         let mut offset = 0usize;
         let sound = descriptor.entries.iter().all(|entry| match entry.kind {
             EntryKind::Data { crc } => {
