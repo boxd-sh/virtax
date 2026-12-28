@@ -25,14 +25,17 @@ type checks struct {
 	past     atomic.Pointer[error]
 }
 
-// read counts n more bytes unpacked, and refuses them past most.
-func (c *checks) read(n int) error {
-	if c.most == 0 || c.unpacked.Add(int64(n)) <= c.most {
-		return nil
+// read counts n more bytes unpacked, and answers how many of them lie
+// within most, refusing the rest.
+func (c *checks) read(n int) (int, error) {
+	total := c.unpacked.Add(int64(n))
+	if c.most == 0 || total <= c.most {
+		return n, nil
 	}
+	within := max(c.most-(total-int64(n)), 0)
 	err := oursf("the image's layers unpack to more than %d bytes, the most a disk of its size takes in", c.most)
 	c.past.CompareAndSwap(nil, &err)
-	return err
+	return int(within), err
 }
 
 // beyond is why the layers' unpacking was ended past most, if it was: what
@@ -102,10 +105,10 @@ func (r *checkedReader) Read(b []byte) (n int, err error) {
 	})
 	n, err = r.from.Read(b)
 	r.hash.Write(b[:n])
-	if over := r.layer.checks.read(n); over != nil {
+	if within, over := r.layer.checks.read(n); over != nil {
 		r.failed = true
 		r.layer.checks.found(over)
-		return n, over
+		return within, over
 	}
 	if err != nil && !errors.Is(err, io.EOF) {
 		r.failed = true
