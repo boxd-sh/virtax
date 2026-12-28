@@ -189,3 +189,36 @@ fn a_split_access_and_a_rep_string_held_at_their_first_part_give_each_byte_once(
     // SAFETY: the mapping made above, no VM using it any more.
     unsafe { libc::munmap(memory, SIZE) };
 }
+
+/// A start whose thread for a processor cannot be made (a host out of
+/// threads) ends the threads it had made for the others: none is left
+/// parked, holding its processor, until the vmm ends.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_start_whose_thread_cannot_be_made_ends_the_threads_it_had_made() {
+    let kvm = kvm_ioctls::Kvm::new().expect("KVM");
+    let vm = kvm.create_vm().expect("a VM");
+    let vcpus: Vec<_> = (0..3)
+        .map(|id| vm.create_vcpu(id).expect("a processor"))
+        .collect();
+    let gate = Arc::new(Gate::new(Wanted::Pause, vec![true; 3]));
+    let buses = Buses {
+        ports: Bus::default(),
+        memory: Bus::default(),
+        psci: super::super::arch::Psci,
+        readonly: Vec::new(),
+    };
+    let (endings, _ended) = tokio::sync::mpsc::unbounded_channel();
+    SPAWNED.with(|spawned| spawned.set(0));
+    SPAWN_FAILS_AT.with(|at| at.set(Some(2)));
+    let started = Processors::start(gate.clone(), vcpus, Arc::new(buses), endings);
+    SPAWN_FAILS_AT.with(|at| at.set(None));
+    assert!(started.is_err(), "the start fails");
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        lock(&gate.state).parked,
+        0,
+        "none of the threads it made is left parked"
+    );
+    assert_eq!(gate.wanted(), Wanted::Stop);
+}

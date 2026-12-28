@@ -59,9 +59,13 @@ async fn resolvers() -> Vec<SocketAddr> {
     resolvers_in(&read.ok().and_then(Result::ok).unwrap_or_default())
 }
 
+/// How many resolvers the C library asks at most (glibc's MAXNS).
+const MOST_RESOLVERS: usize = 3;
+
 /// The resolvers resolv.conf names, as the resolver of the C library reads
 /// them: a `nameserver` line's first word after it, what follows a `#` or a
-/// `;` a comment.
+/// `;` a comment; an IPv6 address with its scope, `%` and an interface's
+/// name or number; the first three that read, the rest left.
 fn resolvers_in(text: &str) -> Vec<SocketAddr> {
     text.lines()
         .filter_map(|line| line.split(['#', ';']).next())
@@ -71,9 +75,33 @@ fn resolvers_in(text: &str) -> Vec<SocketAddr> {
                 .then(|| words.next())
                 .flatten()
         })
-        .filter_map(|address| address.parse::<IpAddr>().ok())
-        .map(|address| SocketAddr::new(address, 53))
+        .filter_map(resolver)
+        .take(MOST_RESOLVERS)
         .collect()
+}
+
+/// A nameserver's address, on port 53: an IPv4 or IPv6 one, an IPv6 one
+/// with its scope too; none when its scope names no interface here.
+fn resolver(address: &str) -> Option<SocketAddr> {
+    let Some((address, scope)) = address.split_once('%') else {
+        return address
+            .parse::<IpAddr>()
+            .ok()
+            .map(|address| SocketAddr::new(address, 53));
+    };
+    let address: std::net::Ipv6Addr = address.parse().ok()?;
+    let scope = match scope.parse::<u32>() {
+        Ok(number) => number,
+        Err(_) => {
+            let name = std::ffi::CString::new(scope).ok()?;
+            // SAFETY: if_nametoindex reads a name that ends in a zero byte.
+            let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+            (index != 0).then_some(index)?
+        }
+    };
+    Some(SocketAddr::V6(std::net::SocketAddrV6::new(
+        address, 53, 0, scope,
+    )))
 }
 
 fn dns_name(name: &str) -> String {

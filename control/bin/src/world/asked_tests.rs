@@ -106,3 +106,45 @@ fn a_nameserver_line_with_a_comment_names_its_resolver() {
         ]
     );
 }
+
+#[test]
+fn at_most_three_resolvers_are_asked_as_the_c_library_asks_them() {
+    let found = resolvers_in(
+        "nameserver not-an-address\nnameserver 192.0.2.1\nnameserver 192.0.2.2\nnameserver 192.0.2.3\nnameserver 192.0.2.4\n",
+    );
+    assert_eq!(
+        found,
+        [
+            "192.0.2.1:53".parse::<SocketAddr>().unwrap(),
+            "192.0.2.2:53".parse().unwrap(),
+            "192.0.2.3:53".parse().unwrap(),
+        ]
+    );
+}
+
+#[test]
+fn a_link_local_resolver_is_asked_on_the_interface_its_scope_names() {
+    // SAFETY: if_nametoindex reads a name that ends in a zero byte.
+    let lo = unsafe { libc::if_nametoindex(c"lo".as_ptr()) };
+    assert_ne!(lo, 0, "the loopback has an index");
+    let found = resolvers_in(
+        "nameserver fe80::1%lo\nnameserver fe80::2%7\nnameserver fe80::3%no-such-interface\n",
+    );
+    assert_eq!(
+        found,
+        [
+            SocketAddr::V6(std::net::SocketAddrV6::new(
+                "fe80::1".parse().unwrap(),
+                53,
+                0,
+                lo
+            )),
+            SocketAddr::V6(std::net::SocketAddrV6::new(
+                "fe80::2".parse().unwrap(),
+                53,
+                0,
+                7
+            )),
+        ]
+    );
+}
