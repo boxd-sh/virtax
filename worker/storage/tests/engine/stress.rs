@@ -258,6 +258,7 @@ struct Run {
     step: usize,
     history: Vec<(usize, u64, u64, Option<u64>)>,
     done: HashMap<&'static str, (u64, Duration)>,
+    listings: std::collections::VecDeque<String>,
 }
 
 impl Run {
@@ -289,10 +290,74 @@ impl Run {
             step: 0,
             history: Vec::new(),
             done: HashMap::new(),
+            listings: std::collections::VecDeque::new(),
+        }
+    }
+
+    /// Stops `engine` and says how long its stop took, as one line of the
+    /// step: a stop whose threads did not all end within the engine's bound
+    /// fails the run, for the next engine on this disk would else run beside
+    /// what is left of it, as no storage server does.
+    fn stopped(&self, engine: &Engine, why: &str) {
+        let began = Instant::now();
+        let ended = engine.stop();
+        self.stop_took(why, ended, began.elapsed());
+    }
+
+    fn stop_took(&self, why: &str, ended: bool, took: Duration) {
+        eprintln!(
+            "seed {} step {}: a stop ({why}) took {took:?}, its threads ended: {ended}",
+            self.seed, self.step
+        );
+        if !ended {
+            self.fail(&format!(
+                "a stop ({why}) left threads of the engine running after {took:?}"
+            ));
+        }
+    }
+
+    /// What the live layer's dir held after each of the last steps, kept to
+    /// be said when a step's check fails.
+    fn listed(&mut self, what: &'static str) {
+        let dir = self
+            .place
+            .dir
+            .path()
+            .join(self.node())
+            .join("layers")
+            .join(self.live());
+        let mut files: Vec<String> = std::fs::read_dir(&dir)
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_else(|error| vec![format!("<{error}>")]);
+        files.sort();
+        let have: Vec<u64> = std::fs::read(dir.join("have"))
+            .unwrap_or_default()
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .take_while(|record| &record[8..12] == b"VXHV")
+            .map(|record| u64::from_le_bytes(record[..8].try_into().expect("eight bytes")))
+            .collect();
+        self.listings.push_back(format!(
+            "step {} ({what}) on {}: {} {files:?}, have {have:?}",
+            self.step,
+            self.node(),
+            dir.display()
+        ));
+        if self.listings.len() > 6 {
+            self.listings.pop_front();
         }
     }
 
     fn fail(&self, what: &str) -> ! {
+        for listing in &self.listings {
+            eprintln!("seed {}: {listing}", self.seed);
+        }
         panic!(
             "seed {} step {}: {what}; rerun with VIRTAX_STRESS_SEED={}",
             self.seed, self.step, self.seed
@@ -457,7 +522,7 @@ impl Run {
     fn restart(&mut self) {
         self.disk.flush().expect("a flush");
         self.compare("read before a stop");
-        let _ = self.engine.stop();
+        self.stopped(&Arc::clone(&self.engine), "of the engine");
         self.reopen(self.node);
         self.compare("replayed after a stop");
     }
@@ -470,9 +535,12 @@ impl Run {
         let engine = Arc::clone(&self.engine);
         let stopping = thread::spawn(move || {
             thread::sleep(after);
-            let _ = engine.stop();
+            let began = Instant::now();
+            let ended = engine.stop();
+            (ended, began.elapsed())
         });
-        stopping.join().expect("a stop");
+        let (ended, took) = stopping.join().expect("a stop");
+        self.stop_took("while cleaning", ended, took);
         self.place.set_delay(Duration::ZERO);
         self.reopen(self.node);
         self.compare("replayed after a stop in the middle of pushing and cleaning");
@@ -488,7 +556,7 @@ impl Run {
                 break;
             }
         }
-        let _ = self.engine.stop();
+        self.stopped(&Arc::clone(&self.engine), "of the engine");
         self.faults.losing.store(false, Ordering::Release);
         self.reopen(self.node);
         self.compare("replayed after a stop between giving segments back and telling it");
@@ -680,7 +748,7 @@ impl Run {
             if lose { "lost" } else { "kept" },
         );
         if halted || dropped.is_err() {
-            let _ = self.engine.stop();
+            self.stopped(&Arc::clone(&self.engine), "of the engine");
             self.engine = engine_for(&self.place, &self.node(), &self.faults);
             let mut tries = 0;
             loop {
@@ -706,7 +774,7 @@ impl Run {
                 }
             }
         }
-        let _ = self.engine.stop();
+        self.stopped(&Arc::clone(&self.engine), "of the engine");
         self.take_over("warm on another worker after a drop");
     }
 
@@ -769,7 +837,7 @@ impl Run {
         if let Err(error) = dropped {
             self.fail(&format!("{from}'s drop fails: {error}"));
         }
-        let _ = self.engine.stop();
+        self.stopped(&Arc::clone(&self.engine), "of the engine");
         self.engine = other;
         self.disk = disk;
         self.node = to_node;
@@ -785,7 +853,7 @@ impl Run {
         }
         self.disk.flush().expect("a flush");
         self.settle();
-        let _ = self.engine.stop();
+        self.stopped(&Arc::clone(&self.engine), "of the engine");
         self.open(None);
         self.moved += 1;
         let to = self.target();
@@ -796,7 +864,7 @@ impl Run {
     fn fail_over_to(&mut self, to: u64, what: &str) {
         self.disk.flush().expect("a flush");
         self.settle();
-        let _ = self.engine.stop();
+        self.stopped(&Arc::clone(&self.engine), "of the engine");
         self.moved += 1;
         self.reopen(to);
         self.compare(what);
@@ -911,7 +979,7 @@ impl Run {
         });
         self.place.set_delay(Duration::ZERO);
         for engine in engines {
-            let _ = engine.stop();
+            self.stopped(&engine, "of an engine beside");
         }
         let writers = self
             .faults
@@ -1078,6 +1146,7 @@ fn one(seed: u64, steps: usize, size: u64) {
         let began = Instant::now();
         let what = run.act();
         let took = began.elapsed();
+        run.listed(what);
         let live = run.live();
         let dir = run
             .place
