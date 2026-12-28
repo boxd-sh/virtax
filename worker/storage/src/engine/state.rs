@@ -747,7 +747,11 @@ impl SeenPacked {
 }
 
 /// A file as the pool keeps it: its length, where its data is, then that
-/// data, with its holes and its pages of zeros left out.
+/// data, with its holes and its pages of zeros left out. Kept under the name
+/// its vmm gave it, which is not hashed here: the assets are checked against
+/// their name where they are read to be used, as [`unpacked`] makes them
+/// from the pool and as [`Engine::assets_here`] first uses a file here, so a
+/// packing kept under a name it does not hold is never used as that name.
 fn packed(seen: &SeenFile) -> Result<(AssetsPart, Vec<u8>), EngineError> {
     use std::os::unix::fs::FileExt;
     let reading = || format!("reading the assets {}", seen.file.display());
@@ -760,7 +764,6 @@ fn packed(seen: &SeenFile) -> Result<(AssetsPart, Vec<u8>), EngineError> {
     let len = file.metadata().map_err(io_error(reading()))?.len();
     let mut data = Vec::new();
     let mut extents: Vec<(u64, u64)> = Vec::new();
-    let mut hash = ZerosBetween::default();
     for (at, length) in self::extents(&file, len) {
         let mut read = vec![0; length as usize];
         file.read_exact_at(&mut read, at)
@@ -770,20 +773,12 @@ fn packed(seen: &SeenFile) -> Result<(AssetsPart, Vec<u8>), EngineError> {
                 continue;
             }
             let start = at + (index * BLOCK) as u64;
-            hash.data(start, page);
             match extents.last_mut() {
                 Some((from, length)) if *from + *length == start => *length += page.len() as u64,
                 _ => extents.push((start, page.len() as u64)),
             }
             data.extend_from_slice(page);
         }
-    }
-    if hash.named(len) != seen.assets {
-        return Err(EngineError::Invalid(format!(
-            "the assets {} in {} do not hold what their name says: they are not kept",
-            seen.assets,
-            seen.file.display()
-        )));
     }
     let mut bytes = Vec::new();
     bytes.extend_from_slice(PACKED);
@@ -1380,20 +1375,38 @@ mod seen_packed_tests {
         assert_eq!(assets_span(&header(past), &past), None);
     }
 
-    /// A seen file whose hash is not its name is not packed: no keep puts
-    /// such a copy in the pool.
+    /// A seen file whose hash is not its name is packed as it is, under
+    /// that name, with no hash of it taken at the keep; the packing is never
+    /// made into a file as that name, and makes nothing: it is checked where
+    /// it is read to be used.
     #[test]
-    fn assets_whose_hash_is_not_their_name_are_not_packed() {
+    fn assets_whose_hash_is_not_their_name_are_packed_and_never_unpacked_as_that_name() {
         let dir = tempfile::tempdir().expect("a directory");
         let mut seen = seen_at(dir.path(), "a.assets", &data(3, 1 << 20));
-        assert!(packed(&seen).is_ok(), "named by what it holds: packed");
+        let (_, right) = packed(&seen).expect("named by what it holds: packed");
         seen.assets = named(&data(4, 1 << 20));
-        let refused = packed(&seen).expect_err("not packed");
+        let (part, bytes) = packed(&seen).expect("packed as it is, with no hash at the keep");
+        assert_eq!(
+            &part.name,
+            seen.assets.as_bytes(),
+            "under the name it was given"
+        );
+        assert_eq!(bytes, right, "the same packing");
+        let into = dir.path().join("seen");
+        let file = into.join(format!("{}.assets", seen.assets));
+        let refused = unpacked(&bytes, &seen.assets, &into, &file).expect_err("refused");
+        assert_eq!(refused.kind(), std::io::ErrorKind::InvalidData);
         assert!(
             refused
                 .to_string()
                 .contains("do not hold what their name says"),
             "it says why: {refused}"
+        );
+        assert!(!file.exists(), "no file is made as that name");
+        assert_eq!(
+            std::fs::read_dir(&into).map_or(0, Iterator::count),
+            0,
+            "nothing beside it"
         );
     }
 

@@ -5292,6 +5292,9 @@ mod warm_bench;
 #[path = "engine/claims.rs"]
 mod claims;
 
+#[path = "engine/seen_named.rs"]
+mod seen_named;
+
 struct CrashingAtFrozen {
     inner: Arc<View>,
     armed: Arc<AtomicBool>,
