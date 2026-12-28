@@ -90,10 +90,11 @@ func bare(addr netip.Addr) netip.Addr {
 // never is whether `addr` is one that no fetch reaches, a known registry's
 // included: loopback, link-local (the metadata address among them),
 // unspecified or multicast, or such an IPv4 address embedded in NAT64,
-// 6to4, IPv4-compatible or IPv4-translated form.
+// 6to4, IPv4-compatible or IPv4-translated form; and local-use NAT64 and
+// Teredo whole, which carry an IPv4 address in no fixed place.
 func never(addr netip.Addr) bool {
 	addr = bare(addr)
-	if neverItself(addr) {
+	if neverItself(addr) || localNat64.Contains(addr) || teredo.Contains(addr) {
 		return true
 	}
 	if embedded, ok := embeddedIPv4(addr); ok {
@@ -113,6 +114,8 @@ var (
 	sixToFour  = netip.MustParsePrefix("2002::/16")
 	compatible = netip.MustParsePrefix("::/96")
 	translated = netip.MustParsePrefix("::ffff:0:0:0/96")
+	localNat64 = netip.MustParsePrefix("64:ff9b:1::/48")
+	teredo     = netip.MustParsePrefix("2001::/32")
 )
 
 // embeddedIPv4 is the IPv4 address `addr` carries in NAT64 (64:ff9b::/96),
