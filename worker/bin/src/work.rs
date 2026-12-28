@@ -6648,14 +6648,20 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     }
 
     /// Gives back, from the ninth rules, the places this worker holds for a
-    /// layer of memory no one finishes any more: nothing of the record refers
-    /// to it, and nothing here can still write it. The host module does not
-    /// have it, no save of it is ordered here or waits for its answer, no
-    /// region this worker holds names it, nothing here uses or expects it, no grant of it waits to be agreed,
-    /// and the storage server has said, on its present conversation, that
-    /// it neither saves nor keeps it. A capture cut short by a reset leaves
-    /// such places, at any start before this one as well: they are looked
-    /// for at every start and every LOCAL_EVERY after.
+    /// layer of memory no one finishes any more: nothing of the record
+    /// refers to it. That is what keeps a point's memory: a capture's, a
+    /// hibernation's or a merge's layer is named by a row of the record
+    /// before any place of it is held (its Taken is registered before its
+    /// save, and grants ride the same ordered queue), so a layer still to
+    /// be reported whole is never one no row names. The rest only spares
+    /// work in hand: the host module does not have it, no save of it is
+    /// ordered here or waits for its answer, no region this worker holds
+    /// names it, nothing here uses or expects it, no grant of it waits to
+    /// be agreed, and the storage server has said, on its present
+    /// conversation, that it neither saves nor keeps it. A capture cut
+    /// short by a reset leaves such places, at any start before this one
+    /// as well: they are looked for at every start and every LOCAL_EVERY
+    /// after.
     fn give_back_ended_memory(&mut self) {
         let cluster = Arc::clone(&self.shared.parts.cluster);
         if cluster.rules() < 9 {
