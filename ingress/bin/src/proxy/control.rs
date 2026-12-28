@@ -45,7 +45,9 @@ impl Controls {
                 if left.is_zero() {
                     return Err(last);
                 }
-                let at = format!("{}:{port}", control.at);
+                // The address and the port apart: an IPv6 address, an IPv4
+                // address and a host name are each taken as they are written.
+                let at = (control.at.to_string(), port);
                 match machine::dial_within(at, Preface::Nothing, PATIENCE.min(left)).await {
                     Ok(stream) => return Ok(stream),
                     Err(unanswered) => {
@@ -140,6 +142,22 @@ mod tests {
         leads.send_replace(None);
         assert_eq!(ask(&mut open).await, "ctl-1");
         assert_eq!(ask(&mut new).await, "ctl-0");
+    }
+
+    /// A control node is reached at its address as the cluster file writes
+    /// it, an IPv6 address as an IPv4 one.
+    #[tokio::test]
+    async fn a_control_node_is_reached_at_an_ipv6_address_as_at_any_other() {
+        names_itself("::1", "ctl-6").await;
+        names_itself("127.0.91.3", "ctl-4").await;
+        for (name, at) in [("ctl-6", "::1"), ("ctl-4", "127.0.91.3")] {
+            let controls = Controls::new(vec![control(name, at)], watch::channel(None).1);
+            let mut stream = controls
+                .dial(API)
+                .await
+                .unwrap_or_else(|error| panic!("{at}: {error}"));
+            assert_eq!(ask(&mut stream).await, name, "{at}");
+        }
     }
 
     #[tokio::test]
