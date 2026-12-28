@@ -1497,6 +1497,12 @@ mod tests {
     /// request, and for SET_INFLIGHT_FD the inode of the region it was given.
     type Asked = Arc<Mutex<Vec<(u32, Option<u64>)>>>;
 
+    /// Every region a stub session was given, held open to the end of the
+    /// run, as a storage server holds the region it takes: an inode is told
+    /// apart from an earlier one only while that one is held, as a kernel
+    /// may hand a freed inode's number to the next file at once.
+    static GIVEN: Mutex<Vec<std::fs::File>> = Mutex::new(Vec::new());
+
     /// A storage server's backend that keeps its requests in flight in a
     /// region it gives (a new memfd for each GET_INFLIGHT_FD), and refuses
     /// every SET_INFLIGHT_FD when `refusing`.
@@ -1530,6 +1536,11 @@ mod tests {
                 .as_ref()
                 .map(|file| std::os::unix::fs::MetadataExt::ino(&file.metadata().unwrap()));
             asked.lock().unwrap().push((request, inode));
+            if request == SET_INFLIGHT_FD
+                && let Some(file) = file
+            {
+                GIVEN.lock().unwrap().push(file);
+            }
             match request {
                 GET_FEATURES => reply(&mut stream, request, &offered.to_le_bytes()),
                 GET_PROTOCOL_FEATURES => reply(&mut stream, request, &protocol.to_le_bytes()),
