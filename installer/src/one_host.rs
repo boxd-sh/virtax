@@ -544,6 +544,7 @@ pub(crate) fn place(spec: &mut ClusterSpec, one: OneHost) -> Result<()> {
         node.edge = vec![FAR_END.to_owned()];
         node.set_apart = true;
     }
+    crate::spec::check_carried(&card, "the single node's host card")?;
     spec.single_node = Some(SingleNode { one, card, spans });
     Ok(())
 }
