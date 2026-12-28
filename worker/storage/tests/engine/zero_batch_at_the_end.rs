@@ -16,6 +16,10 @@ fn written_to_a_zero_batch(place: &Place, model: &mut Model) -> (Arc<Engine>, Ar
         .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
     let engine = place.worker("worker-0");
     engine.hold_checkpoints(true);
+    // Over its bound (the map reaches half the log), the log would be
+    // cleaned: a copy into its tail would make the next segment and move
+    // the end, sooner or later as the pool answers.
+    engine.hold_cleaning(true);
     let disk = engine.warm(&volume).expect("warm");
     // Batches of one block of data each (its descriptor and its block): the
     // segment's blocks after its header, but its last.
