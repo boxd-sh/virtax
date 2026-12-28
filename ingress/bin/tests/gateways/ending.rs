@@ -238,3 +238,53 @@ async fn a_session_that_ends_while_its_machine_moves_hangs_up_its_shell_where_it
     holds_again(&gateways, before).await;
     gateways.stop().await;
 }
+
+/// A session whose client goes silent without a word, as a laptop put to
+/// sleep does, while its command writes more than the client's window
+/// holds: the gateway's writes wait at a window that never opens again, and
+/// the session still ends once its connection's keepalive goes unanswered.
+/// The command is hung up then, and nothing of it is held.
+#[tokio::test]
+async fn a_busy_command_whose_client_goes_silent_is_hung_up_once_its_connection_ends() {
+    let gateways = Gateways::start().await;
+    let relay =
+        virtax_program::testing::Relay::to(SocketAddr::new(gateways.address, gateways.open)).await;
+    let (client, _heard) = Client::new(gateways.host.public_key().clone());
+    let mut handle = client::connect(Arc::new(client::Config::default()), relay.at, client)
+        .await
+        .unwrap();
+    assert!(
+        handle
+            .authenticate_publickey(
+                "anyone",
+                PrivateKeyWithHashAlg::new(Arc::new(gateways.known.clone()), None),
+            )
+            .await
+            .unwrap()
+            .success()
+    );
+    let mut channel = handle.channel_open_session().await.unwrap();
+    channel
+        .request_pty(true, "xterm", 80, 24, 0, 0, &[])
+        .await
+        .unwrap();
+    channel.exec(true, "echo pid=$$; exec yes").await.unwrap();
+    let pid = said_pid(&mut channel).await;
+    // The client takes nothing more, and its window is soon used up: the
+    // gateway's writes wait on it, while the connection still answers.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    relay.silence();
+    // Then past three keepalives unanswered.
+    let started = std::time::Instant::now();
+    while runs(pid) && started.elapsed() < Duration::from_secs(200) {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(
+        !runs(pid),
+        "the command {pid} is hung up once the silent client's connection ends: still runs after {:?}",
+        started.elapsed()
+    );
+    drop(channel);
+    drop(handle);
+    gateways.stop().await;
+}
