@@ -5456,7 +5456,9 @@ fn room_coming_back_in_a_stream_of_small_returns_asks_no_more_than_once_in_50_ms
         "the writes wait"
     );
     hand_back(&place, usize::MAX);
-    within_a_minute("the writes once room came", &source, &[], move || {
+    let layers: Vec<String> = (0..LAYERS).map(|index| format!("v{index}-0")).collect();
+    let layers: Vec<&str> = layers.iter().map(String::as_str).collect();
+    within_a_minute("the writes once room came", &source, &layers, move || {
         for thread in writing {
             thread.join().expect("a write");
         }
