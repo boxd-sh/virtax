@@ -3815,7 +3815,15 @@ async fn a_point_left_untaken_at_the_twelfth_rules_is_failed_after_the_raise_by_
         }
     })
     .await
-    .expect("the point is failed after the raise");
+    .unwrap_or_else(|_| {
+        // Worker-0 names the point within a pass of seeing the raise, and the
+        // record fails it at once: a wait that runs out is a report of it
+        // held on its way, and says where.
+        panic!(
+            "the point is failed after the raise: Elapsed; worker-0's reports: {}",
+            bench.sides[0].real.reports_said()
+        )
+    });
     assert_eq!(
         failed,
         "its worker never takes it: it was asked of its machine's run that ended, or agreed before the worker had seen the run that followed"
