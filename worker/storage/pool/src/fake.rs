@@ -26,6 +26,9 @@ pub(crate) enum Trouble {
     /// Answers a read with the first half of its data, said to be the last
     /// and a success.
     Short,
+    /// Asks for a write's data with a transfer request of no bytes, and
+    /// waits.
+    EmptyR2t,
 }
 
 pub(crate) struct Options {
@@ -788,7 +791,11 @@ fn io_command(
             send_data(s, cid, &data, true)?;
             return Ok(true);
         }
-        Some(Trouble::Short) | None => {}
+        Some(Trouble::EmptyR2t) if op == 0x01 && inline.len() != len => {
+            r2t(s, cid, 0)?;
+            return Ok(true);
+        }
+        Some(Trouble::Short | Trouble::EmptyR2t) | None => {}
     }
     if let Some(status) = state.refusal(path, nsid) {
         if status & 0x700 == 0x300 {

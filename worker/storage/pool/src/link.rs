@@ -346,6 +346,9 @@ impl Link {
         else {
             return Err(Protocol::R2tForNoWrite(data.cid));
         };
+        if data.len == 0 {
+            return Err(Protocol::EmptyR2t(data.cid));
+        }
         let fits = (data.offset as usize)
             .checked_add(data.len as usize)
             .is_some_and(|end| end <= *len)

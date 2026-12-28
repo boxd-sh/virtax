@@ -165,6 +165,29 @@ fn a_connection_killed_by_this_side_is_made_again() {
     assert!(back == data);
 }
 
+/// A transfer request of no bytes is refused as the target's fault: the
+/// connection is made again and the write done on it, at once, not after the
+/// command's timeout with nothing sent.
+#[test]
+fn a_transfer_request_of_no_bytes_ends_the_connection_and_the_write_is_done_again() {
+    let f = fake(Options::default(), 1);
+    let timeout = Duration::from_secs(10);
+    let v = connect(&f, 1, timeout);
+    f.trouble(1, Trouble::EmptyR2t);
+    let data = pattern(31, 200 << 10);
+    let start = Instant::now();
+    v.write(0, &data)
+        .expect("written on the connection made again");
+    assert!(
+        start.elapsed() < timeout / 2,
+        "done at once, not after the timeout: {:?}",
+        start.elapsed()
+    );
+    let mut back = vec![0u8; data.len()];
+    v.read(0, &mut back).expect("reads");
+    assert!(back == data);
+}
+
 #[test]
 fn a_command_without_an_answer_is_given_up_after_the_timeout_and_tried_again() {
     let f = fake(Options::default(), 1);
