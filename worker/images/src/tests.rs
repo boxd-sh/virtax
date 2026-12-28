@@ -1453,7 +1453,7 @@ mod made {
     /// past it the disk fails, saying so.
     #[test]
     fn a_disk_from_an_image_whose_layers_unpack_past_times_its_size_fails_saying_so() {
-        let size = 16 * MIB;
+        let size = 4 * MIB;
         let mut layer = crate::served_tests::a_tar();
         layer.resize(layer.len() + 80 * MIB as usize, 0);
         let (image, digest) = crate::served_tests::served(
@@ -1486,7 +1486,7 @@ mod made {
         );
         assert!(
             matches!(&failed, Err(MakeError::Image(ImageError::NoSuchImage { reason, .. }))
-                if reason.contains("unpack to more than") && reason.contains(&format!("{}", 4 * size))),
+                if reason.contains("unpack to more than") && reason.contains(&format!("{}", crate::disk::UNPACKED_MOST_TIMES * size))),
             "{failed:?}"
         );
     }

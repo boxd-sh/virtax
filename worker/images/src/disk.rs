@@ -42,7 +42,7 @@ pub enum Source {
 /// not (what lies past a tar's end, files whited out after). Past it the
 /// disk fails, saying so: a layer that unpacks for ever holds no worker's
 /// image making.
-pub const UNPACKED_MOST_TIMES: u64 = 4;
+pub const UNPACKED_MOST_TIMES: u64 = 16;
 
 /// A URL said without its query, which may carry a secret.
 impl std::fmt::Debug for Source {
