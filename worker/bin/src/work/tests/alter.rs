@@ -598,6 +598,51 @@ async fn from_the_eleventh_rules_a_shrink_given_up_only_partly_tells_the_record_
     trial.end().await;
 }
 
+/// A shrink asked again to the size the guest could not reach before, and
+/// again not given up whole, is told again: the record has what the machine
+/// keeps each time a size is asked, the same size again among them.
+#[tokio::test]
+async fn a_shrink_asked_again_and_again_not_given_up_whole_tells_the_record_again() {
+    let most = crate::state::Most {
+        cpus: 1,
+        memory: 256 * MIB,
+    };
+    let trial = running_named("m-again", Some(most)).await;
+    trial.local.at_the_eleventh_rules();
+    let id = MachineId::from("m-again");
+    change_named(&trial.local, "m-again", &|m| m.shape.memory = 256 * MIB);
+    until_did(&trial.processes, "m-again", |did| {
+        did.contains(&Did::Resized {
+            cpus: 1,
+            memory: 256 * MIB,
+        })
+    })
+    .await;
+    trial
+        .processes
+        .running
+        .lock()
+        .unwrap()
+        .values()
+        .for_each(|(_, vmm)| vmm.0.lock().unwrap().keeps_memory = Some(192 * MIB));
+    for round in ["first", "again"] {
+        change_named(&trial.local, "m-again", &|m| m.shape.memory = 128 * MIB);
+        let recorded = tokio::time::timeout(Duration::from_secs(10), async {
+            while trial.local.state().machines[&id].shape.memory != 192 * MIB {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .is_ok();
+        assert!(
+            recorded,
+            "{round}: the record has what the machine keeps, not {} MiB",
+            trial.local.state().machines[&id].shape.memory / MIB
+        );
+    }
+    trial.end().await;
+}
+
 /// A volume served at a new size, and the storage server started again:
 /// the size is given again on the new conversation, since the server may
 /// have ended before it took it.

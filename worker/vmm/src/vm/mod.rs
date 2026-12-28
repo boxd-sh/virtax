@@ -1780,7 +1780,19 @@ impl Vm {
     }
 
     pub fn resize_memory(&self, memory: u64) -> Result<(), Unresizable> {
-        let plugged = self.memory.as_ref().ok_or(Unresizable::NoRoom)?;
+        let Some(plugged) = self.memory.as_ref() else {
+            // A machine with no memory it can give back keeps all it has of
+            // a shrink, and its answer says so; it has none to grow into.
+            if memory < self.size {
+                tracing::info!(
+                    asked = memory,
+                    has = self.size,
+                    "the machine has no memory it can give back: it keeps all it holds"
+                );
+                return Ok(());
+            }
+            return Err(Unresizable::NoRoom);
+        };
         plugged.request((memory.saturating_sub(self.size) / BLOCK * BLOCK).min(plugged.size()));
         self.memory_config_changed();
         plugged.settle(EJECT_PATIENCE);

@@ -340,6 +340,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         running.phase = phase(busy.phase)?;
         running.has = busy.holding.as_ref().map(Has::from).unwrap_or_default();
         running.altered.asked = Some(size);
+        // A size ordered anew is told what the machine keeps of it, the same
+        // size asked again among them.
+        running.altered.reached = None;
         let kept = kept(running.has.memory, size.1);
         self.tell_reached(id, wanted);
         Ok(kept)
