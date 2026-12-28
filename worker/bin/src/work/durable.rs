@@ -5,9 +5,11 @@
 //! its power comes back with one of the two, never an empty or a cut file.
 //! Inside a move's held-still window a sync would hold the guest still for
 //! longer: a write there is left as `.new`, neither synced nor renamed, and
-//! is synced and renamed into place as the window ends. A power loss inside
-//! the window leaves the file as it was before it; a `.new` found at a start
-//! is what such a window left, and is removed before the file is read.
+//! is synced and renamed into place as the window ends. A removal there is
+//! left as a `.gone` beside the file, which stays, and is carried out as the
+//! window ends. A power loss inside the window leaves the file as it was
+//! before it; a `.new` or a `.gone` found at a start is what such a window
+//! left, and is removed before the file is read.
 
 use std::path::{Path, PathBuf};
 
@@ -86,6 +88,11 @@ pub fn replace(
     bytes: &[u8],
     keeping: Keeping,
 ) -> Result<(), NotKept> {
+    // A removal still to be carried out is undone by this later write.
+    let gone = gone_beside(path);
+    if gone.exists() {
+        steps.remove(&gone).map_err(NotKept::Unchanged)?;
+    }
     let temporary = PathBuf::from(format!("{}.new", path.display()));
     steps.write(&temporary, bytes).map_err(NotKept::Unchanged)?;
     match keeping {
@@ -103,14 +110,31 @@ fn beside(path: &Path) -> PathBuf {
     PathBuf::from(format!("{}.new", path.display()))
 }
 
+/// What a removal in a held-still window leaves beside `path`: the file
+/// stays until the window ends.
+fn gone_beside(path: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.gone", path.display()))
+}
+
 pub fn remove(steps: &dyn Steps, path: &Path, keeping: Keeping) -> Result<(), NotKept> {
     let new = beside(path);
     if new.exists() {
         steps.remove(&new).map_err(NotKept::Unchanged)?;
     }
-    steps.remove(path).map_err(NotKept::Unchanged)?;
     match keeping {
-        Keeping::Synced => steps.sync(directory_of(path)).map_err(NotKept::NotOnDisk),
+        Keeping::Synced => {
+            let gone = gone_beside(path);
+            if gone.exists() {
+                steps.remove(&gone).map_err(NotKept::Unchanged)?;
+            }
+            steps.remove(path).map_err(NotKept::Unchanged)?;
+            steps.sync(directory_of(path)).map_err(NotKept::NotOnDisk)
+        }
+        // Not unlinked inside the window: a power loss in it must leave the
+        // file as it was before it.
+        Keeping::InHeldStill if path.exists() => steps
+            .write(&gone_beside(path), &[])
+            .map_err(NotKept::Unchanged),
         Keeping::InHeldStill => Ok(()),
     }
 }
@@ -120,7 +144,11 @@ pub fn remove(steps: &dyn Steps, path: &Path, keeping: Keeping) -> Result<(), No
 /// it was last kept. With nothing beside it, syncs the file if it is there.
 fn settle(steps: &dyn Steps, file: &Path) -> std::io::Result<()> {
     let new = beside(file);
-    if new.exists() {
+    let gone = gone_beside(file);
+    if gone.exists() {
+        steps.remove(file)?;
+        steps.remove(&gone)?;
+    } else if new.exists() {
         steps.sync(&new)?;
         steps.rename(&new, file)?;
     } else if file.exists() {
@@ -133,9 +161,11 @@ fn settle(steps: &dyn Steps, file: &Path) -> std::io::Result<()> {
 /// held-still window left beside it is removed first, so that the file is as
 /// it was last made safe. None when there is no such file.
 pub fn read_kept(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
-    match std::fs::remove_file(beside(path)) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
-        _ => {}
+    for left in [beside(path), gone_beside(path)] {
+        match std::fs::remove_file(left) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
     }
     match std::fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
@@ -742,6 +772,7 @@ pub mod recording {
             let kept = [held.to_owned(), left];
             let directory = directory_of(held).to_owned();
             let aside = |file: &Path| PathBuf::from(format!("{}.new", file.display()));
+            let gone = |file: &Path| PathBuf::from(format!("{}.gone", file.display()));
             let is_allowed = |path: &Path| {
                 allowed
                     .iter()
@@ -770,7 +801,9 @@ pub mod recording {
                 for (index, step) in within.iter().enumerate() {
                     let fits = match step {
                         Step::Write(path) => {
-                            let ours = kept.iter().find(|file| *path == aside(file));
+                            let ours = kept
+                                .iter()
+                                .find(|file| *path == aside(file) || *path == gone(file));
                             if let Some(file) = ours {
                                 written.push(file.clone());
                             }
@@ -788,7 +821,12 @@ pub mod recording {
                             if ours {
                                 written.push(path.clone());
                             }
-                            ours || is_allowed(path)
+                            // What a window left beside a kept file, undone by
+                            // a later write or removal in it.
+                            let beside = kept
+                                .iter()
+                                .any(|file| *path == aside(file) || *path == gone(file));
+                            ours || beside || is_allowed(path)
                         }
                         Step::Sync(path) if *path == directory => index
                             .checked_sub(1)
@@ -966,6 +1004,55 @@ mod tests {
                 read_kept(&path).unwrap().as_deref(),
                 Some(&b"in a hold again"[..]),
                 "{lost:?}: once the window ended, the file as it left it"
+            );
+        }
+    }
+
+    /// A file removed inside a held-still window is, after a power loss in
+    /// the window of either kind, as it was before the window, as a write
+    /// there would be; once the window ended, it is gone. A start removes
+    /// what the window left beside it.
+    #[test]
+    fn a_power_loss_in_a_held_still_window_leaves_a_file_removed_in_it_as_it_was() {
+        use super::power_loss::{Lost, PowerLoss};
+        for lost in [Lost::Names, Lost::Bytes] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("left-over.json");
+            let kept = Kept::new(path.clone(), "what is left over");
+            let steps = PowerLoss::default();
+            let before = kept.generation();
+            kept.keep(
+                &steps,
+                before,
+                Content::Bytes(b"before".to_vec()),
+                Keeping::Synced,
+            );
+            let within = kept.generation();
+            kept.keep(&steps, within, Content::Gone, Keeping::InHeldStill);
+            steps.lose(lost);
+            assert_eq!(
+                read_kept(&path).unwrap().as_deref(),
+                Some(&b"before"[..]),
+                "{lost:?}: the file from before the window"
+            );
+            let beside: Vec<_> = std::fs::read_dir(directory.path())
+                .unwrap()
+                .flatten()
+                .map(|entry| entry.file_name())
+                .filter(|name| name != "left-over.json")
+                .collect();
+            assert!(
+                beside.is_empty(),
+                "{lost:?}: a start removes what the window left beside the file: {beside:?}"
+            );
+            let again = kept.generation();
+            kept.keep(&steps, again, Content::Gone, Keeping::InHeldStill);
+            kept.settle(&steps);
+            steps.lose(lost);
+            assert_eq!(
+                read_kept(&path).unwrap(),
+                None,
+                "{lost:?}: once the window ended, the file is gone"
             );
         }
     }
