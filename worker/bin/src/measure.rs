@@ -23,7 +23,9 @@ fn ticks(stat: &str) -> Option<Ticks> {
         .map(str::parse)
         .collect::<Result<_, _>>()
         .ok()?;
-    let all: u64 = counts.iter().sum();
+    // user, nice, system, idle, iowait, irq, softirq and steal: what follows
+    // (guest, guest_nice) is counted in user and nice already.
+    let all: u64 = counts.iter().take(8).sum();
     let idle = counts.get(3).copied().unwrap_or(0) + counts.get(4).copied().unwrap_or(0);
     Some(Ticks {
         busy: all - idle,
@@ -454,6 +456,42 @@ mod tests {
         assert!((load("3.00 2.00 1.00 1/100 42", 4).unwrap() - 0.75).abs() < 1e-9);
         let used = memory("MemTotal: 1000 kB\nMemFree: 10 kB\nMemAvailable: 250 kB\n").unwrap();
         assert!((used - 0.75).abs() < 1e-9);
+    }
+
+    /// The time the processors run machines is counted once: Linux counts a
+    /// guest's time in user and again in guest, and a niced guest's in nice
+    /// and again in guest_nice. A host whose processors run machines half
+    /// the time and are idle the rest is half busy. A line of a kernel that
+    /// gives fewer columns reads as well.
+    #[test]
+    fn a_host_s_time_running_machines_is_counted_busy_once() {
+        let before = ticks(
+            "cpu  0 0 0 0 0 0 0 0 0 0
+",
+        )
+        .unwrap();
+        let after = ticks(
+            "cpu  400 100 0 500 0 0 0 0 400 100
+",
+        )
+        .unwrap();
+        assert!(
+            (busy(before, after) - 0.5).abs() < 1e-9,
+            "{}",
+            busy(before, after)
+        );
+        let short = ticks(
+            "cpu  100 0 100 800
+",
+        )
+        .unwrap();
+        assert_eq!(
+            short,
+            Ticks {
+                busy: 200,
+                all: 1000
+            }
+        );
     }
 
     #[test]
