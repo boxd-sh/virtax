@@ -115,7 +115,9 @@ async fn a_capture_asked_of_a_run_that_ended_unseen_is_never_taken_of_the_next()
         waiting_of(&staged, "mch-run")
     );
     for _ in 0..2 {
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        // Judged once the worker has seen its marker and let the machine's
+        // captures go: from then on a capture agreed before it is never taken.
+        until_captures_let_go(&staged, "mch-run").await;
         let point = point_of(&staged, "pnt-run").expect("the point is there");
         assert!(
             !point.ready,
@@ -218,7 +220,7 @@ async fn from_the_thirteenth_rules_a_capture_asked_of_a_run_that_ended_unseen_fa
 
 /// Until the worker has seen its marker and lets `machine`'s captures be
 /// taken again: its kept file of held captures no longer names the machine.
-async fn until_captures_let_go(staged: &Staged, machine: &str) {
+pub(super) async fn until_captures_let_go(staged: &Staged, machine: &str) {
     let kept = staged.directory.path().join("captures_held.json");
     let let_go = tokio::time::timeout(PATIENCE, async {
         loop {

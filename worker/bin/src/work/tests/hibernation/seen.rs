@@ -7,7 +7,7 @@
 //! capture agreed while the worker was away comes to it only after the
 //! start again, every time.
 
-use super::run::{kill_vmm, point_of};
+use super::run::{kill_vmm, point_of, until_captures_let_go};
 use super::*;
 
 /// Holds the worker's own node before the next change the cluster agrees.
@@ -39,6 +39,27 @@ fn vmm_holds(staged: &Staged, machine: &str) -> bool {
                 .holding
                 .as_ref()
                 .is_some_and(|(held, _)| held.id == machine)
+        })
+}
+
+/// Whether a vmm runs `machine`: holds it and has started it, so that a
+/// worker stopped from then on finds its new run going on.
+fn vmm_runs(staged: &Staged, machine: &str) -> bool {
+    staged
+        .processes
+        .running
+        .lock()
+        .unwrap()
+        .values()
+        .any(|(_, vmm)| {
+            vmm.0
+                .lock()
+                .unwrap()
+                .holding
+                .as_ref()
+                .is_some_and(|(held, phase)| {
+                    held.id == machine && *phase == i32::from(machine::Phase::Running)
+                })
         })
 }
 
@@ -102,7 +123,12 @@ async fn a_capture_agreed_while_the_worker_was_away_and_seen_only_after_the_star
         || vmm_holds(&staged, machine),
     )
     .await;
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    let kept = staged.directory.path().join("held.json");
+    until(
+        "the worker proposes the marker its captures wait on",
+        || crate::work::MARKERS.lock().unwrap().get(&kept).is_some(),
+    )
+    .await;
     assert!(seen_here(&staged, "pnt-seen-late").is_none(), "still held");
     // The node applies the capture, and nothing agreed after it: not the
     // marker proposed after the start again, so the capture waits.
@@ -111,16 +137,15 @@ async fn a_capture_agreed_while_the_worker_was_away_and_seen_only_after_the_star
         seen_here(&staged, "pnt-seen-late").is_some()
     })
     .await;
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    until("the worker says the machine's captures wait", || {
+        crate::waiting::reason(&MachineId::from(machine), crate::waiting::Source::Held).is_some()
+    })
+    .await;
     assert_eq!(
         staged.states.last(machine),
         None,
         "no capture is taken of the machine while its captures wait"
     );
-    until("the worker says the machine's captures wait", || {
-        crate::waiting::reason(&MachineId::from(machine), crate::waiting::Source::Held).is_some()
-    })
-    .await;
     drop(held);
     until("the worker says why the point is never taken", || {
         captures_said(machine).is_some_and(|said| {
@@ -128,7 +153,7 @@ async fn a_capture_agreed_while_the_worker_was_away_and_seen_only_after_the_star
         })
     })
     .await;
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    until_captures_let_go(&staged, machine).await;
     let late = point_of(&staged, "pnt-seen-late").expect("the point is there");
     assert!(
         !late.ready && late.failed.is_none(),
@@ -154,20 +179,33 @@ async fn a_worker_that_stops_while_a_machine_s_captures_are_held_holds_them_agai
     asked(&staged, machine, "pnt-seen-again").await;
     staged.start_worker();
     until(
-        "the machine is started again while the worker's node is held",
-        || vmm_holds(&staged, machine),
+        "the machine runs again while the worker's node is held",
+        || vmm_runs(&staged, machine),
     )
     .await;
     staged.stop_worker().await;
     assert!(vmm_holds(&staged, machine), "the new run goes on");
     staged.start_worker();
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    // Started again, it holds the machine's captures once more and proposes a
+    // marker for them: its second under the same record.
+    let kept = staged.directory.path().join("held.json");
+    until(
+        "the worker started again holds the captures and proposes its marker",
+        || {
+            crate::work::MARKERS
+                .lock()
+                .unwrap()
+                .get(&kept)
+                .is_some_and(|markers| *markers >= 2)
+        },
+    )
+    .await;
     drop(held);
     until("the worker's node applies the capture", || {
         seen_here(&staged, "pnt-seen-again").is_some()
     })
     .await;
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    until_captures_let_go(&staged, machine).await;
     let late = point_of(&staged, "pnt-seen-again").expect("the point is there");
     assert!(
         !late.ready && late.failed.is_none(),
@@ -191,8 +229,8 @@ async fn a_worker_whose_held_machines_do_not_read_holds_every_machine_s_captures
     asked(&staged, machine, "pnt-seen-unread").await;
     staged.start_worker();
     until(
-        "the machine is started again while the worker's node is held",
-        || vmm_holds(&staged, machine),
+        "the machine runs again while the worker's node is held",
+        || vmm_runs(&staged, machine),
     )
     .await;
     staged.stop_worker().await;
@@ -203,13 +241,26 @@ async fn a_worker_whose_held_machines_do_not_read_holds_every_machine_s_captures
     )
     .expect("written");
     staged.start_worker();
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    // Started again, it holds the machine's captures once more and proposes a
+    // marker for them: its second under the same record.
+    let kept = staged.directory.path().join("held.json");
+    until(
+        "the worker started again holds the captures and proposes its marker",
+        || {
+            crate::work::MARKERS
+                .lock()
+                .unwrap()
+                .get(&kept)
+                .is_some_and(|markers| *markers >= 2)
+        },
+    )
+    .await;
     drop(held);
     until("the worker's node applies the capture", || {
         seen_here(&staged, "pnt-seen-unread").is_some()
     })
     .await;
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    until_captures_let_go(&staged, machine).await;
     let late = point_of(&staged, "pnt-seen-unread").expect("the point is there");
     assert!(
         !late.ready && late.failed.is_none(),
@@ -274,7 +325,9 @@ async fn a_hundred_machines_found_gone_in_one_pass_propose_one_marker() {
     let held = staged.directory.path().join("held.json");
     let markers = || crate::work::MARKERS.lock().unwrap().get(&held).copied();
     until("a marker is proposed", || markers().is_some()).await;
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    for machine in &machines {
+        until_captures_let_go(&staged, machine).await;
+    }
     assert_eq!(markers(), Some(1), "one marker for the pass");
     staged.down().await;
 }
