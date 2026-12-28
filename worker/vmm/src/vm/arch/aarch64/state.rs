@@ -254,7 +254,14 @@ pub fn run_on(_vm: &VmFd, vcpus: &[&VcpuFd], still: &Still) -> anyhow::Result<()
     Ok(())
 }
 
-pub fn save_chips(_vm: &VmFd, irqchip: &Irqchip) -> anyhow::Result<saved::Chips> {
+/// Nothing here is read before the processors.
+pub struct Early;
+
+pub fn chips_early(_vm: &VmFd, _irqchip: &Irqchip) -> anyhow::Result<Early> {
+    Ok(Early)
+}
+
+pub fn save_chips(_vm: &VmFd, irqchip: &Irqchip, _early: Early) -> anyhow::Result<saved::Chips> {
     let gic = match irqchip {
         Irqchip::V3(chip) => {
             let cpus = *chip.cpus.get().context("the GIC was never set up")?;

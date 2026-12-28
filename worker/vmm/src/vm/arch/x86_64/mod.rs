@@ -22,8 +22,8 @@ pub use layout::{COMEBACK, GENERATION, Stretch, ram};
 pub use legacy::{AcpiTimer as Timer, Clock};
 pub use shown::{NotShown, Shown};
 pub use state::{
-    Host, Still, msrs_carried, msrs_here, processor_as, restore_chips, restore_processor, run_on,
-    save_chips, save_processor, shown_here, shown_saved, still,
+    Host, Still, chips_early, msrs_carried, msrs_here, processor_as, restore_chips,
+    restore_processor, run_on, save_chips, save_processor, shown_here, shown_saved, still,
 };
 
 pub const ARCHITECTURE: crate::proto::saved::Architecture =

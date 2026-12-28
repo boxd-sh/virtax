@@ -577,3 +577,110 @@ async fn what_is_typed_in_while_the_state_is_read_goes_in_only_after() {
     stop.cancel();
     let _ = serving.await;
 }
+
+/// An edge raised on an IOAPIC pin while a paused machine's state is read,
+/// between the read of its interrupt controllers and of its processors, is
+/// in the state taken: in the IOAPIC's own, or in the local APIC it was
+/// delivered to. KVM's read of the IOAPIC leaves out what it delivered, so
+/// read after the processors' APICs such an edge would be in neither.
+#[cfg(target_arch = "x86_64")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root, KVM, and VIRTAX_TRY_KERNEL / VIRTAX_TRY_ROOT"]
+async fn an_edge_raised_while_the_state_is_read_is_in_the_state_taken() {
+    virtax_program::logs();
+    let kernel = wanted("VIRTAX_TRY_KERNEL");
+    let directory = tempfile::tempdir().unwrap();
+    let disk = directory.path().join("root.ext4");
+    std::fs::copy(wanted("VIRTAX_TRY_ROOT"), &disk).unwrap();
+    let blocks = directory.path().join("blocks.sock");
+    let vhost: PathBuf = directory.path().join("vhost");
+    std::fs::create_dir(&vhost).unwrap();
+    let size = 512 << 20;
+    let _daemon = serve_volume(
+        &disk,
+        &virtax_vmm::storage::socket(&vhost, &VolumeName::from(VOLUME)),
+        1,
+    );
+    let stop = CancellationToken::new();
+    let _serving = {
+        let (blocks, stop) = (blocks.clone(), stop.clone());
+        let router = Server::builder().add_service(StorageServer::new(StandIn {
+            volumes: BTreeSet::from([VOLUME.to_owned()]),
+            ledger: Arc::default(),
+        }));
+        tokio::spawn(async move { virtax_program::serve_unix(router, &blocks, stop).await })
+    };
+    while !blocks.exists() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let storage = Storage::new(&blocks, tokio::runtime::Handle::current());
+    let machine = machine(2, size, None);
+    let fittings = Fittings {
+        interrupt_controller: fitting::InterruptController::GicV3,
+        seen: None,
+        boot: fitting::Boot::Kernel {
+            kernel: kernel.into(),
+            command_line: String::from("console=ttyS0 root=/dev/vda rw init=/init panic=-1"),
+            initramfs: None,
+        },
+        taps: Default::default(),
+        memory: None,
+        files: Default::default(),
+        state: None,
+        assets: None,
+    };
+    let backing = Backing::File(Arc::new(memory::plain(size).unwrap()));
+    let (mut console, out) = Console::open();
+    let (vm, _ended) = tokio::task::spawn_blocking(move || {
+        start(&machine, &fittings, &backing, &storage, out, None)
+    })
+    .await
+    .unwrap();
+    console.wait(UP).await;
+    let _ = vm.pause();
+    // The serial port's pin, an edge the guest routes to a processor.
+    const PIN: u32 = 4;
+    virtax_vmm::vm::save_testing::set(Some(Box::new(|vm| {
+        vm.set_irq_line(PIN, true).expect("raised");
+        vm.set_irq_line(PIN, false).expect("lowered");
+    })));
+    let state = vm.save().expect("the state is taken");
+    virtax_vmm::vm::save_testing::set(None);
+    let chip = |bytes: &[u8]| -> kvm_bindings::kvm_irqchip {
+        assert_eq!(
+            bytes.len(),
+            std::mem::size_of::<kvm_bindings::kvm_irqchip>()
+        );
+        // SAFETY: the bytes are a kvm_irqchip the vmm saved, of its size.
+        unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast()) }
+    };
+    let chips = state.chips.expect("its chips");
+    let ioapic = chips
+        .irqchips
+        .iter()
+        .map(|bytes| chip(bytes))
+        .find(|chip| chip.chip_id == kvm_bindings::KVM_IRQCHIP_IOAPIC)
+        .expect("the IOAPIC");
+    // SAFETY: an IOAPIC's chip holds the IOAPIC's state.
+    let ioapic = unsafe { ioapic.chip.ioapic };
+    // SAFETY: each entry of the redirection table is a u64.
+    let entry = unsafe { ioapic.redirtbl[PIN as usize].bits };
+    assert_eq!(entry >> 16 & 1, 0, "the guest routes the pin: {entry:#x}");
+    let vector = usize::try_from(entry & 0xff).unwrap();
+    let in_ioapic = ioapic.irr & (1 << PIN) != 0;
+    let in_an_apic = state.processors.iter().any(|processor| {
+        let lapic = &processor.lapic;
+        [0x200, 0x100].iter().any(|base| {
+            let at = base + vector / 32 * 16;
+            let word = u32::from_le_bytes(lapic[at..at + 4].try_into().unwrap());
+            word & (1 << (vector % 32)) != 0
+        })
+    });
+    assert!(
+        in_ioapic || in_an_apic,
+        "the edge raised while the state was read is in neither the IOAPIC (irr {:#x}) nor any processor's APIC (vector {vector})",
+        ioapic.irr
+    );
+    drop(vm);
+    stop.cancel();
+}

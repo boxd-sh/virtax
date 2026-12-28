@@ -290,12 +290,14 @@ pub fn restore_processor(
     vcpu.set_cpuid2(&cpuid)
         .context("this host does not take the machine's CPUID")?;
     count_as(vcpu, saved)?;
-    vcpu.set_mp_state(read(&saved.mp_state, "processor state")?)
-        .context("this host does not take the machine's processor state")?;
     vcpu.set_regs(&read(&saved.regs, "registers")?)
         .context("this host does not take the machine's registers")?;
     vcpu.set_sregs(&read(&saved.sregs, "special registers")?)
         .context("this host does not take the machine's special registers")?;
+    // After the special registers: KVM makes a bootstrap processor at the
+    // reset vector runnable as they are set, whatever state it was given.
+    vcpu.set_mp_state(read(&saved.mp_state, "processor state")?)
+        .context("this host does not take the machine's processor state")?;
     let xsave: kvm_xsave = read(&saved.xsave, "XSAVE area")?;
     // SAFETY: the area is a whole kvm_xsave, the size KVM_SET_XSAVE reads.
     unsafe { vcpu.set_xsave(&xsave) }
@@ -472,8 +474,10 @@ pub fn run_on(vm: &VmFd, vcpus: &[&VcpuFd], still: &Still) -> anyhow::Result<()>
     Ok(())
 }
 
-pub fn save_chips(vm: &VmFd, _irqchip: &super::Irqchip) -> anyhow::Result<saved::Chips> {
-    let clock = vm.get_clock()?;
+/// The interrupt controllers, read before the processors (see `save_chips`).
+pub struct Early(Vec<Vec<u8>>);
+
+pub fn chips_early(vm: &VmFd, _irqchip: &super::Irqchip) -> anyhow::Result<Early> {
     let irqchips = CHIPS
         .iter()
         .map(|&chip_id| {
@@ -485,9 +489,20 @@ pub fn save_chips(vm: &VmFd, _irqchip: &super::Irqchip) -> anyhow::Result<saved:
             Ok(bytes(&chip))
         })
         .collect::<anyhow::Result<_>>()?;
+    Ok(Early(irqchips))
+}
+
+/// The machine's chips: its interrupt controllers as `early` read them,
+/// before the processors, and its clock now.
+pub fn save_chips(
+    vm: &VmFd,
+    _irqchip: &super::Irqchip,
+    early: Early,
+) -> anyhow::Result<saved::Chips> {
+    let clock = vm.get_clock()?;
     Ok(saved::Chips {
         clock: bytes(&clock),
-        irqchips,
+        irqchips: early.0,
         gic: Vec::new(),
         interrupt_controller: saved::InterruptController::GicV3.into(),
     })
@@ -838,6 +853,48 @@ mod tests {
     /// On KVM: the clock KVM gives a machine and its processors' TSCs, read
     /// when it is held still and set back after a while, read as they did
     /// then, and go on from there.
+    /// A bootstrap processor saved halted with its registers at the reset
+    /// vector (as a machine that halted processor 0 there) is restored halted:
+    /// its special registers are set before its state, since KVM makes such a
+    /// processor runnable as its special registers are set.
+    #[test]
+    #[ignore = "needs /dev/kvm"]
+    fn on_kvm_a_bootstrap_processor_saved_halted_at_the_reset_vector_is_restored_halted() {
+        let kvm = Kvm::new().expect("KVM");
+        let host = Host::new(&kvm).expect("the host");
+        let made = || {
+            let vm = kvm.create_vm().expect("a VM");
+            super::super::create(&vm, crate::fitting::InterruptController::GicV3, 1)
+                .expect("its interrupt controllers");
+            vm
+        };
+        let saving = made();
+        let first = saving.create_vcpu(0).expect("processor 0");
+        first
+            .set_cpuid2(&cpu::cpuid(&kvm, 0, 1).expect("this host's CPUID"))
+            .expect("KVM takes it");
+        let regs = first.get_regs().expect("its registers");
+        let sregs = first.get_sregs().expect("its special registers");
+        assert_eq!(
+            (regs.rip, sregs.cs.selector, sregs.cs.base),
+            (0xfff0, 0xf000, 0xffff_0000),
+            "a processor made anew is at the reset vector"
+        );
+        let mut saved = save_processor(&first, &host).expect("processor 0 is saved");
+        saved.mp_state = bytes(&kvm_bindings::kvm_mp_state {
+            mp_state: kvm_bindings::KVM_MP_STATE_HALTED,
+        });
+
+        let restoring = made();
+        let zero = restoring.create_vcpu(0).expect("processor 0");
+        restore_processor(&zero, &saved, &host).expect("restored");
+        assert_eq!(
+            zero.get_mp_state().expect("its state").mp_state,
+            kvm_bindings::KVM_MP_STATE_HALTED,
+            "it is restored halted, as it was saved"
+        );
+    }
+
     #[test]
     #[ignore = "needs /dev/kvm"]
     fn on_kvm_the_clocks_set_back_after_a_hold_leave_the_hold_out() {
