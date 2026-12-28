@@ -833,6 +833,27 @@ fn to_device(kind: libc::c_int, at: SocketAddr, device: Option<&str>) -> io::Res
             return Err(io::Error::last_os_error());
         }
     }
+    // The names' TCP socket binds past a connection closed on the same
+    // address and port, by this worker or the one that ran before it: the
+    // connection's TIME_WAIT would keep it off the port for a minute. A port
+    // another socket listens on is still refused. Not for UDP, where the
+    // option would let a second socket share the port.
+    if kind == libc::SOCK_STREAM {
+        let on: libc::c_int = 1;
+        // SAFETY: the option is a c_int of the size given, living across the call.
+        let set = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_REUSEADDR,
+                (&raw const on).cast(),
+                size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if set < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
     let address = libc::sockaddr_in {
         sin_family: libc::AF_INET as libc::sa_family_t,
         sin_port: at.port().to_be(),
@@ -1485,6 +1506,35 @@ mod tests {
         let reply = Message::from_vec(&reply).unwrap();
         assert_eq!(reply.metadata.id, 4242);
         assert_eq!(reply.metadata.response_code, ResponseCode::ServFail);
+    }
+
+    /// The names listen again at once where a worker before this one closed
+    /// a connection over TCP: the closed connection's TIME_WAIT on the port
+    /// does not keep the listener off it for its minute.
+    #[tokio::test]
+    async fn the_names_listen_again_at_once_where_a_connection_was_closed_before() {
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = free.local_addr().unwrap();
+        drop(free);
+        let (udp, tcp) = bound(at, None).expect("bound the first time");
+        let mut asker = tokio::net::TcpStream::connect(at).await.unwrap();
+        let (served, _) = tcp.accept().await.unwrap();
+        // The names close first, as a server does: the TIME_WAIT is theirs.
+        drop(served);
+        let mut rest = Vec::new();
+        let _ = asker.read_to_end(&mut rest).await;
+        drop(asker);
+        drop((udp, tcp));
+        bound(at, None).expect("bound again at once");
+    }
+
+    /// The names still cannot take a port another socket listens on.
+    #[tokio::test]
+    async fn the_names_do_not_take_a_port_another_listens_on() {
+        let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = other.local_addr().unwrap();
+        let refused = bound(at, None).err().map(|error| error.kind());
+        assert_eq!(refused, Some(io::ErrorKind::AddrInUse));
     }
 
     #[tokio::test]
