@@ -881,7 +881,7 @@ mod tests {
         let masterclock = stable(&vm) != 0;
         if !masterclock {
             crate::lacking::lacks(
-                "this host's KVM keeps no masterclock (its clocksource is not the TSC): that a hold leaves the clock stable is not tested here",
+                "this host's KVM keeps no masterclock (its clocksource is not the TSC): that a hold leaves the clock stable, and that each processor's TSC goes on from where it was held, are not tested here",
             );
         }
         let still = still(&vm, &held).expect("read");
@@ -906,12 +906,17 @@ mod tests {
                 "on a host whose KVM keeps a masterclock, the clocks set back after a hold leave KVM's clock stable (KVM_CLOCK_TSC_STABLE)"
             );
         }
-        for (vcpu, held) in vcpus.iter().zip(&still.processors) {
-            let (now, was) = (tsc(vcpu), held.tsc);
-            assert!(
-                now >= was && now - was < khz * 10,
-                "each TSC goes on from where it was held, not 300 ms later: {was} then {now} at {khz} kHz"
-            );
+        // A host with no masterclock may move a processor's TSC as its
+        // thread is taken up on another of the host's processors: what it
+        // reads after the set-back need not follow what was held.
+        if masterclock {
+            for (vcpu, held) in vcpus.iter().zip(&still.processors) {
+                let (now, was) = (tsc(vcpu), held.tsc);
+                assert!(
+                    now >= was && now - was < khz * 10,
+                    "each TSC goes on from where it was held, not 300 ms later: {was} then {now} at {khz} kHz"
+                );
+            }
         }
     }
 
