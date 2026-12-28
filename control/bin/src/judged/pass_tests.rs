@@ -43,15 +43,30 @@ async fn control_node_kek(
     .expect("the configuration reads");
     let node = virtax_cluster::Node::Control(common.controls[0].clone());
     let keep = keep.join("ctl-0");
-    let cluster = Arc::new(
-        match applies {
+    // A node opened again on the keep a node just stopped had waits until that
+    // one has let its store go (its last task ended), as long as it takes,
+    // within OPENED_AGAIN: the store is Locked until then.
+    let opening = std::time::Instant::now();
+    let cluster = Arc::new(loop {
+        let started = match applies {
             Some(applies) => {
-                virtax_cluster::Cluster::start_applying(node, common, &keep, applies).await
+                virtax_cluster::Cluster::start_applying(
+                    node.clone(),
+                    common.clone(),
+                    &keep,
+                    applies,
+                )
+                .await
             }
-            None => virtax_cluster::Cluster::start(node, common, &keep).await,
+            None => virtax_cluster::Cluster::start(node.clone(), common.clone(), &keep).await,
+        };
+        match started {
+            Err(error) if locked(&error) && opening.elapsed() < OPENED_AGAIN => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            started => break started.expect("the node starts"),
         }
-        .expect("the node starts"),
-    );
+    });
     tokio::time::timeout(Duration::from_secs(20), async {
         while !cluster.is_leader() {
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -60,6 +75,24 @@ async fn control_node_kek(
     .await
     .expect("it leads");
     cluster
+}
+
+/// How long a node opened again on a keep waits for the node before it to
+/// have let the keep's store go.
+const OPENED_AGAIN: Duration = Duration::from_secs(60);
+
+/// Whether a start was refused because the keep's store is still held: by a
+/// node on it that stopped and has not yet let it go.
+fn locked(error: &virtax_cluster::Unstarted) -> bool {
+    let virtax_cluster::Unstarted::Raft(
+        virtax_cluster::raft::Unstarted::State(io) | virtax_cluster::raft::Unstarted::Log(io),
+    ) = error
+    else {
+        return false;
+    };
+    io.get_ref()
+        .and_then(|inner| inner.downcast_ref::<fjall::Error>())
+        .is_some_and(|inner| matches!(inner, fjall::Error::Locked))
 }
 
 fn pair(name: &str) -> (String, String) {
