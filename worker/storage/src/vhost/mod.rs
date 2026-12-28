@@ -459,14 +459,16 @@ impl<B: Block> VhostUserBackendReqHandlerMut for Device<B> {
             });
         }
         let guest = Arc::new(GuestMemoryMmap::from_regions(mapped).map_err(queue_error)?);
-        if !self.mapped.hold(guest.clone()) {
-            return Err(Error::InvalidOperation("the vmm is gone"));
-        }
+        // The rings that run on the memory before are halted first: the new
+        // memory is held only once none of them takes another request of it.
         let running: Vec<usize> = (0..self.slots.len())
             .filter(|index| self.slots[*index].running.is_some())
             .collect();
         for index in &running {
             self.halt(*index);
+        }
+        if !self.mapped.hold(guest.clone()) {
+            return Err(Error::InvalidOperation("the vmm is gone"));
         }
         self.memory = Some(Memory { guest, mappings });
         tracing::debug!(regions = regions.len(), "guest memory mapped");
