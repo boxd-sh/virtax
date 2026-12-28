@@ -509,3 +509,48 @@ async fn a_session_that_ends_after_the_next_attaches_leaves_the_next_ones_socket
     answering.abort();
     server.stop().await;
 }
+
+/// An attach whose warm has ended when its volume is let go (dropped or
+/// given up here) is refused, and nothing is served for the volume: an
+/// attachment is registered only while nothing let the volume go since the
+/// attach began.
+#[tokio::test]
+async fn an_attach_whose_volume_is_let_go_after_its_warm_is_refused_and_serves_nothing() {
+    let server = Server::start().await;
+    let mut worker = server.talk().await;
+    let pause = virtax_storage::attach_paused::after_warm("disk-let-go");
+    let attaching = tokio::spawn({
+        let mut storage = server.storage();
+        async move {
+            storage
+                .attach(AttachRequest {
+                    volume: "disk-let-go".to_owned(),
+                    r#as: "data".to_owned(),
+                    machine: String::new(),
+                })
+                .await
+        }
+    });
+    worker.answer_volume("disk-let-go", 1 << 20).await;
+    tokio::time::timeout(Duration::from_secs(10), pause.reached.notified())
+        .await
+        .expect("the attach's warm ends");
+    worker.order(ordered::Order::Drop(virtax_storage::OrderDrop {
+        volume: "disk-let-go".to_owned(),
+        removed: false,
+    }));
+    assert!(matches!(worker.told().await, told::Told::Dropped(_)));
+    pause.go.notify_one();
+    let attached = tokio::time::timeout(Duration::from_secs(10), attaching)
+        .await
+        .expect("the attach is answered")
+        .unwrap();
+    let socket = virtax_storage::vhost_socket(&server.blocks(), &"disk-let-go".into());
+    assert!(
+        attached.is_err(),
+        "an attach of a volume let go since it began is refused: {attached:?}"
+    );
+    assert!(!socket.exists(), "nothing is served for it");
+    drop(worker);
+    server.stop().await;
+}

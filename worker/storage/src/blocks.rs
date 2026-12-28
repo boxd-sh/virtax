@@ -166,9 +166,18 @@ struct Inner {
     /// a session that ends removes its own socket and never one a later
     /// session of the volume bound at the same path.
     sockets: Mutex<HashMap<VolumeName, u64>>,
+    /// How many times each volume was let go of here (dropped, given up or
+    /// let go as removed), counted with `attached` held: an attach registers
+    /// its attachment only if none came since it began, so that no vmm is
+    /// served a volume let go of while its attach was under way.
+    let_gos: Mutex<HashMap<VolumeName, u64>>,
 }
 
 impl Inner {
+    /// How many times `volume` was let go of here so far.
+    fn let_gos(&self, volume: &VolumeName) -> u64 {
+        locked(&self.let_gos).get(volume).copied().unwrap_or(0)
+    }
     /// The volume's count of writes on their way to its disk, kept while a
     /// session of it may still have one: one for every session of it.
     fn landing_of(&self, volume: &VolumeName) -> Arc<vhost::Landing> {
@@ -341,6 +350,7 @@ impl Blocks {
                 generations: AtomicU64::new(started_numbering()),
                 changing: tokio::sync::Mutex::new(()),
                 sockets: Mutex::new(HashMap::new()),
+                let_gos: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -370,7 +380,13 @@ impl Blocks {
     }
 
     pub fn let_go(&self, volume: &VolumeName, why: LetGo) {
-        let attachment = locked(&self.inner.attached).remove(volume);
+        let attachment = {
+            let mut attached = locked(&self.inner.attached);
+            *locked(&self.inner.let_gos)
+                .entry(volume.clone())
+                .or_default() += 1;
+            attached.remove(volume)
+        };
         if let Some(attachment) = attachment {
             let (level, said) = why.said();
             match level {
@@ -411,6 +427,8 @@ impl Blocks {
         volume: VolumeName,
         block: BlockName,
     ) -> Result<u64, Refused> {
+        let let_gos = self.inner.let_gos(&volume);
+        let let_go_since = || self.inner.let_gos(&volume) != let_gos;
         let engine = self.inner.engine.clone();
         let warming = volume.clone();
         let disk = tokio::task::spawn_blocking(move || engine.warm(&warming))
@@ -421,7 +439,13 @@ impl Blocks {
                 EngineError::Unanswered(_) | EngineError::Stopped => Cause::Stopping.into(),
                 other => Cause::Engine(other).into(),
             })?;
+        #[cfg(feature = "testing")]
+        paused::reached(volume.as_str()).await;
         let _changing = self.inner.changing.lock().await;
+        if let_go_since() {
+            tracing::info!(%volume, %pid, "the volume was let go of here while the vmm's attach was under way: it is not served");
+            return Err(Refused::NoSuchVolume);
+        }
         let earlier = {
             let mut attached = locked(&self.inner.attached);
             match attached.get_mut(&volume) {
@@ -497,19 +521,33 @@ impl Blocks {
             .spawn(move || serving.run())
             .map_err(io)?;
         let watcher = watch(self.inner.clone(), volume.clone(), generation, process);
-        locked(&self.inner.attached).insert(
-            volume.clone(),
-            Attachment {
-                pid,
-                machine,
-                process: kept,
-                generation,
-                number: generation + 1,
-                ending,
-                thread: Some(thread),
-                watcher: Some(watcher),
-            },
-        );
+        let attachment = Attachment {
+            pid,
+            machine,
+            process: kept,
+            generation,
+            number: generation + 1,
+            ending,
+            thread: Some(thread),
+            watcher: Some(watcher),
+        };
+        let refused = {
+            let mut attached = locked(&self.inner.attached);
+            match let_go_since() {
+                true => Some(attachment),
+                false => {
+                    attached.insert(volume.clone(), attachment);
+                    None
+                }
+            }
+        };
+        if let Some(attachment) = refused {
+            tracing::info!(%volume, %pid, "the volume was let go of here while the vmm's attach was under way: what was begun for it ends, and it is not served");
+            tokio::task::spawn_blocking(move || attachment.end())
+                .await
+                .map_err(|_| Cause::Stopping)?;
+            return Err(Refused::NoSuchVolume);
+        }
         tracing::info!(%volume, %pid, attachment = generation + 1, "attached");
         self.inner
             .link
@@ -798,6 +836,47 @@ impl crate::storage_server::Storage for Blocks {
             detached: volume.into(),
             superseded,
         }))
+    }
+}
+
+/// For a test: an attach of a volume named here waits, once its warm has
+/// ended and before it takes the attach lock, until the test lets it go on.
+#[cfg(feature = "testing")]
+pub mod paused {
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use tokio::sync::Notify;
+
+    /// Notified when the attach has reached the pause; notify `go` to let
+    /// it go on.
+    #[derive(Default)]
+    pub struct Pause {
+        pub reached: Notify,
+        pub go: Notify,
+    }
+
+    static PAUSES: Mutex<Vec<(String, Arc<Pause>)>> = Mutex::new(Vec::new());
+
+    /// The next attach of `volume` pauses after its warm.
+    pub fn after_warm(volume: &str) -> Arc<Pause> {
+        let pause = Arc::new(Pause::default());
+        PAUSES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((volume.to_owned(), Arc::clone(&pause)));
+        pause
+    }
+
+    pub(super) async fn reached(volume: &str) {
+        let pause = {
+            let mut pauses = PAUSES.lock().unwrap_or_else(PoisonError::into_inner);
+            let at = pauses.iter().position(|(paused, _)| paused == volume);
+            at.map(|at| pauses.remove(at).1)
+        };
+        if let Some(pause) = pause {
+            pause.reached.notify_one();
+            pause.go.notified().await;
+        }
     }
 }
 
