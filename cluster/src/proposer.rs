@@ -939,13 +939,25 @@ pub(crate) fn changes_nothing(state: &crate::state::State, change: &Change) -> O
 #[cfg(test)]
 mod unchanged_tests;
 
+/// The most a worker's memory in use is recorded off by, but on a worker of
+/// more than 100 GiB.
 const IN_USE_STEP: u64 = 1 << 30;
+/// The least it is recorded off by, as the other figures are.
+const IN_USE_LEAST: u64 = 64 << 20;
 
+/// Whether a worker's memory in use, `told`, has moved enough from what is
+/// recorded to be recorded again: by more than a fiftieth of the worker's
+/// memory `total`, at least [`IN_USE_LEAST`] and at most [`IN_USE_STEP`];
+/// on a worker of more than 100 GiB, by more than a hundredth. Placement
+/// reads it, so a small worker's is read close to what it is.
 fn in_use_moved(recorded: Option<u64>, told: u64, total: u64) -> bool {
     let Some(recorded) = recorded else {
         return true;
     };
-    recorded.abs_diff(told) > IN_USE_STEP.max(total / 100)
+    let step = (total / 50)
+        .clamp(IN_USE_LEAST, IN_USE_STEP)
+        .max(total / 100);
+    recorded.abs_diff(told) > step
 }
 
 const FIGURE_STEP: u64 = 64 << 20;
