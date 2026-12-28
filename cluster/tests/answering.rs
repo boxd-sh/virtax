@@ -503,8 +503,13 @@ async fn a_follower_that_stops_answering_while_the_leader_waits_is_brought_up_to
         let noticed = || {
             said.lines("the leader cannot bring a node up to date", fronts[lost]) > 0
         };
-        while !noticed() && watching.elapsed() < SOON {
+        // The lag is read at least once: a leader that says so before the
+        // first read still counts how far behind the node is.
+        loop {
             most_behind = most_behind.max(lag_of(&nodes[leader].cluster, lost_id));
+            if noticed() || watching.elapsed() >= SOON {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let shown = noticed();
