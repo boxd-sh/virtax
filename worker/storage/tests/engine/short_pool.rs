@@ -180,6 +180,7 @@ impl Moving {
 /// within a minute, a failure naming `what` with the state and the last
 /// decisions about room of each of `layers` on `engine`.
 fn within_a_minute<T: Send + 'static>(
+    place: &Place,
     what: &str,
     engine: &Engine,
     layers: &[&str],
@@ -192,20 +193,45 @@ fn within_a_minute<T: Send + 'static>(
     receiver
         .recv_timeout(Duration::from_secs(60))
         .unwrap_or_else(|_| {
-            // A write that does not end says where it stands: each layer's
-            // state and last decisions about room.
+            // A write that does not end says where it stands: the pool's
+            // free segments and the reserve, and each layer's places held in
+            // the record, state (its last loan refused: `unlent`, as
+            // needed and returns) and last decisions about room.
+            let (free, kept) = {
+                let state = place.record.state.lock().expect("record");
+                (state.free(), state.kept)
+            };
             let said: Vec<String> = layers
                 .iter()
                 .map(|layer| {
                     format!(
-                        "{layer}: {:?}\nits last decisions about room:\n{}",
+                        "{layer}: {} places held\n{:?}\nits last decisions about room:\n{}",
+                        held_places(place, layer),
                         stats(engine, layer),
                         engine.traced(&LayerName::from(*layer)).join("\n")
                     )
                 })
                 .collect();
-            panic!("{what} did not end within a minute: {}", said.join("\n"))
+            panic!(
+                "{what} did not end within a minute: the pool has {free} free segments, {kept} kept\n{}",
+                said.join("\n")
+            )
         })
+}
+
+/// How many places the record holds for `layer`: its log's and its
+/// checkpoints'.
+fn held_places(place: &Place, layer: &str) -> usize {
+    let layer = AnyLayer::Disk(LayerName::from(layer));
+    place
+        .record
+        .state
+        .lock()
+        .expect("record")
+        .segments
+        .iter()
+        .filter(|segment| segment.layer() == Some(&layer))
+        .count()
 }
 
 /// Writes a MiB at each `(at, seed)` of `writes`, each flushed, on a thread
@@ -407,6 +433,7 @@ fn at_the_reserve_slowed(cleaned: bool, paced: bool, slowed: Duration, outside: 
         hand_back(&place, usize::MAX);
     }
     let model = within_a_minute(
+        &place,
         "the guest's writes once room came",
         &source,
         &["v-0"],
@@ -1266,6 +1293,7 @@ fn a_layer_a_segment_short_of_its_room_when_its_push_lagged_waits_for_one_from_o
     // The ninth place the way to the end state takes.
     hand_back(&place, 1);
     let model = within_a_minute(
+        &place,
         "the guest's write once a segment came",
         &source,
         &["v-0"],
@@ -1368,6 +1396,7 @@ fn live_layers_at_the_reserve_all_drain() {
     }
     hand_back(&place, usize::MAX);
     let disks = within_a_minute(
+        &place,
         "the layers' writes once room came",
         &source,
         &names.iter().map(String::as_str).collect::<Vec<_>>(),
@@ -1459,9 +1488,13 @@ fn at_a_pool_with_no_reserve_left_writes_wait_without_spinning() {
             }
         });
     }
-    let model = within_a_minute("the writes once room came", &source, &["v-0"], move || {
-        writing.join().expect("the writes")
-    });
+    let model = within_a_minute(
+        &place,
+        "the writes once room came",
+        &source,
+        &["v-0"],
+        move || writing.join().expect("the writes"),
+    );
     settle(&source);
     model.check(&disk);
 }
@@ -1708,6 +1741,7 @@ fn gradually_short(paced: bool, cleaned: bool) {
     }
     hand_back(&place, usize::MAX);
     let disks = within_a_minute(
+        &place,
         "the writes once room came",
         &source,
         &names.iter().map(String::as_str).collect::<Vec<_>>(),
@@ -4277,7 +4311,7 @@ fn a_write_waiting_behind_the_longest_backoff_goes_on_once_its_layer_gives_back(
     eprintln!(
         "virtax-backoff: room asked for {after:?} after the give-back, {early:?} before the backoff's next ask"
     );
-    within_a_minute("the write, its room taken", &source, &["v-0"], {
+    within_a_minute(&place, "the write, its room taken", &source, &["v-0"], {
         let writing = writing;
         move || writing.join().expect("the write")
     })
@@ -4377,6 +4411,7 @@ fn a_write_waiting_after_another_wrote_over_its_fresh_data_is_paid_with_that_seg
     source.hold_cleaning(true);
     hand_back(&place, 3);
     let mut model = within_a_minute(
+        &place,
         "A's write, with room from outside",
         &source,
         &["v-0"],
@@ -4687,6 +4722,7 @@ fn a_write_landing_while_another_waits_re_bases_the_making_of_room() {
     let mut model = {
         let disk = Arc::clone(&disk);
         within_a_minute(
+            &place,
             "A's writes, landing while B waits",
             &source,
             &["v-0"],
@@ -4897,6 +4933,7 @@ fn the_age_of_a_wait_is_the_oldest_write_waiting_now() {
     }
     hand_back(&place, 4);
     within_a_minute(
+        &place,
         "the second write, with room from outside",
         &source,
         &["v-0"],
@@ -5084,11 +5121,17 @@ fn waiting_writes_do_not_wake_each_other(writers: u64) {
         "the writes wait: {unfinished} of {writers} unfinished, {waiting} waiting"
     );
     hand_back(&place, usize::MAX);
-    within_a_minute("the writes once room came", &source, &["v-0"], move || {
-        for thread in threads {
-            thread.join().expect("a write");
-        }
-    });
+    within_a_minute(
+        &place,
+        "the writes once room came",
+        &source,
+        &["v-0"],
+        move || {
+            for thread in threads {
+                thread.join().expect("a write");
+            }
+        },
+    );
     for writer in 0..writers {
         let mut read = vec![0; each as usize];
         disk.read(writer * each, &mut read).expect("a read");
@@ -5200,9 +5243,15 @@ fn a_write_waiting_for_room_whose_session_ends_is_not_written_and_others_wait_on
         "nothing is appended while the other write waits"
     );
     hand_back(&place, usize::MAX);
-    within_a_minute("the write once room came", &source, &["v-0"], move || {
-        going_on.join().expect("a write");
-    });
+    within_a_minute(
+        &place,
+        "the write once room came",
+        &source,
+        &["v-0"],
+        move || {
+            going_on.join().expect("a write");
+        },
+    );
     // The model has the write of no session and not the other: the disk
     // reads as it says.
     model.wrote(each, &pattern(22, each as usize));
@@ -5351,7 +5400,7 @@ fn a_write_waiting_for_room_asks_at_once_when_another_layer_gives_room_back() {
     eprintln!("virtax-room-back: room asked for {after:?} after another layer's give-back");
     // The write wants more than the one segment w gave back.
     hand_back(&place, usize::MAX);
-    within_a_minute("the write, its room taken", &source, &["v-0"], {
+    within_a_minute(&place, "the write, its room taken", &source, &["v-0"], {
         let writing = writing;
         move || writing.join().expect("the write")
     })
@@ -5458,11 +5507,17 @@ fn room_coming_back_in_a_stream_of_small_returns_asks_no_more_than_once_in_50_ms
     hand_back(&place, usize::MAX);
     let layers: Vec<String> = (0..LAYERS).map(|index| format!("v{index}-0")).collect();
     let layers: Vec<&str> = layers.iter().map(String::as_str).collect();
-    within_a_minute("the writes once room came", &source, &layers, move || {
-        for thread in writing {
-            thread.join().expect("a write");
-        }
-    });
+    within_a_minute(
+        &place,
+        "the writes once room came",
+        &source,
+        &layers,
+        move || {
+            for thread in writing {
+                thread.join().expect("a write");
+            }
+        },
+    );
 }
 
 /// A push that failed for want of a segment waits to try again; room that
