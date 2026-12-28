@@ -112,10 +112,10 @@ pub struct Shared {
     pub between_store_reads: Mutex<Option<StoreReadsHook>>,
 }
 
-#[cfg(feature = "testing")]
 /// What [`Shared::lost`] tells: the layer, and why it can go on no more.
 pub type LostHook = Arc<dyn Fn(&super::cluster::LayerName, &str) + Send + Sync>;
 
+#[cfg(feature = "testing")]
 pub type StoreReadsHook = Arc<dyn Fn(&crate::identity::Identity) + Send + Sync>;
 
 /// Counts the moments a local copy may have become droppable (something
