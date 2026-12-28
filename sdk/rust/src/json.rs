@@ -562,6 +562,11 @@ impl Serialize for Error {
 fn invalid<M: SerializeMap>(failure: &Invalid, out: &mut Object<M>) -> Result<(), M::Error> {
     match failure {
         Invalid::NameTwice { name } | Invalid::NotAName { name } => out.field("name", name),
+        Invalid::NodeNameTooLong { length, most } => {
+            out.field("length", length)?;
+            out.field("most", most)
+        }
+        Invalid::WorkerNotAtAnIpv4Address { at } => out.field("at", at),
         Invalid::NothingToRun { disk } => out.field("disk", disk),
         Invalid::NotSmaller { size } => out.field("size", size),
         Invalid::NotASignal { signal } => out.field("signal", signal),

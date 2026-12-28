@@ -726,3 +726,18 @@ message KeptNetwork {
   // it was made and as its targets were last changed.
   optional virtax.machine.Extern extern = 7;
 }
+
+// The control API's join refuses these two, so they are in this file, which
+// the API's own files import, and every SDK names them.
+
+// A join refused for its node's name: longer than a name in DNS may be.
+message NodeNameTooLong {
+  uint64 length = 1;
+  uint64 most = 2;
+}
+
+// A join of a worker refused for its address: a host name or an IPv6
+// address, where the packet path to its machines is IPv4.
+message WorkerNotAtAnIpv4Address {
+  string at = 1;
+}

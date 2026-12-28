@@ -130,6 +130,7 @@ __all__ = [
     "NoTargets",
     "NoTargetsMissing",
     "NodeNameTaken",
+    "NodeNameTooLong",
     "NotABlock",
     "NotACertificate",
     "NotAKey",
@@ -200,6 +201,7 @@ __all__ = [
     "Unreachable",
     "Unrecognized",
     "VirtaxError",
+    "WorkerNotAtAnIpv4Address",
     "WorkerOtherArchitecture",
     "WrongPhase",
     "ZoneInUse",
@@ -793,6 +795,24 @@ class Loop(InvalidFailure):
 
     names: ClassVar[tuple[str, ...]] = ("virtax.control.fs.Loop",)
     path: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class NodeNameTooLong(InvalidFailure):
+    """A node's name is longer than a name in DNS may be: a join under it is refused before anything is proposed."""
+
+    names: ClassVar[tuple[str, ...]] = ("virtax.cluster.NodeNameTooLong",)
+    length: int
+    most: int
+
+
+@dataclass(frozen=True, slots=True)
+class WorkerNotAtAnIpv4Address(InvalidFailure):
+    """A worker joins at an IPv4 address, as the packet path to its machines is IPv4: a join of a worker at a host
+    name or an IPv6 address is refused before anything is proposed."""
+
+    names: ClassVar[tuple[str, ...]] = ("virtax.cluster.WorkerNotAtAnIpv4Address",)
+    at: str
 
 
 @dataclass(frozen=True, slots=True)

@@ -29,6 +29,39 @@ fn table() -> Vec<Sent> {
     vec![
         Sent {
             code: Code::InvalidArgument,
+            sentence: "a node's name is at most 253 bytes",
+            name: "virtax.cluster.NodeNameTooLong",
+            detail: cluster::NodeNameTooLong {
+                length: 300,
+                most: 253,
+            }
+            .encode_to_vec(),
+            shown: &["length 300", "most 253"],
+            class: Class::Invalid,
+            is: |e| {
+                matches!(
+                    e,
+                    Error::Invalid(Invalid::NodeNameTooLong {
+                        length: 300,
+                        most: 253
+                    })
+                )
+            },
+        },
+        Sent {
+            code: Code::InvalidArgument,
+            sentence: "a worker joins at an IPv4 address, as the packet path to its machines is IPv4: neither a host name nor an IPv6 address will do (a control node's may be either)",
+            name: "virtax.cluster.WorkerNotAtAnIpv4Address",
+            detail: cluster::WorkerNotAtAnIpv4Address {
+                at: "worker-3.example.com".into(),
+            }
+            .encode_to_vec(),
+            shown: &["at worker-3.example.com"],
+            class: Class::Invalid,
+            is: |e| matches!(e, Error::Invalid(Invalid::WorkerNotAtAnIpv4Address { at }) if at == "worker-3.example.com"),
+        },
+        Sent {
+            code: Code::InvalidArgument,
             sentence: "two devices of a machine have the same name",
             name: "virtax.machine.NameTwice",
             detail: model::NameTwice {

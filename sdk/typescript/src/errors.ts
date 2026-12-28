@@ -72,6 +72,10 @@ export type Failure = { readonly message: string } & (
   | { class: "conflict"; code: "store-in-use"; store: StoreId }
   | { class: "conflict"; code: "no-init-inside"; machine: MachineId }
   | { class: "invalid"; code: "name-twice"; name: string }
+  /** A join under a node's name longer than a name in DNS may be (253 bytes), refused before anything is proposed. */
+  | { class: "invalid"; code: "node-name-too-long"; length: number; most: number }
+  /** A join of a worker at a host name or an IPv6 address: a worker joins at an IPv4 address, as the packet path to its machines is IPv4. */
+  | { class: "invalid"; code: "worker-not-at-an-ipv4-address"; at: string }
   | { class: "invalid"; code: "rule-not-read"; rule: number; what: "action" | "to" | "protocol" | "ports" }
   | { class: "invalid"; code: "not-given"; field: string }
   | { class: "invalid"; code: "not-a-worker"; node: NodeName }
