@@ -914,6 +914,11 @@ impl Inner {
             }
             (StatusCode::SERVICE_UNAVAILABLE | StatusCode::TOO_MANY_REQUESTS, _)
             | (_, Some(Code::SlowDown)) => Error::SlowDown { retry_after },
+            // The store gave up waiting on the request, as S3 does with a 400
+            // RequestTimeout: a passing fault, asked again as a timeout.
+            (StatusCode::REQUEST_TIMEOUT, _) | (_, Some(Code::RequestTimeout)) => {
+                Error::Timeout(crate::Phase::Stall)
+            }
             (_, Some(Code::InvalidWriteOffset)) => Error::WrongOffset,
             (_, Some(Code::TooManyParts)) => Error::TooManyParts,
             (_, Some(Code::ExpiredToken)) => {
