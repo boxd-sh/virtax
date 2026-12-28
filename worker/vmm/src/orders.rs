@@ -566,6 +566,36 @@ fn taken_on(fittings: &Fittings) -> Result<Option<SeenName>, Status> {
     }
 }
 
+/// Whether a state taken on the assets `taken` names is restored over the
+/// vmm built ahead over `prepared_on`.
+/// As a start from a state ([`taken_on`]): a state that names no assets is
+/// carried on over no others, and one that names them wrongly not at all.
+fn restored_over(taken: &str, prepared_on: Option<&SeenName>) -> Result<(), Status> {
+    if taken.is_empty() {
+        return match prepared_on {
+            Some(prepared_on) => Err(failure(
+                Code::FailedPrecondition,
+                format!(
+                    "the state names no assets: it was saved before states named the assets they were taken on, and it is carried on over no others, not the {prepared_on} this vmm was built over"
+                ),
+                "virtax.vmm.OtherAssets",
+                &proto::OtherAssets {
+                    taken: String::new(),
+                    handed: Some(prepared_on.to_string()),
+                },
+            )),
+            None => Ok(()),
+        };
+    }
+    let taken = taken.parse::<SeenName>().map_err(|error| {
+        Status::invalid_argument(format!("the state names its assets wrongly: {error}"))
+    })?;
+    match prepared_on == Some(&taken) {
+        true => Ok(()),
+        false => Err(other_assets(&taken, prepared_on)),
+    }
+}
+
 fn ungained(at: &str, error: Ungained) -> Status {
     match error {
         Ungained::AlreadyThere => failure(
@@ -858,16 +888,9 @@ impl Shared {
             bytes = saved.len(),
             "the machine's state is read"
         );
-        if let Some(taken) = (!state.assets.is_empty())
-            .then(|| state.assets.parse::<SeenName>().ok())
-            .flatten()
-        {
-            let prepared_on = held.assets.as_ref().map(Shown::name);
-            if prepared_on != Some(&taken) {
-                let refused = other_assets(&taken, prepared_on);
-                held.prepared = Some((prepared, ended));
-                return Err(refused);
-            }
+        if let Err(refused) = restored_over(&state.assets, held.assets.as_ref().map(Shown::name)) {
+            held.prepared = Some((prepared, ended));
+            return Err(refused);
         }
         match prepared.restore(&state, paused) {
             Ok(vm) => {
