@@ -25,6 +25,9 @@ mod bench;
 #[path = "gateways/ending.rs"]
 mod ending;
 
+#[path = "gateways/signing_in.rs"]
+mod signing_in;
+
 fn key(seed: u8) -> PrivateKey {
     PrivateKey::new(
         KeypairData::Ed25519(Ed25519Keypair::from_seed(&[seed; 32])),
