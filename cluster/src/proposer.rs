@@ -614,39 +614,36 @@ pub struct Nodes {
     fabric: Arc<crate::fabric::Fabric>,
 }
 
-fn parse_v4(text: &str) -> Option<(u32, u32)> {
-    let (address, prefix) = text.split_once('/').unwrap_or((text, "32"));
-    let address: std::net::Ipv4Addr = address.parse().ok()?;
-    let prefix: u32 = prefix.parse().ok().filter(|prefix| *prefix <= 32)?;
-    Some((u32::from(address), prefix))
+/// The address of an ingress node's address as it says it: an IPv4 or IPv6
+/// address, with or without the length of its block.
+fn address_of(text: &str) -> Option<std::net::IpAddr> {
+    text.split_once('/')
+        .map_or(text, |(address, _)| address)
+        .parse()
+        .ok()
 }
 
-fn within(address: u32, block: &str) -> bool {
-    parse_v4(block).is_some_and(|(base, prefix)| {
-        let mask = u32::MAX.checked_shl(32 - prefix).unwrap_or(0);
-        address & mask == base & mask
-    })
-}
-
+/// The ranges each of an ingress node's `addresses` is in, IPv4 and IPv6
+/// alike, an address once for each range whose blocks have it.
 fn held(
     ranges: &[crate::configuration::RangeConfig],
     addresses: &[String],
 ) -> Vec<crate::proto::RangeHeld> {
     let mut held: Vec<crate::proto::RangeHeld> = addresses
         .iter()
-        .filter_map(|text| parse_v4(text))
-        .flat_map(|(address, _)| {
+        .filter_map(|text| address_of(text))
+        .flat_map(|address| {
             ranges
                 .iter()
                 .filter(move |range| {
-                    range
-                        .blocks
-                        .iter()
-                        .any(|block| within(address, block.as_str()))
+                    range.blocks.iter().any(|block| {
+                        crate::apply::public::Block::parse(block.as_str())
+                            .is_some_and(|block| block.contains(address))
+                    })
                 })
                 .map(move |range| crate::proto::RangeHeld {
                     range: range.name.to_string(),
-                    address: std::net::Ipv4Addr::from(address).to_string(),
+                    address: address.to_string(),
                     r#use: match range.r#use {
                         crate::configuration::RangeUse::Ports => crate::proto::RangeUse::Ports,
                         crate::configuration::RangeUse::Hosts => crate::proto::RangeUse::Hosts,
