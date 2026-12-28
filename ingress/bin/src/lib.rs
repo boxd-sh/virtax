@@ -38,6 +38,9 @@ pub struct Flags {
     pub pins: PathBuf,
     /// A single node's pins, whose set of ports this node keeps.
     pub single_node_pins: Option<PathBuf>,
+    /// For tests that run the node without root: given no edge, it joins no
+    /// network, and so reaches no machine.
+    pub without_network: bool,
 }
 
 pub async fn run(flags: Flags) -> anyhow::Result<()> {
@@ -65,6 +68,7 @@ pub async fn run(flags: Flags) -> anyhow::Result<()> {
         .collect();
 
     let stop = virtax_program::stop_on_signals()?;
+    let for_tests = flags.state.is_some() || flags.without_network;
     let (cluster, learned) = match flags.state {
         Some(path) => (
             Cluster::new(node, common)?,
@@ -95,8 +99,8 @@ pub async fn run(flags: Flags) -> anyhow::Result<()> {
             std::path::Path::new(UNANSWERED),
         );
     }
-    let _carried = match cards.is_empty() {
-        false => Some(public::serve(
+    let _carried = match joins_the_network(for_tests, &cards) {
+        true => Some(public::serve(
             public::settings(
                 &this,
                 addresses.as_str(),
@@ -111,7 +115,7 @@ pub async fn run(flags: Flags) -> anyhow::Result<()> {
             learned.clone(),
             stop.clone(),
         )?),
-        true => None,
+        false => None,
     };
     let inside = match flags.fake_init {
         Some(root) => {
@@ -169,4 +173,30 @@ pub async fn run(flags: Flags) -> anyhow::Result<()> {
     cluster.stop().await;
     served?;
     Ok(())
+}
+
+/// Whether the node joins the cluster's network at its start: always, edge
+/// card or not, as it reaches the machines it serves over that network alone;
+/// an edge card is only where public ports arrive. A host that cannot carry
+/// the network stops the node at its start, saying what it lacks. Only a node
+/// started for tests (its state read from a file, or `--without-network`),
+/// given no edge, does not, so that it runs without root.
+pub fn joins_the_network(for_tests: bool, cards: &[virtax_network::CardName]) -> bool {
+    !for_tests || !cards.is_empty()
+}
+
+#[cfg(test)]
+mod joins_tests {
+    use super::joins_the_network;
+
+    /// A node joins its network with an edge card or without one; only one
+    /// started for tests, given none, does not.
+    #[test]
+    fn a_node_joins_the_network_whether_or_not_it_is_given_an_edge() {
+        let card: virtax_network::CardName = "enp1s0".parse().expect("a card");
+        assert!(joins_the_network(false, &[]));
+        assert!(joins_the_network(false, std::slice::from_ref(&card)));
+        assert!(joins_the_network(true, std::slice::from_ref(&card)));
+        assert!(!joins_the_network(true, &[]));
+    }
 }

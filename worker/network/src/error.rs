@@ -106,6 +106,13 @@ pub enum Error {
     NoConnectedScopes { vni: crate::Vni, address: Ipv4Addr },
     #[error("there is no device {0}")]
     NoDevice(String),
+    #[error(
+        "the host's kernel cannot make {device}: it has no {driver} driver (load it with `modprobe {driver}`; a cloud image may need its kernel's extra modules, such as linux-modules-extra)"
+    )]
+    NoDriver {
+        device: String,
+        driver: &'static str,
+    },
     #[error("{0} is not on the kernel's file system for packet programs (bpf)")]
     NotBpf(PathBuf),
     #[error("the packet programs have no map {0}")]

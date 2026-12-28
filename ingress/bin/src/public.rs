@@ -312,13 +312,32 @@ pub fn serve(
     mut learned: Learned,
     stop: CancellationToken,
 ) -> Result<std::thread::JoinHandle<()>, Unopened> {
+    let carded = !settings.edges.is_empty();
+    if !carded {
+        tracing::info!(
+            "this node is given no edge card: it reaches the machines it serves over the cluster's network, and carries no public port"
+        );
+    }
     let mut network = virtax_network::Network::open(settings)?;
+    let mut uncarried_said = false;
     let mut single_node = single_node.map(|pins| SingleNodeSet { pins, ports: None });
     let runtime = tokio::runtime::Handle::current();
     Ok(std::thread::spawn(move || {
         loop {
             let view = learned.borrow_and_update().clone();
-            let routes = routes(&view, &node, dns);
+            let mut routes = routes(&view, &node, dns);
+            // With no edge card a public port arrives nowhere: its routes are
+            // left out, said once, and the machines are reached all the same.
+            if !carded && !routes.public.is_empty() {
+                if !uncarried_said {
+                    tracing::warn!(
+                        public = routes.public.len(),
+                        "this node holds public ports but is given no edge card: they arrive nowhere until it is given one (edge in the cluster file)"
+                    );
+                    uncarried_said = true;
+                }
+                routes.public.clear();
+            }
             // Until this node has heard the cluster at all its view is empty:
             // the set the host keeps from an earlier run is left as it is,
             // not emptied and filled again.

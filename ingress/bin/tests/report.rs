@@ -69,7 +69,7 @@ async fn tells_the_control_nodes_what_its_configuration_says() {
     .unwrap();
     let running = Running::start(
         env!("CARGO_BIN_EXE_virtax-ingress"),
-        &["--config", config.to_str().unwrap()],
+        &["--config", config.to_str().unwrap(), "--without-network"],
     );
 
     let report = tokio::time::timeout(Duration::from_secs(5), reports.recv())
@@ -130,7 +130,7 @@ async fn does_not_start_when_it_holds_an_address_in_no_range() {
     .unwrap();
     let mut running = Running::start(
         env!("CARGO_BIN_EXE_virtax-ingress"),
-        &["--config", config.to_str().unwrap()],
+        &["--config", config.to_str().unwrap(), "--without-network"],
     );
     let exited = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
