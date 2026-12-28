@@ -1219,14 +1219,17 @@ impl Inner {
     /// Answers whether it was held as empty, a fresh piece.
     fn ensure(self: &Arc<Self>, id: u64, whole: bool) -> Result<bool, BucketError> {
         let (fresh, kept, occupied) = {
-            let mut state = self.lock();
+            let state = self.lock();
             if state.pieces.contains_key(&id) {
                 return Ok(false);
             }
             let segment = self.segment_of(id);
+            // Read, not taken: a look below that fails leaves the piece's
+            // marks as they were, and they are let go only once the piece
+            // that replaces them is held.
             (
-                state.fresh.remove(&id),
-                state.tags.remove(&id),
+                state.fresh.contains(&id),
+                state.tags.get(&id).cloned(),
                 state.occupied.contains(&segment),
             )
         };
@@ -1249,7 +1252,7 @@ impl Inner {
             (false, true) => (
                 vec![0; HEADER + self.piece()],
                 0,
-                match kept {
+                match kept.clone() {
                     Some(etag) => Some(etag),
                     None => self.head(id)?.and_then(|(_, etag)| etag),
                 },
@@ -1260,7 +1263,14 @@ impl Inner {
         // on that writing, and goes on from its end where the store appends.
         let put_len = if etag.is_some() { len } else { 0 };
         let over_held = fresh && occupied && etag.is_some();
-        self.lock().pieces.entry(id).or_insert(Piece {
+        let mut state = self.lock();
+        if fresh {
+            state.fresh.remove(&id);
+        }
+        if kept.is_some() && state.tags.get(&id) == kept.as_ref() {
+            state.tags.remove(&id);
+        }
+        state.pieces.entry(id).or_insert(Piece {
             data,
             len,
             etag,

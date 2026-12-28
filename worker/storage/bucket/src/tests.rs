@@ -2433,3 +2433,48 @@ fn an_s3_pools_keys_keep_its_prefix_as_written() {
     );
     assert_eq!(pool.key(0), "cluster/b/00000000/00");
 }
+
+/// A piece's marks (the tag of the writing it was let go on, and whether it
+/// is fresh) are let go only once what replaces them is held: a look that
+/// fails leaves them as they were, so that a later write fills under the
+/// same tag, and a missing object then is waited for, never taken as
+/// empty.
+#[test]
+fn a_look_that_fails_leaves_a_piece_s_marks_as_they_were() {
+    for (store, objects) in [
+        ("appending", MemoryObjects::appending()),
+        ("plain", MemoryObjects::default()),
+        ("appending, held", MemoryObjects::appending_held()),
+    ] {
+        let objects = Arc::new(objects);
+        let pool = BucketPool::new(
+            Arc::new(Arc::clone(&objects)),
+            Settings {
+                request: Duration::from_millis(300),
+                patience: Duration::from_secs(2),
+                tails_kept: 0,
+                ..Settings::new("cluster/pool-a", 4 * SEGMENT, SEGMENT)
+            },
+        );
+        pool.held_by(holding());
+        pool.write(0, &pattern(1, 8192)).expect("written");
+        pool.flush().expect("put and let go");
+        objects.fail_heads(1000);
+        assert!(
+            pool.write(4096, &pattern(2, 4096)).is_err(),
+            "{store}: the look fails"
+        );
+        objects.fail_heads(0);
+        objects.missing_next(1);
+        pool.write(4096, &pattern(3, 4096))
+            .expect("filled under the tag kept, then written");
+        pool.flush().expect("put on the tag kept");
+        let mut expected = pattern(1, 8192);
+        expected[4096..].copy_from_slice(&pattern(3, 4096));
+        assert_eq!(
+            differs(&objects.piece(TAIL).expect("the tail"), &expected),
+            None,
+            "{store}"
+        );
+    }
+}
