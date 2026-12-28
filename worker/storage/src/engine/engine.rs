@@ -2666,15 +2666,20 @@ impl Engine {
             self.shared.segment,
             layer_tag,
         )
-        .map_err(|failure| super::layer::checkpoints_unread(name, failure))?;
+        .map_err(|failure| ended(&store, super::layer::checkpoints_unread(name, failure)))?;
         let mut reading = Replay::starting(layer_tag, self.shared.segment, newest.as_ref());
-        reading.through_end(&store)?;
+        reading
+            .through_end(&store)
+            .map_err(|failure| ended(&store, failure))?;
         // The copy is read back only as far as it was made safe, which its
         // batches' checksums tell. Where the pool has the batch that comes
         // next, it has every batch before it too (the push goes in order),
         // and more of the layer than the copy: as after a power loss here.
         // The layer is then read from the pool in the copy's place.
-        if reading.goes_on_in(&follow::Pooled::new(&found.log, self.shared.segment, None))? {
+        if reading
+            .goes_on_in(&follow::Pooled::new(&found.log, self.shared.segment, None))
+            .map_err(|failure| ended(&store, failure))?
+        {
             let at = reading.at;
             drop(reading);
             store.fetches_ended();
@@ -2726,9 +2731,13 @@ impl Engine {
         // batches are not read, and are cut away below with all past the end.
         // What the pool had of them was read from it above.
         if phase == Phase::Live {
-            let past = store.parts_with_batches_past(end, layer_tag)?;
+            let past = store
+                .parts_with_batches_past(end, layer_tag)
+                .map_err(|failure| ended(&store, failure))?;
             if !past.is_empty() {
-                let aside = store.set_aside_past(&past)?;
+                let aside = store
+                    .set_aside_past(&past)
+                    .map_err(|failure| ended(&store, failure))?;
                 match ended_short {
                     true => {
                         tracing::error!(layer = %name, end, parts = ?past, aside = ?aside, "the read back of this layer's log on this worker's disk stopped at a part that ends early, and parts after it begin with batches of this layer, or cannot be read: the disk goes on from where that part ends. Those parts may hold writes made after it that the pool has not (lost to the disk, as a power loss may take them), or be left from an older life of the layer; they are not read, and are kept aside under these names to be looked at, removed a week from now or when the worker's disk is short of room")
@@ -2742,7 +2751,9 @@ impl Engine {
         // Where the copy's log ends, nothing past it is left to be read on
         // into once the layer carries on.
         if phase == Phase::Live {
-            store.cut_past(end)?;
+            store
+                .cut_past(end)
+                .map_err(|failure| ended(&store, failure))?;
         }
         if phase == Phase::Live && end % segment > BLOCK_U64 {
             let last = store.ordinal(end - 1);
@@ -4646,6 +4657,14 @@ fn pushes_end(layer: &Layer, until: Instant) {
         }
         layer.wait_changed(Duration::from_millis(20));
     }
+}
+
+/// What `failure` refuses an open with, once every fetch of `store`, which
+/// the open made and does not take, has ended: nothing then writes in its
+/// dir when the open is tried again or the dir is removed.
+fn ended(store: &LayerStore, failure: impl Into<EngineError>) -> EngineError {
+    store.fetches_ended();
+    failure.into()
 }
 
 fn remove_layer_dir(layer: &Layer) -> Result<(), EngineError> {
