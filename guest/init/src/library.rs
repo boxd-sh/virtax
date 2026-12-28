@@ -177,7 +177,10 @@ async fn serve(root: &Root) -> (Ended, Handoff) {
         // A connection whose far end is gone, as the worker's is after a wake
         // or a move (its vsock reset is never read as an end), answers no
         // ping and is closed within a minute; a worker that is only slow
-        // answers pings while it lives.
+        // answers pings while it lives. A machine held still (paused,
+        // hibernated, carried) is not taken for a far end gone, however long
+        // the hold: its processors' clocks are set back at every resume, so
+        // init's keepalive timers stand still with the guest.
         .http2_keepalive_interval(Some(KEEPALIVE))
         .http2_keepalive_timeout(Some(KEEPALIVE))
         .add_service(RootServer::new(swap))
