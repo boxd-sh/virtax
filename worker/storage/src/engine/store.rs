@@ -578,6 +578,13 @@ fn keep_link(dir: &Path, state: &LayerState) -> Result<(), StoreError> {
         .and_then(|()| fs::File::open(&path)?.sync_all())
         .map_err(io(format!("recording which layer {} follows", state.layer)))?;
     crate::durable::synced(&path);
+    // The file's entry is safe before the record without the link is
+    // renamed over the one with it: a power loss never keeps the rename and
+    // loses the file.
+    sync_dir(dir).map_err(io(format!(
+        "making safe which layer {} follows",
+        state.layer
+    )))?;
     Ok(())
 }
 
@@ -616,9 +623,13 @@ pub fn link_of(dir: &Path) -> io::Result<Option<(String, String)>> {
     match fs::read_to_string(dir.join(FOLLOWS)) {
         Ok(record) => {
             let mut lines = record.lines();
+            let own = dir
+                .file_name()
+                .and_then(|file| file.to_str())
+                .and_then(unescaped);
             if let (Some(follows), Some(name)) = (lines.next(), lines.next())
                 && !follows.is_empty()
-                && !name.is_empty()
+                && own.as_deref() == Some(name)
             {
                 return Ok(Some((follows.to_owned(), name.to_owned())));
             }
@@ -1996,6 +2007,59 @@ fn read_whole_blocks(place: &PoolPlace, within: u64, into: &mut [u8]) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The link a record is about to be written without is made safe in
+    /// its own file first: the file synced, and then its dir, so that a
+    /// power loss never keeps the record without the link and loses the
+    /// file. While that dir's sync fails, the link is not taken as kept,
+    /// and the record is not written.
+    #[cfg(feature = "testing")]
+    #[test]
+    fn a_link_is_kept_only_once_its_file_is_safe_in_its_dir() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        crate::durable::watch(root.path());
+        let dir = root.path().join(escaped("v-1"));
+        fs::create_dir_all(&dir).expect("a layer's dir");
+        let state = LayerState {
+            layer: String::from("v-1"),
+            segment: 1 << 22,
+            chunk: 1 << 16,
+            local_from: u64::MAX,
+            follows: Some(String::from("v-0")),
+        };
+        crate::durable::fail_syncs(&dir, true);
+        assert!(
+            keep_link(&dir, &state).is_err(),
+            "not kept while its dir cannot be synced"
+        );
+        crate::durable::fail_syncs(&dir, false);
+        keep_link(&dir, &state).expect("kept once its dir syncs");
+        assert_eq!(
+            link_of(&dir).expect("read"),
+            Some((String::from("v-0"), String::from("v-1")))
+        );
+    }
+
+    /// A layer's `follows` file names the layer it follows and then the
+    /// layer itself, the one whose dir it is in: a file whose second line is
+    /// another name, or one cut short, is no link.
+    #[test]
+    fn a_link_names_its_own_layer_or_is_none() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let dir = root.path().join(escaped("v-1"));
+        fs::create_dir_all(&dir).expect("a layer's dir");
+        let of = |text: &str| {
+            fs::write(dir.join(FOLLOWS), text).expect("a link");
+            link_of(&dir).expect("read")
+        };
+        assert_eq!(
+            of("v-0\nv-1\n"),
+            Some((String::from("v-0"), String::from("v-1")))
+        );
+        assert_eq!(of("v-0\nv-"), None, "its own name cut short");
+        assert_eq!(of("v-0\nv-2\n"), None, "another layer's name");
+        assert_eq!(of("v-0\n"), None, "no name of its own");
+    }
 
     /// A link removed by `remove_link` stays removed across a power loss:
     /// its dir is synced after the file goes. Removed without that sync,
