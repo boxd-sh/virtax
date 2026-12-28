@@ -1491,6 +1491,88 @@ mod made {
         );
     }
 
+    /// A disk whose size is still being found from its image (0) unpacks its
+    /// layers in full, and says the size it needs.
+    #[test]
+    fn a_disk_from_an_image_still_being_sized_is_unpacked_and_says_what_it_needs() {
+        let (image, digest) = crate::served_tests::served(
+            serde_json::json!({ "config": { "Cmd": ["/hello"] } }),
+            vec![crate::served_tests::Layer::tar(crate::served_tests::a_tar())],
+        );
+        let Reach::Public(public) = crate::served_tests::known(&image) else {
+            unreachable!("the registry is reached as public");
+        };
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let pools = file_pool(directory.path());
+        let made = make(
+            &Source::Image {
+                image,
+                digest,
+                credentials: None,
+                size: 0,
+                architecture: Architecture::of_this_host(),
+            },
+            &LayerName::from("base"),
+            &Making {
+                node: NodeName::from(NODE),
+                pools: &pools,
+                scratch: directory.path(),
+                public: &public,
+                room: &Plenty,
+            },
+            Arc::new(Cluster::default()),
+        );
+        assert!(
+            matches!(
+                made,
+                Err(MakeError::Finish(FinishError::TooSmall { size: 0, needs })) if needs > 0
+            ),
+            "{made:?}"
+        );
+    }
+
+    /// While a disk's size is still being found, its image's layers unpack to
+    /// at most sixteen times the least disk's size, and past it the disk
+    /// fails, saying so: here with a least of 4 MiB standing in for 10 GiB.
+    #[test]
+    fn a_disk_still_being_sized_whose_layers_unpack_past_times_the_least_size_fails_saying_so() {
+        let least = 4 * MIB;
+        let mut layer = crate::served_tests::a_tar();
+        layer.resize(layer.len() + 80 * MIB as usize, 0);
+        let (image, digest) = crate::served_tests::served(
+            serde_json::json!({}),
+            vec![crate::served_tests::Layer::tar(layer)],
+        );
+        let Reach::Public(public) = crate::served_tests::known(&image) else {
+            unreachable!("the registry is reached as public");
+        };
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let pools = file_pool(directory.path());
+        let failed = crate::disk::write(
+            &Source::Image {
+                image,
+                digest,
+                credentials: None,
+                size: 0,
+                architecture: Architecture::of_this_host(),
+            },
+            &Making {
+                node: NodeName::from(NODE),
+                pools: &pools,
+                scratch: directory.path(),
+                public: &public,
+                room: &Plenty,
+            },
+            &directory.path().join("disk"),
+            least,
+        );
+        assert!(
+            matches!(&failed, Err(MakeError::Image(ImageError::NoSuchImage { reason, .. }))
+                if reason.contains("unpack to more than") && reason.contains(&format!("{} bytes", crate::disk::UNPACKED_MOST_TIMES * least))),
+            "{failed:?}"
+        );
+    }
+
     #[test]
     #[ignore = "fetches alpine from Docker Hub"]
     fn alpine_is_a_whole_frozen_layer_with_its_files_and_what_it_says_to_run() {

@@ -44,6 +44,21 @@ pub enum Source {
 /// image making.
 pub const UNPACKED_MOST_TIMES: u64 = 16;
 
+/// The least size of a disk made from an image. While a disk's size is still
+/// being found from its image (it is 0), its layers unpack to at most
+/// [`UNPACKED_MOST_TIMES`] this.
+pub const LEAST_IMAGE_DISK: u64 = 10 << 30;
+
+/// The most the layers of an image may unpack to for a disk of `size`, or
+/// of `least` while its size is still being found.
+fn unpacked_most(size: u64, least: u64) -> u64 {
+    match size {
+        0 => least,
+        size => size,
+    }
+    .saturating_mul(UNPACKED_MOST_TIMES)
+}
+
 /// A URL said without its query, which may carry a secret.
 impl std::fmt::Debug for Source {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -422,7 +437,7 @@ fn written_while_wanted(
     let mut waited = false;
     let (mut times, mut since) = (0, None);
     loop {
-        match write(source, making, path) {
+        match write(source, making, path, LEAST_IMAGE_DISK) {
             Err(error) if passing(&error) => {
                 times += 1;
                 let since = *since.get_or_insert_with(std::time::SystemTime::now);
@@ -459,10 +474,13 @@ fn written_while_wanted(
     }
 }
 
-fn write(
+/// Writes the disk `source` makes at `path`; a disk still being sized from
+/// its image unpacks as one of `least`.
+pub(crate) fn write(
     source: &Source,
     making: &Making<'_>,
     path: &Path,
+    least: u64,
 ) -> Result<(Option<ImageSays>, u64), MakeError> {
     let public = making.public;
     let file = File::create_new(path).map_err(MakeError::Scratch)?;
@@ -488,7 +506,7 @@ fn write(
                 credentials.as_ref(),
                 &reach,
                 *architecture,
-                size.saturating_mul(UNPACKED_MOST_TIMES),
+                unpacked_most(*size, least),
                 &mut kept,
             )?;
             drop(kept);

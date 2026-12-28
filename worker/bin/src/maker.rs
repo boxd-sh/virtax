@@ -213,7 +213,7 @@ impl<C: Cluster> Hooks for ClusterHooks<C> {
 }
 
 const ROOM: u64 = 1 << 30;
-const LEAST: u64 = 10 << 30;
+const LEAST: u64 = virtax_images::LEAST_IMAGE_DISK;
 const MIB: u64 = 1 << 20;
 
 pub struct Images {
