@@ -781,3 +781,79 @@ fn a_frozen_read_refused_past_the_deadline_is_tried_once_more_and_read_short() {
     drop(opened);
     let _ = again.stop();
 }
+
+/// As the hidden piece above, after the storage server started again on the
+/// same worker, and the piece hidden one past the segment's first: its new
+/// pool keeps no mark of what was written (no tag, nothing said written),
+/// and the open reads a segment's header again but not a piece of its body,
+/// so the bucket alone answers that piece as empty. Only the copy's own push
+/// marker says the pool has it: the warm asks again while the pool's patience
+/// lasts, and opens the layer whole once the piece shows, nothing of the
+/// copy kept aside.
+#[test]
+fn a_frozen_copy_read_short_after_a_start_is_asked_again_by_its_own_push() {
+    let (place, objects) = Place::small_on_memory(false);
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let engine = place.worker("worker-0");
+    engine.hold_checkpoints(true);
+    let disk = engine.warm(&v()).expect("warm");
+    let mut model = Model::new(SIZE);
+    for round in 0..14u64 {
+        model.write(&disk, (round % 8) * MIB, &pattern(round + 1, MIB as usize));
+        disk.flush().expect("a flush");
+    }
+    settle(&engine);
+    virtax_storage::engine::hold_whole_under(place.dir.path(), true);
+    engine.freeze(&v(), LayerName::from("v-1")).expect("frozen");
+    let places: BTreeMap<u32, u64> = engine
+        .log_places(&LayerName::from("v-0"))
+        .into_iter()
+        .map(|(ordinal, _, at)| (ordinal, at))
+        .collect();
+    drop(disk);
+    let _ = engine.stop();
+    drop(engine);
+    place
+        .record
+        .put("v", SIZE, &["v-0"], Some("v-1"), Some("worker-0"));
+    let last = *places.keys().next_back().expect("a last segment");
+    let dir = place.dir.path().join("worker-0/layers/v-0");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(dir.join((last - 1).to_string()))
+        .expect("the part before the last")
+        .set_len(SEGMENT / 2)
+        .expect("cut to half");
+    // The last piece of the last segment past its first, hidden for its
+    // next reads: a piece of the body, not the header's.
+    let segment = places[&last] / SEGMENT;
+    let key = (1..16u32)
+        .rev()
+        .map(|piece| format!("test/pool-a/{segment:08x}/{piece:02x}"))
+        .find(|key| objects.piece(key).is_some())
+        .expect("a piece of the last segment past its first");
+    objects.missing_reads_next_at(&key, 3);
+    let again = place.worker("worker-0");
+    again.asking_again_at_most(Duration::from_secs(1));
+    let disk = again.warm(&v()).expect("opened once the piece shows");
+    virtax_storage::engine::hold_whole_under(place.dir.path(), false);
+    let kept = std::fs::read_dir(&dir)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .ends_with(".past-the-end")
+                })
+                .count()
+        })
+        .unwrap_or(0);
+    assert_eq!(kept, 0, "nothing kept aside: the read was whole ({key})");
+    model.check(&disk);
+    drop(disk);
+    let _ = again.stop();
+}
