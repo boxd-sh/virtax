@@ -787,19 +787,16 @@ const fn rejection(why: virtax_control_api::license::Rejection) -> virtax_licens
     }
 }
 
-/// The rules from which a machine that moved is recorded arriving from the
-/// worker it left until it runs where it went: the second rules.
-pub const ARRIVING_RULES: u32 = 2;
-
 /// The ids of `machines` arriving from `worker`, sorted, as a cluster that
-/// agreed `rules` answers them. Under rules older than [`ARRIVING_RULES`]
-/// no machine is ever recorded arriving, so an answer with none says
-/// nothing of what the worker still holds: it is refused, never read as
-/// none arriving.
+/// agreed `rules` answers them. A machine that moved is recorded arriving
+/// from the second rules on; this release's build applies none older than
+/// the fifth, so the cluster's own predicate for the fifth is asked: under
+/// older rules an answer with none says nothing of what the worker still
+/// holds, and it is refused, never read as none arriving.
 pub fn arriving_said(rules: u32, worker: &str, machines: &[Placed]) -> Result<Vec<String>> {
-    if rules < ARRIVING_RULES {
+    if !virtax_cluster::rules::fifth_number(rules) {
         bail!(
-            "the cluster has agreed rules {rules}, older than the second rules, under which a machine that moved is recorded arriving from the worker it left until it runs where it went: whether a machine still arrives from worker '{worker}' cannot be asked, so the run stops before it leaves; raise the cluster's rules (update every control node and worker) and run up again"
+            "the cluster has agreed rules {rules}, older than the fifth rules, the oldest this release applies, and a machine that moved is recorded arriving from the worker it left only from the second: whether a machine still arrives from worker '{worker}' cannot be asked, so the run stops before it leaves; raise the cluster's rules (update every control node and worker) and run up again"
         );
     }
     let mut ids: Vec<String> = machines

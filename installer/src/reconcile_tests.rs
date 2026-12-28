@@ -5,7 +5,7 @@ use virtax_cluster::proto::{
     Health, Ingress, Learner, Member, Membership, Placement, Worker, learner,
 };
 
-use crate::control_api::{ARRIVING_RULES, DrainFor, arriving_said, check_can_drain_worker};
+use crate::control_api::{DrainFor, arriving_said, check_can_drain_worker};
 use crate::render::render_all;
 use crate::spec::ClusterSpec;
 use crate::state::ClusterState;
@@ -1590,7 +1590,7 @@ fn the_machines_arriving_from_a_worker_are_those_whose_arriving_names_it_whereve
         placed("m-4", "worker-1", Some("worker-0")),
     ];
     assert_eq!(
-        arriving_said(ARRIVING_RULES, "worker-1", &machines).expect("the second rules say it"),
+        arriving_said(5, "worker-1", &machines).expect("the oldest the release applies says it"),
         ["m-1", "m-3"]
     );
     assert!(
@@ -1601,17 +1601,16 @@ fn the_machines_arriving_from_a_worker_are_those_whose_arriving_names_it_whereve
 }
 
 #[test]
-fn a_cluster_older_than_the_second_rules_is_never_read_as_none_arriving() {
-    for rules in [0, 1] {
+fn a_cluster_older_than_the_fifth_rules_is_never_read_as_none_arriving() {
+    for rules in [0, 1, 4] {
         let refused = format!(
             "{:#}",
             arriving_said(rules, "worker-1", &[placed("m-1", "worker-1", None)])
                 .expect_err("no arriving is recorded under older rules")
         );
         assert!(
-            refused.contains(&format!(
-                "agreed rules {rules}, older than the second rules"
-            )) && refused.contains("the run stops before it leaves"),
+            refused.contains(&format!("agreed rules {rules}, older than the fifth rules"))
+                && refused.contains("the run stops before it leaves"),
             "{refused}"
         );
     }
@@ -1629,7 +1628,7 @@ async fn a_removed_worker_a_machine_still_arrives_from_is_not_left() {
         || async {
             Ok(StillHeld {
                 disks: disks_held_by("", "worker-1")?,
-                arriving: arriving_said(ARRIVING_RULES, "worker-1", &machines)?,
+                arriving: arriving_said(13, "worker-1", &machines)?,
             })
         },
         || async {
@@ -1648,7 +1647,7 @@ async fn a_removed_worker_a_machine_still_arrives_from_is_not_left() {
 }
 
 #[tokio::test]
-async fn a_cluster_older_than_the_second_rules_stops_the_run_before_the_worker_leaves() {
+async fn a_cluster_older_than_the_fifth_rules_stops_the_run_before_the_worker_leaves() {
     let left = std::cell::Cell::new(false);
     leave_once_it_holds_nothing(
         "worker-1",
