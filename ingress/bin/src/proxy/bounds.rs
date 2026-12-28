@@ -220,17 +220,11 @@ impl UnderWay {
         loop {
             tokio::time::sleep_until(until).await;
             let now = tokio::time::Instant::now();
-            if self.0.waiting.load(std::sync::atomic::Ordering::Acquire) {
-                let waited = self.0.since
-                    + Duration::from_millis(
-                        self.0
-                            .waited_from
-                            .load(std::sync::atomic::Ordering::Acquire),
-                    );
-                if now >= waited + between {
+            if let Some(stalled) = self.0.stalled_at(between) {
+                if now >= stalled {
                     return;
                 }
-                until = waited + between;
+                until = stalled;
                 continue;
             }
             if self.0.count.load(std::sync::atomic::Ordering::Acquire) != 0 {
@@ -244,6 +238,35 @@ impl UnderWay {
             }
             until = quiet + between;
         }
+    }
+}
+
+impl UnderWay {
+    /// Ends once a write to the caller has waited `between`, and never for
+    /// quiet: the bound of a connection upgraded to another protocol, which
+    /// is kept for as long as both its ends keep it.
+    pub async fn stalled(&self, between: Duration) {
+        let mut until = self.0.since + between;
+        loop {
+            tokio::time::sleep_until(until).await;
+            let now = tokio::time::Instant::now();
+            match self.0.stalled_at(between) {
+                Some(stalled) if now >= stalled => return,
+                Some(stalled) => until = stalled,
+                None => until = now + between,
+            }
+        }
+    }
+}
+
+impl Under {
+    /// When a write to the caller that waits will have waited `between`, if
+    /// one waits.
+    fn stalled_at(&self, between: Duration) -> Option<tokio::time::Instant> {
+        use std::sync::atomic::Ordering;
+        self.waiting.load(Ordering::Acquire).then(|| {
+            self.since + Duration::from_millis(self.waited_from.load(Ordering::Acquire)) + between
+        })
     }
 }
 
