@@ -54,7 +54,7 @@ pub use error::{
     AskedPort, Class, Conflict, Error, Exhausted, Forbidden, Given, Invalid, Limited, Missing,
     RulePart, TargetList, Transport, Unavailable, Unready,
 };
-pub use fs::{Entry, EntryType, Fs, Read};
+pub use fs::{Entry, EntryType, Fs, Read, WriteFailed};
 pub use gateways::{
     Authorize, CreateGateway, Gateway, GatewayHandle, Gateways, HostKey, ListGateways, SshKey,
     UpdateGateway,

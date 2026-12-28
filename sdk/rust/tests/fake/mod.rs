@@ -63,6 +63,8 @@ pub struct State {
     pub held_open: Mutex<std::collections::HashSet<String>>,
     /// The methods whose caller has ended its side.
     pub closed: Mutex<Vec<String>>,
+    /// How each write's input came to its end, in order: "ended" as whole, or "cut".
+    pub writes_ended: Mutex<Vec<&'static str>>,
     at: AtomicU64,
     events: Mutex<Option<broadcast::Sender<c::Event>>>,
     /// Every event told, as a control node keeps them: a stream asked for after a position gives those past it first.
@@ -195,7 +197,10 @@ impl Fake {
                 .add_service(api::gateway::gateway_server::GatewayServer::new(
                     fake.clone(),
                 ))
-                .add_service(api::fs::fs_server::FsServer::new(fake.clone()))
+                // As control serves it: a write its caller cancelled is cut, never ended.
+                .add_service(virtax_program::passed::CutIsFailure(
+                    api::fs::fs_server::FsServer::new(fake.clone()),
+                ))
                 .add_service(api::access::access_server::AccessServer::new(fake.clone()))
                 .add_service(
                     api::guest_service::guest_service_server::GuestServiceServer::new(fake.clone()),
@@ -1692,8 +1697,18 @@ impl api::fs::fs_server::Fs for Fake {
         request: Request<tonic::Streaming<api::fs::WriteRequest>>,
     ) -> Result<Response<api::fs::Entry>, Status> {
         let mut incoming = request.into_inner();
-        while let Some(message) = incoming.message().await? {
-            self.state.asked("Fs.Write", &message)?;
+        loop {
+            match incoming.message().await {
+                Ok(Some(message)) => self.state.asked("Fs.Write", &message)?,
+                Ok(None) => {
+                    lock(&self.state.writes_ended).push("ended");
+                    break;
+                }
+                Err(status) => {
+                    lock(&self.state.writes_ended).push("cut");
+                    return Err(status);
+                }
+            }
         }
         Ok(Response::new(self.canned("Fs.Write")))
     }
