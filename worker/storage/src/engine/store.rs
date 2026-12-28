@@ -227,6 +227,7 @@ fn chunk_writer_with(
                     for stored in &batch {
                         queue.went(stored.store.chunk);
                     }
+                    queue.batch_ended();
                 }
             })
             .map_err(|error| tracing::error!(%error, "a chunk keeper did not start"))
@@ -279,6 +280,11 @@ impl Drop for KeepHandle {
 struct KeepQueue {
     waiting: Mutex<(std::collections::VecDeque<Stored>, bool)>,
     more: Condvar,
+    /// How many batches keepers have taken and not yet ended (written and
+    /// recorded, or let go): counted under `waiting`'s lock.
+    busy: std::sync::atomic::AtomicUsize,
+    /// Told whenever a keeper ends a batch.
+    idle: Condvar,
     bytes: AtomicU64,
     most: u64,
     most_held: AtomicU64,
@@ -291,6 +297,8 @@ impl Keeping {
         let queue = Arc::new(KeepQueue {
             waiting: Mutex::new((std::collections::VecDeque::new(), false)),
             more: Condvar::new(),
+            busy: std::sync::atomic::AtomicUsize::new(0),
+            idle: Condvar::new(),
             bytes: AtomicU64::new(0),
             most,
             most_held: AtomicU64::new(0),
@@ -301,6 +309,15 @@ impl Keeping {
             queue: Arc::clone(&queue),
         });
         (Self { handle }, queue)
+    }
+
+    /// Takes no more chunks to keep, and waits until `until` for every one
+    /// taken already to be kept or let go (see [`Engine::stop_within`]):
+    /// whether none is left.
+    ///
+    /// [`Engine::stop_within`]: super::Engine::stop_within
+    pub(super) fn stop_within(&self, until: Instant) -> bool {
+        self.handle.queue.stop_within(until)
     }
 
     /// Takes `stored` to be kept, or hands it back when the chunks waiting
@@ -361,6 +378,35 @@ impl Keeping {
 }
 
 impl KeepQueue {
+    /// A keeper has ended a batch it took.
+    fn batch_ended(&self) {
+        let _waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        self.busy.fetch_sub(1, Ordering::AcqRel);
+        self.idle.notify_all();
+    }
+
+    /// Takes no more chunks to keep, and waits until `until` for every
+    /// chunk taken already to be kept or let go: whether none is left, so
+    /// that nothing of them is written after.
+    fn stop_within(&self, until: Instant) -> bool {
+        let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        waiting.1 = true;
+        self.more.notify_all();
+        loop {
+            if waiting.0.is_empty() && self.busy.load(Ordering::Acquire) == 0 {
+                return true;
+            }
+            let Some(left) = until.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            waiting = self
+                .idle
+                .wait_timeout(waiting, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
     fn stop(&self) {
         self.waiting
             .lock()
@@ -375,6 +421,7 @@ impl KeepQueue {
         loop {
             if !waiting.0.is_empty() {
                 let take = waiting.0.len().min(most);
+                self.busy.fetch_add(1, Ordering::AcqRel);
                 return Some(waiting.0.drain(..take).collect());
             }
             if waiting.1 {

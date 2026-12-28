@@ -4441,6 +4441,7 @@ impl Engine {
     /// Whether every thread ended: nothing of the engine still writes.
     #[must_use = "a thread left running may still write to the pool"]
     pub fn stop_within(&self, within: Duration) -> bool {
+        let until = Instant::now() + within;
         self.shared.halt();
         self.pins.wake();
         let pushing = self
@@ -4451,7 +4452,18 @@ impl Engine {
         for layer in &pushing {
             layer.wake();
         }
-        self.shared.join(within)
+        // The chunks fetched from the pool are kept by keepers of their own,
+        // not the engine's threads: they take no more, and what they took is
+        // written and recorded (or let go) before the stop says that nothing
+        // of the engine still writes.
+        let kept = self
+            .shared
+            .writer()
+            .map_or(true, |writer| writer.stop_within(until));
+        let joined = self
+            .shared
+            .join(until.saturating_duration_since(Instant::now()));
+        kept && joined
     }
 }
 

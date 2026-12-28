@@ -8518,6 +8518,80 @@ fn an_open_refused_for_a_segment_with_no_place_leaves_the_disk_as_it_was(place: 
     let _ = engine.stop();
 }
 
+/// What a layer's dir on this worker holds: each file's name and length.
+fn held_in(dir: &std::path::Path) -> Vec<(String, u64)> {
+    let mut held: Vec<(String, u64)> = std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|entry| {
+                    let len = entry.metadata().map_or(0, |metadata| metadata.len());
+                    (entry.file_name().to_string_lossy().into_owned(), len)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    held.sort();
+    held
+}
+
+/// A stop answers that its threads ended only once nothing of the engine
+/// still writes: chunks fetched from the pool and still to be kept when it
+/// is told are kept or let go first, and nothing is written in a layer's dir
+/// after the stop has answered.
+#[test]
+fn nothing_of_an_engine_writes_after_its_stop_answers() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", 64 * MIB, &[], Some("v-0"), Some("worker-0"));
+    let writer = place.worker("worker-0");
+    let disk = writer.warm(&volume).expect("warm");
+    let mut model = Model::new(64 * MIB);
+    scribble(&mut model, &disk, 81, 40);
+    disk.flush().expect("a flush");
+    drop(disk);
+    writer
+        .freeze(&volume, LayerName::from("v-1"))
+        .expect("a freeze");
+    place
+        .record
+        .put("v", 64 * MIB, &["v-0"], Some("v-1"), Some("worker-0"));
+    let since = Instant::now();
+    while !place.record.whole(&AnyLayer::Disk(LayerName::from("v-0"))) {
+        assert!(
+            since.elapsed() < Duration::from_secs(60),
+            "v-0 is told whole"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let _ = writer.stop();
+    drop(writer);
+    // Read on another worker, from the pool: its keeper holds each batch a
+    // while before it writes and records it.
+    place
+        .record
+        .put("here", 64 * MIB, &["v-0"], None, Some("worker-1"));
+    let layers = place.dir.path().join("worker-1").join("layers");
+    virtax_storage::engine::keeps_slowly(&layers, Some(Duration::from_millis(800)));
+    let reader = place.worker("worker-1");
+    let here = reader.warm(&VolumeName::from("here")).expect("warm");
+    model.check(&here);
+    drop(here);
+    let ended = reader.stop();
+    let at_stop = held_in(&layers.join("v-0"));
+    thread::sleep(Duration::from_millis(1500));
+    virtax_storage::engine::keeps_slowly(&layers, None);
+    let after = held_in(&layers.join("v-0"));
+    drop(reader);
+    assert!(ended, "the stop says every thread ended");
+    assert_eq!(
+        after, at_stop,
+        "nothing is written in the layer's dir after the stop answered"
+    );
+}
+
 #[test]
 fn an_open_refused_for_a_segment_with_no_place_leaves_the_disk_as_it_was_over_a_file_pool() {
     an_open_refused_for_a_segment_with_no_place_leaves_the_disk_as_it_was(&Place::small());
