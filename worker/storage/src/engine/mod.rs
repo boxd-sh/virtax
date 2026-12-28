@@ -193,3 +193,30 @@ pub trait PageSink: Sync {
     fn write(&self, from: u64, data: &[u8]) -> io::Result<()>;
     fn finish(&self) -> io::Result<()>;
 }
+
+/// For a test: what the newest checkpoint of layer `layer`, in its dir
+/// `dir` on this worker's disk, says of the log: where it reaches, the next
+/// batch's sequence, and every segment of the log its map names. None
+/// without one.
+#[cfg(feature = "testing")]
+pub fn newest_checkpoint_names(
+    dir: &std::path::Path,
+    layer: &str,
+    segment: u64,
+) -> Result<Option<(u64, u64, Vec<u32>)>, EngineError> {
+    let newest = layer::newest_checkpoint(
+        Some(dir),
+        &std::collections::BTreeMap::new(),
+        segment,
+        format::tag(layer),
+    )?;
+    Ok(newest.map(|checkpoint| {
+        (
+            checkpoint.at,
+            checkpoint.seq,
+            layer::referenced(&checkpoint.extents, segment)
+                .into_iter()
+                .collect(),
+        )
+    }))
+}

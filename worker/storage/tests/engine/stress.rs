@@ -363,8 +363,20 @@ impl Run {
             .take_while(|record| &record[8..12] == b"VXHV")
             .map(|record| u64::from_le_bytes(record[..8].try_into().expect("eight bytes")))
             .collect();
+        let segment = self.place.segment;
+        let checkpoint =
+            match virtax_storage::engine::newest_checkpoint_names(&dir, &self.live(), segment) {
+                Ok(Some((at, seq, names))) => {
+                    format!(
+                        "newest checkpoint at {at} (segment {}), batch {seq}, names {names:?}",
+                        at / segment
+                    )
+                }
+                Ok(None) => String::from("no checkpoint"),
+                Err(error) => format!("the checkpoint does not read: {error}"),
+            };
         self.listings.push_back(format!(
-            "step {} ({what}) on {}: {} {files:?}, have {have:?}",
+            "step {} ({what}) on {}: {} {files:?}, have {have:?}; {checkpoint}",
             self.step,
             self.node(),
             dir.display()
@@ -562,6 +574,8 @@ impl Run {
         let (ended, took) = stopping.join().expect("a stop");
         self.stop_took("while cleaning", ended, took);
         self.place.set_delay(Duration::ZERO);
+        // What the stop left on this worker's disk, before the warm reads it.
+        self.listed("stopped while cleaning, before the warm");
         self.reopen(self.node);
         self.compare("replayed after a stop in the middle of pushing and cleaning");
     }
