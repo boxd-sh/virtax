@@ -94,8 +94,11 @@ class Most:
 @dataclass(frozen=True, slots=True, kw_only=True)
 class MostGiven:
     """A limit the caller sets on how far the machine can be grown while it runs, for its processors, its memory or
-    both. It limits only what it names. Memory is added to a running machine in steps of 128 MiB from what it started
-    with, so a limit on memory is kept as the largest size of whole steps that is not more than what was asked."""
+    both. Without it, or for whichever of the two it leaves out, the machine cannot be grown past what it starts with:
+    the room to grow is set aside when the machine's guest first boots, and a machine made from a point carries the
+    room of the machine the point was taken of. So the limit is given when a machine is first made from a disk or an
+    image, and not later. Memory is added to a running machine in steps of 128 MiB from what it started with, so a
+    limit on memory is kept as the largest size of whole steps that is not more than what was asked."""
 
     cpus: int | None = None
     memory: int | None = None

@@ -165,6 +165,7 @@ interface Size {
   cpus?: number;
   /** How much memory it has: 1 GiB unless given, as `vx machine create` gives it. */
   memory?: Bytes;
+  /** How far it may be grown while it runs. Without it, it cannot be grown past what it starts with: the room to grow is set aside when its guest first boots, and a machine made from a point carries the room of the machine the point was taken of. So the limit is given when a machine is first made from a disk or an image, and not later. Memory is added in steps of 128 MiB from what it started with, so a limit on memory is kept as the largest size of whole steps that is not more than what was asked. */
   most?: { cpus: number; memory: Bytes };
 }
 
