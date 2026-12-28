@@ -307,3 +307,10 @@ CONFIG_NFS_V4_2=y
 # virtiofs, with its DAX window.
 CONFIG_VIRTIO_FS=y
 CONFIG_FUSE_DAX=y
+
+# The scheduler's tick at 250 Hz, not the default's 1000: a machine whose
+# programs wake often (Go's timers, K3s) keeps the tick, which NO_HZ_IDLE stops
+# only while the processor is idle, and each tick is exits on the host. The
+# high-resolution timers keep sleeps and timeouts precise; the kernel's own
+# timer wheel and the scheduler's preemption at the tick go by 4 ms.
+CONFIG_HZ_250=y

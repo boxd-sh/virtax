@@ -334,7 +334,7 @@ CONFIG_KPROBES=y
 # v4), SELinux started as the x86-64 guest starts it, the process events'
 # connector, kcmp (which x86-64 has through DRM, arm64 through
 # checkpoint/restore), ISO 9660 and MS-DOS file systems, and the x86-64
-# guest's scheduling: 1000 Hz, voluntary preemption chosen at boot. And as
+# guest's scheduling: 250 Hz (below), voluntary preemption chosen at boot. And as
 # there, no transparent huge pages: databases warn of them.
 CONFIG_NFS_FS=y
 CONFIG_NFS_V3=y
@@ -349,7 +349,7 @@ CONFIG_KCMP=y
 CONFIG_ISO9660_FS=y
 CONFIG_JOLIET=y
 CONFIG_MSDOS_FS=y
-CONFIG_HZ_1000=y
+CONFIG_HZ_250=y
 CONFIG_PREEMPT_VOLUNTARY=y
 CONFIG_PREEMPT_DYNAMIC=y
 # CONFIG_TRANSPARENT_HUGEPAGE is not set
