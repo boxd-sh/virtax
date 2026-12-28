@@ -129,22 +129,31 @@ function unmade(wire: W): void {
   }
 }
 
+/** A wait given up before it begins asks nothing: what it would make is never made, so nothing is left behind. */
+export function givenUpAlready(waiting?: Waiting): void {
+  if (waiting?.signal?.aborted) throw waiting.signal.reason;
+}
+
 export class Disks$ implements Disks {
   constructor(private readonly wire: Wire) {}
 
   async create(options: { size: Bytes } & Described, waiting?: Waiting): Promise<Disk> {
+    givenUpAlready(waiting);
     return this.#waited(await this.wire.unary("Disk", "Create", { size: options.size, ...describing(options) }), waiting);
   }
 
   async copy(disk: Ref<Disk>, options: Described = {}, waiting?: Waiting): Promise<Disk> {
+    givenUpAlready(waiting);
     return this.#waited(await this.wire.unary("Disk", "Copy", { disk: inward("disk", ref(disk)), ...describing(options) }), waiting);
   }
 
   async fromImage(image: string, options: { credentials?: Ref<RegistryCredential> | { username: string; password: string | SecretRef }; architecture?: Architecture } & Described = {}, waiting?: Waiting): Promise<Disk> {
+    givenUpAlready(waiting);
     return this.#waited(await this.wire.unary("Disk", "FromImage", fromImageRequest(image, options)), waiting);
   }
 
   async fromUrl(url: string, options: Described = {}, waiting?: Waiting): Promise<Disk> {
+    givenUpAlready(waiting);
     return this.#waited(await this.wire.unary("Disk", "FromUrl", { url, ...describing(options) }), waiting);
   }
 

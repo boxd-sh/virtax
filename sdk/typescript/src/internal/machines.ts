@@ -654,6 +654,8 @@ export class Machines$ implements Machines {
 
   capture(machine: any, options?: Described, waiting?: Waiting): Promise<any>;
   async capture(machine: Ref<Machine>, options: Described = {}, waiting?: Waiting): Promise<Point> {
+    // A capture given up before it begins asks nothing: no point is taken and left behind.
+    if (waiting?.signal?.aborted) throw waiting.signal.reason;
     const taken = pointOut(await this.wire.unary("Machine", "Capture", { machine: inward("machine", ref(machine)), ...describing(options) }));
     if (!waiting?.wait) return taken;
     return new Points$(this.wire).ready(taken, waiting.signal !== undefined ? { signal: waiting.signal } : {});
