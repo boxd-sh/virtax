@@ -537,14 +537,22 @@ export class Wire {
     return local ? this.#plain("broke") : failureOf(error);
   }
 
+  /** What a call is made with; a call given a signal aborted already asks nothing, and fails at once with its reason. */
   #options(cancel?: Cancel): { call: grpc.CallOptions; signal: AbortSignal | undefined } {
     if (this.#closed) throw new VirtaxError({ class: "unavailable", code: "closed", message: "the client is closed" });
+    if (cancel?.signal?.aborted) throw cancel.signal.reason;
     return { call: watcher?.opening?.() ?? {}, signal: cancel?.signal };
   }
 
   unary(service: string, name: string, request: object, cancel?: Cancel, quiet = false): Promise<any> {
     const found = method(service, name);
-    const { call: options, signal } = this.#options(cancel);
+    let options: grpc.CallOptions;
+    let signal: AbortSignal | undefined;
+    try {
+      ({ call: options, signal } = this.#options(cancel));
+    } catch (refusal) {
+      return Promise.reject(refusal);
+    }
     const operation = `${service}.${name}`;
     const watching = quiet ? undefined : watcher;
     request = watching?.sending?.(operation, request) ?? request;
@@ -682,7 +690,15 @@ export class Wire {
         throw refusal;
       })();
     }
-    const { call: options, signal } = this.#options(cancel);
+    let options: grpc.CallOptions;
+    let signal: AbortSignal | undefined;
+    try {
+      ({ call: options, signal } = this.#options(cancel));
+    } catch (refusal) {
+      return (async function* () {
+        throw refusal;
+      })();
+    }
     const waiting = new Waiting();
     const open = async () => {
       const client = await this.#ready(waiting, signal);

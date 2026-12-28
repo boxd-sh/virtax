@@ -572,6 +572,8 @@ export class Machines$ implements Machines {
    * agreed; it is also read every few seconds, and the events followed again from where they stopped, in case they are lost.
    */
   async #until<T>(id: MachineId | undefined, act: () => Promise<unknown>, check: (placed: W) => T | undefined, signal?: AbortSignal, seen?: (event: W) => void): Promise<T> {
+    // A wait given up before it begins asks nothing: a listener added to a signal aborted already is never called.
+    if (signal?.aborted) throw signal.reason;
     let machine = id === undefined ? undefined : inward("machine", id);
     const ending = new AbortController();
     const end = () => ending.abort(signal?.reason);
