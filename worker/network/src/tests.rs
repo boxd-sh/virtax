@@ -6057,3 +6057,98 @@ fn the_host_s_rules_are_read_again_only_once_they_changed() {
         assert_eq!(looks.dumps(), 2, "and not again until the next change");
     });
 }
+
+/// A machine started from a point of another arrives with a net of its own,
+/// at an address of its own: the apply that brings it, here or on another
+/// worker, takes nothing from the machine the point was captured from. None
+/// of that machine's addresses is left to the walk, and its connections,
+/// through a public port and its own, stay through the walk.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_copy_arriving_from_a_point_takes_no_connection_from_the_machine_it_was_captured_from() {
+    isolated("fork-apply", |settings| {
+        let pins = settings.pins.clone();
+        let mut network = Network::open(settings).expect("the network opens");
+        let first = tap("vx-fork-src");
+        network
+            .tap(&first, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
+            .expect("fork-src's tap");
+        let mut given = routes(&first);
+        given.nets.truncate(1);
+        given.nets[0].owner = String::from("mch_src");
+        network.apply(&given).expect("apply");
+        flow_of(&mut network, [10, 1, 2, 3], 1);
+        table::<maps::FlowKey, u64>(&mut network.ebpf, names::OWN_OPENED)
+            .expect("the own openings")
+            .insert(&connection([10, 1, 2, 3], 2), &1, 0)
+            .expect("an own opening");
+        let kept = |network: &mut Network| {
+            let own: Vec<maps::FlowKey> =
+                table::<maps::FlowKey, u64>(&mut network.ebpf, names::OWN_OPENED)
+                    .expect("the own openings")
+                    .keys()
+                    .collect::<Result<_, _>>()
+                    .expect("keys");
+            (
+                flows(network).contains(&connection([10, 1, 2, 3], 1)),
+                own.contains(&connection([10, 1, 2, 3], 2)),
+            )
+        };
+
+        // The copy on this worker: a tap and a net of its own.
+        let copy = tap("vx-fork-copy");
+        network
+            .tap(&copy, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 9))
+            .expect("the copy's tap");
+        let mut here = given.nets[0].clone();
+        here.owner = String::from("mch_copy");
+        here.address = Ipv4Addr::new(10, 1, 2, 9);
+        here.place = crate::Place::Here { tap: copy.clone() };
+        let mut with_copy = given.clone();
+        with_copy.nets.push(here);
+        network.apply(&with_copy).expect("the copy arrives here");
+        assert!(
+            network
+                .to_forget()
+                .lock()
+                .expect("the marks")
+                .pending
+                .is_empty(),
+            "nothing of fork-src's is left to the walk"
+        );
+        walk_late(&mut network, &pins);
+        assert_eq!(
+            kept(&mut network),
+            (true, true),
+            "with the copy here, fork-src keeps its connections"
+        );
+
+        // The copy on another worker instead.
+        let mut there = given.nets[0].clone();
+        there.owner = String::from("mch_copy");
+        there.address = Ipv4Addr::new(10, 1, 2, 9);
+        there.place = crate::Place::On {
+            worker: Ipv4Addr::new(192, 168, 0, 11),
+        };
+        let mut elsewhere = given.clone();
+        elsewhere.nets.push(there);
+        network
+            .apply(&elsewhere)
+            .expect("the copy runs on another worker");
+        assert!(
+            !network
+                .to_forget()
+                .lock()
+                .expect("the marks")
+                .pending
+                .contains(&Ipv4Addr::new(10, 1, 2, 3)),
+            "fork-src's address is not left to the walk"
+        );
+        walk_late(&mut network, &pins);
+        assert_eq!(
+            kept(&mut network),
+            (true, true),
+            "with the copy elsewhere, fork-src keeps its connections"
+        );
+    });
+}

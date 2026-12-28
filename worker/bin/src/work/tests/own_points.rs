@@ -481,3 +481,53 @@ async fn a_machine_deep_in_a_line_of_points_hibernates() {
     .await;
     bench.end().await;
 }
+
+/// A machine started from a point of another takes nothing from the machine
+/// the point was captured from: that one runs on, on its worker, at its own
+/// address, and the worker points none of its addresses anywhere else and
+/// asks no worker to forget its connections. (The copy's address is the
+/// cluster's to give: the worker's own control here copies the point's.)
+#[tokio::test]
+async fn a_machine_carried_on_from_a_point_takes_nothing_from_the_machine_it_was_captured_from() {
+    let bench = Bench::new().await;
+    bench.create("m-fork-src", "10.64.0.3").await;
+    want(&bench.local, phase_of("m-fork-src", Phase::Running)).await;
+    let address = |bench: &Bench, machine: &str| {
+        bench.local.state().machines[&MachineId::from(machine)]
+            .shape
+            .nets
+            .iter()
+            .map(|net| net.address.clone())
+            .collect::<Vec<_>>()
+    };
+    let before = crate::work::redirect::flips::of("m-fork-src");
+    let _ = captured(&bench, "m-fork-src", "p-fork").await;
+    want(
+        &bench.local,
+        Want::CarryOn {
+            point: "p-fork".into(),
+            machine: "n-fork-copy".into(),
+        },
+    )
+    .await;
+    want(&bench.local, phase_of("n-fork-copy", Phase::Running)).await;
+    let state = bench.local.state();
+    let source = &state.machines[&MachineId::from("m-fork-src")];
+    assert_eq!(source.phase, Phase::Running, "the first machine runs on");
+    assert_eq!(
+        source.on.as_ref(),
+        Some(bench.local.node()),
+        "on its worker"
+    );
+    assert_eq!(
+        address(&bench, "m-fork-src"),
+        ["10.64.0.3"],
+        "at its own address"
+    );
+    assert_eq!(
+        crate::work::redirect::flips::of("m-fork-src"),
+        before,
+        "nothing of the first machine is pointed elsewhere or forgotten"
+    );
+    bench.end().await;
+}

@@ -4873,3 +4873,201 @@ fn a_machines_count_of_its_own_openings_never_goes_below_none() {
     );
     assert!(!kernel.refused(SENDER));
 }
+
+/// fork-src's four connections, each one segment each way, on this worker:
+/// through a public port where the machine speaks first (from OUTSIDE:51000),
+/// through one where the caller only listens (from OUTSIDE:51001, the machine
+/// the only one to send data), its own to the outside (to OUTSIDE:443 from
+/// its port 40000), and its own to REMOTE on the other worker (to REMOTE:7000
+/// from its port 40001).
+fn fork_srcs_connections_pass(kernel: &mut Kernel, when: &str) {
+    for caller_port in [51000, 51001] {
+        let segment = from_machine(
+            SENDER,
+            OUTSIDE,
+            protocol::TCP,
+            &tcp_flagged(PUBLISHED_PORT, caller_port, ACK | 0x08),
+        );
+        wrapped_to(
+            &kernel.sent_by_the_machine(&segment),
+            INGRESS,
+            wrapped::PUBLIC,
+        );
+        let run = kernel.sent_by_another_host(
+            &segment_in(OUTSIDE, caller_port, ACK),
+            INGRESS,
+            wrapped::PUBLIC,
+        );
+        redirected(&run, LOOPBACK);
+    }
+    let outbound = from_machine(
+        SENDER,
+        OUTSIDE,
+        protocol::TCP,
+        &tcp_flagged(40000, 443, ACK | 0x08),
+    );
+    into_the_host(&kernel.sent_by_the_machine(&outbound));
+    redirected(
+        &kernel.sent_by_this_host(&wrapped_packet(OUTSIDE, SENDER)),
+        LOOPBACK,
+    );
+    let east_west = from_machine(
+        SENDER,
+        REMOTE,
+        protocol::TCP,
+        &tcp_flagged(40001, 7000, ACK | 0x08),
+    );
+    wrapped_to(
+        &kernel.sent_by_the_machine(&east_west),
+        OTHER_WORKER,
+        wrapped::NORMAL,
+    );
+    let back = from_machine(
+        REMOTE,
+        SENDER,
+        protocol::TCP,
+        &tcp_flagged(7000, 40001, ACK | 0x08),
+    );
+    redirected(
+        &kernel.sent_by_another_host(&back, OTHER_WORKER, wrapped::NORMAL),
+        LOOPBACK,
+    );
+    assert!(
+        kernel.opened_flow(&sent_flow(SENDER, 40000, OUTSIDE, 443, protocol::TCP)),
+        "{when}: fork-src's own connection is still noted"
+    );
+}
+
+/// fork-src's four connections opened: the callers' through the public port,
+/// fork-src's own to the outside and to REMOTE.
+fn fork_src_connects(kernel: &mut Kernel) {
+    kernel.publish(SENDER, PUBLISHED_PORT, protocol::TCP);
+    for caller_port in [51000, 51001] {
+        let run = kernel.sent_by_another_host(
+            &call(OUTSIDE, caller_port, protocol::TCP),
+            INGRESS,
+            wrapped::PUBLIC,
+        );
+        redirected(&run, LOOPBACK);
+    }
+    into_the_host(&kernel.sent_by_the_machine(&tcp_from_sender(OUTSIDE, 443)));
+    let opening = from_machine(
+        SENDER,
+        REMOTE,
+        protocol::TCP,
+        &tcp_flagged(40001, 7000, SYN),
+    );
+    wrapped_to(
+        &kernel.sent_by_the_machine(&opening),
+        OTHER_WORKER,
+        wrapped::NORMAL,
+    );
+}
+
+/// What a copy of fork-src sends on each connection its memory remembers,
+/// under fork-src's address from its own tap: every one dropped as not its
+/// own, never out as fork-src's.
+fn a_copy_sends_nothing_as_fork_src(kernel: &mut Kernel) {
+    for caller_port in [51000, 51001] {
+        let segment = from_machine(
+            SENDER,
+            OUTSIDE,
+            protocol::TCP,
+            &tcp_flagged(PUBLISHED_PORT, caller_port, ACK | 0x08),
+        );
+        dropped(&kernel.sent_by_the_neighbour(&segment), reason::SPOOFED);
+    }
+    for (to, from_port, to_port) in [(OUTSIDE, 40000, 443), (REMOTE, 40001, 7000)] {
+        let segment = from_machine(
+            SENDER,
+            to,
+            protocol::TCP,
+            &tcp_flagged(from_port, to_port, ACK | 0x08),
+        );
+        dropped(&kernel.sent_by_the_neighbour(&segment), reason::SPOOFED);
+    }
+}
+
+/// A copy of fork-src arriving on a worker, as a start from a point makes
+/// one: a net and a tap of its own, at an address of its own (NEIGHBOUR's,
+/// taken away at the start of the test, so that the copy is new).
+fn a_copy_arrives(kernel: &mut Kernel) {
+    kernel
+        .hash::<u32, Tap>(names::TAPS)
+        .insert(&ELSEWHERE_TAP, &Tap { address: NEIGHBOUR }, 0)
+        .expect("the copy's tap");
+    kernel
+        .hash::<Address, Net>(names::NETS)
+        .insert(&NEIGHBOUR, &here(NETWORK, ELSEWHERE_TAP), 0)
+        .expect("the copy's net");
+}
+
+fn no_copy_yet(kernel: &mut Kernel) {
+    let _ = kernel.hash::<u32, Tap>(names::TAPS).remove(&ELSEWHERE_TAP);
+    let _ = kernel.hash::<Address, Net>(names::NETS).remove(&NEIGHBOUR);
+}
+
+/// A point takes nothing from the machine it is captured from: a copy
+/// started from it on the same worker has an address of its own, and fork-src
+/// keeps all four of its connections, through a public port and its own;
+/// what the copy sends on one its memory remembers is dropped, never out as
+/// fork-src's.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_copy_on_the_same_worker_takes_no_connection_from_the_machine_it_was_captured_from() {
+    let mut kernel = Kernel::new();
+    no_copy_yet(&mut kernel);
+    fork_src_connects(&mut kernel);
+    fork_srcs_connections_pass(&mut kernel, "before the copy");
+    a_copy_arrives(&mut kernel);
+    let before = kernel.counted(reason::SPOOFED);
+    a_copy_sends_nothing_as_fork_src(&mut kernel);
+    assert_eq!(
+        kernel.counted(reason::SPOOFED) - before,
+        4,
+        "each of the copy's four dropped as not its own"
+    );
+    fork_srcs_connections_pass(&mut kernel, "with the copy here");
+}
+
+/// The same with the copy started on the other worker: there fork-src is a
+/// machine on this worker, and the copy's packets under fork-src's address
+/// are dropped where they enter; fork-src's four connections here pass as
+/// before, while the other worker has the copy.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_copy_on_another_worker_takes_no_connection_from_the_machine_it_was_captured_from() {
+    let mut kernel = Kernel::new();
+    no_copy_yet(&mut kernel);
+    fork_src_connects(&mut kernel);
+    fork_srcs_connections_pass(&mut kernel, "before the copy");
+    // The other worker, in a network namespace and maps of its own: fork-src
+    // is a machine there on this worker (OTHER_WORKER as it sees this one).
+    let (spoofed, home) = std::thread::spawn(|| {
+        let mut other = Kernel::new();
+        no_copy_yet(&mut other);
+        let _ = other.hash::<u32, Tap>(names::TAPS).remove(&LOOPBACK);
+        other
+            .hash::<Address, Net>(names::NETS)
+            .insert(&SENDER, &there(NETWORK, OTHER_WORKER, false), 0)
+            .expect("fork-src's net, elsewhere");
+        a_copy_arrives(&mut other);
+        let before = other.counted(reason::SPOOFED);
+        a_copy_sends_nothing_as_fork_src(&mut other);
+        let spoofed = other.counted(reason::SPOOFED) - before;
+        // What comes there for fork-src goes on to fork-src's worker.
+        let run = other.sent_by_this_host(&wrapped_packet(OUTSIDE, SENDER));
+        (spoofed, run.action)
+    })
+    .join()
+    .expect("the other worker's thread");
+    assert_eq!(
+        spoofed, 4,
+        "each of the copy's four dropped as not its own, there"
+    );
+    assert_eq!(
+        home, REDIRECTED,
+        "what comes there for fork-src goes on to its worker"
+    );
+    fork_srcs_connections_pass(&mut kernel, "with the copy on the other worker");
+}
