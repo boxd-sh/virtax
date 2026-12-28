@@ -1,5 +1,7 @@
 use super::*;
 
+use virtax_storage::engine::SegmentKind;
+
 const SEGMENT: u64 = 4 * MIB;
 const KEPT: usize = 8;
 const DISK: u64 = 8 * MIB;
@@ -2019,6 +2021,31 @@ fn pushed_through(place: &Place) -> u64 {
         .unwrap_or(0)
 }
 
+/// What each place `layer` holds in the record holds, by its header: its
+/// kind and ordinal.
+fn held_kinds(place: &Place, layer: &LayerName) -> Vec<(u64, SegmentKind, u32)> {
+    place
+        .record
+        .places_of(&AnyLayer::Disk(layer.clone()))
+        .into_iter()
+        .filter_map(|(_, at)| {
+            let mut block = vec![0; virtax_storage::engine::BLOCK];
+            place.pool_read(at, &mut block);
+            let header = virtax_storage::engine::SegmentHeader::decode(&block).ok()?;
+            Some((at, header.kind, header.ordinal))
+        })
+        .collect()
+}
+
+/// How many of the places `layer` holds in the record hold its map, as a
+/// layer made whole writes it.
+fn map_places(place: &Place, layer: &LayerName) -> usize {
+    held_kinds(place, layer)
+        .into_iter()
+        .filter(|(_, kind, _)| *kind == SegmentKind::Map)
+        .count()
+}
+
 /// How a layer that was lent segments ends here, as soon as a loan is seen.
 #[derive(Clone, Copy, Debug)]
 enum Ending {
@@ -2100,6 +2127,7 @@ fn a_loan_met(ending: Ending) -> bool {
         fill_to(&place, KEPT);
         thread::sleep(Duration::from_millis(1));
     }
+    let mut reached_at_drop = None;
     let carried = match ending {
         Ending::Released => {
             let destination = place.worker("worker-1");
@@ -2140,6 +2168,12 @@ fn a_loan_met(ending: Ending) -> bool {
             Some((destination, taken))
         }
         Ending::Dropped => {
+            reached_at_drop = Some(
+                stats(&source, "v-0")
+                    .live
+                    .into_keys()
+                    .collect::<BTreeSet<u32>>(),
+            );
             source.drop_volume(&volume).expect("a drop");
             settle(&source);
             None
@@ -2174,12 +2208,16 @@ fn a_loan_met(ending: Ending) -> bool {
         let now = repaid(&engine, "v-0");
         assert_eq!(now.owed, 0, "{ending:?}: nothing owed: {now:?}");
     }
+    // A layer dropped is made whole, and the places its map takes then
+    // come out of all of the pool, what is kept for what is new among it:
+    // they are not a loan, and nothing repays them.
     let since = Instant::now();
-    while free(&place) < KEPT {
+    while free(&place) + map_places(&place, &live) < KEPT {
         assert!(
             since.elapsed() < Duration::from_secs(60),
-            "{ending:?}: the reserve is whole again: {} free, {:?}; the first engine: {:?}; v-0 holds {:?}",
+            "{ending:?}: the reserve is whole again: {} free, {} for the map; {:?}; the first engine: {:?}; v-0 holds {:?}",
             free(&place),
+            map_places(&place, &live),
             engine.as_ref().map(|engine| stats(engine, "v-0")),
             source.log_stats(&live),
             place
@@ -2194,6 +2232,19 @@ fn a_loan_met(ending: Ending) -> bool {
                 .collect::<Vec<_>>()
         );
         thread::sleep(Duration::from_millis(20));
+    }
+    // And the layer made whole keeps of its log only what its map reaches:
+    // a segment lent it, or one it would have given back, is not kept.
+    if let Some(reached) = reached_at_drop {
+        let kept: Vec<u32> = held_kinds(&place, &live)
+            .into_iter()
+            .filter(|(_, kind, _)| *kind == SegmentKind::Log)
+            .map(|(_, _, ordinal)| ordinal)
+            .collect();
+        assert!(
+            kept.iter().all(|ordinal| reached.contains(ordinal)),
+            "{ending:?}: the layer made whole keeps of its log {kept:?}, its map reaching {reached:?}"
+        );
     }
     true
 }
