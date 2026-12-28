@@ -341,3 +341,67 @@ async fn what_the_worker_says_while_it_wakes_a_machine_never_ends_the_wake() {
         "carried to the machine once it runs"
     );
 }
+
+/// From rules 14, a wake its worker gave up after its tries is in the
+/// record as the machine wanted hibernated again, its phase never moved,
+/// called off as a start, all in one change. The connections held for it
+/// are answered then, as one still waking after the most is (not running),
+/// and the next connection asks a wake anew.
+#[tokio::test(start_paused = true)]
+async fn a_wake_its_worker_gave_up_has_its_held_connections_answered_then() {
+    use virtax_cluster::proto;
+    use virtax_machine::proto::Phase as Recorded;
+    let record = |wanted: Recorded, called_off: Option<proto::LastCalledOff>| {
+        let placed = proto::Placed {
+            id: "m".to_owned(),
+            phase: Recorded::Hibernated.into(),
+            wanted: wanted.into(),
+            called_off,
+            ..Default::default()
+        };
+        Arc::new(View {
+            machines: vec![crate::cluster::machine(&placed)],
+            ..Default::default()
+        })
+    };
+    let (wakes, cluster) = wakes();
+    let (tell, learned) = watch::channel(record(Recorded::Hibernated, None));
+    let held: Vec<_> = (0..3)
+        .map(|_| {
+            let (wakes, learned) = (wakes.clone(), learned.clone());
+            tokio::spawn(async move { wakes.reach(&learned, &host(true)).await })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    tell.send_replace(record(Recorded::Running, None));
+    tokio::time::sleep(Duration::from_secs(40)).await;
+    assert!(
+        held.iter().all(|one| !one.is_finished()),
+        "held while it wakes"
+    );
+    tell.send_replace(record(
+        Recorded::Hibernated,
+        Some(proto::LastCalledOff {
+            doing: proto::Doing::Start.into(),
+            why: "the vmm could not be started: no room".to_owned(),
+            at: None,
+        }),
+    ));
+    let answered = Instant::now();
+    for one in held {
+        assert!(not_running(&one.await.unwrap()), "as at the most");
+    }
+    assert_eq!(answered.elapsed(), Duration::ZERO, "at once");
+    assert_eq!(
+        cluster.asked.lock().unwrap().len(),
+        1,
+        "one wake for all three"
+    );
+    let next = {
+        let (wakes, learned) = (wakes.clone(), learned.clone());
+        tokio::spawn(async move { wakes.reach(&learned, &host(true)).await })
+    };
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(cluster.asked.lock().unwrap().len(), 2, "the next asks anew");
+    next.abort();
+}

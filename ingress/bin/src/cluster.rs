@@ -421,7 +421,7 @@ fn worker(member: &proto::Member) -> Option<Worker> {
 /// cluster's own scope alone. A net of a connected network is reached
 /// through its fabric and never through an ingress node, which finds a net
 /// by its address alone.
-fn machine(placed: &proto::Placed) -> Machine {
+pub(crate) fn machine(placed: &proto::Placed) -> Machine {
     let nets: Vec<&virtax_machine::proto::NetDevice> = placed
         .shape
         .iter()
