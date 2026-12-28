@@ -625,23 +625,33 @@ fn serve_control(
             continue;
         }
         let mut pass = ring::Pass::new(stop);
-        while let Some(chain) = pass.next(queue, memory) {
-            let head = chain.head_index();
-            let Some(descriptors) = ring::parts(chain, queue.size()) else {
-                ring::wrong(
-                    queue,
-                    "a request links more parts than the queue has places",
-                );
-                break;
-            };
-            let written = match command(memory, &descriptors) {
-                Some((said, at)) => u32::from(memory.write_obj(commands.answer(&said), at).is_ok()),
-                None => 0,
-            };
-            if queue.add_used(memory, head, written).is_err() {
-                return active.queue;
+        'ring: loop {
+            while let Some(chain) = pass.next(queue, memory) {
+                let head = chain.head_index();
+                let Some(descriptors) = ring::parts(chain, queue.size()) else {
+                    ring::wrong(
+                        queue,
+                        "a request links more parts than the queue has places",
+                    );
+                    break 'ring;
+                };
+                let written = match command(memory, &descriptors) {
+                    Some((said, at)) => {
+                        u32::from(memory.write_obj(commands.answer(&said), at).is_ok())
+                    }
+                    None => 0,
+                };
+                if queue.add_used(memory, head, written).is_err() {
+                    return active.queue;
+                }
+                answered = true;
             }
-            answered = true;
+            // With RING_EVENT_IDX the driver kicks only for what the device
+            // asks: asked for the next command once the ring is empty, and
+            // the ring looked at again for one laid before it was asked.
+            if stop.is_set() || !queue.enable_notification(memory).unwrap_or(false) {
+                break;
+            }
         }
         if answered && queue.needs_notification(memory).unwrap_or(true) {
             active.interrupt.trigger();
@@ -814,6 +824,13 @@ mod tests {
         n: u16,
         said: &[u8],
     ) -> u8 {
+        lay(memory, n, said);
+        kick.write(1).unwrap();
+        answered(memory, n)
+    }
+
+    /// Lays the driver's `n`th command, `said`, in the ring, unkicked.
+    fn lay(memory: &GuestMemoryMmap, n: u16, said: &[u8]) {
         let first = u64::from(n) * 3;
         let at = PARTS + u64::from(n) * 0x100;
         let parts = [
@@ -845,7 +862,11 @@ mod tests {
         memory
             .write_obj(n + 1, GuestAddress(AVAILABLE + 2))
             .unwrap();
-        kick.write(1).unwrap();
+    }
+
+    /// The answer to the driver's `n`th command, once it is used.
+    fn answered(memory: &GuestMemoryMmap, n: u16) -> u8 {
+        let at = PARTS + u64::from(n) * 0x100;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while memory.read_obj::<u16>(GuestAddress(USED + 2)).unwrap() != n + 1 {
             assert!(
@@ -855,6 +876,56 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         memory.read_obj(GuestAddress(at + 0x20)).unwrap()
+    }
+
+    /// A control queue with RING_EVENT_IDX, its driver kicking only when the
+    /// device's avail_event asks for it, as Linux's does
+    /// (virtqueue_kick_prepare): every command is answered, not only the
+    /// first, which the device's start answers without a kick.
+    #[test]
+    #[ignore = "makes a tap and opens KVM: needs root"]
+    fn a_control_queue_with_event_idx_asks_for_a_kick_for_every_command() {
+        let tap = Tap::new("e");
+        let vm = crate::vm::arch::machine_for_tests();
+        let routes = Arc::new(
+            crate::vm::interrupts::Routes::new(Arc::new(vm), Default::default()).expect("routes"),
+        );
+        let msix = Arc::new(crate::vm::interrupts::Msix::new(routes, 4, 0).expect("MSI-X"));
+        let memory = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
+        let kick = vmm_sys_util::eventfd::EventFd::new(0).unwrap();
+        let mut queue = control_queue(&memory);
+        queue.set_event_idx(true);
+        let active = Active {
+            queue,
+            kick: kick.try_clone().unwrap(),
+            interrupt: super::super::Interrupt {
+                msix: msix.clone(),
+                vector: 0,
+            },
+        };
+        let commands = Commands {
+            used: Arc::new(Mutex::new(Used::new(Arc::new(
+                Queues::open(&tap.0, 2).expect("the tap's queues"),
+            )))),
+            multi: true,
+        };
+        let stop = ring::Stop::new().unwrap();
+        let serving = memory.clone();
+        let watching = stop.clone();
+        let served =
+            std::thread::spawn(move || serve_control(&serving, active, &watching, &commands));
+        let avail_event = GuestAddress(USED + 4 + u64::from(SIZE) * 8);
+        for n in 0..4u16 {
+            lay(&memory, n, &[4, 0, 2, 0]);
+            let asked: u16 = memory.read_obj(avail_event).unwrap();
+            // vring_need_event(event, new, old)
+            if (n + 1).wrapping_sub(asked).wrapping_sub(1) < 1 {
+                kick.write(1).unwrap();
+            }
+            assert_eq!(answered(&memory, n), OK, "command {n} is answered");
+        }
+        stop.set();
+        served.join().expect("the control queue's thread ends");
     }
 
     /// The tap gives packets to the queue pairs the driver says it uses
