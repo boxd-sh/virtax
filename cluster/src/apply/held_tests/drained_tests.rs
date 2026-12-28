@@ -483,3 +483,58 @@ fn from_the_fourteenth_rules_a_stop_on_a_draining_worker_still_waits_for_its_dis
     dropped(&mut state, "w1", "d1");
     assert_eq!(membership(&state, "w1"), proto::Membership::Drained);
 }
+
+/// From the fourteenth rules a draining worker whose last held disk it says
+/// lost is drained once the word is taken: the lost disk does not hold its
+/// drain, and nothing else will settle it (public issue 2915). Below them
+/// the word changes nothing of the drain.
+#[test]
+fn from_the_fourteenth_rules_a_draining_worker_is_drained_once_its_last_disk_is_said_lost() {
+    for (rules, drained) in [(13, false), (14, true)] {
+        let mut state = stopped_on_w1(rules);
+        drain(&mut state, "w1");
+        if rules == 13 {
+            // Below the fourteenth a stopped machine's disk holds no drain.
+            assert_eq!(membership(&state, "w1"), proto::Membership::Drained);
+            continue;
+        }
+        assert_eq!(
+            membership(&state, "w1"),
+            proto::Membership::Draining,
+            "d1 is held"
+        );
+        let live = state
+            .table::<Volumes>()
+            .get(&String::from("d1"))
+            .and_then(|volume| volume.chain.last())
+            .map(|top| top.layer.clone())
+            .expect("d1's live layer");
+        done::<proto::Noted>(apply(
+            &mut state,
+            change(Change::Reported(proto::Reported {
+                by: String::from("w1"),
+                incarnation: 1,
+                sequence: 1,
+                reported: Some(Reported::Lost(proto::reported::Lost {
+                    volume: String::from("d1"),
+                    live,
+                })),
+                ..Default::default()
+            })),
+        ));
+        assert_eq!(
+            state
+                .table::<Volumes>()
+                .get(&String::from("d1"))
+                .and_then(|volume| volume.lost.clone())
+                .as_deref(),
+            Some("w1"),
+            "the word is taken"
+        );
+        assert_eq!(
+            membership(&state, "w1") == proto::Membership::Drained,
+            drained,
+            "at rules {rules}"
+        );
+    }
+}

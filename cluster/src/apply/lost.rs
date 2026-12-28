@@ -24,6 +24,11 @@ pub(super) fn said(state: &mut State, lost: &proto::reported::Lost, by: &str) ->
         return noted();
     }
     mark(state, &lost.volume, Some(String::from(by)));
+    // From the fourteenth rules a disk its worker said lost does not hold
+    // that worker's drain: a drain that waited for it alone ends.
+    if crate::rules::fourteenth(state) {
+        super::settle_drains(state);
+    }
     noted()
 }
 
