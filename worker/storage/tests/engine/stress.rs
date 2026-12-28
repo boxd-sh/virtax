@@ -212,6 +212,26 @@ fn warm_through(engine: &Engine, volume: &str) -> Result<Arc<Disk>, EngineError>
     }
 }
 
+/// The name of `layer`'s dir in a worker's layers, as the engine escapes
+/// it: every byte but a letter, a digit, `-` and `_` as `%xx`.
+fn layer_dir(layer: &str) -> String {
+    let mut dir = String::with_capacity(layer.len());
+    for byte in layer.bytes() {
+        match byte {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' => dir.push(char::from(byte)),
+            other => dir.push_str(&format!("%{other:02x}")),
+        }
+    }
+    dir
+}
+
+/// A layer's dir is named as the engine names it, for a name with a dot.
+#[test]
+fn a_layers_dir_is_named_as_the_engine_escapes_it() {
+    assert_eq!(layer_dir("v.18f5600b1acad8af"), "v%2e18f5600b1acad8af");
+    assert_eq!(layer_dir("v-0_a"), "v-0_a");
+}
+
 fn kept_but_gone(dir: &Path, chunk: u64, reached: &BTreeMap<u32, u64>) -> Vec<u64> {
     let records = std::fs::read(dir.join("have")).unwrap_or_default();
     records
@@ -325,7 +345,7 @@ impl Run {
             .path()
             .join(self.node())
             .join("layers")
-            .join(self.live());
+            .join(layer_dir(&self.live()));
         let mut files: Vec<String> = std::fs::read_dir(&dir)
             .map(|entries| {
                 entries
@@ -1154,7 +1174,7 @@ fn one(seed: u64, steps: usize, size: u64) {
             .path()
             .join(run.node())
             .join("layers")
-            .join(&live);
+            .join(layer_dir(&live));
         // The engine's cleaner goes on while this looks: a segment the map
         // reached when it was taken may be cleaned and given back, its file
         // removed, before its file is looked for. A segment the map reaches
