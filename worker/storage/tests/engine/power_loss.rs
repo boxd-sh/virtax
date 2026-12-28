@@ -20,8 +20,8 @@ fn watched(place: &Place, node: &str) -> std::path::PathBuf {
 
 /// The power of the worker with `engine`, whose disk is `root`, goes now;
 /// its program ends with it, and it comes back with what was made safe.
-fn power_lost(root: &std::path::Path, engine: Arc<Engine>) -> usize {
-    let loss = PowerLoss::cut(root);
+fn power_lost(root: &std::path::Path, engine: Arc<Engine>, power: &Powered) -> usize {
+    let loss = power.cut(root);
     let _ = engine.stop();
     drop(engine);
     comes_back(loss)
@@ -91,7 +91,8 @@ fn a_layer_whole_in_the_pool_reads_as_written_on_its_writer_after_a_power_loss()
     place
         .record
         .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
-    let engine = place.worker("worker-0");
+    let power = Powered::new(place.base());
+    let engine = place.worker_on("worker-0", Arc::clone(&power) as Arc<dyn PoolIo>);
     let disk = engine.warm(&VolumeName::from("v")).expect("warm");
     let mut model = Model::new(SIZE);
     // Less than a segment of log: no checkpoint is due, as a machine that
@@ -103,7 +104,7 @@ fn a_layer_whole_in_the_pool_reads_as_written_on_its_writer_after_a_power_loss()
         .expect("a freeze");
     until_whole(&place, "v-0");
     drop(disk);
-    let lost = power_lost(&root, engine);
+    let lost = power_lost(&root, engine, &power);
     assert!(lost > 0, "the power loss took something");
     // A disk of the whole layer, on the other worker and on this one.
     place
@@ -156,11 +157,12 @@ fn a_live_layer_is_carried_on_with_what_the_pool_has_after_a_power_loss() {
     place
         .record
         .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
-    let engine = place.worker("worker-0");
+    let power = Powered::new(place.base());
+    let engine = place.worker_on("worker-0", Arc::clone(&power) as Arc<dyn PoolIo>);
     let mut model = Model::new(SIZE);
     let end = written_and_pushed(&place, &engine, &mut model);
     assert!(
-        power_lost(&root, engine) > 0,
+        power_lost(&root, engine, &power) > 0,
         "the power loss took something"
     );
     let engine = place.worker("worker-0");
@@ -187,7 +189,8 @@ fn a_layer_frozen_before_a_power_loss_is_told_whole_with_every_write_in_the_pool
     place
         .record
         .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
-    let gated = Arc::new(WritesHeld::new(place.base()));
+    let power = Powered::new(place.base());
+    let gated = Arc::new(WritesHeld::new(Arc::clone(&power) as Arc<dyn PoolIo>));
     gated.let_go();
     let engine = place.worker_on("worker-0", Arc::clone(&gated) as Arc<dyn PoolIo>);
     let mut model = Model::new(SIZE);
@@ -216,7 +219,7 @@ fn a_layer_frozen_before_a_power_loss_is_told_whole_with_every_write_in_the_pool
     place
         .record
         .put("v", SIZE, &["v-0"], Some("v-1"), Some("worker-0"));
-    let loss = PowerLoss::cut(&root);
+    let loss = power.cut(&root);
     gated.fail();
     let _ = engine.stop();
     drop(engine);
@@ -250,11 +253,12 @@ fn a_volume_let_go_after_a_power_loss_is_read_by_another_worker_up_to_where_it_w
     place
         .record
         .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
-    let engine = place.worker("worker-0");
+    let power = Powered::new(place.base());
+    let engine = place.worker_on("worker-0", Arc::clone(&power) as Arc<dyn PoolIo>);
     let mut model = Model::new(SIZE);
     written_and_pushed(&place, &engine, &mut model);
     assert!(
-        power_lost(&root, engine) > 0,
+        power_lost(&root, engine, &power) > 0,
         "the power loss took something"
     );
     let source = place.worker("worker-0");
@@ -334,7 +338,8 @@ fn frozen_with_nothing_pushed(as_modelled: bool) -> (Place, Model, Arc<Engine>) 
     place
         .record
         .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
-    let gated = Arc::new(WritesHeld::new(place.base()));
+    let power = Powered::new(place.base());
+    let gated = Arc::new(WritesHeld::new(Arc::clone(&power) as Arc<dyn PoolIo>));
     let engine = place.worker_on("worker-0", Arc::clone(&gated) as Arc<dyn PoolIo>);
     let disk = engine.warm(&VolumeName::from("v")).expect("warm");
     let mut model = Model::new(SIZE);
@@ -354,7 +359,7 @@ fn frozen_with_nothing_pushed(as_modelled: bool) -> (Place, Model, Arc<Engine>) 
     place
         .record
         .put("v", SIZE, &["v-0"], Some("v-1"), Some("worker-0"));
-    let loss = PowerLoss::cut(&root);
+    let loss = power.cut(&root);
     gated.fail();
     let _ = engine.stop();
     drop(engine);
@@ -416,11 +421,12 @@ fn a_copy_held_aside_when_the_power_went_is_not_read_past_what_the_pool_has() {
     place
         .record
         .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
-    let engine = place.worker("worker-0");
+    let power = Powered::new(place.base());
+    let engine = place.worker_on("worker-0", Arc::clone(&power) as Arc<dyn PoolIo>);
     let mut model = Model::new(SIZE);
     written_and_pushed(&place, &engine, &mut model);
     assert!(
-        power_lost(&root, engine) > 0,
+        power_lost(&root, engine, &power) > 0,
         "the power loss took something"
     );
     let layers = root.join("layers");
@@ -451,13 +457,14 @@ fn a_copy_read_back_after_a_crash_is_made_safe_before_its_layer_is_told_whole() 
     // The program ends; the host keeps its power.
     let _ = engine.stop();
     drop(engine);
-    let engine = place.worker("worker-0");
+    let power = Powered::new(place.base());
+    let engine = place.worker_on("worker-0", Arc::clone(&power) as Arc<dyn PoolIo>);
     let _ = engine.warm(&VolumeName::from("v")).expect("warm");
     engine
         .freeze(&VolumeName::from("v"), LayerName::from("v-1"))
         .expect("a freeze");
     until_whole(&place, "v-0");
-    power_lost(&root, engine);
+    power_lost(&root, engine, &power);
     place
         .record
         .put("here", SIZE, &["v-0"], Some("h-0"), Some("worker-0"));
@@ -785,7 +792,8 @@ fn a_copy_whose_sync_failed_is_never_recorded_safe() {
     place
         .record
         .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
-    let engine = place.worker("worker-0");
+    let power = Powered::new(place.base());
+    let engine = place.worker_on("worker-0", Arc::clone(&power) as Arc<dyn PoolIo>);
     let disk = engine.warm(&VolumeName::from("v")).expect("warm");
     let mut model = Model::new(SIZE);
     scribble(&mut model, &disk, 91, 12);
@@ -808,7 +816,7 @@ fn a_copy_whose_sync_failed_is_never_recorded_safe() {
     let here = engine.warm(&VolumeName::from("here")).expect("warm");
     assert_eq!(differing(&model, &here), 0, "it reads as written at once");
     drop(here);
-    power_lost(&root, engine);
+    power_lost(&root, engine, &power);
     let engine = place.worker("worker-0");
     let here = engine.warm(&VolumeName::from("here")).expect("warm");
     assert_eq!(
@@ -1157,7 +1165,8 @@ fn a_new_layers_push_makes_its_link_safe_itself_when_the_sync_thread_is_late() {
     place
         .record
         .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
-    let engine = place.worker("worker-0");
+    let power = Powered::new(place.base());
+    let engine = place.worker_on("worker-0", Arc::clone(&power) as Arc<dyn PoolIo>);
     let disk = engine.warm(&VolumeName::from("v")).expect("warm");
     let mut model = Model::new(SIZE);
     scribble(&mut model, &disk, 98, 12);
@@ -1184,7 +1193,7 @@ fn a_new_layers_push_makes_its_link_safe_itself_when_the_sync_thread_is_late() {
         "the push waits for the link, and makes it safe itself after 5 s: {after:?}"
     );
     drop(disk);
-    power_lost(&root, engine);
+    power_lost(&root, engine, &power);
     slow_starts(&link, Duration::ZERO);
     assert_eq!(
         std::fs::read_to_string(&link).expect("the link"),
@@ -1212,7 +1221,8 @@ fn a_refused_freeze_leaves_no_link_across_a_power_loss() {
     place
         .record
         .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
-    let gated = Arc::new(WritesHeld::new(place.base()));
+    let power = Powered::new(place.base());
+    let gated = Arc::new(WritesHeld::new(Arc::clone(&power) as Arc<dyn PoolIo>));
     let engine = place.worker_on("worker-0", Arc::clone(&gated) as Arc<dyn PoolIo>);
     let disk = engine.warm(&VolumeName::from("v")).expect("warm");
     let mut model = Model::new(SIZE);
@@ -1231,7 +1241,7 @@ fn a_refused_freeze_leaves_no_link_across_a_power_loss() {
     // disk holds is read from the pool after the power loss.
     gated.let_go();
     settle(&engine);
-    power_lost(&root, engine);
+    power_lost(&root, engine, &power);
     assert!(!a_link_to(&root, "v-0"), "nor after the power loss");
     let before = place.record.told().len();
     let again = place.worker("worker-0");
@@ -1258,7 +1268,8 @@ fn a_freeze_that_cannot_make_its_new_layer_leaves_no_link() {
     place
         .record
         .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
-    let engine = place.worker("worker-0");
+    let power = Powered::new(place.base());
+    let engine = place.worker_on("worker-0", Arc::clone(&power) as Arc<dyn PoolIo>);
     let disk = engine.warm(&VolumeName::from("v")).expect("warm");
     let mut model = Model::new(SIZE);
     scribble(&mut model, &disk, 95, 12);
@@ -1274,7 +1285,7 @@ fn a_freeze_that_cannot_make_its_new_layer_leaves_no_link() {
     // What the power loss may take is what is not pushed yet: in the pool
     // first, the disk reads as written after it.
     settle(&engine);
-    power_lost(&root, engine);
+    power_lost(&root, engine, &power);
     assert!(!a_link_to(&root, "v-0"), "nor after the power loss");
     let before = place.record.told().len();
     let again = place.worker("worker-0");
@@ -1294,13 +1305,16 @@ fn a_freeze_that_cannot_make_its_new_layer_leaves_no_link() {
 /// A disk written, pushed and frozen into v-1, the copy of v-0 slow to sync
 /// (`slow` for each of its segments' syncs): the record has v-1 live, and the place,
 /// its worker, the copy's dir and the model are given back.
-fn frozen_with_a_slow_copy(slow: Duration) -> (Place, std::path::PathBuf, Arc<Engine>, Model) {
+fn frozen_with_a_slow_copy(
+    slow: Duration,
+) -> (Place, std::path::PathBuf, Arc<Engine>, Model, Arc<Powered>) {
     let place = Place::small();
     let root = watched(&place, "worker-0");
     place
         .record
         .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
-    let engine = place.worker("worker-0");
+    let power = Powered::new(place.base());
+    let engine = place.worker_on("worker-0", Arc::clone(&power) as Arc<dyn PoolIo>);
     let disk = engine.warm(&VolumeName::from("v")).expect("warm");
     let mut model = Model::new(SIZE);
     scribble(&mut model, &disk, 81, 12);
@@ -1316,7 +1330,7 @@ fn frozen_with_a_slow_copy(slow: Duration) -> (Place, std::path::PathBuf, Arc<En
     place
         .record
         .put("v", SIZE, &["v-0"], Some("v-1"), Some("worker-0"));
-    (place, copy, engine, model)
+    (place, copy, engine, model, power)
 }
 
 /// Whole does not wait for the frozen layer's copy to be made safe: it is
@@ -1326,7 +1340,7 @@ fn frozen_with_a_slow_copy(slow: Duration) -> (Place, std::path::PathBuf, Arc<En
 fn a_layer_is_told_whole_before_its_copy_is_made_safe_and_recorded_safe_only_after() {
     let slow = Duration::from_secs(3);
     let began = Instant::now();
-    let (place, copy, engine, _) = frozen_with_a_slow_copy(slow);
+    let (place, copy, engine, _, _) = frozen_with_a_slow_copy(slow);
     until_whole(&place, "v-0");
     let whole = began.elapsed();
     assert!(
@@ -1357,7 +1371,7 @@ fn a_layer_is_told_whole_before_its_copy_is_made_safe_and_recorded_safe_only_aft
 /// safe, and the layer reads as written, here and after a restart.
 #[test]
 fn a_copy_whose_sync_fails_after_whole_is_never_recorded_safe() {
-    let (place, copy, engine, model) = frozen_with_a_slow_copy(Duration::from_millis(500));
+    let (place, copy, engine, model, _) = frozen_with_a_slow_copy(Duration::from_millis(500));
     fail_syncs(&copy, true);
     until_whole(&place, "v-0");
     thread::sleep(Duration::from_secs(2));
@@ -1381,7 +1395,7 @@ fn a_copy_whose_sync_fails_after_whole_is_never_recorded_safe() {
 /// written.
 #[test]
 fn a_stop_before_a_whole_layers_copy_is_safe_waits_for_its_sync_and_records_it() {
-    let (place, copy, engine, model) = frozen_with_a_slow_copy(Duration::from_secs(2));
+    let (place, copy, engine, model, _) = frozen_with_a_slow_copy(Duration::from_secs(2));
     until_whole(&place, "v-0");
     assert!(
         !copy.join("safe").exists(),
@@ -1405,10 +1419,10 @@ fn a_stop_before_a_whole_layers_copy_is_safe_waits_for_its_sync_and_records_it()
 /// recorded safe, and every write reads back, from the pool.
 #[test]
 fn a_power_loss_after_whole_before_the_copy_is_safe_loses_nothing() {
-    let (place, copy, engine, model) = frozen_with_a_slow_copy(Duration::from_secs(3));
+    let (place, copy, engine, model, power) = frozen_with_a_slow_copy(Duration::from_secs(3));
     until_whole(&place, "v-0");
     let root = place.dir.path().join("worker-0");
-    power_lost(&root, engine);
+    power_lost(&root, engine, &power);
     slow_copies(&copy, Duration::ZERO);
     // A record written after the power went comes back with none of its
     // bytes, which is no record.
@@ -1437,7 +1451,8 @@ fn a_power_loss_while_the_push_is_behind_a_freeze_leaves_the_layer_to_be_whole()
     place
         .record
         .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
-    let gated = Arc::new(WritesHeld::new(place.base()));
+    let power = Powered::new(place.base());
+    let gated = Arc::new(WritesHeld::new(Arc::clone(&power) as Arc<dyn PoolIo>));
     let engine = place.worker_on("worker-0", Arc::clone(&gated) as Arc<dyn PoolIo>);
     let disk = engine.warm(&VolumeName::from("v")).expect("warm");
     let mut model = Model::new(SIZE);
@@ -1450,7 +1465,7 @@ fn a_power_loss_while_the_push_is_behind_a_freeze_leaves_the_layer_to_be_whole()
         .record
         .put("v", SIZE, &["v-0"], Some("v-1"), Some("worker-0"));
     thread::sleep(Duration::from_millis(500));
-    let loss = PowerLoss::cut(&root);
+    let loss = power.cut(&root);
     let _ = engine.stop_within(Duration::ZERO);
     gated.fail();
     assert!(engine.stop(), "the halted engine's threads have ended");
@@ -1528,7 +1543,8 @@ fn what_the_pool_lacks_at_a_freeze_is_safe_before_its_end_is_recorded() {
     place
         .record
         .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
-    let gated = Arc::new(WritesHeld::new(place.base()));
+    let power = Powered::new(place.base());
+    let gated = Arc::new(WritesHeld::new(Arc::clone(&power) as Arc<dyn PoolIo>));
     let engine = place.worker_on("worker-0", Arc::clone(&gated) as Arc<dyn PoolIo>);
     let disk = engine.warm(&VolumeName::from("v")).expect("warm");
     let mut model = Model::new(SIZE);
@@ -1543,7 +1559,7 @@ fn what_the_pool_lacks_at_a_freeze_is_safe_before_its_end_is_recorded() {
         .record
         .put("v", SIZE, &["v-0"], Some("v-1"), Some("worker-0"));
     thread::sleep(Duration::from_millis(500));
-    let loss = PowerLoss::cut(&root);
+    let loss = power.cut(&root);
     let _ = engine.stop_within(Duration::ZERO);
     gated.fail();
     assert!(engine.stop(), "the halted engine's threads have ended");
@@ -1570,7 +1586,8 @@ fn a_layer_written_a_sector_at_a_time_is_cleaned_from_a_pool_of_larger_blocks() 
     place
         .record
         .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
-    let engine = place.worker("worker-0");
+    let power = Powered::new(place.base());
+    let engine = place.worker_on("worker-0", Arc::clone(&power) as Arc<dyn PoolIo>);
     let disk = engine.warm(&VolumeName::from("v")).expect("warm");
     let mut model = Model::new(SIZE);
     const SECTOR: u64 = 512;
@@ -1641,7 +1658,7 @@ fn a_layer_written_a_sector_at_a_time_is_cleaned_from_a_pool_of_larger_blocks() 
     // What the power loss may take is what is not pushed yet: in the pool
     // first, the disk reads as written after it.
     settle(&engine);
-    power_lost(&root, engine);
+    power_lost(&root, engine, &power);
     let again = place.worker("worker-0");
     let disk = again.warm(&VolumeName::from("v")).expect("warm again");
     model.check(&disk);
@@ -1664,7 +1681,8 @@ fn a_write_laid_while_its_segment_is_synced_is_safe_before_a_later_freeze_record
         .record
         .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
     let volume = VolumeName::from("v");
-    let gated = Arc::new(WritesHeld::new(place.base()));
+    let power = Powered::new(place.base());
+    let gated = Arc::new(WritesHeld::new(Arc::clone(&power) as Arc<dyn PoolIo>));
     let engine = place.worker_on("worker-0", Arc::clone(&gated) as Arc<dyn PoolIo>);
     let disk = engine.warm(&volume).expect("warm");
     let mut model = Model::new(SIZE);
@@ -1692,7 +1710,7 @@ fn a_write_laid_while_its_segment_is_synced_is_safe_before_a_later_freeze_record
     place
         .record
         .put("v", SIZE, &["v-0"], Some("v-2"), Some("worker-0"));
-    let loss = PowerLoss::cut(&root);
+    let loss = power.cut(&root);
     gated.fail();
     let _ = engine.stop();
     drop(engine);

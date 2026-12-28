@@ -1146,7 +1146,7 @@ fn an_open_whose_forgetting_is_not_made_safe_is_refused_and_the_next_goes_on() {
 }
 
 fn a_link_forgotten_then(sync_fails_first: bool) {
-    use virtax_storage::durable::{PowerLoss, fail_syncs, watch};
+    use virtax_storage::durable::{fail_syncs, watch};
     let place = Place::small();
     let root = place.dir.path().join("worker-0");
     std::fs::create_dir_all(&root).expect("the worker's disk");
@@ -1193,7 +1193,8 @@ fn a_link_forgotten_then(sync_fails_first: bool) {
     place
         .record
         .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
-    let again = place.worker("worker-0");
+    let power = Powered::new(place.base());
+    let again = place.worker_on("worker-0", Arc::clone(&power) as Arc<dyn PoolIo>);
     if sync_fails_first {
         let dir = root.join("layers").join("v-1");
         fail_syncs(&dir, true);
@@ -1212,7 +1213,7 @@ fn a_link_forgotten_then(sync_fails_first: bool) {
     drop(disk);
     // In the pool before the power goes: a flush makes nothing safe here.
     settle(&again);
-    let loss = PowerLoss::cut(&root);
+    let loss = power.cut(&root);
     let _ = again.stop();
     drop(again);
     loss.come_back().expect("the worker's disk comes back");
@@ -1234,7 +1235,7 @@ fn a_link_forgotten_then(sync_fails_first: bool) {
 /// reads back, in the layer the freeze made.
 #[test]
 fn a_stop_soon_after_a_missed_freeze_writes_out_the_new_layers_link_with_its_log() {
-    use virtax_storage::durable::{PowerLoss, slow_starts, watch};
+    use virtax_storage::durable::{slow_starts, watch};
     let place = Place::small();
     let root = place.dir.path().join("worker-0");
     std::fs::create_dir_all(&root).expect("the worker's disk");
@@ -1244,7 +1245,8 @@ fn a_stop_soon_after_a_missed_freeze_writes_out_the_new_layers_link_with_its_log
         .record
         .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
     let deaf = Arc::new(AtomicBool::new(false));
-    let first = deaf_server(&place, place.base(), &deaf);
+    let power = Powered::new(place.base());
+    let first = deaf_server(&place, Arc::clone(&power) as Arc<dyn PoolIo>, &deaf);
     let disk = first.warm(&volume).expect("warm");
     let mut model = Model::new(SIZE);
     scribble(&mut model, &disk, 55, 8);
@@ -1264,7 +1266,7 @@ fn a_stop_soon_after_a_missed_freeze_writes_out_the_new_layers_link_with_its_log
     let marks = first.mark();
     let _ = first.settle_to(&marks, Duration::from_millis(200));
     first.write_out();
-    let loss = PowerLoss::cut(&root);
+    let loss = power.cut(&root);
     away(&first, Away::Killed);
     drop(first);
     slow_starts(&link, Duration::ZERO);
@@ -1354,7 +1356,7 @@ fn a_layer_whose_links_sync_fails_has_nothing_made_safe_ahead_of_it() {
 /// loss then: every write before the second freeze reads back.
 #[test]
 fn a_layer_frozen_soon_after_its_freeze_has_its_link_safe_with_its_log() {
-    use virtax_storage::durable::{PowerLoss, slow_starts, watch};
+    use virtax_storage::durable::{slow_starts, watch};
     let place = Place::small();
     let root = place.dir.path().join("worker-0");
     std::fs::create_dir_all(&root).expect("the worker's disk");
@@ -1364,7 +1366,8 @@ fn a_layer_frozen_soon_after_its_freeze_has_its_link_safe_with_its_log() {
         .record
         .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
     let deaf = Arc::new(AtomicBool::new(false));
-    let first = deaf_server(&place, place.base(), &deaf);
+    let power = Powered::new(place.base());
+    let first = deaf_server(&place, Arc::clone(&power) as Arc<dyn PoolIo>, &deaf);
     let disk = first.warm(&volume).expect("warm");
     let mut model = Model::new(SIZE);
     scribble(&mut model, &disk, 57, 8);
@@ -1382,7 +1385,7 @@ fn a_layer_frozen_soon_after_its_freeze_has_its_link_safe_with_its_log() {
         .expect("a second freeze the cluster does not hear of");
     // The second freeze's sync thread: v-2's link, then v-1's log.
     thread::sleep(Duration::from_millis(500));
-    let loss = PowerLoss::cut(&root);
+    let loss = power.cut(&root);
     drop(disk);
     away(&first, Away::Killed);
     drop(first);
