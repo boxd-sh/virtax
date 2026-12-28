@@ -557,18 +557,16 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         tracing::info!(%id, %to, carried_bytes = carried, written_bytes = written, "the last carries what the rounds left and what was written since");
         let pages = reader.share();
         let sending = async {
-            let sent = tokio::time::timeout(
-                remaining(),
-                straight::send_last(
-                    &peers,
-                    pages,
-                    straight::units(&runs),
-                    &id.0,
-                    state.bytes,
-                    self.takes(to),
-                    &self.attempt,
-                    self.again,
-                ),
+            let sent = straight::send_last(
+                &peers,
+                pages,
+                straight::units(&runs),
+                &id.0,
+                state.bytes,
+                self.takes(to),
+                &self.attempt,
+                self.again,
+                Some(tokio::time::Instant::now() + remaining()),
             )
             .await;
             (sent, still.elapsed())
@@ -624,12 +622,13 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             }
             return Err(error.context("its disks were not let go as they are in time"));
         }
-        let (sent, ready_us) = sent.map_err(|_| {
-            anyhow!(
+        let (sent, ready_us) = sent.map_err(|error| match error.downcast_ref::<straight::Late>() {
+            Some(_) => anyhow!(
                 "{to} did not take the last of the machine within the {} s it may be held still",
                 at_most.as_secs_f64()
-            )
-        })??;
+            ),
+            None => error,
+        })?;
         tracing::info!(%id, %to, last_bytes = sent.data, last_zero_bytes = sent.zeros, ready_us, "the last of the machine is on the other worker");
         tracing::info!(%id, %to, disks_handed_us = disks_handed.saturating_sub(released_at).as_micros(), "its disks were read there up to where they were let go");
         let released: Vec<Released> = self.parts.link.heard.read(|heard| {
@@ -938,6 +937,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             self.takes(to),
             &self.attempt,
             0,
+            None,
         )
         .await;
         module_calls::let_go(reader).await;

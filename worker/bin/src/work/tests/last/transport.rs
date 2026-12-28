@@ -113,6 +113,7 @@ async fn how_fast_a_moves_last_and_rounds_travel_scattered_against_in_one_piece(
             takes,
             "",
             0,
+            None,
         )
         .await
         .expect("the last is taken");
@@ -609,6 +610,7 @@ async fn a_last_whose_reads_wait_leaves_the_runtime_s_threads_to_other_work() {
         },
         "",
         0,
+        None,
     )
     .await
     .expect("the last is taken");
@@ -619,4 +621,75 @@ async fn a_last_whose_reads_wait_leaves_the_runtime_s_threads_to_other_work() {
         longest < Duration::from_millis(100),
         "the worker's other work waited {longest:?} for the last's reads"
     );
+}
+
+/// A machine's memory whose every read waits, counting the reads under way
+/// and those begun.
+struct Counted {
+    inner: Arc<Patterned>,
+    reading: std::sync::atomic::AtomicUsize,
+    begun: std::sync::atomic::AtomicUsize,
+}
+
+impl crate::memory::PagesOut for Counted {
+    fn read(&self, at: u64, into: &mut [u8]) -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.begun.fetch_add(1, SeqCst);
+        self.reading.fetch_add(1, SeqCst);
+        std::thread::sleep(Duration::from_millis(200));
+        let read = self.inner.read(at, into);
+        self.reading.fetch_sub(1, SeqCst);
+        read
+    }
+}
+
+/// A last its deadline cuts short ends every read of its memory before it
+/// answers: whoever then lets go of what it read is the last to hold it, and
+/// no read begins after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_last_cut_short_by_its_deadline_reads_nothing_more_once_it_answers() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut coming = coming().await;
+    coming.sent().await;
+    let peers = vec![peer_of(&coming)];
+    let memory = Arc::new(Counted {
+        inner: Patterned::new(8 * MIB),
+        reading: Default::default(),
+        begun: Default::default(),
+    });
+    let runs: Vec<Run> = (0..8)
+        .map(|unit| Run {
+            at: unit * MIB,
+            len: MIB,
+        })
+        .collect();
+    let sent = straight::send_last(
+        &peers,
+        Arc::clone(&memory) as Arc<dyn crate::memory::PagesOut>,
+        straight::units(&runs),
+        "m",
+        vec![9, 9],
+        straight::Takes {
+            runs: true,
+            parts: true,
+        },
+        "",
+        0,
+        Some(tokio::time::Instant::now() + Duration::from_millis(100)),
+    )
+    .await;
+    assert!(
+        sent.as_ref()
+            .err()
+            .is_some_and(|error| error.downcast_ref::<straight::Late>().is_some()),
+        "the deadline cuts the last short: {sent:?}"
+    );
+    assert_eq!(
+        memory.reading.load(SeqCst),
+        0,
+        "no read of its memory is under way once it answers"
+    );
+    let begun = memory.begun.load(SeqCst);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(memory.begun.load(SeqCst), begun, "and none begins after");
 }

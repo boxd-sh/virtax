@@ -12916,27 +12916,27 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     .await
                     .context("the machine's memory cannot be read to be sent")?;
             let collected = still.elapsed();
-            let sent = tokio::time::timeout(
-                at_most.saturating_sub(still.elapsed()),
-                straight::send_last(
-                    &peers,
-                    reader.share(),
-                    straight::units(&runs),
-                    &id.0,
-                    taken.state.0.clone(),
-                    self.takes(to),
-                    &self.attempt,
-                    self.again,
-                ),
+            let sent = straight::send_last(
+                &peers,
+                reader.share(),
+                straight::units(&runs),
+                &id.0,
+                taken.state.0.clone(),
+                self.takes(to),
+                &self.attempt,
+                self.again,
+                Some(tokio::time::Instant::now() + at_most.saturating_sub(still.elapsed())),
             )
             .await;
             module_calls::let_go(reader).await;
-            let (sent, ready_us) = sent.map_err(|_| {
-                anyhow!(
-                    "{to} did not take the last of the machine within {} s; it runs on here",
-                    at_most.as_secs_f64()
-                )
-            })??;
+            let (sent, ready_us) =
+                sent.map_err(|error| match error.downcast_ref::<straight::Late>() {
+                    Some(_) => anyhow!(
+                        "{to} did not take the last of the machine within {} s; it runs on here",
+                        at_most.as_secs_f64()
+                    ),
+                    None => error,
+                })?;
             last = Some((collected, sent, ready_us, still.elapsed()));
             self.until_cluster(
                 at_most.saturating_sub(still.elapsed()),
