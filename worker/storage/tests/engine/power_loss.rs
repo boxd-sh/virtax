@@ -2082,11 +2082,18 @@ fn a_failed_part_whose_note_cannot_be_made_safe_is_served_no_longer() {
     let engine = place.worker("worker-0");
     engine.hold_checkpoints(true);
     let disk = engine.warm(&VolumeName::from("v")).expect("warm");
-    let mut model = Model::new(SIZE);
     fail_syncs(&root, true);
     fail_records(&root, true);
+    // Past the first segment, whose sync fails and whose note cannot be made
+    // safe: the layer may be lost while these writes go on, and a write it
+    // refuses ends them.
     for index in 0..5u64 {
-        model.write(&disk, index * MIB, &pattern(index + 1, MIB as usize));
+        if disk
+            .write(index * MIB, &pattern(index + 1, MIB as usize))
+            .is_err()
+        {
+            break;
+        }
     }
     let _ = disk.flush();
     let since = Instant::now();
