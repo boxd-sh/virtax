@@ -83,8 +83,12 @@ pub fn watch(
     _presence: &crate::vm::processors::Presence,
     _memory: &GuestMemoryMmap,
     _vm: &Arc<VmFd>,
+    _now: bool,
 ) {
 }
+
+/// As arm64's: nothing is written into the machine's memory here.
+pub fn given(_presence: &crate::vm::processors::Presence, _memory: &GuestMemoryMmap) {}
 pub const PROCESSORS_FIRST: bool = false;
 /// A running machine is told of a device plugged in or taken away (ACPI).
 pub const PLUGS: bool = true;

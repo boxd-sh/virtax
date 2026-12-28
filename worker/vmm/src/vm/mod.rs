@@ -1045,6 +1045,9 @@ struct Built {
     room: Room,
     giver: Arc<memory::Giver>,
     steps: Steps,
+    /// Whether the processors the machine is given are in its comeback page:
+    /// not yet in a build deferred until its state comes.
+    presence_written: bool,
 }
 
 /// Makes the machine's processors and readies its interrupt controller for
@@ -1264,7 +1267,9 @@ impl Built {
             processors::SIZE,
             Arc::new(Mutex::new(processors::Registers(presence.clone()))),
         );
-        arch::watch(&presence, &guest, &vm);
+        // A vmm built ahead writes nothing into the machine's memory before its
+        // state comes: what it is given is written as it finishes.
+        arch::watch(&presence, &guest, &vm, !defer);
         let buses = Arc::new(Buses {
             ports,
             memory: mmio,
@@ -1310,6 +1315,7 @@ impl Built {
             room,
             giver,
             steps,
+            presence_written: !defer,
         })
     }
 
@@ -1416,8 +1422,12 @@ impl Built {
             room,
             giver,
             mut steps,
+            presence_written,
         } = self;
         giver.seal()?;
+        if !presence_written {
+            arch::given(&presence, &guest);
+        }
         let size = shape.size;
         let reporting = shape.reporting;
         let kernel = matches!(fittings.boot, crate::fitting::Boot::Kernel { .. });
