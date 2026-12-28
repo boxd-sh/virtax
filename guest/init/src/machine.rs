@@ -2180,6 +2180,7 @@ for turn in itertools.count():
     #[test]
     #[ignore = "run inside a mount namespace of its own by a_working_directory_on_a_read_only_place_is_said_in_a_namespace_of_its_own"]
     fn inside_a_working_directory_on_a_read_only_place_is_said() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Mount]);
         let root = tempfile::tempdir().unwrap();
         nix::mount::mount(
             Some("tmpfs"),
@@ -2202,17 +2203,18 @@ for turn in itertools.count():
 
     #[test]
     fn a_working_directory_on_a_read_only_place_is_said_in_a_namespace_of_its_own() {
-        let mut child = std::process::Command::new("unshare")
-            .args(["--map-root-user", "--mount"])
-            .arg(std::env::current_exe().expect("the test's own program"))
-            .args([
-                "--exact",
-                "machine::writing::inside_a_working_directory_on_a_read_only_place_is_said",
-                "--ignored",
-            ])
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .expect("unshare runs");
+        let mut child =
+            crate::off_the_host::command("unshare", &[crate::off_the_host::Namespace::Mount])
+                .args(["--map-root-user", "--mount"])
+                .arg(std::env::current_exe().expect("the test's own program"))
+                .args([
+                    "--exact",
+                    "machine::writing::inside_a_working_directory_on_a_read_only_place_is_said",
+                    "--ignored",
+                ])
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .expect("unshare runs");
         let mut said = String::new();
         std::io::Read::read_to_string(
             child.stdout.as_mut().expect("the child's output"),

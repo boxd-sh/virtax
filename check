@@ -231,6 +231,10 @@ test -n "$found"
 for tests in $found; do
     sudo -n "$tests" --ignored as_root
 done
+# Only init's as_root lib tests run as root here. Its other ignored lib tests are helpers that their parent
+# tests run in namespaces of their own (unshare): never run them with a bare --ignored, as root or not, on a
+# machine that is not to be thrown away: they would change its routes, mounts or hostname, and refuse to
+# (guest/init/src/off_the_host.rs).
 built=$(cargo test --package virtax-init --lib --no-run --message-format=json)
 found=$(printf '%s\n' "$built" | grep '"profile":{[^}]*"test":true}' | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p')
 test -n "$found"

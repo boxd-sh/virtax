@@ -986,13 +986,14 @@ mod tests {
     }
 
     fn passes_inside_a_namespace_of_its_own(test: &str) -> bool {
-        let mut child = std::process::Command::new("unshare")
-            .args(["--map-root-user", "--net"])
-            .arg(std::env::current_exe().expect("the test's own program"))
-            .args(["--exact", test, "--ignored"])
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .expect("unshare runs");
+        let mut child =
+            crate::off_the_host::command("unshare", &[crate::off_the_host::Namespace::Net])
+                .args(["--map-root-user", "--net"])
+                .arg(std::env::current_exe().expect("the test's own program"))
+                .args(["--exact", test, "--ignored"])
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .expect("unshare runs");
         let mut said = String::new();
         std::io::Read::read_to_string(
             child.stdout.as_mut().expect("the child's output"),
@@ -1006,6 +1007,7 @@ mod tests {
     #[test]
     #[ignore = "run inside a net namespace of its own by the_loopback_comes_up_in_a_namespace_of_its_own"]
     fn inside_the_loopback_is_up() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Net]);
         loopback().expect("the loopback comes up");
         for at in ["127.0.0.1:0", "[::1]:0"] {
             let listener = std::net::TcpListener::bind(at).expect("the loopback has its address");
@@ -1192,6 +1194,7 @@ mod tests {
     #[test]
     #[ignore = "run inside a net namespace of its own by a_net_is_set_and_changed_in_place_in_a_namespace_of_its_own"]
     fn inside_a_net_is_set_and_changed_in_place() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Net]);
         let made = std::process::Command::new("ip")
             .args([
                 "link", "add", "virtax0", "type", "veth", "peer", "name", "virtax1",
@@ -1410,6 +1413,7 @@ mod tests {
     #[test]
     #[ignore = "run inside a net namespace of its own by two_nets_from_the_start_send_through_the_first_in_a_namespace_of_its_own"]
     fn inside_two_nets_from_the_start_send_through_the_first() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Net]);
         two_interfaces();
         let mut known = known();
         known
@@ -1439,6 +1443,7 @@ mod tests {
     #[test]
     #[ignore = "run inside a net namespace of its own by a_block_a_net_is_no_longer_the_way_to_goes_in_a_namespace_of_its_own"]
     fn inside_a_block_a_net_is_no_longer_the_way_to_goes() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Net]);
         two_interfaces();
         let mut known = known();
         let side = |routes: &[&str]| net("side", "10.64.1.2", routes);
@@ -1483,6 +1488,7 @@ mod tests {
     #[test]
     #[ignore = "run inside a net namespace of its own by a_net_given_to_a_running_machine_never_takes_the_first_place_in_a_namespace_of_its_own"]
     fn inside_a_net_given_to_a_running_machine_never_takes_the_first_place() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Net]);
         two_interfaces();
         let mut known = known();
         known.set(&[main_net()]).expect("the first net is set");
@@ -1519,6 +1525,7 @@ mod tests {
     #[test]
     #[ignore = "run inside a net namespace of its own by when_the_first_net_is_taken_away_the_next_is_the_first_in_a_namespace_of_its_own"]
     fn inside_when_the_first_net_is_taken_away_the_next_is_the_first() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Net]);
         two_interfaces();
         let mut known = known();
         known
@@ -1559,6 +1566,7 @@ mod tests {
     #[test]
     #[ignore = "run inside a net namespace of its own by an_answer_leaves_by_the_net_it_came_in_on_in_a_namespace_of_its_own"]
     fn inside_an_answer_leaves_by_the_net_it_came_in_on() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Net]);
         two_interfaces();
         let mut known = known();
         known
@@ -1607,6 +1615,7 @@ mod tests {
     #[test]
     #[ignore = "run inside a net namespace of its own by one_net_alone_is_as_it_was_in_a_namespace_of_its_own"]
     fn inside_one_net_alone_is_as_it_was() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Net]);
         two_interfaces();
         let rules = shown(&["rule"]);
         let tables = other_tables();
@@ -1621,6 +1630,7 @@ mod tests {
     #[test]
     #[ignore = "run inside a net namespace of its own by the_machine_s_own_rules_and_routes_are_left_as_they_are_in_a_namespace_of_its_own"]
     fn inside_the_machine_s_own_rules_and_routes_are_left_as_they_are() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Net]);
         two_interfaces();
         let tables = ["virtax0", "virtax1"].map(table_of_interface);
         // What a machine makes itself, as source-routing and multi-NIC setups
@@ -1708,6 +1718,7 @@ mod tests {
     #[test]
     #[ignore = "run inside a net namespace of its own by a_connected_net_alone_is_the_way_to_everything_in_a_namespace_of_its_own"]
     fn inside_a_connected_net_alone_is_the_way_to_everything() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Net]);
         two_interfaces();
         let rules = shown(&["rule"]);
         let mut known = known();
@@ -1775,6 +1786,7 @@ mod tests {
     #[test]
     #[ignore = "run inside a net namespace of its own by a_net_whose_device_comes_late_waits_for_it_and_bond0_is_left_in_a_namespace_of_its_own"]
     fn inside_a_net_whose_device_comes_late_waits_for_it_and_bond0_is_left() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Net]);
         let bond = bond0();
         tap("vxm", "10.64.0.2");
         let mut known = the_machine_s_nets(Duration::from_secs(10));
@@ -1816,6 +1828,7 @@ mod tests {
     #[test]
     #[ignore = "run inside a net namespace of its own by a_net_whose_device_never_comes_is_refused_for_now_in_a_namespace_of_its_own"]
     fn inside_a_net_whose_device_never_comes_is_refused_for_now() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Net]);
         let bond = bond0();
         tap("vxm", "10.64.0.2");
         let mut known = the_machine_s_nets(Duration::from_millis(500));
@@ -1854,6 +1867,7 @@ mod tests {
     #[test]
     #[ignore = "run inside a net namespace of its own by a_carried_net_an_init_knows_nothing_of_is_set_at_once_in_a_namespace_of_its_own"]
     fn inside_a_carried_net_an_init_knows_nothing_of_is_set_at_once() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Net]);
         tap("vxm", "10.64.0.2");
         let mut before = the_machine_s_nets(Duration::from_secs(10));
         before
@@ -1907,6 +1921,7 @@ mod tests {
     #[test]
     #[ignore = "run inside a net namespace of its own by a_waiting_carried_net_loses_its_source_s_address_at_once_in_a_namespace_of_its_own"]
     fn inside_a_waiting_carried_net_loses_its_source_s_address_at_once() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Net]);
         tap("vxm", "10.64.0.2");
         tap("vxo", "10.64.2.2");
         the_machine_s_nets(Duration::from_secs(10))
@@ -1951,6 +1966,7 @@ mod tests {
     #[test]
     #[ignore = "run inside a net namespace of its own by a_library_handed_no_nets_rebuilds_them_from_what_was_told_in_a_namespace_of_its_own"]
     fn inside_a_library_handed_no_nets_rebuilds_them_from_what_was_told() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Net]);
         tap("vxm", "10.64.0.2");
         tap("vxs", "10.64.1.2");
         let told = [main_net(), side_net()];
@@ -2071,6 +2087,7 @@ mod tests {
     #[test]
     #[ignore = "run inside a net namespace of its own by a_net_0_1_16_gave_to_bond0_moves_to_its_device_in_a_namespace_of_its_own"]
     fn inside_a_net_0_1_16_gave_to_bond0_moves_to_its_device() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Net]);
         bond0();
         tap("vxm", "10.64.0.2");
         tap("vxs", "10.64.1.2");
@@ -2120,6 +2137,7 @@ mod tests {
     #[test]
     #[ignore = "run inside a net namespace of its own by what_the_machine_makes_over_its_nets_is_left_as_it_is_in_a_namespace_of_its_own"]
     fn inside_what_the_machine_makes_over_its_nets_is_left_as_it_is() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Net]);
         tap("vxm", "10.64.0.2");
         tap("vxs", "10.64.1.2");
         let mut known = the_machine_s_nets(Duration::from_secs(10));
@@ -2204,6 +2222,7 @@ mod tests {
     #[test]
     #[ignore = "run inside a net namespace of its own by a_net_s_device_the_machine_made_a_port_is_left_as_it_set_it_in_a_namespace_of_its_own"]
     fn inside_a_net_s_device_the_machine_made_a_port_is_left_as_it_set_it() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Net]);
         tap("vxm", "10.64.0.2");
         tap("vxs", "10.64.1.2");
         let mut known = the_machine_s_nets(Duration::from_secs(10));
@@ -2270,6 +2289,7 @@ mod tests {
     #[test]
     #[ignore = "run inside a net namespace of its own by a_port_s_net_taken_away_leaves_no_route_of_init_s_through_its_master_in_a_namespace_of_its_own"]
     fn inside_a_port_s_net_taken_away_leaves_no_route_of_init_s_through_its_master() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Net]);
         tap("vxm", "10.64.0.2");
         tap("vxs", "10.64.1.2");
         let mut known = the_machine_s_nets(Duration::from_secs(10));
@@ -2335,6 +2355,7 @@ mod tests {
     #[test]
     #[ignore = "run inside a net namespace of its own by an_older_telling_gives_up_as_a_newer_one_comes_and_sets_nothing_in_a_namespace_of_its_own"]
     fn inside_an_older_telling_gives_up_as_a_newer_one_comes_and_sets_nothing() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Net]);
         let state = the_machine_s_nets(Duration::from_secs(2));
         let newer = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut older = state.clone();
@@ -2387,6 +2408,7 @@ mod tests {
     #[test]
     #[ignore = "run inside a net namespace of its own by a_newer_telling_by_the_last_look_takes_no_card_by_order_in_a_namespace_of_its_own"]
     fn inside_a_newer_telling_by_the_last_look_takes_no_card_by_order() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Net]);
         let patience = Duration::from_millis(500);
         let mut older = the_machine_s_nets(patience);
         let since = std::time::Instant::now();

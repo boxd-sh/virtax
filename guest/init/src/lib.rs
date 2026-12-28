@@ -24,6 +24,8 @@ mod machine;
 #[allow(dead_code)]
 mod mount;
 mod nets;
+#[cfg(test)]
+pub(crate) mod off_the_host;
 mod passed;
 #[cfg(not(target_arch = "aarch64"))]
 mod processors;

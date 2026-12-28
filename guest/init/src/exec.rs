@@ -365,7 +365,9 @@ impl Command {
     /// terminal's is, whatever input before it the command has not read:
     /// Some(true) once sent, Some(false) when that caller does not have the
     /// command, and None while the command has not started yet, when the
-    /// signal waits its turn in the input.
+    /// signal waits its turn in the input. A signal typed once the command's
+    /// pid is known goes at once, so it can overtake one still queued from
+    /// before the pid was known: two such signals can arrive swapped.
     fn signalled(&self, id: u64, sent: i32) -> Option<bool> {
         if self
             .held()

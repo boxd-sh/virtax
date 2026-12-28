@@ -927,6 +927,7 @@ mod way {
     #[test]
     #[ignore = "run inside a mount namespace of its own by disks_are_mounted_and_let_go_by_their_trusted_way_in_a_namespace_of_their_own"]
     fn inside_a_disk_is_mounted_at_its_path_and_through_no_link_someone_else_can_change() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Mount]);
         let (place, root) = machine();
         open_to_all(&place.path().join("home/ada"));
         std::fs::create_dir(place.path().join("etc")).unwrap();
@@ -972,6 +973,7 @@ mod way {
     #[test]
     #[ignore = "run inside a mount namespace of its own by disks_are_mounted_and_let_go_by_their_trusted_way_in_a_namespace_of_their_own"]
     fn inside_only_the_mount_init_made_is_let_go_whatever_is_put_on_its_way() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Mount]);
         let (place, root) = machine();
         let x = place.path().join("x");
         open_to_all(&x);
@@ -1019,6 +1021,7 @@ mod way {
     #[test]
     #[ignore = "run inside a mount namespace of its own by disks_are_mounted_and_let_go_by_their_trusted_way_in_a_namespace_of_their_own"]
     fn inside_a_disk_init_mounted_can_be_unmounted_by_root_inside_the_machine() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Mount]);
         let (place, root) = machine();
         mounted_in(&root, disk(), Path::new("/data")).unwrap();
         nix::mount::umount2(&place.path().join("data"), nix::mount::MntFlags::empty())
@@ -1027,13 +1030,14 @@ mod way {
 
     #[test]
     fn disks_are_mounted_and_let_go_by_their_trusted_way_in_a_namespace_of_their_own() {
-        let mut child = std::process::Command::new("unshare")
-            .args(["--map-root-user", "--mount"])
-            .arg(std::env::current_exe().expect("the test's own program"))
-            .args(["disks::way::inside_", "--ignored"])
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .expect("unshare runs");
+        let mut child =
+            crate::off_the_host::command("unshare", &[crate::off_the_host::Namespace::Mount])
+                .args(["--map-root-user", "--mount"])
+                .arg(std::env::current_exe().expect("the test's own program"))
+                .args(["disks::way::inside_", "--ignored"])
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .expect("unshare runs");
         let mut said = String::new();
         std::io::Read::read_to_string(
             child.stdout.as_mut().expect("the child's output"),
