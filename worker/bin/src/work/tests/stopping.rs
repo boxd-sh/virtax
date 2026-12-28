@@ -886,6 +886,7 @@ async fn outlived(
     machine: &str,
     phase: Phase,
     released: bool,
+    late: Option<Duration>,
 ) -> std::path::PathBuf {
     worker.create_on(machine, eth0("10.64.0.9")).await;
     want(
@@ -921,6 +922,7 @@ async fn outlived(
             .released_on_connect
             .push(format!("{machine}.root"));
     }
+    worker.here.lock().unwrap().tells_released_late = late;
     worker.start();
     socket
 }
@@ -976,13 +978,19 @@ fn given_up_disks(worker: &Restartable, machine: &str) -> usize {
 
 /// The vmm is ended, never resumed, and nothing of the disk is taken back
 /// from it; a disk let go here is given up.
-async fn outlived_is_ended(machine: &str, phase: Phase, released: bool) {
+async fn outlived_is_ended(machine: &str, phase: Phase, released: bool, late: Option<Duration>) {
     let mut worker = Restartable::new().await;
-    let socket = outlived(&mut worker, machine, phase, released).await;
+    let socket = outlived(&mut worker, machine, phase, released, late).await;
     eventually("the vmm that is no run of the machine is ended", || {
         !still_holds(&worker, &socket, machine)
     })
     .await;
+    if released {
+        eventually("the disk let go here is given up", || {
+            given_up_disks(&worker, machine) > 0
+        })
+        .await;
+    }
     assert_eq!(
         resumed_disks(&worker, machine),
         0,
@@ -998,29 +1006,48 @@ async fn outlived_is_ended(machine: &str, phase: Phase, released: bool) {
 
 #[tokio::test]
 async fn a_vmm_found_holding_a_machine_the_cluster_has_stopped_is_ended_never_resumed() {
-    outlived_is_ended("outlived-stopped", Phase::Stopped, false).await;
+    outlived_is_ended("outlived-stopped", Phase::Stopped, false, None).await;
 }
 
 #[tokio::test]
 async fn a_vmm_found_holding_a_machine_the_cluster_has_stopped_gives_up_its_disk_let_go() {
-    outlived_is_ended("outlived-stopped-released", Phase::Stopped, true).await;
+    outlived_is_ended("outlived-stopped-released", Phase::Stopped, true, None).await;
 }
 
 #[tokio::test]
 async fn a_vmm_found_holding_a_machine_the_cluster_has_hibernated_is_ended_never_resumed() {
-    outlived_is_ended("outlived-hibernated", Phase::Hibernated, false).await;
+    outlived_is_ended("outlived-hibernated", Phase::Hibernated, false, None).await;
 }
 
 #[tokio::test]
 async fn a_vmm_found_holding_a_machine_the_cluster_has_hibernated_gives_up_its_disk_let_go() {
-    outlived_is_ended("outlived-hibernated-released", Phase::Hibernated, true).await;
+    outlived_is_ended(
+        "outlived-hibernated-released",
+        Phase::Hibernated,
+        true,
+        None,
+    )
+    .await;
+}
+
+/// A storage server that says late what it holds let go: the vmm waits for
+/// its word, and the disk is given up all the same.
+#[tokio::test]
+async fn a_vmm_found_holding_a_machine_the_cluster_has_stopped_waits_to_hear_its_disk_let_go() {
+    outlived_is_ended(
+        "outlived-told-late",
+        Phase::Stopped,
+        true,
+        Some(Duration::from_secs(2)),
+    )
+    .await;
 }
 
 /// The machine then starts as any does, in a vmm of its own.
 #[tokio::test]
 async fn a_machine_stopped_elsewhere_whose_old_vmm_is_ended_starts_as_any_does() {
     let mut worker = Restartable::new().await;
-    let socket = outlived(&mut worker, "outlived-starts", Phase::Stopped, true).await;
+    let socket = outlived(&mut worker, "outlived-starts", Phase::Stopped, true, None).await;
     eventually("the machine runs in a vmm of its own", || {
         held_at(&worker, "outlived-starts").is_some_and(|at| at != socket)
             && worker.in_vmm("outlived-starts") == Some(i32::from(machine::Phase::Running))

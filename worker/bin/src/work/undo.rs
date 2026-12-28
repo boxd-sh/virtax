@@ -17,12 +17,25 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     /// it and never let run, and nothing of its disks is taken back from it.
     /// A disk the storage server here still holds let go is given up, so
     /// that the machine's next start or wake opens what the cluster has of
-    /// it rather than what was let go here.
+    /// it rather than what was let go here: known once the server has said
+    /// what it holds. The GiveUp is ordered before any Warm of the start
+    /// after, and a storage server takes one volume's orders in turn, so a
+    /// give-up whose answer does not come in time still goes before it.
     pub(super) async fn end_outlived(
         &mut self,
         id: &MachineId,
         wanted: &Machine,
     ) -> anyhow::Result<()> {
+        // What the storage server here holds let go is known only once it
+        // has said, on this conversation, what it holds: it tells its sizes
+        // after that. Until then the vmm stays, and nothing is decided.
+        self.until_heard(
+            super::WARMING,
+            "the storage server to say what it holds",
+            |_| false,
+            |heard| !heard.warms_wait(),
+        )
+        .await?;
         tracing::warn!(%id, phase = %wanted.phase, "a vmm holds the machine paused while the cluster has it {}: it is no run of the machine any more, and is ended, never let run; nothing of its disks is taken back from it", wanted.phase);
         self.give_up_machine(id, super::Leaving::Stays, super::VmmLog::Goes)
             .await?;
