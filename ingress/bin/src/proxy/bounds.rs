@@ -166,6 +166,9 @@ struct Under {
     /// Whether a write to the caller waits: the kernel takes no more of it
     /// until the caller reads. The connection is not idle meanwhile.
     waiting: std::sync::atomic::AtomicBool,
+    /// When the write that waits began to, in milliseconds from `since`: a
+    /// caller that takes nothing for the idle time from then is let go.
+    waited_from: std::sync::atomic::AtomicU64,
     /// When the count last reached none, in milliseconds from `since`.
     quiet_at: std::sync::atomic::AtomicU64,
     since: tokio::time::Instant,
@@ -186,6 +189,7 @@ impl UnderWay {
         Self(Arc::new(Under {
             count: std::sync::atomic::AtomicUsize::new(0),
             waiting: std::sync::atomic::AtomicBool::new(false),
+            waited_from: std::sync::atomic::AtomicU64::new(0),
             quiet_at: std::sync::atomic::AtomicU64::new(0),
             since: tokio::time::Instant::now(),
         }))
@@ -209,15 +213,27 @@ impl UnderWay {
     }
 
     /// Ends once `between` has gone by with no request under way and
-    /// nothing waiting to be written to the caller.
+    /// nothing waiting to be written to the caller, or with a write to the
+    /// caller waiting all along, whatever is under way.
     pub async fn idle(&self, between: Duration) {
         let mut until = self.0.since + between;
         loop {
             tokio::time::sleep_until(until).await;
             let now = tokio::time::Instant::now();
-            if self.0.count.load(std::sync::atomic::Ordering::Acquire) != 0
-                || self.0.waiting.load(std::sync::atomic::Ordering::Acquire)
-            {
+            if self.0.waiting.load(std::sync::atomic::Ordering::Acquire) {
+                let waited = self.0.since
+                    + Duration::from_millis(
+                        self.0
+                            .waited_from
+                            .load(std::sync::atomic::Ordering::Acquire),
+                    );
+                if now >= waited + between {
+                    return;
+                }
+                until = waited + between;
+                continue;
+            }
+            if self.0.count.load(std::sync::atomic::Ordering::Acquire) != 0 {
                 until = now + between;
                 continue;
             }
@@ -240,12 +256,19 @@ pub struct Writing<S> {
 
 impl Under {
     /// Says what a write or a flush to the caller came to: one that waits
-    /// holds the connection under way; one taken after a wait ends it, and
-    /// the connection's quiet is counted from then.
+    /// holds the connection under way, for the idle time from when it began
+    /// to; one taken after a wait ends it, and the connection's quiet is
+    /// counted from then. Only the connection's own task writes, so a wait's
+    /// start is stored before it is said to wait.
     fn wrote<T>(&self, polled: std::task::Poll<T>) -> std::task::Poll<T> {
         use std::sync::atomic::Ordering;
         match polled.is_pending() {
-            true => self.waiting.store(true, Ordering::Release),
+            true => {
+                if !self.waiting.load(Ordering::Acquire) {
+                    self.waited_from.store(self.now(), Ordering::Release);
+                    self.waiting.store(true, Ordering::Release);
+                }
+            }
             false => {
                 if self.waiting.swap(false, Ordering::AcqRel) {
                     self.quiet_at.fetch_max(self.now(), Ordering::AcqRel);

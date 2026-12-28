@@ -425,7 +425,9 @@ where
         .initial_stream_window_size(STREAM_WINDOW)
         .initial_connection_window_size(CONNECTION_WINDOW);
     // Until the caller has taken the last of an answer, the connection is
-    // not idle: a write that waits for the caller to read holds it.
+    // not idle: a write that waits for the caller to read holds it, for the
+    // idle time from when it began to wait. A caller that takes nothing for
+    // that long has the connection closed, its answer under way or not.
     let outside = under.writing(outside);
     let serving = server.serve_connection_with_upgrades(TokioIo::new(outside), service);
     tokio::select! {

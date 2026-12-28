@@ -83,11 +83,11 @@ async fn a_connection_is_idle_only_after_the_while_with_no_request_under_way() {
     assert_eq!(started.elapsed(), Duration::from_secs(290));
 }
 
-/// A write to a caller that does not read waits, and the connection is not
-/// idle while it does, however long; once the caller has taken it, the while
-/// is counted from then (#2848).
+/// A write to a caller that has not read for less than the while waits, and
+/// the connection is not idle while it does; once the caller has taken it,
+/// the while is counted from then (#2848).
 #[tokio::test(start_paused = true)]
-async fn a_connection_is_not_idle_while_a_write_to_its_caller_waits() {
+async fn a_connection_is_not_idle_while_a_write_to_its_caller_waits_less_than_the_while() {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     let between = Duration::from_secs(60);
     let under = UnderWay::new();
@@ -104,7 +104,7 @@ async fn a_connection_is_not_idle_while_a_write_to_its_caller_waits() {
         let under = under.clone();
         tokio::spawn(async move { under.idle(between).await })
     };
-    tokio::time::sleep(Duration::from_secs(63)).await;
+    tokio::time::sleep(Duration::from_secs(50)).await;
     assert!(
         !idle.is_finished(),
         "closed while the end waits for its caller"
@@ -121,5 +121,162 @@ async fn a_connection_is_not_idle_while_a_write_to_its_caller_waits() {
     assert!(
         idle.is_finished(),
         "idle once nothing waits and nothing is asked"
+    );
+}
+
+/// Writes to `writing` for good, as an answer larger than the caller takes.
+fn answer_for_good(mut writing: Writing<tokio::io::DuplexStream>) -> tokio::task::JoinHandle<()> {
+    use tokio::io::AsyncWriteExt as _;
+    tokio::spawn(async move {
+        let chunk = vec![7u8; 4096];
+        while writing.write_all(&chunk).await.is_ok() {}
+    })
+}
+
+/// A caller that takes nothing of what is sent it for the while has its
+/// connection closed, though its answer is still under way.
+#[tokio::test(start_paused = true)]
+async fn a_caller_that_takes_nothing_for_the_while_has_its_connection_closed() {
+    let between = Duration::from_secs(60);
+    let under = UnderWay::new();
+    let _answering = under.begin();
+    let (ours, _caller) = tokio::io::duplex(1024);
+    let _written = answer_for_good(under.writing(ours));
+    tokio::task::yield_now().await;
+    let started = tokio::time::Instant::now();
+    let idle = {
+        let under = under.clone();
+        tokio::spawn(async move { under.idle(between).await })
+    };
+    tokio::time::sleep(Duration::from_secs(59)).await;
+    assert!(!idle.is_finished(), "closed before the while");
+    tokio::time::timeout(Duration::from_secs(10), idle)
+        .await
+        .expect("closed once the while is gone by")
+        .unwrap();
+    assert!(
+        started.elapsed() <= Duration::from_secs(61),
+        "closed after {:?}",
+        started.elapsed()
+    );
+}
+
+/// A slow caller that takes something each while keeps its connection.
+#[tokio::test(start_paused = true)]
+async fn a_caller_that_takes_a_little_each_while_keeps_its_connection() {
+    use tokio::io::AsyncReadExt as _;
+    let between = Duration::from_secs(60);
+    let under = UnderWay::new();
+    let _answering = under.begin();
+    let (ours, mut caller) = tokio::io::duplex(1024);
+    let _written = answer_for_good(under.writing(ours));
+    tokio::task::yield_now().await;
+    let idle = {
+        let under = under.clone();
+        tokio::spawn(async move { under.idle(between).await })
+    };
+    let mut taken = vec![0u8; 1024];
+    for _ in 0..6 {
+        tokio::time::sleep(Duration::from_secs(50)).await;
+        caller.read_exact(&mut taken).await.unwrap();
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !idle.is_finished(),
+        "a caller that takes 1 KiB each 50 s is let go"
+    );
+}
+
+/// A caller's socket that takes nothing at all.
+struct Deaf(tokio::io::DuplexStream);
+
+impl tokio::io::AsyncRead for Deaf {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        _: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Pending
+    }
+}
+
+impl tokio::io::AsyncWrite for Deaf {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+/// An HTTP/2 connection whose caller's socket takes nothing for the while is
+/// closed too: the connection's own write waits, though its answer is under
+/// way.
+#[tokio::test(start_paused = true)]
+async fn an_http2_connection_whose_socket_takes_nothing_for_the_while_is_closed() {
+    use http_body_util::BodyExt as _;
+    let between = Duration::from_secs(60);
+    let under = UnderWay::new();
+    let (ours, theirs) = tokio::io::duplex(4096);
+    let _answering = under.begin();
+    let service =
+        hyper::service::service_fn(move |_: hyper::Request<hyper::body::Incoming>| async move {
+            let body = http_body_util::Full::new(bytes::Bytes::from(vec![7u8; 1 << 20]))
+                .map_err(|never| match never {})
+                .boxed();
+            Ok::<_, std::convert::Infallible>(hyper::Response::new(body))
+        });
+    let server = hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
+    let serving = tokio::spawn({
+        let under = under.clone();
+        async move {
+            let connection = server.serve_connection_with_upgrades(
+                hyper_util::rt::TokioIo::new(under.writing(ours)),
+                service,
+            );
+            tokio::select! {
+                () = under.idle(between) => true,
+                _ = connection => false,
+            }
+        }
+    });
+    let (mut asking, connection) = hyper::client::conn::http2::handshake(
+        hyper_util::rt::TokioExecutor::new(),
+        hyper_util::rt::TokioIo::new(Deaf(theirs)),
+    )
+    .await
+    .unwrap();
+    tokio::spawn(connection);
+    let request = hyper::Request::builder()
+        .uri("https://echo.test/")
+        .body(http_body_util::Empty::<bytes::Bytes>::new())
+        .unwrap();
+    let _asked = tokio::spawn(async move { asking.send_request(request).await });
+    let started = tokio::time::Instant::now();
+    tokio::time::sleep(Duration::from_secs(59)).await;
+    assert!(!serving.is_finished(), "closed before the while");
+    let closed = tokio::time::timeout(Duration::from_secs(10), serving)
+        .await
+        .expect("closed once the while is gone by");
+    assert!(closed.unwrap(), "closed as idle, not ended otherwise");
+    assert!(
+        started.elapsed() <= Duration::from_secs(61),
+        "closed after {:?}",
+        started.elapsed()
     );
 }
