@@ -647,6 +647,9 @@ pub struct VhostUserBlock {
     changes: Option<Changes>,
     ready: Ready,
     leaving: Arc<Leaving>,
+    /// What the guest was last shown, kept when its link is let go: a link
+    /// joined again at another size is told the guest ([`Self::joined`]).
+    shown: Option<Arc<Shown>>,
 }
 
 impl VhostUserBlock {
@@ -678,6 +681,7 @@ impl VhostUserBlock {
             changes: None,
             ready: Ready::default(),
             leaving: Arc::default(),
+            shown: None,
         })
     }
 
@@ -708,6 +712,7 @@ impl VhostUserBlock {
             changes: None,
             ready: Ready::default(),
             leaving: Arc::default(),
+            shown: None,
         }
     }
 
@@ -725,7 +730,7 @@ impl VhostUserBlock {
             .unwrap_or_else(PoisonError::into_inner)
             .take()
             .filter(|(_, lease)| lease.attachment() != 0);
-        self.link = None;
+        drop(self.let_link_go());
         drop(self.lease.take());
         let started = Instant::now();
         let (mut link, lease) = match ready {
@@ -738,10 +743,36 @@ impl VhostUserBlock {
             tracing::warn!(volume = %self.volume, error = format!("{error:#}"), "cannot listen for the block's changes");
         }
         tracing::info!(volume = %self.join.volume, took_us = started.elapsed().as_micros(), "a block is joined to the storage server");
-        self.link = Some(link);
+        self.joined(link);
         self.lease = Some(lease);
         self.in_flight = None;
         Ok(())
+    }
+
+    /// The block's link let go of, what its guest was shown kept.
+    fn let_link_go(&mut self) -> Option<Link> {
+        let link = self.link.take();
+        if let Some(link) = &link {
+            self.shown = Some(link.shown.clone());
+        }
+        link
+    }
+
+    /// Takes `link` as the block's. A block whose machine runs, joined again
+    /// at another size than its guest was last shown (a volume grown while
+    /// its storage server was away, which then has no change of its own to
+    /// send), tells its guest, as a change from the storage server does;
+    /// joined again at the same size, it tells nothing.
+    fn joined(&mut self, link: Link) {
+        let before = self.shown.take().map(|shown| shown.capacity());
+        let now = link.shown.capacity();
+        self.link = Some(link);
+        if let (Some(before), Some(changes)) = (before, &self.changes)
+            && before != now
+        {
+            tracing::info!(volume = %self.volume, from = before * SECTOR, to = now * SECTOR, "the block is joined again at another size; its machine is told");
+            changes.raise();
+        }
     }
 
     /// Starts the queues of `activation` on the block's link.
@@ -863,7 +894,7 @@ impl VhostUserBlock {
     /// until a new session.
     fn give_up(&mut self, in_flight: InFlight) {
         tracing::error!(volume = %self.volume, error = %in_flight, "the block's link is dropped");
-        self.link = None;
+        drop(self.let_link_go());
         drop(self.lease.take());
         self.in_flight = Some(in_flight);
     }
@@ -1145,7 +1176,7 @@ impl Backend for VhostUserBlock {
     fn end(&mut self) -> super::Ending {
         self.started.clear();
         let mut ending = super::Ending::default();
-        if let Some(link) = self.link.take() {
+        if let Some(link) = self.let_link_go() {
             let waited = match self.leaving.gone.load(Ordering::SeqCst) {
                 true => None,
                 false => link.watched.try_clone().ok(),
@@ -1377,6 +1408,68 @@ mod tests {
 
         drop(link);
         serving.join().unwrap();
+    }
+
+    /// A link to a stub storage server that shows the volume at `sectors`.
+    fn link_at(sectors: u64) -> (Link, std::thread::JoinHandle<()>) {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let (giving, _given) = mpsc::channel();
+        let serving =
+            std::thread::spawn(move || serve(theirs, Arc::new(AtomicU64::new(sectors)), giving));
+        (
+            Link::open(ours, VolumeName::from("grown"), 1).unwrap(),
+            serving,
+        )
+    }
+
+    /// A block whose machine runs, joined again after a break to a storage
+    /// server that shows the volume at another size (grown while it was
+    /// away), tells its guest once, as a change from the server does; joined
+    /// again at the size it showed, it tells nothing; nor does a block whose
+    /// machine does not run yet.
+    #[test]
+    fn a_block_joined_again_at_another_size_tells_its_guest() {
+        let memory = memory_answered(0);
+        let (mut block, serving) = stopping(&memory, 0, || {});
+        let (raising, raised) = mpsc::channel();
+        block.changes = Some(Changes::new(move || raising.send(()).unwrap()));
+        let mut servers = vec![serving];
+        drop(block.let_link_go());
+        let (link, serving) = link_at(2048);
+        servers.push(serving);
+        block.joined(link);
+        assert!(
+            raised.try_recv().is_err(),
+            "joined again at its size: nothing told"
+        );
+        drop(block.let_link_go());
+        let (link, serving) = link_at(8192);
+        servers.push(serving);
+        block.joined(link);
+        raised
+            .try_recv()
+            .expect("joined again at another size: the change is told");
+        assert!(raised.try_recv().is_err(), "and told once");
+        let mut read = [0u8; 8];
+        block.read_config(0, &mut read);
+        assert_eq!(
+            u64::from_le_bytes(read),
+            8192,
+            "the guest reads the new size"
+        );
+        block.changes = None;
+        drop(block.let_link_go());
+        let (link, serving) = link_at(16384);
+        servers.push(serving);
+        block.joined(link);
+        assert!(
+            raised.try_recv().is_err(),
+            "a block whose machine does not run tells nothing"
+        );
+        drop(block);
+        for serving in servers {
+            serving.join().unwrap();
+        }
     }
 
     #[test]
