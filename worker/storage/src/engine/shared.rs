@@ -433,7 +433,14 @@ impl Shared {
 
     /// Waits `wait`, as [`Shared::pause`] does, unless room comes back from
     /// outside first: whether the engine stopped, and whether room came back.
-    pub fn pause_for_room(&self, wait: Duration) -> (bool, bool) {
+    /// How many times room came back so far: read before a try that may
+    /// fail for want of room, and given to [`Self::pause_for_room`] after,
+    /// so that room coming back between the two ends the pause at once.
+    pub fn rooms_back(&self) -> u64 {
+        self.room_back.load(Ordering::Acquire)
+    }
+
+    pub fn pause_for_room(&self, since: u64, wait: Duration) -> (bool, bool) {
         let started = Instant::now();
         // However often room comes back, a wait ends for it no sooner than
         // ROOM_ASKED_FIRST: one ask of a layer in that long at the most.
@@ -442,7 +449,7 @@ impl Shared {
         let mut held = lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let back = self.room_back.load(Ordering::Acquire);
+        let back = since;
         loop {
             if self.is_stopped() {
                 return (true, false);

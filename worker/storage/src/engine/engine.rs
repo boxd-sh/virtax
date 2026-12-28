@@ -1777,8 +1777,15 @@ impl Engine {
     /// room comes back: whether the engine stopped, and whether room came
     /// back. For a test.
     #[cfg(feature = "testing")]
-    pub fn pause_for_room(&self, wait: Duration) -> (bool, bool) {
-        self.shared.pause_for_room(wait)
+    pub fn pause_for_room(&self, since: u64, wait: Duration) -> (bool, bool) {
+        self.shared.pause_for_room(since, wait)
+    }
+
+    /// How many times room came back so far, to give a pause for room:
+    /// for a test.
+    #[cfg(feature = "testing")]
+    pub fn rooms_back(&self) -> u64 {
+        self.shared.rooms_back()
     }
 
     /// How many times a pause for room woke so far: for a test.

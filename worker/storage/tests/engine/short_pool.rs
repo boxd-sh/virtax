@@ -5469,11 +5469,12 @@ fn room_coming_back_in_a_stream_of_small_returns_asks_no_more_than_once_in_50_ms
 fn a_push_waiting_to_try_again_goes_on_when_room_comes_back() {
     let place = Place::small();
     let source = place.worker("worker-0");
+    let since = source.rooms_back();
     let waiting = {
         let source = Arc::clone(&source);
         thread::spawn(move || {
             let started = Instant::now();
-            let answer = source.pause_for_room(Duration::from_secs(5));
+            let answer = source.pause_for_room(since, Duration::from_secs(5));
             (answer, started.elapsed())
         })
     };
@@ -5487,11 +5488,14 @@ fn a_push_waiting_to_try_again_goes_on_when_room_comes_back() {
     );
     // Room back at once ends the wait no sooner than 50 ms: however often it
     // comes back, one ask in 50 ms at the most.
+    // Counted from before the try the pause follows: however late the
+    // pause itself begins, room back since then ends it.
+    let since = source.rooms_back();
     let waiting = {
         let source = Arc::clone(&source);
         thread::spawn(move || {
             let started = Instant::now();
-            let answer = source.pause_for_room(Duration::from_secs(5));
+            let answer = source.pause_for_room(since, Duration::from_secs(5));
             (answer, started.elapsed())
         })
     };
@@ -5502,8 +5506,21 @@ fn a_push_waiting_to_try_again_goes_on_when_room_comes_back() {
         room_back && took >= Duration::from_millis(50) && took < Duration::from_millis(150),
         "room back at once ends the wait at 50 ms: {took:?}"
     );
+    // Room back between a failed try and its pause: the pause ends for it
+    // at once, as if it had begun before.
+    let since = source.rooms_back();
+    source.room_comes_back();
     let started = Instant::now();
-    let (stopped, room_back) = source.pause_for_room(Duration::from_millis(100));
+    let (stopped, room_back) = source.pause_for_room(since, Duration::from_secs(5));
+    assert!(!stopped && room_back, "room back before the pause ends it");
+    assert!(
+        started.elapsed() < Duration::from_millis(150),
+        "at once, not its whole wait: {:?}",
+        started.elapsed()
+    );
+    let started = Instant::now();
+    let (stopped, room_back) =
+        source.pause_for_room(source.rooms_back(), Duration::from_millis(100));
     assert!(!stopped && !room_back);
     assert!(
         started.elapsed() >= Duration::from_millis(100),
@@ -5524,7 +5541,7 @@ fn pauses_for_room_wake_only_when_room_comes_back_or_their_time_is_up() {
             let source = Arc::clone(&source);
             thread::spawn(move || {
                 let started = Instant::now();
-                let answer = source.pause_for_room(Duration::from_secs(5));
+                let answer = source.pause_for_room(source.rooms_back(), Duration::from_secs(5));
                 (answer, started.elapsed())
             })
         })
