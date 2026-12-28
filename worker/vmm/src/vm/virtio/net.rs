@@ -407,31 +407,37 @@ impl Backend for Net {
         Ok(())
     }
 
+    /// Stops every ring of every pair and the control queue, whatever one of
+    /// them fails: each pair is kept for the next start, the control thread
+    /// joined, and the first failure answered once all are stopped.
     fn quiesce(&mut self) -> anyhow::Result<Positions> {
         let mut positions = vec![None; usize::from(self.queues())];
-        for pair in std::mem::take(&mut self.pairs) {
-            let stopped = (0..2).try_for_each(|index| -> anyhow::Result<()> {
-                pair.vhost.set_backend(index, None)?;
-                let next = u16::try_from(pair.vhost.get_vring_base(index)?)?;
-                if let Some(position) = positions.get_mut(pair.first + index) {
-                    *position = Some(Position::settled(next));
-                }
-                Ok(())
-            });
-            self.idle.push(pair.vhost);
-            stopped?;
-        }
+        let pairs = std::mem::take(&mut self.pairs);
+        let stopped = stop_rings(&pairs, &mut positions, |pair, index| {
+            pair.vhost.set_backend(index, None)?;
+            Ok(u16::try_from(pair.vhost.get_vring_base(index)?)?)
+        });
+        self.idle.extend(pairs.into_iter().map(|pair| pair.vhost));
+        let mut failed = stopped.err();
         if let Some(control) = self.control.take() {
             control.stop.set();
-            let queue = control
-                .thread
-                .join()
-                .map_err(|_| anyhow::anyhow!("the net's control thread panicked"))?;
-            if let Some(position) = positions.get_mut(control.index) {
-                *position = Some(Position::of(&queue));
+            match control.thread.join() {
+                Ok(queue) => {
+                    if let Some(position) = positions.get_mut(control.index) {
+                        *position = Some(Position::of(&queue));
+                    }
+                }
+                Err(_) => {
+                    failed.get_or_insert_with(|| {
+                        anyhow::anyhow!("the net's control thread panicked")
+                    });
+                }
             }
         }
-        Ok(positions)
+        match failed {
+            Some(error) => Err(error),
+            None => Ok(positions),
+        }
     }
 
     fn reset(&mut self) -> Ending {
@@ -447,6 +453,46 @@ impl Backend for Net {
             ending.join(control.thread);
         }
         ending
+    }
+}
+
+/// Stops both rings of each pair with `stop` (which answers where the ring
+/// stands), each ring whatever another failed, and puts each in `positions`
+/// by its queue: the first failure is answered once every ring was tried.
+fn stop_rings<P: Placed>(
+    pairs: &[P],
+    positions: &mut [Option<Position>],
+    mut stop: impl FnMut(&P, usize) -> anyhow::Result<u16>,
+) -> anyhow::Result<()> {
+    let mut failed = None;
+    for pair in pairs {
+        for index in 0..2 {
+            match stop(pair, index) {
+                Ok(next) => {
+                    if let Some(position) = positions.get_mut(pair.first() + index) {
+                        *position = Some(Position::settled(next));
+                    }
+                }
+                Err(error) => {
+                    failed.get_or_insert(error);
+                }
+            }
+        }
+    }
+    match failed {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+/// A pair of a net's queues, by its first queue.
+trait Placed {
+    fn first(&self) -> usize;
+}
+
+impl Placed for Pair {
+    fn first(&self) -> usize {
+        self.first
     }
 }
 
@@ -606,6 +652,49 @@ fn serve_control(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Fake(usize);
+
+    impl Placed for Fake {
+        fn first(&self) -> usize {
+            self.0
+        }
+    }
+
+    /// A stop of a net's rings that fails on one goes on with every other,
+    /// each put where it stands, and answers the first failure: no ring is
+    /// left started, nor a pair dropped unstopped, for one that failed.
+    #[test]
+    fn a_ring_stop_that_fails_stops_every_other_and_answers_the_first_failure() {
+        let pairs = [Fake(0), Fake(2)];
+        let mut positions = vec![None; 4];
+        let mut tried = Vec::new();
+        let stopped = stop_rings(&pairs, &mut positions, |pair, index| {
+            tried.push((pair.0, index));
+            match (pair.0, index) {
+                (0, 0) => Err(anyhow::anyhow!("the first ring cannot be stopped")),
+                _ => Ok(u16::try_from(pair.0 + index).unwrap() + 10),
+            }
+        });
+        assert_eq!(
+            tried,
+            [(0, 0), (0, 1), (2, 0), (2, 1)],
+            "every ring is stopped, whatever one failed"
+        );
+        assert_eq!(
+            stopped.expect_err("the failure is answered").to_string(),
+            "the first ring cannot be stopped"
+        );
+        assert_eq!(
+            positions,
+            vec![
+                None,
+                Some(Position::settled(11)),
+                Some(Position::settled(12)),
+                Some(Position::settled(13)),
+            ]
+        );
+    }
 
     /// A host with no vhost-net device gives no net: the words name the
     /// device and why it cannot be opened, not the vhost crate's own.
