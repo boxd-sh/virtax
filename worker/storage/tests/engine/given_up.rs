@@ -42,6 +42,11 @@ impl tracing::Subscriber for Said {
     fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
         *metadata.level() <= tracing::Level::WARN
     }
+    // Said once for every call site: what is below a warning is never
+    // built, in any test of this program.
+    fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+        Some(tracing::level_filters::LevelFilter::WARN)
+    }
     fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
         tracing::span::Id::from_u64(1)
     }
@@ -182,5 +187,42 @@ fn a_give_up_waiting_for_a_push_holds_no_warm_of_another_volume() {
     assert!(
         took < Duration::from_secs(1),
         "a warm of another volume waited {took:?} for a give-up's push"
+    );
+}
+
+/// A drop that gives up two layers whose pushes both do not end: it waits
+/// for them against one deadline, STOP_WAITS_MOST from its start, not one
+/// each.
+#[test]
+fn a_drop_waits_one_deadline_for_all_the_layers_it_gives_up() {
+    let place = Place::small();
+    place
+        .record
+        .put("qzd", SIZE, &[], Some("qzd-0"), Some("worker-0"));
+    let engine = place.worker("worker-0");
+    let volume = VolumeName::from("qzd");
+    let disk = engine.warm(&volume).expect("warm");
+    let mut model = Model::new(SIZE);
+    scribble(&mut model, &disk, 31, 4);
+    disk.flush().expect("a flush");
+    engine
+        .freeze(&volume, LayerName::from("qzd-1"))
+        .expect("frozen");
+    scribble(&mut model, &disk, 32, 4);
+    disk.flush().expect("a flush");
+    settle(&engine);
+    drop(disk);
+    // Each push counts as not ended for twice the drop's wait.
+    let most = virtax_storage::engine::STOP_WAITS_MOST;
+    virtax_storage::engine::given_up_lingers(Some(("qzd", most * 2)));
+    let began = Instant::now();
+    let dropped = engine.drop_volume(&volume);
+    let took = began.elapsed();
+    virtax_storage::engine::given_up_lingers(None);
+    dropped.expect("dropped");
+    let _ = engine.stop();
+    assert!(
+        took < most + Duration::from_secs(3),
+        "a drop of two layers whose pushes do not end waited {took:?}, more than one deadline"
     );
 }
