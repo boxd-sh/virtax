@@ -777,6 +777,7 @@ fn a_forward_path_no_rule_of_the_warning_s_shapes_lets_through_is_still_warned_o
 }
 
 #[test]
+#[cfg(unix)]
 fn the_firewall_look_says_both_chains_whole() {
     let dir = TempDir::new().expect("a directory");
     let stub = |name: &str, body: &str| {
