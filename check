@@ -140,6 +140,7 @@ test -z "$(gofmt -l worker/images)"
 (cd worker/images && GOTOOLCHAIN=local GOFLAGS=-mod=readonly go test ./...)
 worker/try/rollout-module-test
 worker/try/leftover-layers-test
+worker/try/fork-flows-test
 worker/try/rollout-record-test
 worker/try/rollout-replay-test
 worker/try/rollout-control-record-test

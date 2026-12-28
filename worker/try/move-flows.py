@@ -16,7 +16,10 @@ For worker/try/fork-flows, a machine that speaks first and a caller that only li
   listen HOST PORT LOG   the caller of stream: never write, each line written down as it comes
   fork DIR OUTHOST OUTPORT PEERHOST PEERPORT
                          talk on 7001 (DIR/talk.log), stream on 7002, and a kept connection to OUTHOST OUTPORT
-                         (DIR/outbound.log) and to PEERHOST PEERPORT (DIR/east-west.log)
+                         (DIR/outbound.log) and to PEERHOST PEERPORT (DIR/east-west.log); and on 127.0.0.1:7009 a
+                         token it drew at its start and keeps in memory alone (never on its disk): a machine started
+                         from a point of it answers the same token, one started anew another
+  marker                 the token 127.0.0.1:7009 answers, on one line
 
 A LOG has one line per event: "ok SENT ANSWERED", "broke WHEN why", "fail WHEN why".
 """
@@ -135,10 +138,10 @@ def stream(port):
     accept(port, send)
 
 
-def accept(port, each):
+def accept(port, each, address="0.0.0.0"):
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    listener.bind(("0.0.0.0", port))
+    listener.bind((address, port))
     listener.listen(64)
     while True:
         connection, _ = listener.accept()
@@ -214,8 +217,18 @@ if __name__ == "__main__":
         follow(sys.argv[2], int(sys.argv[3]), sys.argv[4], True)
     elif what == "listen":
         follow(sys.argv[2], int(sys.argv[3]), sys.argv[4], False)
+    elif what == "marker":
+        with socket.create_connection(("127.0.0.1", 7009), timeout=5) as connection:
+            print(connection.makefile("r").readline().strip())
     elif what == "fork":
         folder = sys.argv[2]
+        token = os.urandom(16).hex().encode() + b"\n"
+
+        def answer(connection):
+            with connection:
+                connection.sendall(token)
+
+        threading.Thread(target=lambda: accept(7009, answer, "127.0.0.1"), daemon=True).start()
         threading.Thread(target=talk, args=(7001, folder + "/talk.log"), daemon=True).start()
         threading.Thread(target=stream, args=(7002,), daemon=True).start()
         threading.Thread(target=keep, args=(sys.argv[3], int(sys.argv[4]), folder + "/outbound.log"),

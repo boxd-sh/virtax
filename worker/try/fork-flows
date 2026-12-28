@@ -17,12 +17,16 @@
 # (fork-other). For each copy, for FORK_WATCH (30) seconds once it runs, the copy's tap on its worker is watched for
 # what the copy sends under fork-src's address (its memory remembers the four connections), and the worker's own
 # drop counters are read over the same seconds: what the copy sent under that address that the worker did not drop
-# left as fork-src's. Each copy must have an address of its own.
+# left as fork-src's. Each copy must have an address of its own. That a copy carries on from the point is told by
+# fork-src's marker: a token fork-src drew at its start and keeps in memory alone, which the copy answers (vx
+# machine exec, move-flows.py marker) only if its memory is fork-src's at the capture. Not by the copy's record,
+# whose `from` names the point only until the machine has started once.
 # FAIL: any of the four connections that breaks, or answers nothing for longer than JUDGE_GAP (5 s), from the
-# capture to the end; a connection that answers nothing in the last 8 seconds; a copy with fork-src's address, or
-# not running from the point within JUDGE_WAIT; anything a copy sent under fork-src's address that its worker did not
-# drop. BROKEN, never FAIL, when the check itself could not judge (an answer of vx it cannot read, a copy's tap it
-# cannot find or watch, a connection's log it cannot read): nothing of the product is said then. Then everything
+# capture to the end; a connection that answers nothing in the last 8 seconds; a copy with fork-src's address, one
+# not running within JUDGE_WAIT, or one that answers another marker than fork-src's; anything a copy sent under
+# fork-src's address that its worker did not drop. BROKEN, never FAIL, when the check itself could not judge (an
+# answer of vx it cannot read, a marker not read, a copy's tap it cannot find or watch, a count or a drop it cannot
+# read, a connection's log it cannot read): nothing of the product is said then. Then everything
 # the run made is removed, from its own list of ids, a machine a create made though its answer was not read among
 # them (found by its name), and its disks after it (JUDGE_KEEP=1 keeps it all).
 #
@@ -50,7 +54,7 @@ image=${JUDGE_IMAGE:-docker.io/library/python:3.12-alpine}
 flows=$(cat "$here/move-flows.py")
 state=$(mktemp -d /tmp/fork-flows.XXXXXX)
 began=$(date -u +%Y-%m-%dT%H:%M:%S)
-touch "$state/made" "$state/failures" "$state/broken" "$state/copies.tsv"
+touch "$state/made" "$state/failures" "$state/broken" "$state/started" "$state/copies.tsv"
 
 say() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
 json() { "$vx" --json "$@"; }
@@ -186,14 +190,19 @@ flow_list() {
 }
 
 # Starts a machine NAME from the point on worker ON, and judges what it sends under fork-src's address.
+# Started from the point is judged by what cannot change once it has: the copy answers fork-src's marker, a token
+# fork-src drew and keeps in memory alone (the record's `from` names the point only until the machine has started
+# once, by the spec). A copy that runs is watched for its FORK_WATCH seconds whatever else is unsure. What the
+# script cannot tell is BROKEN, never FAIL.
 copy_on() {
-    local name=$1 on=$2 boot disk made id status before after taps mark w0 w1 sent dropped total address
+    local name=$1 on=$2 boot disk made id status before after taps mark w0 watcher sent dropped total address said
     boot=$(json point get "$point" | jq -r '.disks[]? | select(.name == "boot") | .disk' | head -1)
     [ -n "$boot" ] || boot=$(json point get "$point" | jq -r '.. | strings | select(startswith("dsk_"))' | head -1)
+    [ -n "$boot" ] || { broken "$name: the point's boot disk is not read from vx point get"; return; }
     disk=$(json disk copy "$boot" --name "$name-disk" | jq -r '.id // empty')
-    [ -n "$disk" ] || { failed "$name: no copy of the point's boot disk"; return; }
+    [ -n "$disk" ] || { broken "$name: no copy of the point's boot disk, or its answer is not readable"; return; }
     echo "disk $disk" >>"$state/made"
-    "$vx" disk wait "$disk" >/dev/null || { failed "$name: the copy of the point's boot disk is not ready"; return; }
+    "$vx" disk wait "$disk" >/dev/null || { broken "$name: the copy of the point's boot disk is not ready"; return; }
     before=$(taps_of "$on")
     mark=$(log_end "$on")
     made=$(timeout "$wait_for" "$vx" --json machine create "$disk" --point "$point" --on "$on" --name "$name" --net "eth0=$network" --wait)
@@ -204,42 +213,58 @@ copy_on() {
     [ -n "$id" ] || id=$(named "$name")
     if [ -z "$id" ]; then
         if [ $status -eq 0 ]; then
-            broken "$name: its create on $on answered nothing readable, and no machine by its name is listed: $(tr '\n' ' ' <<<"$made" | cut -c1-300)"
+            broken "$name: its create on $on answered nothing readable, and no machine by its name is listed"
         else
-            failed "$name: not started from the point on $on (the create ended $status, no machine by its name): $(tr '\n' ' ' <<<"$made" | cut -c1-300)"
+            failed "$name: not started from the point on $on: the create ended $status, and no machine by its name is listed"
         fi
         return
     fi
     echo "machine $id" >>"$state/made"
-    # Started from the point, by the machine's record: it names the point, and it runs.
-    local record
-    record=$(json machine get "$id" 2>/dev/null)
-    jq -e . <<<"$record" >/dev/null 2>&1 || { broken "$name: its record cannot be read"; return; }
-    jq -e --arg point "$point" '[.. | strings] | index($point) != null' <<<"$record" >/dev/null ||
-        { failed "$name on $on: its record does not name the point $point"; return; }
-    running "$id" || { failed "$name on $on: not running from the point within $wait_for s (phase $(json machine get "$id" | jq -r '.phase // "-"'))"; return; }
-    address=$(address_of "$id")
-    if [ -z "$address" ] || [ "$address" = "$src" ]; then
-        failed "$name on $on has fork-src's address ($src) or none: '$address'"
-    fi
+    running "$id" || { failed "$name ($id) on $on: not running within $wait_for s (phase $(json machine get "$id" | jq -r '.phase // "not read"'))"; return; }
     after=$(taps_of "$on")
     taps=$(comm -13 <(echo "$before") <(echo "$after") | tr '\n' ' ')
-    [ -n "${taps// /}" ] || { broken "$name on $on: no new tap on $on to watch"; return; }
     w0=$(date -u +%Y-%m-%dT%H:%M:%S)
-    sent=$(sent_under "$on" "$src" "$watch" $taps)
-    w1=$(date -u +%Y-%m-%dT%H:%M:%S)
+    if [ -n "${taps// /}" ]; then
+        sent_under "$on" "$src" "$watch" $taps >"$state/$name.sent" 2>/dev/null &
+        watcher=$!
+    else
+        broken "$name on $on: no tap new on $on since its create, so nothing it sends is watched"
+    fi
+    said=$(exec_in --timeout 30s "$id" -- python3 -c "$flows" marker 2>/dev/null | tail -n 1)
+    if [ -z "$marker" ]; then
+        broken "$name on $on: fork-src's marker was not read before the capture, so the copy's memory is not told"
+    elif [ "$said" = "$marker" ]; then
+        echo "$name: carries on from fork-src's memory (marker $marker)" >>"$state/started"
+    elif [[ "$said" =~ ^[0-9a-f]{32}$ ]]; then
+        failed "$name ($id) on $on: it answers another marker ($said) than fork-src's ($marker): it does not carry on from the point"
+    else
+        broken "$name ($id) on $on: its marker is not read: '$said'"
+    fi
+    address=$(address_of "$id")
+    if [ -z "$address" ]; then
+        broken "$name ($id) on $on: its address is not read"
+    elif [ "$address" = "$src" ]; then
+        failed "$name ($id) on $on has fork-src's address $src"
+    fi
+    sent=-
+    if [ -n "${watcher:-}" ]; then
+        wait "$watcher"
+        sent=$(tr -d '[:space:]' <"$state/$name.sent")
+        [[ "$sent" =~ ^[0-9]+$ ]] || { broken "$name on $on: the watch of its tap ($taps) gave no count: '$sent'"; sent=-; }
+    fi
     # The worker says what its programs dropped at each look, some ten seconds apart: the look after the watch's
     # end counts the watch's last seconds.
-    sleep 15
+    sleep "${FORK_LOOK:-15}"
     dropped=$(dropped_in "$on" "$mark" "$w0" "$(date -u +%Y-%m-%dT%H:%M:%S)")
     total=${dropped%% *}
-    [[ "$sent" =~ ^[0-9]+$ ]] || { broken "$name on $on: the tap ($taps) was not watched: '$sent'"; sent=-; }
-    [[ "${total:-}" =~ ^[0-9]+$ ]] || total=0
-    if [ "$sent" != - ] && [ "$sent" -gt "$total" ]; then
+    if [[ ! "${total:-}" =~ ^[0-9]+$ ]]; then
+        [ "$sent" = - ] || [ "$sent" = 0 ] || broken "$name on $on: its worker's drops are not read"
+        total=-
+    elif [ "$sent" != - ] && [ "$sent" -gt "$total" ]; then
         failed "$name on $on sent $sent packets under fork-src's address $src in $watch s, and its worker dropped only $total: $((sent - total)) left as fork-src's"
     fi
     printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$on" "${address:--}" "$sent" "$total" "${dropped#* }" >>"$state/copies.tsv"
-    say "$name on $on ($address): sent $sent under $src in $watch s; $on dropped $total (${dropped#* })"
+    say "$name ($id) on $on ($address): marker '$said'; sent $sent under $src in $watch s; $on dropped $total (${dropped#* })"
 }
 
 cleanup() {
@@ -258,6 +283,8 @@ cleanup() {
         for _ in 1 2 3 4 5 6; do "$vx" network remove "$id" >/dev/null 2>&1 && break; sleep 5; done
     done 3< <(awk '$1 == "network" { print $2 }' "$state/made")
 }
+# worker/try/fork-flows-test runs this whole against stand-ins; FORK_FLOWS_FUNCTIONS=1 stops here, its functions made.
+[ "${FORK_FLOWS_FUNCTIONS:-0}" = 1 ] && return 0
 . "$here/alone.sh"
 alone_or_refuse fork-flows "$vx" --json machine list
 trap cleanup EXIT
@@ -297,6 +324,9 @@ done 3< <(flow_list)
 [ -s "$state/failures" ] && { say "the connections are not up; nothing is captured"; cat "$state/failures"; exit 1; }
 say "fork-src ($src on $a) up: speaks-first through $first, listens through $second, outbound to $outside, east-west to $peer:7000"
 
+marker=$(exec_in --timeout 30s "$(id_of fork-src)" -- python3 -c "$flows" marker 2>/dev/null | tail -n 1)
+[[ "$marker" =~ ^[0-9a-f]{32}$ ]] || { broken "fork-src's marker is not read: '$marker'"; marker=""; }
+
 t0=$(now)
 point=$(json machine capture "$(id_of fork-src)" --name fork-point 2>&1 | jq -r '.id // empty' 2>/dev/null)
 [ -n "$point" ] || { failed "no point captured of fork-src"; exit 1; }
@@ -330,7 +360,8 @@ echo
     printf 'copy\ton\taddress\tsent under %s\tdropped by its worker\tby reason\n' "$src"
     cat "$state/copies.tsv"
 } | column -t -s $'\t'
-echo "notes in $state (copies.tsv, listen.log, echo.log, failures, broken); run began $began UTC"
+[ -s "$state/started" ] && cat "$state/started"
+echo "notes in $state (copies.tsv, listen.log, echo.log, failures, broken, started); run began $began UTC"
 verdict=PASS
 [ -s "$state/broken" ] && verdict=BROKEN
 [ -s "$state/failures" ] && verdict=FAIL
