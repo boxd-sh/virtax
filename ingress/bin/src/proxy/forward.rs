@@ -214,6 +214,9 @@ impl Forwarding {
             }
         };
         strip(&mut parts.headers, upgrading);
+        if parts.version == Version::HTTP_2 {
+            join_cookies(&mut parts.headers);
+        }
         if let Some(host) = host {
             parts.headers.insert(header::HOST, host);
         }
@@ -441,6 +444,29 @@ fn upgrading(request: &Request<Incoming>) -> Upgrading {
         Upgrading::Yes
     } else {
         Upgrading::No
+    }
+}
+
+/// Joins the Cookie fields of a request that came over HTTP/2, where a
+/// caller may send each cookie in a field of its own, into one, in the order
+/// they came, as HTTP/1.1 has them (RFC 9113, 8.2.3).
+fn join_cookies(headers: &mut HeaderMap) {
+    let mut fields = headers.get_all(header::COOKIE).iter();
+    let Some(first) = fields.next() else {
+        return;
+    };
+    let mut joined = first.as_bytes().to_vec();
+    let mut more = false;
+    for field in fields {
+        joined.extend_from_slice(b"; ");
+        joined.extend_from_slice(field.as_bytes());
+        more = true;
+    }
+    if !more {
+        return;
+    }
+    if let Ok(joined) = HeaderValue::from_bytes(&joined) {
+        headers.insert(header::COOKIE, joined);
     }
 }
 

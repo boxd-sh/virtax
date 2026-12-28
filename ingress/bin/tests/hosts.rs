@@ -505,7 +505,11 @@ async fn an_http_host_speaks_http2_to_a_caller_that_asks() {
     .await
     .unwrap();
     tokio::spawn(connection);
+    // A caller of HTTP/2 may send each cookie in a field of its own: the
+    // machine, asked over HTTP/1.1, gets them in one, in the order they came.
     let request = Request::get("https://a.example.test/two")
+        .header("cookie", "csrftoken=abc")
+        .header("cookie", "sessionid=xyz")
         .body(Empty::<Bytes>::new())
         .unwrap();
     let response = send.send_request(request).await.unwrap();
@@ -517,6 +521,27 @@ async fn an_http_host_speaks_http2_to_a_caller_that_asks() {
         body.contains("x-forwarded-host: a.example.test\n"),
         "{body}"
     );
+    let cookies: Vec<&str> = body
+        .lines()
+        .filter(|line| line.starts_with("cookie:"))
+        .collect();
+    assert_eq!(cookies, ["cookie: csrftoken=abc; sessionid=xyz"], "{body}");
+
+    // Over HTTP/1.1 a request's cookie field goes on as it came.
+    let mut send = http(tls(at, "a.example.test", &[]).await.unwrap()).await;
+    let request = Request::get("/one")
+        .header("host", "a.example.test")
+        .header("cookie", "a=1; b=2")
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+    let response = send.send_request(request).await.unwrap();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let body = String::from_utf8(body.to_vec()).unwrap();
+    let cookies: Vec<&str> = body
+        .lines()
+        .filter(|line| line.starts_with("cookie:"))
+        .collect();
+    assert_eq!(cookies, ["cookie: a=1; b=2"], "{body}");
     ingress.stop().await;
 }
 
