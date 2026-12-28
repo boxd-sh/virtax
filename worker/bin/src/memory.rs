@@ -66,6 +66,13 @@ pub trait Memory: Send + Sync + 'static {
 
     fn held(&self, layer: &MemoryLayerName) -> anyhow::Result<u64>;
 
+    /// Whether the host module has `layer` at all: false only where it says
+    /// it has no such layer; an error where it cannot be asked, or cannot
+    /// tell the one from the other.
+    fn knows(&self, layer: &MemoryLayerName) -> anyhow::Result<bool> {
+        self.held(layer).map(|_| true)
+    }
+
     /// The bytes the host could still give machines' memory now, where
     /// nothing puts memory away: None where the host module puts memory away
     /// and makes room itself, or where it is not known.
@@ -1003,6 +1010,10 @@ impl Memory for Module {
             .holds(&layer(name)?)?
             .map_err(|_| anyhow::anyhow!("no such layer of memory {name}"))?;
         Ok(runs.iter().map(|run| run.size.0).sum())
+    }
+
+    fn knows(&self, name: &MemoryLayerName) -> anyhow::Result<bool> {
+        Ok(control()?.holds(&layer(name)?)?.is_ok())
     }
 
     /// The pages written since last asked. An error here is fatal to a move

@@ -2020,6 +2020,10 @@ mod slowed {
             self.0.states_ended_here()
         }
 
+        fn memory_ended_here(&self) -> Vec<crate::names::MemoryLayerName> {
+            self.0.memory_ended_here()
+        }
+
         fn refers_to(&self, layer: &AnyLayer) -> bool {
             self.0.refers_to(layer)
         }

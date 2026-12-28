@@ -26,6 +26,7 @@ mod arrived;
 mod back;
 mod behind;
 mod ended;
+mod ended_memory;
 mod ended_starting;
 mod ended_states;
 mod fabric;
@@ -981,6 +982,14 @@ impl Memory for FakeMemory {
                 .map(|(region, (_, own))| (region.clone(), own.clone()))
                 .collect(),
         ))
+    }
+
+    fn knows(&self, layer: &MemoryLayerName) -> anyhow::Result<bool> {
+        let module = self.0.lock().unwrap();
+        if module.held_fails.contains(layer) {
+            return Err(anyhow!("the module was not asked about {layer}: EIO"));
+        }
+        Ok(module.layers.contains(layer) || module.regions.values().any(|(_, own)| own == layer))
     }
 
     fn held(&self, layer: &MemoryLayerName) -> anyhow::Result<u64> {

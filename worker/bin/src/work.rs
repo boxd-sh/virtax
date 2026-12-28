@@ -89,6 +89,13 @@ const STATE_AGAIN: Duration = Duration::from_secs(30);
 #[cfg(test)]
 const STATE_AGAIN: Duration = Duration::from_secs(3);
 const LOCAL_EVERY: Duration = Duration::from_secs(60);
+/// How often a worker looks for the layers of memory it holds places for
+/// that no one finishes: as often as it asks the storage server what it
+/// keeps, whose answer the give-back waits for.
+#[cfg(not(test))]
+const ENDED_MEMORY_EVERY: Duration = LOCAL_EVERY;
+#[cfg(test)]
+const ENDED_MEMORY_EVERY: Duration = Duration::ZERO;
 const STILL_AFTER: Duration = Duration::from_secs(10);
 /// The longest a machine may be held still for a move, when neither the move
 /// nor the common configuration says.
@@ -1437,6 +1444,10 @@ pub struct Worker<C, P> {
     /// The points whose state's places were last given back, and when: not
     /// given back again before the cluster has had time to agree it.
     states_given_back: BTreeMap<PointId, Instant>,
+    /// The layers of memory whose places were last given back, and when, as
+    /// the states' are; and when they were last looked for.
+    memory_given_back: BTreeMap<MemoryLayerName, Instant>,
+    memory_looked: Option<Instant>,
     absent: Option<Absent>,
     woken: tokio::sync::mpsc::UnboundedReceiver<()>,
     /// The vmms found here that did not say what they hold: looked at again
@@ -3966,6 +3977,8 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             asked: None,
             asked_local: Instant::now(),
             states_given_back: BTreeMap::new(),
+            memory_given_back: BTreeMap::new(),
+            memory_looked: None,
             absent: None,
             woken,
             unanswered: BTreeSet::new(),
@@ -5577,6 +5590,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             });
         self.forget_layers(&state);
         self.give_back_ended_states();
+        self.give_back_ended_memory();
         if let Err(error) = self.stock() {
             tracing::error!("{error:#}");
         }
@@ -6619,6 +6633,85 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             }
             tracing::info!(%point, places = segments.len(), "a point no one finishes any more has its state's places given back: nothing of it is on its way to the pool");
             self.states_given_back.insert(point, Instant::now());
+            cluster.register(Change::GivenBack {
+                layer,
+                segments,
+                by: cluster.node().clone(),
+            });
+        }
+    }
+
+    /// Gives back, from the ninth rules, the places this worker holds for a
+    /// layer of memory no one finishes any more: nothing of the record refers
+    /// to it, and nothing here can still write it. The host module does not
+    /// have it, no save of it is ordered here or waits for its answer, no
+    /// region this worker holds names it, nothing here uses or expects it, no grant of it waits to be agreed,
+    /// and the storage server has said, on its present conversation, that
+    /// it neither saves nor keeps it. A capture cut short by a reset leaves
+    /// such places, at any start before this one as well: they are looked
+    /// for at every start and every LOCAL_EVERY after.
+    fn give_back_ended_memory(&mut self) {
+        let cluster = Arc::clone(&self.shared.parts.cluster);
+        if cluster.rules() < 9 {
+            return;
+        }
+        if self
+            .memory_looked
+            .is_some_and(|at| at.elapsed() < ENDED_MEMORY_EVERY)
+        {
+            return;
+        }
+        self.memory_looked = Some(Instant::now());
+        let ended = cluster.memory_ended_here();
+        self.memory_given_back
+            .retain(|layer, at| ended.contains(layer) && at.elapsed() < GRANTS_AGREED);
+        if ended.is_empty() {
+            return;
+        }
+        let mut named: BTreeSet<MemoryLayerName> = lock(&self.shared.held)
+            .0
+            .values()
+            .flat_map(|held| &held.regions)
+            .flat_map(|region| region.under.iter().chain(std::iter::once(&region.own)))
+            .cloned()
+            .collect();
+        named.extend(lock(&self.shared.using).marks.keys().cloned());
+        named.extend(
+            lock(&self.shared.expecting)
+                .values()
+                .flat_map(|expected| expected.layers.iter().cloned()),
+        );
+        let saving = lock(&self.shared.saving).clone();
+        let heard = &self.shared.parts.link.heard;
+        for name in ended {
+            if self.memory_given_back.contains_key(&name)
+                || named.contains(&name)
+                || saving.contains(&name)
+            {
+                continue;
+            }
+            let layer = crate::state::AnyLayer::Memory(name.clone());
+            let ordered = !heard
+                .unanswered(&|order| matches!(order, Order::Save(saved) if *saved == name))
+                .is_empty();
+            if ordered || !cluster.granted_to(&layer).is_empty() || !heard.told_not_written(&layer)
+            {
+                continue;
+            }
+            match self.shared.parts.memory.knows(&name) {
+                Ok(false) => {}
+                Ok(true) => continue,
+                Err(error) => {
+                    tracing::debug!(%name, "whether the host module has a layer of memory no one finishes is not known; its places stay held for now: {error:#}");
+                    continue;
+                }
+            }
+            let segments = cluster.held_here(&layer);
+            if segments.is_empty() {
+                continue;
+            }
+            tracing::info!(layer = %name, places = segments.len(), "a layer of memory no one finishes any more has its places given back: nothing here writes it");
+            self.memory_given_back.insert(name, Instant::now());
             cluster.register(Change::GivenBack {
                 layer,
                 segments,

@@ -2648,6 +2648,26 @@ impl Cluster for Real {
         ended.into_iter().collect()
     }
 
+    fn memory_ended_here(&self) -> Vec<MemoryLayerName> {
+        let (_, agreed) = self.cluster.repository().agreed();
+        let mut ended: BTreeSet<MemoryLayerName> = BTreeSet::new();
+        for (_, segment) in agreed.segments().held_by_holder(&self.node.0) {
+            let Some(segment::Use::Held(held)) = &segment.r#use else {
+                continue;
+            };
+            let Some(layer) = &held.layer else {
+                continue;
+            };
+            let Some(stored_layer_name::Name::Memory(name)) = &layer.name else {
+                continue;
+            };
+            if !agreed.refers_to_layer(layer) {
+                ended.insert(MemoryLayerName::from(name.as_str()));
+            }
+        }
+        ended.into_iter().collect()
+    }
+
     fn granted_at(&self, on: &PoolVolumeName, at: u64) -> Option<AnyLayer> {
         let mut granted = self.granted.lock().expect("the grants are not poisoned");
         // Brought up to the agreed state first, as a grant is: a grant the

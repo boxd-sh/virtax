@@ -122,6 +122,14 @@ pub trait Cluster: Send + Sync + 'static {
         Vec::new()
     }
 
+    /// The layers of memory this worker holds places for that nothing of the
+    /// record refers to: no machine's regions, no point and no other layer
+    /// name them, so no one is to finish them. Their places are given back
+    /// once nothing here can still write them.
+    fn memory_ended_here(&self) -> Vec<crate::names::MemoryLayerName> {
+        Vec::new()
+    }
+
     /// Whether some row of the agreed record refers to `layer`: a layer none
     /// refers to is no one's to finish. Taken as referred to where it is not
     /// known.
@@ -829,6 +837,34 @@ impl Cluster for Local {
             }
             AnyLayer::Memory(_) | AnyLayer::State(_) => true,
         }
+    }
+
+    #[cfg(test)]
+    fn memory_ended_here(&self) -> Vec<crate::names::MemoryLayerName> {
+        let state = self.state();
+        let named: std::collections::BTreeSet<&crate::names::MemoryLayerName> = state
+            .machines
+            .values()
+            .flat_map(|machine| &machine.regions)
+            .chain(
+                state
+                    .points
+                    .values()
+                    .filter_map(|point| point.taken.as_ref())
+                    .flat_map(|taken| &taken.memory),
+            )
+            .flat_map(|region| &region.layers)
+            .collect();
+        state
+            .memory
+            .iter()
+            .filter(|(name, layer)| {
+                !layer.whole
+                    && !named.contains(name)
+                    && layer.segments.iter().any(|placed| placed.by == self.node)
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
     }
 
     #[cfg(test)]
