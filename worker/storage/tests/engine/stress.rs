@@ -718,7 +718,7 @@ impl Run {
                     .path()
                     .join(&left)
                     .join("layers")
-                    .join(layer.as_str())
+                    .join(layer_dir(layer.as_str()))
                     .exists()
             })
             .map(|layer| layer.as_str().to_owned())
