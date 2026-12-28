@@ -41,6 +41,8 @@ mod kernels_tests;
 #[cfg(test)]
 mod license_tests;
 #[cfg(test)]
+mod machine_list_tests;
+#[cfg(test)]
 mod machines_block_tests;
 #[cfg(test)]
 mod memory_tests;

@@ -656,8 +656,14 @@ async fn cluster_client_on_port(local_port: u16) -> Result<ClusterClient<Channel
     Ok(ClusterClient::new(channel_on_port(local_port).await?))
 }
 
-async fn machine_client_on_port(local_port: u16) -> Result<MachineClient<Channel>> {
-    Ok(MachineClient::new(channel_on_port(local_port).await?))
+/// The most one answer of the Machine service may be: a List of every
+/// machine is one message, and a cluster of thousands of machines answers more
+/// than tonic's default 4 MiB.
+pub(crate) const MACHINES_MOST: usize = 1 << 30;
+
+pub(crate) async fn machine_client_on_port(local_port: u16) -> Result<MachineClient<Channel>> {
+    Ok(MachineClient::new(channel_on_port(local_port).await?)
+        .max_decoding_message_size(MACHINES_MOST))
 }
 
 fn authorized_request<T>(message: T, api_key: &str) -> Result<Request<T>> {
