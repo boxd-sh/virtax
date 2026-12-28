@@ -26,6 +26,11 @@ pub struct Read {
     pub expires: i64,
 }
 
+/// What a certificate made elsewhere covers and when it runs out, read from
+/// it and its key; none when they do not go together, when a certificate of
+/// its chain does not read, when it is not valid now, or when it names no
+/// name in DNS. Its common name is a name it covers only when it has no
+/// alternative names at all, as RFC 9525 has it.
 pub fn read(certificate: &[u8], key: &[u8]) -> Option<Read> {
     let key = PrivateKeyDer::from_pem_slice(key).ok()?;
     let chain = CertificateDer::pem_slice_iter(certificate)
@@ -33,6 +38,16 @@ pub fn read(certificate: &[u8], key: &[u8]) -> Option<Read> {
         .ok()?;
     let first = chain.first()?.clone();
     let (_, parsed) = x509_parser::parse_x509_certificate(&first).ok()?;
+    if !chain
+        .iter()
+        .skip(1)
+        .all(|other| x509_parser::parse_x509_certificate(other).is_ok())
+    {
+        return None;
+    }
+    if !parsed.validity().is_valid() {
+        return None;
+    }
     let signing = rustls::crypto::ring::default_provider()
         .key_provider
         .load_private_key(key)
@@ -40,18 +55,16 @@ pub fn read(certificate: &[u8], key: &[u8]) -> Option<Read> {
     CertifiedKey::new(vec![first.clone()], signing)
         .keys_match()
         .ok()?;
-    let mut hostnames: Vec<String> = parsed
-        .subject_alternative_name()
-        .ok()
-        .flatten()
-        .into_iter()
+    let alternatives = parsed.subject_alternative_name().ok()?;
+    let mut hostnames: Vec<String> = alternatives
+        .iter()
         .flat_map(|names| names.value.general_names.iter())
         .filter_map(|name| match name {
             GeneralName::DNSName(name) => Some(name.to_lowercase()),
             _ => None,
         })
         .collect();
-    if hostnames.is_empty() {
+    if alternatives.is_none() {
         hostnames.extend(
             parsed
                 .subject()
@@ -264,6 +277,9 @@ impl Service for Api {
         })
     }
 }
+
+#[cfg(test)]
+mod read_tests;
 
 #[cfg(test)]
 mod tests {
