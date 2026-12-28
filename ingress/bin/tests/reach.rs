@@ -122,6 +122,18 @@ async fn forget_asked(root: &std::path::Path, at_least: usize) -> Vec<String> {
     read()
 }
 
+/// The signals of a hang-up and an interrupt, at their defaults in this
+/// process before it starts anything: a run under nohup, or as a background
+/// job, has them ignored, and what is started inherits that, so that a
+/// command could be hung up or interrupted by nothing.
+fn signals_at_their_defaults() {
+    for signal in [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT] {
+        // SAFETY: SIG_DFL is a disposition every one of these signals may
+        // have, and nothing in this process handles them.
+        unsafe { libc::signal(signal, libc::SIG_DFL) };
+    }
+}
+
 /// `N` ports free on `address`, each another: every one is held until all
 /// are picked, so the kernel cannot give one just let go again.
 fn free<const N: usize>(address: IpAddr) -> [u16; N] {
@@ -162,6 +174,7 @@ async fn refused(at: SocketAddr, host: &PrivateKey, known: &PrivateKey) -> (Stri
 
 #[tokio::test]
 async fn reaches_init_through_the_worker_the_machine_is_on() {
+    signals_at_their_defaults();
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().join("inside");
     std::fs::create_dir(&root).unwrap();
