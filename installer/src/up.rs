@@ -421,6 +421,7 @@ pub async fn run(
     dry_run: bool,
     drain_timeout: Duration,
     license: Option<&str>,
+    let_go: &[String],
 ) -> Result<()> {
     let source = crate::spec::ClusterSource::of(cluster_path);
     let mut spec = ClusterSpec::load(&source)?;
@@ -582,7 +583,8 @@ pub async fn run(
     }
     let changes_a_running_cluster =
         first_run_or_lost_key(&spec, &mut state, changes_a_running_cluster, &ours).await?;
-    rules_followed(&spec, &manifest, &state, changes_a_running_cluster).await?;
+    let agreed = rules_followed(&spec, &manifest, &state, changes_a_running_cluster).await?;
+    only_members_hold(&spec, &manifest, &state, agreed, let_go).await?;
     somewhere_to_move(&spec, &rendered, &manifest.version, &state).await?;
 
     single_node_files(&spec).await?;
@@ -1144,9 +1146,9 @@ async fn rules_followed(
     manifest: &ReleaseManifest,
     state: &ClusterState,
     changes_a_running_cluster: bool,
-) -> Result<()> {
+) -> Result<Option<u32>> {
     if !changes_a_running_cluster {
-        return Ok(());
+        return Ok(None);
     }
     let mut unasked = Vec::new();
     let mut agreed = None;
@@ -1168,7 +1170,51 @@ async fn rules_followed(
             }
         }
     }
-    follows(manifest.applies, agreed, unasked)
+    follows(manifest.applies, agreed, unasked)?;
+    Ok(agreed)
+}
+
+/// Refuses, before any host is changed, a run that raises the cluster into
+/// the rules from which only members and control nodes hold addresses while a
+/// node that is neither holds one, unless the operator lets that node go
+/// (see [`crate::holders`]). Asked of the leader, as the rest of the run asks
+/// it; a word given to a run that raises nothing is refused.
+async fn only_members_hold(
+    spec: &ClusterSpec,
+    manifest: &ReleaseManifest,
+    state: &ClusterState,
+    agreed: Option<u32>,
+    let_go: &[String],
+) -> Result<()> {
+    use crate::holders::{LET_GO, ONLY_MEMBERS_HOLD, holders_no_member, judged, raises_into};
+    if !raises_into(manifest.applies, agreed) {
+        if !let_go.is_empty() {
+            bail!(
+                "preflight refused the rollout before any node was changed:\n  --{LET_GO} is for a run that raises the cluster into rules {ONLY_MEMBERS_HOLD}, and this one does not: nothing is let go"
+            );
+        }
+        return Ok(());
+    }
+    let key = state
+        .api_key
+        .as_deref()
+        .context("the cluster's rules were asked, so the state holds its API key")?;
+    let asked = async {
+        let session = ControlSession::connect_leader(&spec.control, key).await?;
+        let nodes = session.nodes().await?;
+        let ranges = session.ranges().await?;
+        session.close().await;
+        Ok::<_, anyhow::Error>(holders_no_member(&ranges, &nodes.members, &nodes.controls))
+    };
+    let holders = asked.await.with_context(|| {
+        format!(
+            "preflight refused the rollout before any node was changed: which nodes hold addresses and are not members cannot be asked of the cluster, and from rules {ONLY_MEMBERS_HOLD} they hold none; bring control up on its current release and run up again"
+        )
+    })?;
+    for said in judged(&holders, let_go, &manifest.version)? {
+        println!("  warning: {said}");
+    }
+    Ok(())
 }
 
 /// Refuses, before any host is changed, a run that would drain the cluster's only worker while it runs

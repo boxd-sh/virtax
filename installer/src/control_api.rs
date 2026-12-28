@@ -425,6 +425,21 @@ impl ControlSession {
         arriving_said(rules, worker, &answer.machines)
     }
 
+    /// Every range of the cluster, with each address it holds and the node
+    /// that holds it.
+    pub async fn ranges(&self) -> Result<Vec<virtax_cluster::proto::Range>> {
+        let mut client = virtax_control_api::range::range_client::RangeClient::new(
+            channel_on_port(self.tunnel.local_port()).await?,
+        );
+        let request = authorized_request(virtax_control_api::range::ListRequest {}, &self.api_key)?;
+        Ok(client
+            .list(request)
+            .await
+            .context("Range/List RPC failed")?
+            .into_inner()
+            .ranges)
+    }
+
     pub async fn machines_on(&self, worker: &str) -> Result<Vec<String>> {
         let mut client = machine_client_on_port(self.tunnel.local_port()).await?;
         let request = authorized_request(

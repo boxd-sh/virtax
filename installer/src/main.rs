@@ -31,6 +31,9 @@ mod firewall_tests;
 mod follows_tests;
 #[cfg(all(test, unix))]
 mod forward_tests;
+mod holders;
+#[cfg(test)]
+mod holders_tests;
 #[cfg(test)]
 mod ingress_answers_tests;
 mod issuer;
@@ -194,6 +197,10 @@ enum Command {
         /// License to install in the cluster, as the text boxd sent (virtax-lic1_...)
         #[arg(long)]
         license: Option<String>,
+        /// A node the run names as holding addresses and being no member, whose addresses are to be held by none
+        /// from rules 14, which the release raises the cluster to; give it once for each such node
+        #[arg(long = holders::LET_GO, value_name = "NODE")]
+        let_go: Vec<String>,
     },
     /// The test cluster's tool alone (installer/try/endpoint): bring one worker's host to its endpoint in an EVPN fabric,
     /// or take it back, with none of the rest of an install. Not in a release's virtax-install
@@ -357,6 +364,7 @@ async fn main() -> ExitCode {
             dry_run,
             drain_timeout,
             license,
+            let_go,
         } => {
             up::run(
                 &cluster,
@@ -364,6 +372,7 @@ async fn main() -> ExitCode {
                 dry_run,
                 std::time::Duration::from_secs(drain_timeout),
                 license.as_deref(),
+                &let_go,
             )
             .await
         }
