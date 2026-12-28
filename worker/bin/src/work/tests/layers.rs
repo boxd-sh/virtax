@@ -697,3 +697,68 @@ async fn a_merged_layer_s_save_the_pool_refuses_is_not_ordered_again_at_every_pa
     );
     bench.end().await;
 }
+
+/// A machine whose memory was merged once holds the layer that merge made as
+/// the lowest of its own: the next merge leaves it as it is while it holds
+/// more than the layers above it together, and merges only those, so that a
+/// merge costs what was written since the last one.
+#[tokio::test]
+async fn a_merge_leaves_the_lowest_layer_as_it_is_while_it_holds_more_than_the_others() {
+    let bench = Bench::new().await;
+    let name = "m-merged-base";
+    bench.create(name, "10.64.0.3").await;
+    want(&bench.local, phase_of(name, Phase::Running)).await;
+    let first = made_short(&bench, name).await;
+    let base = first[0].clone();
+    bench
+        .memory
+        .0
+        .lock()
+        .unwrap()
+        .held_bytes
+        .insert(base.clone(), 512 * MIB);
+    let merged_before = bench.memory.0.lock().unwrap().merged;
+    let id = MachineId::from(name);
+    let depth = |bench: &Bench| {
+        bench.local.state().machines[&id]
+            .regions
+            .first()
+            .map_or(0, |region| region.layers.len())
+    };
+    for _ in 0..super::super::LONGEST {
+        want(
+            &bench.local,
+            Want::Want {
+                machine: name.into(),
+                phase: Phase::Hibernated,
+            },
+        )
+        .await;
+        want(&bench.local, phase_of(name, Phase::Hibernated)).await;
+        want(
+            &bench.local,
+            Want::Want {
+                machine: name.into(),
+                phase: Phase::Running,
+            },
+        )
+        .await;
+        want(&bench.local, phase_of(name, Phase::Running)).await;
+    }
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while bench.memory.0.lock().unwrap().merged == merged_before
+            || depth(&bench) > super::super::LONGEST
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("its memory is merged again");
+    let layers = bench.local.state().machines[&id].regions[0].layers.clone();
+    assert_eq!(
+        layers.first(),
+        Some(&base),
+        "the lowest layer, holding more than the others, is left as it is: {layers:?}"
+    );
+    bench.end().await;
+}

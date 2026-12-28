@@ -560,6 +560,8 @@ struct Module {
     /// Layers `held` fails for, as an ask that fails does, whether or not the
     /// module has them.
     held_fails: BTreeSet<MemoryLayerName>,
+    /// What a layer holds, in bytes, as `held` answers it, where a test says.
+    held_bytes: BTreeMap<MemoryLayerName, u64>,
     /// What the module was asked and what was read, in order.
     seen: Vec<Seen>,
     /// The ask for what was written, counted from 0, that fails as one whose
@@ -967,6 +969,8 @@ impl Memory for FakeMemory {
                 && !module.regions.values().any(|(_, own)| own == layer)
             {
                 Err(anyhow!("no such layer of memory {layer}"))
+            } else if let Some(bytes) = module.held_bytes.get(layer) {
+                Ok(*bytes)
             } else {
                 Ok(match module.written.is_empty() {
                     true => 0,

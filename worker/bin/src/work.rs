@@ -10106,6 +10106,40 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         }
     }
 
+    /// `run`, bottom first, without its lowest layer while that one holds
+    /// more pages than the others together: a merge then costs what was
+    /// written since the last one, not all the machine holds. It is taken in
+    /// again once the others hold as much, and kept where leaving it would
+    /// leave a single layer to merge. What the module cannot say of a layer
+    /// leaves the run whole.
+    async fn without_its_base(&self, run: Vec<MemoryLayerName>) -> Vec<MemoryLayerName> {
+        if run.len() < 3 {
+            return run;
+        }
+        let asked = run.clone();
+        let held = self
+            .with_memory(move |memory| {
+                asked
+                    .iter()
+                    .map(|layer| memory.held(layer))
+                    .collect::<anyhow::Result<Vec<u64>>>()
+            })
+            .await;
+        match held {
+            Ok(held) if held[0] > held[1..].iter().sum::<u64>() => {
+                tracing::info!(base = %run[0], base_bytes = held[0], others_bytes = held[1..].iter().sum::<u64>(), "the lowest layer of the run holds more than the others together: it is left as it is, and only those above it are merged");
+                run[1..].to_vec()
+            }
+            Ok(_) => run,
+            Err(error) => {
+                tracing::warn!(
+                    "what the layers to merge hold is not known; they are merged whole: {error:#}"
+                );
+                run
+            }
+        }
+    }
+
     async fn merge_one(&mut self, state: &State, id: &MachineId) -> anyhow::Result<()> {
         let Some(held) = lock(&self.held).0.get(id).cloned() else {
             return Ok(());
@@ -10119,6 +10153,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         else {
             return Ok(());
         };
+        let run = self.without_its_base(run).await;
         let merged = MemoryLayerName::from(fresh(&id.0));
         let made = {
             let (name, run, merged) = (region.name.clone(), run.clone(), merged.clone());
