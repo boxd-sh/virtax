@@ -369,6 +369,72 @@ fn at_the_fourteenth_no_worker_leaves_a_disk_nobody_s() {
     );
 }
 
+/// At the fourteenth the end of one certificate's proving over DNS leaves
+/// every value another certificate keeps: over the generator's log at the
+/// fourteenth, after every change each value a certificate keeps of its
+/// proving is in the cluster's TXT record under its name, and a record of
+/// the proofs of two certificates under one name goes with the last.
+#[test]
+fn at_the_fourteenth_the_end_of_one_proving_leaves_the_others_values() {
+    use virtax_cluster::state::{Certificates, Zones};
+    let mut beside = 0;
+    for seed in SEEDS {
+        let mut state = adapter::hold_whole(&generator::start(14, seed));
+        for change in generator::generated(seed, STEPS, 14) {
+            let ending = match &change.change {
+                Some(Change::Proved(proved)) => Some(proved.certificate.clone()),
+                Some(Change::RemoveCertificate(removed)) => Some(removed.certificate.clone()),
+                _ => None,
+            };
+            let others_keep = ending.as_ref().is_some_and(|ending| {
+                state.table::<Certificates>().in_order().any(|kept| {
+                    !kept.proofs.is_empty()
+                        && kept.certificate.as_ref().is_some_and(|it| &it.id != ending)
+                })
+            });
+            adapter::apply(&mut state, change);
+            if others_keep {
+                beside += 1;
+            }
+            let records: Vec<(String, String)> = state
+                .table::<Zones>()
+                .in_order()
+                .flat_map(|zone| zone.records.iter())
+                .filter(|record| record.kind() == proto::RecordKind::Txt)
+                .flat_map(|record| {
+                    record
+                        .values
+                        .iter()
+                        .map(|value| (record.name.clone(), value.clone()))
+                })
+                .collect();
+            for kept in state.table::<Certificates>().in_order() {
+                for proof in &kept.proofs {
+                    assert!(
+                        records.contains(&(proof.name.clone(), proof.value.clone())),
+                        "seed {seed}: {:?} keeps {proof:?}, which is not in its record",
+                        kept.certificate.as_ref().map(|it| &it.id)
+                    );
+                }
+            }
+        }
+        assert!(
+            state
+                .table::<Zones>()
+                .get(&String::from("zone-proofs"))
+                .is_some_and(|zone| zone
+                    .records
+                    .iter()
+                    .all(|record| record.kind() != proto::RecordKind::Txt)),
+            "seed {seed}: the record goes with the last proving"
+        );
+    }
+    assert!(
+        beside > 0,
+        "the generator ends a proving while another certificate's is in place"
+    );
+}
+
 /// The fourteenth raise's step, on the kept log: it changes the rules, frees
 /// every address held by a node that is neither a member nor a known
 /// control node, takes such a node's DNS listener, and makes the zones, the

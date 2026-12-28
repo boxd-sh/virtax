@@ -224,7 +224,12 @@ pub fn doubt_held_number(rules: u32) -> bool {
 /// nothing else: a worker drained before it stays drained. From them too
 /// an ingress node opens each API connection it copies to a control node
 /// with a header naming its caller, vouched for with the node key, which a
-/// control node of an older build could not read.
+/// control node of an older build could not read. A certificate keeps the
+/// values its proving over DNS put in place, and the end of its proving or
+/// its removal takes from the records only the values no other certificate
+/// keeps: two certificates proven at once under one name (a name and the
+/// wildcard under it) each leave the other's, and the record goes with the
+/// last value.
 pub const FOURTEENTH: u32 = 14;
 
 /// Whether `state` applies changes by the fourteenth rules or newer.

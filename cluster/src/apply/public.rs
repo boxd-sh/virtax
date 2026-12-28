@@ -1969,6 +1969,9 @@ mod alias_alone_tests;
 #[cfg(test)]
 mod judged_tests;
 
+#[cfg(test)]
+mod shared_proof_tests;
+
 pub(super) fn host_resolved(state: &mut State, change: proto::HostResolved) -> Applied {
     host_at(state, &change.host)?;
     change_host(state, &change.host, |host| host.resolves = change.resolves);
@@ -2391,7 +2394,7 @@ pub(super) fn remove_certificate(state: &mut State, change: proto::RemoveCertifi
     }
     let hostnames = hostnames_of(state, &change.certificate);
     state.delete::<Certificates>(&change.certificate);
-    unprove(state, &change.certificate, &hostnames);
+    unprove_with(state, &change.certificate, &hostnames);
     Ok(removed(change.certificate))
 }
 
@@ -2421,11 +2424,26 @@ pub fn proving_left(state: &State, certificate: &str) -> bool {
         .iter()
         .map(|name| proof_name(name))
         .collect();
+    let fourteenth = crate::rules::fourteenth(state);
+    if fourteenth && !own_proofs(state, certificate).is_empty() {
+        return true;
+    }
+    // From the fourteenth rules a value another certificate keeps is that
+    // one's proving, not this one's.
+    let others = match fourteenth {
+        true => others_proofs(state, certificate),
+        false => Vec::new(),
+    };
     state.table::<Zones>().in_order().any(|zone| {
         zone.records.iter().any(|record| {
             names.contains(&record.name)
                 && record.kind() == proto::RecordKind::Txt
                 && record.by() == By::Cluster
+                && record.values.iter().any(|value| {
+                    !others
+                        .iter()
+                        .any(|other| other.name == record.name && &other.value == value)
+                })
         })
     })
 }
@@ -2467,6 +2485,22 @@ pub(super) fn prove(state: &mut State, prove: proto::Prove) -> Applied {
             return Err(malformed("an HTTP challenge's token and answer"));
         }
     }
+    if crate::rules::fourteenth(state) {
+        let proofs: Vec<proto::DnsProof> = records
+            .iter()
+            .map(|(_, name, value)| proto::DnsProof {
+                name: name.clone(),
+                value: value.clone(),
+            })
+            .collect();
+        change_certificate(state, &prove.certificate, |kept| {
+            for proof in proofs {
+                if !kept.proofs.contains(&proof) {
+                    kept.proofs.push(proof);
+                }
+            }
+        });
+    }
     for (zone, name, value) in records {
         change_zone(state, &zone, |zone| {
             match zone.records.iter_mut().find(|record| {
@@ -2504,6 +2538,43 @@ pub(super) fn proved(state: &mut State, certificate: &str) -> Applied {
 }
 
 fn unprove(state: &mut State, certificate: &str, hostnames: &[String]) {
+    if crate::rules::fourteenth(state) && !own_proofs(state, certificate).is_empty() {
+        change_certificate(state, certificate, |kept| kept.proofs.clear());
+    }
+    unprove_with(state, certificate, hostnames);
+}
+
+/// The values `certificate`'s proving over DNS put in place, as it keeps
+/// them.
+fn own_proofs(state: &State, certificate: &str) -> Vec<proto::DnsProof> {
+    state
+        .table::<Certificates>()
+        .get(&certificate.to_owned())
+        .map(|kept| kept.proofs.clone())
+        .unwrap_or_default()
+}
+
+/// The values every certificate but `certificate` keeps of its proving.
+fn others_proofs(state: &State, certificate: &str) -> Vec<proto::DnsProof> {
+    state
+        .table::<Certificates>()
+        .in_order()
+        .filter(|kept| {
+            kept.certificate
+                .as_ref()
+                .is_none_or(|other| other.id != certificate)
+        })
+        .flat_map(|kept| kept.proofs.iter().cloned())
+        .collect()
+}
+
+/// Takes away what of `certificate`'s proving is in place: its HTTP
+/// challenges, and the TXT records under the proof names of `hostnames`.
+/// From the fourteenth rules a record keeps only the values another
+/// certificate keeps, and goes once none is left: the certificate's own are
+/// taken out, and so is a value no certificate keeps (one put before those
+/// rules), so that nothing is left behind once the last proving ends.
+fn unprove_with(state: &mut State, certificate: &str, hostnames: &[String]) {
     let proving: Vec<String> = state
         .table::<crate::state::Challenges>()
         .on::<crate::state::ChallengeByCertificate>(&certificate.to_owned())
@@ -2513,11 +2584,42 @@ fn unprove(state: &mut State, certificate: &str, hostnames: &[String]) {
         state.delete::<crate::state::Challenges>(token);
     }
     let names: Vec<String> = hostnames.iter().map(|name| proof_name(name)).collect();
-    take_records(state, |record| {
+    if !crate::rules::fourteenth(state) {
+        take_records(state, |record| {
+            names.contains(&record.name)
+                && record.kind() == proto::RecordKind::Txt
+                && record.by() == By::Cluster
+        });
+        return;
+    }
+    let others = others_proofs(state, certificate);
+    let ours = |record: &proto::DnsRecord| {
         names.contains(&record.name)
             && record.kind() == proto::RecordKind::Txt
             && record.by() == By::Cluster
-    });
+    };
+    let zones: Vec<String> = state
+        .table::<Zones>()
+        .in_order()
+        .filter(|zone| zone.records.iter().any(ours))
+        .map(|zone| zone.id.clone())
+        .collect();
+    for id in zones {
+        change_zone(state, &id, |zone| {
+            zone.records.retain_mut(|record| {
+                if !ours(record) {
+                    return true;
+                }
+                let name = record.name.clone();
+                record.values.retain(|value| {
+                    others
+                        .iter()
+                        .any(|other| other.name == name && &other.value == value)
+                });
+                !record.values.is_empty()
+            })
+        });
+    }
 }
 
 pub(super) fn forget_machine(state: &mut State, machine: &str) {

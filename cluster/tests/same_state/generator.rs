@@ -996,6 +996,7 @@ fn logged(
     log.leaving_with_places();
     if log.rules >= 14 {
         log.dead_leaving_holding_a_disk();
+        log.proven_under_one_name();
     }
     log.room_over_free_places();
     log.gateway_on_held_addresses();
@@ -2365,6 +2366,57 @@ impl Log {
         self.push(C::Leave(proto::LeaveNode {
             node: String::from(node),
         }));
+    }
+
+    /// From the fourteenth rules: two certificates proven over DNS at once
+    /// under one name, a name and the wildcard under it, whose provings end
+    /// one after the other, the first tried again before the second is
+    /// removed. It rolls no dice, so that the rest of the log is as it was.
+    fn proven_under_one_name(&mut self) {
+        let made = self.time();
+        self.push(C::CreateZone(proto::CreateZone {
+            id: String::from("zone-proofs"),
+            made,
+            domain: String::from("proofs.example"),
+            name_servers: Vec::new(),
+            described: None,
+        }));
+        for (id, hostname) in [
+            ("apex-cert", "proofs.example"),
+            ("wild-cert", "*.proofs.example"),
+        ] {
+            let made = self.time();
+            self.push(C::IssueCertificate(proto::IssueCertificate {
+                id: String::from(id),
+                made,
+                hostnames: vec![String::from(hostname)],
+                issuer: Some(self.issuer()),
+                described: None,
+            }));
+        }
+        let prove = |certificate: &str, value: &str| {
+            C::Prove(proto::Prove {
+                certificate: String::from(certificate),
+                dns: vec![proto::DnsProof {
+                    name: String::from("_acme-challenge.proofs.example"),
+                    value: String::from(value),
+                }],
+                http: Vec::new(),
+            })
+        };
+        let proved = |certificate: &str| {
+            C::Proved(proto::Proved {
+                certificate: String::from(certificate),
+            })
+        };
+        self.push(prove("apex-cert", "apex-1"));
+        self.push(prove("wild-cert", "wild-1"));
+        self.push(proved("apex-cert"));
+        self.push(prove("apex-cert", "apex-2"));
+        self.push(C::RemoveCertificate(proto::RemoveCertificate {
+            certificate: String::from("wild-cert"),
+        }));
+        self.push(proved("apex-cert"));
     }
 
     /// Machines asked for without a worker, several at once and large, so
