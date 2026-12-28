@@ -123,6 +123,9 @@ struct State {
     /// HEADs, then appends, to answer 503 SlowDown before anything is done.
     slow_heads: AtomicU64,
     slow_appends: AtomicU64,
+    /// How many puts (or appends) to come are taken and then answered 408,
+    /// as a store that timed out the request after taking it.
+    taken_timed_out: AtomicU64,
     /// A key written again whole, with the same bytes as a new writing,
     /// once its next HEAD is answered.
     rewritten_after_head: Mutex<Option<String>>,
@@ -320,6 +323,13 @@ impl Store {
     /// Answers the next `count` appends 503 SlowDown, taking none of them.
     pub fn slow_next_appends(&self, count: u64) {
         self.state.slow_appends.store(count, Ordering::SeqCst);
+    }
+
+    /// Takes the next `count` puts and appends and answers each 408 Request
+    /// Timeout, as when the answer of a write the store took is lost to a
+    /// timeout.
+    pub fn take_then_time_out_next(&self, count: u64) {
+        self.state.taken_timed_out.store(count, Ordering::SeqCst);
     }
 
     /// Writes `key` again, with the same bytes, as a new writing (a new tag)
@@ -716,6 +726,12 @@ impl S3 for Store {
             },
         );
         drop(objects);
+        if Self::one_of(&self.state.taken_timed_out) {
+            let mut timed_out =
+                S3Error::with_message(S3ErrorCode::RequestTimeout, "timed out on purpose");
+            timed_out.set_status_code(tonic::codegen::http::StatusCode::REQUEST_TIMEOUT);
+            return Err(timed_out);
+        }
         Ok(S3Response::new(PutObjectOutput {
             e_tag: Some(ETag::Strong(tag.trim_matches('"').to_owned())),
             ..Default::default()

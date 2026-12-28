@@ -475,3 +475,56 @@ async fn a_head_refused_once_the_host_key_ended_wakes_its_renewal() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }
+
+/// A conditional put the store took but answered 408 is asked again, and the
+/// 412 that follows is no refusal: the try may have landed, so it is Unsure,
+/// settled by what is there.
+#[tokio::test]
+async fn a_put_answered_408_then_412_is_unsure_not_refused() {
+    let (store, fetcher) = directory_fetcher().await;
+    store.take_then_time_out_next(1);
+    let by = Instant::now() + Duration::from_secs(10);
+    let stored = fetcher
+        .store(
+            &key("whole"),
+            Bytes::from_static(b"abc"),
+            &Condition::IfAbsent,
+            virtax_bucket::Tried::First,
+            by,
+        )
+        .await;
+    assert!(
+        matches!(stored, Err(virtax_bucket::Failed::Unsure)),
+        "{stored:?}"
+    );
+    assert_eq!(store.object("whole").as_deref(), Some(&b"abc"[..]));
+}
+
+/// An append the store took but answered 408 is asked again, and the
+/// WrongOffset that follows is settled by reading back: the bytes there are
+/// ours, so the append is taken, on the writing there.
+#[tokio::test]
+async fn an_append_answered_408_then_a_wrong_offset_is_settled_by_its_read_back() {
+    let (store, fetcher) = directory_fetcher().await;
+    store.insert("tail", Bytes::from_static(b"abc"));
+    store.take_then_time_out_next(1);
+    let by = Instant::now() + Duration::from_secs(10);
+    let appended = fetcher
+        .append(
+            &key("tail"),
+            3,
+            Bytes::from_static(b"def"),
+            None,
+            virtax_bucket::Tried::First,
+            by,
+        )
+        .await;
+    let there = fetcher
+        .client()
+        .head(&key("tail"))
+        .await
+        .expect("a head")
+        .expect("there");
+    assert_eq!(appended.ok(), there.etag, "ours, on the writing there");
+    assert_eq!(store.object("tail").as_deref(), Some(&b"abcdef"[..]));
+}
