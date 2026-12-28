@@ -5049,7 +5049,7 @@ fn checkpoint_segment(
 /// slot holds none (`checkpoint_room_lacking`): lent it, the checkpoint can be
 /// written, and the rest comes back.
 fn borrow(shared: &Shared, layer: &Layer, ordinal: u32) -> Result<Option<PoolPlace>, EngineError> {
-    let (wanted, returns) = {
+    let (wanted, returns, parts) = {
         let log = layer.log();
         let last = layer
             .store
@@ -5080,7 +5080,10 @@ fn borrow(shared: &Shared, layer: &Layer, ordinal: u32) -> Result<Option<PoolPla
             .iter()
             .filter(|ordinal| **ordinal != ends_in && !live.contains_key(ordinal))
             .count();
-        (wanted, returns + unreached)
+        let parts = format!(
+            "{returns} held below the push + {unreached} of the tail; the log ends in {ends_in}"
+        );
+        (wanted, returns + unreached, parts)
     };
     let (Ok(count), Ok(returns)) = (u32::try_from(wanted.len()), u32::try_from(returns)) else {
         return Ok(None);
@@ -5094,7 +5097,7 @@ fn borrow(shared: &Shared, layer: &Layer, ordinal: u32) -> Result<Option<PoolPla
         .saturating_sub(layer.checkpoint_room_lacking());
     if count == 0 || count > returns {
         if layer.unlent_now() != Some((count, returns)) {
-            layer.trace(|| format!("unlent: wanted {wanted:?}, returns {returns}, owed {owed}, checkpoint lacking {}", layer.checkpoint_room_lacking()));
+            layer.trace(|| format!("unlent: wanted {wanted:?}, returns {returns} ({parts}), owed {owed}, checkpoint lacking {}", layer.checkpoint_room_lacking()));
         }
         // A tail longer than what the layer gives back is a layer that
         // grows: lent nothing, it waits for room, and says by how much.
@@ -5106,7 +5109,12 @@ fn borrow(shared: &Shared, layer: &Layer, ordinal: u32) -> Result<Option<PoolPla
     }
     let any = AnyLayer::Disk(layer.name.clone());
     let lent = shared.lend(any.clone(), count, returns);
-    layer.trace(|| format!("lend {wanted:?} on {returns} returns: lent {}", lent.len()));
+    layer.trace(|| {
+        format!(
+            "lend {wanted:?} on {returns} returns ({parts}): lent {}",
+            lent.len()
+        )
+    });
     if lent.len() != wanted.len() {
         // Lent nothing though the layer gives back enough: the pool had too
         // few places. Said as it is now, not as an earlier refusal had it.

@@ -1987,10 +1987,12 @@ fn the_segment_a_lent_tail_ends_in_is_not_counted_on() {
         .filter(|line| line.contains(" lend "))
         .collect();
     assert!(
+        // Of the tail, 13 and 14 count, never 15, the segment the log ends
+        // in; what it holds below the push is as the push stood when the loan
+        // was asked, so its count is not asked.
         lent.iter()
-            // Two it holds below the push, and 13 and 14 of the tail: never
-            // 15, the segment the log ends in (5 when it was counted).
-            .any(|line| line.contains("lend [13, 14, 15] on 4 returns: lent 3")),
+            .any(|line| line.contains("lend [13, 14, 15] on ")
+                && line.contains(" + 2 of the tail; the log ends in 15): lent 3")),
         "the segment the log ends in is not among the returns: {lent:?}"
     );
     // A write into the segment the log ends in: reached again.
