@@ -11,6 +11,36 @@ use crate::names::*;
 use crate::state::{Change, Doing, Machine};
 
 impl<C: Cluster, P: Processes> Hand<C, P> {
+    /// Ends the vmm that holds `id` paused while the cluster has it stopped
+    /// or hibernated: it is no run of the machine any more (as one a switch
+    /// left, run elsewhere since), so it is ended with what was set up for
+    /// it and never let run, and nothing of its disks is taken back from it.
+    /// A disk the storage server here still holds let go is given up, so
+    /// that the machine's next start or wake opens what the cluster has of
+    /// it rather than what was let go here.
+    pub(super) async fn end_outlived(
+        &mut self,
+        id: &MachineId,
+        wanted: &Machine,
+    ) -> anyhow::Result<()> {
+        tracing::warn!(%id, phase = %wanted.phase, "a vmm holds the machine paused while the cluster has it {}: it is no run of the machine any more, and is ended, never let run; nothing of its disks is taken back from it", wanted.phase);
+        self.give_up_machine(id, super::Leaving::Stays, super::VmmLog::Goes)
+            .await?;
+        let released: Vec<VolumeName> = self.parts.link.heard.read(|heard| {
+            wanted
+                .disks
+                .iter()
+                .filter(|disk| heard.released.contains_key(&disk.volume))
+                .map(|disk| disk.volume.clone())
+                .collect()
+        });
+        if !released.is_empty() {
+            self.give_up_disks(&released).await?;
+            tracing::info!(%id, disks = released.len(), "the disks let go here of a vmm that was no run of its machine are given up: its next start opens what the cluster has of them");
+        }
+        Ok(())
+    }
+
     /// Whether `id`, paused here, is the machine of a switch cut short: the
     /// storage server says one of its disks is let go as it is, or it is
     /// wanted running and the cluster has it moving elsewhere. A machine

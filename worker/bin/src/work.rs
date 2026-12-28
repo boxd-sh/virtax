@@ -739,6 +739,11 @@ struct Running {
     /// How many times the machine's init library was replaced: an init that
     /// did not know how the command ended is asked again once it is.
     replaced: Arc<std::sync::atomic::AtomicU64>,
+    /// Whether the vmm may hold a run of the machine that the cluster no
+    /// longer has: found at this worker's start, or resumed here since it
+    /// was made. A start or a wake whose resume has not gone through holds
+    /// nothing of a run.
+    outlived: bool,
 }
 
 /// The asks of how an oci machine's command ended, made of its init while
@@ -2556,6 +2561,7 @@ fn found_running(
         given: Given::default(),
         after: After::default(),
         library_checked: Arc::default(),
+        outlived: true,
         ends: None,
         told_begin: Arc::default(),
         replaced: Arc::default(),
@@ -9679,6 +9685,15 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             self.resume_held(id).await;
         }
         if local == Some(Phase::Paused)
+            && matches!(wanted.phase, Phase::Stopped | Phase::Hibernated)
+            && self
+                .running
+                .as_ref()
+                .is_some_and(|running| running.outlived)
+        {
+            return self.end_outlived(id, wanted).await;
+        }
+        if local == Some(Phase::Paused)
             && matches!(
                 wanted.wanted,
                 Phase::Running | Phase::Paused | Phase::Hibernated
@@ -10487,6 +10502,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             runs::paused_said(&self.shared.runs, id);
         }
         if resuming {
+            if let Some(running) = self.running.as_mut() {
+                running.outlived = true;
+            }
             match &ordered {
                 Ok(()) => {
                     let ran = self
@@ -11605,6 +11623,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             )),
             after: After::default(),
             library_checked: Arc::default(),
+            outlived: false,
             ends: None,
             told_begin: Arc::default(),
             replaced: Arc::default(),
@@ -11740,6 +11759,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 )),
                 after: After::default(),
                 library_checked: Arc::default(),
+                outlived: false,
                 ends: None,
                 told_begin: Arc::default(),
                 replaced: Arc::default(),
