@@ -10149,6 +10149,10 @@ fn a_place_kept_for_a_put_and_granted_again_here_keeps_what_its_new_holder_wrote
     let disk = engine.warm(&VolumeName::from("v")).expect("warm");
     let mut model = Model::new(64 * MIB);
     let s = a_give_back_kept_of(&engine, &gated, &disk, &mut model);
+    // v-0 pushes all it has first: a push still on its way when S is freed
+    // could ask for its next segment and be granted S, as is its right, and
+    // B would never be.
+    settle(&engine);
     // The record frees S, held here for v-0 and kept by the engine; what is
     // free below S is taken, so that the next grant is S.
     {
@@ -10188,7 +10192,21 @@ fn a_place_kept_for_a_put_and_granted_again_here_keeps_what_its_new_holder_wrote
     };
     let until = Instant::now() + Duration::from_secs(30);
     while !pushed_into_s(&place) {
-        assert!(Instant::now() < until, "S granted to B, its write pushed");
+        if Instant::now() >= until {
+            let state = place.record.state.lock().expect("record");
+            let held = state
+                .segments
+                .iter()
+                .find(|segment| segment.at == s)
+                .map(|segment| format!("{:?}", segment.usage));
+            let of_b: Vec<u64> = state
+                .segments
+                .iter()
+                .filter(|segment| segment.layer() == Some(&b))
+                .map(|segment| segment.at)
+                .collect();
+            panic!("S granted to B, its write pushed: S at {s} is {held:?}, B holds {of_b:?}");
+        }
         thread::sleep(Duration::from_millis(5));
     }
     // B writes again into S's first piece, not yet full; its flush is held,
