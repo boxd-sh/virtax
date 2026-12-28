@@ -854,7 +854,15 @@ async fn preflight(
                 _ => None,
             })
             .collect();
-        check.push_str(&crate::disk::disk_check(&node.storage.local, &file_pools));
+        let away = node
+            .put_away
+            .as_ref()
+            .and_then(|put_away| Some((put_away.file.to_str()?, put_away.size.0)));
+        check.push_str(&crate::disk::disk_check(
+            &node.storage.local,
+            &file_pools,
+            away,
+        ));
         if let Some(put_away) = &node.put_away {
             let file = put_away
                 .file
