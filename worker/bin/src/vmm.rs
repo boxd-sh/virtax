@@ -449,7 +449,20 @@ async fn ended_by_its_pid_within(
     gone_within: Duration,
 ) -> anyhow::Result<()> {
     held(&ENDED_HERE).insert(socket.to_owned());
-    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM)?;
+    match nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM) {
+        Ok(()) => {}
+        // Gone before it was asked: it ended of itself, nothing was sent, and
+        // it is ended as one gone is.
+        Err(nix::errno::Errno::ESRCH) => {
+            held(&ENDED_HERE).remove(socket);
+            let _ = std::fs::remove_file(socket);
+            return Ok(());
+        }
+        Err(error) => {
+            held(&ENDED_HERE).remove(socket);
+            return Err(error.into());
+        }
+    }
     let started = Instant::now();
     while !gone(pid) && started.elapsed() < within {
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -853,6 +866,35 @@ mod tests {
         assert!(format!("{error:#}").contains("still there"), "{error:#}");
         assert!(socket.exists(), "its socket stays while it may still write");
         waiter.join().expect("waited for");
+    }
+
+    /// A vmm gone before its end is asked, between the look that found it
+    /// and the signal, is ended as one gone is: its socket goes, and nothing
+    /// is kept of an end this worker never sent.
+    #[tokio::test]
+    async fn a_vmm_gone_before_its_end_is_asked_is_ended() {
+        let vmms = tempfile::tempdir().expect("a directory");
+        let socket = vmms.path().join("vmm.gone.sock");
+        std::fs::write(&socket, b"").expect("its socket");
+        let mut child = std::process::Command::new("true")
+            .spawn()
+            .expect("a process");
+        let pid = nix::unistd::Pid::from_raw(i32::try_from(child.id()).expect("a pid"));
+        child.wait().expect("waited for");
+        assert!(gone(pid), "the process is gone");
+        ended_by_its_pid_within(
+            &socket,
+            pid,
+            Duration::from_millis(200),
+            Duration::from_secs(1),
+        )
+        .await
+        .expect("ended: it is gone");
+        assert!(!socket.exists(), "its socket goes");
+        assert!(
+            !held(&ENDED_HERE).contains(&socket),
+            "no end is kept as sent"
+        );
     }
 
     #[tokio::test]
