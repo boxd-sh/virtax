@@ -659,17 +659,18 @@ impl<T: Table, L: Learned, F: FarEndpoints> Core<T, L, F> {
                 held: self.up_since.get(link).map(Instant::elapsed),
             })
             .collect();
+        // Counted as the learned map is given it, over every network at once.
+        let wanted = self.rib.wanted(&self.record.networks());
         let connected = self
             .record
             .networks
             .values()
             .map(|(_, connected)| {
-                let network = Network {
-                    vni: connected.vni,
-                    import: connected.import.clone(),
-                    range: connected.range,
-                };
-                let learned = self.rib.wanted(&[network]).learned.len();
+                let learned = wanted
+                    .learned
+                    .keys()
+                    .filter(|(vni, _)| *vni == connected.vni)
+                    .count();
                 let announced = if connected.nets.is_empty() {
                     0
                 } else {

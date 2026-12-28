@@ -524,3 +524,39 @@ fn the_clusters_own_networks_on_two_routed_networks_never_reach_each_other_throu
         ])
     );
 }
+
+/// A route a network takes in by its target, of a block that lies in the
+/// range of another of the cluster's networks on a routed network not
+/// joined to it (it came under this one's own number, not the other's), is
+/// learned: only a route of a joined network's own is passed over.
+#[test]
+fn a_route_in_an_unjoined_networks_range_is_learned() {
+    let a = network();
+    let b = Network {
+        vni: Vni::new(2002).expect("a VNI"),
+        import: BTreeSet::from(["65100:2002".parse().expect("a target")]),
+        range: "10.60.0.0/24".parse().expect("a block"),
+    };
+    let mut rib = two_links();
+    rib.heard(
+        &link("up1"),
+        4,
+        Heard::Changes(vec![prefix(
+            "10.60.0.10/32",
+            [10, 255, 0, 3],
+            &["65100:1001"],
+        )]),
+    );
+    let networks = [a, b];
+    let block: Ipv4Net = "10.60.0.10/32".parse().expect("a block");
+    assert!(
+        rib.wanted(&networks)
+            .learned
+            .contains_key(&(Vni::new(1001).expect("a VNI"), block)),
+        "learned under its own network's number"
+    );
+    assert!(
+        rib.joined_own(&networks).is_empty(),
+        "no joined pair is said"
+    );
+}
