@@ -184,8 +184,11 @@ pub struct Engine {
     /// the worker for its volume before it took the lock for reading asks
     /// again when this moved meanwhile.
     forgot: std::sync::atomic::AtomicU64,
-    pub(super) memory_work: Mutex<HashMap<MemoryLayerName, InUse>>,
-    pub(super) keeping: Mutex<BTreeSet<PointId>>,
+    /// Every work under way on each memory layer here, oldest first: a
+    /// layer is worked on until the last of them ends.
+    pub(super) memory_work: Mutex<HashMap<MemoryLayerName, Vec<InUse>>>,
+    /// How many keeps of each point's state are under way here.
+    pub(super) keeping: Mutex<BTreeMap<PointId, usize>>,
     /// What the seen files were packed as lately, for the next keep on them.
     pub(super) seen_packed: super::state::SeenPacked,
     /// The assets seen here, by name, found to hold what their names say
@@ -283,7 +286,7 @@ impl Engine {
             forgetting: RwLock::new(()),
             forgot: std::sync::atomic::AtomicU64::new(0),
             memory_work: Mutex::new(HashMap::new()),
-            keeping: Mutex::new(BTreeSet::new()),
+            keeping: Mutex::new(BTreeMap::new()),
             seen_packed: super::state::SeenPacked::default(),
             seen_here: super::state::SeenHere::default(),
             keeps_ordered: Mutex::default(),
@@ -837,7 +840,7 @@ impl Engine {
             AnyLayer::State(point) => self
                 .keeping
                 .lock()
-                .is_ok_and(|keeping| keeping.contains(point)),
+                .is_ok_and(|keeping| keeping.contains_key(point)),
         }
     }
 
@@ -3919,7 +3922,7 @@ impl Engine {
         let work = self.memory_work.lock().map_err(|_| EngineError::Stopped)?;
         let keeping = self.keeping.lock().map_err(|_| EngineError::Stopped)?;
         let mut layers: Vec<AnyLayer> = work.keys().cloned().map(AnyLayer::Memory).collect();
-        layers.extend(keeping.iter().cloned().map(AnyLayer::State));
+        layers.extend(keeping.keys().cloned().map(AnyLayer::State));
         layers.extend(
             self.keeps_ordered
                 .lock()

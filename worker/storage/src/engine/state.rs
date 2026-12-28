@@ -20,6 +20,29 @@ impl Engine {
         self.keep_state_seeing(point, state, None)
     }
 
+    /// Counts a keep of `point` under way until the guard it answers is
+    /// dropped.
+    pub(super) fn keeping_on<'a>(
+        &'a self,
+        point: &'a PointId,
+    ) -> Result<DropGuard<&'a PointId, impl FnOnce(&'a PointId) + 'a>, EngineError> {
+        *self
+            .keeping
+            .lock()
+            .map_err(|_| EngineError::Stopped)?
+            .entry(point.clone())
+            .or_default() += 1;
+        Ok(DropGuard::new(point, |point| {
+            let mut keeping = self.keeping.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(count) = keeping.get_mut(point) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    keeping.remove(point);
+                }
+            }
+        }))
+    }
+
     /// Keeps `point`'s state in the pool and, beside it, the assets the
     /// state was taken on, with the blocks of zeros they hold left out.
     pub fn keep_state_seeing(
@@ -30,16 +53,7 @@ impl Engine {
     ) -> Result<(), EngineError> {
         let started = std::time::Instant::now();
         let any = AnyLayer::State(point.clone());
-        self.keeping
-            .lock()
-            .map_err(|_| EngineError::Stopped)?
-            .insert(point.clone());
-        let _keeping = DropGuard::new(point, |point| {
-            self.keeping
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(point);
-        });
+        let _keeping = self.keeping_on(point)?;
         let len = state.len() as u64;
         if len > MAX_STATE {
             return Err(EngineError::Invalid(format!(

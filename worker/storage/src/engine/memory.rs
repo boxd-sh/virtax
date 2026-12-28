@@ -185,12 +185,22 @@ impl Engine {
         self.memory_work
             .lock()
             .map_err(|_| EngineError::Stopped)?
-            .insert(layer.clone(), work);
-        Ok(DropGuard::new(layer, |layer| {
-            self.memory_work
+            .entry(layer.clone())
+            .or_default()
+            .push(work);
+        Ok(DropGuard::new(layer, move |layer| {
+            let mut works = self
+                .memory_work
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(layer);
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(under_way) = works.get_mut(layer) {
+                if let Some(at) = under_way.iter().position(|one| *one == work) {
+                    under_way.remove(at);
+                }
+                if under_way.is_empty() {
+                    works.remove(layer);
+                }
+            }
         }))
     }
 
@@ -199,7 +209,7 @@ impl Engine {
         layer: &MemoryLayerName,
     ) -> Result<Option<InUse>, EngineError> {
         let work = self.memory_work.lock().map_err(|_| EngineError::Stopped)?;
-        if let Some(by) = work.get(layer) {
+        if let Some(by) = work.get(layer).and_then(|works| works.last()) {
             return Ok(Some(*by));
         }
         let saving = self.saving_path(layer);
@@ -1144,3 +1154,7 @@ fn one_answer(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "memory/work_counted_tests.rs"]
+mod work_counted_tests;
