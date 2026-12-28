@@ -68,7 +68,7 @@ static SCOPES: HashMap<u32, u8> = HashMap::pinned(most::SCOPES, BPF_F_NO_PREALLO
 #[map(name = "VIRTAX_FABRIC")]
 static FABRIC: Array<Fabric> = Array::pinned(1, 0);
 
-#[map(name = "fabric_learned")]
+#[map(name = "fabric_reach")]
 static LEARNED: LpmTrie<Reached, Ways> = LpmTrie::pinned(
     virtax_fabric_maps::LEARNED_SHAPE.entries,
     virtax_fabric_maps::LEARNED_SHAPE.flags,

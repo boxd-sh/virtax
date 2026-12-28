@@ -333,6 +333,7 @@ fn ways_of(reaching: &BTreeSet<Reaching>) -> Ways {
             endpoint: reaching.endpoint.octets(),
             router: reaching.router.octets(),
             _pad: [0; 2],
+            vni: reaching.vni.get(),
         };
     }
     ways.count = u32::try_from(reaching.len().min(MOST_WAYS)).unwrap_or(0);
@@ -360,6 +361,7 @@ impl Learned for LearnedMap {
                 .map(|way| Reaching {
                     endpoint: Ipv4Addr::from(way.endpoint),
                     router: RouterAddress::new(way.router),
+                    vni: Vni::new(way.vni).unwrap_or(vni),
                 })
                 .collect();
             read.insert((vni, block), reaching);

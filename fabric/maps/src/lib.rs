@@ -1,6 +1,10 @@
 #![no_std]
 
-pub const LEARNED: &str = "fabric_learned";
+/// Named anew for the layout where each way carries the number its route
+/// came under: a host's map of the layout before (`fabric_learned`) is left
+/// as it is and used by nothing of this build, so that no build reads
+/// another's layout.
+pub const LEARNED: &str = "fabric_reach";
 // What the map holds at most, and BPF_F_NO_PREALLOC, which an LPM trie requires:
 // the speaker makes the map in this shape when the loader has not.
 const LEARNED_ENTRIES: u32 = 1 << 18;
@@ -12,8 +16,9 @@ pub const MOST_WAYS: usize = 8;
 
 /// The key of the learned map: a routed network's VNI and a block, longest prefix
 /// first. It holds what any of the cluster's networks of that VNI imports, less
-/// each network's own range for that network alone, and only routes the fabric
-/// gave under that same VNI. So it does not keep one network of a VNI from finding
+/// each network's own range for that network alone, under whatever VNI the fabric
+/// gave each route: a way keeps its route's own number, which a packet to it is
+/// wrapped under (a joined routed network keeps its own). So it does not keep one network of a VNI from finding
 /// another's range or machines: a packet program must never look an address of
 /// the net's own range up here, where a miss would drop it.
 ///
@@ -32,6 +37,9 @@ pub struct Way {
     pub endpoint: [u8; 4],
     pub router: [u8; 6],
     pub _pad: [u8; 2],
+    /// The VNI the route came under, which a packet sent this way is wrapped
+    /// under.
+    pub vni: u32,
 }
 
 #[repr(C)]
@@ -42,8 +50,8 @@ pub struct Ways {
 }
 
 const _: () = assert!(core::mem::size_of::<Reached>() == 8);
-const _: () = assert!(core::mem::size_of::<Way>() == 12);
-const _: () = assert!(core::mem::size_of::<Ways>() == 100);
+const _: () = assert!(core::mem::size_of::<Way>() == 16);
+const _: () = assert!(core::mem::size_of::<Ways>() == 132);
 
 /// The shape of a map of the fabric's that the worker's loader and the
 /// speaker both pin: whichever makes it first makes it so, and each takes a

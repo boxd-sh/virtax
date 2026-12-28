@@ -3476,6 +3476,7 @@ fn way(endpoint: Address, router: Hardware) -> virtax_fabric_maps::Way {
         endpoint,
         router,
         _pad: [0; 2],
+        vni: 0,
     }
 }
 
@@ -3572,6 +3573,10 @@ impl Kernel {
 }
 
 fn into_the_fabric(run: &Run, endpoint: Address, router: Hardware) {
+    into_the_fabric_under(run, endpoint, router, VNI);
+}
+
+fn into_the_fabric_under(run: &Run, endpoint: Address, router: Hardware, vni: u32) {
     assert_eq!(run.action, REDIRECTED);
     assert_eq!(
         run.trace,
@@ -3579,7 +3584,7 @@ fn into_the_fabric(run: &Run, endpoint: Address, router: Hardware) {
             action: REDIRECTED as u32,
             ifindex: FABRIC_DEVICE,
             remote: endpoint,
-            wrapped: VNI,
+            wrapped: vni,
             ..Trace::default()
         }
     );
@@ -3605,6 +3610,30 @@ fn what_is_for_no_net_of_its_network_goes_into_the_fabric_by_the_longest_block()
     dropped(
         &kernel.sent_by_the_connected_machine(&tcp_from_sender([172, 17, 0, 1], 443)),
         reason::NOT_REACHED,
+    );
+}
+
+/// A way a route of a joined routed network gave, under that network's own
+/// number, wraps what it carries under that number; one with no number of
+/// its own, under the connected network's.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn what_goes_a_way_into_the_fabric_is_wrapped_under_the_number_its_route_came_under() {
+    let mut kernel = Kernel::endpoint();
+    let mut joined = way(FAR, FAR_ROUTER);
+    joined.vni = 16;
+    kernel.learn(([172, 16, 0, 0], 16), &[joined]);
+    kernel.learn(([172, 17, 0, 0], 16), &[way(NEARER, NEARER_ROUTER)]);
+    into_the_fabric_under(
+        &kernel.sent_by_the_connected_machine(&tcp_from_sender(BEYOND, 443)),
+        FAR,
+        FAR_ROUTER,
+        16,
+    );
+    into_the_fabric(
+        &kernel.sent_by_the_connected_machine(&tcp_from_sender([172, 17, 0, 1], 443)),
+        NEARER,
+        NEARER_ROUTER,
     );
 }
 

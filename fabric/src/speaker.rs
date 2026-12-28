@@ -509,7 +509,18 @@ impl<T: Table, L: Learned, F: FarEndpoints> Core<T, L, F> {
             }
             LinkEvent::Heard(heard) => {
                 if let Some(index) = self.index(link) {
+                    let told = self.rib.evpn_told(link);
                     self.rib.heard(link, index, heard);
+                    // Once a session's switch has told all of EVPN: what of
+                    // it no network takes in, by its commonest targets.
+                    if !told && self.rib.evpn_told(link) {
+                        let (count, commonest) = self.rib.unimported(link, &self.record.networks());
+                        let targets: Vec<String> = commonest
+                            .iter()
+                            .map(|(target, routes)| format!("{target} {routes}"))
+                            .collect();
+                        tracing::info!(%link, unimported = count, ?targets, "the switch has told all of EVPN: routes with a way that no network takes in, by their commonest targets");
+                    }
                 }
             }
             LinkEvent::Down(ended) => {

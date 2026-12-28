@@ -216,8 +216,11 @@ fn only_another_endpoints_own_address_is_a_way_to_an_endpoint() {
     );
 }
 
+/// A route taken in by its target is learned whatever VNI it came under,
+/// as a joined routed network keeps its own: the entry is the network's
+/// (its scope), and its way keeps the route's own number.
 #[test]
-fn a_route_given_under_another_vni_is_not_learned() {
+fn a_route_given_under_another_vni_is_learned_with_its_own_number() {
     let mut rib = two_links();
     let Change::Evpn {
         key,
@@ -235,7 +238,79 @@ fn a_route_given_under_another_vni_is_not_learned() {
             reach: Some(reach),
         }]),
     );
-    assert!(rib.wanted(&[network()]).learned.is_empty());
+    let learned = rib.wanted(&[network()]).learned;
+    let block: Ipv4Net = "10.60.1.0/24".parse().expect("a block");
+    let ways = &learned[&(network().vni, block)];
+    assert_eq!(
+        ways.iter().map(|way| way.vni.get()).collect::<Vec<_>>(),
+        [1003],
+        "under the network's own number, its way the route's"
+    );
+}
+
+/// Two endpoints reaching one block, each under its own number, each keep
+/// theirs.
+#[test]
+fn two_endpoints_of_one_block_each_keep_the_number_their_route_came_under() {
+    let mut rib = two_links();
+    let mut changes = Vec::new();
+    for (endpoint, vni) in [([10, 255, 0, 1], 16), ([10, 255, 0, 2], 17)] {
+        let Change::Evpn {
+            key,
+            reach: Some(mut reach),
+        } = prefix("10.60.2.7/32", endpoint, &["65100:1001"])
+        else {
+            panic!("a prefix route")
+        };
+        reach.vni = Vni::new(vni).expect("a VNI");
+        changes.push(Change::Evpn {
+            key,
+            reach: Some(reach),
+        });
+    }
+    rib.heard(&link("up1"), 4, Heard::Changes(changes));
+    let learned = rib.wanted(&[network()]).learned;
+    let block: Ipv4Net = "10.60.2.7/32".parse().expect("a block");
+    let ways: Vec<(Ipv4Addr, u32)> = learned[&(network().vni, block)]
+        .iter()
+        .map(|way| (way.endpoint, way.vni.get()))
+        .collect();
+    assert_eq!(
+        ways,
+        [
+            (Ipv4Addr::new(10, 255, 0, 1), 16),
+            (Ipv4Addr::new(10, 255, 0, 2), 17)
+        ]
+    );
+}
+
+/// Once a switch has told all, what of its EVPN routes with a way no network
+/// takes in is counted, by the commonest targets.
+#[test]
+fn routes_no_network_takes_in_are_counted_by_their_targets() {
+    let mut rib = two_links();
+    rib.heard(
+        &link("up1"),
+        4,
+        Heard::Changes(vec![
+            prefix("10.60.3.0/24", [10, 255, 0, 1], &["65100:1001"]),
+            prefix("10.60.4.0/24", [10, 255, 0, 1], &["65200:16"]),
+            prefix("10.60.5.0/24", [10, 255, 0, 2], &["65200:16"]),
+            prefix("10.60.6.0/24", [10, 255, 0, 2], &["65200:17"]),
+        ]),
+    );
+    assert!(!rib.evpn_told(&link("up1")));
+    rib.heard(&link("up1"), 4, Heard::EndOfRib(Family::Evpn));
+    assert!(rib.evpn_told(&link("up1")));
+    let (count, targets) = rib.unimported(&link("up1"), &[network()]);
+    assert_eq!(count, 3, "one is taken in");
+    assert_eq!(
+        targets,
+        vec![
+            ("65200:16".parse().expect("a target"), 2),
+            ("65200:17".parse().expect("a target"), 1)
+        ]
+    );
 }
 
 #[test]
