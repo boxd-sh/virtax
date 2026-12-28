@@ -1988,15 +1988,24 @@ fn the_segment_a_lent_tail_ends_in_is_not_counted_on() {
         .into_iter()
         .filter(|line| line.contains(" lend "))
         .collect();
-    assert!(
-        // Of the tail, 13 and 14 count, never 15, the segment the log ends
-        // in; what it holds below the push is as the push stood when the loan
-        // was asked, so its count is not asked.
-        lent.iter()
-            .any(|line| line.contains("lend [13, 14, 15] on ")
-                && line.contains(" + 2 of the tail; the log ends in 15): lent 3")),
-        "the segment the log ends in is not among the returns: {lent:?}"
-    );
+    // Each loan lent asks for the segment the log ends in, and counts every
+    // other segment of the tail (all written over), never that one: however
+    // much of the tail was placed by the time it was asked. What it holds
+    // below the push is as the push stood then, so its count is not asked.
+    let landed: Vec<(Vec<u32>, usize, u32)> =
+        lent.iter().filter_map(|line| loan_of(line)).collect();
+    assert!(!landed.is_empty(), "a loan lent: {lent:?}");
+    for (wanted, tail, ends_in) in &landed {
+        assert!(
+            wanted.contains(ends_in),
+            "the loan asks for the segment the log ends in ({ends_in}): {lent:?}"
+        );
+        assert_eq!(
+            *tail,
+            wanted.len() - 1,
+            "the segment the log ends in is not among the returns: {lent:?}"
+        );
+    }
     // A write into the segment the log ends in: reached again.
     model.write(&disk, 4 * MIB, &pattern(77, MIB as usize));
     disk.flush().expect("a flush");
@@ -2005,6 +2014,24 @@ fn the_segment_a_lent_tail_ends_in_is_not_counted_on() {
     assert_eq!(now.owed, 0, "and all it borrowed given back: {now:?}");
     assert!(reserve_whole(&place), "the reserve is whole again: {now:?}");
     model.check(&disk);
+}
+
+/// A loan's trace line, "lend [13, 14, 15] on 4 returns (2 held below the
+/// push + 2 of the tail; the log ends in 15): lent 3", once it lent: the
+/// segments it asked for, how many of the tail it counted, and the segment
+/// the log ends in. None for a line of a loan that lent nothing.
+fn loan_of(line: &str) -> Option<(Vec<u32>, usize, u32)> {
+    let (_, rest) = line.split_once("lend [")?;
+    let (wanted, rest) = rest.split_once(']')?;
+    let wanted: Vec<u32> = wanted
+        .split(", ")
+        .map(|ordinal| ordinal.parse().ok())
+        .collect::<Option<_>>()?;
+    let (_, rest) = rest.split_once(" + ")?;
+    let (tail, rest) = rest.split_once(" of the tail; the log ends in ")?;
+    let (ends_in, lent) = rest.split_once("): lent ")?;
+    (lent.trim().parse::<usize>().ok()? > 0).then_some(())?;
+    Some((wanted, tail.parse().ok()?, ends_in.parse().ok()?))
 }
 
 /// How far the pool has layer v-0, as its writer last told.
