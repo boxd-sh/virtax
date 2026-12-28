@@ -374,7 +374,9 @@ pub struct NodeJoin {
     name: String,
     #[arg(value_enum, help = "worker or ingress")]
     kind: Joins,
-    #[arg(help = "where the control nodes reach it: a host name or an IP address, with no port")]
+    #[arg(
+        help = "where the control nodes reach it, with no port: a worker's an IPv4 address, an ingress node's a host name or an IP address"
+    )]
     at: String,
 }
 
@@ -412,8 +414,20 @@ pub enum Node {
 
 const MEMBER: &str = "virtax.cluster.Member";
 
+/// What a join of a worker at another address than an IPv4 one is told,
+/// as the control nodes tell it.
+const WORKER_AT_AN_IPV4_ADDRESS: &str = "a worker joins at an IPv4 address, as the packet path to its machines is IPv4: neither a host name nor an IPv6 address will do (a control node's may be either)";
+
 impl Node {
     pub async fn run(self, cx: &mut Cx) -> Ran {
+        // Refused before anything is asked of the cluster.
+        if let Self::Join(command) = &self
+            && matches!(command.kind, Joins::Worker)
+            && command.at.parse::<std::net::Ipv4Addr>().is_err()
+        {
+            return Err(crate::failure::Failure::invalid(WORKER_AT_AN_IPV4_ADDRESS)
+                .detail("at", command.at.clone()));
+        }
         let out = cx.out;
         let control = &mut cx.control().await?.cluster;
         let (member, says): (model::Member, fn(&Row) -> String) = match self {
