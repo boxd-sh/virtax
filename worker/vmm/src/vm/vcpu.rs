@@ -26,6 +26,9 @@ struct GateState {
     /// Whether the processors are held back for a while by a throttle, as a
     /// pause holds them, without the machine being wanted paused.
     throttled: bool,
+    /// How often a parked processor was woken.
+    #[cfg(test)]
+    woken: usize,
 }
 
 pub struct Gate {
@@ -41,6 +44,8 @@ impl Gate {
                 parked: 0,
                 present,
                 throttled: false,
+                #[cfg(test)]
+                woken: 0,
             }),
             changed: Condvar::new(),
         }
@@ -62,9 +67,14 @@ impl Gate {
         self.changed.notify_all();
     }
 
+    /// A throttle holds back only a machine that runs: the processors of one
+    /// wanted paused are parked whatever it says, and are not woken for it.
     fn set_throttled(&self, throttled: bool) {
-        lock(&self.state).throttled = throttled;
-        self.changed.notify_all();
+        let mut state = lock(&self.state);
+        state.throttled = throttled;
+        if state.wanted == Wanted::Run {
+            self.changed.notify_all();
+        }
     }
 
     fn wanted(&self) -> Wanted {
@@ -93,6 +103,10 @@ impl Gate {
                 .changed
                 .wait(state)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            #[cfg(test)]
+            {
+                state.woken += 1;
+            }
         }
         state.parked -= 1;
         self.changed.notify_all();
@@ -202,13 +216,22 @@ impl Processors {
             .collect();
         let mut running = Vec::with_capacity(vcpus.len());
         for (id, vcpu) in vcpus.iter().cloned().enumerate() {
-            let gate = gate.clone();
+            let its_gate = gate.clone();
             let buses = buses.clone();
             let endings = endings.clone();
-            let thread = std::thread::Builder::new()
-                .name(format!("virtax-cpu-{id}"))
-                .spawn(move || run(id, vcpu, &gate, &buses, &endings))?;
-            running.push(Processor { thread });
+            let spawned = spawn(
+                std::thread::Builder::new().name(format!("virtax-cpu-{id}")),
+                move || run(id, vcpu, &its_gate, &buses, &endings),
+            );
+            match spawned {
+                Ok(thread) => running.push(Processor { thread }),
+                // The threads made so far end with the start: none is left
+                // parked, holding its processor, until the vmm ends.
+                Err(error) => {
+                    end_all(&gate, running);
+                    return Err(error);
+                }
+            }
         }
         Ok(Self {
             gate,
@@ -250,9 +273,16 @@ impl Processors {
             .spawn(move || {
                 loop {
                     let share = f64::from_bits(shared.load(std::sync::atomic::Ordering::Relaxed));
-                    if share >= 1.0 || gate.wanted() == Wanted::Stop {
+                    let wanted = gate.wanted();
+                    if share >= 1.0 || wanted == Wanted::Stop {
                         gate.set_throttled(false);
                         return;
+                    }
+                    // A paused machine's processors are parked: neither held
+                    // back nor kicked for the throttle until it runs again.
+                    if wanted == Wanted::Pause {
+                        std::thread::sleep(TURN);
+                        continue;
                     }
                     gate.set_throttled(false);
                     std::thread::sleep(TURN.mul_f64(share));
@@ -324,16 +354,43 @@ impl Processors {
 impl Drop for Processors {
     fn drop(&mut self) {
         self.throttle(1.0);
-        self.gate.set(Wanted::Stop);
-        for processor in std::mem::take(&mut self.running) {
-            while !processor.thread.is_finished() {
-                // SAFETY: the thread has not been joined, so its pthread_t is valid; the signal's handler is installed.
-                unsafe { libc::pthread_kill(processor.thread.as_pthread_t(), kick_signal()) };
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            let _ = processor.thread.join();
-        }
+        end_all(&self.gate, std::mem::take(&mut self.running));
     }
+}
+
+/// Ends each processor's thread and joins it: the machine is wanted stopped,
+/// and each is kicked until it has ended.
+fn end_all(gate: &Gate, running: Vec<Processor>) {
+    gate.set(Wanted::Stop);
+    for processor in running {
+        while !processor.thread.is_finished() {
+            // SAFETY: the thread has not been joined, so its pthread_t is valid; the signal's handler is installed.
+            unsafe { libc::pthread_kill(processor.thread.as_pthread_t(), kick_signal()) };
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = processor.thread.join();
+    }
+}
+
+/// Spawns a processor's thread; under test, the one `SPAWN_FAILS_AT` names
+/// fails, as a host out of threads makes it.
+fn spawn<F: FnOnce() + Send + 'static>(
+    builder: std::thread::Builder,
+    run: F,
+) -> std::io::Result<JoinHandle<()>> {
+    #[cfg(test)]
+    if SPAWN_FAILS_AT
+        .with(|at| at.get() == Some(SPAWNED.with(|spawned| spawned.replace(spawned.get() + 1))))
+    {
+        return Err(std::io::Error::from(std::io::ErrorKind::OutOfMemory));
+    }
+    builder.spawn(run)
+}
+
+#[cfg(test)]
+thread_local! {
+    static SPAWN_FAILS_AT: Cell<Option<usize>> = const { Cell::new(None) };
+    static SPAWNED: Cell<usize> = const { Cell::new(0) };
 }
 
 /// What one run of a processor came to.
