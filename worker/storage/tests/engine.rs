@@ -855,9 +855,13 @@ impl Place {
     fn small_on_zonal() -> Self {
         let mut place = Self::small();
         let mut settings = suite_settings(512 * MIB, place.segment);
-        // A request's own deadline as in production: the store's tests wait
-        // out its limits as a worker would, past the suite's shorter one.
-        settings.request = virtax_storage::bucket::Settings::new("", 0, 1).request;
+        // A request's own deadline and the volume's patience as in
+        // production: the store's tests wait out its limits as a worker
+        // would, past the suite's shorter ones, which a machine loaded with
+        // other tests can outrun while the stand-in paces its moves.
+        let production = virtax_storage::bucket::Settings::new("", 0, 1);
+        settings.request = production.request;
+        settings.patience = production.patience;
         place.bucket = Some((TestBucket::zonal(), settings));
         place.tally = None;
         place
@@ -7835,7 +7839,9 @@ fn a_push_settles_at_what_was_written_when_it_was_told_whatever_comes_after() {
     place
         .record
         .put("v", 64 * MIB, &[], Some("v-0"), Some("worker-0"));
-    let engine = place.worker("worker-0");
+    let gated = Arc::new(WritesHeld::new(place.base()));
+    gated.let_go();
+    let engine = place.worker_on("worker-0", Arc::clone(&gated) as Arc<dyn PoolIo>);
     let disk = engine.warm(&VolumeName::from("v")).expect("warm");
     disk.write(0, &pattern(1, (2 * MIB) as usize))
         .expect("a write");
@@ -7860,10 +7866,15 @@ fn a_push_settles_at_what_was_written_when_it_was_told_whatever_comes_after() {
         "what was written when the stop was told reaches the pool"
     );
     let took = started.elapsed();
+    // From here the pool takes none of the machine's later writes, as a pool
+    // slower than the machine never catches up with them: whatever pool it
+    // is, and however loaded the machine, the log is never all in it.
+    gated.hold();
     assert!(
         !engine.settle(Duration::from_secs(2)),
         "the machine's later writes keep the log from being all in the pool"
     );
+    gated.let_go();
     writing.store(false, std::sync::atomic::Ordering::SeqCst);
     writer.join().expect("the writer ran");
     eprintln!("settled at the mark in {took:?}");
