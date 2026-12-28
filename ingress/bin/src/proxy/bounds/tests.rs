@@ -82,3 +82,44 @@ async fn a_connection_is_idle_only_after_the_while_with_no_request_under_way() {
     watching.await.unwrap();
     assert_eq!(started.elapsed(), Duration::from_secs(290));
 }
+
+/// A write to a caller that does not read waits, and the connection is not
+/// idle while it does, however long; once the caller has taken it, the while
+/// is counted from then (#2848).
+#[tokio::test(start_paused = true)]
+async fn a_connection_is_not_idle_while_a_write_to_its_caller_waits() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let between = Duration::from_secs(60);
+    let under = UnderWay::new();
+    let (ours, mut caller) = tokio::io::duplex(1024);
+    let mut writing = under.writing(ours);
+    let tail = vec![7u8; 4096];
+    let written = tokio::spawn(async move {
+        writing.write_all(&tail).await.unwrap();
+        writing.flush().await.unwrap();
+        writing
+    });
+    tokio::task::yield_now().await;
+    let idle = {
+        let under = under.clone();
+        tokio::spawn(async move { under.idle(between).await })
+    };
+    tokio::time::sleep(Duration::from_secs(63)).await;
+    assert!(
+        !idle.is_finished(),
+        "closed while the end waits for its caller"
+    );
+    let mut taken = vec![0u8; 4096];
+    caller.read_exact(&mut taken).await.unwrap();
+    let _writing = written.await.unwrap();
+    tokio::time::sleep(Duration::from_secs(59)).await;
+    assert!(
+        !idle.is_finished(),
+        "the while is counted from the last write"
+    );
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        idle.is_finished(),
+        "idle once nothing waits and nothing is asked"
+    );
+}

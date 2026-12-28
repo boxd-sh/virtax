@@ -421,6 +421,9 @@ where
         .http2()
         .initial_stream_window_size(STREAM_WINDOW)
         .initial_connection_window_size(CONNECTION_WINDOW);
+    // Until the caller has taken the last of an answer, the connection is
+    // not idle: a write that waits for the caller to read holds it.
+    let outside = under.writing(outside);
     let serving = server.serve_connection_with_upgrades(TokioIo::new(outside), service);
     tokio::select! {
         biased;

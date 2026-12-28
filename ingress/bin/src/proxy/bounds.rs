@@ -163,6 +163,9 @@ pub struct UnderWay(Arc<Under>);
 
 struct Under {
     count: std::sync::atomic::AtomicUsize,
+    /// Whether a write to the caller waits: the kernel takes no more of it
+    /// until the caller reads. The connection is not idle meanwhile.
+    waiting: std::sync::atomic::AtomicBool,
     /// When the count last reached none, in milliseconds from `since`.
     quiet_at: std::sync::atomic::AtomicU64,
     since: tokio::time::Instant,
@@ -182,6 +185,7 @@ impl UnderWay {
     pub fn new() -> Self {
         Self(Arc::new(Under {
             count: std::sync::atomic::AtomicUsize::new(0),
+            waiting: std::sync::atomic::AtomicBool::new(false),
             quiet_at: std::sync::atomic::AtomicU64::new(0),
             since: tokio::time::Instant::now(),
         }))
@@ -194,13 +198,26 @@ impl UnderWay {
         Answering(Arc::clone(&self.0))
     }
 
-    /// Ends once `between` has gone by with no request under way.
+    /// `stream`, the caller's, with its writes watched: while one waits,
+    /// the connection is under way, and its idle time is counted from when
+    /// the last of them was taken.
+    pub fn writing<S>(&self, stream: S) -> Writing<S> {
+        Writing {
+            stream,
+            under: Arc::clone(&self.0),
+        }
+    }
+
+    /// Ends once `between` has gone by with no request under way and
+    /// nothing waiting to be written to the caller.
     pub async fn idle(&self, between: Duration) {
         let mut until = self.0.since + between;
         loop {
             tokio::time::sleep_until(until).await;
             let now = tokio::time::Instant::now();
-            if self.0.count.load(std::sync::atomic::Ordering::Acquire) != 0 {
+            if self.0.count.load(std::sync::atomic::Ordering::Acquire) != 0
+                || self.0.waiting.load(std::sync::atomic::Ordering::Acquire)
+            {
                 until = now + between;
                 continue;
             }
@@ -211,6 +228,80 @@ impl UnderWay {
             }
             until = quiet + between;
         }
+    }
+}
+
+/// The caller's stream of one connection, whose writes count as under way
+/// while they wait ([`UnderWay::writing`]).
+pub struct Writing<S> {
+    stream: S,
+    under: Arc<Under>,
+}
+
+impl Under {
+    /// Says what a write or a flush to the caller came to: one that waits
+    /// holds the connection under way; one taken after a wait ends it, and
+    /// the connection's quiet is counted from then.
+    fn wrote<T>(&self, polled: std::task::Poll<T>) -> std::task::Poll<T> {
+        use std::sync::atomic::Ordering;
+        match polled.is_pending() {
+            true => self.waiting.store(true, Ordering::Release),
+            false => {
+                if self.waiting.swap(false, Ordering::AcqRel) {
+                    self.quiet_at.fetch_max(self.now(), Ordering::AcqRel);
+                }
+            }
+        }
+        polled
+    }
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Writing<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Writing<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let polled = std::pin::Pin::new(&mut self.stream).poll_write(cx, buf);
+        self.under.wrote(polled)
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let polled = std::pin::Pin::new(&mut self.stream).poll_write_vectored(cx, bufs);
+        self.under.wrote(polled)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let polled = std::pin::Pin::new(&mut self.stream).poll_flush(cx);
+        self.under.wrote(polled)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_shutdown(cx)
     }
 }
 
