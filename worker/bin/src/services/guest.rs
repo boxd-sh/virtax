@@ -436,8 +436,11 @@ mod tests {
         let stop = CancellationToken::new();
         let first = Guests::default();
         first.keep(root.path(), &[configured("echo")], fake.clone(), &stop);
-        let before = until_kept(&first, "echo").await;
-        let manifest_before = fs::read(before.join("services/echo.json")).unwrap();
+        let first_kept = until_kept(&first, "echo").await;
+        let mut earlier = vec![(
+            first_kept.clone(),
+            fs::read(first_kept.join("services/echo.json")).unwrap(),
+        )];
         for (changed, said) in [
             (
                 r#"command = ["/bin/service", "--loud"]
@@ -467,23 +470,29 @@ mod tests {
                 fake.clone(),
                 &stop,
             );
-            let kept = until_kept_anew(&next, "echo", &before).await;
-            let manifest: serde_json::Value =
-                serde_json::from_slice(&fs::read(kept.join("services/echo.json")).unwrap())
-                    .unwrap();
+            // A next start offers the files the round before kept at once,
+            // then the ones it keeps anew: wait for files other than those.
+            let (last, _) = earlier.last().unwrap();
+            let kept = until_kept_anew(&next, "echo", last).await;
+            let written = fs::read(kept.join("services/echo.json")).unwrap();
+            let manifest: serde_json::Value = serde_json::from_slice(&written).unwrap();
             assert_eq!(manifest, said, "{changed}");
-            assert_eq!(
-                fs::read(before.join("services/echo.json")).unwrap(),
-                manifest_before,
-                "the files a machine may have been given are as they were"
-            );
+            for (directory, manifest_then) in &earlier {
+                assert_eq!(
+                    &fs::read(directory.join("services/echo.json")).unwrap(),
+                    manifest_then,
+                    "the files a machine may have been given are as they were: {}",
+                    directory.display()
+                );
+            }
+            earlier.push((kept, written));
         }
         stop.cancel();
     }
 
-    /// The files `service` is kept with once they are other than `before`:
-    /// a worker's next start offers the files kept before at once, then the
-    /// ones it keeps anew.
+    /// The files `service` is kept with once they are other than `before`,
+    /// the ones the start before kept: a worker's next start offers those at
+    /// once, then the ones it keeps anew.
     async fn until_kept_anew(guests: &Guests, service: &str, before: &Path) -> PathBuf {
         for _ in 0..200 {
             if let Some(kept) = guests.kept(service).filter(|kept| kept != before) {
