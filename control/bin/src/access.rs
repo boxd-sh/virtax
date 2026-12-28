@@ -433,7 +433,7 @@ impl Service for Api {
             )
         };
         waiting(&self.state())?;
-        let held =
+        let mut held =
             self.hold::<virtax_cluster::state::Attempts>(&request, &SIGN_INS, |attempt| {
                 attempt.until.as_ref()
             })?;
@@ -444,6 +444,9 @@ impl Service for Api {
         drop(asking);
         let _turn = unproven_turn().await;
         waiting(&self.state())?;
+        if let Some(held) = held.as_mut() {
+            held.proposing(&attempt);
+        }
         let _: SignInAttempt = self
             .propose(Change::BeginSignIn(BeginSignIn {
                 attempt: Some(SignInAttempt {
@@ -496,7 +499,8 @@ impl Service for Api {
     async fn pair(&self, request: Request<PairRequest>) -> Result<Response<PairAnswer>, Status> {
         let provider = self.cluster.common().sign_in.clone();
         let console = provider.ok_or_else(no_provider)?.console;
-        let held = self.hold::<Pairings>(&request, &PAIRINGS, |pairing| pairing.until.as_ref())?;
+        let mut held =
+            self.hold::<Pairings>(&request, &PAIRINGS, |pairing| pairing.until.as_ref())?;
         let what = request.into_inner().what;
         if what.as_ref().is_some_and(|what| what.len() > WHAT_LONGEST) {
             return Err(failure::refused(&virtax_machine::proto::OverLimit {
@@ -515,6 +519,9 @@ impl Service for Api {
             tries += 1;
             let pairing = new_id(Kind::Pairing)?;
             let code = random_hex(4)?.to_uppercase();
+            if let Some(held) = held.as_mut() {
+                held.proposing(&pairing);
+            }
             let paired: Result<WaitingPairing, Status> = self
                 .propose(Change::Pair(Pair {
                     pairing: Some(WaitingPairing {

@@ -362,6 +362,26 @@ pub fn believed(
 struct Of {
     asking: usize,
     begun: Vec<String>,
+    /// Those proposed whose caller went before the cluster answered: the
+    /// cluster may still take them, so each counts while it is held, or
+    /// until [`PROPOSED_FOR`] has passed.
+    proposed: Vec<(String, std::time::Instant)>,
+}
+
+/// How long one proposed whose caller went counts though the cluster does
+/// not hold it yet: longer than a proposal is waited for.
+const PROPOSED_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+
+impl Of {
+    fn kept(&mut self, held: &impl Fn(&str) -> bool) {
+        self.begun.retain(|id| held(id));
+        self.proposed
+            .retain(|(id, at)| held(id) || at.elapsed() < PROPOSED_FOR);
+    }
+
+    fn none(&self) -> bool {
+        self.asking == 0 && self.begun.is_empty() && self.proposed.is_empty()
+    }
 }
 
 /// What this node began of one kind, by caller.
@@ -392,13 +412,12 @@ impl Begun {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let by = by.get_or_insert_with(HashMap::new);
         if by.len() >= KEPT_AT_MOST {
-            by.values_mut()
-                .for_each(|of| of.begun.retain(|id| held(id)));
-            by.retain(|_, of| of.asking > 0 || !of.begun.is_empty());
+            by.values_mut().for_each(|of| of.kept(&held));
+            by.retain(|_, of| !of.none());
         }
         let of = by.entry(caller).or_default();
-        of.begun.retain(|id| held(id));
-        if of.asking + of.begun.len() >= AT_ONCE {
+        of.kept(&held);
+        if of.asking + of.begun.len() + of.proposed.len() >= AT_ONCE {
             return Err(refused());
         }
         of.asking += 1;
@@ -406,6 +425,7 @@ impl Begun {
             begun: self,
             caller,
             done: false,
+            proposing: None,
         })
     }
 }
@@ -415,9 +435,16 @@ pub struct Hold {
     begun: &'static Begun,
     caller: Caller,
     done: bool,
+    proposing: Option<String>,
 }
 
 impl Hold {
+    /// `id` is about to be proposed: should the caller go before the
+    /// cluster answers, it counts all the same, as the cluster may take it.
+    pub fn proposing(&mut self, id: &str) {
+        self.proposing = Some(id.to_owned());
+    }
+
     /// The one begun is `id`: it counts while it is held.
     pub fn begun(mut self, id: String) {
         self.done = true;
@@ -436,7 +463,7 @@ impl Hold {
         let Some(by) = by.as_mut() else { return };
         if let Some(of) = by.get_mut(&self.caller) {
             change(of);
-            if of.asking == 0 && of.begun.is_empty() {
+            if of.none() {
                 by.remove(&self.caller);
             }
         }
@@ -446,7 +473,13 @@ impl Hold {
 impl Drop for Hold {
     fn drop(&mut self) {
         if !self.done {
-            self.with(|of| of.asking = of.asking.saturating_sub(1));
+            let proposing = self.proposing.take();
+            self.with(|of| {
+                of.asking = of.asking.saturating_sub(1);
+                if let Some(id) = proposing {
+                    of.proposed.push((id, std::time::Instant::now()));
+                }
+            });
         }
     }
 }
@@ -793,5 +826,28 @@ mod tests {
             known.is_empty() && failed.is_empty(),
             "a name no longer asked for"
         );
+    }
+
+    /// One proposed whose caller went before the cluster answered counts all
+    /// the same, while the cluster holds it or for a while before it does.
+    #[test]
+    fn one_whose_caller_went_while_proposed_still_counts() {
+        static BEGUN: Begun = Begun::new();
+        let one = Caller::of("203.0.113.9".parse().unwrap());
+        for n in 0..AT_ONCE {
+            let mut hold = BEGUN.hold(one, |_| false, refused).unwrap();
+            hold.proposing(&format!("a{n}"));
+            drop(hold);
+        }
+        assert!(
+            BEGUN.hold(one, |_| false, refused).is_err(),
+            "the 33rd, while none of the 32 is held yet"
+        );
+        assert!(
+            BEGUN.hold(one, |id| id != "a0", refused).is_err(),
+            "those held count, and the rest for a while"
+        );
+        let other = Caller::of("203.0.113.10".parse().unwrap());
+        assert!(BEGUN.hold(other, |_| false, refused).is_ok());
     }
 }
