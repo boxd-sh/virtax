@@ -224,6 +224,16 @@ impl From<StoreError> for EngineError {
     }
 }
 
+/// Whose holder an engine's pools have: who says whether this worker still
+/// holds a place a put of it was refused at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Holder {
+    /// The engine's own, by what it writes.
+    Own,
+    /// Its caller's, put before it and left as it is.
+    Callers,
+}
+
 impl Engine {
     /// How many pieces of memory exist now, and the most that were ever out at
     /// once: neither goes past the pieces the engine was given.
@@ -231,7 +241,22 @@ impl Engine {
         self.shared.pieces.counts()
     }
 
+    /// An engine over `config`'s pools, which puts on each its own holder:
+    /// who says whether this worker still holds a place a put of it was
+    /// refused at, by what this engine writes.
     pub fn new(config: EngineConfig) -> Result<Arc<Engine>, EngineError> {
+        Self::made(config, Holder::Own)
+    }
+
+    /// An engine over pools whose holder is its caller's: shared by other
+    /// writers on this node, they keep the holder they have, which answers
+    /// for this engine's writes with theirs. No holder of this engine's
+    /// alone is ever put on them, not even for a moment.
+    pub fn new_over_held_pools(config: EngineConfig) -> Result<Arc<Engine>, EngineError> {
+        Self::made(config, Holder::Callers)
+    }
+
+    fn made(config: EngineConfig, holder: Holder) -> Result<Arc<Engine>, EngineError> {
         let EngineConfig {
             node,
             local,
@@ -297,7 +322,7 @@ impl Engine {
             copies: super::copies::Copies::default(),
             asked_again_most: Mutex::new(ASKED_AGAIN_MOST),
         });
-        for (name, pool) in engine.shared.pools.each() {
+        for (name, pool) in engine.shared.pools.each().filter(|_| holder == Holder::Own) {
             let (engine, name) = (Arc::downgrade(&engine), name.clone());
             pool.held_by(Arc::new(move |at| match engine.upgrade() {
                 Some(engine) => holding(

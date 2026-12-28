@@ -199,19 +199,10 @@ pub fn make(
         hooks: Arc::clone(&hooks),
     });
     let _made_here = MadeHere::begin(layer);
-    let engine = Arc::new(Engine::new(EngineConfig {
-        node: making.node.clone(),
-        local: scratch.path().join("engine"),
-        pools: making.pools.clone(),
-        chunk: engine::CHUNK,
-        segment: engine::SEGMENT,
-        cluster: Arc::clone(&cluster) as Arc<dyn engine::Cluster>,
-        pieces: engine::PIECES,
-    })?);
-    // The pools are this program's, shared by every make at once, and each
-    // engine made puts its own holder on them: the one put here answers for
-    // every layer being made on this node, so that a make's put refused
-    // after another make began is answered as its own.
+    // The pools are this program's, shared by every make at once: the holder
+    // put on them answers for every layer being made on this node, so that a
+    // make's put refused while another make goes on is answered as its own.
+    // It is put before the engine, which puts none of its own.
     for (name, pool) in making.pools {
         let (cluster, node, name) = (Arc::clone(&cluster), making.node.clone(), name.clone());
         pool.held_by(Arc::new(move |at| {
@@ -224,6 +215,15 @@ pub fn make(
             )
         }));
     }
+    let engine = Arc::new(Engine::new_over_held_pools(EngineConfig {
+        node: making.node.clone(),
+        local: scratch.path().join("engine"),
+        pools: making.pools.clone(),
+        chunk: engine::CHUNK,
+        segment: engine::SEGMENT,
+        cluster: Arc::clone(&cluster) as Arc<dyn engine::Cluster>,
+        pieces: engine::PIECES,
+    })?);
     let watching = ended_when_not_wanted(&engine, &hooks);
     let imported = engine.import(layer, &path);
     let watched = watching.done();
@@ -528,10 +528,10 @@ static MADE_HERE: std::sync::Mutex<std::collections::BTreeMap<LayerName, usize>>
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// A layer marked as being made here while its make goes on.
-struct MadeHere(LayerName);
+pub(crate) struct MadeHere(LayerName);
 
 impl MadeHere {
-    fn begin(layer: &LayerName) -> Self {
+    pub(crate) fn begin(layer: &LayerName) -> Self {
         MADE_HERE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
