@@ -129,6 +129,7 @@ bool virtax_store_next(struct xarray *store, u64 *index);
 bool virtax_store_next_page(struct xarray *store, u64 *index);
 int virtax_store_export(struct xarray *store, struct file *file);
 struct page *virtax_page_new(void);
+struct page *virtax_page_new_at_once(void);
 void virtax_page_copy(struct page *to, struct page *from);
 void virtax_page_put(struct page *page);
 void virtax_page_get(struct page *page);

@@ -9,6 +9,16 @@ struct page *virtax_page_new(void)
 	return alloc_page(GFP_HIGHUSER | __GFP_ZERO);
 }
 
+/*
+ * A page only if one is free at once: no reclaim, no wait, no warning. For
+ * what is a favour (the pages a write takes with its run), which must never
+ * take what the write itself needs.
+ */
+struct page *virtax_page_new_at_once(void)
+{
+	return alloc_page((GFP_HIGHUSER | __GFP_NOWARN) & ~__GFP_DIRECT_RECLAIM);
+}
+
 void virtax_page_copy(struct page *to, struct page *from)
 {
 	copy_highpage(to, from);

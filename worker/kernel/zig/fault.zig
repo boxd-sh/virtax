@@ -56,18 +56,21 @@ fn runCopyable(region: *const Region, chain: *const Chain, at: u64) ?*kernel.Pag
 /// Under the fault's bucket, before `index` is copied up for a write that
 /// must unmap its page below: when at least `copy_run_after` pages of its
 /// run are the own layer's already, the run's other pages this region maps
-/// from below are unmapped with it, a zap a stretch, then copied up; their
-/// bits in `copied` say which, for `mapRun` to map them writable and mark
-/// them written once the fault is served. Copied up only as far as keep has
-/// room for them as it stands, since making room would need other buckets.
-/// True when the run was unmapped.
-fn copyRun(region: *Region, chain: *const Chain, index: u64, copied: *u16) bool {
+/// from below and holds in memory are unmapped with it, a zap a stretch (an
+/// own page between stretches stays mapped). Answers the pages to take, one
+/// bit each from the run's first, for `takeRun` once the write's own page is
+/// made: 0 when the run is not taken.
+///
+/// Taken only as far as keep has room for them as it stands, since making
+/// room would need other buckets. That is read under the fault's bucket, not
+/// the module's lock, so faults taking runs at once may each pass it: at most
+/// `run_pages - 1` pages over room for each such fault, so 15 times the
+/// host's processors (7.5 MiB on 128), which eviction then makes up.
+fn planRun(region: *Region, chain: *const Chain, index: u64) u16 {
     const first = index & ~@as(u64, run_pages - 1);
     const end = @min(first + run_pages, region.pages);
     var own: u64 = 0;
     var copyable: u64 = 0;
-    // The pages taken: one bit each, from the run's first; the write's own is
-    // unmapped with them.
     var taken: u16 = 0;
     var at = first;
     while (at < end) : (at += 1) {
@@ -79,11 +82,8 @@ fn copyRun(region: *Region, chain: *const Chain, index: u64, copied: *u16) bool 
             taken |= @as(u16, 1) << @intCast(at - first);
         }
     }
-    if (own < copy_run_after or copyable == 0) return false;
-    if (Away.limited() and !Away.fits(copyable + 1)) return false;
-    // Each stretch of pages taken (and the write's own) is unmapped in one
-    // zap; an own page between stretches, which other writers may have just
-    // mapped writable, stays mapped.
+    if (own < copy_run_after or copyable == 0) return 0;
+    if (Away.limited() and !Away.fits(copyable + 1)) return 0;
     const unmapped = taken | (@as(u16, 1) << @intCast(index - first));
     at = first;
     while (at < end) {
@@ -95,20 +95,31 @@ fn copyRun(region: *Region, chain: *const Chain, index: u64, copied: *u16) bool 
         while (at < end and unmapped & (@as(u16, 1) << @intCast(at - first)) != 0) at += 1;
         region.zap(from, at - from);
     }
-    at = first;
-    while (at < end) : (at += 1) {
-        if (taken & (@as(u16, 1) << @intCast(at - first)) == 0) continue;
+    return taken;
+}
+
+/// Under the fault's bucket, once the write's own page is made: copies up
+/// the pages `planRun` took, each into a page free at once, never one that
+/// would wait. The run is a favour, so it never takes what a write needs:
+/// it stops at the first page the host cannot give at once, and the pages
+/// not taken stay below, unmapped, to fault in as any page does. Their bits
+/// in `copied` say which were taken, for `mapRun` to map them writable and
+/// mark them written once the fault is served.
+fn takeRun(region: *Region, chain: *const Chain, index: u64, taken: u16, copied: *u16) void {
+    const first = index & ~@as(u64, run_pages - 1);
+    var bits = taken;
+    while (bits != 0) : (bits &= bits - 1) {
+        const at = first + @ctz(bits);
         const below = runCopyable(region, chain, at) orelse continue;
-        const page = kernel.page.new() orelse break;
+        const page = kernel.page.newAtOnce() orelse return;
         kernel.page.copy(page, below);
         // keep() lets go of a page it does not keep.
-        const found = (chain.top().keep(at, page) catch break) orelse break;
+        const found = (chain.top().keep(at, page) catch return) orelse return;
         if (found == page) {
             region.clearMappedBelow(at);
             copied.* |= @as(u16, 1) << @intCast(at - first);
         }
     }
-    return true;
 }
 
 fn served(region: *Region, index: u64, fault: *kernel.VmFault, write: bool, current: ?*kernel.Page, copied: *u16) Layer.Error!u32 {
@@ -122,10 +133,11 @@ fn served(region: *Region, index: u64, fault: *kernel.VmFault, write: bool, curr
     var copying = Copying{ .region = region, .index = index, .current = current };
     var entry: u64 = 0;
     const none_own = kernel.store.look(chain.top().store, index, &entry) == null and Away.slotOf(entry) == 0;
-    if (none_own and (current != null or region.mayMapBelow(index))) {
-        if (copyRun(region, chain, index, copied)) copying.zapped = true;
-    }
+    const taken: u16 = if (none_own and (current != null or region.mayMapBelow(index))) planRun(region, chain, index) else 0;
+    if (taken != 0) copying.zapped = true;
+    // The write's own page first: the run's pages are taken only once it is made.
     const own = try chain.owned(index, &copying);
+    if (taken != 0) takeRun(region, chain, index, taken, copied);
     if (own.displaced != null) kernel.hooks.holdCopied();
     region.markWritten(index);
     // The page displaced is mapped in this region only where the region may

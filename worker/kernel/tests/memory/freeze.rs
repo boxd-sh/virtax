@@ -874,3 +874,60 @@ fn a_first_write_takes_the_rest_of_its_run_in_sight_once_five_of_its_pages_are_i
     );
     forgotten(&control, [&point]);
 }
+
+/// A page taken with a run and never written is mapped writable at once, so the next freeze must protect it as any
+/// page written: a write to it after that freeze copies up into the new own layer, the frozen layer keeps the
+/// point's bytes, and a machine started from the new point reads them.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_page_taken_with_a_run_and_never_written_is_protected_at_the_next_freeze() {
+    let run = std::process::id();
+    let control = crate::common::open().unwrap();
+    let (captured, mapping) = mapped(&control, 16, &[], &format!("taken-captured-{run}"));
+    for index in 0..16 {
+        mapping.write(index, 0x11);
+    }
+    let captured = freeze(&control, &captured);
+    let first_point = frozen_layer(&captured);
+    for index in 0..6 {
+        mapping.write(index, 0x22);
+    }
+    assert_eq!(
+        pages(&control.holds(&captured.chain.own).unwrap().unwrap()),
+        vec![(0, 16)],
+        "the sixth write takes the rest of its run"
+    );
+    let captured = freeze(&control, &captured);
+    let second_point = frozen_layer(&captured);
+    mapping.write(7, 0x99);
+    assert_eq!(
+        mapping.page(7)[100],
+        0x99,
+        "the machine reads what it wrote"
+    );
+    assert_eq!(
+        pages(&control.holds(&captured.chain.own).unwrap().unwrap()),
+        vec![(7, 1)],
+        "the write after the freeze copies the page up into the new own layer"
+    );
+    let (started, started_mapping) = mapped(
+        &control,
+        16,
+        &[first_point.clone(), second_point.clone()],
+        &format!("taken-started-{run}"),
+    );
+    assert_eq!(
+        started_mapping.page(7)[100],
+        0x11,
+        "a machine from the point reads the page as it was taken, never what was written after"
+    );
+    assert_eq!(started_mapping.page(3)[100], 0x22);
+    println!(
+        "virtax-try: a page taken with a run and never written was protected at the next freeze"
+    );
+    removed(
+        &control,
+        vec![(started, started_mapping), (captured, mapping)],
+    );
+    forgotten(&control, [&second_point, &first_point]);
+}

@@ -130,6 +130,7 @@ pub const store = struct {
 
 pub const page = struct {
     extern fn virtax_page_new() ?*Page;
+    extern fn virtax_page_new_at_once() ?*Page;
     extern fn virtax_page_copy(to: *Page, from: *Page) void;
     extern fn virtax_page_put(put: *Page) void;
     extern fn virtax_page_to_user(to: u64, page: *Page) c_int;
@@ -147,6 +148,7 @@ pub const page = struct {
     extern fn virtax_insert_near(fault: *VmFault, offset: i64, inserted: *Page) bool;
     extern fn virtax_insert_near_writable(fault: *VmFault, offset: i64, inserted: *Page) bool;
     pub const new = virtax_page_new;
+    pub const newAtOnce = virtax_page_new_at_once;
     pub const copy = virtax_page_copy;
     pub const put = virtax_page_put;
     pub const get = virtax_page_get;
