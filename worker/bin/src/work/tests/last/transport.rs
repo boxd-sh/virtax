@@ -554,3 +554,69 @@ async fn a_part_of_an_earlier_attempts_last_does_not_count_for_the_next() {
         .expect("the last is ready");
     coming.end().await;
 }
+
+/// A machine's memory whose every read waits, as a page put away waits on
+/// the disk.
+struct Slow(Arc<Patterned>);
+
+impl crate::memory::PagesOut for Slow {
+    fn read(&self, at: u64, into: &mut [u8]) -> anyhow::Result<()> {
+        std::thread::sleep(Duration::from_millis(200));
+        self.0.read(at, into)
+    }
+}
+
+/// A last whose memory reads wait (pages put away, read back from the disk)
+/// leaves the runtime's threads to the worker's other work: the reads are
+/// done off them, as the rounds' are, so a task of the worker's keeps its
+/// pace while the last is sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_last_whose_reads_wait_leaves_the_runtime_s_threads_to_other_work() {
+    let mut coming = coming().await;
+    coming.sent().await;
+    let peers = vec![peer_of(&coming)];
+    let memory = Arc::new(Slow(Patterned::new(8 * MIB)));
+    let runs: Vec<Run> = (0..8)
+        .map(|unit| Run {
+            at: unit * MIB,
+            len: MIB,
+        })
+        .collect();
+    let units = straight::units(&runs);
+    let sending = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let ticker = tokio::spawn({
+        let sending = Arc::clone(&sending);
+        async move {
+            let mut last = Instant::now();
+            let mut longest = Duration::ZERO;
+            while sending.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                longest = longest.max(last.elapsed());
+                last = Instant::now();
+            }
+            longest
+        }
+    });
+    let (sent, _) = straight::send_last(
+        &peers,
+        memory as Arc<dyn crate::memory::PagesOut>,
+        units,
+        "m",
+        vec![9, 9],
+        straight::Takes {
+            runs: true,
+            parts: true,
+        },
+        "",
+        0,
+    )
+    .await
+    .expect("the last is taken");
+    sending.store(false, std::sync::atomic::Ordering::SeqCst);
+    let longest = ticker.await.expect("the ticker ends");
+    assert_eq!(sent.data, 8 * MIB);
+    assert!(
+        longest < Duration::from_millis(100),
+        "the worker's other work waited {longest:?} for the last's reads"
+    );
+}

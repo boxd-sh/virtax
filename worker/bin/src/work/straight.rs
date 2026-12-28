@@ -1048,9 +1048,12 @@ pub async fn send_last(
             Arc::clone(&zeros),
             Arc::clone(&memory),
         );
-        sending.spawn(async move {
+        // Each part's reads and packing on a thread of its own, off the
+        // runtime's: a read may wait on the disk (a page put away), and the
+        // worker's other work goes on meanwhile.
+        sending.spawn_blocking(move || {
             let ended = || anyhow!("a call that carries the last of the machine ended early");
-            chunks_out.send(first).await.map_err(|_| ended())?;
+            chunks_out.blocking_send(first).map_err(|_| ended())?;
             let mut packer = Packer::new(takes.runs);
             let mut carried = Vec::new();
             loop {
@@ -1080,14 +1083,13 @@ pub async fn send_last(
                 } in carried.drain(..)
                 {
                     chunks_out
-                        .send(crate::proto::LastChunk {
+                        .blocking_send(crate::proto::LastChunk {
                             at,
                             data: pages,
                             zeros: named,
                             runs,
                             ..Default::default()
                         })
-                        .await
                         .map_err(|_| ended())?;
                 }
                 if unit.is_none() {
