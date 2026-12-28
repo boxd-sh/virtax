@@ -1344,6 +1344,50 @@ mod made {
         assert!(cluster.waits.lock().expect("not poisoned").is_empty());
     }
 
+    /// What an image's layers unpack to in all, read, decompressed and held
+    /// to their diff ids, whether written or not (what lies past a tar's
+    /// end, files whited out after), is bounded by times its disk's size:
+    /// past it the disk fails, saying so.
+    #[test]
+    fn a_disk_from_an_image_whose_layers_unpack_past_times_its_size_fails_saying_so() {
+        let size = 16 * MIB;
+        let mut layer = crate::served_tests::a_tar();
+        layer.resize(layer.len() + 80 * MIB as usize, 0);
+        let (image, digest) = crate::served_tests::served(
+            serde_json::json!({}),
+            vec![crate::served_tests::Layer::tar(layer)],
+        );
+        let Reach::Public(public) = crate::served_tests::known(&image) else {
+            unreachable!("the registry is reached as public");
+        };
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let pools = file_pool(directory.path());
+        let cluster = Arc::new(Cluster::default());
+        let failed = make(
+            &Source::Image {
+                image,
+                digest,
+                credentials: None,
+                size,
+                architecture: Architecture::of_this_host(),
+            },
+            &LayerName::from("base"),
+            &Making {
+                node: NodeName::from(NODE),
+                pools: &pools,
+                scratch: directory.path(),
+                public: &public,
+                room: &Plenty,
+            },
+            cluster.clone(),
+        );
+        assert!(
+            matches!(&failed, Err(MakeError::Image(ImageError::NoSuchImage { reason, .. }))
+                if reason.contains("unpack to more than") && reason.contains(&format!("{}", 4 * size))),
+            "{failed:?}"
+        );
+    }
+
     #[test]
     #[ignore = "fetches alpine from Docker Hub"]
     fn alpine_is_a_whole_frozen_layer_with_its_files_and_what_it_says_to_run() {

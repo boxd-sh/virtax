@@ -15,7 +15,7 @@ use virtax_storage::vhost::Room;
 
 use crate::{
     Credentials, EmptyError, FinishError, ImageDigest, ImageError, ImageName, ImageSays, Public,
-    Reach, Sink, UrlError, convert_for, empty, finish, from_url,
+    Reach, Sink, UrlError, convert_at_most, empty, finish, from_url,
 };
 
 #[derive(Clone, PartialEq, Eq)]
@@ -36,6 +36,13 @@ pub enum Source {
         url: String,
     },
 }
+
+/// How many times its size a disk's image may unpack to in all: every byte
+/// of its layers read, decompressed and held to their diff ids, written or
+/// not (what lies past a tar's end, files whited out after). Past it the
+/// disk fails, saying so: a layer that unpacks for ever holds no worker's
+/// image making.
+pub const UNPACKED_MOST_TIMES: u64 = 4;
 
 /// A URL said without its query, which may carry a secret.
 impl std::fmt::Debug for Source {
@@ -475,12 +482,13 @@ fn write(
             architecture,
         } => {
             let reach = Reach::Public(public.clone());
-            let converted = convert_for(
+            let converted = convert_at_most(
                 image,
                 digest,
                 credentials.as_ref(),
                 &reach,
                 *architecture,
+                size.saturating_mul(UNPACKED_MOST_TIMES),
                 &mut kept,
             )?;
             drop(kept);

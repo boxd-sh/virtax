@@ -386,6 +386,49 @@ pub fn convert_for(
     architecture: Architecture,
     sink: &mut dyn Sink,
 ) -> Result<Converted, ImageError> {
+    converted(
+        image,
+        digest,
+        credentials,
+        reach,
+        architecture,
+        go::Unpacked::Whole,
+        sink,
+    )
+}
+
+/// As [`convert_for`], for a disk: its layers unpack, read, decompressed
+/// and held to their diff ids whether written or not, to at most `most`
+/// bytes in all, past which it fails, saying so.
+pub(crate) fn convert_at_most(
+    image: &ImageName,
+    digest: &ImageDigest,
+    credentials: Option<&Credentials>,
+    reach: &Reach,
+    architecture: Architecture,
+    most: u64,
+    sink: &mut dyn Sink,
+) -> Result<Converted, ImageError> {
+    converted(
+        image,
+        digest,
+        credentials,
+        reach,
+        architecture,
+        go::Unpacked::AtMost(most),
+        sink,
+    )
+}
+
+fn converted(
+    image: &ImageName,
+    digest: &ImageDigest,
+    credentials: Option<&Credentials>,
+    reach: &Reach,
+    architecture: Architecture,
+    unpacked: go::Unpacked,
+    sink: &mut dyn Sink,
+) -> Result<Converted, ImageError> {
     let no_such = |reason: String| ImageError::NoSuchImage {
         image: image.clone(),
         reason,
@@ -396,7 +439,10 @@ pub fn convert_for(
         credentials,
         &reach.told(),
         architecture,
-        go::STALL,
+        go::Bounds {
+            stall: go::STALL,
+            unpacked,
+        },
         sink,
     ) {
         go::Outcome::Done { bytes, text } => {

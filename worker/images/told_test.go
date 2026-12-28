@@ -210,7 +210,7 @@ func TestADiffIDAndAPlatformAreSaidOnlyInTheirShape(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := extracted(img); err == nil || strings.Contains(spoken("x", err), "SECRET") {
+	if _, _, err := extracted(img, 0); err == nil || strings.Contains(spoken("x", err), "SECRET") {
 		t.Errorf("a diff id is said only by its layer: %v", err)
 	}
 	for value, said := range map[string]string{

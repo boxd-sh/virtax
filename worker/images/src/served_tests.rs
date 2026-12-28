@@ -747,7 +747,10 @@ fn a_layer_the_registry_sends_to_a_presigned_url_fails_in_words_without_its_sign
                     None,
                     &reach,
                     Architecture::of_this_host(),
-                    stall,
+                    go::Bounds {
+                        stall,
+                        unpacked: go::Unpacked::Whole,
+                    },
                     &mut super::tests::Memory(Vec::new()),
                 ),
             ),
