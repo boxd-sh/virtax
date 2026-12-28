@@ -5442,6 +5442,9 @@ mod given_up;
 #[path = "engine/seen_named.rs"]
 mod seen_named;
 
+#[path = "engine/saved_again.rs"]
+mod saved_again;
+
 struct CrashingAtFrozen {
     inner: Arc<View>,
     armed: Arc<AtomicBool>,

@@ -335,10 +335,10 @@ impl Engine {
             InThePool::Begun(places, strays) => (places, strays),
             InThePool::Nothing(strays) => (BTreeMap::new(), strays),
         };
-        let (begun, mut strays) = begun;
+        let (mut begun, mut strays) = begun;
         let mut tries = 0;
         loop {
-            match self.save_memory_once(layer, source, &begun, &mut strays) {
+            match self.save_memory_once(layer, source, &mut begun, &mut strays) {
                 Err(EngineError::Pool(failure)) if tries < 3 => {
                     tracing::warn!(%layer, %failure, "saving a layer of memory failed; carrying on from what is safe");
                     tries += 1;
@@ -446,7 +446,7 @@ impl Engine {
         &self,
         layer: &MemoryLayerName,
         source: &dyn PageSource,
-        begun: &BTreeMap<u32, PoolPlace>,
+        begun: &mut BTreeMap<u32, PoolPlace>,
         strays: &mut Vec<PoolPlace>,
     ) -> Result<(), EngineError> {
         let started = Instant::now();
@@ -515,6 +515,9 @@ impl Engine {
                         }
                     }
                 };
+                // Held for the layer from now on: a try after this one,
+                // once a write failed, goes on in it from the record.
+                begun.insert(ordinal, place.clone());
                 vacant.insert(place);
                 self.save_saving(layer, sum, done, &places)?;
             }
