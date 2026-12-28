@@ -732,6 +732,7 @@ impl ClusterSpec {
             check_unique_name(&mut names, &node.name, "control")?;
             check_non_empty(&node.ssh, "control.ssh", &node.name)?;
             check_non_empty(&node.at, "control.at", &node.name)?;
+            check_carried(&node.at, &format!("control '{}''s at", node.name))?;
             let console = node.console_listen_addr()?;
             if let Some(api) = node.api_listen
                 && virtax_cluster::configuration::clash(api, console)

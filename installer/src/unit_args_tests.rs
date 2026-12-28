@@ -105,3 +105,31 @@ fn what_the_units_arguments_carry_renders_as_before() {
         rendered.ingress[0].ingress_env
     );
 }
+
+#[test]
+fn a_control_node_s_at_the_console_s_environment_cannot_carry_is_refused() {
+    for (at, what) in [
+        ("ctl$0.example", "a dollar sign"),
+        ("ctl\"0.example", "a double quote"),
+        ("ctl\\0.example", "a backslash"),
+    ] {
+        let text = cluster("/mnt/scratch", "eth1").replace(
+            "name = \"ctl-0\"\nssh = \"ubuntu@10.0.0.1\"\nat = \"10.0.0.1\"",
+            &format!(
+                "name = \"ctl-0\"\nssh = \"ubuntu@10.0.0.1\"\nat = {at:?}\nlisten = \"10.0.0.1\""
+            ),
+        );
+        assert!(
+            text.contains(&format!("at = {at:?}")),
+            "the file names the at"
+        );
+        let refused = match ClusterSpec::parse(&text) {
+            Ok(_) => panic!("{at:?}: an at the console's environment cannot carry is taken"),
+            Err(refused) => format!("{refused:#}"),
+        };
+        assert!(
+            refused.contains("control 'ctl-0''s at") && refused.contains(what),
+            "{at:?}: {refused}"
+        );
+    }
+}
