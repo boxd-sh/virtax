@@ -377,3 +377,78 @@ async fn a_capture_agreed_after_the_marker_is_taken_however_late_the_cut_is_made
     );
     staged.down().await;
 }
+
+/// A capture agreed after the worker's marker is taken when the last entry
+/// its node applied before the view was read is no change: here a
+/// membership's (a learner added), as an election's would be. No change is
+/// told at that entry, and the cut ends its wait at it all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_capture_agreed_after_the_marker_is_taken_when_the_view_ends_at_no_change() {
+    let mut staged = Staged::up(72).await;
+    staged.machine("mch-cut-last", SMALL).await;
+    let paused = crate::real::pause_cuts_of(&staged.real);
+    staged.stop_worker().await;
+    kill_vmm(&staged, "mch-cut-last").await;
+    staged.start_worker();
+    let reached = tokio::time::timeout(PATIENCE, async {
+        while !paused.reached.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(
+        reached.is_ok(),
+        "the worker's marker is agreed and its cut waits"
+    );
+    staged
+        .propose(cluster::change::Change::CaptureMachine(
+            cluster::CaptureMachine {
+                machine: "mch-cut-last".into(),
+                point: "pnt-cut-last".into(),
+                made: None,
+                described: None,
+                disks: vec![cluster::CapturedDisk {
+                    name: "boot".into(),
+                    disk: "dsk-pnt-cut-last".into(),
+                    live: "lyr-pnt-cut-last".into(),
+                }],
+            },
+        ))
+        .await;
+    staged
+        .control
+        .learns(&virtax_cluster::Learner::Worker(virtax_cluster::Worker {
+            name: String::from("wkr-never-there").into(),
+            at: String::from("127.0.0.1:1").into(),
+        }))
+        .await
+        .expect("the learner is added");
+    let membership = staged.control.repository().agreed().0;
+    let held = tokio::time::timeout(PATIENCE, async {
+        while staged.real.cluster().repository().agreed().0 < membership {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(held.is_ok(), "the worker's node applies the membership");
+    let asked = std::time::Instant::now();
+    paused.go.add_permits(1 << 20);
+    let point = tokio::time::timeout(PATIENCE, async {
+        loop {
+            if let Some(point) = point_of(&staged, "pnt-cut-last")
+                .filter(|point| point.ready || point.failed.is_some())
+            {
+                return point;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the point is taken or failed");
+    assert!(
+        point.ready && point.failed.is_none(),
+        "a capture agreed after the marker is taken when the view ends at a membership, in {:?}: {point:?}",
+        asked.elapsed()
+    );
+    staged.down().await;
+}

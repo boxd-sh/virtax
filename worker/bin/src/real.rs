@@ -2132,34 +2132,35 @@ fn nothing_kept_anew() -> cluster::Reported {
 
 /// The points captured by changes agreed after `at`, up to `upto`, as
 /// `changes` tells them: none when it fell behind or ended before `upto`,
-/// as then some may be missed.
+/// as then some may be missed. `upto` may be an entry that is no change (an
+/// election's, or a membership's): the wait ends once every change applied
+/// up to it is told, not at a change told at or past it.
 async fn captures_agreed_after(
     changes: &mut virtax_cluster::repository::Changes,
     at: virtax_cluster::Position,
     upto: virtax_cluster::Position,
 ) -> Option<std::collections::BTreeSet<PointId>> {
-    use tokio_stream::StreamExt;
     let mut after = std::collections::BTreeSet::new();
     if upto <= at {
         return Some(after);
     }
-    let heard = tokio::time::timeout(HEARD_AFTER_THE_MARKER, async {
-        while let Some(next) = changes.next().await {
-            let agreed = next.ok()?;
-            if agreed.at > at
-                && let Some(cluster::change::Change::CaptureMachine(capture)) =
-                    &agreed.change.change
-            {
-                after.insert(PointId::from(capture.point.as_str()));
-            }
-            if agreed.at >= upto {
-                return Some(());
-            }
+    let heard = tokio::time::timeout(HEARD_AFTER_THE_MARKER, changes.reached(upto)).await;
+    if !matches!(heard, Ok(Some(()))) {
+        return None;
+    }
+    // Every change up to `upto` is told: each is heard now, without waiting.
+    while let Some(next) = changes.told_now() {
+        let agreed = next?.ok()?;
+        if agreed.at > at
+            && let Some(cluster::change::Change::CaptureMachine(capture)) = &agreed.change.change
+        {
+            after.insert(PointId::from(capture.point.as_str()));
         }
-        None
-    })
-    .await;
-    matches!(heard, Ok(Some(()))).then_some(after)
+        if agreed.at >= upto {
+            break;
+        }
+    }
+    Some(after)
 }
 
 /// How long a cut waits to hear the changes its view already holds: they
@@ -2372,6 +2373,7 @@ impl Cluster for Real {
         // Followed from before the marker is proposed: every change agreed
         // after it is heard.
         let mut changes = self.cluster.repository().changes();
+        let installed = self.cluster.repository().snapshots_installed();
         let (decided, outcome, at) = self.report_and_wait_answered(nothing_kept_anew()).await;
         if outcome.is_none() || decided.is_err() {
             return None;
@@ -2400,6 +2402,9 @@ impl Cluster for Real {
             Some(at) => captures_agreed_after(&mut changes, at, upto).await,
             None => None,
         };
+        // A snapshot installed since the marker replaced the state whole, and
+        // told none of the changes it covers.
+        let after = after.filter(|_| self.cluster.repository().snapshots_installed() == installed);
         let after = after.unwrap_or_else(|| {
             tracing::warn!(
                 "this worker did not hear every change agreed after its marker: the captures its view holds by then are cut with those agreed before it"
