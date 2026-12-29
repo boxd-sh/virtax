@@ -146,8 +146,16 @@ fn decide(ctx: &TcContext, config: &Config, traced: [u32; 5]) -> Outcome {
     let Some(frame) = Frame::headers(ctx) else {
         return Decision::Drop(Reason::Short).into();
     };
+    // On a single node a machine's call to a public port reaches the ingress
+    // node with its own address, not the host's: one that node carried here
+    // through the port is a caller's from outside, whatever network it is on.
+    let public_call = wrapping.wrapped == wrapped::PUBLIC
+        && through != NO_INGRESS
+        && maps::single_node_address().is_some();
     match sender {
-        Some(sender) if sender.network != net.network => Decision::Drop(Reason::OtherNetwork),
+        Some(sender) if sender.network != net.network && !public_call => {
+            Decision::Drop(Reason::OtherNetwork)
+        }
         _ => deliver::to_net(
             frame,
             config,

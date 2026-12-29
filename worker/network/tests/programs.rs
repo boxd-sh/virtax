@@ -1226,6 +1226,70 @@ fn an_answer_goes_back_to_the_ingress_node_the_call_came_through_whoever_called(
     }
 }
 
+/// On a single node a machine's call to the host's address reaches the
+/// ingress node with the machine's own address: carried back through a
+/// public port to a machine on another network, it is delivered as a call
+/// from outside is, and answered back through the ingress node.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn on_a_single_node_a_machine_on_another_network_reaches_a_public_port() {
+    let mut kernel = Kernel::new();
+    kernel.single_node();
+    let run = kernel.sent_by_another_host(
+        &call(FOREIGN, 51000, protocol::TCP),
+        INGRESS,
+        wrapped::PUBLIC,
+    );
+    redirected(&run, LOOPBACK);
+    wrapped_to(
+        &kernel.sent_by_the_machine(&answer(FOREIGN, 51000, protocol::TCP)),
+        INGRESS,
+        wrapped::PUBLIC,
+    );
+}
+
+/// On a single node only what an ingress node carried through a public port
+/// passes so: a network's address otherwise reaches no other network.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn on_a_single_node_another_network_is_refused_but_through_a_public_port() {
+    let mut kernel = Kernel::new();
+    kernel.single_node();
+    dropped(
+        &kernel.sent_by_another_host(
+            &call(FOREIGN, 51000, protocol::TCP),
+            INGRESS,
+            wrapped::NORMAL,
+        ),
+        reason::OTHER_NETWORK,
+    );
+    dropped(
+        &kernel.sent_by_another_host(
+            &call(FOREIGN, 51000, protocol::TCP),
+            OTHER_WORKER,
+            wrapped::PUBLIC,
+        ),
+        reason::OTHER_NETWORK,
+    );
+}
+
+/// On a cluster of several nodes a machine's call to a public port leaves
+/// its worker under that worker's address: one carried with another
+/// network's own address is still refused.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn of_several_nodes_another_networks_address_through_a_public_port_is_refused() {
+    let mut kernel = Kernel::new();
+    dropped(
+        &kernel.sent_by_another_host(
+            &call(FOREIGN, 51000, protocol::TCP),
+            INGRESS,
+            wrapped::PUBLIC,
+        ),
+        reason::OTHER_NETWORK,
+    );
+}
+
 #[test]
 #[ignore = "needs CAP_BPF: ./check runs it with sudo"]
 fn only_the_flow_that_came_through_a_public_port_goes_back_that_way() {
