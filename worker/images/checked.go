@@ -10,7 +10,6 @@ import (
 	"sync/atomic"
 
 	v1 "github.com/google/go-containerregistry/pkg/v1"
-	"github.com/google/go-containerregistry/pkg/v1/mutate"
 )
 
 // checks keeps the first thing found wrong with an image's layers while
@@ -141,7 +140,7 @@ func (r *checkedReader) Close() (err error) {
 	return nil
 }
 
-// extracted is the files of `img` as one tar, as mutate.Extract gives them,
+// extracted is the files of `img` as one tar, as merged gives them,
 // with each layer checked against its config's diff id, and its layers'
 // unpacking ended past `most` bytes in all (none when 0). What is wrong is
 // known only once the tar has been read to its end: see ended.
@@ -166,13 +165,13 @@ func extracted(img v1.Image, most int64) (io.ReadCloser, *checks, error) {
 		}
 		checked[at] = &checkedLayer{Layer: layer, at: at, diffID: diffIDs[at], checks: found}
 	}
-	return mutate.Extract(&checkedImage{Image: img, layers: checked}), found, nil
+	return merged(&checkedImage{Image: img, layers: checked}), found, nil
 }
 
 // ended reads `from`, a tar that has been read up to its end, to the end of
-// the stream: mutate.Extract ends its tar before it tells a layer it could
-// not read, so a reader that stops at the tar's end never sees the failure.
-// Then what the layers' checks found.
+// the stream: merged ends its tar before it tells a layer it could not read,
+// so a reader that stops at the tar's end never sees the failure. Then what
+// the layers' checks found.
 func (c *checks) ended(from io.Reader) error {
 	if _, err := io.Copy(io.Discard, from); err != nil {
 		return err
