@@ -139,7 +139,7 @@ pub async fn run(flags: Flags) -> anyhow::Result<()> {
     }
     tokio::spawn(proxy::serve(
         own.name.clone(),
-        learned,
+        learned.clone(),
         proxy::Controls::new(cluster.controls().to_vec(), cluster.leading())
             .vouching(vouch)
             .from(proxy::Source::following(this.clone()).await),
@@ -158,7 +158,10 @@ pub async fn run(flags: Flags) -> anyhow::Result<()> {
         controls,
         proof,
         move || repository.said_held(),
-        report::EVERY,
+        report::Rounds {
+            every: report::EVERY,
+            learned,
+        },
         stop.clone(),
     ));
 

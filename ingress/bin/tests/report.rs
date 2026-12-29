@@ -228,7 +228,13 @@ mod among_control_nodes {
             common.controls.clone(),
             NodeProof::new(Some(&common.node_key)).expect("a key a call can carry"),
             || None,
-            Duration::from_millis(200),
+            virtax_ingress::report::Rounds {
+                every: Duration::from_millis(200),
+                learned: tokio::sync::watch::channel(std::sync::Arc::new(
+                    virtax_ingress::state::View::default(),
+                ))
+                .1,
+            },
             stop.clone(),
         ));
     }

@@ -572,6 +572,33 @@ impl ControlSession {
         }
     }
 
+    /// Waits until the cluster records ingress `name` as holding each of its
+    /// `addresses` that a range has, as it does at the node's first report
+    /// after it joined: what it holds then, and what another node holds,
+    /// which it never takes.
+    pub async fn wait_for_ingress_holds(
+        &self,
+        name: &str,
+        addresses: &[String],
+        timeout: Duration,
+    ) -> Result<Holds> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let holds = holds_of(name, addresses, &self.ranges().await?);
+            if holds.waiting.is_empty() {
+                return Ok(holds);
+            }
+            if Instant::now() >= deadline {
+                bail!(
+                    "timed out after {}s waiting for the cluster to record ingress '{name}' holding {}: a node holds its addresses from its first report after it joined",
+                    timeout.as_secs(),
+                    holds.waiting.join(", ")
+                );
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
     /// Waits until `name` is registered, `Health::Alive`, and has reported capacity (`cpus`).
     pub async fn wait_for_worker_ready(&self, name: &str, timeout: Duration) -> Result<()> {
         let deadline = Instant::now() + timeout;
@@ -974,3 +1001,65 @@ pub(crate) fn held_said(holding: &Holding) -> String {
     }
     halves.join(" and ")
 }
+
+/// What the cluster's `ranges` say of ingress `node`'s `addresses`, each
+/// once for every range whose blocks have it, as the cluster takes a node's
+/// holds: those it holds, those it does not hold yet, and those another node
+/// holds (with that node), which it never takes.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Holds {
+    pub(crate) held: Vec<String>,
+    pub(crate) waiting: Vec<String>,
+    pub(crate) another: Vec<(String, String)>,
+}
+
+pub(crate) fn holds_of(
+    node: &str,
+    addresses: &[String],
+    ranges: &[virtax_cluster::proto::Range],
+) -> Holds {
+    let mut holds = Holds::default();
+    let parsed = |text: &str| {
+        text.split_once('/')
+            .map_or(text, |(address, _)| address)
+            .parse::<std::net::IpAddr>()
+            .ok()
+    };
+    for address in addresses.iter().filter_map(|text| parsed(text)) {
+        for range in ranges {
+            let has = range
+                .blocks
+                .iter()
+                .filter_map(|block| crate::render::Block::parse(block).ok())
+                .any(|block| block.contains(address));
+            if !has {
+                continue;
+            }
+            let holders: Vec<&str> = range
+                .held
+                .iter()
+                .filter(|held| parsed(&held.address) == Some(address))
+                .map(|held| held.by.as_str())
+                .collect();
+            let said = address.to_string();
+            if holders.contains(&node) {
+                holds.held.push(said);
+            } else if let Some(by) = holders.first() {
+                holds.another.push((said, (*by).to_owned()));
+            } else {
+                holds.waiting.push(said);
+            }
+        }
+    }
+    for list in [&mut holds.held, &mut holds.waiting] {
+        list.sort();
+        list.dedup();
+    }
+    holds.another.sort();
+    holds.another.dedup();
+    holds
+}
+
+#[cfg(test)]
+#[path = "holds_tests.rs"]
+mod holds_tests;
