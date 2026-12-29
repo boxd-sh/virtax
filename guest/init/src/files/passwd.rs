@@ -98,6 +98,12 @@ pub(crate) fn from_tables(users: &[u8], groups: &[u8], written: &str) -> Result<
     })
 }
 
+/// The machine's tables of users and of groups, each read in `root` as
+/// [`table`] reads it.
+pub(crate) fn tables(root: BorrowedFd<'_>) -> (Vec<u8>, Vec<u8>) {
+    (table(root, PASSWD), table(root, GROUP))
+}
+
 /// The table at `path` in the machine, as bytes: empty when there is none,
 /// when it is no regular file, or when it cannot be read.
 fn table(root: BorrowedFd<'_>, path: &'static str) -> Vec<u8> {
@@ -165,7 +171,12 @@ fn membership(fields: &[&[u8]], wanted: &[u8]) -> Option<u32> {
     listed.then_some(*gid).and_then(number)
 }
 
+/// A table's id field: its digits only, as a number; a sign or anything
+/// else in it is no id.
 fn number(field: &[u8]) -> Option<u32> {
+    if field.is_empty() || !field.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
     std::str::from_utf8(field).ok()?.parse().ok()
 }
 
