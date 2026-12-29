@@ -3941,6 +3941,25 @@ struct CannotBuild(String);
 #[error("{0}")]
 struct ChangeUnderWay(String);
 
+/// A hold not begun because a disk of the machine waits for room in the
+/// pool: the stop of its rings, which taking its state asks, waits on that
+/// write, the machine held still all the while. A capture and a hibernation
+/// wait, the machine running on; a move is called off. All go through once
+/// there is room.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "it is not held still while a disk of it waits for room in the pool, and goes through once there is room: {0}"
+)]
+struct WaitsForRoom(String);
+
+/// What a disk of machine `id` waiting for room in the pool says, as the
+/// storage server last told: none when none waits. Room on this worker's own
+/// disk holds up no hold: what the machine handed over when it was held
+/// still is written there, room or not, and answered.
+fn waits_for_room(id: &MachineId) -> Option<String> {
+    waiting::reason(id, waiting::Source::PoolRoom)
+}
+
 fn refused(what: &'static str) -> impl FnOnce(tonic::Status) -> anyhow::Error {
     move |status| anyhow!("the vmm refused to {what}: {}", status.message())
 }
@@ -9393,7 +9412,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     failures.push((point, Unthrough::Failed(format!("{error:#}"))));
                 }
                 Err(error) => {
-                    tracing::error!(%point, "{error:#}");
+                    match error.is::<WaitsForRoom>() {
+                        true => tracing::info!(%point, "{error:#}"),
+                        false => tracing::error!(%point, "{error:#}"),
+                    }
                     // The points asked after it are not held still
                     // before it: nothing but a point's own hold
                     // freezes the layer it names as a disk's top.
@@ -12345,6 +12367,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         }) {
             return Err(anyhow::Error::new(ChangeUnderWay(why)));
         }
+        if let Some(why) = waits_for_room(id) {
+            return Err(anyhow::Error::new(WaitsForRoom(why)));
+        }
         // The disks this hold takes: a capture's, those its point names as
         // its vmm holds them, so that a disk plugged since the ask is not in
         // it and one gone since is missing from its word; the machine's, as
@@ -13037,7 +13062,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         waiting::over(id, waiting::Source::Hibernation);
                         taken
                     }
-                    Err(error) if error.is::<ChangeUnderWay>() => {
+                    Err(error) if error.is::<ChangeUnderWay>() || error.is::<WaitsForRoom>() => {
                         let why = format!("its hibernation waits: {error}");
                         tracing::info!(%id, "{why}");
                         waiting::says(id, waiting::Source::Hibernation, why);
@@ -13347,6 +13372,17 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 "{to} can never run the machine, as it said before in this run of it: {why}"
             );
             tracing::warn!(%id, %to, "the move is called off: {why}");
+            self.stay(id, wanted, to, &why, None).await;
+            return Ok(());
+        }
+        // A disk that waits for room would hold the machine still at the
+        // switch for as long as the stop of its rings waits on that write:
+        // the move is called off before anything is held, and asked again.
+        if let Some(why) = waits_for_room(id) {
+            let why = format!(
+                "the move is called off before the machine is held still, as a disk of it waits for room in the pool: {why}"
+            );
+            tracing::info!(%id, %to, "{why}");
             self.stay(id, wanted, to, &why, None).await;
             return Ok(());
         }

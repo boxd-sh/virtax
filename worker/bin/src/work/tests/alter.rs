@@ -1197,6 +1197,182 @@ async fn a_capture_while_a_disk_in_use_leaves_is_not_taken_and_says_why() {
     trial.end().await;
 }
 
+/// How many times the vmm holding machine `id` was ordered to pause it.
+fn pauses_of(processes: &FakeProcesses, id: &str) -> usize {
+    processes
+        .running
+        .lock()
+        .unwrap()
+        .values()
+        .filter_map(|(_, vmm)| {
+            let held = vmm.0.lock().unwrap();
+            held.holding
+                .as_ref()
+                .filter(|(machine, _)| machine.id == id)
+                .map(|_| held.pauses)
+        })
+        .sum()
+}
+
+/// What a disk waiting for room in the pool says, when the cluster cannot
+/// say how much room there is.
+const WAITS_FOR_ROOM: &str = "its disk waits for room in the pool to be freed";
+
+/// A capture asked while a disk of the machine waits for room in the pool
+/// never holds the machine still: the stop of the disk's rings would wait on
+/// that write. It waits, the machine running on and saying why, and is taken
+/// once there is room.
+#[tokio::test]
+async fn a_capture_while_a_disk_waits_for_room_never_pauses_the_machine_and_is_taken_once_there_is_room()
+ {
+    let name = "captured-waits-for-room";
+    let trial = running_named(name, None).await;
+    trial.local.at_the_tenth_rules();
+    let id = MachineId::from(name);
+    waiting::says(&id, waiting::Source::PoolRoom, WAITS_FOR_ROOM);
+    captured(&trial, name, "p-waits-for-room").await;
+    let said = tokio::time::timeout(Duration::from_secs(9), async {
+        loop {
+            if let Some(words) = waiting::reason(&id, waiting::Source::Capture) {
+                return words;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the capture says why it waits");
+    assert_eq!(
+        said,
+        format!(
+            "its capture as point p-waits-for-room has not gone through yet, and is tried again: it is not held still while a disk of it waits for room in the pool, and goes through once there is room: {WAITS_FOR_ROOM}"
+        )
+    );
+    // Passes go by while the disk waits: none holds the machine still.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        pauses_of(&trial.processes, name),
+        0,
+        "the machine is never paused while its disk waits for room"
+    );
+    let state = trial.local.state();
+    assert!(
+        state.points[&PointId::from("p-waits-for-room")]
+            .taken
+            .is_none()
+    );
+    assert_eq!(state.machines[&id].phase, Phase::Running);
+    drop(state);
+    waiting::over(&id, waiting::Source::PoolRoom);
+    tokio::time::timeout(Duration::from_secs(9), async {
+        while trial.local.state().points[&PointId::from("p-waits-for-room")]
+            .taken
+            .is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the capture is taken once there is room");
+    assert_eq!(waiting::reason(&id, waiting::Source::Capture), None);
+    trial.end().await;
+}
+
+/// A capture asked while a disk of the machine waits for room on this
+/// worker's own disk is taken at once: the storage server writes what the
+/// machine handed over when it was held still, room or not, so the hold is
+/// not kept waiting.
+#[tokio::test]
+async fn a_capture_while_a_disk_waits_for_room_on_the_workers_own_disk_is_taken_at_once() {
+    let name = "captured-waits-for-disk-room";
+    let trial = running_named(name, None).await;
+    trial.local.at_the_tenth_rules();
+    let id = MachineId::from(name);
+    waiting::says(
+        &id,
+        waiting::Source::DiskRoom,
+        "its disk waits for room on the worker worker-0's own disk, which has 1 GiB free, under the 20 GiB it keeps for itself",
+    );
+    captured(&trial, name, "p-waits-for-disk-room").await;
+    tokio::time::timeout(Duration::from_secs(9), async {
+        while trial.local.state().points[&PointId::from("p-waits-for-disk-room")]
+            .taken
+            .is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the capture is taken while the disk waits for room on the worker's disk");
+    assert_eq!(pauses_of(&trial.processes, name), 1, "held still once");
+    assert_eq!(waiting::reason(&id, waiting::Source::Capture), None);
+    waiting::over(&id, waiting::Source::DiskRoom);
+    trial.end().await;
+}
+
+/// A hibernation asked while a disk of the machine waits for room in the
+/// pool does not hold the machine still: it waits, saying so, the machine
+/// running on, and the machine is hibernated once there is room.
+#[tokio::test]
+async fn a_hibernation_while_a_disk_waits_for_room_waits_with_the_machine_running_and_then_goes_on()
+{
+    let name = "hibernated-waits-for-room";
+    let trial = running_named(name, None).await;
+    let id = MachineId::from(name);
+    waiting::says(&id, waiting::Source::PoolRoom, WAITS_FOR_ROOM);
+    wanted_in(&trial, name, Phase::Hibernated).await;
+    assert_eq!(
+        hibernation_waits(name).await,
+        format!(
+            "its hibernation waits: it is not held still while a disk of it waits for room in the pool, and goes through once there is room: {WAITS_FOR_ROOM}"
+        )
+    );
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(pauses_of(&trial.processes, name), 0, "never held still");
+    assert_eq!(trial.local.state().machines[&id].phase, Phase::Running);
+    waiting::over(&id, waiting::Source::PoolRoom);
+    settled_in(&trial, name, Phase::Hibernated, Phase::Hibernated).await;
+    assert!(!waiting::holds(&id, waiting::Source::Hibernation));
+    trial.end().await;
+}
+
+/// A move of a machine a disk of which waits for room in the pool is called
+/// off before anything is held, saying so: the switch would hold the machine
+/// still for as long as the stop of the disk's rings waits on that write.
+#[tokio::test]
+async fn a_move_while_a_disk_waits_for_room_is_called_off_before_it_begins() {
+    let name = "moved-waits-for-room";
+    let trial = running_named(name, None).await;
+    let id = MachineId::from(name);
+    waiting::says(&id, waiting::Source::PoolRoom, WAITS_FOR_ROOM);
+    change_named(&trial.local, name, &|m| m.moving = Some("worker-1".into()));
+    let stayed = tokio::time::timeout(Duration::from_secs(9), async {
+        loop {
+            let stayed: Vec<String> = trial
+                .local
+                .stayed()
+                .into_iter()
+                .filter(|(of, _)| *of == id)
+                .map(|(_, why)| why)
+                .collect();
+            if !stayed.is_empty() {
+                return stayed;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the move is called off");
+    assert_eq!(
+        stayed,
+        [format!(
+            "the move is called off before the machine is held still, as a disk of it waits for room in the pool: {WAITS_FOR_ROOM}"
+        )]
+    );
+    assert_eq!(pauses_of(&trial.processes, name), 0, "nothing was held");
+    waiting::over(&id, waiting::Source::PoolRoom);
+    trial.end().await;
+}
+
 /// A move of a machine whose disk in use is leaving it is called off before
 /// it begins, saying so: the machine is never switched with a change under
 /// way, and the move can be asked again once the change is done.
