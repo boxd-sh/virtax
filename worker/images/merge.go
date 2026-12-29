@@ -23,8 +23,9 @@ const (
 
 // merged is the files of `img`'s layers as one tar, merged as the image
 // specification has them. It is mutate.Extract of go-containerregistry
-// v0.20.2 in all but one thing, an opaque directory, which that does not
-// know: the same layers read in the same order, from the topmost down, each
+// v0.20.2 in all but two things: an opaque directory, which that does not
+// know, and a whiteout that names no sibling, which that applies to its own
+// directory or the one above: the same layers read in the same order, from the topmost down, each
 // entry taken from the first layer that names it, names cleaned, headers
 // kept as their layer has them (owner, mode, times, links) and written as
 // PAX, a file that replaces a directory hiding what was below in it, and the
@@ -78,6 +79,16 @@ func merge(img v1.Image, w io.Writer) error {
 			removed := strings.HasPrefix(base, whiteout)
 			if removed {
 				base = base[len(whiteout):]
+				// A whiteout names a sibling in its directory. One whose rest
+				// names none ("", "." or "..") would remove its own directory
+				// or the one above it, which no tool writes and the
+				// specification does not have: it is passed over, neither
+				// applied nor written to the disk. Not refused: the image
+				// stays usable, and nothing of it is lost but a name that
+				// could never be a file.
+				if base == "" || base == "." || base == ".." {
+					continue
+				}
 			}
 			name := filepath.Join(dir, base)
 			if header.Typeflag == tar.TypeDir {

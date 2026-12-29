@@ -188,3 +188,15 @@ func TestWithNoOpaqueDirectoryTheTarIsMutateExtractsByteForByte(t *testing.T) {
 		}
 	}
 }
+
+// A whiteout whose rest names no sibling (".wh.", ".wh..", ".wh...") is no
+// whiteout: it removes neither its own directory nor the one above it, and
+// is not written to the disk either.
+func TestAWhiteoutThatNamesNoSiblingRemovesNothing(t *testing.T) {
+	below := layerOf(t, entry{name: "app/"}, entry{name: "app/a", text: "a"},
+		entry{name: "app/sub/"}, entry{name: "app/sub/b", text: "b"})
+	above := layerOf(t, entry{name: "app/sub/.wh."}, entry{name: "app/sub/.wh.."}, entry{name: "app/sub/.wh..."})
+	same(t, files(t, below, above), map[string]string{
+		"app": "/", "app/a": "a", "app/sub": "/", "app/sub/b": "b",
+	})
+}
