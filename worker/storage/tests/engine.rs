@@ -8383,6 +8383,11 @@ fn a_checkpoint_slot_read_whole_twice_with_one_sequence_is_refused_naming_both()
     let mut model = Model::new(8 * MIB);
     {
         let engine = place.worker("worker-0");
+        // Only this test's own second place is in play: a copy of the newest
+        // checkpoint into the other slot, landing as it settles, would bring
+        // a newer one into this slot after it, which then reads whole with
+        // the higher sequence and is rightly taken.
+        engine.hold_copies(true);
         let disk = engine.warm(&volume).expect("warm");
         written_through_checkpoints(&engine, &mut model, &disk, 2, 10);
         engine
