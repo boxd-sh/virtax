@@ -1197,3 +1197,29 @@ async fn a_vmm_built_ahead_restores_a_state_only_over_the_assets_it_names() {
         .expect_err("a state naming its assets wrongly is not restored");
     assert_eq!(wrong.code(), tonic::Code::InvalidArgument);
 }
+
+/// A start or a restore that fails for a register this host does not take
+/// says so with the register named (NotTaken), under whatever context it
+/// gathered on its way; any other still cannot start.
+#[test]
+fn a_register_this_host_does_not_take_is_said_as_such_and_any_other_failure_cannot_start() {
+    let refused =
+        anyhow::Error::new(crate::vm::NotTaken(String::from("MSR 0x3a"))).context("processor 0");
+    let status = super::not_started(&refused);
+    let not = virtax_program::failure_detail::<proto::NotTaken>(&status, "virtax.vmm.NotTaken")
+        .expect("named as a register not taken");
+    assert_eq!(not.register, "MSR 0x3a");
+    assert!(
+        status
+            .message()
+            .contains("this host does not take the machine's MSR 0x3a")
+    );
+    let other = super::not_started(&anyhow::anyhow!("no room"));
+    assert!(
+        virtax_program::failure_detail::<virtax_machine::proto::CannotStart>(
+            &other,
+            "virtax.machine.CannotStart"
+        )
+        .is_some()
+    );
+}

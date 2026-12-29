@@ -12,7 +12,7 @@ use tempfile::TempDir;
 
 /// The lines of a kernel's configuration that build in everything a worker
 /// uses of it, an endpoint's too.
-pub(crate) const A_WORKER_S_KERNEL: &str = "CONFIG_DUMMY=y\nCONFIG_GENEVE=y\nCONFIG_TUN=y\nCONFIG_VHOST_NET=y\nCONFIG_NF_TABLES=y\nCONFIG_NFT_NAT=y\nCONFIG_NFT_MASQ=y\nCONFIG_NFT_SOCKET=y\nCONFIG_NF_SOCKET_IPV4=y\nCONFIG_VXLAN=y\nCONFIG_NFT_FIB_INET=y\nCONFIG_NF_TABLES_IPV4=y\nCONFIG_NF_TABLES_INET=y\nCONFIG_VETH=y\nCONFIG_BPF_SYSCALL=y\nCONFIG_NET_XGRESS=y\n";
+pub(crate) const A_WORKER_S_KERNEL: &str = "CONFIG_DUMMY=y\nCONFIG_GENEVE=y\nCONFIG_TUN=y\nCONFIG_VHOST_NET=y\nCONFIG_NF_TABLES=y\nCONFIG_NFT_NAT=y\nCONFIG_NFT_MASQ=y\nCONFIG_NFT_SOCKET=y\nCONFIG_NF_SOCKET_IPV4=y\nCONFIG_VXLAN=y\nCONFIG_NFT_FIB_INET=y\nCONFIG_NF_TABLES_IPV4=y\nCONFIG_NF_TABLES_INET=y\nCONFIG_VETH=y\nCONFIG_BPF_SYSCALL=y\nCONFIG_NET_XGRESS=y\nCONFIG_NF_CT_NETLINK=y\n";
 
 const RUNNING: &str = "6.18.0-boxd5";
 
@@ -543,5 +543,24 @@ fn an_ingress_node_with_an_edge_card_is_warned_of_a_kernel_without_the_socket_ma
     assert!(
         !passed && said.contains("warning: kernel") && said.contains("(CONFIG_GENEVE)"),
         "{said}"
+    );
+}
+
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
+#[test]
+fn a_worker_s_kernel_without_conntrack_s_netlink_is_refused_naming_it() {
+    let (passed, said, _) = judged(Some(&without(&["NF_CT_NETLINK"])), &[], WORKER);
+    assert!(!passed);
+    assert!(
+        said.contains("the kernel's nf_conntrack_netlink driver, for forgetting the host's tracking of a machine's connections when its address goes to another machine, which this kernel is built without (CONFIG_NF_CT_NETLINK)"),
+        "{said}"
+    );
+    let modular = A_WORKER_S_KERNEL.replace("CONFIG_NF_CT_NETLINK=y", "CONFIG_NF_CT_NETLINK=m");
+    assert!(
+        judged(Some(&modular), &["nf_conntrack_netlink"], WORKER).0,
+        "a module of it is had"
     );
 }

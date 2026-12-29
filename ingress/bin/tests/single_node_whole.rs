@@ -200,6 +200,8 @@ fn worker_settings(names: &Names) -> Settings {
         largest_segments: Vec::new(),
         endpoint: None,
         single_node: Some(names.host_pins.clone()),
+        owners: None,
+        single_node_ingress: false,
     }
 }
 
@@ -220,6 +222,8 @@ fn ingress_settings(names: &Names) -> Settings {
         largest_segments: Vec::new(),
         endpoint: None,
         single_node: None,
+        owners: None,
+        single_node_ingress: false,
     }
 }
 
@@ -238,6 +242,7 @@ fn net(address: Ipv4Addr, place: Place) -> NetRoute {
 
 fn worker_routes() -> Routes {
     Routes {
+        held: Vec::new(),
         nets: vec![
             net(
                 MACHINE,
@@ -283,6 +288,7 @@ fn public(port: u16) -> PublicRoute {
 
 fn ingress_routes(ports: &[u16]) -> Routes {
     Routes {
+        held: Vec::new(),
         nets: vec![
             net(MACHINE, Place::On { worker: WORKER }),
             net(OTHER, Place::On { worker: WORKER }),

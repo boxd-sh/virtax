@@ -372,6 +372,7 @@ impl Bench {
                     build: virtax_cluster::BUILD.to_owned(),
                     applies: Some(virtax_cluster::APPLIES),
                     size: None,
+                    of_itself: false,
                 }))
                 .await;
         }
@@ -610,6 +611,7 @@ impl Bench {
     async fn raise(&self, to: u32) {
         if let Err(why) = self
             .try_propose(cluster::change::Change::RaiseRules(cluster::RaiseRules {
+                controls: Vec::new(),
                 to,
                 judged: Vec::new(),
             }))

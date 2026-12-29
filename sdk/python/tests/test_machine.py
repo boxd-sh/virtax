@@ -270,3 +270,15 @@ def test_asyncio(control: str) -> None:
                 raise AssertionError("not refused")
 
     asyncio.run(run())
+
+
+def test_a_machine_of_more_than_64_processors_is_refused_and_nothing_is_made(control: str) -> None:
+    with virtax.Client(control, proof="vk_test") as client:
+        before = len(client.machine.list())
+        for options in ({"cpus": 65}, {"cpus": 1, "most": virtax.MostGiven(cpus=128)}):
+            with pytest.raises(virtax.Invalid) as refused:
+                made(client, **options)
+            asked = options.get("cpus") if "most" not in options else 128
+            assert refused.value.failure == virtax.TooManyProcessors(cpus=asked), refused.value.failure  # type: ignore[arg-type]
+        assert len(client.machine.list()) == before
+        assert made(client, cpus=1, most=virtax.MostGiven(cpus=64)).shape.most is not None

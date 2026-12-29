@@ -25,7 +25,7 @@ use user::{answer, as_user};
 use walk::Given;
 
 pub use passwd::Unresolved;
-pub(crate) use passwd::from_tables;
+pub(crate) use passwd::{from_tables, tables};
 pub use served::Served;
 pub use user::{Place, User};
 pub(crate) use walk::in_root;

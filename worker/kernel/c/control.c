@@ -16,6 +16,20 @@ static uint hold_write;
 module_param(hold_write, uint, 0600);
 MODULE_PARM_DESC(hold_write, "for tests: 1 holds the next write() before it lays anything, reading 2 while held, until set to 0");
 
+/*
+ * For the module's tests: set to N, the next region is named as the N-th of
+ * a module loaded anew, its load drawn again and its count N; it reads 0
+ * once that region is named.
+ */
+static ulong as_loaded_anew;
+module_param(as_loaded_anew, ulong, 0600);
+MODULE_PARM_DESC(as_loaded_anew, "for tests: N names the next region as the N-th of a module loaded anew");
+
+u64 virtax_names_as_loaded_anew(void)
+{
+	return xchg(&as_loaded_anew, 0);
+}
+
 void virtax_hold_write(void)
 {
 	if (cmpxchg(&hold_write, 1, 2) != 1)

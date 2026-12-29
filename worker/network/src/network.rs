@@ -227,6 +227,12 @@ pub struct Network {
     /// of the first's own openings, their count or its refusal; one that
     /// comes back as the same machine's (a wake) keeps them.
     last_owners: HashMap<Ipv4Addr, String>,
+    /// The addresses whose host's connection tracking is still to be
+    /// forgotten: their nets are not written until it is.
+    tracking_to_forget: BTreeSet<Ipv4Addr>,
+    /// Whether the host's tracking of the machines this program does not
+    /// name has been swept once, as the maps' own connections are.
+    tracking_swept: bool,
     /// The addresses that left their machine, whose connections are still to
     /// be forgotten: walked by the worker outside the network's lock.
     to_forget: Arc<Mutex<Marks>>,
@@ -347,6 +353,60 @@ pub struct FoundTap {
 /// over `before`: those that no longer have a net in the routes, and those
 /// whose net now belongs to another machine. An owner nobody named is
 /// never taken for a change.
+/// The last owner of each address, as a program before kept them at `path`:
+/// none when nothing was kept (a first start), and what of it reads when part
+/// does not.
+fn owners_kept(path: &std::path::Path) -> HashMap<Ipv4Addr, String> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    text.lines()
+        .filter_map(|line| {
+            let (address, owner) = line.split_once(' ')?;
+            Some((address.parse().ok()?, owner.to_owned()))
+        })
+        .filter(|(_, owner): &(Ipv4Addr, String)| !owner.is_empty())
+        .collect()
+}
+
+/// Keeps `owners` at `path` whole: written aside, then put in its place.
+fn keep_owners(path: &std::path::Path, owners: &HashMap<Ipv4Addr, String>) -> std::io::Result<()> {
+    let mut lines: Vec<String> = owners
+        .iter()
+        .map(|(address, owner)| format!("{address} {owner}\n"))
+        .collect();
+    lines.sort();
+    let aside = path.with_extension("new");
+    std::fs::write(&aside, lines.concat())?;
+    std::fs::rename(&aside, path)
+}
+
+#[cfg(test)]
+mod owners_kept_tests {
+    use super::*;
+
+    /// What a program keeps of the last owners is read back whole at the
+    /// next start; a file not there, or a line that does not read, gives
+    /// what of it reads.
+    #[test]
+    fn the_last_owners_kept_are_read_back_at_the_next_start() {
+        let kept = tempfile::tempdir().expect("a directory");
+        let path = kept.path().join("owners");
+        assert!(owners_kept(&path).is_empty(), "a first start");
+        let owners = HashMap::from([
+            (Ipv4Addr::new(10, 64, 0, 6), String::from("machine-a")),
+            (Ipv4Addr::new(10, 64, 0, 7), String::from("machine-b")),
+        ]);
+        keep_owners(&path, &owners).expect("kept");
+        assert_eq!(owners_kept(&path), owners);
+        std::fs::write(&path, "10.64.0.6 machine-a\nnot a line\n10.64.0.9 \n").expect("written");
+        assert_eq!(
+            owners_kept(&path),
+            HashMap::from([(Ipv4Addr::new(10, 64, 0, 6), String::from("machine-a"))])
+        );
+    }
+}
+
 pub(crate) fn no_longer_theirs(
     before: &HashMap<Ipv4Addr, String>,
     routes: &[NetRoute],
@@ -373,6 +433,18 @@ impl Network {
     }
 
     pub(crate) fn open_with(settings: Settings, object: &[u8]) -> Result<Self, Error> {
+        // An address that changes its machine has the host's tracking of its
+        // connections forgotten before its new machine's net is written, and
+        // its net is left out until that can be done: a host whose kernel
+        // cannot be asked (the kernel loads its module at the first request,
+        // where it has one) would cut off every such address, so it is said
+        // here, at the start, and not first at the change.
+        if settings.outside.is_some() && !crate::conntrack::answers() {
+            error!(
+                module = crate::conntrack::MODULE,
+                "the host's kernel answers no connection tracking over netlink: an address that another machine has from now on is cut off until it does (its kernel needs nf_conntrack_netlink, built in or as a module)"
+            );
+        }
         if settings.name_servers.len() > MOST_NAME_SERVERS {
             return Err(Error::NameServers(settings.name_servers.len()));
         }
@@ -460,6 +532,11 @@ impl Network {
             "the host's own addresses are kept from the machines before any program is attached"
         );
         let watch = Watch::start(Arc::clone(&nodes), changes);
+        let last_owners = settings
+            .owners
+            .as_deref()
+            .map(owners_kept)
+            .unwrap_or_default();
         let mut network = Self {
             _held: held,
             ebpf,
@@ -475,7 +552,9 @@ impl Network {
             names_swept: false,
             settings,
             owners: HashMap::new(),
-            last_owners: HashMap::new(),
+            last_owners,
+            tracking_to_forget: BTreeSet::new(),
+            tracking_swept: false,
             to_forget: Arc::default(),
             swept: false,
             may_sweep: false,
@@ -925,7 +1004,11 @@ impl Network {
             mtu: self.settings.mtu,
             servers: u8::try_from(self.settings.name_servers.len())
                 .map_err(|_| Error::NameServers(self.settings.name_servers.len()))?,
-            flags: 0,
+            flags: if self.settings.single_node_ingress {
+                maps::flags::SINGLE_NODE
+            } else {
+                0
+            },
             name_servers,
         };
         let failed = |source| Error::Map {
@@ -1630,6 +1713,7 @@ impl Network {
             .chain(routes.services.iter().copied())
             .map(|address| (address.octets(), 1))
             .collect();
+        self.forget_the_hosts_tracking(&routes.nets, &routes.held, &mut nets);
         bring(&mut self.ebpf, names::NETS, &nets, entries::replaces)?;
         let own: Vec<NetRoute> = routes
             .nets
@@ -1713,8 +1797,25 @@ impl Network {
                 info!(addresses = ?anew, gone, "the own openings of machines whose addresses another machine has now are forgotten");
             }
         }
+        let mut changed = false;
         for (address, owner) in &self.owners {
-            self.last_owners.insert(*address, owner.clone());
+            // An address whose host's tracking is still to be forgotten
+            // keeps its old owner here, and so in the file, until the forget
+            // has gone through: a start before it then sees the change of
+            // owner again.
+            if self.tracking_to_forget.contains(address) {
+                continue;
+            }
+            if self.last_owners.get(address) != Some(owner) {
+                self.last_owners.insert(*address, owner.clone());
+                changed = true;
+            }
+        }
+        if changed
+            && let Some(path) = &self.settings.owners
+            && let Err(error) = keep_owners(path, &self.last_owners)
+        {
+            warn!(path = %path.display(), error = %error, "the last owner of each address is not kept for the next start: a change of owner while the program is not running would not be seen then");
         }
         bring(&mut self.ebpf, names::EGRESS, &egresses, entries::always)?;
         bring(&mut self.ebpf, names::HOSTS, &hosts, entries::always)?;
@@ -1965,6 +2066,85 @@ impl Network {
         Arc::clone(&self.to_forget)
     }
 
+    /// Before the nets are written: the host kernel's tracking of each address
+    /// another machine has now (than the one this worker saw last) is
+    /// forgotten, so that nothing the outside still sends to the old owner,
+    /// and nothing the new one sends in a connection the old one opened,
+    /// passes once the new owner's net is there. A move and a hibernation
+    /// keep it: the address stays its machine's. Once after the program
+    /// starts, as the maps' own connections are swept, the tracking of every
+    /// address of the machines' block no net names is forgotten too. An
+    /// address whose tracking cannot be forgotten has its net left out of
+    /// `nets`, said loudly, and is tried again at the next pass.
+    fn forget_the_hosts_tracking(
+        &mut self,
+        routes: &[NetRoute],
+        held: &[Ipv4Addr],
+        nets: &mut HashMap<Address, maps::Net>,
+    ) {
+        // Only where the host translates its machines' connections to the
+        // outside, a worker's: an ingress node's host has no tracking of
+        // them, and there a failure would leave the new owner's net out of
+        // what its public ports reach.
+        if self.settings.outside.is_none() {
+            return;
+        }
+        let owned: HashMap<Ipv4Addr, &str> = routes
+            .iter()
+            .filter(|net| net.scope == Scope::Cluster && !net.owner.is_empty())
+            .map(|net| (net.address, net.owner.as_str()))
+            .collect();
+        for (address, owner) in &owned {
+            if self
+                .last_owners
+                .get(address)
+                .is_some_and(|last| last != owner)
+            {
+                self.tracking_to_forget.insert(*address);
+            }
+        }
+        let sweep = self.may_sweep && !self.tracking_swept;
+        if self.tracking_to_forget.is_empty() && !sweep {
+            return;
+        }
+        let block = self.settings.addresses;
+        let gateway = self.settings.gateway;
+        let to_forget = &self.tracking_to_forget;
+        // The sweep spares every address a machine of the cluster holds, in
+        // any scope and phase: a hibernated machine's connections live
+        // through a worker's restart, and a connected network's machine in
+        // the block is a machine as any other.
+        let spared: BTreeSet<Ipv4Addr> = routes
+            .iter()
+            .map(|net| net.address)
+            .chain(held.iter().copied())
+            .collect();
+        let forgotten = crate::conntrack::forget(|address| {
+            to_forget.contains(&address)
+                || (sweep
+                    && block.contains(address)
+                    && address != gateway
+                    && !spared.contains(&address))
+        });
+        match forgotten {
+            Ok(forgotten) => {
+                if forgotten > 0 || !self.tracking_to_forget.is_empty() {
+                    info!(addresses = ?self.tracking_to_forget, swept = sweep, forgotten, "the host's tracking of the connections of addresses another machine has now is forgotten");
+                }
+                self.tracking_to_forget.clear();
+                if sweep {
+                    self.tracking_swept = true;
+                }
+            }
+            Err(error) => {
+                for address in &self.tracking_to_forget {
+                    nets.remove(&address.octets());
+                }
+                error!(error = %error, addresses = ?self.tracking_to_forget, "the host's tracking of the connections of addresses another machine has now cannot be forgotten: their nets are not written, so nothing reaches their new machines, and it is tried again at the next pass");
+            }
+        }
+    }
+
     /// Forgets one connection the programs keep, `key` of the map `map`,
     /// unless its machine's address has an owner again: a forget that runs
     /// late never takes a new owner's connections. Whether it forgot it.
@@ -2141,6 +2321,44 @@ impl Network {
                 }),
         );
         Ok(Connections { public, outside })
+    }
+
+    /// Whether the routes last applied still give a public port to `flow`'s
+    /// machine at its port and transport: a public flow kept from before is
+    /// that machine's only while so. None applied yet gives none.
+    pub fn publishes(&self, flow: &crate::Flow) -> bool {
+        self.published.as_ref().is_some_and(|published| {
+            published.contains(&maps::Published {
+                machine: flow.machine.octets(),
+                machine_port: flow.machine_port.to_be_bytes(),
+                protocol: entries::protocol(flow.transport),
+                _pad: 0,
+            })
+        })
+    }
+
+    /// Whether the routes last applied still have the public port `public`
+    /// point at `flow`'s machine at its port and transport: a kept public
+    /// flow's answers leave under that port only while so. None known yet
+    /// gives none.
+    pub fn points(&self, flow: &crate::Flow, public: std::net::SocketAddrV4) -> bool {
+        self.pointed.as_ref().is_some_and(|pointed| {
+            pointed.contains(&maps::Pointed {
+                machine: flow.machine.octets(),
+                public: public.ip().octets(),
+                machine_port: flow.machine_port.to_be_bytes(),
+                public_port: public.port().to_be_bytes(),
+                protocol: entries::protocol(flow.transport),
+                _pad: [0; 3],
+            })
+        })
+    }
+
+    /// The machine whose address `address` is, as the routes last applied
+    /// say: once it is, nothing the forgetting of an address that left its
+    /// machine does takes what is carried for it.
+    pub fn owner_of(&self, address: Ipv4Addr) -> Option<&str> {
+        self.owners.get(&address).map(String::as_str)
     }
 
     pub fn carry(&mut self, connections: &Connections, left_behind: Duration) -> Result<(), Error> {

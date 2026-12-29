@@ -77,8 +77,20 @@ pub async fn run(flags: Flags) -> anyhow::Result<()> {
         ),
         None => {
             let cluster = Cluster::start(node, common, &own.keep.join("ingress")).await?;
-            let learned =
-                cluster::learn(Arc::clone(cluster.repository()), kek, ranges, stop.clone());
+            // The machines' calls a public port's or a host's from is judged
+            // by: on several nodes under their workers' addresses. Never
+            // without a block: the fence fails closed.
+            let machines = Some(cluster::Machines {
+                block: machines_block(addresses.as_str())?,
+                single_node: flags.single_node_pins.is_some(),
+            });
+            let learned = cluster::learn(
+                Arc::clone(cluster.repository()),
+                kek,
+                ranges,
+                machines,
+                stop.clone(),
+            );
             (cluster, learned)
         }
     };
@@ -109,6 +121,7 @@ pub async fn run(flags: Flags) -> anyhow::Result<()> {
                 flags.pins.clone(),
                 &answered_from,
                 &largest_segments,
+                flags.single_node_pins.is_some(),
             )?,
             own.name.clone(),
             ingress.dns.as_ref().map(|dns| dns.address),
@@ -204,5 +217,45 @@ mod joins_tests {
         assert!(joins_the_network(false, std::slice::from_ref(&card)));
         assert!(joins_the_network(true, std::slice::from_ref(&card)));
         assert!(!joins_the_network(true, &[]));
+    }
+}
+
+/// The cluster's machines' block as this node's programs read it
+/// (`public::settings`): its network, whatever address of it was written.
+/// One that cannot be read at all stops the node, as those settings do.
+pub fn machines_block(written: &str) -> anyhow::Result<addresses::AddressBlock> {
+    let block: virtax_network::Block = written.parse().map_err(|error| {
+        anyhow::anyhow!("the machines' block {written:?} cannot be read: {error}")
+    })?;
+    let network = std::net::Ipv4Addr::from_bits(block.address().to_bits() & block.mask().to_bits());
+    format!("{network}/{}", block.prefix())
+        .parse()
+        .map_err(|error| anyhow::anyhow!("the machines' block {written:?} cannot be read: {error}"))
+}
+
+#[cfg(test)]
+mod machines_block_tests {
+    /// The fence's block is read as the programs read it, its network,
+    /// whatever address of it was written, and one that cannot be read is
+    /// refused: the fence is never off for a block written amiss.
+    #[test]
+    fn the_machines_block_is_read_as_its_network_or_refused() {
+        assert_eq!(
+            super::machines_block("10.64.0.0/10").unwrap().to_string(),
+            "10.64.0.0/10"
+        );
+        assert_eq!(
+            super::machines_block("10.64.0.5/10").unwrap().to_string(),
+            "10.64.0.0/10"
+        );
+        assert!(
+            "10.64.0.5/10"
+                .parse::<crate::addresses::AddressBlock>()
+                .is_err(),
+            "the ingress's own reading refuses it: taken with it, the fence was off"
+        );
+        for unreadable in ["10.64.0.0", "10.64.0.0/33", "not a block", ""] {
+            assert!(super::machines_block(unreadable).is_err(), "{unreadable}");
+        }
     }
 }

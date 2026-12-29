@@ -437,6 +437,29 @@ fn the_words_say_the_times_the_reason_and_at_what_time_it_is_started_next() {
     );
 }
 
+/// A start the vmm refuses because this host's KVM does not take a register
+/// the machine's state holds (a wake, or a start from a point, placed on a
+/// host that lacks it): counted as an end at the start, the register named
+/// in the reason, and never a plain failure tried again for ever.
+#[tokio::test]
+async fn a_start_refused_for_a_register_this_host_does_not_take_ends_at_the_start() {
+    let ending = Ending::with("register-not-taken", |starts| {
+        *starts.not_taken.lock().unwrap() = Some(String::from("MSR 0x3a"));
+    })
+    .await;
+    let (once, _) = ending.words("once").await;
+    assert_eq!(
+        why_said(&once, "once"),
+        ": this host does not take the machine's MSR 0x3a"
+    );
+    let state = ending.local.state();
+    let machine = &state.machines[&ending.id];
+    assert_eq!(
+        (machine.phase, machine.wanted),
+        (Phase::Stopped, Phase::Running)
+    );
+}
+
 /// A start the vmm refuses because it cannot build the machine on its host,
 /// as one without vhost-net: counted as an end at the start, with the vmm's
 /// reason, and started again less and less often, past the tries that end

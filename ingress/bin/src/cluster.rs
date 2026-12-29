@@ -164,6 +164,7 @@ fn current(
     repository: &Repository,
     kek: Option<&SecretKey>,
     ranges: &[RangeConfig],
+    machines: Option<Machines>,
     made: &mut Made,
 ) -> View {
     let (at, agreed) = repository.agreed();
@@ -177,14 +178,54 @@ fn current(
     // Judged on the agreed state alone: the header begins at the raise, and
     // never before every control node can read it.
     let carries_callers = virtax_cluster::rules::fourteenth(&agreed);
-    configured(
-        View {
-            at: at.0,
-            carries_callers,
-            ..view
-        },
-        ranges,
+    fenced(
+        configured(
+            View {
+                at: at.0,
+                carries_callers,
+                ..view
+            },
+            ranges,
+        ),
+        machines,
     )
+}
+
+/// What tells the cluster's own machines' calls from a packet from outside
+/// that bears one of their addresses: the block the machines are given
+/// theirs from, and whether this node is a single node's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Machines {
+    pub block: AddressBlock,
+    pub single_node: bool,
+}
+
+/// `view` with what `from` says judged as the cluster's machines' calls
+/// arrive. On a cluster of several nodes a machine's call arrives under its
+/// worker's address, never one of the machines' block: an entry of `from`
+/// inside that block lets nothing in, and is taken out, a list it empties
+/// letting no one in. On a single node a machine's call arrives with its own
+/// address: the entry stays, and the edge's programs let in by it only what
+/// a worker handed across.
+pub fn fenced(view: View, machines: Option<Machines>) -> View {
+    let Some(machines) = machines.filter(|machines| !machines.single_node) else {
+        return view;
+    };
+    let fence = |from: &mut Option<Vec<AddressBlock>>| {
+        if let Some(blocks) = from {
+            blocks.retain(|block| !block.within(&machines.block));
+        }
+    };
+    let mut view = view;
+    view.hosts.iter_mut().for_each(|host| fence(&mut host.from));
+    view.own_names
+        .iter_mut()
+        .for_each(|own| fence(&mut own.from));
+    view.gateways
+        .iter_mut()
+        .for_each(|gateway| fence(&mut gateway.from));
+    view.ports.iter_mut().for_each(|port| fence(&mut port.from));
+    view
 }
 
 pub fn configured(view: View, ranges: &[RangeConfig]) -> View {
@@ -218,6 +259,7 @@ pub fn learn(
     repository: Arc<Repository>,
     kek: Option<SecretKey>,
     ranges: Vec<RangeConfig>,
+    machines: Option<Machines>,
     stop: CancellationToken,
 ) -> Learned {
     let mut made = Made::default();
@@ -226,6 +268,7 @@ pub fn learn(
         &repository,
         kek.as_ref(),
         &ranges,
+        machines,
         &mut made,
     )));
     let Some(mut moves) = moves else {
@@ -239,7 +282,7 @@ pub fn learn(
                     return;
                 },
             }
-            let view = current(&repository, kek.as_ref(), &ranges, &mut made);
+            let view = current(&repository, kek.as_ref(), &ranges, machines, &mut made);
             tracing::info!(
                 at = view.at,
                 hosts = view.hosts.len(),
@@ -747,6 +790,10 @@ mod nothing_tests;
 mod made_tests;
 
 #[cfg(test)]
+#[path = "cluster/fenced_tests.rs"]
+mod fenced_tests;
+
+#[cfg(test)]
 #[path = "cluster/from_tests.rs"]
 mod from_tests;
 
@@ -1048,7 +1095,7 @@ mod tests {
             }))
             .await;
         }
-        let view = current(cluster.repository(), None, &[], &mut Made::default());
+        let view = current(cluster.repository(), None, &[], None, &mut Made::default());
         assert_eq!(
             view.machines
                 .iter()

@@ -102,6 +102,16 @@ fn decide(ctx: &TcContext, config: &Config, traced: [u32; 5]) -> Outcome {
         }
         _ => NO_INGRESS,
     };
+    // Off a single node a machine's call arrives at the ingress node under
+    // its worker's address: one through a public port that bears a
+    // machine's is from outside, whatever network it names, and is refused
+    // before any flow of it is noted.
+    if through != NO_INGRESS
+        && maps::single_node_address().is_none()
+        && maps::net(packet.ip.source).is_some()
+    {
+        return Decision::Drop(Reason::MachinesAddressFromOutside).into();
+    }
     if here
         && through != NO_INGRESS
         && let Some(flow) = packet.flow(End::Destination)

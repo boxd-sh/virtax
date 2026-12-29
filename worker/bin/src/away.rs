@@ -62,8 +62,15 @@ impl Remade {
 
 /// The file systems that keep their files in memory, by their statfs type: a
 /// file on one is memory itself, and the module's bound on the file's pages in
-/// the page cache is spent by the file alone, so nothing is ever put away.
-const IN_MEMORY: [(u64, &str); 2] = [(0x0102_1994, "tmpfs"), (0x8584_58f6, "ramfs")];
+/// the page cache is spent by the file alone, so nothing is ever put away; a
+/// file on hugetlbfs takes no write at all. A file system the kernel shows as
+/// on a disk is taken as one, even where that disk is memory (a loop device
+/// over a file on tmpfs, a brd ram disk, zram).
+const IN_MEMORY: [(u64, &str); 3] = [
+    (0x0102_1994, "tmpfs"),
+    (0x8584_58f6, "ramfs"),
+    (0x9584_58f6, "hugetlbfs"),
+];
 
 fn memory_file_system(kind: u64) -> Option<&'static str> {
     IN_MEMORY
@@ -518,9 +525,10 @@ mod in_memory_tests {
     use super::*;
 
     #[test]
-    fn tmpfs_and_ramfs_are_told_by_their_type_and_no_other_is() {
+    fn tmpfs_ramfs_and_hugetlbfs_are_told_by_their_type_and_no_other_is() {
         assert_eq!(memory_file_system(0x0102_1994), Some("tmpfs"));
         assert_eq!(memory_file_system(0x8584_58f6), Some("ramfs"));
+        assert_eq!(memory_file_system(0x9584_58f6), Some("hugetlbfs"));
         for disk in [0xef53_u64, 0x5846_5342, 0x9123_683e] {
             assert_eq!(
                 memory_file_system(disk),

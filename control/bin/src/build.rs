@@ -46,6 +46,7 @@ pub async fn tell(api: Api, stop: CancellationToken) {
             build: String::from(virtax_cluster::BUILD),
             applies: told,
             size,
+            of_itself: true,
         });
         if let Err(status) = api.propose::<Noted>(change).await {
             tracing::debug!(%status, "this control node's build is not recorded yet");
@@ -309,6 +310,52 @@ fn say_holders(
     }
 }
 
+/// The control nodes a raise to `to` names: the configuration's, for a raise
+/// to the fifteenth rules or newer, whose apply does not count a build kept
+/// of a name that is neither a member nor one of them; none below.
+fn named_at_the_raise(to: u32, controls: &[String]) -> Vec<String> {
+    match virtax_cluster::rules::fifteenth_number(to) {
+        true => controls.to_vec(),
+        false => Vec::new(),
+    }
+}
+
+/// The builds the record keeps as control nodes' under a name that is no
+/// member and none of the control nodes `controls` names, by name: a node
+/// whose build as a member was agreed after it left. Each holds every raise
+/// to rules its build cannot apply, and the name may not join again. The
+/// same reckoning as the raise's ([`virtax_cluster::rules::left_behind`]),
+/// so that this warning and the raise never name different builds.
+pub fn phantoms(state: &State, controls: &[String]) -> BTreeMap<String, String> {
+    virtax_cluster::rules::left_behind(state, controls)
+        .into_iter()
+        .collect()
+}
+
+/// Says, at warn, each name [`phantoms`] finds, below the fifteenth rules:
+/// once when it is first seen, and once every
+/// [`virtax_cluster::proposer::SAID_AGAIN`] while it is there.
+fn say_phantoms(
+    said: &mut BTreeMap<String, Instant>,
+    phantoms: &BTreeMap<String, String>,
+    now: Instant,
+) {
+    said.retain(|node, _| phantoms.contains_key(node));
+    for (node, build) in phantoms {
+        if said.get(node).is_some_and(|at| {
+            now.saturating_duration_since(*at) < virtax_cluster::proposer::SAID_AGAIN
+        }) {
+            continue;
+        }
+        tracing::warn!(
+            node,
+            build,
+            "the record keeps a build of this name as a control node's, but it is no member and no control node of this cluster: the name cannot join again, and it holds back a raise below rules 15 that its build cannot apply; it holds no raise to rules 15 back, and that raise forgets it"
+        );
+        said.insert(node.clone(), now);
+    }
+}
+
 /// Says that the leader watches newer rules every node can apply.
 fn begins(to: u32, after: Duration) {
     tracing::info!(
@@ -316,6 +363,19 @@ fn begins(to: u32, after: Duration) {
         after_s = after.as_secs(),
         "every node can apply newer rules: the leader raises them once that has lasted"
     );
+}
+
+/// The control nodes `cluster` judges and names a raise by: those its
+/// configuration names, and every voter of its raft, a control node, whose build
+/// the record keeps as a control node's
+/// ([`virtax_cluster::rules::controls_at_the_raise`]).
+fn controls_of(cluster: &Cluster, state: &State) -> Vec<String> {
+    let configured: Vec<String> = cluster
+        .controls()
+        .iter()
+        .map(|control| control.name.to_string())
+        .collect();
+    virtax_cluster::rules::controls_at_the_raise(state, &configured, &cluster.voters())
 }
 
 /// When `cluster`, leading, raises the rules: the newest rules every node can
@@ -327,11 +387,7 @@ pub fn due_here(cluster: &Cluster, raise: &Watch) -> Option<(u32, SystemTime)> {
         return None;
     }
     let state = cluster.repository().merged();
-    let controls: Vec<String> = cluster
-        .controls()
-        .iter()
-        .map(|control| control.name.to_string())
-        .collect();
+    let controls = controls_of(cluster, &state);
     let to = virtax_cluster::rules::raisable(&state, &controls);
     let to = raise_to(&state, to, &holders_of(cluster, &state))?;
     let heard = heard_within(Duration::from_secs(cluster.common().dead_after.0));
@@ -366,6 +422,7 @@ pub fn answer_raise_due(cluster: &Arc<Cluster>, raise: &Arc<Watch>) {
 pub async fn raise(api: Api, stop: CancellationToken) {
     let after = Duration::from_secs(api.cluster.common().raise_after.0);
     let mut said: BTreeMap<String, Instant> = BTreeMap::new();
+    let mut said_phantoms: BTreeMap<String, Instant> = BTreeMap::new();
     loop {
         tokio::select! {
             () = stop.cancelled() => return,
@@ -374,11 +431,17 @@ pub async fn raise(api: Api, stop: CancellationToken) {
         let read = Instant::now();
         let leading = api.cluster.is_leader();
         let state = api.state();
+        let controls = controls_of(&api.cluster, &state);
         if leading && virtax_cluster::rules::founding(&state) {
             let to = virtax_cluster::APPLIES.to;
             let judged = api.judged_at_the_raise(&state, to);
+            let controls = named_at_the_raise(to, &controls);
             match api
-                .propose::<Noted>(Change::RaiseRules(RaiseRules { to, judged }))
+                .propose::<Noted>(Change::RaiseRules(RaiseRules {
+                    to,
+                    judged,
+                    controls,
+                }))
                 .await
             {
                 Ok(_) => tracing::info!(
@@ -392,12 +455,6 @@ pub async fn raise(api: Api, stop: CancellationToken) {
             }
             continue;
         }
-        let controls: Vec<String> = api
-            .cluster
-            .controls()
-            .iter()
-            .map(|control| control.name.to_string())
-            .collect();
         let to = leading
             .then(|| virtax_cluster::rules::raisable(&state, &controls))
             .flatten();
@@ -405,6 +462,16 @@ pub async fn raise(api: Api, stop: CancellationToken) {
             Some(_) => holders_of(&api.cluster, &state),
             None => BTreeMap::new(),
         };
+        // From the fifteenth rules no such build is left: the raise into them
+        // forgot them, and a member's told after it left keeps none.
+        match leading && !virtax_cluster::rules::fifteenth(&state) {
+            true => say_phantoms(
+                &mut said_phantoms,
+                &phantoms(&state, &controls),
+                Instant::now(),
+            ),
+            false => said_phantoms.clear(),
+        }
         let held_back = to.is_some() && raise_to(&state, to, &holders).is_none();
         match held_back {
             true => say_holders(&mut said, &holders, Instant::now()),
@@ -449,7 +516,11 @@ pub async fn raise(api: Api, stop: CancellationToken) {
             false => BTreeMap::new(),
         };
         match api
-            .propose::<Noted>(Change::RaiseRules(RaiseRules { to, judged }))
+            .propose::<Noted>(Change::RaiseRules(RaiseRules {
+                to,
+                judged,
+                controls: named_at_the_raise(to, &controls),
+            }))
             .await
         {
             Ok(_) => {

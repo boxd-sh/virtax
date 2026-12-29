@@ -783,6 +783,15 @@ fn table() -> Vec<Sent> {
         },
         Sent {
             code: Code::InvalidArgument,
+            sentence: "a machine has at most 64 processors",
+            name: "virtax.machine.TooManyProcessors",
+            detail: model::TooManyProcessors { cpus: 128 }.encode_to_vec(),
+            shown: &["cpus 128"],
+            class: Class::Invalid,
+            is: |e| matches!(e, Error::Invalid(Invalid::TooManyProcessors { cpus: 128 })),
+        },
+        Sent {
+            code: Code::InvalidArgument,
             sentence: "only an arm64 machine has an interrupt controller to choose",
             name: "virtax.machine.NoInterruptControllerThere",
             detail: model::NoInterruptControllerThere {

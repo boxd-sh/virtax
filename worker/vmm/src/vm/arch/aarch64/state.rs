@@ -196,7 +196,8 @@ pub fn restore_processor(
     );
     for register in &saved.registers {
         vcpu.set_one_reg(register.id, &register.value)
-            .with_context(|| format!("this host does not take register {:#x}", register.id))?;
+            .map_err(anyhow::Error::from)
+            .context(crate::vm::NotTaken(format!("register {:#x}", register.id)))?;
     }
     if let Some(events) = events_of(&saved.events)? {
         vcpu.set_vcpu_events(&events)

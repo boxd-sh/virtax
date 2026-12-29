@@ -827,6 +827,9 @@ message RaiseRules {
   // A raise to the eleventh rules: what the proposing node found of each
   // certificate made elsewhere, as for a set of its secrets.
   repeated CertificateJudged judged = 2;
+  // A raise to the fifteenth rules: the control nodes its leader's
+  // configuration names.
+  repeated string controls = 3;
 }
 
 message Built {
@@ -835,6 +838,10 @@ message Built {
   Applies applies = 3;
   // From rules 6: how large the node's host is, as it says it.
   optional Sized size = 4;
+  // From rules 15: told by a control node of itself. A member's build, told
+  // by the leader, never carries it; a Built without it for a name that is
+  // no member is noted and changes nothing.
+  bool of_itself = 5;
 }
 
 // How large a node's host is: its processors and its memory.

@@ -46,6 +46,7 @@ fn raised(index: u64, to: u32) -> EntryOf<Types> {
         index,
         proto::Change {
             change: Some(Kind::RaiseRules(proto::RaiseRules {
+                controls: Vec::new(),
                 to,
                 judged: Vec::new(),
             })),
@@ -63,6 +64,7 @@ fn told(index: u64, node: &str) -> EntryOf<Types> {
                 build: String::from("b"),
                 applies: Some(proto::Applies { from: 5, to: 6 }),
                 size: None,
+                of_itself: false,
             })),
         }
         .encode_to_vec(),

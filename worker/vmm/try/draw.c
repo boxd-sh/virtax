@@ -12,7 +12,14 @@
 #include <sys/random.h>
 #include <unistd.h>
 
+/* The generation id's page, where the vmm puts it: after the comeback page on
+ * x86-64, the second page of memory on arm64, out of the kernel's memory there
+ * (read() of /dev/mem refuses it, a mapping does not). */
+#ifdef __aarch64__
+#define GENERATION 0x80001000UL
+#else
 #define GENERATION 0xd1000UL
+#endif
 #define KEPT 256
 
 static int cpu;

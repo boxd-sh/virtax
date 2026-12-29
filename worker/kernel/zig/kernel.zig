@@ -27,6 +27,10 @@ pub const parallel = struct {
     pub const run = virtax_parallel;
 };
 
+extern fn virtax_random() u64;
+/// A random 64 bits, from the kernel's generator.
+pub const random = virtax_random;
+
 pub const heap = struct {
     extern fn virtax_alloc(size: usize) ?*anyopaque;
     extern fn virtax_free(pointer: ?*anyopaque) void;
@@ -220,6 +224,11 @@ pub const fault = struct {
 /// The module's test hooks (VIRTAX_MODULE_TEST_HOOKS): each answers as a
 /// module without them would, unless a test set it.
 pub const hooks = struct {
+    extern fn virtax_names_as_loaded_anew() u64;
+    /// For the module's tests only (as_loaded_anew): N, the next region is
+    /// named as the N-th of a module loaded anew; 0, as ever. A module built
+    /// without the hooks has an inline function answering 0 here (c/hooks.h).
+    pub const asLoadedAnew = virtax_names_as_loaded_anew;
     extern fn virtax_refuse_runs_buffer() bool;
     pub const refuseRunsBuffer = virtax_refuse_runs_buffer;
     extern fn virtax_hold_written_taken() void;

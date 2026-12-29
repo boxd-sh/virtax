@@ -410,6 +410,10 @@ pub struct Config {
 
 pub mod flags {
     pub const TRACE: u8 = 1;
+    /// The programs are an ingress node's of a single node, whose machines'
+    /// calls arrive with their own addresses: set only by that ingress
+    /// node, from its single node's pins; a worker never sets or reads it.
+    pub const SINGLE_NODE: u8 = 2;
 }
 
 pub mod names {
@@ -607,6 +611,11 @@ pub mod reason {
     /// once the worker no longer notes it otherwise, what the machine sends
     /// on it is taken for a caller's and dropped.
     pub const OWN_OPENINGS_FULL: u32 = 32;
+    /// A packet from outside the cluster bearing the very address of one of
+    /// its machines, at an ingress node, or a call through a public port
+    /// bearing a machine's address at a worker off a single node: no
+    /// machine's, whatever a from says.
+    pub const MACHINES_ADDRESS_FROM_OUTSIDE: u32 = 33;
     /// How many reasons the drops' counts have room for.
     pub const MOST: u32 = 40;
 
@@ -654,6 +663,7 @@ pub mod reason {
             NOT_AN_ANSWER => "not-an-answer-of-names",
             NOT_OPENED => "public-flow-not-known",
             OWN_OPENINGS_FULL => "own-openings-from-public-ports-full",
+            MACHINES_ADDRESS_FROM_OUTSIDE => "a-machines-address-from-outside",
             HANDED_ACROSS => "handed-across",
             NOT_HANDED_ACROSS => "not-handed-across",
             _ => "other",

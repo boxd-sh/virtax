@@ -1029,6 +1029,7 @@ fn the_raise_to_the_fourteenth_frees_the_addresses_of_nodes_that_left_and_no_oth
             build: String::from("build14"),
             applies: Some(crate::APPLIES),
             size: None,
+            of_itself: false,
         }),
     );
     assert!(matches!(built, Outcome::Done(_)), "{built:?}");
@@ -1055,6 +1056,7 @@ fn the_raise_to_the_fourteenth_frees_the_addresses_of_nodes_that_left_and_no_oth
     done::<proto::Noted>(run(
         &mut state,
         Change::RaiseRules(proto::RaiseRules {
+            controls: Vec::new(),
             to: 14,
             judged: Vec::new(),
         }),
@@ -1145,6 +1147,7 @@ fn the_raise_to_the_fourteenth_takes_the_dns_listener_of_a_node_that_is_no_membe
     done::<proto::Noted>(run(
         &mut state,
         Change::RaiseRules(proto::RaiseRules {
+            controls: Vec::new(),
             to: 14,
             judged: Vec::new(),
         }),

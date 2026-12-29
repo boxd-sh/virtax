@@ -63,6 +63,7 @@ fn made(shape: Shape) -> State {
                     build: String::from("b"),
                     applies: Some(crate::APPLIES),
                     size: None,
+                    of_itself: false,
                 })),
             ),
             "built",

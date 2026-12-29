@@ -342,7 +342,20 @@ pub fn routes(
             })
         })
         .collect();
+    // Every address a machine holds, whatever its phase: a hibernated or
+    // stopped machine is routed nowhere and still holds its addresses.
+    let held = state
+        .table::<virtax_cluster::state::Machines>()
+        .in_order()
+        .filter_map(|machine| machine.shape.as_ref())
+        .flat_map(|shape| shape.devices.iter())
+        .filter_map(|device| match &device.kind {
+            Some(model::device::Kind::Net(net)) => address(net.address.as_deref()?),
+            _ => None,
+        })
+        .collect();
     Routes {
+        held,
         nets,
         hosts: workers
             .iter()
@@ -1056,6 +1069,40 @@ mod tests {
             routes.nodes,
             [Ipv4Addr::new(10, 1, 0, 1)],
             "a node by name is said by other_nodes, not twice"
+        );
+    }
+
+    /// Every address a machine holds is said as held, a hibernated or
+    /// stopped machine's too, which no net routes: the start's sweep of the
+    /// host's tracking spares them.
+    #[test]
+    fn every_address_a_machine_holds_is_held_routed_or_not() {
+        let mut asleep = machine("mch_b", "worker-0", "10.64.0.3");
+        asleep.on = None;
+        let state = with_members(
+            crate::machines_held::with(
+                cluster::State::default(),
+                vec![machine("mch_a", "worker-0", "10.64.0.2"), asleep],
+            ),
+            vec![worker("worker-0", "10.1.0.1")],
+        );
+        let routes = routes(
+            &state,
+            7,
+            &"worker-0".into(),
+            &|machine, net| format!("t-{machine}-{net}"),
+            &Resolved::default(),
+        );
+        assert_eq!(
+            routes.nets.len(),
+            1,
+            "the sleeping machine is routed nowhere"
+        );
+        let mut held = routes.held.clone();
+        held.sort();
+        assert_eq!(
+            held,
+            [Ipv4Addr::new(10, 64, 0, 2), Ipv4Addr::new(10, 64, 0, 3)]
         );
     }
 

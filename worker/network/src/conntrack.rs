@@ -1,0 +1,280 @@
+//! The host kernel's own record of connections (its connection tracking),
+//! read and pruned over ctnetlink: the record the masquerade to the outside
+//! keeps of each machine's connection, by which the outside's answers come
+//! back. An address that leaves its machine takes its record with it, so that
+//! nothing the outside still sends to the old owner reaches the new one, and
+//! the new one sends nothing in a connection the old one opened.
+
+use std::io;
+use std::net::Ipv4Addr;
+
+use netlink_sys::protocols::NETLINK_NETFILTER;
+use netlink_sys::{Socket, SocketAddr};
+
+use crate::Error;
+
+const NLMSG_HEADER: usize = 16;
+const NLMSG_ERROR: u16 = 2;
+const NLMSG_DONE: u16 = 3;
+const NLM_F_REQUEST: u16 = 1;
+const NLM_F_ACK: u16 = 4;
+const NLM_F_DUMP: u16 = 0x300;
+const NFNL_SUBSYS_CTNETLINK: u16 = 1;
+const IPCTNL_MSG_CT_NEW: u16 = 0;
+const IPCTNL_MSG_CT_GET: u16 = 1;
+const IPCTNL_MSG_CT_DELETE: u16 = 2;
+const AF_INET: u8 = 2;
+const NFGENMSG: usize = 4;
+const NLA_HEADER: usize = 4;
+const NLA_TYPE_MASK: u16 = 0x3fff;
+const CTA_TUPLE_ORIG: u16 = 1;
+const CTA_ZONE: u16 = 18;
+const CTA_TUPLE_IP: u16 = 1;
+const CTA_IP_V4_SRC: u16 = 1;
+const CTA_IP_V4_DST: u16 = 2;
+
+/// One connection of the host's record: the attributes that name it, as the
+/// kernel gave them, to be given back to delete it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Tracked {
+    source: Ipv4Addr,
+    destination: Ipv4Addr,
+    /// The original tuple's attribute and the zone's, whole, padded.
+    names: Vec<u8>,
+}
+
+/// Deletes every connection the host's kernel tracks whose original source or
+/// original destination is an address `of` takes. Says how many went. The
+/// kernel deletes a connection only by its whole tuple, so the record is read
+/// once and those taken are deleted one by one; one gone meanwhile is counted
+/// as gone.
+pub(crate) fn forget(of: impl Fn(Ipv4Addr) -> bool) -> Result<usize, Error> {
+    #[cfg(test)]
+    if REFUSED.get() {
+        return Err(Error::Netlink {
+            action: "reading the host's connection tracking, refused as a test asks".to_owned(),
+            source: io::Error::from_raw_os_error(libc::EPERM),
+        });
+    }
+    let mut link = Ctnetlink::open()?;
+    // Only what is taken is kept as the record is read: never the whole
+    // table, under the network's lock.
+    let tracked = link
+        .dump(|connection| of(connection.source) || of(connection.destination))
+        .map_err(read_failed)?;
+    let mut forgotten = 0;
+    for connection in &tracked {
+        match link.delete(connection) {
+            Ok(()) => forgotten += 1,
+            Err(error) if error.raw_os_error() == Some(libc::ENOENT) => forgotten += 1,
+            Err(source) => {
+                return Err(Error::Netlink {
+                    action: format!(
+                        "deleting the host's tracking of {} to {}",
+                        connection.source, connection.destination
+                    ),
+                    source,
+                });
+            }
+        }
+    }
+    Ok(forgotten)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whether this thread's forgets are refused, as a host's kernel may
+    /// refuse them: for tests of what follows a failed forget.
+    pub(crate) static REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The original sources and destinations of every connection the host's
+/// kernel tracks, for tests to look at.
+#[cfg(test)]
+pub(crate) fn tracked() -> Result<Vec<(Ipv4Addr, Ipv4Addr)>, Error> {
+    let tracked = Ctnetlink::open()?.dump(|_| true).map_err(read_failed)?;
+    Ok(tracked
+        .into_iter()
+        .map(|connection| (connection.source, connection.destination))
+        .collect())
+}
+
+/// Whether the host's kernel answers its connection tracking over netlink:
+/// one without ctnetlink (nf_conntrack_netlink) refuses every request to it
+/// as invalid, as nfnetlink does for a subsystem it does not have.
+pub(crate) fn answers() -> bool {
+    Ctnetlink::open().is_ok_and(|mut link| link.dump(|_| false).is_ok())
+}
+
+/// The module by which the host's kernel answers its connection tracking.
+pub(crate) const MODULE: &str = "nf_conntrack_netlink";
+
+/// What a failed read of the host's tracking says: a kernel without
+/// ctnetlink is named as such.
+fn read_failed(source: io::Error) -> Error {
+    let action = match source.raw_os_error() {
+        Some(libc::EINVAL) => {
+            "reading the host's connection tracking: the host's kernel answers none over netlink (nf_conntrack_netlink is not there)"
+        }
+        _ => "reading the host's connection tracking",
+    };
+    Error::Netlink {
+        action: action.to_owned(),
+        source,
+    }
+}
+
+struct Ctnetlink {
+    socket: Socket,
+    sequence: u32,
+}
+
+impl Ctnetlink {
+    fn open() -> Result<Self, Error> {
+        let failed = |source| Error::Netlink {
+            action: "opening a socket to the host's connection tracking".to_owned(),
+            source,
+        };
+        let mut socket = Socket::new(NETLINK_NETFILTER).map_err(failed)?;
+        socket.bind_auto().map_err(failed)?;
+        socket.connect(&SocketAddr::new(0, 0)).map_err(failed)?;
+        Ok(Self {
+            socket,
+            sequence: 0,
+        })
+    }
+
+    fn request(&mut self, kind: u16, flags: u16, attributes: &[u8]) -> io::Result<u32> {
+        self.sequence = self.sequence.wrapping_add(1);
+        let length = NLMSG_HEADER + NFGENMSG + attributes.len();
+        let mut message = Vec::with_capacity(length);
+        message.extend_from_slice(&u32::try_from(length).unwrap_or(u32::MAX).to_ne_bytes());
+        message.extend_from_slice(&((NFNL_SUBSYS_CTNETLINK << 8) | kind).to_ne_bytes());
+        message.extend_from_slice(&(NLM_F_REQUEST | flags).to_ne_bytes());
+        message.extend_from_slice(&self.sequence.to_ne_bytes());
+        message.extend_from_slice(&0_u32.to_ne_bytes());
+        message.extend_from_slice(&[AF_INET, 0, 0, 0]);
+        message.extend_from_slice(attributes);
+        self.socket.send(&message, 0)?;
+        Ok(self.sequence)
+    }
+
+    /// Every connection tracked for IPv4.
+    fn dump(&mut self, taken: impl Fn(&Tracked) -> bool) -> io::Result<Vec<Tracked>> {
+        let sequence = self.request(IPCTNL_MSG_CT_GET, NLM_F_DUMP, &[])?;
+        let mut tracked = Vec::new();
+        loop {
+            let (received, _) = self.socket.recv_from_full()?;
+            for (kind, sequence_of, body) in messages(&received)? {
+                if sequence_of != sequence {
+                    continue;
+                }
+                match kind {
+                    NLMSG_DONE => return Ok(tracked),
+                    NLMSG_ERROR => match error_of(body) {
+                        0 => return Ok(tracked),
+                        code => return Err(io::Error::from_raw_os_error(code)),
+                    },
+                    _ if kind == (NFNL_SUBSYS_CTNETLINK << 8) | IPCTNL_MSG_CT_NEW => {
+                        if let Some(connection) = body.get(NFGENMSG..).and_then(tracked_of)
+                            && taken(&connection)
+                        {
+                            tracked.push(connection);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn delete(&mut self, connection: &Tracked) -> io::Result<()> {
+        let sequence = self.request(IPCTNL_MSG_CT_DELETE, NLM_F_ACK, &connection.names)?;
+        loop {
+            let (received, _) = self.socket.recv_from_full()?;
+            for (kind, sequence_of, body) in messages(&received)? {
+                if sequence_of == sequence && kind == NLMSG_ERROR {
+                    return match error_of(body) {
+                        0 => Ok(()),
+                        code => Err(io::Error::from_raw_os_error(code)),
+                    };
+                }
+            }
+        }
+    }
+}
+
+/// The messages of one read: each one's type, sequence number and body.
+fn messages(received: &[u8]) -> io::Result<Vec<(u16, u32, &[u8])>> {
+    let short = || io::Error::new(io::ErrorKind::InvalidData, "a short netlink message");
+    let mut found = Vec::new();
+    let mut at = 0;
+    while at + NLMSG_HEADER <= received.len() {
+        let length = usize::try_from(u32::from_ne_bytes(
+            received[at..at + 4].try_into().map_err(|_| short())?,
+        ))
+        .map_err(|_| short())?;
+        if length < NLMSG_HEADER || at + length > received.len() {
+            return Err(short());
+        }
+        let kind = u16::from_ne_bytes(received[at + 4..at + 6].try_into().map_err(|_| short())?);
+        let sequence =
+            u32::from_ne_bytes(received[at + 8..at + 12].try_into().map_err(|_| short())?);
+        found.push((kind, sequence, &received[at + NLMSG_HEADER..at + length]));
+        at += length.next_multiple_of(4);
+    }
+    Ok(found)
+}
+
+/// The errno an error message carries, positive; 0 for an acknowledgement.
+fn error_of(body: &[u8]) -> i32 {
+    body.get(..4)
+        .and_then(|code| code.try_into().ok())
+        .map_or(libc::EIO, |code| i32::from_ne_bytes(code).saturating_neg())
+}
+
+/// The attributes of `body`: each one's type, its payload, and its whole
+/// bytes, padded.
+fn attributes(body: &[u8]) -> Vec<(u16, &[u8], &[u8])> {
+    let mut found = Vec::new();
+    let mut at = 0;
+    while at + NLA_HEADER <= body.len() {
+        let length = usize::from(u16::from_ne_bytes([body[at], body[at + 1]]));
+        if length < NLA_HEADER || at + length > body.len() {
+            break;
+        }
+        let kind = u16::from_ne_bytes([body[at + 2], body[at + 3]]) & NLA_TYPE_MASK;
+        let padded = (at + length.next_multiple_of(4)).min(body.len());
+        found.push((kind, &body[at + NLA_HEADER..at + length], &body[at..padded]));
+        at = padded;
+    }
+    found
+}
+
+/// A connection read from a dump's message, when it is IPv4.
+fn tracked_of(body: &[u8]) -> Option<Tracked> {
+    let top = attributes(body);
+    let (_, original, original_whole) = top.iter().find(|(kind, _, _)| *kind == CTA_TUPLE_ORIG)?;
+    let (_, ip, _) = attributes(original)
+        .into_iter()
+        .find(|(kind, _, _)| *kind == CTA_TUPLE_IP)?;
+    let ip = attributes(ip);
+    let address = |wanted: u16| -> Option<Ipv4Addr> {
+        let (_, value, _) = ip.iter().find(|(kind, _, _)| *kind == wanted)?;
+        let octets: [u8; 4] = (*value).try_into().ok()?;
+        Some(Ipv4Addr::from(octets))
+    };
+    let mut names = original_whole.to_vec();
+    if let Some((_, _, zone)) = top.iter().find(|(kind, _, _)| *kind == CTA_ZONE) {
+        names.extend_from_slice(zone);
+    }
+    Some(Tracked {
+        source: address(CTA_IP_V4_SRC)?,
+        destination: address(CTA_IP_V4_DST)?,
+        names,
+    })
+}
+
+#[cfg(test)]
+#[path = "conntrack_tests.rs"]
+mod tests;

@@ -1389,6 +1389,8 @@ fn on_a_real_network(
                     largest_segments: Vec::new(),
                     endpoint: None,
                     single_node: None,
+                    owners: None,
+                    single_node_ingress: false,
                 })
                 .expect("the network opens");
                 let network = Arc::new(Mutex::new(network));

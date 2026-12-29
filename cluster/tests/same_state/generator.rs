@@ -959,6 +959,7 @@ fn logged(
                 to: newest,
             }),
             size: None,
+            of_itself: false,
         }));
         log.push(C::Capacity(proto::Capacity {
             node: String::from(*worker),
@@ -1151,6 +1152,7 @@ impl Log {
                     },
                 }),
                 size: None,
+                of_itself: false,
             })),
             8 => self.report(Reported::RoomWanted(proto::reported::RoomWanted { node })),
             9 => {
@@ -2670,6 +2672,8 @@ impl Log {
                 found: proto::Found::Alive as i32,
             }));
             self.push(C::Built(proto::Built {
+                of_itself: self.rules >= virtax_cluster::rules::FIFTEENTH
+                    && node.starts_with("ctl-"),
                 node,
                 build: String::from("build8"),
                 applies: Some(proto::Applies { from: 5, to: 8 }),
@@ -2678,6 +2682,7 @@ impl Log {
         }
         self.raised = Some(self.changes.len());
         self.push(C::RaiseRules(proto::RaiseRules {
+            controls: Vec::new(),
             to: 8,
             judged: Vec::new(),
         }));
@@ -2932,6 +2937,8 @@ impl Log {
                 found: proto::Found::Alive as i32,
             }));
             self.push(C::Built(proto::Built {
+                of_itself: self.rules >= virtax_cluster::rules::FIFTEENTH
+                    && node.starts_with("ctl-"),
                 node,
                 build: String::from("build7"),
                 applies: Some(proto::Applies { from: 1, to: 7 }),
@@ -2940,6 +2947,7 @@ impl Log {
         }
         self.raised = Some(self.changes.len());
         self.push(C::RaiseRules(proto::RaiseRules {
+            controls: Vec::new(),
             to: 7,
             judged: Vec::new(),
         }));
@@ -2968,10 +2976,12 @@ impl Log {
                     to: self.newest(),
                 }),
                 size: None,
+                of_itself: false,
             }));
         }
         self.raised = Some(self.changes.len());
         self.push(C::RaiseRules(proto::RaiseRules {
+            controls: Vec::new(),
             to: self.newest(),
             judged: Vec::new(),
         }));
@@ -2979,6 +2989,7 @@ impl Log {
 
     fn raise(&mut self) {
         self.push(C::RaiseRules(proto::RaiseRules {
+            controls: Vec::new(),
             to: 2 + self.dice.roll(3) as u32,
             judged: Vec::new(),
         }));
@@ -3844,6 +3855,7 @@ impl Log {
             build: String::from("build0"),
             applies: None,
             size: None,
+            of_itself: false,
         }));
         self.push(C::HoldAddresses(proto::HoldAddresses {
             node: String::new(),
@@ -3951,6 +3963,7 @@ impl Log {
                 build,
                 applies,
                 size: None,
+                of_itself: self.rules >= virtax_cluster::rules::FIFTEENTH,
             }));
         }
         if round + 1 == ROUNDS {
@@ -3962,6 +3975,7 @@ impl Log {
                     to: self.newest(),
                 }),
                 size: None,
+                of_itself: self.rules >= virtax_cluster::rules::FIFTEENTH,
             }));
         }
         self.push(C::Leave(proto::LeaveNode { node: node("i9") }));

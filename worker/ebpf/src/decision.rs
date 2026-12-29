@@ -14,6 +14,7 @@ pub enum Reason {
     Spoofed = reason::SPOOFED,
     Arp = reason::ARP,
     OtherNetwork = reason::OTHER_NETWORK,
+    MachinesAddressFromOutside = reason::MACHINES_ADDRESS_FROM_OUTSIDE,
     UnknownSource = reason::UNKNOWN_SOURCE,
     SentOnTwice = reason::SENT_ON_TWICE,
     Egress = reason::EGRESS,

@@ -325,17 +325,18 @@ pub(crate) fn away_directory() -> PathBuf {
         .map_or_else(|| PathBuf::from("/var/tmp"), PathBuf::from);
     assert!(
         !in_memory(&directory),
-        "{} keeps its files in memory (tmpfs or ramfs), and the host module refuses a put-away file on it: set VIRTAX_TRY_AWAY_DIR to a directory on a disk",
+        "{} keeps its files in memory (tmpfs, ramfs or hugetlbfs), and the host module refuses a put-away file on it: set VIRTAX_TRY_AWAY_DIR to a directory on a disk",
         directory.display()
     );
     directory
 }
 
 /// Whether `path` is on a file system that keeps its files in memory: tmpfs
-/// or ramfs, by its statfs type.
+/// ramfs or hugetlbfs, by its statfs type.
 pub(crate) fn in_memory(path: &std::path::Path) -> bool {
     const TMPFS: i64 = 0x0102_1994;
     const RAMFS: i64 = 0x8584_58f6;
+    const HUGETLBFS: i64 = 0x9584_58f6;
     let name =
         std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).expect("a path with no NUL");
     let mut found = std::mem::MaybeUninit::<libc::statfs>::uninit();
@@ -351,7 +352,7 @@ pub(crate) fn in_memory(path: &std::path::Path) -> bool {
     // SAFETY: statfs succeeded and filled it.
     #[allow(clippy::unnecessary_cast)]
     let kind = unsafe { found.assume_init() }.f_type as i64;
-    kind == TMPFS || kind == RAMFS
+    kind == TMPFS || kind == RAMFS || kind == HUGETLBFS
 }
 
 pub(crate) fn quiet() -> bool {

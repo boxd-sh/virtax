@@ -1,6 +1,6 @@
 //! What a machine can read, put back in its processors' sight once its memory
-//! was taken out of it (a capture, a start from a point, a wake, an arrival):
-//! KVM's mappings of each page the host still has, made again in the
+//! was taken out of it: KVM's mappings of each page the host still has mapped
+//! in the vmm, made again in the
 //! background by a processor of its own that the machine is never told of
 //! and that never runs (KVM_PRE_FAULT_MEMORY, Linux's api.rst 4.143), so that
 //! the machine's first touch of each page costs it no fault in KVM. Only
@@ -12,6 +12,13 @@
 //! read and its call (one slice, at most 2 MiB, later) is faulted back by
 //! the call as by any touch, which brings back a page the machine may not
 //! be using.
+//!
+//! So it puts back only after a capture of a machine that runs on, whose
+//! pages stay mapped in the vmm while KVM's mappings of them go. After a
+//! start from a point, a wake or an arrival the vmm's mapping of the
+//! machine's memory is new, has no page in it until the machine touches one,
+//! and nothing is put back: each page costs its first touch a fault, as
+//! without a refill.
 
 use std::fs::File;
 use std::os::fd::AsRawFd;
@@ -287,6 +294,7 @@ fn drive(shared: &Shared, memory: &GuestMemoryMmap) {
             }
             state.epoch
         };
+        let (began, before) = (std::time::Instant::now(), shared.state().filled);
         match pass(shared, memory, &pagemap, epoch) {
             Passed::Whole => {
                 let mut state = shared.state();
@@ -294,6 +302,12 @@ fn drive(shared: &Shared, memory: &GuestMemoryMmap) {
                     state.due = false;
                     state.passes += 1;
                 }
+                tracing::debug!(
+                    pages = state.filled - before,
+                    took_ms = began.elapsed().as_millis(),
+                    passes = state.passes,
+                    "a pass of the refill put the machine's memory back in its processors' sight"
+                );
             }
             Passed::Cut => {}
             Passed::Failed => {

@@ -108,6 +108,7 @@ export type Failure = { readonly message: string } & (
   | { class: "conflict"; code: "worker-other-architecture"; worker: NodeName; architecture: Architecture; pinned: Architecture }
   | { class: "unavailable"; code: "no-firmware-there"; architecture: Architecture }
   | { class: "invalid"; code: "gic-v2-processors"; cpus: number }
+  | { class: "invalid"; code: "too-many-processors"; cpus: number }
   | { class: "invalid"; code: "no-interrupt-controller-there"; architecture: Architecture }
   | { class: "invalid"; code: "not-a-vni"; vni: number }
   | { class: "invalid"; code: "not-a-target"; target: string }

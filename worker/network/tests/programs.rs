@@ -1286,7 +1286,33 @@ fn of_several_nodes_another_networks_address_through_a_public_port_is_refused() 
             INGRESS,
             wrapped::PUBLIC,
         ),
-        reason::OTHER_NETWORK,
+        reason::MACHINES_ADDRESS_FROM_OUTSIDE,
+    );
+}
+
+/// Off a single node a machine's call arrives at the ingress node under its
+/// worker's address: a call through a public port bearing a machine's, even
+/// one of the callee's own network, is from outside, and refused.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn of_several_nodes_a_public_call_bearing_a_machines_address_is_refused() {
+    let mut kernel = Kernel::new();
+    dropped(
+        &kernel.sent_by_another_host(
+            &call(NEIGHBOUR, 51000, protocol::TCP),
+            INGRESS,
+            wrapped::PUBLIC,
+        ),
+        reason::MACHINES_ADDRESS_FROM_OUTSIDE,
+    );
+    kernel.single_node();
+    redirected(
+        &kernel.sent_by_another_host(
+            &call(NEIGHBOUR, 51000, protocol::TCP),
+            INGRESS,
+            wrapped::PUBLIC,
+        ),
+        LOOPBACK,
     );
 }
 
@@ -1414,7 +1440,9 @@ fn a_datagram_is_answered_the_way_the_latest_of_its_flow_came() {
 }
 
 /// A node of a cluster of several hands no call across: no caller through
-/// a public port has a machine's address, and a direct call notes nothing.
+/// a public port has a machine's address, one that bears one is refused and
+/// notes no flow, and a direct call between the same addresses and ports is
+/// answered directly.
 #[test]
 #[ignore = "needs CAP_BPF: ./check runs it with sudo"]
 fn on_a_node_of_several_a_direct_call_notes_nothing_of_a_flow() {
@@ -1424,7 +1452,7 @@ fn on_a_node_of_several_a_direct_call_notes_nothing_of_a_flow() {
         INGRESS,
         wrapped::PUBLIC,
     );
-    redirected(&run, LOOPBACK);
+    dropped(&run, reason::MACHINES_ADDRESS_FROM_OUTSIDE);
     let direct = from_machine(
         NEIGHBOUR,
         SENDER,
@@ -1432,10 +1460,9 @@ fn on_a_node_of_several_a_direct_call_notes_nothing_of_a_flow() {
         &tcp_flagged(51000, PUBLISHED_PORT, SYN),
     );
     redirected(&kernel.sent_by_the_neighbour(&direct), LOOPBACK);
-    wrapped_to(
+    redirected(
         &kernel.sent_by_the_machine(&answer(NEIGHBOUR, 51000, protocol::TCP)),
-        INGRESS,
-        wrapped::PUBLIC,
+        ELSEWHERE_TAP,
     );
 }
 

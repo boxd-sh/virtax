@@ -475,6 +475,7 @@ impl Proposer {
         let raise = Change {
             change: Some(crate::proto::change::Change::RaiseRules(
                 crate::proto::RaiseRules {
+                    controls: Vec::new(),
                     to: self.applies.to,
                     judged: Vec::new(),
                 },
@@ -1244,6 +1245,8 @@ pub(crate) fn built_told(
         build: build.to_owned(),
         applies,
         size,
+        // A member's build: never told as a control node's of itself.
+        of_itself: false,
     })
 }
 

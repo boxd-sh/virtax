@@ -679,6 +679,20 @@ impl InMemoryDirectory {
         }
     }
 
+    /// A hugetlbfs of the test's own beside the tmpfs, when the kernel has
+    /// one: its files are memory, and take no write.
+    fn huge(&self) -> Option<PathBuf> {
+        let huge = self.path.join("huge");
+        std::fs::create_dir_all(&huge).expect("the test machine can do this");
+        match mount("hugetlbfs", &huge, "hugetlbfs", "") {
+            Ok(()) => Some(huge),
+            Err(error) => {
+                eprintln!("virtax-try: no hugetlbfs here ({error}): a file on one is not tried");
+                None
+            }
+        }
+    }
+
     /// An overlayfs whose upper directory is on this tmpfs, when the kernel
     /// has overlayfs (the rig's stock kernel has it as a module it does not
     /// load): its files' data is on the tmpfs.
@@ -707,10 +721,12 @@ impl InMemoryDirectory {
 
 impl Drop for InMemoryDirectory {
     fn drop(&mut self) {
-        let merged = self.path.join("merged");
-        if let Ok(name) = std::ffi::CString::new(merged.as_os_str().as_encoded_bytes()) {
-            // SAFETY: a NUL-terminated path; an umount of what is not mounted fails harmlessly.
-            unsafe { libc::umount2(name.as_ptr(), libc::MNT_DETACH) };
+        for mounted in ["merged", "huge"] {
+            let mounted = self.path.join(mounted);
+            if let Ok(name) = std::ffi::CString::new(mounted.as_os_str().as_encoded_bytes()) {
+                // SAFETY: a NUL-terminated path; an umount of what is not mounted fails harmlessly.
+                unsafe { libc::umount2(name.as_ptr(), libc::MNT_DETACH) };
+            }
         }
         if self.mounted
             && let Ok(name) = std::ffi::CString::new(self.path.as_os_str().as_encoded_bytes())
@@ -746,7 +762,8 @@ fn mount(source: &str, target: &std::path::Path, kind: &str, options: &str) -> s
 }
 
 /// The module itself refuses to put pages away into a file whose file system
-/// keeps its files in memory (a tmpfs, and an overlayfs whose file is on one),
+/// keeps its files in memory (a tmpfs, a hugetlbfs, and an overlayfs whose
+/// file is on a tmpfs),
 /// whoever orders it, and leaves the put-away under way as it was: the file,
 /// its room and its keep.
 #[test]
@@ -759,6 +776,7 @@ fn a_put_away_file_on_a_file_system_in_memory_is_refused_and_what_was_under_way_
     assert!(before.room.0 > 0, "the disk's file gives room");
     let memory = InMemoryDirectory::made();
     let mut files = vec![memory.path.join("away")];
+    files.extend(memory.huge().map(|huge| huge.join("away")));
     files.extend(memory.overlay().map(|merged| merged.join("away")));
     for path in files {
         std::fs::File::create(&path)
@@ -2815,6 +2833,7 @@ pub(crate) fn test_hooks() {
     hook("hold_writebacks");
     hook("hold_reads");
     hook("steer_slot");
+    hook("as_loaded_anew");
     hook("hold_listed");
     hook("vmalloc_heap");
     hook("probe_stack");

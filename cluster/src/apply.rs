@@ -2373,6 +2373,13 @@ fn empty(state: &mut State, layer: &str) -> Applied {
 
 fn built(state: &mut State, built: proto::Built) -> Applied {
     given(&built.node, "the node whose build is told")?;
+    // From the fifteenth rules the build of a node that is no member is kept
+    // only as a control node says it of itself: a member's build agreed
+    // after it left is noted, and keeps no row of a control node.
+    if crate::rules::fifteenth(state) && !built.of_itself && member_at(state, &built.node).is_err()
+    {
+        return Ok(Answer::of(&proto::Noted {}));
+    }
     let size = built.size.filter(|_| crate::rules::sixth(state));
     match member_at(state, &built.node) {
         Ok(_) => {
@@ -2483,7 +2490,8 @@ fn raise_rules(state: &mut State, raise: &proto::RaiseRules) -> Applied {
     if raise.to <= agreed {
         return Err(malformed("rules newer than the agreed ones"));
     }
-    if !crate::rules::all_can(state, raise.to) {
+    let controls = Some(raise.controls.as_slice()).filter(|controls| !controls.is_empty());
+    if !crate::rules::all_can_raising(state, raise.to, controls) {
         return Err(malformed(
             "rules every control node and every member can apply, as the state says",
         ));
@@ -2491,6 +2499,7 @@ fn raise_rules(state: &mut State, raise: &proto::RaiseRules) -> Applied {
     let below_the_tenth = !crate::rules::tenth(state);
     let below_the_eleventh = !crate::rules::eleventh(state);
     let below_the_fourteenth = !crate::rules::fourteenth(state);
+    let below_the_fifteenth = !crate::rules::fifteenth(state);
     crate::rules::fifth::raised_to(state, raise.to);
     if below_the_tenth && crate::rules::tenth(state) {
         holds_nothing::at_the_raise(state);
@@ -2501,7 +2510,30 @@ fn raise_rules(state: &mut State, raise: &proto::RaiseRules) -> Applied {
     if below_the_fourteenth && crate::rules::fourteenth(state) {
         held_by_nodes_only(state);
     }
+    if below_the_fifteenth
+        && crate::rules::fifteenth(state)
+        && let Some(controls) = controls
+    {
+        builds_left_behind_forgotten(state, controls);
+    }
     noted()
+}
+
+/// The fifteenth raise's step: the build and the rules the record keeps of a
+/// name that is neither a member nor one of `controls`, the control nodes
+/// the raise's leader's configuration names, are forgotten: such a name is
+/// no control node after it, and may join again. What such a node held is
+/// held by none, as at the fourteenth raise.
+fn builds_left_behind_forgotten(state: &mut State, controls: &[String]) {
+    let left = crate::rules::left_behind(state, controls);
+    if left.is_empty() {
+        return;
+    }
+    for (node, _) in &left {
+        state.delete::<ControlBuilds>(node);
+        state.delete::<ControlApplies>(node);
+    }
+    held_by_nodes_only(state);
 }
 
 /// The fourteenth raise's step: at the raise, an address held by a node that
@@ -2679,6 +2711,9 @@ mod key_tests;
 
 #[cfg(test)]
 mod built_tests;
+
+#[cfg(test)]
+mod left_behind_tests;
 
 #[cfg(test)]
 mod sixth_tests;

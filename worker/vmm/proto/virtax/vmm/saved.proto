@@ -3,6 +3,10 @@ syntax = "proto3";
 package virtax.vmm.saved;
 
 message State {
+  // The worker appends these to a hibernation's own state, past every field
+  // of the vmm's: the machine's connections, and when they were read
+  // (worker/bin/src/hibernated.rs). No field of the vmm's takes them.
+  reserved 1000, 1001;
   Architecture architecture = 1;
   uint32 cpus = 2;
   uint64 memory = 3;

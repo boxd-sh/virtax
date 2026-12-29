@@ -812,6 +812,17 @@ async fn first_draws(
 /// along draws, in each machine, numbers no other machine from that point
 /// draws. Every copy's first draws after its generation id changed are
 /// compared with every other copy's. Also says how long each start took.
+///
+/// Its draws begin after the generation id changed, so it leaves out the two
+/// draws the guest's spec leaves open: one under way when the point was
+/// taken, and the kernel's own on the first processor before it gives way.
+///
+/// Before the first processor ran alone: 70,294 numbers drawn twice in 24
+/// copies on x86-64 (a nested KVM), 43,840 on arm64 (bare metal), every one
+/// of the first 256 on processor 1 the same in every pair. Since: none, on
+/// both. The first ran alone, until its guest rang, 5.4 ms at the median and
+/// 13.5 ms at most of 34 starts on that x86-64, 1.57 ms and 1.71 ms of 44 on
+/// arm64; the 20 ms bound let none of the 78 go on unrung.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "boots a machine with the guest module: needs root, KVM and VIRTAX_TRY_KERNEL, VIRTAX_TRY_ROOT and VIRTAX_TRY_ASLEEP"]
 async fn machines_carried_on_from_one_point_never_draw_the_same_number_first() {

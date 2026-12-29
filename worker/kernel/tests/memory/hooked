@@ -1,5 +1,5 @@
 # The tests that need the module's test hooks (fail_writebacks, fail_reads, fail_look_at, hold_writebacks, hold_reads, steer_slot, hold_listed, vmalloc_heap, probe_stack, refuse_runs_buffer,
-# hold_written_taken, hold_written_protected, hold_write, hold_zap_flush, hold_zap_at, hold_freeze_protect, hold_copied, hold_freeze_faults, hold_looked, hold_merge_gathering, hold_merge_gathered),
+# hold_written_taken, hold_written_protected, hold_write, hold_zap_flush, hold_zap_at, hold_freeze_protect, hold_copied, hold_freeze_faults, hold_looked, hold_merge_gathering, hold_merge_gathered, as_loaded_anew),
 # one full name a line: a run on a module without them (try/gate-module) skips
 # exactly these, and a run with them checks that these are the tests that say so.
 away::a_batch_whose_write_back_fails_loses_nothing_and_its_pages_go_back_into_memory
@@ -28,3 +28,4 @@ merge::a_merge_holds_up_no_other_call_while_it_gathers
 merge::a_merge_whose_region_is_removed_while_it_gathers_is_refused
 away::a_merge_whose_bringing_back_stops_takes_the_pages_left_put_away_under_the_lock
 away::a_batch_begun_before_a_merge_and_finished_while_it_gathers_loses_no_byte
+names::no_region_after_a_new_load_is_given_the_name_of_one_from_the_load_before

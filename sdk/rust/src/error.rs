@@ -430,6 +430,12 @@ pub enum Invalid {
         /// The processors asked.
         cpus: u32,
     },
+    /// A machine has at most 64 processors: it was asked for more, to start with or as the most it may be grown to,
+    /// whatever its kind and architecture. Nothing was made.
+    TooManyProcessors {
+        /// The processors asked.
+        cpus: u32,
+    },
     /// Only an arm64 machine has an interrupt controller to choose: one was said for a machine of another
     /// architecture. Nothing was made.
     NoInterruptControllerThere {
@@ -580,6 +586,7 @@ impl Invalid {
             Self::NotIssued { .. } => "only a certificate from an issuer can be got anew",
             Self::NotASpan { .. } => "the longest a machine may be held still is more than nothing",
             Self::GicV2Processors { .. } => "a machine with a gic-v2 has at most 8 processors",
+            Self::TooManyProcessors { .. } => "a machine has at most 64 processors",
             Self::NoInterruptControllerThere { .. } => {
                 "only an arm64 machine has an interrupt controller to choose"
             }
@@ -710,6 +717,7 @@ impl fmt::Display for Invalid {
                 format_args!("{held_still_at_most} ms"),
             ),
             Self::GicV2Processors { cpus } => Said::new(self.reason()).field("cpus", cpus),
+            Self::TooManyProcessors { cpus } => Said::new(self.reason()).field("cpus", cpus),
             Self::NoInterruptControllerThere { architecture } => {
                 Said::new(self.reason()).field("architecture", architecture)
             }
@@ -2660,6 +2668,10 @@ fn known(name: &str, bytes: &[u8], sentence: &str) -> Option<Error> {
             Error::Invalid(Invalid::NotASpan {
                 held_still_at_most: it.held_still_at_most,
             })
+        }
+        "virtax.machine.TooManyProcessors" => {
+            let it: model::TooManyProcessors = decoded(bytes)?;
+            Error::Invalid(Invalid::TooManyProcessors { cpus: it.cpus })
         }
         "virtax.machine.GicV2Processors" => {
             let it: model::GicV2Processors = decoded(bytes)?;

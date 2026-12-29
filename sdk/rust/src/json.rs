@@ -635,7 +635,9 @@ fn invalid<M: SerializeMap>(failure: &Invalid, out: &mut Object<M>) -> Result<()
         Invalid::NotASpan { held_still_at_most } => {
             out.field("heldStillAtMost", held_still_at_most)
         }
-        Invalid::GicV2Processors { cpus } => out.field("cpus", cpus),
+        Invalid::GicV2Processors { cpus } | Invalid::TooManyProcessors { cpus } => {
+            out.field("cpus", cpus)
+        }
         Invalid::NoInterruptControllerThere { architecture } => {
             out.field("architecture", architecture)
         }

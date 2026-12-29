@@ -89,15 +89,21 @@ struct file *virtax_file_open_away(const char *path, u64 *size)
  * page written to the file is the file's data itself, which no invalidation
  * takes out of the page cache, so nothing put away into it ever leaves
  * memory and the bound on the file's cached pages (virtax_file_cached) is
- * reached for good. Asked of the file's own inode and of the one its data
- * is on: an overlayfs file's data is on its upper file system's file, here
+ * reached for good. On hugetlbfs, whose files are memory too, a file takes
+ * no write at all: every batch put away into it would fail and its pages
+ * stay in memory. Asked of the file's own inode and of the one its data is
+ * on: an overlayfs file's data is on its upper file system's file, here
  * copied up by the open for writing.
+ *
+ * Only what a superblock says is told: a file system on a block device that
+ * is itself memory (a loop device over a file on tmpfs, a brd ram disk,
+ * zram) says nothing of it, and is not refused.
  */
 static bool virtax_in_memory(const struct inode *inode)
 {
 	unsigned long kind = inode->i_sb->s_magic;
 
-	return kind == TMPFS_MAGIC || kind == RAMFS_MAGIC;
+	return kind == TMPFS_MAGIC || kind == RAMFS_MAGIC || kind == HUGETLBFS_MAGIC;
 }
 
 bool virtax_file_in_memory(struct file *file)

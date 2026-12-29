@@ -130,6 +130,7 @@ async fn an_ingress_node_on_an_empty_copy_serves_the_state_a_snapshot_gave_it_wi
             Arc::clone(again.cluster.repository()),
             None,
             Vec::new(),
+            None,
             stop.clone(),
         );
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -245,6 +246,7 @@ async fn an_ingress_node_learns_the_challenges_and_own_names_in_the_state_s_orde
             Arc::clone(node.cluster.repository()),
             None,
             Vec::new(),
+            None,
             stop.clone(),
         );
         tokio::time::timeout(PATIENCE, async {
@@ -399,6 +401,7 @@ async fn an_ingress_node_serves_the_ranges_ports_and_gateways_of_the_state_it_ho
             Arc::clone(ingress.cluster.repository()),
             Some(kek),
             configured,
+            None,
             stop.clone(),
         );
         tokio::time::timeout(PATIENCE, async {

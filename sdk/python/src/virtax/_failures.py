@@ -193,6 +193,7 @@ __all__ = [
     "StoreInUse",
     "TimedOut",
     "TooLong",
+    "TooManyProcessors",
     "TooManyWaiting",
     "Unavailable",
     "UnavailableFailure",
@@ -777,6 +778,14 @@ class GicV2Processors(InvalidFailure):
     """A machine with a gic-v2 has at most 8 processors."""
 
     names: ClassVar[tuple[str, ...]] = ("virtax.machine.GicV2Processors",)
+    cpus: int
+
+
+@dataclass(frozen=True, slots=True)
+class TooManyProcessors(InvalidFailure):
+    """A machine has at most 64 processors: it was asked for more, to start with or as the most it may be grown to."""
+
+    names: ClassVar[tuple[str, ...]] = ("virtax.machine.TooManyProcessors",)
     cpus: int
 
 

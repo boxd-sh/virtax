@@ -10,6 +10,8 @@ const PIECE: u64 = 1 << 20;
 const RECEIVED_AT_ONCE: usize = 64 * 1024;
 const LONGEST_RECORD: u64 = 64 * 1024;
 const PERMISSION_BITS: u32 = 0o7777;
+/// A directory's owner's bits: read, write and enter.
+const OWNER: u32 = 0o700;
 const READY: u8 = 0;
 const WARNING: u8 = 1;
 const FATAL: u8 = 2;
@@ -471,11 +473,20 @@ where
                         (None, true) => join(&target, &name),
                         (None, false) => target.clone(),
                     };
-                    if let Err(failed) = self.made_directory(&path, mode).await {
-                        self.complain(&path, &failed.to_string()).await?;
-                        return Err(Broken);
+                    let made = match self.made_directory(&path, mode).await {
+                        Ok(made) => made,
+                        Err(failed) => {
+                            self.complain(&path, &failed.to_string()).await?;
+                            return Err(Broken);
+                        }
+                    };
+                    // One made with its owner's bits added is given the mode
+                    // sent once all in it is received, with its times.
+                    let mut settings = times.take();
+                    if made && mode & OWNER != OWNER {
+                        settings.get_or_insert_with(Settings::default).mode = Some(mode);
                     }
-                    within.push((path, times.take()));
+                    within.push((path, settings));
                     self.ready().await?;
                 }
                 Record::File { mode, size, name } => {
@@ -492,12 +503,14 @@ where
                         Ok(()) => self.timed(&path, timed).await,
                         failed => failed,
                     };
+                    // A client that could not read its file whole says so
+                    // with a warning in place of the zero byte, and waits for
+                    // the answer as after one: what became of the file.
                     match (written, sent) {
-                        (Ok(()), Ack::Ready) => self.ready().await?,
-                        (Err(failed), Ack::Ready) => {
+                        (Ok(()), Ack::Ready | Ack::Warning) => self.ready().await?,
+                        (Err(failed), Ack::Ready | Ack::Warning) => {
                             self.complain(&path, &failed.to_string()).await?;
                         }
-                        (_, Ack::Warning) => {}
                         (_, Ack::Fatal) => return Err(Broken),
                     }
                 }
@@ -515,16 +528,23 @@ where
         }
     }
 
-    async fn made_directory(&self, path: &FilePath, mode: u32) -> Result<(), FileFailed> {
+    /// The directory at `path`, made if it is not there: whether it was
+    /// made. One made is made so that its owner may read, write and enter
+    /// it while what is in it arrives, as OpenSSH's sink makes it, whatever
+    /// mode was sent: the session's user may write in a directory sent
+    /// without its owner's write bit.
+    async fn made_directory(&self, path: &FilePath, mode: u32) -> Result<bool, FileFailed> {
         match self.init.stat(path.clone()).await {
             Ok(Entry {
                 target: Some(EntryType::Directory),
                 ..
-            }) => Ok(()),
+            }) => Ok(false),
             Ok(_) => Err(FileFailed::Exists(path.clone())),
-            Err(FileFailed::NotFound(_)) => {
-                self.init.mkdir(path.clone(), Some(mode)).await.map(|_| ())
-            }
+            Err(FileFailed::NotFound(_)) => self
+                .init
+                .mkdir(path.clone(), Some(mode | OWNER))
+                .await
+                .map(|_| true),
             Err(failed) => Err(failed),
         }
     }
@@ -877,6 +897,58 @@ mod tests {
         assert_eq!(mode & 0o777, 0o600);
     }
 
+    /// A client that could not read a file whole (a file cut while it was
+    /// read, or one of sysfs that says more than it gives) sends a warning in
+    /// place of the zero byte after its bytes, and waits for the answer as
+    /// after one: it is answered, and the copy goes on with what follows.
+    #[tokio::test]
+    async fn a_file_its_client_could_not_read_whole_is_answered_and_the_copy_goes_on() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("in")).unwrap();
+        let init = init(root.path());
+        let (client, server) = tokio::io::duplex(1 << 16);
+        let (server_reads, server_writes) = tokio::io::split(server);
+        let scp = parse("scp -t /in").unwrap();
+        let serving =
+            tokio::spawn(async move { serve(&init, scp, server_reads, server_writes).await });
+        let (mut reads, mut writes) = tokio::io::split(client);
+        let mut byte = [0u8; 1];
+        reads.read_exact(&mut byte).await.unwrap();
+        for sent in [
+            &b"C0644 4 address\n"[..],
+            b"00:0\x01scp: address: Broken pipe\n",
+            b"C0644 4 next.txt\n",
+            b"next\0",
+        ] {
+            writes.write_all(sent).await.unwrap();
+            let answered = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                reads.read_exact(&mut byte),
+            )
+            .await;
+            assert!(
+                answered.is_ok(),
+                "no answer after {}",
+                String::from_utf8_lossy(sent)
+            );
+            assert_eq!(byte, [0], "after {}", String::from_utf8_lossy(sent));
+        }
+        writes.shutdown().await.unwrap();
+        assert_eq!(
+            serving.await.unwrap(),
+            1,
+            "a copy with a warning ends as one that failed"
+        );
+        assert_eq!(
+            std::fs::read(root.path().join("in/next.txt")).unwrap(),
+            b"next"
+        );
+        assert_eq!(
+            std::fs::read(root.path().join("in/address")).unwrap(),
+            b"00:0"
+        );
+    }
+
     /// The times a client sends with -p (T records) are given in the machine
     /// to the file and the directory they come before: a directory's once
     /// all in it is received.
@@ -912,6 +984,64 @@ mod tests {
         assert_eq!((file.mtime(), file.atime()), (300, 400));
         let directory = std::fs::metadata(root.path().join("in/sub")).unwrap();
         assert_eq!((directory.mtime(), directory.atime()), (100, 200));
+    }
+
+    /// A directory sent without its owner's write bit (Go's module cache is
+    /// full of them) arrives with everything in it, and with the mode sent:
+    /// it is made writable by its owner while what is in it arrives, as
+    /// OpenSSH's sink makes it, and given the mode once all of it has. Run
+    /// as root it passes either way, for root may write in it.
+    #[tokio::test]
+    async fn a_directory_without_its_owners_write_bit_arrives_with_what_is_in_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("in")).unwrap();
+        let init = init(root.path());
+        let (client, server) = tokio::io::duplex(1 << 16);
+        let (server_reads, server_writes) = tokio::io::split(server);
+        let scp = parse("scp -r -t /in").unwrap();
+        let serving =
+            tokio::spawn(async move { serve(&init, scp, server_reads, server_writes).await });
+        let (mut reads, mut writes) = tokio::io::split(client);
+        let mut byte = [0u8; 1];
+        // Each answer is waited for a few seconds at most: a sink that gives
+        // none fails the test, never stalls it.
+        let within = std::time::Duration::from_secs(5);
+        tokio::time::timeout(within, reads.read_exact(&mut byte))
+            .await
+            .expect("the sink is ready")
+            .unwrap();
+        for sent in [&b"D0555 0 mod\n"[..], b"C0444 3 a.go\n", b"go!\0", b"E\n"] {
+            writes.write_all(sent).await.unwrap();
+            tokio::time::timeout(within, reads.read_exact(&mut byte))
+                .await
+                .unwrap_or_else(|_| panic!("no answer after {}", String::from_utf8_lossy(sent)))
+                .unwrap();
+            assert_eq!(byte, [0], "after {}", String::from_utf8_lossy(sent));
+        }
+        writes.shutdown().await.unwrap();
+        let status = tokio::time::timeout(within, serving)
+            .await
+            .expect("the sink ends once the client has")
+            .unwrap();
+        let mode = |path: &str| {
+            std::fs::metadata(root.path().join(path))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        let file = std::fs::read(root.path().join("in/mod/a.go"));
+        // Let the test's directory be removed whatever happened.
+        let directory = mode("in/mod");
+        std::fs::set_permissions(
+            root.path().join("in/mod"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        assert_eq!(status, 0);
+        assert_eq!(file.unwrap(), b"go!");
+        assert_eq!(directory, 0o555);
     }
 
     /// A T record with a time past what a clock holds is given up as scp

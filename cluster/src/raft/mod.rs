@@ -109,6 +109,16 @@ openraft::declare_raft_types!(
 
 pub type Raft = openraft::Raft<Types, Machine>;
 
+/// The voters of `membership`, by their ids: the control nodes, as the
+/// cluster's raft has them. Its learners are the members, workers and ingress
+/// nodes, and stay learners after they leave whenever their removal from the
+/// raft failed: none of them is a control node.
+pub fn voters(
+    membership: &openraft::Membership<u64, openraft::BasicNode>,
+) -> std::collections::BTreeSet<u64> {
+    membership.voter_ids().collect()
+}
+
 pub fn id(name: &NodeName) -> u64 {
     name.as_str()
         .bytes()

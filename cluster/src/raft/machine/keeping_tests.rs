@@ -21,6 +21,7 @@ fn built(node: &str) -> proto::Change {
             build: String::from("b"),
             applies: Some(FIFTH),
             size: None,
+            of_itself: false,
         })),
     }
 }

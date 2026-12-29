@@ -1252,6 +1252,7 @@ dummy:DUMMY:the device its machines' gateway is on
 geneve:GENEVE:the tunnel between the workers
 tun:TUN:a machine's network card
 vhost_net:VHOST_NET:the kernel's side of a machine's network card
+nf_conntrack_netlink:NF_CT_NETLINK:forgetting the host's tracking of a machine's connections when its address goes to another machine
 nf_tables:NF_TABLES:the machines' way out
 nft_chain_nat:NFT_NAT:the machines' way out
 nft_masq:NFT_MASQ:the machines' way out

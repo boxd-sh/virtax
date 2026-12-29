@@ -364,10 +364,7 @@ pub fn restore_processor(
             .set_msrs(&wrapped)
             .context("this host does not take the machine's MSRs")?;
         if let Some(refused) = chunk.get(written) {
-            anyhow::bail!(
-                "this host does not take the machine's MSR {:#x}",
-                refused.index
-            );
+            return Err(crate::vm::NotTaken(format!("MSR {:#x}", refused.index)).into());
         }
     }
     let mut events: kvm_vcpu_events = read(&saved.events, "pending events")?;

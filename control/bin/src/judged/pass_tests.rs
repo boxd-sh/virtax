@@ -208,7 +208,11 @@ async fn a_raise_over_2500_certificates_is_agreed_and_each_has_its_pair_after_it
     let state = api.state();
     assert!(!virtax_cluster::rules::eleventh(&state), "at the tenth");
     let judged = api.judged_at_the_raise(&state, 11);
-    let raise = RaiseRules { to: 11, judged };
+    let raise = RaiseRules {
+        controls: Vec::new(),
+        to: 11,
+        judged,
+    };
     assert!(
         raise.judged.len() < MANY,
         "the raise carries only what its budget takes: {}",
@@ -305,7 +309,11 @@ async fn a_set_made_before_the_raise_and_applied_after_it_ends_showing_its_pair(
     tokio::spawn(super::judge_again(api.clone(), stop.clone()));
     let judged = api.judged_at_the_raise(&api.state(), 11);
     let _: Noted = api
-        .propose(Change::RaiseRules(RaiseRules { to: 11, judged }))
+        .propose(Change::RaiseRules(RaiseRules {
+            controls: Vec::new(),
+            to: 11,
+            judged,
+        }))
         .await
         .expect("the raise is agreed");
     until_shown(&api, &[("crt_0".to_owned(), first[0].clone())]).await;
@@ -345,7 +353,11 @@ async fn a_raise_by_a_node_without_the_kek_leaves_every_certificate_to_be_judged
             "a node without the kek judges nothing: {judged:?}"
         );
         let _: Noted = api
-            .propose(Change::RaiseRules(RaiseRules { to: 11, judged }))
+            .propose(Change::RaiseRules(RaiseRules {
+                controls: Vec::new(),
+                to: 11,
+                judged,
+            }))
             .await
             .expect("the raise is agreed");
         assert!(virtax_cluster::rules::eleventh(&api.state()));

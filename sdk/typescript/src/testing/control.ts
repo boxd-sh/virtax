@@ -1278,6 +1278,10 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
         }
       }
       const pointNeeds: W | undefined = start["from"] === "point" ? get("point", state.points, start["point"]["point"])["needs"] : undefined;
+      // A machine has at most 64 processors, to start with or as its most, of either architecture: nothing is made. One
+      // from a point takes the point's shape as it is, and is not judged (control/bin/src/machine.rs processors).
+      const processors = Math.max(m["shape"]["cpus"], m["shape"]["most"]?.["cpus"] ?? 0);
+      if (start["from"] !== "point" && processors > 64) throw new Failed("invalid", "a machine has at most 64 processors", { cpus: processors }, "virtax.machine.TooManyProcessors");
       m["needs"] = withController(
         needsOf(disk(bootDisk), start["from"] === "efi", start["efi"]?.["architecture"] ?? undefined, pointNeeds),
         start["oci"]?.["interrupt_controller"] ?? undefined,

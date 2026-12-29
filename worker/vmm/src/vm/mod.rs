@@ -1691,6 +1691,12 @@ impl Built {
 /// vmm keeps for a machine on its way to it.
 pub struct Prepared(Built);
 
+/// A register of a machine's state that this host's KVM does not take, named:
+/// no state of the machine runs on this host as it is.
+#[derive(Debug, thiserror::Error)]
+#[error("this host does not take the machine's {0}")]
+pub struct NotTaken(pub String);
+
 /// Why a prepared machine was not restored.
 pub enum NotRestored {
     /// The state is of a machine built otherwise than the one prepared.

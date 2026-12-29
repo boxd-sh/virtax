@@ -484,3 +484,35 @@ fn a_raise_into_the_fourteenth_waits_to_hear_every_node_and_starts_again_once_he
         "a raise below the fourteenth waits as before"
     );
 }
+
+/// The leader names a build the record keeps as a control node's under a
+/// name that is no member and no control node it is configured with, and
+/// only such a one: a configured control node's row is no phantom, nor is a
+/// member's name, whatever rows it has.
+#[test]
+fn a_build_kept_for_a_name_that_is_no_member_and_no_control_node_is_a_phantom() {
+    use virtax_cluster::proto;
+    let mut state = virtax_cluster::state::State::default();
+    let Ok(_) = state.put::<virtax_cluster::state::Members>(proto::Member {
+        node: Some(proto::Learner {
+            kind: Some(proto::learner::Kind::Ingress(proto::Ingress {
+                name: String::from("ingress-0"),
+                at: String::from("10.0.0.1"),
+            })),
+        }),
+        ..Default::default()
+    });
+    for (node, build) in [("ctl-0", "b15"), ("ingress-0", "b14"), ("ingress-1", "b13")] {
+        let Ok(_) = state.put::<virtax_cluster::state::ControlBuilds>(
+            virtax_cluster::state::ControlBuild {
+                node: String::from(node),
+                build: String::from(build),
+                ..Default::default()
+            },
+        );
+    }
+    assert_eq!(
+        super::phantoms(&state, &[String::from("ctl-0")]),
+        std::collections::BTreeMap::from([(String::from("ingress-1"), String::from("b13"))])
+    );
+}

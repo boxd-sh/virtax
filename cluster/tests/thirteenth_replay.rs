@@ -90,12 +90,14 @@ fn made(seed: u64) -> (Vec<proto::Change>, usize) {
                 build: String::from("build13"),
                 applies: Some(proto::Applies { from: 5, to: 13 }),
                 size: None,
+                of_itself: false,
             })),
         });
     }
     let raised = log.len();
     log.push(proto::Change {
         change: Some(Change::RaiseRules(proto::RaiseRules {
+            controls: Vec::new(),
             to: 13,
             judged: Vec::new(),
         })),

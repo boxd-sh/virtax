@@ -129,11 +129,14 @@ fn worker_settings(pins: PathBuf) -> Settings {
         largest_segments: Vec::new(),
         endpoint: None,
         single_node: None,
+        owners: None,
+        single_node_ingress: false,
     }
 }
 
 fn worker_routes() -> Routes {
     Routes {
+        held: Vec::new(),
         nets: vec![NetRoute {
             scope: Scope::Cluster,
             address: MACHINE,
@@ -283,6 +286,7 @@ fn an_ingress_node_given_no_edge_card_reaches_the_machines_it_serves() {
                             ingress_pins,
                             &[],
                             &[],
+                            false,
                         )
                         .expect("the settings"),
                         String::from("ingress-0").into(),
