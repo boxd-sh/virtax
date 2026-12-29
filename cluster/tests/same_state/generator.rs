@@ -2678,6 +2678,7 @@ impl Log {
         }
         self.raised = Some(self.changes.len());
         self.push(C::RaiseRules(proto::RaiseRules {
+            controls: Vec::new(),
             to: 8,
             judged: Vec::new(),
         }));
@@ -2940,6 +2941,7 @@ impl Log {
         }
         self.raised = Some(self.changes.len());
         self.push(C::RaiseRules(proto::RaiseRules {
+            controls: Vec::new(),
             to: 7,
             judged: Vec::new(),
         }));
@@ -2972,6 +2974,7 @@ impl Log {
         }
         self.raised = Some(self.changes.len());
         self.push(C::RaiseRules(proto::RaiseRules {
+            controls: Vec::new(),
             to: self.newest(),
             judged: Vec::new(),
         }));
@@ -2979,6 +2982,7 @@ impl Log {
 
     fn raise(&mut self) {
         self.push(C::RaiseRules(proto::RaiseRules {
+            controls: Vec::new(),
             to: 2 + self.dice.roll(3) as u32,
             judged: Vec::new(),
         }));

@@ -447,6 +447,7 @@ mod gone {
             super::propose(
                 &config,
                 change::Change::RaiseRules(RaiseRules {
+                    controls: Vec::new(),
                     to: 99,
                     judged: Vec::new(),
                 }),

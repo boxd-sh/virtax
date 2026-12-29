@@ -263,6 +263,7 @@ fn raised(state: &mut State) {
     done::<proto::Noted>(apply_to(
         state,
         change(Change::RaiseRules(proto::RaiseRules {
+            controls: Vec::new(),
             to: 10,
             judged: Vec::new(),
         })),
@@ -311,6 +312,7 @@ fn a_raise_that_does_not_cross_into_the_tenth_rules_takes_nothing_out() {
     done::<proto::Noted>(apply_to(
         &mut state,
         change(Change::RaiseRules(proto::RaiseRules {
+            controls: Vec::new(),
             to: 9,
             judged: Vec::new(),
         })),

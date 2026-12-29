@@ -475,6 +475,7 @@ impl Proposer {
         let raise = Change {
             change: Some(crate::proto::change::Change::RaiseRules(
                 crate::proto::RaiseRules {
+                    controls: Vec::new(),
                     to: self.applies.to,
                     judged: Vec::new(),
                 },

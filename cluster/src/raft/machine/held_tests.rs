@@ -46,6 +46,7 @@ fn raised(index: u64, to: u32) -> EntryOf<Types> {
         index,
         proto::Change {
             change: Some(Kind::RaiseRules(proto::RaiseRules {
+                controls: Vec::new(),
                 to,
                 judged: Vec::new(),
             })),

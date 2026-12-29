@@ -100,6 +100,7 @@ fn made(seed: u64) -> (Vec<proto::Change>, usize) {
     }
     log.push(proto::Change {
         change: Some(Change::RaiseRules(proto::RaiseRules {
+            controls: Vec::new(),
             to: 11,
             judged: judged_at_the_raise(&state),
         })),

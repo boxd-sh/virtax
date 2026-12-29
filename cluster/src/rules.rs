@@ -248,7 +248,12 @@ pub const FIFTEENTH: u32 = 15;
 
 /// Whether `state` applies changes by the fifteenth rules or newer.
 pub fn fifteenth(state: &crate::state::State) -> bool {
-    crate::rules_of(state) >= FIFTEENTH
+    fifteenth_number(crate::rules_of(state))
+}
+
+/// [`fifteenth`] for a number of rules that no state holds yet.
+pub fn fifteenth_number(rules: u32) -> bool {
+    rules >= FIFTEENTH
 }
 
 /// Whether a node whose build said `applies` can apply `rules`: one that
@@ -261,8 +266,10 @@ pub fn can(applies: Option<Applies>, rules: u32) -> bool {
 /// it: each control node that has said its build, and each member, which
 /// holds a raise back while it is down as one that has said nothing does.
 /// The leader judges a raise by it, and every node judges the raise again by
-/// it as it applies it, so that the two can never disagree.
-fn said(state: &State) -> Vec<(String, Option<Applies>)> {
+/// it as it applies it, so that the two can never disagree. With `controls`,
+/// the control nodes a leader's configuration names, a build kept of a name
+/// that is neither a member nor one of them is not counted ([`left_behind`]).
+fn said(state: &State, controls: Option<&[String]>) -> Vec<(String, Option<Applies>)> {
     let members = state.table::<Members>().in_order().filter_map(|member| {
         let name = String::from(member_name(member)?);
         let alive = member.health() == proto::Health::Alive;
@@ -272,6 +279,7 @@ fn said(state: &State) -> Vec<(String, Option<Applies>)> {
     state
         .table::<ControlBuilds>()
         .in_order()
+        .filter(|known| controls.is_none_or(|controls| !left(state, controls, &known.node)))
         .map(|known| {
             (
                 known.node.clone(),
@@ -282,10 +290,35 @@ fn said(state: &State) -> Vec<(String, Option<Applies>)> {
         .collect()
 }
 
+/// Whether the record keeps the build of `node` though it is neither a
+/// member nor one of `controls`: a member whose build was told after it
+/// left, below the fifteenth rules.
+fn left(state: &State, controls: &[String], node: &String) -> bool {
+    state.table::<Members>().get(node).is_none() && !controls.contains(node)
+}
+
+/// The builds the record keeps of names that are neither members nor one of
+/// `controls`, the control nodes a leader's configuration names: by name,
+/// with the build. The raise to the fifteenth rules does not count them, and
+/// forgets them.
+pub fn left_behind(state: &State, controls: &[String]) -> Vec<(String, String)> {
+    state
+        .table::<ControlBuilds>()
+        .in_order()
+        .filter(|known| left(state, controls, &known.node))
+        .map(|known| (known.node.clone(), known.build.clone()))
+        .collect()
+}
+
 /// What every node has said, with each configured control node that has not
-/// said its build yet, as one that has said nothing.
-fn said_by_all(state: &State, controls: &[String]) -> Vec<(String, Option<Applies>)> {
-    let mut nodes = said(state);
+/// said its build yet, as one that has said nothing. Counted as `counted`
+/// says, as [`said`] counts.
+fn said_by_all(
+    state: &State,
+    controls: &[String],
+    counted: Option<&[String]>,
+) -> Vec<(String, Option<Applies>)> {
+    let mut nodes = said(state, counted);
     for name in controls {
         if !nodes.iter().any(|(known, _)| known == name) {
             nodes.push((name.clone(), None));
@@ -297,13 +330,21 @@ fn said_by_all(state: &State, controls: &[String]) -> Vec<(String, Option<Applie
 /// The newest rules some node's build applies, when they are newer than the
 /// agreed ones and some node holds a raise to them back: none when no node
 /// applies newer rules, or every node can follow. `controls` are the control
-/// nodes the configuration names.
+/// nodes the configuration names. A raise to the fifteenth rules or newer
+/// does not count a build that [`left_behind`] names.
 pub fn raise(state: &State, controls: &[String]) -> Option<Raise> {
-    let nodes = said_by_all(state, controls);
-    let to = nodes
-        .iter()
-        .filter_map(|(_, applies)| applies.map(|applies| applies.to))
-        .max()?;
+    let newest = |nodes: &[(String, Option<Applies>)]| {
+        nodes
+            .iter()
+            .filter_map(|(_, applies)| applies.map(|applies| applies.to))
+            .max()
+    };
+    let without = said_by_all(state, controls, Some(controls));
+    let nodes = match newest(&without) {
+        Some(to) if fifteenth_number(to) => without,
+        _ => said_by_all(state, controls, None),
+    };
+    let to = newest(&nodes)?;
     if to <= crate::rules_of(state) {
         return None;
     }
@@ -322,26 +363,42 @@ pub fn raise(state: &State, controls: &[String]) -> Option<Raise> {
 /// that the leader never proposes a raise the apply would refuse, nor one
 /// past a control node that has not said its build yet. Never past what
 /// this build applies, whatever the nodes said: a leader does not propose
-/// rules it would be held at.
+/// rules it would be held at. A raise to the fifteenth rules or newer is
+/// judged without the builds [`left_behind`] names, as its apply judges it.
 pub fn raisable(state: &State, controls: &[String]) -> Option<u32> {
-    let agreed = crate::rules_of(state);
-    let nodes = said_by_all(state, controls);
-    let newest = nodes
-        .iter()
-        .map(|(_, applies)| applies.map(|applies| applies.to))
-        .min()??
-        .min(crate::APPLIES.to);
-    (newest > agreed
-        && nodes.iter().all(|(_, applies)| can(*applies, newest))
-        && all_can(state, newest))
-    .then_some(newest)
+    let judged = |counted: Option<&[String]>| {
+        let agreed = crate::rules_of(state);
+        let nodes = said_by_all(state, controls, counted);
+        let newest = nodes
+            .iter()
+            .map(|(_, applies)| applies.map(|applies| applies.to))
+            .min()??
+            .min(crate::APPLIES.to);
+        (newest > agreed
+            && nodes.iter().all(|(_, applies)| can(*applies, newest))
+            && all_can_raising(state, newest, counted))
+        .then_some(newest)
+    };
+    judged(Some(controls))
+        .filter(|to| fifteenth_number(*to))
+        .or_else(|| judged(None))
 }
 
 /// Whether every node the state knows can apply `rules`, judged from the
 /// state alone, as each node does when it applies a raise and as the leader
 /// does before it proposes one.
 pub fn all_can(state: &State, rules: u32) -> bool {
-    said(state).iter().all(|(_, applies)| can(*applies, rules))
+    all_can_raising(state, rules, None)
+}
+
+/// [`all_can`] for a raise that names `controls`, the control nodes its
+/// leader's configuration names: a raise to the fifteenth rules or newer
+/// does not count a build that [`left_behind`] names.
+pub fn all_can_raising(state: &State, rules: u32, controls: Option<&[String]>) -> bool {
+    let counted = controls.filter(|_| fifteenth_number(rules));
+    said(state, counted)
+        .iter()
+        .all(|(_, applies)| can(*applies, rules))
 }
 
 pub mod fifth;

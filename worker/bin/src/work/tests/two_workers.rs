@@ -610,6 +610,7 @@ impl Bench {
     async fn raise(&self, to: u32) {
         if let Err(why) = self
             .try_propose(cluster::change::Change::RaiseRules(cluster::RaiseRules {
+                controls: Vec::new(),
                 to,
                 judged: Vec::new(),
             }))

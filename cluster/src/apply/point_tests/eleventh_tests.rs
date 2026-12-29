@@ -57,6 +57,7 @@ fn raised(state: &mut State, to: u32) {
     done::<proto::Noted>(apply(
         state,
         change(Change::RaiseRules(proto::RaiseRules {
+            controls: Vec::new(),
             to,
             judged: Vec::new(),
         })),

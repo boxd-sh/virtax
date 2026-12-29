@@ -3180,6 +3180,7 @@ mod tests {
         super::super::eleventh::at_the_raise(
             &mut state,
             &proto::RaiseRules {
+                controls: Vec::new(),
                 to: 11,
                 judged: Vec::new(),
             },

@@ -587,6 +587,7 @@ async fn a_raise_of_the_rules_is_in_both_copies() {
         entry(
             3,
             Kind::RaiseRules(proto::RaiseRules {
+                controls: Vec::new(),
                 to: 6,
                 judged: Vec::new(),
             }),

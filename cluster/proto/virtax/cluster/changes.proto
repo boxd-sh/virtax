@@ -827,6 +827,9 @@ message RaiseRules {
   // A raise to the eleventh rules: what the proposing node found of each
   // certificate made elsewhere, as for a set of its secrets.
   repeated CertificateJudged judged = 2;
+  // A raise to the fifteenth rules: the control nodes its leader's
+  // configuration names.
+  repeated string controls = 3;
 }
 
 message Built {

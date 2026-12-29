@@ -309,6 +309,16 @@ fn say_holders(
     }
 }
 
+/// The control nodes a raise to `to` names: the configuration's, for a raise
+/// to the fifteenth rules or newer, whose apply does not count a build kept
+/// of a name that is neither a member nor one of them; none below.
+fn named_at_the_raise(to: u32, controls: &[String]) -> Vec<String> {
+    match virtax_cluster::rules::fifteenth_number(to) {
+        true => controls.to_vec(),
+        false => Vec::new(),
+    }
+}
+
 /// Says that the leader watches newer rules every node can apply.
 fn begins(to: u32, after: Duration) {
     tracing::info!(
@@ -374,11 +384,22 @@ pub async fn raise(api: Api, stop: CancellationToken) {
         let read = Instant::now();
         let leading = api.cluster.is_leader();
         let state = api.state();
+        let controls: Vec<String> = api
+            .cluster
+            .controls()
+            .iter()
+            .map(|control| control.name.to_string())
+            .collect();
         if leading && virtax_cluster::rules::founding(&state) {
             let to = virtax_cluster::APPLIES.to;
             let judged = api.judged_at_the_raise(&state, to);
+            let controls = named_at_the_raise(to, &controls);
             match api
-                .propose::<Noted>(Change::RaiseRules(RaiseRules { to, judged }))
+                .propose::<Noted>(Change::RaiseRules(RaiseRules {
+                    to,
+                    judged,
+                    controls,
+                }))
                 .await
             {
                 Ok(_) => tracing::info!(
@@ -392,12 +413,6 @@ pub async fn raise(api: Api, stop: CancellationToken) {
             }
             continue;
         }
-        let controls: Vec<String> = api
-            .cluster
-            .controls()
-            .iter()
-            .map(|control| control.name.to_string())
-            .collect();
         let to = leading
             .then(|| virtax_cluster::rules::raisable(&state, &controls))
             .flatten();
@@ -449,7 +464,11 @@ pub async fn raise(api: Api, stop: CancellationToken) {
             false => BTreeMap::new(),
         };
         match api
-            .propose::<Noted>(Change::RaiseRules(RaiseRules { to, judged }))
+            .propose::<Noted>(Change::RaiseRules(RaiseRules {
+                to,
+                judged,
+                controls: named_at_the_raise(to, &controls),
+            }))
             .await
         {
             Ok(_) => {

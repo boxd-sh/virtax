@@ -439,6 +439,7 @@ impl Ninth {
         }
         self.raised = self.changes.len();
         self.push(C::RaiseRules(proto::RaiseRules {
+            controls: Vec::new(),
             to: 9,
             judged: Vec::new(),
         }));
