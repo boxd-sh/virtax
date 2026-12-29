@@ -589,6 +589,10 @@ fn run_service_convergence_at(
     (output.status.success(), calls)
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn install_node_does_not_restart_active_unchanged_worker_services() {
     let (ok, calls) = run_service_convergence(
@@ -969,6 +973,10 @@ fn install_node_starts_inactive_services_on_fresh_install() {
     );
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn install_node_does_not_restart_active_unchanged_control_or_ingress_services() {
     let (ok, calls) = run_service_convergence(
@@ -1054,6 +1062,10 @@ fn install_node_refreshes_spare_vmms_only_when_drained_and_vmm_changed() {
     );
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn install_node_ends_no_vmm_of_a_drained_worker_that_still_holds_a_machine() {
     let (ok, calls) = run_service_convergence_holding(
