@@ -1,6 +1,10 @@
 use rcgen::{CertificateParams, DnType, KeyPair, SanType, date_time_ymd};
 
-use super::read;
+use super::Read;
+
+fn read(certificate: &[u8], key: &[u8]) -> Option<Read> {
+    super::read(certificate, key).ok()
+}
 
 /// A certificate made of `params`, signed by its own key, and that key.
 fn made(params: CertificateParams) -> (String, String) {
@@ -42,8 +46,11 @@ fn a_certificate_whose_time_has_passed_or_not_yet_come_is_not_taken() {
     );
 }
 
+/// A certificate's hosts are the DNS names it says it is for: one that says
+/// none is not taken, whatever name its subject bears, since no ingress node
+/// would serve it for that name.
 #[test]
-fn the_common_name_is_a_name_covered_only_when_the_certificate_has_no_alternative_names() {
+fn a_certificate_that_says_no_name_in_dns_is_not_taken_whatever_its_subject_bears() {
     let mut by_address = for_names(&[]);
     by_address.subject_alt_names = vec![SanType::IpAddress("192.0.2.7".parse().unwrap())];
     by_address
@@ -58,11 +65,21 @@ fn the_common_name_is_a_name_covered_only_when_the_certificate_has_no_alternativ
     let mut no_alternatives = for_names(&[]);
     no_alternatives
         .distinguished_name
-        .push(DnType::CommonName, "App.Example.com");
+        .push(DnType::CommonName, "app.example.com");
     let (certificate, key) = made(no_alternatives);
     assert_eq!(
+        read(certificate.as_bytes(), key.as_bytes()),
+        None,
+        "a common name and no alternative names"
+    );
+    let mut both = for_names(&["app.example.com"]);
+    both.distinguished_name
+        .push(DnType::CommonName, "other.example.com");
+    let (certificate, key) = made(both);
+    assert_eq!(
         read(certificate.as_bytes(), key.as_bytes()).map(|read| read.hostnames),
-        Some(vec![String::from("app.example.com")])
+        Some(vec![String::from("app.example.com")]),
+        "its common name is never one of its hosts"
     );
 }
 

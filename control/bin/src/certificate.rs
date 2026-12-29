@@ -27,36 +27,43 @@ pub struct Read {
 }
 
 /// What a certificate made elsewhere covers and when it runs out, read from
-/// it and its key; none when they do not go together, when a certificate of
+/// it and its key; which check refused it, for the log, when they do not go together, when a certificate of
 /// its chain does not read, when it is not valid now, or when it names no
-/// name in DNS. Its common name is a name it covers only when it has no
-/// alternative names at all, as RFC 9525 has it.
-pub fn read(certificate: &[u8], key: &[u8]) -> Option<Read> {
-    let key = PrivateKeyDer::from_pem_slice(key).ok()?;
+/// name in DNS among the names it says it is for (its subject alternative
+/// names): its subject's common name is never one, whatever it bears, as
+/// every ingress node serves it.
+pub fn read(certificate: &[u8], key: &[u8]) -> Result<Read, &'static str> {
+    let key = PrivateKeyDer::from_pem_slice(key).map_err(|_| "its key does not read")?;
     let chain = CertificateDer::pem_slice_iter(certificate)
         .collect::<Result<Vec<_>, _>>()
-        .ok()?;
-    let first = chain.first()?.clone();
-    let (_, parsed) = x509_parser::parse_x509_certificate(&first).ok()?;
+        .map_err(|_| "its certificate does not read")?;
+    let first = chain
+        .first()
+        .ok_or("its certificate secret holds no certificate")?
+        .clone();
+    let (_, parsed) =
+        x509_parser::parse_x509_certificate(&first).map_err(|_| "its certificate does not read")?;
     if !chain
         .iter()
         .skip(1)
         .all(|other| x509_parser::parse_x509_certificate(other).is_ok())
     {
-        return None;
+        return Err("a certificate of its chain does not read");
     }
     if !parsed.validity().is_valid() {
-        return None;
+        return Err("it is not valid now");
     }
     let signing = rustls::crypto::ring::default_provider()
         .key_provider
         .load_private_key(key)
-        .ok()?;
+        .map_err(|_| "its key is of no kind an ingress node serves")?;
     CertifiedKey::new(vec![first.clone()], signing)
         .keys_match()
-        .ok()?;
-    let alternatives = parsed.subject_alternative_name().ok()?;
-    let mut hostnames: Vec<String> = alternatives
+        .map_err(|_| "its key is not its certificate's")?;
+    let alternatives = parsed
+        .subject_alternative_name()
+        .map_err(|_| "its alternative names do not read")?;
+    let hostnames: Vec<String> = alternatives
         .iter()
         .flat_map(|names| names.value.general_names.iter())
         .filter_map(|name| match name {
@@ -64,16 +71,10 @@ pub fn read(certificate: &[u8], key: &[u8]) -> Option<Read> {
             _ => None,
         })
         .collect();
-    if alternatives.is_none() {
-        hostnames.extend(
-            parsed
-                .subject()
-                .iter_common_name()
-                .filter_map(|name| name.as_str().ok())
-                .map(str::to_lowercase),
-        );
+    if hostnames.is_empty() {
+        return Err("it says no name in DNS it is for");
     }
-    (!hostnames.is_empty()).then(|| Read {
+    Ok(Read {
         hostnames,
         expires: parsed.validity().not_after.timestamp(),
     })
@@ -129,7 +130,13 @@ impl Service for Api {
         let key = request.key.unwrap_or_default();
         let (certificate_pem, certificate_read) = self.secret(&certificate)?;
         let (key_pem, key_read) = self.secret(&key)?;
-        let read = read(&certificate_pem, &key_pem).ok_or_else(|| {
+        let read = read(&certificate_pem, &key_pem).map_err(|why| {
+            tracing::info!(
+                certificate = %certificate.name,
+                key = %key.name,
+                why,
+                "a certificate made elsewhere is refused"
+            );
             refused(&NotACertificate {
                 certificate: Some(certificate.clone()),
                 key: Some(key.clone()),
@@ -285,6 +292,10 @@ mod read_tests;
 mod tests {
     use super::*;
 
+    fn read(certificate: &[u8], key: &[u8]) -> Option<Read> {
+        super::read(certificate, key).ok()
+    }
+
     const CERTIFICATE: &[u8] = include_bytes!("../tests/fixtures/certificate.pem");
     const KEY: &[u8] = include_bytes!("../tests/fixtures/key.pem");
 
@@ -293,9 +304,9 @@ mod tests {
         let read = read(CERTIFICATE, KEY).unwrap();
         assert_eq!(read.hostnames, ["app.example.com", "*.preview.example.com"]);
         assert!(read.expires > 2_000_000_000);
-        assert_eq!(super::read(KEY, KEY), None);
-        assert_eq!(super::read(CERTIFICATE, CERTIFICATE), None);
-        assert_eq!(super::read(b"nonsense", KEY), None);
+        assert!(super::read(KEY, KEY).is_err());
+        assert!(super::read(CERTIFICATE, CERTIFICATE).is_err());
+        assert!(super::read(b"nonsense", KEY).is_err());
     }
 
     macro_rules! given {

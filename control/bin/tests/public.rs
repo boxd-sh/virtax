@@ -1264,6 +1264,16 @@ async fn a_given_certificate_is_read_from_its_two_secrets_and_refused_when_they_
     use virtax_control_api::secret::secret_client::SecretClient;
     use virtax_machine::proto::{NoSuchSecret, SecretRef};
     tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        // A certificate whose subject names a host, but which says no name
+        // in DNS it is for: no ingress node would serve it.
+        let (common_name_only, common_name_key) = {
+            let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, "app.example.com");
+            let key = rcgen::KeyPair::generate().unwrap();
+            (params.self_signed(&key).unwrap().pem(), key.serialize_pem())
+        };
         let directory = tempfile::tempdir().unwrap();
         let address = loopback();
         let config = configure(directory.path(), address);
@@ -1277,6 +1287,8 @@ async fn a_given_certificate_is_read_from_its_two_secrets_and_refused_when_they_
         let store = SecretClient::with_interceptor(api.clone(), proof.clone())
             .create_store(secret::CreateStoreRequest {
                 secrets: [
+                    ("common-name".to_owned(), common_name_only.into_bytes()),
+                    ("common-name-key".to_owned(), common_name_key.into_bytes()),
                     (
                         "cert".to_owned(),
                         include_bytes!("fixtures/certificate.pem").to_vec(),
@@ -1329,6 +1341,7 @@ async fn a_given_certificate_is_read_from_its_two_secrets_and_refused_when_they_
             ("nonsense", "key"),
             ("cert", "another-key"),
             ("cert", "rsa-key"),
+            ("common-name", "common-name-key"),
         ] {
             let refused = given(reference(&store.id, certificate), reference(&store.id, key))
                 .await
