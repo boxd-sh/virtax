@@ -6285,3 +6285,40 @@ fn a_kept_public_flow_is_its_machine_s_only_while_its_port_points_at_it() {
         assert!(!network.publishes(&flow), "its port points elsewhere now");
     });
 }
+
+/// A kept public flow's answers leave under a public port only while that
+/// port still points at its machine's port: re-pointed, it does not.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_kept_public_flow_s_answers_leave_under_its_port_only_while_it_points_at_it() {
+    isolated("points", |settings| {
+        let mut network = Network::open(settings).expect("the network opens");
+        network.may_sweep();
+        let address = Ipv4Addr::new(10, 0, 7, 11);
+        let flow = crate::Flow {
+            machine: address,
+            machine_port: 8443,
+            other: Ipv4Addr::new(203, 0, 113, 7),
+            other_port: 51000,
+            transport: Transport::Tcp,
+        };
+        let first = std::net::SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 10), 443);
+        let second = std::net::SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 11), 443);
+        let reply = |public| ReplyRoute {
+            address,
+            protocol: Transport::Tcp,
+            port: 8443,
+            ingress: INGRESS,
+            public: Some(public),
+        };
+        let mut routes = waking_routes(Some("machine-a"), address);
+        routes.replies = vec![reply(first), reply(second)];
+        network.apply(&routes).expect("applied");
+        assert!(network.points(&flow, first) && network.points(&flow, second));
+        // The second public port points at another machine now.
+        routes.replies = vec![reply(first)];
+        network.apply(&routes).expect("applied");
+        assert!(network.points(&flow, first), "still its own");
+        assert!(!network.points(&flow, second), "pointed elsewhere");
+    });
+}

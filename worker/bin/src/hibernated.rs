@@ -164,12 +164,26 @@ pub fn still_its_own(
     connections: virtax_network::Connections,
     addresses: &[std::net::Ipv4Addr],
     publishes: impl Fn(&virtax_network::Flow) -> bool,
+    points: impl Fn(&virtax_network::Flow, std::net::SocketAddrV4) -> bool,
 ) -> (virtax_network::Connections, usize) {
     let before = connections.public.len() + connections.outside.len();
     let public: Vec<_> = connections
         .public
         .into_iter()
         .filter(|public| addresses.contains(&public.flow.machine) && publishes(&public.flow))
+        // The public port its answers left under may point at another
+        // machine now (one port of the machine's published through two):
+        // its answers then go back through the ingress node, which learns
+        // them again, and never leave under another machine's port.
+        .map(|mut public| {
+            if public
+                .answers
+                .is_some_and(|answers| !points(&public.flow, answers))
+            {
+                public.answers = None;
+            }
+            public
+        })
         .collect();
     let outside: Vec<_> = connections
         .outside
@@ -332,20 +346,39 @@ mod tests {
     fn only_the_flows_of_its_addresses_now_and_its_ports_now_are_put_back() {
         let x = Ipv4Addr::new(10, 64, 0, 8);
         let y = Ipv4Addr::new(10, 64, 0, 9);
-        let (kept, left_out) = still_its_own(connections(), &[y], |_| true);
+        let (kept, left_out) = still_its_own(connections(), &[y], |_| true, |_, _| true);
         assert_eq!(
             kept,
             virtax_network::Connections::default(),
             "kept with {x}, woken with {y} alone"
         );
         assert_eq!(left_out, 3);
-        let (kept, left_out) = still_its_own(connections(), &[x], |_| false);
+        let (kept, left_out) = still_its_own(connections(), &[x], |_| false, |_, _| true);
         assert!(kept.public.is_empty(), "its port points elsewhere now");
         assert_eq!(kept.outside, connections().outside);
         assert_eq!(left_out, 1);
-        let (kept, left_out) = still_its_own(connections(), &[x], |_| true);
+        let (kept, left_out) = still_its_own(connections(), &[x], |_| true, |_, _| true);
         assert_eq!(kept, connections());
         assert_eq!(left_out, 0);
+    }
+
+    /// A kept public flow whose answers left under a public port that now
+    /// points at another machine is put back with no such port: its answers
+    /// go back through the ingress node, which learns them again.
+    #[test]
+    fn a_kept_public_flow_s_answers_never_leave_under_a_port_pointed_elsewhere() {
+        let x = Ipv4Addr::new(10, 64, 0, 8);
+        let (kept, left_out) = still_its_own(connections(), &[x], |_| true, |_, _| false);
+        assert_eq!(left_out, 0, "the flow itself stays");
+        assert_eq!(kept.public.len(), 1);
+        assert_eq!(kept.public[0].answers, None);
+        assert_eq!(kept.public[0].flow, connections().public[0].flow);
+        let (kept, _) = still_its_own(connections(), &[x], |_| true, |_, _| true);
+        assert_eq!(
+            kept.public[0].answers,
+            connections().public[0].answers,
+            "still its own"
+        );
     }
 
     /// Put back after a sleep, an outside flow is idle for the sleep longer

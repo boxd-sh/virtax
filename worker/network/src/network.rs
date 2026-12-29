@@ -2161,6 +2161,23 @@ impl Network {
         })
     }
 
+    /// Whether the routes last applied still have the public port `public`
+    /// point at `flow`'s machine at its port and transport: a kept public
+    /// flow's answers leave under that port only while so. None known yet
+    /// gives none.
+    pub fn points(&self, flow: &crate::Flow, public: std::net::SocketAddrV4) -> bool {
+        self.pointed.as_ref().is_some_and(|pointed| {
+            pointed.contains(&maps::Pointed {
+                machine: flow.machine.octets(),
+                public: public.ip().octets(),
+                machine_port: flow.machine_port.to_be_bytes(),
+                public_port: public.port().to_be_bytes(),
+                protocol: entries::protocol(flow.transport),
+                _pad: [0; 3],
+            })
+        })
+    }
+
     /// The machine whose address `address` is, as the routes last applied
     /// say: once it is, nothing the forgetting of an address that left its
     /// machine does takes what is carried for it.
