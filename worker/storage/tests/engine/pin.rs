@@ -760,6 +760,10 @@ fn a_copy_gone_when_a_bring_looks_for_it_is_not_made_again_empty() {
     assert!(!copy.exists(), "no empty copy is made in its place");
 }
 
+/// The bytes a fetched chunk's record of being kept takes in a layer's `have`
+/// file.
+const HAVE_RECORD: u64 = 16;
+
 #[test]
 fn a_pins_fetch_stops_short_of_making_room_from_what_a_machine_reads() {
     let place = Place::small();
@@ -772,22 +776,17 @@ fn a_pins_fetch_stops_short_of_making_room_from_what_a_machine_reads() {
     let disk = engine.warm(&VolumeName::from("v")).expect("warm");
     model.check(&disk);
     // What the machine read is kept on the disk after it is read, the
-    // keeper writing on behind the reads: measured once it holds still.
+    // keeper writing on behind the reads: measured once every chunk the
+    // reads fetched is recorded kept. Its size holding still a while is no
+    // sign of that: under load the keeper can pause longer than any while.
     let layers = place.dir.path().join("worker-1").join("layers");
-    let by = Instant::now() + Duration::from_secs(30);
-    let mut cache = on_disk(&layers);
-    loop {
-        thread::sleep(Duration::from_millis(500));
-        let now = on_disk(&layers);
-        if now == cache {
-            break;
-        }
-        assert!(
-            Instant::now() < by,
-            "what the machine read is kept, at last"
-        );
-        cache = now;
-    }
+    let fetched: u64 = disk.chunks().iter().map(|chunks| chunks.fetched).sum();
+    let have = layers.join("v-0").join("have");
+    let kept = || std::fs::metadata(&have).map_or(0, |have| have.len()) / HAVE_RECORD;
+    until("every chunk the reads fetched is kept", || {
+        kept() >= fetched
+    });
+    let cache = on_disk(&layers);
     assert!(cache > 0, "what the machine read is kept");
     // Room above the line under which the disk is tight, less than a step
     // of the copy: the room keeper has nothing to make.
