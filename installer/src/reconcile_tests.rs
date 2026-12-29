@@ -1223,6 +1223,10 @@ fn what_a_worker_holds_is_read_only_when_it_says_all_three() {
     );
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
 #[test]
 fn a_host_without_a_worker_unit_is_never_read_as_holding_nothing() {
     let dir = TempDir::new().expect("temp dir");
