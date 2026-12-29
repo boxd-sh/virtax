@@ -622,6 +622,12 @@ message GicV2Processors {
   uint32 cpus = 1;
 }
 
+// A machine asked with more processors than a machine has at most (64),
+// to start with or as the most it may be grown to: nothing is made.
+message TooManyProcessors {
+  uint32 cpus = 1;
+}
+
 // From rules 8: an interrupt controller said for a machine that is not of
 // arm64.
 message NoInterruptControllerThere {

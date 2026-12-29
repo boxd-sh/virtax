@@ -537,6 +537,36 @@ fn kinds(devices: &[Device]) -> Vec<device::Kind> {
 
 /// A start whose size gives a most with a half left out, with that half the
 /// start's own value: that half does not grow.
+/// The most processors a machine has: the x86-64 guest's kernel takes no
+/// more, and nothing above it is tried anywhere.
+pub const MOST_PROCESSORS: u32 = 64;
+
+/// Refuses a machine asked with more than [`MOST_PROCESSORS`], to start with
+/// or as the most it may be grown to, before anything is proposed. One from a
+/// point takes the point's shape as the record has it.
+fn processors(start: Option<&Start>) -> Result<(), Status> {
+    let size = match start.and_then(|start| start.from.as_ref()) {
+        Some(start::From::Oci(oci)) => oci.size.as_ref(),
+        Some(start::From::Efi(efi)) => efi.size.as_ref(),
+        Some(start::From::Point(_)) | None => None,
+    };
+    let Some(size) = size else { return Ok(()) };
+    let asked = size
+        .most
+        .as_ref()
+        .and_then(|most| most.cpus)
+        .map_or(size.cpus, |most| most.max(size.cpus));
+    match asked > MOST_PROCESSORS {
+        true => Err(failure::failure(
+            tonic::Code::InvalidArgument,
+            "a machine has at most 64 processors",
+            "virtax.machine.TooManyProcessors",
+            &virtax_machine::proto::TooManyProcessors { cpus: asked },
+        )),
+        false => Ok(()),
+    }
+}
+
 fn most_filled(start: Option<Start>) -> Option<Start> {
     let fill = |size: &mut Option<Size>| {
         if let Some(size) = size
@@ -563,6 +593,7 @@ impl Service for Api {
     async fn create(&self, request: Request<CreateRequest>) -> Result<Response<Placed>, Status> {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
+        processors(request.start.as_ref())?;
         let kinds = kinds(&request.devices);
         let state = holding_the_point(self, request.start.as_ref()).await?;
         crate::limits::devices(&request.devices)?;
