@@ -627,6 +627,28 @@ impl Transport {
         }
         // A device that needs a reset says so until the driver gives it one.
         let mut status = status | (self.status & NEEDS_RESET);
+        // A driver clears no status bit but by a reset (the virtio rules):
+        // one that takes back a bit of a device it started, DRIVER_OK or
+        // FEATURES_OK among them, is served no more until it resets it. Its
+        // status keeps what it had, with NEEDS_RESET, so that a state taken
+        // afterwards holds it stopped and brings it back needing a reset. Read
+        // from what the driver wrote, before what the device does not offer
+        // is taken out of it below: a block whose link is down offers nothing.
+        let taken_back = self.status & !status & !NEEDS_RESET;
+        if self.begun && taken_back != 0 {
+            self.status |= status | NEEDS_RESET;
+            if self.started_again {
+                return;
+            }
+            tracing::warn!(device = %self.label.name, taken_back = format!("{taken_back:#x}"), "a driver takes back a status bit of a device it did not reset since it started it: the device needs a reset");
+            self.started_again = true;
+            self.unjoined = false;
+            self.held = None;
+            let ended = self.backend.reset();
+            self.ending = std::mem::take(&mut self.ending).and(ended);
+            self.config_changed();
+            return;
+        }
         if status & FEATURES_OK != 0 && self.driver_features & !self.backend.features() != 0 {
             status &= !FEATURES_OK;
         }

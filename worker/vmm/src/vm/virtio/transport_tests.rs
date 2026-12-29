@@ -1546,3 +1546,183 @@ fn a_device_whose_machine_goes_is_ended_and_one_its_driver_resets_is_reset() {
     );
     assert_eq!(resets.load(Ordering::SeqCst), 1, "and resets it no more");
 }
+
+/// A backend that says whether it serves its queues now: from its start
+/// until its reset or its quiesce, counting each.
+#[derive(Clone, Default)]
+struct Serving {
+    serving: Arc<AtomicBool>,
+    starts: Arc<AtomicUsize>,
+    resets: Arc<AtomicUsize>,
+    quiesces: Arc<AtomicUsize>,
+}
+
+impl Backend for Serving {
+    fn id(&self) -> u16 {
+        2
+    }
+    fn class(&self) -> u32 {
+        0x01_8000
+    }
+    fn features(&self) -> u64 {
+        1 << 32
+    }
+    fn queues(&self) -> u16 {
+        1
+    }
+    fn queue_size(&self) -> u16 {
+        256
+    }
+    fn read_config(&self, _offset: u64, data: &mut [u8]) {
+        data.fill(0);
+    }
+    fn activate(&mut self, _activation: Activation) -> anyhow::Result<()> {
+        self.starts.fetch_add(1, Ordering::SeqCst);
+        self.serving.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+    fn quiesce(&mut self) -> anyhow::Result<Positions> {
+        self.quiesces.fetch_add(1, Ordering::SeqCst);
+        self.serving.store(false, Ordering::SeqCst);
+        Ok(vec![Some(Position::settled(0))])
+    }
+    fn reset(&mut self) -> crate::vm::virtio::Ending {
+        self.resets.fetch_add(1, Ordering::SeqCst);
+        self.serving.store(false, Ordering::SeqCst);
+        crate::vm::virtio::Ending::default()
+    }
+}
+
+fn serving_transport(serving: &Serving) -> Transport {
+    let vm = crate::vm::arch::machine_for_tests();
+    let routes = Arc::new(Routes::new(Arc::new(vm), Default::default()).expect("routes"));
+    Transport::new(
+        Label {
+            kind: saved::Kind::Block,
+            name: String::from("root"),
+        },
+        Box::new(serving.clone()),
+        routes,
+        Arc::new(Windows(Vec::new())),
+        memory(),
+        0xe000_0000,
+        0,
+    )
+    .expect("a transport")
+}
+
+/// A started block whose driver writes `taken_back`, a status that takes
+/// back a bit it set, without a reset: served no more from then on. Its
+/// backend is reset at once, the device says it needs a reset, a state
+/// taken afterwards holds it stopped, and from that state it comes back
+/// needing a reset, never lost and never started, until its driver resets it.
+fn taken_back_without_a_reset(taken_back: u8) {
+    let ok = u64::from(ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK);
+    let serving = Serving::default();
+    let mut device = serving_transport(&serving);
+    started(&mut device, 0x1000);
+    assert!(
+        serving.serving.load(Ordering::SeqCst),
+        "started by its driver"
+    );
+    device.write_common(0x14, u64::from(taken_back));
+    assert!(
+        !serving.serving.load(Ordering::SeqCst),
+        "nothing goes on serving its queues behind the machine's back"
+    );
+    assert_eq!(
+        serving.resets.load(Ordering::SeqCst),
+        1,
+        "its backend is reset"
+    );
+    assert_eq!(
+        device.read_common(0x14) & u64::from(NEEDS_RESET),
+        u64::from(NEEDS_RESET),
+        "it says it needs a reset"
+    );
+    let saved = device.save().expect("saved");
+    assert_eq!(
+        serving.quiesces.load(Ordering::SeqCst),
+        0,
+        "the save finds it stopped already"
+    );
+    device.thaw();
+    assert!(
+        !serving.serving.load(Ordering::SeqCst),
+        "the machine running on after the save starts nothing"
+    );
+    let transport = saved.transport.as_ref().expect("a transport");
+    assert!(
+        transport.started_again,
+        "the state holds it needing a reset"
+    );
+    let again = Serving::default();
+    let mut restored = serving_transport(&again);
+    restored.restore(&saved).expect("restored");
+    assert!(!restored.running() && !restored.lost());
+    assert_eq!(again.starts.load(Ordering::SeqCst), 0, "nothing is started");
+    assert_eq!(
+        restored.read_common(0x14) & u64::from(NEEDS_RESET),
+        u64::from(NEEDS_RESET)
+    );
+    restored.write_common(0x14, ok);
+    assert_eq!(
+        again.starts.load(Ordering::SeqCst),
+        0,
+        "a start without a reset starts nothing"
+    );
+    restored.write_common(0x14, 0);
+    started(&mut restored, 0x1000);
+    assert_eq!(
+        again.starts.load(Ordering::SeqCst),
+        1,
+        "a reset lets its driver start it"
+    );
+    assert_eq!(restored.read_common(0x14), ok);
+}
+
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_driver_that_takes_driver_ok_back_without_a_reset_is_served_no_more() {
+    taken_back_without_a_reset(ACKNOWLEDGE | DRIVER | FEATURES_OK);
+}
+
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_driver_that_takes_features_ok_back_without_a_reset_is_served_no_more() {
+    taken_back_without_a_reset(ACKNOWLEDGE | DRIVER | DRIVER_OK);
+}
+
+/// A started block whose link is down, so that it offers nothing, and whose
+/// driver writes the status it already has again, takes nothing back: it is
+/// served on, and needs no reset.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_status_written_again_as_it_is_while_a_block_offers_nothing_takes_nothing_back() {
+    let ok = u64::from(ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK);
+    let activated = Arc::new(AtomicUsize::new(0));
+    let offers = Arc::new(AtomicU64::new(1 << 32));
+    let mut device = transport_offering(
+        Label {
+            kind: saved::Kind::Block,
+            name: String::from("root"),
+        },
+        &activated,
+        &Arc::new(AtomicBool::new(false)),
+        &Arc::default(),
+        &offers,
+        memory(),
+    );
+    device.write_common(0x08, 1);
+    device.write_common(0x0c, 1);
+    started(&mut device, 0x1000);
+    assert_eq!(activated.load(Ordering::SeqCst), 1, "started by its driver");
+    offers.store(0, Ordering::SeqCst);
+    device.write_common(0x14, ok);
+    assert_eq!(
+        device.read_common(0x14) & u64::from(NEEDS_RESET),
+        0,
+        "it needs no reset"
+    );
+    assert!(device.running(), "it is served on");
+}
