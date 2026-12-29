@@ -880,9 +880,12 @@ impl Shared {
         saved: &[u8],
         paused: bool,
     ) -> Result<(), Status> {
-        let Some((prepared, ended)) = held.prepared.take() else {
+        if held.prepared.is_none() {
             return Err(wrong_phase(held.phase));
-        };
+        }
+        // The machine built ahead is taken out only for a state that is read
+        // and carried over its assets: one refused before keeps it for
+        // another try.
         let decoding = std::time::Instant::now();
         let state = crate::saved::decode(saved)
             .map_err(|error| cannot_start(format!("the state cannot be read: {error}")))?;
@@ -891,10 +894,10 @@ impl Shared {
             bytes = saved.len(),
             "the machine's state is read"
         );
-        if let Err(refused) = restored_over(&state.assets, held.assets.as_ref().map(Shown::name)) {
-            held.prepared = Some((prepared, ended));
-            return Err(refused);
-        }
+        restored_over(&state.assets, held.assets.as_ref().map(Shown::name))?;
+        let Some((prepared, ended)) = held.prepared.take() else {
+            return Err(wrong_phase(held.phase));
+        };
         match prepared.restore(&state, paused) {
             Ok(vm) => {
                 self.install(held, vm, ended);
