@@ -492,12 +492,14 @@ where
                         Ok(()) => self.timed(&path, timed).await,
                         failed => failed,
                     };
+                    // A client that could not read its file whole says so
+                    // with a warning in place of the zero byte, and waits for
+                    // the answer as after one: what became of the file.
                     match (written, sent) {
-                        (Ok(()), Ack::Ready) => self.ready().await?,
-                        (Err(failed), Ack::Ready) => {
+                        (Ok(()), Ack::Ready | Ack::Warning) => self.ready().await?,
+                        (Err(failed), Ack::Ready | Ack::Warning) => {
                             self.complain(&path, &failed.to_string()).await?;
                         }
-                        (_, Ack::Warning) => {}
                         (_, Ack::Fatal) => return Err(Broken),
                     }
                 }
@@ -875,6 +877,58 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    /// A client that could not read a file whole (a file cut while it was
+    /// read, or one of sysfs that says more than it gives) sends a warning in
+    /// place of the zero byte after its bytes, and waits for the answer as
+    /// after one: it is answered, and the copy goes on with what follows.
+    #[tokio::test]
+    async fn a_file_its_client_could_not_read_whole_is_answered_and_the_copy_goes_on() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("in")).unwrap();
+        let init = init(root.path());
+        let (client, server) = tokio::io::duplex(1 << 16);
+        let (server_reads, server_writes) = tokio::io::split(server);
+        let scp = parse("scp -t /in").unwrap();
+        let serving =
+            tokio::spawn(async move { serve(&init, scp, server_reads, server_writes).await });
+        let (mut reads, mut writes) = tokio::io::split(client);
+        let mut byte = [0u8; 1];
+        reads.read_exact(&mut byte).await.unwrap();
+        for sent in [
+            &b"C0644 4 address\n"[..],
+            b"00:0\x01scp: address: Broken pipe\n",
+            b"C0644 4 next.txt\n",
+            b"next\0",
+        ] {
+            writes.write_all(sent).await.unwrap();
+            let answered = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                reads.read_exact(&mut byte),
+            )
+            .await;
+            assert!(
+                answered.is_ok(),
+                "no answer after {}",
+                String::from_utf8_lossy(sent)
+            );
+            assert_eq!(byte, [0], "after {}", String::from_utf8_lossy(sent));
+        }
+        writes.shutdown().await.unwrap();
+        assert_eq!(
+            serving.await.unwrap(),
+            1,
+            "a copy with a warning ends as one that failed"
+        );
+        assert_eq!(
+            std::fs::read(root.path().join("in/next.txt")).unwrap(),
+            b"next"
+        );
+        assert_eq!(
+            std::fs::read(root.path().join("in/address")).unwrap(),
+            b"00:0"
+        );
     }
 
     /// The times a client sends with -p (T records) are given in the machine
