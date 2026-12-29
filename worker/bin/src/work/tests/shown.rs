@@ -287,7 +287,7 @@ fn a_worker_of_a_build_before_reads_what_the_machine_is_shown_as_nothing() {
 /// once, holding nothing.
 #[tokio::test]
 async fn a_second_move_to_a_worker_whose_processors_show_less_is_called_off_at_once() {
-    let handed = hand_over_ending("shows-less-twice", Some(built(SHOWN)), "worker-0").await;
+    let handed = hand_over_ending("shows-less-moved-again", Some(built(SHOWN)), "worker-0").await;
     let (pauses_before, _, took) = handed.twice.expect("moved twice");
     assert_eq!(handed.pauses, pauses_before, "never held still");
     assert!(

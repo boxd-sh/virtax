@@ -334,9 +334,9 @@ pub(super) struct Handed {
     /// The taps worker-0 made and has, once the move ended, and how many it
     /// made in all.
     pub(super) taps: (Vec<String>, usize),
-    /// For a machine named `-twice`, moved to worker-1 a second time once
-    /// the first move ended: worker-0's vmms' pauses and worker-1's expects
-    /// before it, and how long it took to end.
+    /// For a machine whose name ends `-moved-again`, moved to worker-1 a
+    /// second time once the first move ended: worker-0's vmms' pauses and
+    /// worker-1's expects before it, and how long it took to end.
     pub(super) twice: Option<(usize, usize, Duration)>,
 }
 
@@ -746,7 +746,7 @@ pub(super) async fn hand_over_shaped(
     .expect("the move ends");
     let took = asked_to_move.elapsed();
     let mut twice = None;
-    if name.contains("-twice") {
+    if name.ends_with("-moved-again") {
         let pauses_before: usize = processes
             .running
             .lock()

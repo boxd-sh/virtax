@@ -758,7 +758,7 @@ async fn a_machine_whose_move_is_undone_is_pointed_back_at_its_own_device() {
 /// may pass, and only an Expect's refusal is kept for the run.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_move_after_a_switch_whose_disks_could_not_be_opened_is_tried_again() {
-    let name = "prepared-never-runs-cannot-open-back-twice";
+    let name = "prepared-never-runs-cannot-open-back-moved-again";
     let handed = hand_over_ending(name, Some(built()), "worker-0").await;
     let (pauses_before, _, _) = handed.twice.expect("moved twice");
     assert!(
