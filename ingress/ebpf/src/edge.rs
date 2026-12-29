@@ -97,6 +97,13 @@ const IP_SOURCE: usize = 14 + 12;
 /// bears such an address rightly. On a cluster of several nodes a machine's
 /// call arrives under its worker's address, and nothing does. A caller whose
 /// own address happens to be a machine's is not served.
+///
+/// The source is read where an untagged IPv4 frame has it, as `Flow::read`
+/// reads it: a VLAN tag the kernel keeps beside the packet leaves it there;
+/// a frame that still bears its tag is no flow to the programs, passed to the
+/// host as it came and carried to no machine. And `maps::net` names the
+/// cluster scope's nets alone, not a connected network's: right while no
+/// public port is carried to a connected network's machine.
 fn bears_a_machines_address_from_outside(ctx: &TcContext, config: &Config) -> bool {
     let (Ok(kind), Ok(source)) = (
         ctx.load::<[u8; 2]>(ETHERNET_KIND),
