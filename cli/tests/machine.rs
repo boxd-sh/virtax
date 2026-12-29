@@ -1419,7 +1419,7 @@ async fn fs_read_to_a_pipe_writes_into_it_and_leaves_it_a_pipe() {
     let parts: Vec<_> = std::fs::read_dir(&directory)
         .unwrap()
         .filter_map(Result::ok)
-        .filter(|entry| entry.file_name().to_string_lossy().starts_with(".pipe.vx-"))
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(".vx-"))
         .collect();
     assert!(parts.is_empty(), "no part file beside the pipe: {parts:?}");
 }
@@ -1585,6 +1585,89 @@ async fn fs_reads_lists_and_saves() {
         text(&output.stdout),
         "NAME   TYPE       SIZE   MODE  MODIFIED\na      directory  4 KiB  0644  2026-12-01 00:00:00Z\nb.txt  file       2 KiB  0644  2026-12-01 00:00:00Z\n"
     );
+}
+
+/// A file is saved under any name the file system here takes, the longest
+/// among them: what is written beside it while it comes has a name no
+/// longer than its own may be. A name too long for the file system is
+/// refused as it was, and nothing is left beside it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_is_saved_under_the_longest_name_the_file_system_takes() {
+    let api = serve(87).await;
+    let directory = home("longest-names");
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let to = directory.to_str().unwrap();
+    for name in ["a".repeat(240), "日".repeat(85), "b".repeat(255)] {
+        let asked = format!("named:{name}");
+        let output = vx(
+            api,
+            &["machine", "fs", "read", "m-1", &asked, "--output", to],
+            b"",
+        )
+        .await;
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{} bytes into the directory: {}",
+            name.len(),
+            text(&output.stderr)
+        );
+        assert_eq!(
+            std::fs::read(directory.join(&name)).unwrap(),
+            b"hello world",
+            "{} bytes",
+            name.len()
+        );
+        std::fs::remove_file(directory.join(&name)).unwrap();
+        let path = directory.join(&name);
+        let output = vx(
+            api,
+            &[
+                "machine",
+                "fs",
+                "read",
+                "m-1",
+                "hello.txt",
+                "--output",
+                path.to_str().unwrap(),
+            ],
+            b"",
+        )
+        .await;
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{} bytes named: {}",
+            name.len(),
+            text(&output.stderr)
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"hello world");
+        std::fs::remove_file(&path).unwrap();
+    }
+    let name = "c".repeat(256);
+    let path = directory.join(&name);
+    for words in [
+        ["named:".to_owned() + &name, to.to_owned()],
+        ["hello.txt".to_owned(), path.to_str().unwrap().to_owned()],
+    ] {
+        let output = vx(
+            api,
+            &[
+                "machine", "fs", "read", "m-1", &words[0], "--output", &words[1],
+            ],
+            b"",
+        )
+        .await;
+        assert_eq!(output.status.code(), Some(7), "{}", text(&output.stderr));
+        assert!(
+            text(&output.stderr).starts_with("error: the file here cannot be used: "),
+            "{}",
+            text(&output.stderr)
+        );
+        let left: Vec<_> = std::fs::read_dir(&directory).unwrap().collect();
+        assert!(left.is_empty(), "nothing beside it: {left:?}");
+    }
 }
 
 /// A file read into a directory is named by one plain name of the machine's; any other name is refused, named, and

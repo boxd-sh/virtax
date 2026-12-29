@@ -5517,6 +5517,7 @@ version = "0.0.0"
 dependencies = [
  "clap",
  "clap_complete",
+ "getrandom 0.4.3",
  "jiff 1.0.2",
  "nix 0.32.0",
  "prost",

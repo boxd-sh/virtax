@@ -475,24 +475,61 @@ impl Read {
         self.beside(target).await.map(Some)
     }
 
-    /// A part file beside `target`, renamed over it once all has come.
+    /// A part file beside `target`, renamed over it once all has come. Its
+    /// name carries nothing of the target's, so it is never longer than the
+    /// target's may be: `.vx-` and sixteen random hex digits, twenty ASCII
+    /// characters, made new and tried again under another should one be
+    /// there.
     async fn beside(&self, target: PathBuf) -> Result<Saving, Failure> {
-        let mut part_name = OsString::from(".");
-        part_name.push(target.file_name().unwrap_or(OsStr::new("vx")));
-        part_name.push(format!(".vx-{}", std::process::id()));
-        let part = target.with_file_name(part_name);
-        let file = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&part)
-            .await
-            .map_err(|error| unreadable_here(&target, &error))?;
-        Ok(Saving {
-            target,
-            part: Some(part),
-            file: Writing::File(file),
-        })
+        // A name the file system here cannot take is refused before anything
+        // is made beside it.
+        match tokio::fs::symlink_metadata(&target).await {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(unreadable_here(&target, &error));
+            }
+            _ => {}
+        }
+        let mut tries = PART_TRIES;
+        loop {
+            let part = target.with_file_name(part_name().map_err(|error| {
+                Failure::new(
+                    Class::Unavailable,
+                    format!("no name can be chosen for the file while it comes: {error}"),
+                )
+            })?);
+            match tokio::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&part)
+                .await
+            {
+                Ok(file) => {
+                    return Ok(Saving {
+                        target,
+                        part: Some(part),
+                        file: Writing::File(file),
+                    });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && tries > 1 => {
+                    tries -= 1;
+                }
+                Err(error) => return Err(unreadable_here(&target, &error)),
+            }
+        }
     }
+}
+
+/// How many names a part file is tried under before vx gives up.
+const PART_TRIES: u32 = 8;
+
+/// A part file's name: `.vx-` and sixteen random hex digits.
+fn part_name() -> Result<OsString, getrandom::Error> {
+    let mut random = [0u8; 8];
+    getrandom::fill(&mut random)?;
+    Ok(OsString::from(format!(
+        ".vx-{:016x}",
+        u64::from_le_bytes(random)
+    )))
 }
 
 /// How often a named pipe that nobody reads yet is tried again.
