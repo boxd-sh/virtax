@@ -7957,7 +7957,32 @@ fn a_push_settles_at_what_was_written_when_it_was_told_whatever_comes_after() {
     // From here the pool takes none of the machine's later writes, as a pool
     // slower than the machine never catches up with them: whatever pool it
     // is, and however loaded the machine, the log is never all in it.
-    gated.hold();
+    // Held only once a write of the machine's lies past what the pool has:
+    // a hold that came as the push had caught up, with the machine's next
+    // write waiting to place a segment whose header the hold holds too,
+    // would leave nothing unpushed, rightly settled.
+    let since = Instant::now();
+    loop {
+        gated.hold();
+        let held = Instant::now();
+        while held.elapsed() < Duration::from_millis(500) {
+            let now = stats(&engine, "v-0");
+            if now.end > now.pushed {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let now = stats(&engine, "v-0");
+        if now.end > now.pushed {
+            break;
+        }
+        assert!(
+            since.elapsed() < Duration::from_secs(20),
+            "a write of the machine's lies past the pool's within 20 s: {now:?}"
+        );
+        gated.let_go();
+        thread::sleep(Duration::from_millis(20));
+    }
     assert!(
         !engine.settle(Duration::from_secs(2)),
         "the machine's later writes keep the log from being all in the pool"
