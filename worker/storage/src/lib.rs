@@ -1,3 +1,4 @@
+mod awake;
 mod blocks;
 pub use virtax_bucket as bucket;
 pub mod config;
@@ -361,7 +362,12 @@ pub async fn serve(
         ),
     }
     link.keep_identity(identity.clone());
-    let pools = pools::open(&config.pools)?;
+    // Held while the server serves: the pools reached through a target keep
+    // the host's processors out of deep idle until their volumes are closed.
+    let pools::Opened {
+        pools,
+        awake: _kept_awake,
+    } = pools::open(&config.pools, &awake::Awake::new())?;
     tokio::spawn(sizes(pools.clone(), link.clone(), stop.clone()));
     let counted_pools = pools.clone();
     let engine = engine::Engine::new(engine::EngineConfig {
