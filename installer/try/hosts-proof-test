@@ -11,7 +11,7 @@
 #
 #   installer/try/hosts-proof-test RELEASE_DIRECTORY
 # run, judge and failures are the tool's own, read and set across the source below.
-# shellcheck disable=SC2154,SC2034,SC2317
+# shellcheck disable=SC2154,SC2034,SC2317,SC2030,SC2031
 set -uo pipefail
 [ $# -eq 1 ] || { sed -n '2,/^set /p' "$0" | grep '^#' | sed 's/^# \{0,1\}//' >&2; exit 2; }
 here=$(mktemp -d)
@@ -336,6 +336,35 @@ sed "s|^PROOF_DIR=.*|PROOF_DIR=$here/twice|" "$here/proof.env" >"$here/twice.env
 check "two calls in a row each say PASS" "tail -1 '$here/twice-1.out' | grep -q '^PASS' && tail -1 '$here/twice-2.out' | grep -q '^PASS'"
 check "two calls in a row get two directories" "[ \$(ls '$here/twice' | wc -l) = 2 ] && [ \"\$(grep -h \"run's files\" '$here/twice-1.out' | cut -d' ' -f4)\" != \"\$(grep -h \"run's files\" '$here/twice-2.out' | cut -d' ' -f4)\" ]"
 check "each has its own vx and virtax-install" "for d in '$here'/twice/*; do [ -x \"\$d/bin/vx\" ] && [ -x \"\$d/bin/virtax-install\" ] || exit 1; done"
+# A public port is asked again until it answers, for up to PORT_PATIENCE seconds, and how long it took is a figure:
+# an ingress node serves a port only once its hold is recorded, some seconds after `up`.
+port_with() {
+    echo 0 >"$here/curls"
+    refusals=$1
+    vxq() {
+        case "$*" in
+        *"port allocate"*) echo '{"id": "prt_1"}' ;;
+        *"port get"*) echo '{"port": 30228}' ;;
+        esac
+    }
+    curl() {
+        local n
+        n=$(($(cat "$here/curls") + 1))
+        echo "$n" >"$here/curls"
+        if [ "$n" -gt "$refusals" ]; then echo "page of m1"; else echo "curl: (7) Failed to connect"; return 7; fi
+    }
+    failures=0
+    rm -f "$run/failed" "$run/figures"
+    prove_port mch_m1 203.0.113.5 m1 >"$here/port.out" 2>&1
+}
+PORT_PATIENCE=30 port_with 2
+check "a public port refused twice and then answering passes, asked three times" "[ \$(cat '$here/curls') = 3 ] && grep -q 'ok: public port 30228 answers from here after [0-9]* ms: page of m1' '$here/port.out' && [ ! -e '$run/failed' ]"
+check "and how long it took is the figure port_answers_ms_m1, about two seconds" "awk '\$2 == \"port_answers_ms_m1\" && \$3 >= 1900 && \$3 < 10000 {found = 1} END {exit !found}' '$run/figures'"
+PORT_PATIENCE=2 port_with 1000
+check "one that never answers fails once its patience is gone, in curl's words, with the figure" "grep -q 'FAILED: public port 30228 of m1 answers, after [0-9]* ms of asking: curl: (7)' '$here/port.out' && [ \$(wc -l <'$run/failed') = 1 ] && grep -q '^figure: port_answers_ms_m1 ' '$run/figures' && [ \$(cat '$here/curls') -le 4 ]"
+unset -f curl
+PORT_PATIENCE=30
+
 # A fetch or an unpack that fails says which, in curl's or tar's own words.
 sed "s|^PROOF_RELEASE=.*|PROOF_RELEASE=http://127.0.0.1:9/releases/0.0.0-none|; s|^PROOF_DIR=.*|PROOF_DIR=$here/failing|" "$here/proof.env" >"$here/unreached.env"
 "$tool" single "$here/unreached.env" --dry-run >"$here/unreached.out" 2>&1

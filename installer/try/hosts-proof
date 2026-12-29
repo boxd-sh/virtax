@@ -606,16 +606,28 @@ prove_basics() {
     in_m "$m" 'ping -c 2 -W 2 1.1.1.1' >/dev/null 2>&1 && ok "it reaches the outside" || failed "it does not reach the outside"
 }
 
-# A public port to the machine answers from here with the machine's page; ADDRESS is where callers reach it.
+# A public port to the machine answers from here with the machine's page; ADDRESS is where callers reach it. It is
+# asked again for up to PORT_PATIENCE seconds: from the fourteenth rules an ingress node serves an address only once
+# the cluster records that it holds it, at the node's first report after it joined (every 10 s), and `up` does not
+# wait for that. How long the port took to answer is a figure, port_answers_ms_NAME.
+PORT_PATIENCE=${PORT_PATIENCE:-30}
 prove_port() {
-    local m=$1 address=$2 name=$3 id number page
+    local m=$1 address=$2 name=$3 id number page began took
     id=$(vxq --json port allocate ports tcp --to "$m:eth0:8080" --name "$name" | jq -r '.id // empty')
     [ -n "$id" ] || { failed "no public port for $name"; return 1; }
     echo "port $id" >>"$run/made"
     number=$(vxq --json port get "$id" | jq -r .port)
     echo "$number" >"$run/port.$name"
-    page=$(curl -sS -m 10 "http://$address:$number/" 2>&1)
-    [ "$page" = "page of $name" ] && ok "public port $number answers from here: $page" || failed "public port $number of $name answers: $page"
+    began=$(date +%s%3N)
+    while :; do
+        page=$(curl -sS -m 10 "http://$address:$number/" 2>&1)
+        took=$(($(date +%s%3N) - began))
+        [ "$page" = "page of $name" ] || [ "$took" -ge $((PORT_PATIENCE * 1000)) ] && break
+        sleep 1
+    done
+    figure "port_answers_ms_$name" "$took"
+    [ "$page" = "page of $name" ] && ok "public port $number answers from here after $took ms: $page" ||
+        failed "public port $number of $name answers, after $took ms of asking: $page"
 }
 
 # Resize 1 -> 2 -> 4 -> 1 processors and 1 -> 2 -> 4 -> 1 GiB, each seen inside within 15 s; the seconds are figures.
