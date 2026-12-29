@@ -1570,3 +1570,123 @@ async fn a_sign_in_or_a_pairing_whose_caller_goes_while_it_is_proposed_still_cou
     .await
     .expect("the test ends within two and a half minutes");
 }
+
+/// A sign-in or a pairing the cluster was never asked to take frees its
+/// caller's place at once: nothing of it is held. Here no control node leads
+/// (the leader's follower is stopped), so each is answered NoLeader, never
+/// proposed; 33 of them from one address leave it room for more.
+#[tokio::test]
+async fn a_sign_in_or_a_pairing_never_proposed_frees_its_place_at_once() {
+    tokio::time::timeout(std::time::Duration::from_secs(150), async {
+        let directory = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let provider = Provider {
+            issuer: format!("http://{}", listener.local_addr().unwrap()),
+            ..Provider::default()
+        };
+        let routes = Router::new()
+            .route("/.well-known/openid-configuration", get(discovery))
+            .route("/token", post(token))
+            .with_state(provider.clone());
+        tokio::spawn(async move { axum::serve(listener, routes).await });
+
+        let addresses = [loopback(), loopback()];
+        assert_ne!(addresses[0], addresses[1]);
+        let names = ["ctl-0", "ctl-1"];
+        let configs = [
+            one_of_two(
+                directory.path(),
+                (names[0], addresses[0]),
+                (names[1], addresses[1]),
+                &provider.issuer,
+            ),
+            one_of_two(
+                directory.path(),
+                (names[1], addresses[1]),
+                (names[0], addresses[0]),
+                &provider.issuer,
+            ),
+        ];
+        let start = |config: &std::path::Path| {
+            Running::start(
+                env!("CARGO_BIN_EXE_virtax-control"),
+                &["--config", config.to_str().expect("the path is UTF-8")],
+            )
+        };
+        let mut running = [Some(start(&configs[0])), Some(start(&configs[1]))];
+        let mut apis = Vec::new();
+        for (n, address) in addresses.iter().enumerate() {
+            let node = running[n].as_mut().expect("it runs");
+            apis.push(tcp(node, SocketAddr::new((*address).into(), PORT)).await);
+        }
+        let proof = common::operator(&configs[0]).await;
+        let leader = loop {
+            if let Ok(nodes) = ClusterClient::with_interceptor(apis[0].clone(), proof.clone())
+                .nodes(cluster::NodesRequest {})
+                .await
+                && let Some(leader) = nodes.into_inner().leader
+            {
+                break names
+                    .iter()
+                    .position(|name| *name == leader)
+                    .expect("one of the two");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        };
+        let at = SocketAddr::new(addresses[leader].into(), PORT);
+        let caller = |last: u8| {
+            let address = Ipv4Addr::new(127, 254, 32, last);
+            assert!(!addresses.contains(&address));
+            from(at, address)
+        };
+        let one = caller(10).await;
+        let probe = caller(12).await;
+        loop {
+            match AccessClient::new(probe.clone())
+                .begin(access::BeginRequest {})
+                .await
+            {
+                Ok(_) => break,
+                Err(status) if status.code() == Code::Unavailable => {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                Err(status) => panic!("the first begin failed: {status}"),
+            }
+        }
+
+        // Once the leader is no longer sure that it leads, a change is not
+        // put to the control nodes at all. The probe's own calls in between
+        // may be answered unknown, and those count: they are its, not one's.
+        drop(running[1 - leader].take());
+        let no_leader = |status: &tonic::Status| {
+            status.code() == Code::Unavailable
+                && status.message() == "no control node is leading right now"
+        };
+        loop {
+            match AccessClient::new(probe.clone())
+                .begin(access::BeginRequest {})
+                .await
+            {
+                Err(status) if no_leader(&status) => break,
+                _ => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+            }
+        }
+        let mut asking = AccessClient::new(one.clone());
+        for n in 0..33 {
+            let begun = asking.begin(access::BeginRequest {}).await;
+            assert!(
+                begun.as_ref().is_err_and(no_leader),
+                "sign-in {n} with no leader: {begun:?}"
+            );
+            let paired = asking.pair(access::PairRequest::default()).await;
+            assert!(
+                paired.as_ref().is_err_and(no_leader),
+                "pairing {n} with no leader: {paired:?}"
+            );
+        }
+    })
+    .await
+    .expect("the test ends within two and a half minutes");
+}

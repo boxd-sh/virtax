@@ -445,6 +445,12 @@ impl Hold {
         self.proposing = Some(id.to_owned());
     }
 
+    /// What was about to be proposed was not, or the cluster refused it:
+    /// it counts no more once the caller goes, as nothing of it is held.
+    pub fn not_proposed(&mut self) {
+        self.proposing = None;
+    }
+
     /// The one begun is `id`: it counts while it is held.
     pub fn begun(mut self, id: String) {
         self.done = true;
@@ -825,6 +831,24 @@ mod tests {
         assert!(
             known.is_empty() && failed.is_empty(),
             "a name no longer asked for"
+        );
+    }
+
+    /// One the cluster was never asked to take, or refused, counts no more
+    /// once its caller goes: nothing of it is held.
+    #[test]
+    fn one_not_proposed_counts_no_more_once_its_caller_goes() {
+        static BEGUN: Begun = Begun::new();
+        let one = Caller::of("203.0.113.19".parse().unwrap());
+        for n in 0..AT_ONCE {
+            let mut hold = BEGUN.hold(one, |_| false, refused).unwrap();
+            hold.proposing(&format!("a{n}"));
+            hold.not_proposed();
+            drop(hold);
+        }
+        assert!(
+            BEGUN.hold(one, |_| false, refused).is_ok(),
+            "the 33rd, none of the 32 having been proposed"
         );
     }
 

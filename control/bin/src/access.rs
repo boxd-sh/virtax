@@ -447,8 +447,8 @@ impl Service for Api {
         if let Some(held) = held.as_mut() {
             held.proposing(&attempt);
         }
-        let _: SignInAttempt = self
-            .propose(Change::BeginSignIn(BeginSignIn {
+        let begun: Result<SignInAttempt, crate::api::Unproposed> = self
+            .propose_known(Change::BeginSignIn(BeginSignIn {
                 attempt: Some(SignInAttempt {
                     id: attempt.clone(),
                     nonce,
@@ -458,7 +458,17 @@ impl Service for Api {
                 }),
                 made: Some(now()),
             }))
-            .await?;
+            .await;
+        match begun {
+            Ok(_) => {}
+            Err(crate::api::Unproposed::Not(status)) => {
+                if let Some(held) = held.as_mut() {
+                    held.not_proposed();
+                }
+                return Err(status);
+            }
+            Err(crate::api::Unproposed::Unknown(status)) => return Err(status),
+        }
         if let Some(held) = held {
             held.begun(attempt.clone());
         }
@@ -522,8 +532,8 @@ impl Service for Api {
             if let Some(held) = held.as_mut() {
                 held.proposing(&pairing);
             }
-            let paired: Result<WaitingPairing, Status> = self
-                .propose(Change::Pair(Pair {
+            let paired: Result<WaitingPairing, crate::api::Unproposed> = self
+                .propose_known(Change::Pair(Pair {
                     pairing: Some(WaitingPairing {
                         id: pairing.clone(),
                         code: code.clone(),
@@ -543,8 +553,16 @@ impl Service for Api {
                     let at = format!("{}/approve?code={code}", console.trim_end_matches('/'));
                     return Ok(Response::new(PairAnswer { pairing, code, at }));
                 }
-                Err(status) if status.code() == Code::InvalidArgument && tries < 3 => {}
-                Err(status) => return Err(status),
+                Err(crate::api::Unproposed::Not(status)) => {
+                    if let Some(held) = held.as_mut() {
+                        held.not_proposed();
+                    }
+                    if status.code() == Code::InvalidArgument && tries < 3 {
+                        continue;
+                    }
+                    return Err(status);
+                }
+                Err(crate::api::Unproposed::Unknown(status)) => return Err(status),
             }
         }
     }
