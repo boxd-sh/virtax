@@ -2672,7 +2672,7 @@ impl Log {
                 found: proto::Found::Alive as i32,
             }));
             self.push(C::Built(proto::Built {
-                of_itself: self.rules >= virtax_cluster::rules::FIFTEENTH
+                of_itself: virtax_cluster::rules::fifteenth_number(self.rules)
                     && node.starts_with("ctl-"),
                 node,
                 build: String::from("build8"),
@@ -2937,7 +2937,7 @@ impl Log {
                 found: proto::Found::Alive as i32,
             }));
             self.push(C::Built(proto::Built {
-                of_itself: self.rules >= virtax_cluster::rules::FIFTEENTH
+                of_itself: virtax_cluster::rules::fifteenth_number(self.rules)
                     && node.starts_with("ctl-"),
                 node,
                 build: String::from("build7"),
@@ -3963,7 +3963,7 @@ impl Log {
                 build,
                 applies,
                 size: None,
-                of_itself: self.rules >= virtax_cluster::rules::FIFTEENTH,
+                of_itself: virtax_cluster::rules::fifteenth_number(self.rules),
             }));
         }
         if round + 1 == ROUNDS {
@@ -3975,7 +3975,7 @@ impl Log {
                     to: self.newest(),
                 }),
                 size: None,
-                of_itself: self.rules >= virtax_cluster::rules::FIFTEENTH,
+                of_itself: virtax_cluster::rules::fifteenth_number(self.rules),
             }));
         }
         self.push(C::Leave(proto::LeaveNode { node: node("i9") }));
