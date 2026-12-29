@@ -22,6 +22,23 @@ const WORKER_READY_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long a joined ingress node is given for the cluster to record its
 /// holds: it reports every 10 s, and its first report after the join takes them.
 const INGRESS_HOLDS_WITHIN: Duration = Duration::from_secs(60);
+
+/// An ingress node's ready line: ready, and, when another node holds one of
+/// its addresses (an address has one holder, the first), without it.
+pub(crate) fn ingress_ready_said(name: &str, holds: &crate::control_api::Holds) -> String {
+    if holds.another.is_empty() {
+        return format!("ingress '{name}' is healthy and ready");
+    }
+    let without: Vec<String> = holds
+        .another
+        .iter()
+        .map(|(address, by)| format!("{address} (held by '{by}')"))
+        .collect();
+    format!(
+        "ingress '{name}' is healthy and ready, without {}",
+        without.join(", ")
+    )
+}
 /// How far apart two looks at a drained worker must both find it holding
 /// nothing of any machine before it is changed.
 const HOLDS_APART: Duration = Duration::from_secs(5);
@@ -3202,13 +3219,7 @@ async fn reconcile_ingress(
         let holds = session
             .wait_for_ingress_holds(&node.name, &node.addresses, INGRESS_HOLDS_WITHIN)
             .await?;
-        println!("  ingress '{}' is healthy and ready", node.name);
-        for (address, by) in &holds.another {
-            println!(
-                "  warning: ingress '{}' does not serve {address}: '{by}' holds it, and an address has one holder, the first",
-                node.name
-            );
-        }
+        println!("  {}", ingress_ready_said(&node.name, &holds));
     }
 
     for name in &plan.ingress_existing {

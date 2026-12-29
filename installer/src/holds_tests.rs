@@ -106,3 +106,22 @@ fn up_waits_for_a_joined_ingress_node_s_holds() {
         "the wait is in the same loop as the join"
     );
 }
+
+/// One ready line: an address another node holds is said on it, with its
+/// holder, and not as a warning of its own.
+#[test]
+fn the_ready_line_says_what_another_node_holds() {
+    let ready = crate::up::ingress_ready_said("ingress-0", &Holds::default());
+    assert_eq!(ready, "ingress 'ingress-0' is healthy and ready");
+    let without = crate::up::ingress_ready_said(
+        "ingress-0",
+        &Holds {
+            another: vec![("198.51.100.10".to_owned(), "ingress-1".to_owned())],
+            ..Holds::default()
+        },
+    );
+    assert_eq!(
+        without,
+        "ingress 'ingress-0' is healthy and ready, without 198.51.100.10 (held by 'ingress-1')"
+    );
+}

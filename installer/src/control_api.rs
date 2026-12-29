@@ -1013,6 +1013,10 @@ pub(crate) struct Holds {
     pub(crate) another: Vec<(String, String)>,
 }
 
+// The blocks are the control nodes' configuration's, as Range/List answers
+// them, and the holders the state's. While a range the file narrowed has not
+// reached the control nodes yet, an address the file no longer gives may be
+// waited for: the wait then fails after a minute naming it, never silently.
 pub(crate) fn holds_of(
     node: &str,
     addresses: &[String],
