@@ -318,7 +318,7 @@ fn own_name(own: &proto::OwnName) -> Option<OwnName> {
                 .parse()
                 .map_err(|error: NotAName| error.to_string())?,
             certificate: CertificateId::from(own.certificate.as_str()),
-            from: from(&own.from).map_err(|error| error.to_string())?,
+            from: from(&own.from, "own name", &own.hostname),
         })
     })();
     skipped("own name", &own.hostname, read)
@@ -355,7 +355,7 @@ fn port(port: &proto::PublicPort) -> Option<PublicPort> {
                     })
                 })
                 .transpose()?,
-            from: from(&port.from).map_err(|error| error.to_string())?,
+            from: from(&port.from, "public port", &port.id),
         })
     })();
     skipped("public port", &port.id, read)
@@ -370,11 +370,33 @@ fn blocks(written: &[String]) -> Result<Vec<AddressBlock>, crate::addresses::Not
     written.iter().map(|block| block.parse()).collect()
 }
 
-fn from(written: &[String]) -> Result<Option<Vec<AddressBlock>>, crate::addresses::NotABlock> {
-    match written {
-        [] => Ok(None),
-        written => blocks(written).map(Some),
+/// A record's `from` as this node serves it: each block as written. One
+/// whose address is not its block's first, as a cluster agreed before such a
+/// block was refused where it is given, is read as its network, and said.
+/// One that cannot be read at all lets no one in on the record's own name,
+/// and is said: the record is never left out for its `from`, so that no
+/// wider name takes its callers.
+fn from(written: &[String], what: &str, id: &str) -> Option<Vec<AddressBlock>> {
+    if written.is_empty() {
+        return None;
     }
+    let mut blocks = Vec::with_capacity(written.len());
+    for text in written {
+        match text.parse::<AddressBlock>() {
+            Ok(block) => blocks.push(block),
+            Err(_) => match AddressBlock::network_of(text) {
+                Some(block) => {
+                    tracing::warn!(what, id, written = %text, read = %block, "a block of its from whose address is not the block's first is read as its network: write it so");
+                    blocks.push(block);
+                }
+                None => {
+                    tracing::warn!(what, id, written = %text, "a block of its from cannot be read: it lets no one in");
+                    return Some(Vec::new());
+                }
+            },
+        }
+    }
+    Some(blocks)
 }
 
 fn address(written: &str) -> Result<IpAddr, String> {
@@ -509,7 +531,7 @@ fn host(host: &proto::Host) -> Option<Host> {
                     })
                 })
                 .transpose()?,
-            from: from(&host.from).map_err(|error| error.to_string())?,
+            from: from(&host.from, "host", &host.id),
             proxy_protocol: host.proxy_protocol.unwrap_or(false),
             wakes: host.wakes,
         })
@@ -702,7 +724,7 @@ fn gateway(kept: &proto::KeptGateway, kek: Option<&SecretKey>) -> Option<Gateway
             port: u16::try_from(described.port)
                 .map_err(|_| format!("not a port: {}", described.port))?,
             to: described.to.as_deref().map(MachineId::from),
-            from: from(&described.from).map_err(|error| error.to_string())?,
+            from: from(&described.from, "gateway", &described.id),
             host_key: opened(kek, &kept.host_key)?,
             keys: described
                 .keys
@@ -723,6 +745,10 @@ mod nothing_tests;
 
 #[cfg(test)]
 mod made_tests;
+
+#[cfg(test)]
+#[path = "cluster/from_tests.rs"]
+mod from_tests;
 
 #[cfg(test)]
 mod tests {
