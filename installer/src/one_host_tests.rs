@@ -814,3 +814,24 @@ fn the_firewall_look_says_both_chains_whole() {
         "a host whose iptables says nothing gives no line of either chain"
     );
 }
+
+/// A single node's host is asked for the drivers a single node's worker
+/// needs, veth among them, once the run knows every node is on one host and
+/// before anything is marked or written: preflight asks before it knows.
+#[test]
+fn a_single_node_s_host_is_asked_for_veth_before_anything_is_marked_or_written() {
+    let up = include_str!("up.rs");
+    let run = &up[up.find("pub async fn run(").expect("run")..];
+    let run = &run[..run.find("\n}\n").expect("run ends")];
+    let at = |step: &str| run.find(step).unwrap_or_else(|| panic!("run takes {step}"));
+    let asked = at("single_node_drivers(");
+    assert!(at("one_host::look(") < asked);
+    assert!(asked < at("mark_single_node("));
+    assert!(asked < at("single_node_files("));
+    let check = crate::up::single_node_drivers_check();
+    assert!(
+        check.ends_with("worker_drivers \"$(uname -r)\" \"\" \"1\" || exit 1\n"),
+        "{check}"
+    );
+    assert!(check.contains("\ndrivers_lacked() {") || check.starts_with("drivers_lacked() {"));
+}

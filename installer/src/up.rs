@@ -334,6 +334,40 @@ pub(crate) fn ingress_kernel_check(edge: bool) -> String {
     format!("{functions}ingress_drivers \"$(uname -r)\" {edge:?} || exit 1\n")
 }
 
+/// A single node's worker's check that its kernel has what a single node's
+/// host adds to a worker's drivers (install-node.sh's own `worker_drivers`,
+/// with the single node's flag): preflight asks each worker before it knows
+/// that every node is on one host, so it is asked again once it does.
+pub(crate) fn single_node_drivers_check() -> String {
+    let functions = ["drivers_lacked", "worker_drivers"]
+        .iter()
+        .map(|name| install_node_function(name).unwrap_or_default())
+        .collect::<String>();
+    format!("{functions}worker_drivers \"$(uname -r)\" \"\" \"1\" || exit 1\n")
+}
+
+/// Asks a single node's host for the drivers a single node's worker needs,
+/// before anything is marked or written: one it lacks refuses the run in
+/// preflight's words.
+async fn single_node_drivers(spec: &ClusterSpec) -> Result<()> {
+    let Some(worker) = spec.worker.first() else {
+        return Ok(());
+    };
+    let script = format!("set -eu\n{}", single_node_drivers_check());
+    let asked = ssh::run_stdin(&worker.ssh, "sh -s", script.as_bytes())
+        .await
+        .with_context(|| {
+            format!(
+                "preflight failed on node '{}' ({})",
+                worker.name, worker.ssh
+            )
+        });
+    match asked {
+        Ok(_) => Ok(()),
+        Err(error) => preflight_refusal(vec![format!("{error:#}")]),
+    }
+}
+
 /// install-node.sh's own function `name`, as it stands in the script.
 pub(crate) fn install_node_function(name: &str) -> Option<&'static str> {
     let start = INSTALL_NODE_SCRIPT.find(&format!("\n{name}() {{"))? + 1;
@@ -563,6 +597,9 @@ pub async fn run(
         .await,
     )?;
     let one = crate::one_host::look(&spec, &hosts).await?;
+    if one.is_some() {
+        single_node_drivers(&spec).await?;
+    }
     if one.is_none() {
         let mut marked = state.was_single_node();
         if stale_single_node_mark(marked, &ours, &single) {
