@@ -2486,3 +2486,39 @@ fn a_freeze_after_a_failed_tail_was_ended_early_is_told_whole_after_a_stop() {
     drop(disk);
     let _ = engine.stop();
 }
+
+/// As a_failed_part_that_no_longer_reads_as_written_is_never_put_in_the_pool,
+/// with the volume's slot held when the layer is lost (a warm, a drop or a
+/// take-over of it under way): once the slot is let go, the volume is still
+/// refused here and the worker told why.
+#[test]
+fn a_volume_whose_slot_is_held_when_its_layer_is_lost_is_still_said_served_no_longer() {
+    let place = Place::small();
+    let root = watched(&place, "worker-0");
+    reclaims(&root, true);
+    let FailedPart {
+        engine, disk, held, ..
+    } = a_part_whose_sync_failed_waits_to_be_pushed(&place, &root);
+    engine.hold_slot_for(&VolumeName::from("v"), Duration::from_millis(1500));
+    held.let_go();
+    let since = Instant::now();
+    let told = || {
+        place.record.told().iter().any(|told| {
+            matches!(
+                told,
+                Told::Behind { volume, why: Some(why), .. }
+                    if volume.as_str() == "v" && why.contains("failed a sync")
+            )
+        })
+    };
+    while !told() {
+        assert!(
+            since.elapsed() < Duration::from_secs(15),
+            "the worker is told why once the slot is let go"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    reclaims(&root, false);
+    drop(disk);
+    let _ = engine.stop();
+}

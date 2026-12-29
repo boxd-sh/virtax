@@ -730,7 +730,7 @@ impl Engine {
     /// writes is, and the worker is told why. Its disk refuses every read and
     /// write already (the layer says it is lost); it is carried on from what
     /// the pool has wherever it is opened next.
-    fn served_no_longer(&self, layer: &LayerName, why: &str) {
+    fn served_no_longer(self: &Arc<Self>, layer: &LayerName, why: &str) {
         let slots: Vec<(VolumeName, Slot)> = self
             .volumes
             .lock()
@@ -741,34 +741,71 @@ impl Engine {
                     .collect()
             })
             .unwrap_or_default();
-        for (volume, slot) in slots {
-            let Some(disk) = slot.try_lock().ok().and_then(|held| held.clone()) else {
-                continue;
-            };
-            let chain = disk.chain();
-            if !chain
-                .live
-                .iter()
-                .chain(chain.frozen.iter())
-                .any(|held| held.name == *layer)
-            {
-                continue;
-            }
-            let Some(live) = chain.live.as_ref().map(|live| live.name.clone()) else {
-                continue;
-            };
-            tracing::error!(%volume, %layer, %why, "a volume is served here no longer: a layer of it can go on here no more");
-            if let Some(identity) = self.shared.identity.get()
-                && let Err(error) = identity.refuse(&volume, &live)
-            {
-                tracing::error!(%volume, layer = %live, %error, "the store's identity did not keep the volume refused: it is refused while this server runs");
-            }
-            self.shared.tell(Told::Behind {
-                volume,
-                live,
-                why: Some(why.to_owned()),
-            });
+        let held: Vec<(VolumeName, Slot)> = slots
+            .into_iter()
+            .filter(|(volume, slot)| !self.refuse_if_it_holds(volume, slot, layer, why))
+            .collect();
+        if held.is_empty() {
+            return;
         }
+        // A slot held meanwhile (a warm, a drop or a take-over of its volume
+        // under way) is looked at again until it is let go: blocking on it
+        // here could wait on a push of the very layer that is lost.
+        let (engine, layer, why) = (Arc::downgrade(self), layer.clone(), why.to_owned());
+        let shared = Arc::clone(&self.shared);
+        self.shared.spawn(format!("virtax-lost-{layer}"), move || {
+            let mut held = held;
+            while !held.is_empty() && !shared.pause(Duration::from_millis(50)) {
+                let Some(engine) = engine.upgrade() else {
+                    return;
+                };
+                held.retain(|(volume, slot)| {
+                    !engine.refuse_if_it_holds(volume, slot, &layer, &why)
+                });
+            }
+        });
+    }
+
+    /// Refuses `volume` here and tells the worker why, if its chain has
+    /// `layer`. Whether it is done with: false only while its slot is held.
+    fn refuse_if_it_holds(
+        &self,
+        volume: &VolumeName,
+        slot: &Slot,
+        layer: &LayerName,
+        why: &str,
+    ) -> bool {
+        let Ok(held) = slot.try_lock() else {
+            return false;
+        };
+        let Some(disk) = held.clone() else {
+            return true;
+        };
+        drop(held);
+        let chain = disk.chain();
+        if !chain
+            .live
+            .iter()
+            .chain(chain.frozen.iter())
+            .any(|held| held.name == *layer)
+        {
+            return true;
+        }
+        let Some(live) = chain.live.as_ref().map(|live| live.name.clone()) else {
+            return true;
+        };
+        tracing::error!(%volume, %layer, %why, "a volume is served here no longer: a layer of it can go on here no more");
+        if let Some(identity) = self.shared.identity.get()
+            && let Err(error) = identity.refuse(volume, &live)
+        {
+            tracing::error!(%volume, layer = %live, %error, "the store's identity did not keep the volume refused: it is refused while this server runs");
+        }
+        self.shared.tell(Told::Behind {
+            volume: volume.clone(),
+            live,
+            why: Some(why.to_owned()),
+        });
+        true
     }
 
     /// The layer the writes of `volume`, warm here, go to.
@@ -2022,6 +2059,27 @@ impl Engine {
                 layer.room_back();
             }
         }
+    }
+
+    /// Holds `volume`'s slot for `long`, from a thread of its own, as a warm,
+    /// a drop or a take-over of it under way holds it: for a test.
+    #[cfg(feature = "testing")]
+    pub fn hold_slot_for(&self, volume: &VolumeName, long: Duration) {
+        let Some(slot) = self
+            .volumes
+            .lock()
+            .ok()
+            .and_then(|volumes| volumes.get(volume).cloned())
+        else {
+            return;
+        };
+        let (taken, held) = std::sync::mpsc::channel();
+        self.shared.spawn("virtax-slot-held".to_owned(), move || {
+            let _held = slot.lock();
+            let _ = taken.send(());
+            std::thread::sleep(long);
+        });
+        let _ = held.recv();
     }
 
     /// Holds every checkpoint's own turn while `held`, for a test that runs
