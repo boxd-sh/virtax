@@ -1004,14 +1004,26 @@ mod tests {
             tokio::spawn(async move { serve(&init, scp, server_reads, server_writes).await });
         let (mut reads, mut writes) = tokio::io::split(client);
         let mut byte = [0u8; 1];
-        reads.read_exact(&mut byte).await.unwrap();
+        // Each answer is waited for a few seconds at most: a sink that gives
+        // none fails the test, never stalls it.
+        let within = std::time::Duration::from_secs(5);
+        tokio::time::timeout(within, reads.read_exact(&mut byte))
+            .await
+            .expect("the sink is ready")
+            .unwrap();
         for sent in [&b"D0555 0 mod\n"[..], b"C0444 3 a.go\n", b"go!\0", b"E\n"] {
             writes.write_all(sent).await.unwrap();
-            reads.read_exact(&mut byte).await.unwrap();
+            tokio::time::timeout(within, reads.read_exact(&mut byte))
+                .await
+                .unwrap_or_else(|_| panic!("no answer after {}", String::from_utf8_lossy(sent)))
+                .unwrap();
             assert_eq!(byte, [0], "after {}", String::from_utf8_lossy(sent));
         }
         writes.shutdown().await.unwrap();
-        let status = serving.await.unwrap();
+        let status = tokio::time::timeout(within, serving)
+            .await
+            .expect("the sink ends once the client has")
+            .unwrap();
         let mode = |path: &str| {
             std::fs::metadata(root.path().join(path))
                 .unwrap()
