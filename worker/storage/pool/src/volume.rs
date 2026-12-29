@@ -301,6 +301,10 @@ pub(crate) struct Shared {
     backlog: Mutex<Queues<Command>>,
     freed: AtomicU64,
     dirty: Mutex<Vec<Arc<Session>>>,
+    /// Run once, by a test, between a session's soiling and its being put
+    /// among the dirty ones.
+    #[cfg(test)]
+    pub between_soil_and_dirty: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// The flushes whose Flushes are out, in the order they were asked.
     flights: Mutex<Vec<Arc<Flight>>>,
     closing: AtomicBool,
@@ -375,6 +379,8 @@ impl Shared {
             backlog: Mutex::new(Queues::default()),
             freed: AtomicU64::new(0),
             dirty: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            between_soil_and_dirty: Mutex::new(None),
             flights: Mutex::new(Vec::new()),
             closing: AtomicBool::new(false),
             wakes: (0..controllers).map(|_| Wake::default()).collect(),
@@ -487,9 +493,25 @@ impl Shared {
         command.op.settle(command.index, Err(error));
     }
 
+    /// Says `session` answered a write: it is among the dirty ones before
+    /// the write is answered. The soiling and the putting are one step under
+    /// the dirty lock, which a flush's taking of the dirty ones holds too: a
+    /// flush asked after the write is answered always finds the session, or
+    /// joins the flight of one that took it.
     fn soil(&self, session: &Arc<Session>) {
+        let mut dirty = lock(&self.dirty);
         if session.soil() {
-            lock(&self.dirty).push(session.clone());
+            #[cfg(test)]
+            self.paused_between_soil_and_dirty();
+            dirty.push(session.clone());
+        }
+    }
+
+    #[cfg(test)]
+    fn paused_between_soil_and_dirty(&self) {
+        let pause = lock(&self.between_soil_and_dirty).take();
+        if let Some(pause) = pause {
+            pause();
         }
     }
 
@@ -764,9 +786,12 @@ impl Shared {
         flight.answer(outcome);
     }
 
+    /// The Flushes for the sessions dirty now, each taken clean under the
+    /// dirty lock: a write a session answers once this has taken it soils it
+    /// anew, for the next flush.
     pub fn flush_works(&self) -> Vec<Work> {
-        let sessions = std::mem::take(&mut *lock(&self.dirty));
-        sessions
+        let mut dirty = lock(&self.dirty);
+        std::mem::take(&mut *dirty)
             .into_iter()
             .map(|session| {
                 session.clean();
