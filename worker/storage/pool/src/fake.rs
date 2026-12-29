@@ -132,6 +132,9 @@ pub(crate) struct State {
     /// is sent on one connection.
     pub stall_next_data: AtomicBool,
     pub release_stall: AtomicBool,
+    /// New connections answer the initialization and then read nothing
+    /// more, as a target gone silent on a connection already made.
+    pub mute_after_ic: AtomicBool,
     /// Once the stalled queue is let go and its stream has ended: whether
     /// every PDU on it after the stall was whole on its own (a stream cut
     /// inside one is whole), or one ran on into another's bytes.
@@ -183,6 +186,7 @@ impl Fake {
             hold_flushes: AtomicBool::new(false),
             stall_next_data: AtomicBool::new(false),
             release_stall: AtomicBool::new(false),
+            mute_after_ic: AtomicBool::new(false),
             stalled_framed: Mutex::new(None),
             flush_micros: AtomicU64::new(0),
             zeroes: AtomicU64::new(0),
@@ -611,6 +615,9 @@ fn serve(state: &Arc<State>, path: usize, mut s: TcpStream) -> io::Result<()> {
     .encode(&mut answer);
     answer[12..16].copy_from_slice(&H2C_LARGEST.to_le_bytes());
     s.write_all(&answer)?;
+    while state.mute_after_ic.load(Ordering::SeqCst) {
+        thread::sleep(Duration::from_millis(10));
+    }
     let mut admin = false;
     let mut pending: HashMap<u16, Pending> = HashMap::new();
     loop {

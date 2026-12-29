@@ -861,3 +861,44 @@ fn a_send_cut_by_its_bound_is_followed_by_nothing_on_its_stream() {
         "no PDU on the stream after the cut one runs into another's bytes"
     );
 }
+
+/// A command whose send is cut part way by the time a send may take (the
+/// target taking nothing more on the connection) leaves the connection cut:
+/// a later command on it, as the shutdown after a failed keep-alive, sends
+/// nothing and is refused at once, so nothing is read by the target as the
+/// rest of the cut one.
+#[test]
+fn a_connection_whose_send_was_cut_sends_nothing_more() {
+    let f = fake(Options::default(), 1);
+    f.state.mute_after_ic.store(true, Ordering::SeqCst);
+    let mut wire =
+        crate::wire::Wire::open(f.paths[0], Duration::from_millis(500)).expect("it opens");
+    let larger_than_any_buffer = vec![0u8; 64 << 20];
+    let cut = wire.command(
+        crate::error::Step::KeepAlive,
+        crate::pdu::Sqe::keep_alive(),
+        &larger_than_any_buffer,
+        None,
+    );
+    assert!(
+        matches!(cut, Err(crate::error::Fault::TimedOut(_))),
+        "the send is cut by its time: {cut:?}"
+    );
+    let start = Instant::now();
+    let after = wire.command(
+        crate::error::Step::Property,
+        crate::pdu::Sqe::keep_alive(),
+        &[],
+        None,
+    );
+    f.state.mute_after_ic.store(false, Ordering::SeqCst);
+    assert!(
+        matches!(after, Err(crate::error::Fault::SendCut)),
+        "refused, nothing sent: {after:?}"
+    );
+    assert!(
+        start.elapsed() < Duration::from_millis(100),
+        "at once, not after a send's or an answer's time: {:?}",
+        start.elapsed()
+    );
+}
