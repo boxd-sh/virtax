@@ -1031,6 +1031,7 @@ async fn preflight(
     failed.extend(ingress_beside_worker(spec, &hosts));
     let (short, mut below) = memory_by_host(spec, &hosts, &memory);
     failed.extend(short);
+    below.extend(keep_by_host(spec, &memory));
     match crate::issuer::judged(spec, &issuers) {
         crate::issuer::Judged::Fine => {}
         crate::issuer::Judged::Warned(said) => below.push(said),
@@ -2490,6 +2491,46 @@ pub(crate) fn memory_by_host(
         }
     }
     (refused, below)
+}
+
+/// What a host needs for itself beside its worker's keep (worker:keep): 2 GiB, or a sixteenth of its memory where
+/// that is more.
+pub(crate) fn host_s_own(memory: u64) -> u64 {
+    (2 * GIB).max(memory / 16)
+}
+
+/// What each worker's `put_away.keep` leaves its host, as the host's memory said (worker:keep): a keep above the host's
+/// memory less what the host needs for itself is said, with the host, the keep and the most it may be, and the run
+/// goes on. A worker without a keep, or whose host did not say its memory, is not judged.
+pub(crate) fn keep_by_host(spec: &ClusterSpec, memory: &BTreeMap<String, u64>) -> Vec<String> {
+    spec.worker
+        .iter()
+        .filter_map(|node| {
+            let keep = node.put_away.as_ref()?.keep?.0;
+            let have = *memory.get(&node.name)?;
+            let own = host_s_own(have);
+            let most = have.saturating_sub(own);
+            (keep > most).then(|| {
+                format!(
+                    "worker '{}' ({}) has put_away.keep {} on a host with {} of memory, which leaves the host less than the {} it needs for itself (2 GiB, or a sixteenth of its memory where that is more): give it a keep of at most {}, or leave keep unset",
+                    node.name,
+                    node.ssh,
+                    shown(keep),
+                    shown(have),
+                    shown(own),
+                    shown_at_most(most)
+                )
+            })
+        })
+        .collect()
+}
+
+/// A size as [`shown`] says it, its tenths of a GiB rounded down, for a most that must not be said larger than it is.
+fn shown_at_most(bytes: u64) -> String {
+    match bytes < GIB {
+        true => shown(bytes),
+        false => shown(bytes / (GIB / 10) * (GIB / 10)),
+    }
 }
 
 /// What a worker host's preflight says of the host's check of a packet's

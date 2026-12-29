@@ -129,3 +129,78 @@ fn seven_eighths_of_a_size_as_the_kernel_counts_it_is_that_size() {
     assert!(worker(3584 * MIB).1.is_empty(), "7/8 of 4 GiB is 4 GiB");
     assert_eq!(worker(3583 * MIB).1.len(), 1);
 }
+
+/// The cluster's worker with `put_away.keep` set to `keep`, judged on a host
+/// with `memory` of it: what preflight says of the keep.
+fn keep_judged(keep: Option<&str>, memory: Option<u64>) -> Vec<String> {
+    let put_away = match keep {
+        Some(keep) => format!(
+            "put_away = {{ file = \"/var/lib/virtax/put-away\", size = \"64GiB\", keep = \"{keep}\" }}\n"
+        ),
+        None => "put_away = { file = \"/var/lib/virtax/put-away\", size = \"64GiB\" }\n".to_owned(),
+    };
+    let file = format!(
+        r#"
+[[cluster.ranges]]
+name = "hosts"
+use = "hosts"
+blocks = ["203.0.113.0/24"]
+
+[[control]]
+name = "ctl-0"
+ssh = "c"
+at = "10.0.0.1"
+
+[[worker]]
+name = "worker-0"
+ssh = "root@w"
+at = "10.0.0.2"
+outside = "eth0"
+{put_away}
+[worker.storage.pools.local]
+file = "/var/lib/virtax/pool.img"
+size = "64GiB"
+
+[[ingress]]
+name = "ingress-0"
+ssh = "i"
+at = "10.0.0.3"
+addresses = ["203.0.113.10"]
+"#
+    );
+    let spec = ClusterSpec::parse(&file).expect("a cluster file");
+    let memory: BTreeMap<String, u64> = memory
+        .map(|said| ("worker-0".to_owned(), said))
+        .into_iter()
+        .collect();
+    crate::up::keep_by_host(&spec, &memory)
+}
+
+#[test]
+fn a_keep_that_leaves_a_large_host_less_than_a_sixteenth_is_said_with_both_figures() {
+    assert_eq!(
+        keep_judged(Some("96GiB"), Some(100 * GIB)),
+        [
+            "worker 'worker-0' (root@w) has put_away.keep 96 GiB on a host with 100 GiB of memory, which leaves the host less than the 6.3 GiB it needs for itself (2 GiB, or a sixteenth of its memory where that is more): give it a keep of at most 93.7 GiB, or leave keep unset"
+        ]
+    );
+    assert!(keep_judged(Some("93GiB"), Some(100 * GIB)).is_empty());
+}
+
+#[test]
+fn a_keep_that_leaves_a_small_host_less_than_two_gib_is_said() {
+    let said = keep_judged(Some("15GiB"), Some(16 * GIB));
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(
+        said[0].contains("less than the 2 GiB it needs for itself")
+            && said[0].contains("at most 14 GiB"),
+        "{said:?}"
+    );
+    assert!(keep_judged(Some("14GiB"), Some(16 * GIB)).is_empty());
+}
+
+#[test]
+fn no_keep_or_no_memory_said_is_not_judged() {
+    assert!(keep_judged(None, Some(4 * GIB)).is_empty());
+    assert!(keep_judged(Some("96GiB"), None).is_empty());
+}
