@@ -399,8 +399,9 @@ fn from_the_thirteenth_rules_a_pick_reads_each_machine_counted_on_a_worker_once(
     );
     assert_eq!(
         (before.read, cost.read),
-        (80, 5100),
-        "it reads each machine counted on a worker and its regions once more: \
+        (80, 5120),
+        "it reads each machine counted on a worker and its regions once more, and \
+         from the fifteenth rules whether the point carries another, once a worker: \
          as counted on a run of this test"
     );
     assert!(cost.read - before.read <= machines + 7 * 20, "{cost:?}");

@@ -249,7 +249,12 @@ pub fn fourteenth_number(rules: u32) -> bool {
 /// a start or a wake that ends an arrival from it; not the next change that
 /// happens to settle drains. And a start given up ends the arrival it was,
 /// so a draining worker does not wait for someone to start, wake or stop
-/// that machine.
+/// that machine. The cluster keeps the build of a node that is no member
+/// only as a control node says it of itself: a member's build agreed after
+/// it left keeps nothing. And the raise to them does not count the build
+/// kept of a name that is neither a member nor a control node (one its
+/// leader's configuration names, or a voter of the cluster's raft), and
+/// forgets it and the rules it said, and what that name held.
 pub const FIFTEENTH: u32 = 15;
 
 /// Whether `state` applies changes by the fifteenth rules or newer.
