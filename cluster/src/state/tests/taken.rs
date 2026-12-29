@@ -200,6 +200,11 @@ const ORDER_FREE: &[(&str, &str, &str)] = &[
     ),
     (
         "control/bin/src/cluster.rs",
+        "join",
+        "asks whether any other member or control node has the asked name's raft id, to refuse the join; which one does is not used",
+    ),
+    (
+        "control/bin/src/cluster.rs",
         "by_architecture",
         "counts and sums the workers and the machines of each architecture",
     ),
