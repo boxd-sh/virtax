@@ -110,6 +110,9 @@ struct Kept {
     merged: usize,
     /// The layers let go while they were being brought, in order.
     let_go_bringing: Vec<MemoryLayerName>,
+    /// The memory each region was mapped into, as the module's listing says
+    /// it.
+    mapped: BTreeMap<RegionName, String>,
 }
 
 /// The host's memory module, as the worker and the storage server see it: a
@@ -184,12 +187,32 @@ impl Memory for Memories {
         })
     }
 
-    fn map(&self, region: &RegionName, _: &str, _: u64) -> anyhow::Result<()> {
-        let known = self.kept.lock().unwrap().regions.contains_key(region);
-        match known {
-            true => Ok(()),
+    fn map(&self, region: &RegionName, memory: &str, _: u64) -> anyhow::Result<()> {
+        let mut kept = self.kept.lock().unwrap();
+        match kept.regions.contains_key(region) {
+            true => {
+                kept.mapped.insert(region.clone(), memory.to_owned());
+                Ok(())
+            }
             false => bail!("no such region {region}"),
         }
+    }
+
+    /// Every region it holds, with its own layer and the memory it was made
+    /// for: as the host module lists them since 0.1.11 (ABI 2), so that the
+    /// worker drives what a real host does with a recorded region.
+    fn regions(&self) -> anyhow::Result<Option<Vec<crate::memory::Listed>>> {
+        let kept = self.kept.lock().unwrap();
+        Ok(Some(
+            kept.regions
+                .iter()
+                .map(|(name, (_, own, _))| crate::memory::Listed {
+                    name: name.clone(),
+                    own: own.clone(),
+                    memory: kept.mapped.get(name).cloned(),
+                })
+                .collect(),
+        ))
     }
 
     fn freeze(&self, region: &RegionName, own: &MemoryLayerName) -> anyhow::Result<Made> {
@@ -284,7 +307,11 @@ impl Memory for Memories {
     }
 
     fn remove(&self, region: &RegionName) -> anyhow::Result<Outcome> {
-        let removed = self.kept.lock().unwrap().regions.remove(region);
+        let removed = {
+            let mut kept = self.kept.lock().unwrap();
+            kept.mapped.remove(region);
+            kept.regions.remove(region)
+        };
         Ok(match removed {
             Some(_) => Outcome::Done,
             None => Outcome::Missing,
