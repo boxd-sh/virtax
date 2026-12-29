@@ -449,6 +449,36 @@ async fn a_machine_is_prepared_over_the_assets_this_worker_kept_under_the_name_i
     );
 }
 
+#[tokio::test]
+async fn a_machine_not_prepared_leaves_the_vmm_s_telemetry_naming_no_machine() {
+    let two = two();
+    let cache = tempfile::tempdir().expect("a directory");
+    let storage = Storage::new(
+        &cache.path().join("no-storage.sock"),
+        tokio::runtime::Handle::current(),
+    );
+    let sink = virtax_program::telemetry::VmmSink::default();
+    let orders = Orders::with_telemetry(
+        storage,
+        cache.path().to_path_buf(),
+        CancellationToken::new(),
+        Some(sink.clone()),
+    );
+    orders
+        .prepare(Request::new(preparing(&two.second, None)))
+        .await
+        .expect_err("plain memory cannot be prepared");
+    assert!(
+        spare(&orders).await,
+        "nothing is held after the machine is not prepared"
+    );
+    assert_eq!(
+        sink.machine(),
+        None,
+        "the spare vmm's telemetry names no machine"
+    );
+}
+
 /// What `end` does while it lets go of a machine's disks: it holds what the
 /// vmm holds and waits, from a thread of its own, for an answer that only the
 /// runtime's I/O brings. An order that looks at the vmm meanwhile must not

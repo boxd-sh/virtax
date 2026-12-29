@@ -1397,6 +1397,9 @@ impl vmm_server::Vmm for Orders {
             }
             if let Err(error) = shared.prepare(held, shape) {
                 *holding = Holding::Spare;
+                if let Some(sink) = &shared.telemetry {
+                    sink.set_machine(None);
+                }
                 shared.publish(&holding);
                 return Err(cannot_start(format!("{error:#}")));
             }
