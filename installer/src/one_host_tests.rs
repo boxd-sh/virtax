@@ -419,6 +419,7 @@ fn a_host_whose_firewalls_would_drop_the_single_node_is_warned_with_what_to_add(
     assert!(
         firewall_warnings(
             "ufw Status: inactive\nforward -P FORWARD ACCEPT\n",
+            &[7400],
             &spans,
             "10.64.0.0/10"
         )
@@ -426,11 +427,12 @@ fn a_host_whose_firewalls_would_drop_the_single_node_is_warned_with_what_to_add(
         "nothing is said of a host that lets it all through"
     );
     assert!(
-        firewall_warnings("ufw \nforward \n", &spans, "10.64.0.0/10").is_empty(),
+        firewall_warnings("ufw \nforward \n", &[7400], &spans, "10.64.0.0/10").is_empty(),
         "nor of one without ufw or iptables"
     );
     let warned = firewall_warnings(
         "ufw Status: active\nforward -P FORWARD DROP\n",
+        &[7400],
         &spans,
         "10.64.0.0/10",
     );
@@ -459,6 +461,7 @@ fn a_host_whose_firewalls_would_drop_the_single_node_is_warned_with_what_to_add(
     );
     let with_docker = firewall_warnings(
         "ufw Status: inactive\nforward -P FORWARD DROP\ndocker-user -N DOCKER-USER\n",
+        &[7400],
         &spans,
         "10.64.0.0/10",
     );
@@ -552,6 +555,7 @@ fn a_host_where_firewalld_runs_is_warned_with_the_firewall_cmd_lines_that_let_th
     assert!(
         firewall_warnings(
             "ufw \nforward \nfirewalld not running\n",
+            &[7400],
             &spans,
             "10.64.0.0/10"
         )
@@ -560,6 +564,7 @@ fn a_host_where_firewalld_runs_is_warned_with_the_firewall_cmd_lines_that_let_th
     );
     let warned = firewall_warnings(
         "ufw \nforward -P FORWARD ACCEPT\nfirewalld running\n",
+        &[7400],
         &spans,
         "10.64.0.0/10",
     );
@@ -692,7 +697,7 @@ fn a_forward_path_the_warning_s_two_lines_let_the_machines_through_is_said_nothi
     use crate::one_host::{firewall_warnings, forward_dropping};
     let spans = [(30000, 32767)];
     assert_eq!(forward_dropping(DOCKER_LET_THROUGH, "10.64.0.0/10"), None);
-    assert!(firewall_warnings(DOCKER_LET_THROUGH, &spans, "10.64.0.0/10").is_empty());
+    assert!(firewall_warnings(DOCKER_LET_THROUGH, &[7400], &spans, "10.64.0.0/10").is_empty());
     let in_forward = "forward -P FORWARD DROP\nforward -A FORWARD -d 10.64.0.0/10 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\nforward -A FORWARD -s 10.64.0.0/10 -j ACCEPT\n";
     assert_eq!(
         forward_dropping(in_forward, "10.64.0.0/10"),
@@ -754,7 +759,7 @@ fn a_forward_path_no_rule_of_the_warning_s_shapes_lets_through_is_still_warned_o
             Some(chain),
             "{why}"
         );
-        let warned = firewall_warnings(&said, &[(30000, 32767)], "10.64.0.0/10");
+        let warned = firewall_warnings(&said, &[7400], &[(30000, 32767)], "10.64.0.0/10");
         assert!(
             warned.len() == 1
                 && warned[0].contains(&format!("iptables -I {chain} -s 10.64.0.0/10 -j ACCEPT")),
@@ -834,4 +839,63 @@ fn a_single_node_s_host_is_asked_for_veth_before_anything_is_marked_or_written()
         "{check}"
     );
     assert!(check.contains("\ndrivers_lacked() {") || check.starts_with("drivers_lacked() {"));
+}
+
+/// The single node of the starter file whose control node says `lines` beside its name.
+fn control_saying(lines: &str) -> ClusterSpec {
+    ClusterSpec::parse(&SINGLE_NODE.replacen(
+        "name = \"ctl-0\"\n",
+        &format!("name = \"ctl-0\"\n{lines}"),
+        1,
+    ))
+    .expect("valid")
+}
+
+#[test]
+fn a_single_node_s_firewall_lines_name_the_ports_its_control_node_listens_on() {
+    use crate::one_host::{control_listens, firewall_warnings};
+    let host = Ipv4Addr::new(192, 0, 2, 10);
+    let both =
+        control_saying("console_listen = \"192.0.2.10:7480\"\napi_listen = \"192.0.2.10:8400\"\n");
+    let listens = control_listens(&both, host);
+    let warned = firewall_warnings(
+        "ufw Status: active\nfirewalld running\n",
+        &listens,
+        &[(30000, 32767)],
+        "10.64.0.0/10",
+    );
+    for (rule, at) in [
+        ("ufw allow 8400/tcp", 0),
+        ("ufw allow 7480/tcp", 0),
+        ("--add-port=8400/tcp", 1),
+        ("--add-port=7480/tcp", 1),
+    ] {
+        assert!(warned[at].contains(rule), "{rule}: {}", warned[at]);
+    }
+    for rule in ["ufw allow 7400/tcp", "--add-port=7400/tcp"] {
+        assert!(
+            !warned.iter().any(|said| said.contains(rule)),
+            "nothing listens on 7400 of the host here: {warned:?}"
+        );
+    }
+    assert_eq!(
+        control_listens(&control_saying("console_listen = \"0.0.0.0:7480\"\n"), host),
+        [7400, 7480],
+        "every address holds the host's; the API stays at 7400"
+    );
+    assert_eq!(
+        control_listens(
+            &control_saying(
+                "console_listen = \"127.0.0.1:7480\"\napi_listen = \"127.0.0.1:8400\"\n"
+            ),
+            host
+        ),
+        Vec::<u16>::new(),
+        "what listens on the host's loopback alone is reached by nobody from outside: no line"
+    );
+    assert_eq!(
+        control_listens(&control_saying(""), host),
+        [7400],
+        "with neither, as before: the API at the host's 7400, the console on the control node's own address"
+    );
 }
