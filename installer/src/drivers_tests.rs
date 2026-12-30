@@ -16,6 +16,10 @@ pub(crate) const A_WORKER_S_KERNEL: &str = "CONFIG_DUMMY=y\nCONFIG_GENEVE=y\nCON
 
 const RUNNING: &str = "6.18.0-boxd5";
 
+/// What a worker on a kernel that cannot be asked to forget its tracking of connections is told before anything of
+/// its host is changed (the worker's own sentence for it, worker:network's hostThatCannotForget).
+const UNFORGETTING: &str = "the worker cannot ask its host's kernel to forget the tracking of a machine's connections, so when a machine's address goes to another machine the host keeps tracking the old machine's connections until each runs out by itself, and until then what the outside still sends in them may reach the address's new machine; the worker runs, and says so at its start and at each such change (a kernel built with CONFIG_NF_CT_NETLINK, or with its module installed, ends this)";
+
 /// A host whose worker has an endpoint in a fabric, or is a single node's.
 #[derive(Clone, Copy, Default)]
 struct Has {
@@ -551,16 +555,41 @@ fn an_ingress_node_with_an_edge_card_is_warned_of_a_kernel_without_the_socket_ma
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
-fn a_worker_s_kernel_without_conntrack_s_netlink_is_refused_naming_it() {
-    let (passed, said, _) = judged(Some(&without(&["NF_CT_NETLINK"])), &[], WORKER);
-    assert!(!passed);
-    assert!(
-        said.contains("the kernel's nf_conntrack_netlink driver, for forgetting the host's tracking of a machine's connections when its address goes to another machine, which this kernel is built without (CONFIG_NF_CT_NETLINK)"),
-        "{said}"
+fn a_worker_s_kernel_without_conntrack_s_netlink_is_said_and_the_worker_runs_on_it() {
+    let line = format!(
+        "warning: kernel {RUNNING} has no nf_conntrack_netlink (CONFIG_NF_CT_NETLINK), built in or as a module installed for it: {UNFORGETTING}"
     );
+    let (passed, said, _) = judged(Some(&without(&["NF_CT_NETLINK"])), &[], WORKER);
+    assert!(passed, "an install or an upgrade goes on: {said}");
+    assert_eq!(said, line, "said once, in these words");
     let modular = A_WORKER_S_KERNEL.replace("CONFIG_NF_CT_NETLINK=y", "CONFIG_NF_CT_NETLINK=m");
+    assert_eq!(
+        judged(Some(&modular), &["nf_conntrack_netlink"], WORKER),
+        (
+            true,
+            String::new(),
+            judged(Some(&modular), &["nf_conntrack_netlink"], WORKER).2
+        ),
+        "a module of it is had: nothing is said"
+    );
+    let (passed, said, _) = judged(Some(&modular), &[], WORKER);
+    assert!(passed, "{said}");
+    assert_eq!(
+        said, line,
+        "a module the kernel would load whose file is not there is not had"
+    );
+    let (passed, said, _) = judged(Some(&without(&["NF_CT_NETLINK", "DUMMY"])), &[], WORKER);
     assert!(
-        judged(Some(&modular), &["nf_conntrack_netlink"], WORKER).0,
-        "a module of it is had"
+        !passed,
+        "every other driver a worker uses is still refused: {said}"
+    );
+    assert!(said.contains(&line), "and the line said beside it: {said}");
+    let refusal = said
+        .lines()
+        .find(|said| said.starts_with("this host runs kernel"))
+        .unwrap_or_default();
+    assert!(
+        refusal.contains("dummy") && !refusal.contains("nf_conntrack_netlink"),
+        "the refusal names what is refused alone: {refusal}"
     );
 }

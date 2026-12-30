@@ -1204,8 +1204,9 @@ module_buildable_rpm() {
     no_side_upgrade $needed
 }
 
-# Of the drivers on stdin, one a line as driver:symbol:what it is for[:wanted], those kernel $running (its configuration
-# $config) does not have, added to $without, and those wanted only to $wanted. A driver is had when the kernel is built
+# Of the drivers on stdin, one a line as driver:symbol:what it is for[:wanted|:said], those kernel $running (its
+# configuration $config) does not have, added to $without, those wanted only to $wanted, and those whose lack the node
+# runs with and the installer says (said) to $said_lacked. A driver is had when the kernel is built
 # with it, or, as a module or not at all, when modinfo finds a module of that name for this kernel (one DKMS built
 # included); a module the kernel is built to load whose file is not here is not had. A driver of - is the kernel's own
 # or not at all. POSIX sh, as module_buildable.
@@ -1213,6 +1214,11 @@ drivers_lacked() {
     while IFS=: read -r driver symbol use only; do
         [ -n "$driver" ] || continue
         built=$(sed -n "s/^CONFIG_$symbol=//p" "$config")
+        if [ "$only" = said ]; then
+            # Not had, the node runs all the same, and what it does without is said before anything is changed.
+            [ "$built" = y ] || /sbin/modinfo -k "$running" "$driver" >/dev/null 2>&1 || said_lacked="${said_lacked:-}, $driver (CONFIG_$symbol)"
+            continue
+        fi
         if [ "$only" = wanted ]; then
             # Not had, the node runs all the same and says so: a warning, never a refusal.
             [ "$built" = y ] || /sbin/modinfo -k "$running" "$driver" >/dev/null 2>&1 || wanted="$wanted, $driver (CONFIG_$symbol)"
@@ -1237,7 +1243,9 @@ drivers_lacked() {
 # tunnel between the workers, a machine's tap and the kernel's side of its network card, nftables with the nat chain
 # and masquerade of the machines' way out, and, with $2 set (an endpoint in a fabric), the tunnel to the fabric and the
 # boundary's look at where a packet came from in a table of nftables' inet family, and with $3 set (a single node's
-# host) the veth between the host and its ingress node. A driver is had when the kernel is built with it, or, as a module or not
+# host) the veth between the host and its ingress node. The kernel's tracking of connections over netlink, which the
+# worker asks to forget a machine's connections when its address goes to another machine, is said when it lacks, and
+# never refused (worker:network's hostThatCannotForget). A driver is had when the kernel is built with it, or, as a module or not
 # at all, when modinfo finds a module of that name for this kernel (one DKMS built included); a module the kernel is
 # built to load whose file is not here is not had. The BPF programs of the worker's network, and the links of tc they
 # are attached by, are the kernel's own or not at all. With no configuration to read, module_buildable refuses the
@@ -1247,13 +1255,13 @@ worker_drivers() {
     config=/lib/modules/$running/build/include/config/auto.conf
     [ -f "$config" ] || config=/boot/config-$running
     [ -f "$config" ] || return 0
-    without="" wanted=""
+    without="" wanted="" said_lacked=""
     drivers_lacked <<DRIVERS
 dummy:DUMMY:the device its machines' gateway is on
 geneve:GENEVE:the tunnel between the workers
 tun:TUN:a machine's network card
 vhost_net:VHOST_NET:the kernel's side of a machine's network card
-nf_conntrack_netlink:NF_CT_NETLINK:forgetting the host's tracking of a machine's connections when its address goes to another machine
+nf_conntrack_netlink:NF_CT_NETLINK:forgetting the host's tracking of a machine's connections when its address goes to another machine:said
 nf_tables:NF_TABLES:the machines' way out
 nft_chain_nat:NFT_NAT:the machines' way out
 nft_masq:NFT_MASQ:the machines' way out
@@ -1267,6 +1275,9 @@ $([ -z "$single" ] || printf '%s\n' "veth:VETH:the single node's way between the
 DRIVERS
     if [ -n "$wanted" ]; then
         echo "warning: kernel $running has no ${wanted#, }: the worker runs without the rule that keeps its host from answering a machine's connection to the outside, so the host may answer one with a reset after a boot"
+    fi
+    if [ -n "$said_lacked" ]; then
+        echo "warning: kernel $running has no ${said_lacked#, }, built in or as a module installed for it: the worker cannot ask its host's kernel to forget the tracking of a machine's connections, so when a machine's address goes to another machine the host keeps tracking the old machine's connections until each runs out by itself, and until then what the outside still sends in them may reach the address's new machine; the worker runs, and says so at its start and at each such change (a kernel built with CONFIG_NF_CT_NETLINK, or with its module installed, ends this)"
     fi
     if [ -n "$without" ]; then
         echo "this host runs kernel $running, which a worker cannot run on: it lacks ${without#; } (a distribution's generic kernel has them all; a driver this kernel is built without may be added as a module DKMS builds for it)" >&2
